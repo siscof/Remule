@@ -401,6 +401,10 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         obfuscate_server: false,
         autoconnect: prefs.autoconnect,
         reconnect: prefs.reconnect,
+        new_files_paused: conf
+            .get("/eMule/AddNewFilesPaused")
+            .and_then(ed2k_formats::amule_conf::parse_long)
+            .is_some_and(|v| v != 0),
         add_servers_from_server: conf
             .get("/eMule/AddServerListFromServer")
             .and_then(ed2k_formats::amule_conf::parse_long)

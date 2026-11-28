@@ -1527,3 +1527,107 @@ fn a_static_server_keeps_its_mark_when_it_names_itself() {
         "one.example.org:4661,0,One\n"
     );
 }
+
+/// `EC_OP_ADD_LINK` with the other kinds of link (`AddED2KLink`): a server
+/// link lists the server (named after its IP; one with a host name or
+/// already listed refused), a server-list link fetches and merges that
+/// list; and with `AddNewFilesPaused` a file link's download starts paused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_and_server_list_links_and_paused_downloads() {
+    let d = TempDir::new("links");
+    let ec_port = free_port();
+    std::fs::write(
+        d.0.join("amule.conf"),
+        format!(
+            "[eMule]\nPort={}\nUDPPort={}\nConnectToKad=0\nConnectToED2K=1\nAutoconnect=0\nFilterLanIPs=0\n\
+             AddNewFilesPaused=1\n\
+             [ExternalConnect]\nAcceptExternalConnections=1\nECPort={ec_port}\nECPassword={SECRET}\n",
+            free_port(),
+            free_port(),
+        ),
+    )
+    .unwrap();
+    let alpha = free_port();
+    let listed = |servers: Vec<ServerRecord>| {
+        ServerMet {
+            version: 0xE0,
+            servers,
+            legacy_counts: false,
+        }
+        .write()
+    };
+    std::fs::write(d.0.join("server.met"), listed(vec![record(alpha, "Alpha")])).unwrap();
+    let delta = free_port();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let list_url = format!(
+        "http://127.0.0.1:{}/server.met",
+        l.local_addr().unwrap().port()
+    );
+    tokio::spawn(web(l, listed(vec![record(delta, "Delta")])));
+    let loaded = config::load(&d.0).unwrap();
+    let daemon = tokio::spawn(crate::client::run(
+        loaded.client,
+        Vec::new(),
+        Vec::new(),
+        std::future::pending(),
+    ));
+    wait_for_ec(ec_port).await;
+    tokio::task::spawn_blocking(move || {
+        let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        let mut add = |link: &str| {
+            c.request(&Packet::new(EC_OP_ADD_LINK).with(Tag::string(EC_TAG_STRING, link)))
+                .unwrap()
+                .opcode
+        };
+        let gamma = free_port();
+        assert_eq!(
+            add(&format!("ed2k://|server|127.0.0.1|{gamma}|/")),
+            EC_OP_NOOP
+        );
+        assert_ne!(
+            add(&format!("ed2k://|server|127.0.0.1|{gamma}|/")),
+            EC_OP_NOOP
+        );
+        assert_ne!(add("ed2k://|server|example.org|4661|/"), EC_OP_NOOP);
+        assert_eq!(add(&format!("ed2k://|serverlist|{list_url}|/")), EC_OP_NOOP);
+        let file = format!("ed2k://|file|paused.bin|1000|{}|/", "42".repeat(16));
+        assert_eq!(add(&file), EC_OP_NOOP);
+        let mut names = Vec::new();
+        for _ in 0..100 {
+            let r = c
+                .request(&Packet::new(EC_OP_GET_SERVER_LIST).with_detail(EC_DETAIL_CMD))
+                .unwrap();
+            names = r
+                .tags
+                .iter()
+                .map(|t| t.child_str(EC_TAG_SERVER_NAME))
+                .collect::<Vec<_>>();
+            if names.len() == 3 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(names, ["Alpha", "127.0.0.1", "Delta"]);
+        let mut status = 0;
+        for _ in 0..100 {
+            let q = c.request(&Packet::new(EC_OP_GET_DLOAD_QUEUE)).unwrap();
+            if let Some(t) = q.tags.first() {
+                status = t.child_int(EC_TAG_PARTFILE_STATUS);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(status, u64::from(crate::ec::ps::PAUSED));
+        assert_eq!(
+            c.request(&Packet::new(EC_OP_SHUTDOWN)).unwrap().opcode,
+            EC_OP_NOOP
+        );
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
+}

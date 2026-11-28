@@ -52,6 +52,8 @@ pub struct ScanOptions {
     /// `FollowSymlinksInShares` off (`wxDIR_NO_FOLLOW`): links in the
     /// shared folders are left out.
     pub no_follow_symlinks: bool,
+    /// Files left out by name (`ExcludeSharePatterns`).
+    pub exclude: crate::share_exclude::ShareExclude,
 }
 
 /// What a scan found.
@@ -82,6 +84,8 @@ pub struct SharedFiles {
     session: HashMap<Md4Hash, FileStats>,
     /// `UAPPref`: files shared from now on start at automatic priority.
     new_auto_up: bool,
+    /// `ExcludeSharePatterns`, for the files shared outside a scan.
+    exclude: crate::share_exclude::ShareExclude,
 }
 
 /// A file's upload statistics for a session (`CStatisticFile`): peers
@@ -150,6 +154,7 @@ impl SharedFiles {
             dirty: false,
             session: HashMap::new(),
             new_auto_up: true,
+            exclude: Default::default(),
         };
         match fs::read(dir.join(KNOWN_MET)) {
             Ok(b) => {
@@ -232,6 +237,10 @@ impl SharedFiles {
                 if !opts.hidden && name.starts_with('.') {
                     continue;
                 }
+                // `AddPathToShares`: "Excluded from shares by filter".
+                if opts.exclude.matches(&name) {
+                    continue;
+                }
                 if opts.no_follow_symlinks
                     && fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
                 {
@@ -266,6 +275,32 @@ impl SharedFiles {
     /// start at automatic upload priority, or at normal.
     pub fn set_new_auto_up(&mut self, on: bool) {
         self.new_auto_up = on;
+    }
+
+    /// `ExcludeSharePatterns` for the files shared outside a scan: a
+    /// completed download ([`SharedFiles::share_completed`]) and a renamed
+    /// file. A scan takes [`ScanOptions::exclude`].
+    pub fn set_exclude(&mut self, exclude: crate::share_exclude::ShareExclude) {
+        self.exclude = exclude;
+    }
+
+    /// A download that completed (`SafeAddKFile`): known from now on, and
+    /// shared unless its name is left out by `ExcludeSharePatterns`
+    /// (incomplete, it was shared whatever its name). Whether it is shared.
+    pub fn share_completed(
+        &mut self,
+        path: &Path,
+        hashes: &FileHashes,
+        date: u32,
+        now: u32,
+    ) -> bool {
+        let hash = self.add_hashed(path, hashes, date, now);
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if self.exclude.matches(name) {
+            self.unshare(&hash);
+            return false;
+        }
+        true
     }
 
     /// Hash a file (`CHashingTask`). Blocking.
@@ -361,7 +396,13 @@ impl SharedFiles {
         if let Some(f) = self.get_mut(hash) {
             f.name = new_name.to_owned();
         }
-        self.shared.insert(*hash, new.clone());
+        // `RenameFile`: a file renamed to a name left out is no longer
+        // shared.
+        if self.exclude.matches(new_name) {
+            self.shared.remove(hash);
+        } else {
+            self.shared.insert(*hash, new.clone());
+        }
         Ok(new)
     }
 

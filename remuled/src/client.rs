@@ -177,6 +177,9 @@ pub struct ClientConfig {
     /// `IPFilterAutoLoad` with `IPFilterURL`: the IP filter is updated
     /// from this URL once loaded at start.
     pub ipfilter_auto_update: Option<String>,
+    /// `ExcludeSharePatterns`: files, and folders below a recursive root,
+    /// left out of the shares by name.
+    pub share_exclude: remule_core::share_exclude::ShareExclude,
     /// `UAPPref`: files shared from now on start at automatic priority.
     pub new_auto_up: bool,
     /// Assume others can connect to our TCP port (publish sources on Kad)
@@ -844,6 +847,7 @@ fn category_folders(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
 fn share_files(c: &ClientConfig) -> Result<Arc<Mutex<SharedFiles>>, String> {
     let mut s = SharedFiles::load(&c.config).map_err(|e| format!("{}: {e}", c.config.display()))?;
     s.set_new_auto_up(c.new_auto_up);
+    s.set_exclude(c.share_exclude.clone());
     let mut dirs = c.share.clone();
     dirs.push(c.incoming.clone());
     for d in category_folders(
@@ -861,6 +865,7 @@ fn share_files(c: &ClientConfig) -> Result<Arc<Mutex<SharedFiles>>, String> {
             reserved: vec![c.temp.clone(), c.config.clone()],
             hidden: c.share_hidden,
             no_follow_symlinks: !c.follow_symlinks,
+            exclude: c.share_exclude.clone(),
         },
         unix_now(),
     );
@@ -1214,6 +1219,7 @@ pub async fn run(
         ),
         hidden: c.share_hidden,
         follow_symlinks: c.follow_symlinks,
+        exclude: c.share_exclude.clone(),
     };
 
     let start = Instant::now();
@@ -1965,6 +1971,16 @@ pub async fn run(
                         // `ShareHiddenFiles`: the next reload follows it.
                         c.share_hidden = s.share_hidden;
                         reload_dirs.hidden = s.share_hidden;
+                        // `RecompileShareExcludeFilter`: completed and
+                        // renamed files at once, the folders at the next
+                        // reload.
+                        if s.share_exclude != c.share_exclude {
+                            c.share_exclude = s.share_exclude.clone();
+                            reload_dirs.exclude = s.share_exclude.clone();
+                            if let Some(sh) = &shares {
+                                sh.lock().unwrap_or_else(|e| e.into_inner()).set_exclude(s.share_exclude.clone());
+                            }
+                        }
                         c.new_auto_up = s.new_auto_up;
                         c.new_auto_down = s.new_auto_down;
                         c.alloc_full = s.alloc_full;

@@ -35,6 +35,7 @@ pub mod ip_filter;
 pub mod link;
 pub mod part_file;
 pub mod publish;
+pub mod share_exclude;
 pub mod shared;
 pub mod statistics;
 pub mod udp_check;

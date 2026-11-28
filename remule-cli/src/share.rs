@@ -35,6 +35,7 @@ pub fn run(a: ShareArgs) -> Result<(), String> {
             reserved,
             hidden: a.hidden,
             no_follow_symlinks: false,
+            exclude: Default::default(),
         },
         now,
     );

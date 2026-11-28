@@ -544,6 +544,11 @@ async fn changed_settings_reach_the_client() {
             assert!(!sw.add_servers_from_client, "off by default");
             assert_eq!(sw.dead_server_retries, Some(3), "on by default, 3 tries");
             assert!(!sw.share_hidden, "off by default");
+            assert_eq!(
+                sw.share_exclude,
+                remule_core::share_exclude::ShareExclude::amule_default(),
+                "aMule's patterns by default"
+            );
             assert!(sw.new_auto_up, "on by default");
             assert!(sw.new_auto_down, "on by default");
             assert!(!sw.alloc_full, "off by default");
@@ -559,6 +564,22 @@ async fn changed_settings_reach_the_client() {
     }
     ec::answer(&paused(true), &s, false, &tx, &mut cv).await;
     assert!(rx.try_recv().is_err());
+    // `ExcludeSharePatterns`, with its regex switch.
+    let exclude = |p: &str, re: bool| {
+        Packet::new(EC_OP_SET_PREFERENCES).with(
+            Tag::empty(EC_TAG_PREFS_DIRECTORIES)
+                .with(Tag::string(EC_TAG_DIRECTORIES_EXCLUDE_PATTERNS, p))
+                .with(Tag::int(EC_TAG_DIRECTORIES_EXCLUDE_REGEX, re.into())),
+        )
+    };
+    ec::answer(&exclude(r"\.iso$", true), &s, false, &tx, &mut cv).await;
+    match rx.try_recv() {
+        Ok(Control::Switches(sw)) => {
+            assert!(sw.share_exclude.matches("disc.ISO"));
+            assert!(!sw.share_exclude.matches("disc.iso.txt"));
+        }
+        other => panic!("{other:?}"),
+    }
     // `RemoveDeadServer` and `DeadServerRetry`.
     let servers = |tags: Vec<Tag>| {
         let mut page = Tag::empty(EC_TAG_PREFS_SERVERS);

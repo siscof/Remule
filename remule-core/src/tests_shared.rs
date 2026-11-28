@@ -27,6 +27,7 @@ fn opts(dir: &TempDir) -> ScanOptions {
         reserved: vec![dir.temp()],
         hidden: false,
         no_follow_symlinks: false,
+        exclude: Default::default(),
     }
 }
 
@@ -273,4 +274,64 @@ fn new_files_start_at_automatic_priority_only_when_asked() {
     assert!(!f.auto_priority);
     assert_eq!(f.up_priority, ed2k_formats::known_met::priority::NORMAL);
     assert!(s.get(&auto).unwrap().0.auto_priority, "already known: kept");
+}
+
+/// `ExcludeSharePatterns`: a scan leaves out the files whose names match,
+/// before hashing them (`AddPathToShares`).
+#[test]
+fn a_scan_leaves_out_the_files_the_patterns_name() {
+    use crate::share_exclude::ShareExclude;
+    let dir = TempDir::new("shared-exclude");
+    let inc = dir.incoming();
+    fs::write(inc.join("movie.avi"), b"movie").unwrap();
+    fs::write(inc.join("letter.DOCX"), b"letter").unwrap();
+    fs::write(inc.join("Thumbs.db"), b"thumbs").unwrap();
+    let mut s = SharedFiles::load(&dir.0.join("config")).unwrap();
+
+    let mut o = opts(&dir);
+    o.exclude = ShareExclude::amule_default();
+    let r = s.scan(&o, NOW);
+    assert_eq!(r.to_hash, [inc.join("movie.avi")]);
+
+    // No patterns: everything.
+    let r = s.scan(&opts(&dir), NOW);
+    assert_eq!(r.to_hash.len(), 3);
+
+    // One regex.
+    o.exclude = ShareExclude::new(r"^movie\.", true);
+    let r = s.scan(&o, NOW);
+    assert_eq!(r.to_hash, [inc.join("Thumbs.db"), inc.join("letter.DOCX")]);
+}
+
+/// `SafeAddKFile`: a completed download whose name the patterns name is
+/// known, not shared; a shared file renamed to such a name stops being
+/// shared (`RenameFile`).
+#[test]
+fn completed_and_renamed_files_follow_the_patterns() {
+    use crate::share_exclude::ShareExclude;
+    let dir = TempDir::new("shared-exclude-completed");
+    let inc = dir.incoming();
+    let mut s = SharedFiles::load(&dir.0.join("config")).unwrap();
+    s.set_exclude(ShareExclude::new("*.csv", false));
+
+    let done = inc.join("table.csv");
+    fs::write(&done, b"a,b").unwrap();
+    let h = SharedFiles::hash(&done).unwrap();
+    let date = mtime(&fs::metadata(&done).unwrap());
+    assert!(!s.share_completed(&done, &h, date, NOW));
+    assert_eq!(s.known_count(), 1);
+    assert_eq!(s.shared_count(), 0);
+
+    let other = inc.join("song.mp3");
+    fs::write(&other, b"la la").unwrap();
+    let h = SharedFiles::hash(&other).unwrap();
+    let date = mtime(&fs::metadata(&other).unwrap());
+    assert!(s.share_completed(&other, &h, date, NOW));
+    assert_eq!(s.shared_count(), 1);
+
+    let to = s.rename(&h.ed2k, "song.CSV").unwrap();
+    assert_eq!(to, inc.join("song.CSV"));
+    assert!(to.exists());
+    assert_eq!(s.shared_count(), 0);
+    assert_eq!(s.known_count(), 2);
 }

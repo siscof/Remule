@@ -309,6 +309,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         share_hidden: false,
         follow_symlinks: true,
         ipfilter_auto_update: None,
+        share_exclude: Default::default(),
         server_keepalive: Duration::ZERO,
         kad_reask: Duration::from_secs(30 * 60),
         kad_max_searches: 30,
@@ -807,12 +808,12 @@ fn links_in_the_shares_are_followed_only_when_asked() {
         ),
     )
     .unwrap();
-    let followed = config::shared_dirs(&config, true);
+    let followed = config::shared_dirs(&config, true, &Default::default());
     assert_eq!(
         followed,
         [root.clone(), root.join("linked"), root.join("sub")]
     );
-    let not = config::shared_dirs(&config, false);
+    let not = config::shared_dirs(&config, false, &Default::default());
     assert_eq!(not, [root.clone(), root.join("sub")]);
     assert!(config::load(&config).unwrap().client.follow_symlinks);
 
@@ -922,4 +923,62 @@ fn kad_source_searches_at_once_within_amules_range() {
     assert_eq!(client::kad_max_searches(0), 5);
     assert_eq!(client::kad_max_searches(30), 30);
     assert_eq!(client::kad_max_searches(1000), 50);
+}
+
+/// `ExcludeSharePatterns` from `amule.conf`: aMule's defaults when it
+/// says nothing; the folders below a recursive root whose names match are
+/// left out with all they hold (`ExpandRecursiveRoot`), the root itself
+/// never.
+#[test]
+fn share_exclusion_is_read_and_prunes_recursive_folders() {
+    let d = TempDir::new("load-exclude");
+    let dir = &d.0;
+    let shared = dir.join(".Trashes");
+    for sub in ["keep/deep", "Backup/old", ".fseventsd"] {
+        std::fs::create_dir_all(shared.join(sub)).unwrap();
+    }
+    std::fs::write(
+        dir.join("shareddir-recursive.dat"),
+        format!("{}\n", shared.display()),
+    )
+    .unwrap();
+
+    // Nothing in amule.conf: the default patterns, as globs.
+    let l = config::load(dir).unwrap();
+    let c = &l.client;
+    assert_eq!(c.share_exclude, remule_core::share_exclude::ShareExclude::amule_default());
+    assert_eq!(
+        c.share,
+        [
+            shared.clone(),
+            shared.join("Backup"),
+            shared.join("Backup/old"),
+            shared.join("keep"),
+            shared.join("keep/deep"),
+        ]
+    );
+
+    std::fs::write(
+        dir.join("amule.conf"),
+        "[eMule]\nExcludeSharePatterns=^back\nExcludeSharePatternsUseRegex=1\n",
+    )
+    .unwrap();
+    let l = config::load(dir).unwrap();
+    let c = &l.client;
+    assert!(c.share_exclude.matches("BACKUP"));
+    assert_eq!(
+        c.share,
+        [
+            shared.clone(),
+            shared.join(".fseventsd"),
+            shared.join("keep"),
+            shared.join("keep/deep"),
+        ]
+    );
+
+    // Empty: nothing left out.
+    std::fs::write(dir.join("amule.conf"), "[eMule]\nExcludeSharePatterns=\n").unwrap();
+    let l = config::load(dir).unwrap();
+    assert!(!l.client.share_exclude.is_active());
+    assert_eq!(l.client.share.len(), 6);
 }

@@ -165,3 +165,44 @@ fn a_sort_by_priority_starts_the_sweep_over() {
     assert_eq!(c.servers(), [addr(3), addr(2), addr(1)]);
     assert_eq!(c.start(now), connect(3, false));
 }
+
+/// `SmartIdCheck`: after a HighID, up to three LowIDs in a row are
+/// refused, then one is taken; a HighID starts it over. Off, every login
+/// is taken and the state left alone; a login with no ID counts either
+/// way.
+#[test]
+fn smart_id_refuses_lowids_after_a_highid() {
+    use crate::server_conn::SmartId;
+    let mut s = SmartId { on: true, state: 0 };
+    assert!(s.login(true), "no HighID seen: a LowID is taken");
+    assert_eq!(s.state, 0);
+    assert!(s.login(false));
+    assert_eq!(s.state, 1);
+    assert!(!s.login(true));
+    assert_eq!(s.state, 2);
+    assert!(!s.login(true));
+    assert_eq!(s.state, 3);
+    assert!(!s.login(true));
+    assert_eq!(s.state, 0, "past 3: back to taking a LowID");
+    assert!(s.login(true));
+    assert!(s.login(false));
+    assert!(!s.login(true));
+    assert!(s.login(false), "a HighID is always taken");
+    assert_eq!(s.state, 1);
+
+    // A refusal without an ID counts as a LowID refused.
+    s.no_id();
+    assert_eq!(s.state, 2);
+    s.no_id();
+    s.no_id();
+    assert_eq!(s.state, 0);
+    s.no_id();
+    assert_eq!(s.state, 0, "not counted from 0");
+
+    let mut off = SmartId { on: false, state: 2 };
+    assert!(off.login(true));
+    assert!(off.login(false));
+    assert_eq!(off.state, 2);
+    off.no_id();
+    assert_eq!(off.state, 3);
+}

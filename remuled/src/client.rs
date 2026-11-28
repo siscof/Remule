@@ -169,6 +169,8 @@ pub struct ClientConfig {
     /// `ServerKeepAliveTimeout`: the server is pinged after this long
     /// without sending it anything (zero: never).
     pub server_keepalive: Duration,
+    /// `SmartIdCheck` and `SmartIdState`: LowIDs refused after a HighID.
+    pub smart_id: crate::server_conn::SmartId,
     /// `KadStrictAichPublishers`: AICH hashes from keyword publishers known
     /// at a Kad version before 0x09 are refused.
     pub kad_strict_aich: bool,
@@ -341,7 +343,10 @@ fn log_reach(t: Duration, was: Reachability, now: Reachability) {
 }
 
 /// A server connection attempt under way: connect and log in.
-type Attempting = Pin<Box<dyn Future<Output = Result<(ServerClient, Login), String>> + Send>>;
+/// A login attempt: logged in, or why not and whether the server refused
+/// us outright (no ID).
+type Attempting =
+    Pin<Box<dyn Future<Output = Result<(ServerClient, Login), (String, bool)>> + Send>>;
 
 /// Connect to and log into `a.addr`, within [`ATTEMPT_TIMEOUT`].
 fn attempt(a: Attempt, c: &ClientConfig) -> Attempting {
@@ -355,10 +360,29 @@ fn attempt(a: Attempt, c: &ClientConfig) -> Attempting {
     Box::pin(async move {
         match tokio::time::timeout(ATTEMPT_TIMEOUT, ServerClient::connect(a.addr, opts)).await {
             Ok(Ok(r)) => Ok(r),
-            Ok(Err(e)) => Err(e.to_string()),
-            Err(_) => Err(format!("no login within {} s", ATTEMPT_TIMEOUT.as_secs())),
+            Ok(Err(e)) => Err((
+                e.to_string(),
+                matches!(e, ed2k_server::client::ClientError::Refused(_)),
+            )),
+            Err(_) => Err((
+                format!("no login within {} s", ATTEMPT_TIMEOUT.as_secs()),
+                false,
+            )),
         }
     })
+}
+
+/// `SmartIdState` written to `amule.conf` when it changes, as aMule keeps
+/// it there across restarts.
+fn save_smart_id_state(config: &Path, state: u8) {
+    if config.as_os_str().is_empty() {
+        return;
+    }
+    if let Err(e) = crate::config::update_conf(config, |conf| {
+        conf.set("/eMule/SmartIdState", &state.to_string());
+    }) {
+        warn!("{e}");
+    }
 }
 
 /// Start what the connector says to do next.
@@ -1260,6 +1284,22 @@ pub async fn run(
                 let now = Instant::now();
                 let t = start.elapsed();
                 let addr = connector.connecting().map(|a| a.addr.to_string()).unwrap_or_default();
+                // `SmartIdCheck`: a LowID after a HighID may be refused.
+                let smart_before = c.smart_id;
+                let r = match r {
+                    Ok((s, li)) if !c.smart_id.login(li.low_id) => {
+                        drop(s);
+                        Err((format!("LowID {} refused after a HighID (SmartIdCheck)", li.id), false))
+                    }
+                    Err((e, true)) => {
+                        c.smart_id.no_id();
+                        Err((e, true))
+                    }
+                    r => r,
+                };
+                if c.smart_id.state != smart_before.state {
+                    save_smart_id_state(&c.config, c.smart_id.state);
+                }
                 match r {
                     Ok((s, li)) => {
                         connector.logged_in();
@@ -1299,7 +1339,7 @@ pub async fn run(
                         next_server_ask = now;
                         server = Some(s);
                     }
-                    Err(e) => {
+                    Err((e, _)) => {
                         warn!("[{:>5}s] server {addr}: {e}", t.as_secs());
                         let next = connector.failed(now);
                         follow(next, &c, &mut attempting, t);
@@ -1999,6 +2039,7 @@ pub async fn run(
                             last_disk_check = None;
                         }
                         c.server_keepalive = s.server_keepalive;
+                        c.smart_id.on = s.smart_id_check;
                         if s.kad_strict_aich != c.kad_strict_aich {
                             c.kad_strict_aich = s.kad_strict_aich;
                             if let Some(k) = &kad_node {

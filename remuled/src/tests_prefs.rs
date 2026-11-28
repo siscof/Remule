@@ -545,6 +545,7 @@ async fn changed_settings_reach_the_client() {
             assert_eq!(sw.dead_server_retries, Some(3), "on by default, 3 tries");
             assert!(!sw.share_hidden, "off by default");
             assert!(!sw.kad_strict_aich, "off by default");
+            assert!(sw.smart_id_check, "on by default");
             assert_eq!(
                 sw.share_exclude,
                 remule_core::share_exclude::ShareExclude::amule_default(),

@@ -313,6 +313,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         ipfilter_auto_update: None,
         share_exclude: Default::default(),
         kad_strict_aich: false,
+        smart_id: Default::default(),
         server_keepalive: Duration::ZERO,
         kad_reask: Duration::from_secs(30 * 60),
         kad_max_searches: 30,
@@ -984,4 +985,98 @@ fn share_exclusion_is_read_and_prunes_recursive_folders() {
     let l = config::load(dir).unwrap();
     assert!(!l.client.share_exclude.is_active());
     assert_eq!(l.client.share.len(), 6);
+}
+
+/// A scripted eD2k server that answers every login with a LowID and
+/// reports what arrives as (`server`, opcode).
+async fn lowid_server(
+    listener: tokio::net::TcpListener,
+    server: usize,
+    seen: tokio::sync::mpsc::UnboundedSender<(usize, u8)>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    while let Ok((mut s, _)) = listener.accept().await {
+        let seen = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let mut head = [0u8; 5];
+                if s.read_exact(&mut head).await.is_err() {
+                    return;
+                }
+                let len = u32::from_le_bytes(head[1..5].try_into().unwrap()) as usize;
+                let mut body = vec![0u8; len];
+                if len == 0 || s.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let _ = seen.send((server, body[0]));
+                // OP_LOGINREQUEST: OP_IDCHANGE with LowID 5.
+                let id_change = [0xE3, 5, 0, 0, 0, 0x40, 5, 0, 0, 0];
+                if body[0] == 0x01 && s.write_all(&id_change).await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+/// `SmartIdCheck` (on by default): with `SmartIdState` at 3, the first
+/// LowID is refused and the next server tried, whose LowID is then taken;
+/// the state is written back to `amule.conf` as it changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lowid_after_a_highid_is_refused_once_more() {
+    let d = TempDir::new("smart-id");
+    let amule = d.0.join("amule");
+    std::fs::create_dir_all(amule.join("Incoming")).unwrap();
+    std::fs::write(amule.join("Incoming").join("shared.bin"), vec![7u8; 5000]).unwrap();
+    let a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (port_a, port_b) = (a.local_addr().unwrap().port(), b.local_addr().unwrap().port());
+    std::fs::write(
+        amule.join("amule.conf"),
+        format!(
+            "[eMule]\nNick=daemon\nPort={}\nConnectToKad=0\nConnectToED2K=1\nSmartIdState=3\n",
+            free_port()
+        ),
+    )
+    .unwrap();
+    let met = ServerMet {
+        version: 0x0E,
+        servers: vec![
+            server([127, 0, 0, 1], port_a, None),
+            server([127, 0, 0, 1], port_b, None),
+        ],
+        legacy_counts: false,
+    };
+    std::fs::write(amule.join("server.met"), met.write()).unwrap();
+    let loaded = config::load(&amule).unwrap();
+    assert_eq!(
+        loaded.client.smart_id,
+        crate::server_conn::SmartId { on: true, state: 3 }
+    );
+    let first = *loaded.client.servers.first().unwrap();
+
+    let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(lowid_server(a, 0, seen_tx.clone()));
+    tokio::spawn(lowid_server(b, 1, seen_tx));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let daemon = tokio::spawn(client::run(loaded.client, Vec::new(), Vec::new(), async {
+        let _ = stop_rx.await;
+    }));
+
+    // The files are offered only to the server whose LowID was taken.
+    let mut got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !got.iter().any(|(_, op)| *op == 0x15) {
+            got.push(seen.recv().await.unwrap());
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("got only {got:x?}"));
+    let refused = usize::from(first.port() != port_a);
+    assert_eq!(got, [(refused, 0x01), (1 - refused, 0x01), (1 - refused, 0x15)]);
+    let conf = std::fs::read_to_string(amule.join("amule.conf")).unwrap();
+    assert!(conf.contains("SmartIdState=0"), "{conf}");
+
+    stop_tx.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
 }

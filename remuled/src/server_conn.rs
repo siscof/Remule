@@ -300,3 +300,54 @@ impl Connector {
         }
     }
 }
+
+/// `SmartIdCheck`: once a server gave us a HighID, a LowID from the next
+/// is taken for a fluke and refused, up to three logins in a row, so that
+/// another server is tried (`CServerSocket::ProcessPacket`,
+/// `OP_IDCHANGE`). The count is `SmartIdState`, kept in `amule.conf`
+/// across restarts: 0 is "take a LowID", 1 "we had a HighID", 2 and 3 the
+/// LowIDs refused since.
+///
+/// aMule ignores the refused login and lets the attempt time out
+/// ([`ATTEMPT_TIMEOUT`]); remuled hangs up and tries the next server at
+/// once.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SmartId {
+    /// `SmartIdCheck`.
+    pub on: bool,
+    /// `SmartIdState`.
+    pub state: u8,
+}
+
+impl SmartId {
+    /// A login with this ID: whether it is taken. `state` follows.
+    pub fn login(&mut self, low_id: bool) -> bool {
+        if !self.on {
+            return true;
+        }
+        if !low_id {
+            self.state = 1;
+            return true;
+        }
+        if self.state == 0 {
+            return true;
+        }
+        self.bump();
+        false
+    }
+
+    /// The server gave no ID at all (`new_id == 0`): counted as a refused
+    /// LowID, whether the check is on or not, as aMule counts it.
+    pub fn no_id(&mut self) {
+        if self.state > 0 {
+            self.bump();
+        }
+    }
+
+    fn bump(&mut self) {
+        self.state += 1;
+        if self.state > 3 {
+            self.state = 0;
+        }
+    }
+}

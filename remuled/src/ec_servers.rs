@@ -859,29 +859,52 @@ fn server_add(req: &Packet, ctx: &mut Ctx<'_>, out: &mut Vec<Effect>) -> Packet 
     let Ok(ip) = host.parse::<std::net::Ipv4Addr>() else {
         return refused();
     };
-    if !is_good_ip(ip, ctx.filter_lan) || ctx.ip_filter.is_some_and(|f| f.blocks_server(ip)) {
-        warn!("Server not added: The IP of [{host}:{port}] is filtered or invalid.");
-        return refused();
-    }
-    let addr = SocketAddrV4::new(ip, port);
-    if ctx.list.find(addr).is_some() {
-        warn!("Server not added: Server with matching IP:Port [{host}:{port}] found in list.");
-        if let Some(e) = ctx.list.find_mut(addr) {
-            e.failed = 0;
-        }
-        return refused();
-    }
     let list_name = if name.is_empty() { full.clone() } else { name };
-    info!("Server added: Server at [{host}:{port}] using the name '{list_name}'.");
-    ctx.list.entries.push(ServerInfo {
+    if add_user_server(
+        ctx.list,
+        ctx.connector,
+        SocketAddrV4::new(ip, port),
+        &list_name,
+        ctx.ip_filter,
+        ctx.filter_lan,
+    ) {
+        Packet::new(EC_OP_NOOP)
+    } else {
+        refused()
+    }
+}
+
+/// `AddServer(server, fromUser = true)` for a server by IP: refused, and
+/// told why, when its IP is unusable or filtered or it is listed already
+/// (its failures then forgotten); else listed and tried by the connector.
+pub fn add_user_server(
+    list: &mut ServerList,
+    connector: &mut Connector,
+    addr: SocketAddrV4,
+    name: &str,
+    ip_filter: Option<&AddressFilter>,
+    filter_lan: bool,
+) -> bool {
+    let (ip, port) = (*addr.ip(), addr.port());
+    if !is_good_ip(ip, filter_lan) || ip_filter.is_some_and(|f| f.blocks_server(ip)) {
+        warn!("Server not added: The IP of [{ip}:{port}] is filtered or invalid.");
+        return false;
+    }
+    if let Some(e) = list.find_mut(addr) {
+        warn!("Server not added: Server with matching IP:Port [{ip}:{port}] found in list.");
+        e.failed = 0;
+        return false;
+    }
+    info!("Server added: Server at [{ip}:{port}] using the name '{name}'.");
+    list.entries.push(ServerInfo {
         ip: Some(ip),
         port,
-        name: list_name,
+        name: name.to_owned(),
         ..Default::default()
     });
-    ctx.list.changed = true;
-    ctx.connector.add(SocketAddr::V4(addr));
-    Packet::new(EC_OP_NOOP)
+    list.changed = true;
+    connector.add(SocketAddr::V4(addr));
+    true
 }
 
 /// `EC_OP_SERVER_UPDATE_FROM_URL`: one URL, or none for `addresses.dat`'s.

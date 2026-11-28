@@ -44,6 +44,72 @@ fn unescape(s: &str) -> String {
     String::from_utf8(out.clone()).unwrap_or_else(|_| out.iter().map(|&c| char::from(c)).collect())
 }
 
+/// Any `ed2k://` link (`CED2KLink::CreateLinkFromUrl`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Link {
+    File(FileLink),
+    /// `ed2k://|server|IP|PORT|/`; a host name reads as `0.0.0.0`, as
+    /// `StringIPtoUint32` reads it.
+    Server(SocketAddrV4),
+    /// `ed2k://|serverlist|URL|/`: a server list to fetch.
+    ServerList(String),
+}
+
+/// `CED2KLink::ParseLink`: a file, server or server-list link, its kind in
+/// any case.
+pub fn parse_any(link: &str) -> Result<Link, String> {
+    let t = link.trim();
+    let kind = t
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case("ed2k://|"))
+        .and_then(|_| t[8..].split('|').next())
+        .filter(|_| t.ends_with('/'))
+        .ok_or_else(|| "Not a valid ed2k-URI".to_owned())?
+        .to_ascii_lowercase();
+    let body = &t[8 + kind.len()..];
+    match kind.as_str() {
+        "file" => parse(t).map(Link::File),
+        // ed2k://|server|([^|]+)|([0-9]+)|/
+        "server" => {
+            let bad = || "Not a valid server link.".to_owned();
+            let mut f = body.strip_prefix('|').ok_or_else(bad)?.split('|');
+            let (ip, port, end) = (
+                f.next().ok_or_else(bad)?,
+                f.next().ok_or_else(bad)?,
+                f.next(),
+            );
+            if ip.is_empty()
+                || port.is_empty()
+                || !port.bytes().all(|b| b.is_ascii_digit())
+                || !end.is_some_and(|e| e.starts_with('/'))
+            {
+                return Err(bad());
+            }
+            let port: u64 = port.parse().unwrap_or(u64::MAX);
+            if port == 0 || port > 0xFFFF {
+                return Err("Bad port number".to_owned());
+            }
+            let ip = unescape(ip)
+                .parse()
+                .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
+            Ok(Link::Server(SocketAddrV4::new(ip, port as u16)))
+        }
+        // ed2k://|serverlist|(.*)|/
+        "serverlist" => {
+            let inner = body
+                .strip_prefix('|')
+                .and_then(|b| b.rfind("|/").map(|i| &b[..i]))
+                .ok_or_else(|| "Not a valid server-list link.".to_owned())?;
+            let address = unescape(inner);
+            if address.chars().any(|c| c < ' ' || c == '\u{7f}') {
+                return Err("Control character in server-list address.".to_owned());
+            }
+            Ok(Link::ServerList(address))
+        }
+        _ => Err("Not a valid ed2k-URI".to_owned()),
+    }
+}
+
 /// Parse an `ed2k://|file|...` link.
 pub fn parse(link: &str) -> Result<FileLink, String> {
     let bad = |why: &str| format!("{link:?}: {why}");
@@ -256,5 +322,50 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    /// Server and server-list links, as `CED2KServerLink` and
+    /// `CED2KServerListLink` read them.
+    #[test]
+    fn server_and_server_list_links() {
+        let v4 = |a, b, c, d, p| SocketAddrV4::new(std::net::Ipv4Addr::new(a, b, c, d), p);
+        assert_eq!(
+            parse_any("ed2k://|server|1.2.3.4|4661|/"),
+            Ok(Link::Server(v4(1, 2, 3, 4, 4661)))
+        );
+        assert_eq!(
+            parse_any("ED2K://|Server|1.2.3.4|4661|/"),
+            Ok(Link::Server(v4(1, 2, 3, 4, 4661)))
+        );
+        // A host name: no IP (refused when added).
+        assert_eq!(
+            parse_any("ed2k://|server|example.org|4661|/"),
+            Ok(Link::Server(v4(0, 0, 0, 0, 4661)))
+        );
+        assert_eq!(
+            parse_any("ed2k://|server|1.2.3.4|0|/"),
+            Err("Bad port number".into())
+        );
+        assert_eq!(
+            parse_any("ed2k://|server|1.2.3.4|70000|/"),
+            Err("Bad port number".into())
+        );
+        assert!(parse_any("ed2k://|server|1.2.3.4|x|/").is_err());
+        assert!(parse_any("ed2k://|server||4661|/").is_err());
+        assert_eq!(
+            parse_any("ed2k://|serverlist|http://example.org/server.met|/"),
+            Ok(Link::ServerList("http://example.org/server.met".into()))
+        );
+        assert_eq!(
+            parse_any("ed2k://|serverlist|http://example.org/a%20b.met|/"),
+            Ok(Link::ServerList("http://example.org/a b.met".into()))
+        );
+        assert!(parse_any("ed2k://|serverlist|http://x/%0A|/").is_err());
+        assert!(parse_any("ed2k://|nonsense|x|/").is_err());
+        assert!(parse_any("http://example.org/").is_err());
+        assert!(matches!(
+            parse_any("ed2k://|file|a.bin|10|0123456789ABCDEF0123456789ABCDEF|/"),
+            Ok(Link::File(_))
+        ));
     }
 }

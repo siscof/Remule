@@ -266,6 +266,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         reconnect: true,
         static_only: false,
         add_servers_from_server: false,
+        new_files_paused: false,
         dead_server_retries: None,
         kad: None,
         tcp_port: free_port(),

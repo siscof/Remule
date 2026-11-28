@@ -96,6 +96,8 @@ pub struct ClientConfig {
     /// Log in again when the server connection is lost, and try the list
     /// again 30 s after every server failed (aMule's `Reconnect`).
     pub reconnect: bool,
+    /// `AddNewFilesPaused`: new downloads start paused.
+    pub new_files_paused: bool,
     /// `AddServerListFromServer`: ask the server we log into for its
     /// server list, and add the servers it names.
     pub add_servers_from_server: bool,
@@ -466,6 +468,10 @@ async fn take_download(add: Added, s: Starting<'_>) {
             origin: add.origin,
         });
     }
+    // A download added paused asks for nobody's sources.
+    if s.paused.contains(&hash) {
+        return;
+    }
     if let Some(server) = s.server {
         let _ = server.get_sources(hash, size).await;
     }
@@ -482,12 +488,22 @@ async fn take_download(add: Added, s: Starting<'_>) {
 /// `CDownloadQueue::AddLink` for an ed2k file link: a new download in the
 /// temp directory, or more sources for one already there. `None` (with the
 /// reason logged as aMule logs it) when the link is not taken.
+/// What an added link asks for (`AddED2KLink` by kind).
+enum LinkAction {
+    /// A file: a new download, or more sources for one.
+    Download(Box<Added>),
+    /// `ed2k://|server|...`: a server to list.
+    Server(SocketAddrV4),
+    /// `ed2k://|serverlist|...`: a server list to fetch.
+    ServerList(String),
+}
+
 fn add_link(
     link: &str,
     c: &ClientConfig,
     wanted: &[(Md4Hash, u64)],
     shares: Option<&Arc<Mutex<SharedFiles>>>,
-) -> Option<Added> {
+) -> Option<LinkAction> {
     // `AddLink`: a magnet with an ed2k hash is taken as its ed2k link.
     let converted;
     let link = if remule_core::link::is_magnet(link) {
@@ -515,8 +531,10 @@ fn add_link(
     if !uri.ends_with('/') {
         uri.push('/');
     }
-    let l = match remule_core::link::parse(&uri) {
-        Ok(l) => l,
+    let l = match remule_core::link::parse_any(&uri) {
+        Ok(remule_core::link::Link::File(l)) => l,
+        Ok(remule_core::link::Link::Server(a)) => return Some(LinkAction::Server(a)),
+        Ok(remule_core::link::Link::ServerList(u)) => return Some(LinkAction::ServerList(u)),
         Err(e) => {
             warn!("Invalid eD2k link! ERROR: {e}");
             return None;
@@ -538,6 +556,7 @@ fn add_link(
             sources_if_downloading: true,
         },
     )
+    .map(|a| LinkAction::Download(Box::new(a)))
 }
 
 /// A download to start, from a link or a search result.
@@ -594,6 +613,10 @@ fn new_download(
     };
     if let Some(root) = d.aich {
         f.set_aich_root(root);
+    }
+    // AddDownload(file, AddNewFilesPaused()).
+    if c.new_files_paused {
+        f.set_paused(true);
     }
     info!(
         "new download {} ({}, {})",
@@ -1351,15 +1374,41 @@ pub async fn run(
                         break;
                     }
                     Some(Control::AddLink { link, category: _, reply }) => {
-                        let added = add_link(&link, &c, &wanted, shares.as_ref());
-                        let taken = added.is_some();
-                        if let Some(add) = added {
-                            take_download(add, Starting {
-                                names: &mut names, paused: &mut paused, wanted: &mut wanted,
-                                kad_searches: &mut kad_searches, cmd: &cmd, server: server.as_ref(),
-                                kad: kad_node.as_ref().filter(|_| kad_connected.is_some()).map(|k| &k.handle),
-                            }).await;
-                        }
+                        let taken = match add_link(&link, &c, &wanted, shares.as_ref()) {
+                            Some(LinkAction::Download(add)) => {
+                                take_download(*add, Starting {
+                                    names: &mut names, paused: &mut paused, wanted: &mut wanted,
+                                    kad_searches: &mut kad_searches, cmd: &cmd, server: server.as_ref(),
+                                    kad: kad_node.as_ref().filter(|_| kad_connected.is_some()).map(|k| &k.handle),
+                                }).await;
+                                true
+                            }
+                            // AddServer(fromUser), named after its IP.
+                            Some(LinkAction::Server(a)) => crate::ec_servers::add_user_server(
+                                &mut server_list, &mut connector, a, &a.ip().to_string(),
+                                c.ip_filter.as_deref(), !c.allow_lan,
+                            ),
+                            // UpdateServerMetFromURL; the link is taken either way.
+                            Some(LinkAction::ServerList(url)) => {
+                                if server_met_busy {
+                                    info!("A server list download is already in progress.");
+                                } else if !crate::ec_servers::valid_list_url(&url) {
+                                    info!("Invalid URL");
+                                } else {
+                                    server_met_busy = true;
+                                    server_met_loaded = false;
+                                    let tx = met_tx.clone();
+                                    tokio::spawn(async move {
+                                        info!("Start downloading server list from {url}");
+                                        let body = crate::http::fetch(&url).await;
+                                        let _ = tx.send(MetFetch::Got { url, body });
+                                        let _ = tx.send(MetFetch::Done);
+                                    });
+                                }
+                                true
+                            }
+                            None => false,
+                        };
                         download_changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         let _ = reply.send(taken);
                         // The EC view shows it at once.

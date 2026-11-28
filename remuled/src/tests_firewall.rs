@@ -254,6 +254,7 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         reconnect: false,
         static_only: false,
         add_servers_from_server: false,
+        new_files_paused: false,
         dead_server_retries: None,
         kad: Some(KadSettings {
             dir: kad_dir,

@@ -179,6 +179,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         ipfilter_auto_update: None,
         share_exclude: Default::default(),
         kad_strict_aich: false,
+        safe_connect: false,
         smart_id: Default::default(),
         server_keepalive: Duration::ZERO,
         kad_reask: Duration::from_secs(30 * 60),

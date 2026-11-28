@@ -1262,6 +1262,8 @@ pub struct Switches {
     pub kad_strict_aich: bool,
     /// `/eMule/SmartIdCheck`
     pub smart_id_check: bool,
+    /// `/eMule/SafeServerConnect`
+    pub safe_connect: bool,
     /// `/eMule/ExcludeSharePatterns` and `ExcludeSharePatternsUseRegex`
     pub share_exclude: remule_core::share_exclude::ShareExclude,
     /// `/eMule/UAPPref`
@@ -1612,6 +1614,7 @@ impl PrefStore {
             share_hidden: self.int(EC_TAG_DIRECTORIES_SHARE_HIDDEN) != 0,
             kad_strict_aich: self.int(EC_TAG_KADEMLIA_STRICT_AICH_PUBLISHERS) != 0,
             smart_id_check: self.int(EC_TAG_SERVERS_SMART_ID_CHECK) != 0,
+            safe_connect: self.int(EC_TAG_SERVERS_SAFE_SERVER_CONNECT) != 0,
             share_exclude: remule_core::share_exclude::ShareExclude::new(
                 &self.text(EC_TAG_DIRECTORIES_EXCLUDE_PATTERNS),
                 self.int(EC_TAG_DIRECTORIES_EXCLUDE_REGEX) != 0,

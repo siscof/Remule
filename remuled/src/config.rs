@@ -583,6 +583,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         server_keepalive: Duration::from_secs(
             60 * conf_int(&conf, "/eMule/ServerKeepAliveTimeout").map_or(0, |m| m.max(0) as u64),
         ),
+        safe_connect: conf_int(&conf, "/eMule/SafeServerConnect").is_some_and(|v| v != 0),
         smart_id: crate::server_conn::SmartId {
             on: conf_int(&conf, "/eMule/SmartIdCheck").is_none_or(|v| v != 0),
             state: conf_int(&conf, "/eMule/SmartIdState").map_or(0, |v| v.clamp(0, 3) as u8),

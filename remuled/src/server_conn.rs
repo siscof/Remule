@@ -2,11 +2,17 @@
 //! Which eD2k server to log into next, and when (`CServerConnect`), without
 //! IO: the client loop makes the attempts and reports how they went.
 //!
-//! As aMule with "safe connect" on: one attempt at a time, the servers in
-//! list order (high priority first). When obfuscation is asked for, a pass
-//! over every server obfuscated, then one in plain (aMule's "Making another
-//! pass without obfuscation"). Each attempt gets [`ATTEMPT_TIMEOUT`]. When
-//! every server has failed, a new sweep [`RETRY_AFTER`] later. A connection
+//! The servers in list order (high priority first), two attempts at a
+//! time as aMule makes them (`max_simcons`), or one with `SafeServerConnect`:
+//! a sweep starts one, and [`Connector::more`], asked once a second as
+//! aMule's core timer asks `TryAnotherConnectionrequest`, the next while
+//! there is room. The first to log in wins; the others are dropped.
+//!
+//! When obfuscation is asked for, a pass over every server obfuscated,
+//! then one in plain (aMule's "Making another pass without obfuscation"),
+//! once every attempt of the first has ended. Each attempt gets
+//! [`ATTEMPT_TIMEOUT`]. When every server has failed, a new sweep
+//! [`RETRY_AFTER`] later. A connection
 //! that was up and is lost starts a new sweep at once. With `Reconnect` off,
 //! neither happens.
 //!
@@ -16,8 +22,6 @@
 //!
 //! With `AutoConnectStaticOnly`, a sweep tries the static servers only,
 //! and none starts when there are none.
-//!
-//! Not ported: two attempts at a time.
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -45,10 +49,11 @@ pub enum Next {
     Idle,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum State {
     Idle,
-    Connecting(Attempt),
+    /// The attempts in progress, oldest first; never empty.
+    Connecting(Vec<Attempt>),
     Connected(Attempt),
     Waiting(Instant),
 }
@@ -69,6 +74,9 @@ pub struct Connector {
     /// The static servers, and whether only they are tried.
     statics: std::collections::HashSet<SocketAddr>,
     static_only: bool,
+    /// `max_simcons`: attempts at once in a sweep (1 with
+    /// `SafeServerConnect`, else 2).
+    at_once: usize,
 }
 
 impl Connector {
@@ -85,7 +93,13 @@ impl Connector {
             single: false,
             statics: Default::default(),
             static_only: false,
+            at_once: 1,
         }
+    }
+
+    /// `SafeServerConnect`: one attempt at a time when on, two when off.
+    pub fn set_safe_connect(&mut self, on: bool) {
+        self.at_once = if on { 1 } else { 2 };
     }
 
     /// `Reconnect`: whether a lost connection is followed by another
@@ -160,6 +174,8 @@ impl Connector {
         self.single = false;
         self.pos = 0;
         self.obfuscated_pass = self.obfuscate;
+        // `StopConnectionTry`: what an earlier sweep left under way is over.
+        self.state = State::Idle;
         // "No valid servers to which to connect found in server list"
         if !self.servers.iter().any(|a| self.may_try(a)) {
             self.state = State::Idle;
@@ -168,18 +184,43 @@ impl Connector {
         self.try_next(now)
     }
 
-    /// `TryAnotherConnectionrequest`.
-    fn try_next(&mut self, now: Instant) -> Next {
+    /// The next server of this pass, if any, moving on past it.
+    fn take_next(&mut self) -> Option<Attempt> {
         while self.servers.get(self.pos).is_some_and(|a| !self.may_try(a)) {
             self.pos += 1;
         }
-        if let Some(&addr) = self.servers.get(self.pos) {
-            self.pos += 1;
-            let a = Attempt {
-                addr,
-                obfuscated: self.obfuscated_pass,
-            };
-            self.state = State::Connecting(a);
+        let addr = *self.servers.get(self.pos)?;
+        self.pos += 1;
+        Some(Attempt {
+            addr,
+            obfuscated: self.obfuscated_pass,
+        })
+    }
+
+    fn push_attempt(&mut self, a: Attempt) {
+        match &mut self.state {
+            State::Connecting(list) => list.push(a),
+            _ => self.state = State::Connecting(vec![a]),
+        }
+    }
+
+    /// `TryAnotherConnectionrequest` while attempts are under way: another
+    /// server of this pass when there is room for one. The next pass, or
+    /// the wait, comes only once every attempt has ended.
+    pub fn more(&mut self) -> Option<Attempt> {
+        match &self.state {
+            State::Connecting(list) if !self.single && list.len() < self.at_once => {}
+            _ => return None,
+        }
+        let a = self.take_next()?;
+        self.push_attempt(a);
+        Some(a)
+    }
+
+    /// `TryAnotherConnectionrequest` with no attempt under way.
+    fn try_next(&mut self, now: Instant) -> Next {
+        if let Some(a) = self.take_next() {
+            self.push_attempt(a);
             return Next::Connect(a);
         }
         if self.obfuscated_pass {
@@ -200,27 +241,43 @@ impl Connector {
         }
     }
 
-    /// The attempt in progress failed or took longer than
-    /// [`ATTEMPT_TIMEOUT`]: the next server.
+    /// The oldest attempt in progress failed: see [`Connector::failed_one`].
     pub fn failed(&mut self, now: Instant) -> Next {
-        match self.state {
-            // One server picked: plain after obfuscated, then nothing.
-            State::Connecting(a) if self.single => {
-                if a.obfuscated {
-                    let a = Attempt {
-                        obfuscated: false,
-                        ..a
-                    };
-                    self.state = State::Connecting(a);
-                    Next::Connect(a)
-                } else {
-                    self.stop();
-                    Next::Idle
-                }
-            }
-            State::Connecting(_) => self.try_next(now),
-            _ => Next::Idle,
+        match self.connecting() {
+            Some(a) => self.failed_one(a, now),
+            None => Next::Idle,
         }
+    }
+
+    /// This attempt failed or took longer than [`ATTEMPT_TIMEOUT`]: the
+    /// next server, or [`Next::Idle`] to wait for the others under way.
+    pub fn failed_one(&mut self, a: Attempt, now: Instant) -> Next {
+        let State::Connecting(list) = &mut self.state else {
+            return Next::Idle;
+        };
+        let Some(i) = list.iter().position(|x| *x == a) else {
+            return Next::Idle;
+        };
+        list.remove(i);
+        let others = !list.is_empty();
+        if self.single {
+            // One server picked: plain after obfuscated, then nothing.
+            if a.obfuscated {
+                let a = Attempt {
+                    obfuscated: false,
+                    ..a
+                };
+                self.state = State::Connecting(vec![a]);
+                return Next::Connect(a);
+            }
+            self.stop();
+            return Next::Idle;
+        }
+        if others {
+            return self.more().map_or(Next::Idle, Next::Connect);
+        }
+        self.state = State::Idle;
+        self.try_next(now)
     }
 
     /// `ConnectToServer`: this server alone, obfuscated first when asked.
@@ -230,7 +287,7 @@ impl Connector {
             addr,
             obfuscated: self.obfuscate,
         };
-        self.state = State::Connecting(a);
+        self.state = State::Connecting(vec![a]);
         Next::Connect(a)
     }
 
@@ -254,9 +311,17 @@ impl Connector {
         }
     }
 
-    /// The attempt in progress logged in.
+    /// The oldest attempt in progress logged in.
     pub fn logged_in(&mut self) {
-        if let State::Connecting(a) = self.state {
+        if let Some(a) = self.connecting() {
+            self.logged_in_as(a);
+        }
+    }
+
+    /// This attempt logged in (`ConnectionEstablished`); the others are
+    /// over (`StopConnectionTry`).
+    pub fn logged_in_as(&mut self, a: Attempt) {
+        if matches!(&self.state, State::Connecting(list) if list.contains(&a)) {
             self.state = State::Connected(a);
             self.single = false;
         }
@@ -292,11 +357,16 @@ impl Connector {
         }
     }
 
-    /// The attempt in progress.
+    /// The oldest attempt in progress.
     pub fn connecting(&self) -> Option<Attempt> {
-        match self.state {
-            State::Connecting(a) => Some(a),
-            _ => None,
+        self.attempts().first().copied()
+    }
+
+    /// Every attempt in progress, oldest first.
+    pub fn attempts(&self) -> &[Attempt] {
+        match &self.state {
+            State::Connecting(list) => list,
+            _ => &[],
         }
     }
 }

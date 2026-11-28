@@ -313,6 +313,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         ipfilter_auto_update: None,
         share_exclude: Default::default(),
         kad_strict_aich: false,
+        safe_connect: false,
         smart_id: Default::default(),
         server_keepalive: Duration::ZERO,
         kad_reask: Duration::from_secs(30 * 60),
@@ -1076,6 +1077,69 @@ async fn a_lowid_after_a_highid_is_refused_once_more() {
     assert_eq!(got, [(refused, 0x01), (1 - refused, 0x01), (1 - refused, 0x15)]);
     let conf = std::fs::read_to_string(amule.join("amule.conf")).unwrap();
     assert!(conf.contains("SmartIdState=0"), "{conf}");
+
+    stop_tx.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
+}
+
+/// `SafeServerConnect` off (aMule's default): while the first server sits
+/// on the login, a second attempt starts within a second or so and logs
+/// in, long before the first attempt would time out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_server_is_tried_while_the_first_is_silent() {
+    let d = TempDir::new("two-at-once");
+    let amule = d.0.join("amule");
+    std::fs::create_dir_all(amule.join("Incoming")).unwrap();
+    std::fs::write(amule.join("Incoming").join("shared.bin"), vec![7u8; 5000]).unwrap();
+    let a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (port_a, port_b) = (a.local_addr().unwrap().port(), b.local_addr().unwrap().port());
+    std::fs::write(
+        amule.join("amule.conf"),
+        format!(
+            "[eMule]\nNick=daemon\nPort={}\nConnectToKad=0\nConnectToED2K=1\n",
+            free_port()
+        ),
+    )
+    .unwrap();
+    let met = ServerMet {
+        version: 0x0E,
+        servers: vec![
+            server([127, 0, 0, 1], port_a, None),
+            server([127, 0, 0, 1], port_b, None),
+        ],
+        legacy_counts: false,
+    };
+    std::fs::write(amule.join("server.met"), met.write()).unwrap();
+    let loaded = config::load(&amule).unwrap();
+    assert!(!loaded.client.safe_connect);
+    // The server tried first stays silent; the other answers.
+    let (silent, answering) = if loaded.client.servers[0].port() == port_a {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = silent.accept().await {
+            held.push(s);
+        }
+    });
+    let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(lowid_server(answering, 1, seen_tx));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let daemon = tokio::spawn(client::run(loaded.client, Vec::new(), Vec::new(), async {
+        let _ = stop_rx.await;
+    }));
+
+    // Logged in and offering, well inside the first attempt's 25 s.
+    let started = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while seen.recv().await.unwrap() != (1, 0x15) {}
+    })
+    .await
+    .expect("no login to the second server");
+    assert!(started.elapsed() < Duration::from_secs(10));
 
     stop_tx.send(()).unwrap();
     daemon.await.unwrap().unwrap();

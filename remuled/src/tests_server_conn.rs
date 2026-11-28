@@ -206,3 +206,58 @@ fn smart_id_refuses_lowids_after_a_highid() {
     off.no_id();
     assert_eq!(off.state, 3);
 }
+
+/// `SafeServerConnect` off (aMule's default): a second attempt joins the
+/// first when asked ([`Connector::more`], once a second); a failure makes
+/// room for the next server; the next pass, or the wait, comes only once
+/// every attempt has ended.
+#[test]
+fn two_attempts_at_a_time_without_safe_connect() {
+    let t = Instant::now();
+    let mut c = Connector::new(vec![addr(1), addr(2), addr(3)], true, true);
+    c.set_safe_connect(false);
+    let a = |n, obfuscated| Attempt {
+        addr: addr(n),
+        obfuscated,
+    };
+    assert_eq!(c.start(t), connect(1, true));
+    assert_eq!(c.more(), Some(a(2, true)));
+    assert_eq!(c.more(), None, "two at most");
+    assert_eq!(c.attempts(), [a(1, true), a(2, true)]);
+    // The newer fails first: the third server takes its place.
+    assert_eq!(c.failed_one(a(2, true), t), connect(3, true));
+    assert_eq!(c.attempts(), [a(1, true), a(3, true)]);
+    // No server left in this pass: wait for the one still under way.
+    assert_eq!(c.failed_one(a(1, true), t), Next::Idle);
+    assert_eq!(c.more(), None);
+    // The last one ends: the plain pass.
+    assert_eq!(c.failed_one(a(3, true), t), connect(1, false));
+    assert_eq!(c.more(), Some(a(2, false)));
+    // One logs in: the other is over.
+    c.logged_in_as(a(2, false));
+    assert_eq!(c.connected(), Some(a(2, false)));
+    assert!(c.attempts().is_empty());
+    assert_eq!(c.more(), None);
+    // A result for an attempt no longer under way changes nothing.
+    assert_eq!(c.failed_one(a(1, false), t), Next::Idle);
+    assert_eq!(c.connected(), Some(a(2, false)));
+}
+
+/// `SafeServerConnect` on, and a server the user picked: one at a time.
+#[test]
+fn one_attempt_at_a_time_with_safe_connect_or_one_server() {
+    let t = Instant::now();
+    let mut c = Connector::new(vec![addr(1), addr(2)], false, true);
+    c.set_safe_connect(true);
+    assert_eq!(c.start(t), connect(1, false));
+    assert_eq!(c.more(), None);
+    c.set_safe_connect(false);
+    assert!(c.more().is_some(), "followed at once");
+    let mut c = Connector::new(vec![addr(1), addr(2)], false, true);
+    c.set_safe_connect(false);
+    assert_eq!(c.connect_to(addr(2)), connect(2, false));
+    assert_eq!(c.more(), None, "one server picked");
+    // A new sweep drops what an earlier one left under way.
+    assert_eq!(c.start(t), connect(1, false));
+    assert_eq!(c.attempts().len(), 1);
+}

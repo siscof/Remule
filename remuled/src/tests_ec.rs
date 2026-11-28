@@ -470,6 +470,8 @@ fn download(ecid: u32, hash: u8, status: u8) -> Download {
         requested: Vec::new(),
         part_frequency: Vec::new(),
         source_names: Vec::new(),
+        a4af: 0,
+        a4af_auto: false,
     }
 }
 
@@ -565,6 +567,8 @@ fn download_ids_and_speeds_last_while_the_download_does() {
         requested: Vec::new(),
         part_frequency: Vec::new(),
         source_names: Vec::new(),
+        a4af: 0,
+        a4af_auto: false,
     };
     let mut ids = DownloadIds::default();
     let temp = std::path::Path::new("T");
@@ -626,6 +630,39 @@ async fn partfile_commands_check_their_targets() {
     let (r, _, seen) = ask(cmd(EC_OP_PARTFILE_RESUME, vec![h(1), h(2)]), &s, false).await;
     assert_eq!(r.opcode, EC_OP_NOOP);
     assert_eq!(seen.len(), 2);
+    // The A4AF commands: swap here, swap away, flip auto, set auto.
+    let one = "01".repeat(16);
+    for (op, tags, want) in [
+        (
+            EC_OP_PARTFILE_SWAP_A4AF_THIS,
+            vec![h(1)],
+            format!("SwapA4afHere {one}"),
+        ),
+        (
+            EC_OP_PARTFILE_SWAP_A4AF_OTHERS,
+            vec![h(1)],
+            format!("SwapA4afOthers {one}"),
+        ),
+        (
+            EC_OP_PARTFILE_SWAP_A4AF_THIS_AUTO,
+            vec![h(1)],
+            format!("A4afAuto(None) {one}"),
+        ),
+        (
+            EC_OP_PARTFILE_SET_A4AF_AUTO,
+            vec![h(1).with(Tag::int(EC_TAG_PARTFILE_A4AFAUTO, 1))],
+            format!("A4afAuto(Some(true)) {one}"),
+        ),
+        (
+            EC_OP_PARTFILE_SET_A4AF_AUTO,
+            vec![h(1).with(Tag::int(EC_TAG_PARTFILE_A4AFAUTO, 0))],
+            format!("A4afAuto(Some(false)) {one}"),
+        ),
+    ] {
+        let (r, _, seen) = ask(cmd(op, tags), &s, false).await;
+        assert_eq!(r.opcode, EC_OP_NOOP);
+        assert_eq!(seen, [want]);
+    }
     // Not a hash, or an unknown one: stop there.
     let (r, _, seen) = ask(
         cmd(EC_OP_PARTFILE_STOP, vec![Tag::int(EC_TAG_PARTFILE, 1)]),

@@ -406,6 +406,9 @@ struct FileEntry {
     /// `m_stopped`: no sources are kept or taken. A file loaded paused is
     /// stopped, as aMule loads it.
     stopped: bool,
+    /// `m_is_A4AF_auto`, and when it last pulled sources over.
+    a4af_auto: bool,
+    last_a4af_check: Option<Instant>,
 }
 
 /// One file's progress.
@@ -449,6 +452,10 @@ pub struct FileProgress {
     pub part_frequency: Vec<u16>,
     /// What its sources call it, and how many of them do, by name.
     pub source_names: Vec<(String, u32)>,
+    /// Its sources whose peer is being asked for another file (A4AF).
+    pub a4af: usize,
+    /// `IsA4AFAuto`.
+    pub a4af_auto: bool,
 }
 
 /// Download statistics.
@@ -472,7 +479,14 @@ pub struct DownloadQueue {
     last_flush: Option<Instant>,
     rng: u64,
     received: u64,
+    /// The file each peer was last asked for (`m_reqfile`): its sources of
+    /// other files are "asked for another file" (A4AF).
+    asked_file: HashMap<SocketAddrV4, Md4Hash>,
 }
+
+/// How often a file with A4AF auto pulls its A4AF sources over (eMule
+/// 0.30c's 15 minutes, `m_LastNoNeededCheck`).
+pub const A4AF_AUTO_EVERY: Duration = Duration::from_secs(900);
 
 /// `IsGoodIP`: no zero, broadcast or multicast address; with `filter_lan`,
 /// no private or loopback one either.
@@ -496,6 +510,7 @@ impl DownloadQueue {
             last_flush: None,
             rng: seed,
             received: 0,
+            asked_file: HashMap::new(),
         }
     }
 
@@ -558,11 +573,193 @@ impl DownloadQueue {
                 last_sources_asked: None,
                 done: false,
                 stopped: false,
+                a4af_auto: false,
+                last_a4af_check: None,
             },
         );
         let e = self.files.get_mut(&hash).unwrap();
         e.stopped = e.file.is_paused();
         true
+    }
+
+    /// A source of a file its peer is not being asked for (A4AF).
+    fn is_a4af(&self, s: &Source) -> bool {
+        self.asked_file
+            .get(&s.endpoint.addr)
+            .is_some_and(|f| *f != s.file)
+    }
+
+    /// Whether the peer at `addr` is sending us data now (`DS_DOWNLOADING`).
+    fn peer_downloading(&self, addr: SocketAddrV4) -> bool {
+        self.conns.values().any(|c| {
+            c.source
+                .and_then(|id| self.sources.get(&id))
+                .is_some_and(|s| s.endpoint.addr == addr)
+                && c.session
+                    .as_ref()
+                    .is_some_and(|x| x.state() == State::Downloading)
+        })
+    }
+
+    /// Whether a file takes sources swapped to it (`PS_READY`, `PS_EMPTY`).
+    fn takes_swaps(&self, file: &Md4Hash) -> bool {
+        self.files
+            .get(file)
+            .is_some_and(|e| !e.done && !e.stopped && !e.file.is_paused())
+    }
+
+    /// `SwapToAnotherFile`: the peer at `addr` is to be asked for `to` from
+    /// now on, when its time comes (the source of `to` takes the peer's
+    /// last ask, so the peer is not asked sooner); not while it is sending
+    /// us data. Whether it was swapped.
+    fn swap(&mut self, addr: SocketAddrV4, to: Md4Hash, now: Instant) -> bool {
+        if self.peer_downloading(addr) || !self.takes_swaps(&to) {
+            return false;
+        }
+        let peer: Vec<u64> = self
+            .sources
+            .iter()
+            .filter(|(_, s)| s.endpoint.addr == addr)
+            .map(|(&id, _)| id)
+            .collect();
+        let Some(&target) = peer.iter().find(|id| self.sources[id].file == to) else {
+            return false;
+        };
+        let last = peer
+            .iter()
+            .filter_map(|id| self.sources[id].last_asked)
+            .max();
+        for id in &peer {
+            let s = self.sources.get_mut(id).unwrap();
+            if *id == target {
+                s.last_asked = last;
+            } else if s.conn.is_none() {
+                s.last_asked = Some(now);
+            }
+        }
+        self.asked_file.insert(addr, to);
+        true
+    }
+
+    /// `PartFile_Swap_A4AF`: the file's A4AF sources swapped to it. False
+    /// if the file is not here.
+    pub fn swap_a4af_to(&mut self, file: &Md4Hash, now: Instant) -> bool {
+        if !self.files.contains_key(file) {
+            return false;
+        }
+        if self.takes_swaps(file) {
+            let peers: Vec<SocketAddrV4> = self
+                .sources
+                .values()
+                .filter(|s| s.file == *file && self.is_a4af(s))
+                .map(|s| s.endpoint.addr)
+                .collect();
+            for a in peers {
+                self.swap(a, *file, now);
+            }
+        }
+        true
+    }
+
+    /// `PartFile_Swap_A4AF_Others`: the file's sources swapped to the best
+    /// other file their peer has (the highest priority, one with parts we
+    /// need first). False if the file is not here.
+    pub fn swap_a4af_others(&mut self, file: &Md4Hash, now: Instant) -> bool {
+        if !self.files.contains_key(file) {
+            return false;
+        }
+        if !self.takes_swaps(file) {
+            return true;
+        }
+        let peers: Vec<SocketAddrV4> = self
+            .sources
+            .values()
+            .filter(|s| s.file == *file && !self.is_a4af(s))
+            .map(|s| s.endpoint.addr)
+            .collect();
+        for a in peers {
+            let best = self
+                .sources
+                .values()
+                .filter(|s| s.endpoint.addr == a && s.file != *file && self.takes_swaps(&s.file))
+                .map(|s| {
+                    let prio = self.files[&s.file].file.info().down_priority as i32;
+                    let needed = if s.state == SourceState::NoNeededParts {
+                        0
+                    } else {
+                        10
+                    };
+                    (prio + needed, s.file)
+                })
+                .max_by_key(|(p, _)| *p);
+            if let Some((_, to)) = best {
+                self.swap(a, to, now);
+            }
+        }
+        true
+    }
+
+    /// `SetA4AFAuto`. False if the file is not here.
+    pub fn set_a4af_auto(&mut self, file: &Md4Hash, on: bool) -> bool {
+        match self.files.get_mut(file) {
+            Some(e) => {
+                e.a4af_auto = on;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `IsA4AFAuto`.
+    pub fn a4af_auto(&self, file: &Md4Hash) -> Option<bool> {
+        self.files.get(file).map(|e| e.a4af_auto)
+    }
+
+    /// Files with A4AF auto pull over, every [`A4AF_AUTO_EVERY`], their A4AF
+    /// sources whose peer is asked for a file without it, or one it has
+    /// nothing we need of (eMule 0.30c, in `CPartFile::Process`).
+    fn a4af_auto_swaps(&mut self, now: Instant) {
+        // A peer whose asked-for file has no source of it any more asks
+        // for nothing in particular.
+        let have: std::collections::HashSet<(SocketAddrV4, Md4Hash)> = self
+            .sources
+            .values()
+            .map(|s| (s.endpoint.addr, s.file))
+            .collect();
+        self.asked_file.retain(|a, f| have.contains(&(*a, *f)));
+        let due: Vec<Md4Hash> = self
+            .files
+            .iter_mut()
+            .filter(|(_, e)| e.a4af_auto)
+            .filter(|(_, e)| {
+                e.last_a4af_check
+                    .is_none_or(|t| now.saturating_duration_since(t) >= A4AF_AUTO_EVERY)
+            })
+            .map(|(h, e)| {
+                e.last_a4af_check = Some(now);
+                *h
+            })
+            .collect();
+        for file in due {
+            let peers: Vec<SocketAddrV4> = self
+                .sources
+                .values()
+                .filter(|s| s.file == file && self.is_a4af(s))
+                .filter(|s| {
+                    let current = self.asked_file[&s.endpoint.addr];
+                    let theirs = self
+                        .sources
+                        .values()
+                        .find(|o| o.endpoint.addr == s.endpoint.addr && o.file == current);
+                    !self.files.get(&current).is_some_and(|e| e.a4af_auto)
+                        || theirs.is_some_and(|o| o.state == SourceState::NoNeededParts)
+                })
+                .map(|s| s.endpoint.addr)
+                .collect();
+            for a in peers {
+                self.swap(a, file, now);
+            }
+        }
     }
 
     /// `PauseFile`: nothing more is asked for the file, its connections
@@ -783,6 +980,12 @@ impl DownloadQueue {
                         }
                         names.into_iter().collect()
                     },
+                    a4af: self
+                        .sources
+                        .values()
+                        .filter(|s| s.file == hash && self.is_a4af(s))
+                        .count(),
+                    a4af_auto: e.a4af_auto,
                 }
             })
             .collect();
@@ -1077,9 +1280,12 @@ impl DownloadQueue {
 
         self.udp_reasks(now, &mut out);
 
+        self.a4af_auto_swaps(now);
         // Connect to the sources that are due, the longest waiting first.
         let room = self.config.max_connections.saturating_sub(self.conns.len());
-        let mut due: Vec<(Option<Instant>, u64)> = self
+        // Equally due, a peer's source of the file it is to be asked for
+        // goes first (a swap's choice).
+        let mut due: Vec<(Option<Instant>, bool, u64)> = self
             .sources
             .iter()
             .filter(|(_, s)| {
@@ -1088,7 +1294,13 @@ impl DownloadQueue {
                     .is_some_and(|e| !e.done && !e.file.is_stopped())
                     && self.due(s, now)
             })
-            .map(|(&id, s)| (s.last_asked, id))
+            .map(|(&id, s)| {
+                let other = self
+                    .asked_file
+                    .get(&s.endpoint.addr)
+                    .is_some_and(|f| *f != s.file);
+                (s.last_asked, other, id)
+            })
             .collect();
         due.sort();
         // One connection per peer, as aMule has one client object per peer
@@ -1102,7 +1314,7 @@ impl DownloadQueue {
             .map(|s| s.endpoint.addr)
             .collect();
         let mut started = 0;
-        for (_, id) in due {
+        for (_, _, id) in due {
             if started == room.min(self.config.max_new_per_tick) {
                 break;
             }
@@ -1174,6 +1386,7 @@ impl DownloadQueue {
             let conn = self.id();
             let s = self.sources.get_mut(&id).unwrap();
             s.conn = Some(conn);
+            self.asked_file.insert(s.endpoint.addr, s.file);
             s.state = SourceState::Connecting;
             s.last_asked = Some(now);
             s.udp_pending = false;
@@ -1373,6 +1586,7 @@ impl DownloadQueue {
             .then(|| s.queued_parts.clone())
             .flatten();
         s.conn = Some(conn);
+        self.asked_file.insert(s.endpoint.addr, s.file);
         s.state = SourceState::Connected;
         s.last_asked = Some(now);
         s.callback_unanswered = false;

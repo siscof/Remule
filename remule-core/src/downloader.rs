@@ -132,6 +132,12 @@ pub enum FileOp {
     Priority { prio: u32, auto: bool },
     /// `SetCategory`.
     Category(u32),
+    /// `PartFile_Swap_A4AF`: its A4AF sources swapped to it.
+    SwapA4afHere,
+    /// `PartFile_Swap_A4AF_Others`: its sources swapped to other files.
+    SwapA4afOthers,
+    /// `SetA4AFAuto`, or flipped (`PartFile_Swap_A4AF_Auto`) with `None`.
+    A4afAuto(Option<bool>),
 }
 
 /// Settings for [`run`].
@@ -583,6 +589,12 @@ pub async fn run_with(
                                 found(queue.set_file(&file, |f| f.set_down_priority(prio, auto)))
                             }
                             FileOp::Category(c) => found(queue.set_file(&file, |f| f.set_category(c))),
+                            FileOp::SwapA4afHere => found(queue.swap_a4af_to(&file, now)),
+                            FileOp::SwapA4afOthers => found(queue.swap_a4af_others(&file, now)),
+                            FileOp::A4afAuto(on) => {
+                                let on = on.unwrap_or_else(|| !queue.a4af_auto(&file).unwrap_or(false));
+                                found(queue.set_a4af_auto(&file, on))
+                            }
                             FileOp::Delete => match queue.remove(&file, now, &mut out) {
                                 Some(f) => f.delete().map_err(|e| e.to_string()),
                                 None => missing(),

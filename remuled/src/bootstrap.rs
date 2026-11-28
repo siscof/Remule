@@ -38,6 +38,34 @@ pub struct Plan {
     pub nodes_dat: Option<String>,
 }
 
+/// `LoadServerMet` on the local `server.met`: one left packed (a zip, gzip
+/// or tar) is replaced by the list it holds, as `UnpackArchive` replaces
+/// it; one that unpacks to no list is left as it is, with a note.
+pub fn unpack_local_server_met(dir: &Path, notes: &mut Vec<String>) {
+    use ed2k_formats::archive::{guess, unpack, FileType};
+    let path = dir.join("server.met");
+    let Ok(bytes) = std::fs::read(&path) else {
+        return;
+    };
+    if !matches!(
+        guess(&bytes),
+        FileType::Zip | FileType::GZip | FileType::Tar
+    ) {
+        return;
+    }
+    match unpack(&bytes, &["server.met"]) {
+        Some((plain, FileType::Met)) => {
+            if let Err(e) = std::fs::write(&path, plain) {
+                notes.push(format!("{}: {e}", path.display()));
+            }
+        }
+        _ => notes.push(format!(
+            "Failed to load server.met file '{}', unknown format encountered.",
+            path.display()
+        )),
+    }
+}
+
 /// The server list URLs of `addresses.dat`, making the file when missing
 /// (with the legacy `Ed2kServersUrl` if valid, else aMule's default).
 pub fn server_list_urls(dir: &Path, conf: &ConfFile, notes: &mut Vec<String>) -> Vec<String> {
@@ -65,6 +93,7 @@ pub fn server_list_urls(dir: &Path, conf: &ConfFile, notes: &mut Vec<String>) ->
 
 /// What `amuled` would fetch for this directory.
 pub fn plan(dir: &Path, conf: &ConfFile, notes: &mut Vec<String>) -> Plan {
+    unpack_local_server_met(dir, notes);
     let int = |k: &str| conf.get(k).and_then(parse_long);
     let flag = |k: &str, default: bool| int(k).map_or(default, |v| v != 0);
     let mut p = Plan::default();

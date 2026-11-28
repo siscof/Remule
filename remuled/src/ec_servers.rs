@@ -403,11 +403,17 @@ impl ServerList {
             .find(|s| s.ip == Some(*a.ip()) && s.port == a.port())
     }
 
-    /// `SaveServerMet`, when servers were added or removed.
+    /// `SaveServerMet`, when servers were added or removed or what is
+    /// known of them changed.
     pub fn save_if_changed(&mut self, dir: &Path) {
-        if !self.changed {
-            return;
+        if self.changed {
+            self.save(dir);
         }
+    }
+
+    /// `SaveServerMet`: the list written, changed or not (`~CServerList`
+    /// does so at every shutdown).
+    pub fn save(&mut self, dir: &Path) {
         let met = ServerMet {
             version: VERSION,
             servers: self.entries.iter().map(ServerInfo::to_record).collect(),

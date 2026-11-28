@@ -199,6 +199,7 @@ fn busy() -> Status {
         upload_queue: 0,
         banned: 0,
         downloads: Vec::new(),
+        uploads: Vec::new(),
         applied: 0,
         temp_free: Some(5_000_000_000),
         incoming_free: None,
@@ -1060,4 +1061,72 @@ async fn the_log_is_read_as_amules_is() {
     let (r, _) = ec::answer(&stats(), &s, false, &tx, &mut cv).await;
     let lines = r.tag(EC_TAG_STATS_LOGGER_MESSAGE).unwrap();
     assert!(lines.children[0].as_str().ends_with("Log has been reset\n"));
+}
+
+/// `EC_OP_GET_ULOAD_QUEUE` (amulecmd's `show ul`): each peer with an
+/// upload slot as `CEC_UpDownClient_Tag`, its ECID the tag's value, with
+/// what amulecmd prints (name, file name, transferred, speed); the file
+/// left out at the update detail level; only the ECIDs asked for, when
+/// some are.
+#[tokio::test]
+async fn the_upload_slots_are_told_as_client_tags() {
+    let up = |ecid: u32, name: &str| ec::Upload {
+        ecid,
+        user_hash: Md4Hash([ecid as u8; 16]),
+        name: name.into(),
+        id_hybrid: 0x0A00_0001,
+        soft: 3,
+        soft_version: "v2.3.3".into(),
+        ip: [10, 0, 0, 1],
+        port: 4662,
+        speed: 2048,
+        session_up: 100_000,
+        uploaded_total: 1_000_000,
+        connected: true,
+        ext_protocol: true,
+        file_ecid: 77,
+        file_name: "film.mkv".into(),
+        ..Default::default()
+    };
+    let s = Status {
+        uploads: vec![up(5, "peer five"), up(6, "peer six")],
+        ..Default::default()
+    };
+    let (r, ..) = ask(Packet::new(EC_OP_GET_ULOAD_QUEUE), &s, false).await;
+    assert_eq!((r.opcode, r.tags.len()), (EC_OP_ULOAD_QUEUE, 2));
+    let t = &r.tags[0];
+    assert_eq!((t.name, t.as_int()), (EC_TAG_CLIENT, 5));
+    assert_eq!(t.child_str(EC_TAG_CLIENT_NAME), "peer five");
+    assert_eq!(t.child_str(EC_TAG_PARTFILE_NAME), "film.mkv");
+    assert_eq!(t.child_int(EC_TAG_CLIENT_UPLOAD_FILE), 77);
+    assert_eq!(t.child_int(EC_TAG_CLIENT_UP_SPEED), 2048);
+    assert_eq!(t.child_int(EC_TAG_CLIENT_UPLOAD_SESSION), 100_000);
+    assert_eq!(t.child_int(EC_TAG_CLIENT_UPLOAD_TOTAL), 1_000_000);
+    assert_eq!(t.child_int(EC_TAG_CLIENT_SOFTWARE), 3);
+    assert_eq!(t.child_str(EC_TAG_CLIENT_SOFT_VER_STR), "v2.3.3");
+    assert_eq!(
+        t.child_int(EC_TAG_CLIENT_USER_IP),
+        u64::from(u32::from_le_bytes([10, 0, 0, 1]))
+    );
+    assert_eq!(t.child_int(EC_TAG_CLIENT_UPLOAD_STATE), 0);
+    assert_eq!(t.child_int(EC_TAG_CLIENT_CONNECTED), 1);
+    // What amulecmd needs to print a line.
+    assert!(t.has(EC_TAG_PARTFILE_SIZE_XFER));
+    // Update detail: no file.
+    let (r, ..) = ask(
+        Packet::new(EC_OP_GET_ULOAD_QUEUE).with_detail(EC_DETAIL_UPDATE),
+        &s,
+        false,
+    )
+    .await;
+    assert!(!r.tags[0].has(EC_TAG_PARTFILE_NAME));
+    // Only those asked for.
+    let (r, ..) = ask(
+        Packet::new(EC_OP_GET_ULOAD_QUEUE).with(Tag::int(EC_TAG_CLIENT, 6)),
+        &s,
+        false,
+    )
+    .await;
+    assert_eq!(r.tags.len(), 1);
+    assert_eq!(r.tags[0].child_str(EC_TAG_CLIENT_NAME), "peer six");
 }

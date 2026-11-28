@@ -113,6 +113,8 @@ pub struct Status {
     pub banned: u32,
     /// The download queue, in the client's order.
     pub downloads: Vec<Download>,
+    /// The peers with an upload slot (`GetUploadingList`).
+    pub uploads: Vec<Upload>,
     /// How many changes to the downloads the client had applied when it
     /// took this view ([`DownloadChanges`]).
     pub applied: u64,
@@ -181,6 +183,111 @@ pub struct Download {
     pub a4af_auto: bool,
 }
 
+/// A peer with an upload slot, as `CEC_UpDownClient_Tag` tells it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Upload {
+    pub ecid: u32,
+    pub user_hash: Md4Hash,
+    pub name: String,
+    /// `GetUserIDHybrid`.
+    pub id_hybrid: u32,
+    /// `SO_*`, `GetSoftVerStr`, `GetClientModString`.
+    pub soft: u8,
+    pub soft_version: String,
+    pub mod_version: String,
+    pub ip: [u8; 4],
+    pub port: u16,
+    pub kad_port: u16,
+    pub server: Option<std::net::SocketAddrV4>,
+    /// Bytes a second, over the last second.
+    pub speed: u64,
+    /// This session, and all sessions each way.
+    pub session_up: u64,
+    pub uploaded_total: u64,
+    pub downloaded_total: u64,
+    /// `EIdentState`.
+    pub ident: u8,
+    pub connected: bool,
+    pub ext_protocol: bool,
+    /// The file it is sent, by ECID and name.
+    pub file_ecid: u32,
+    pub file_name: String,
+}
+
+/// `EUploadState::US_UPLOADING`, `EDownloadState::DS_NONE`.
+pub const US_UPLOADING: u8 = 0;
+pub const DS_NONE: u8 = 13;
+
+/// `CEC_UpDownClient_Tag` for a peer we upload to.
+pub fn client_tag(u: &Upload, detail: u8) -> Tag {
+    let ip = |a: std::net::Ipv4Addr| u64::from(u32::from_le_bytes(a.octets()));
+    let int = |name: u16, v: u64| Tag::int(name, v);
+    let mut t = Tag::int(EC_TAG_CLIENT, u.ecid.into());
+    let mut add = |c: Tag| t.children.push(c);
+    add(Tag::string(EC_TAG_CLIENT_NAME, &u.name));
+    add(Tag::hash(EC_TAG_CLIENT_HASH, u.user_hash.0));
+    add(int(EC_TAG_CLIENT_USER_ID, u.id_hybrid.into()));
+    add(int(EC_TAG_CLIENT_SCORE, 0));
+    add(int(EC_TAG_CLIENT_SOFTWARE, u.soft.into()));
+    add(Tag::string(EC_TAG_CLIENT_SOFT_VER_STR, &u.soft_version));
+    add(Tag::string(EC_TAG_CLIENT_MOD_VERSION, &u.mod_version));
+    add(int(EC_TAG_CLIENT_USER_IP, ip(u.ip.into())));
+    add(int(EC_TAG_CLIENT_USER_PORT, u.port.into()));
+    // SF_NONE: an uploader's peer is no source of ours.
+    add(int(EC_TAG_CLIENT_FROM, 0));
+    let (sip, sport) = u.server.map_or((0, 0), |s| (ip(*s.ip()), s.port()));
+    add(int(EC_TAG_CLIENT_SERVER_IP, sip));
+    add(int(EC_TAG_CLIENT_SERVER_PORT, sport.into()));
+    add(Tag::string(EC_TAG_CLIENT_SERVER_NAME, ""));
+    add(int(EC_TAG_CLIENT_UP_SPEED, u.speed));
+    add(int(EC_TAG_CLIENT_UPLOAD_SESSION, u.session_up));
+    // GetTransferredDown: nothing from it while it only downloads.
+    add(int(EC_TAG_PARTFILE_SIZE_XFER, 0));
+    add(int(EC_TAG_CLIENT_UPLOAD_TOTAL, u.uploaded_total));
+    add(int(EC_TAG_CLIENT_DOWNLOAD_TOTAL, u.downloaded_total));
+    add(int(EC_TAG_CLIENT_UPLOAD_STATE, US_UPLOADING.into()));
+    add(int(EC_TAG_CLIENT_DOWNLOAD_STATE, DS_NONE.into()));
+    add(int(EC_TAG_CLIENT_IDENT_STATE, u.ident.into()));
+    add(int(EC_TAG_CLIENT_CONNECTED, u.connected.into()));
+    add(int(EC_TAG_CLIENT_EXT_PROTOCOL, u.ext_protocol.into()));
+    add(int(EC_TAG_CLIENT_WAITING_POSITION, 0));
+    add(int(EC_TAG_CLIENT_REMOTE_QUEUE_RANK, 0));
+    add(int(EC_TAG_CLIENT_OLD_REMOTE_QUEUE_RANK, 0));
+    add(int(EC_TAG_CLIENT_OBFUSCATION_STATUS, 0));
+    add(int(EC_TAG_CLIENT_KAD_PORT, u.kad_port.into()));
+    add(int(EC_TAG_CLIENT_FRIEND_SLOT, 0));
+    add(int(EC_TAG_CLIENT_MOD_CAPABILITIES, 0));
+    if detail == EC_DETAIL_UPDATE {
+        return t;
+    }
+    add(Tag::string(EC_TAG_PARTFILE_NAME, &u.file_name));
+    add(int(EC_TAG_CLIENT_UPLOAD_FILE, u.file_ecid.into()));
+    add(int(EC_TAG_CLIENT_REQUEST_FILE, 0));
+    add(Tag::string(EC_TAG_CLIENT_REMOTE_FILENAME, ""));
+    t
+}
+
+/// `Get_EC_Response_GetClientQueue`: the peers with an upload slot, or
+/// those of them named by ECID.
+fn upload_queue(req: &Packet, s: &Status) -> Packet {
+    let detail = req
+        .tag(EC_TAG_DETAIL_LEVEL)
+        .map_or(EC_DETAIL_FULL, |t| t.as_int() as u8);
+    let asked: Vec<u64> = req
+        .tags
+        .iter()
+        .filter(|t| t.name == EC_TAG_CLIENT)
+        .map(Tag::as_int)
+        .collect();
+    let mut p = Packet::new(EC_OP_ULOAD_QUEUE);
+    for u in &s.uploads {
+        if asked.is_empty() || asked.contains(&u64::from(u.ecid)) {
+            p = p.with(client_tag(u, detail));
+        }
+    }
+    p
+}
+
 /// ECIDs for the downloads, and their speeds.
 #[derive(Debug, Default)]
 pub struct DownloadIds {
@@ -189,6 +296,11 @@ pub struct DownloadIds {
 }
 
 impl DownloadIds {
+    /// A download's ECID, while it is listed.
+    pub fn ecid_of(&self, hash: &Md4Hash) -> Option<u32> {
+        self.ids.get(hash).copied()
+    }
+
     /// The downloads as EC tells them; called once a second, so the
     /// difference in bytes transferred is the speed.
     pub fn view(
@@ -1042,6 +1154,7 @@ pub async fn answer(
             }
             (p, false)
         }
+        EC_OP_GET_ULOAD_QUEUE => (upload_queue(req, s), false),
         EC_OP_PARTFILE_PAUSE
         | EC_OP_PARTFILE_RESUME
         | EC_OP_PARTFILE_STOP

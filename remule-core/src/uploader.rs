@@ -57,6 +57,26 @@ fn unix_now() -> u32 {
         .map_or(0, |d| d.as_secs() as u32)
 }
 
+/// A peer with an upload slot.
+#[derive(Debug, Clone)]
+pub struct UploadView {
+    pub slot: crate::upload_queue::SlotView,
+    /// Its connection, while it has one.
+    pub conn: Option<ConnId>,
+    /// File data written on that connection so far (filled in by the
+    /// downloader, which owns the connections); `slot.sent` counts what was
+    /// handed to it, a block at a time.
+    pub wire_sent: Option<u64>,
+    /// Its hello, while it is connected.
+    pub hello: Option<Hello>,
+    pub connected: bool,
+    /// How far secure identification got.
+    pub ident: IdentState,
+    /// What we sent it and it sent us, all sessions (its credits).
+    pub uploaded_total: u64,
+    pub downloaded_total: u64,
+}
+
 /// The upload side.
 pub struct Uploader {
     ours: Hello,
@@ -191,6 +211,33 @@ impl Uploader {
             });
         }
         out
+    }
+
+    /// The peers with an upload slot, with what their hello and their
+    /// credits tell (`GetUploadingList` and each client's details).
+    pub fn uploads(&self) -> Vec<UploadView> {
+        self.queue
+            .slots()
+            .into_iter()
+            .map(|slot| {
+                let found = self
+                    .peers
+                    .iter()
+                    .find(|(_, p)| p.user_hash == slot.user_hash);
+                let (conn, peer) = (found.map(|(c, _)| *c), found.map(|(_, p)| p));
+                let credits = self.credits.as_ref().and_then(|c| c.get(&slot.user_hash));
+                UploadView {
+                    conn,
+                    wire_sent: None,
+                    hello: peer.and_then(|p| p.session.peer().cloned()),
+                    connected: peer.is_some(),
+                    ident: peer.map_or(IdentState::NotAvailable, |p| p.ident),
+                    uploaded_total: credits.map_or(0, |c| c.uploaded),
+                    downloaded_total: credits.map_or(0, |c| c.downloaded),
+                    slot,
+                }
+            })
+            .collect()
     }
 
     /// What secure identification needs, when we have a key.

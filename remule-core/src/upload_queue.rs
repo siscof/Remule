@@ -142,6 +142,17 @@ struct Slot {
     sent: u64,
 }
 
+/// An upload slot, as the queue holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotView {
+    pub user_hash: Md4Hash,
+    pub ip: IpAddr,
+    pub file: Md4Hash,
+    pub started: Instant,
+    /// Bytes sent this session (`GetSessionUp`).
+    pub sent: u64,
+}
+
 /// At most this many from one address wait at once (`IsWithinUploadScopeLimit`).
 const MAX_WAITING_PER_ADDRESS: usize = 3;
 /// Slots one address takes while others can use them (`MaxUploadSlotsPerScope`).
@@ -248,6 +259,21 @@ impl UploadQueue {
 
     pub fn has_slot(&self, hash: &Md4Hash) -> bool {
         self.slots.iter().any(|s| &s.asker.user_hash == hash)
+    }
+
+    /// The slots (`GetUploadingList`): who, which file, since when and how
+    /// much this session.
+    pub fn slots(&self) -> Vec<SlotView> {
+        self.slots
+            .iter()
+            .map(|s| SlotView {
+                user_hash: s.asker.user_hash,
+                ip: s.asker.ip,
+                file: s.file,
+                started: s.started,
+                sent: s.sent,
+            })
+            .collect()
     }
 
     /// The file a peer with a slot is downloading.

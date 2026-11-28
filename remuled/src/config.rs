@@ -401,6 +401,10 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         obfuscate_server: false,
         autoconnect: prefs.autoconnect,
         reconnect: prefs.reconnect,
+        add_servers_from_server: conf
+            .get("/eMule/AddServerListFromServer")
+            .and_then(ed2k_formats::amule_conf::parse_long)
+            .is_some_and(|v| v != 0),
         static_only: conf
             .get("/eMule/AutoConnectStaticOnly")
             .and_then(ed2k_formats::amule_conf::parse_long)

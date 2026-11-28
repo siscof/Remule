@@ -96,6 +96,9 @@ pub struct ClientConfig {
     /// Log in again when the server connection is lost, and try the list
     /// again 30 s after every server failed (aMule's `Reconnect`).
     pub reconnect: bool,
+    /// `AddServerListFromServer`: ask the server we log into for its
+    /// server list, and add the servers it names.
+    pub add_servers_from_server: bool,
     /// `AutoConnectStaticOnly`: only static servers are tried.
     pub static_only: bool,
     /// `DeadServerRetry` when `RemoveDeadServer` is on: servers whose status
@@ -268,7 +271,8 @@ fn attempt(a: Attempt, c: &ClientConfig) -> Attempting {
     login.crypt_requested = a.obfuscated;
     let mut opts = ConnectOptions::new(login);
     opts.obfuscate = a.obfuscated;
-    opts.session.ask_server_list = false;
+    // OP_GETSERVERLIST after the login, with AddServerListFromServer.
+    opts.session.ask_server_list = c.add_servers_from_server;
     Box::pin(async move {
         match tokio::time::timeout(ATTEMPT_TIMEOUT, ServerClient::connect(a.addr, opts)).await {
             Ok(Ok(r)) => Ok(r),
@@ -1212,7 +1216,28 @@ pub async fn run(
             ev = async { match &mut server { Some(s) => s.next_event().await, None => std::future::pending().await } } => {
                 match ev {
                     Some(ServerEvent::SearchResults { results, .. }) => searches.server_results(results),
-                    Some(ServerEvent::Message(m)) => crate::applog::global().server_message(&m),
+                    Some(ServerEvent::Message(m)) => {
+                        crate::applog::global().server_message(&m);
+                        // `[emDynIP: ...]`: the server's own host name.
+                        if let (Some(s), Some((SocketAddr::V4(a), _))) = (&server, server_since) {
+                            if let Some(d) = s.info().dyn_ip.filter(|d| !d.is_empty()) {
+                                server_list.set_dyn_ip(a, &d);
+                            }
+                        }
+                    }
+                    // OP_SERVERLIST: the servers it knows, added, and the
+                    // list saved.
+                    Some(ServerEvent::ServerList(list)) if c.add_servers_from_server => {
+                        let added = list
+                            .into_iter()
+                            .filter(|a| crate::ec_servers::add_told_server(&mut server_list, &mut connector, *a, c.ip_filter.as_deref(), !c.allow_lan))
+                            .count();
+                        if added > 0 {
+                            info!("Received {added} new servers");
+                        }
+                        server_list.save(&c.config);
+                        info!("Saving of server-list completed.");
+                    }
                     Some(ServerEvent::FoundSources { hash, sources }) => {
                         let eps: Vec<Endpoint> = sources.iter().filter_map(Endpoint::from_server).collect();
                         info!("[{:>5}s] server: {} sources ({} reachable) for {}",

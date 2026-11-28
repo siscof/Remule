@@ -8,7 +8,13 @@
 # receiver's user hash and the sender's public IP.
 #
 # The uploader gets two slots (a low upload limit) and two remule
-# downloaders take them, so the asker waits in its queue. Everything logs
+# downloaders take them, so the asker waits in its queue. When remule
+# shares, its fillers reach it through 127.0.0.1 only (from the link, with
+# no server to name it at the machine's address) and aMule through the
+# machine's address: an uploader queues at most three waiters from one
+# address (`IsWithinUploadScopeLimit`) and answers a fourth with nothing,
+# after which aMule drops the source, so the fillers must not use up
+# aMule's address. Everything logs
 # into fake_ed2k_server.py for a HighID (a firewalled client asks nothing
 # over UDP); the sources are in the links. Nothing touches the real
 # network.
@@ -78,6 +84,10 @@ fail() {
 		echo "----- $(basename "$f") (tail) -----"
 		grep -v '^[[:space:]]*$' "$f" | tail -6
 	done
+	if [ "${DIRECTION:-}" = amule-asks ] && [ -f "$WORK/sharer.log" ]; then
+		echo "----- sharer.log, aMule's connections ($IP) -----"
+		grep -E "^$IP:[0-9]+ " "$WORK/sharer.log" | cut -c1-150 | head -60
+	fi
 	echo "----- aMule -----"
 	cmd status | tail -6
 	cmd "show ul" | tail -8
@@ -118,6 +128,9 @@ else
 fi
 LINK="${BARE}|sources,$UP_ADDR|/"
 echo "link: $LINK"
+# The fillers' link: remule as their source through loopback (see above).
+FILLER_LINK=$LINK
+[ "$DIRECTION" = amule-asks ] && FILLER_LINK="${BARE}|sources,127.0.0.1:4700|/"
 
 # A stock aMule: eD2k only, its UDP port open, obfuscation supported and
 # requested; its one server the fake one.
@@ -177,10 +190,13 @@ done
 cmd status | grep -i "ed2k" || true
 
 # A remule downloader: N, its ports 470N / 471N, more arguments after.
+# Logged into the server, except as a filler of remule's queue (see above).
 downloader() {
 	local n=$1
 	shift
-	"$REMULE" download "$LINK" --server "$IP:$SERVER_PORT" --allow-lan \
+	local server=(--server "$IP:$SERVER_PORT")
+	[ "$DIRECTION" = amule-asks ] && server=()
+	"$REMULE" download "$FILLER_LINK" "${server[@]}" --allow-lan \
 		--config "$WORK/c$n" --temp "$WORK/t$n" --incoming "$WORK/i$n" \
 		--port "470$n" --udp-port "471$n" --status-every 15 "$@"
 }

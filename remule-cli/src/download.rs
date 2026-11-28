@@ -142,6 +142,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         autoconnect: true,
         reconnect: true,
         static_only: false,
+        add_servers_from_server: false,
         dead_server_retries: None,
         kad: a.kad.clone().map(|dir| KadSettings {
             dir,

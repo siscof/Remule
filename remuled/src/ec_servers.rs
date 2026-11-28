@@ -283,6 +283,23 @@ impl ServerList {
         self.save_statics(dir);
     }
 
+    /// `SetDynIP` on the server at `a`, as its own `[emDynIP: ...]` message
+    /// names it: kept (and written) by that name from now on, a static mark
+    /// following it.
+    pub fn set_dyn_ip(&mut self, a: SocketAddrV4, dyn_ip: &str) {
+        let Some(e) = self.find_mut(a) else { return };
+        if e.dyn_ip == dyn_ip {
+            return;
+        }
+        let old = key(e);
+        e.dyn_ip = dyn_ip.to_owned();
+        let new = key(e);
+        if self.statics.remove(&old) {
+            self.statics.insert(new);
+        }
+        self.changed = true;
+    }
+
     /// The dynamic-IP servers, by host name and port.
     pub fn dyn_servers(&self) -> Vec<(String, u16)> {
         self.entries
@@ -498,6 +515,35 @@ pub fn list_sources(config: &Path) -> Vec<String> {
         }
     }
     out
+}
+
+/// `AddServer` for a server another server told of (`OP_SERVERLIST`): a
+/// usable, unfiltered address not listed yet, named after its address and
+/// tried by the connector. Whether it was added.
+pub fn add_told_server(
+    list: &mut ServerList,
+    connector: &mut Connector,
+    addr: SocketAddrV4,
+    ip_filter: Option<&AddressFilter>,
+    filter_lan: bool,
+) -> bool {
+    let ip = *addr.ip();
+    if addr.port() == 0
+        || !is_good_ip(ip, filter_lan)
+        || ip_filter.is_some_and(|f| f.blocks_server(ip))
+        || list.find(addr).is_some()
+    {
+        return false;
+    }
+    list.entries.push(ServerInfo {
+        ip: Some(ip),
+        port: addr.port(),
+        name: addr.to_string(),
+        ..Default::default()
+    });
+    list.changed = true;
+    connector.add(SocketAddr::V4(addr));
+    true
 }
 
 /// `LoadServerMet` merging a downloaded list: each server added as

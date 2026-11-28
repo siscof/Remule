@@ -1356,3 +1356,174 @@ async fn the_server_list_is_written_at_every_shutdown() {
     assert_eq!(now[0], 0xE0);
     assert_eq!(ServerMet::read(&now).unwrap().servers.len(), 1);
 }
+
+/// A server that, after the login, says its own host name
+/// (`[emDynIP: ...]`) and answers `OP_GETSERVERLIST` with `told`.
+async fn telling_server(listener: tokio::net::TcpListener, told: Vec<SocketAddrV4>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let packet = |op: u8, payload: &[u8]| {
+        let mut p = vec![0xE3];
+        p.extend_from_slice(&((payload.len() + 1) as u32).to_le_bytes());
+        p.push(op);
+        p.extend_from_slice(payload);
+        p
+    };
+    loop {
+        let Ok((mut s, _)) = listener.accept().await else {
+            return;
+        };
+        let told = told.clone();
+        tokio::spawn(async move {
+            loop {
+                let mut head = [0u8; 5];
+                if s.read_exact(&mut head).await.is_err() {
+                    return;
+                }
+                let len = u32::from_le_bytes(head[1..5].try_into().unwrap()) as usize;
+                let mut body = vec![0u8; len];
+                if len == 0 || s.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let reply = match body[0] {
+                    // Login: a message naming its host, then the ID.
+                    0x01 => {
+                        let text = b"welcome [emDynIP: dyn.example.org]";
+                        let mut m = (text.len() as u16).to_le_bytes().to_vec();
+                        m.extend_from_slice(text);
+                        let mut out = packet(0x38, &m);
+                        out.extend(packet(0x40, &[127, 0, 0, 1]));
+                        out
+                    }
+                    // OP_GETSERVERLIST
+                    0x14 => {
+                        let mut l = vec![told.len() as u8];
+                        for a in &told {
+                            l.extend_from_slice(&a.ip().octets());
+                            l.extend_from_slice(&a.port().to_le_bytes());
+                        }
+                        packet(0x32, &l)
+                    }
+                    _ => continue,
+                };
+                if s.write_all(&reply).await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+/// With `AddServerListFromServer`, the server logged into is asked for its
+/// list (`OP_GETSERVERLIST`); the usable servers it names are added,
+/// named after their address, and the list saved; its own
+/// `[emDynIP: ...]` is kept as its host name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_tells_its_list_and_its_name() {
+    let d = TempDir::new("told");
+    let ec_port = free_port();
+    std::fs::write(
+        d.0.join("amule.conf"),
+        format!(
+            "[eMule]\nPort={}\nUDPPort={}\nConnectToKad=0\nConnectToED2K=1\nAutoconnect=1\nFilterLanIPs=0\n\
+             AddServerListFromServer=1\n\
+             [ExternalConnect]\nAcceptExternalConnections=1\nECPort={ec_port}\nECPassword={SECRET}\n",
+            free_port(),
+            free_port()
+        ),
+    )
+    .unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let alpha = l.local_addr().unwrap().port();
+    let other = free_port();
+    let told = vec![
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, other),
+        // Unusable, and already listed: not added.
+        SocketAddrV4::new(Ipv4Addr::new(0, 1, 2, 3), 4661),
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, alpha),
+    ];
+    tokio::spawn(telling_server(l, told));
+    std::fs::write(
+        d.0.join("server.met"),
+        ServerMet {
+            version: 0xE0,
+            servers: vec![record(alpha, "Alpha")],
+            legacy_counts: false,
+        }
+        .write(),
+    )
+    .unwrap();
+    let loaded = config::load(&d.0).unwrap();
+    let daemon = tokio::spawn(crate::client::run(
+        loaded.client,
+        Vec::new(),
+        Vec::new(),
+        std::future::pending(),
+    ));
+    wait_for_ec(ec_port).await;
+    tokio::task::spawn_blocking(move || {
+        let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        state_until(&mut c, |bits, p| bits == 1 && p == Some(alpha));
+        let mut names = Vec::new();
+        for _ in 0..100 {
+            let r = c
+                .request(&Packet::new(EC_OP_GET_SERVER_LIST).with_detail(EC_DETAIL_CMD))
+                .unwrap();
+            names = r
+                .tags
+                .iter()
+                .map(|t| t.child_str(EC_TAG_SERVER_NAME))
+                .collect();
+            if names.len() == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(names, ["Alpha".to_string(), format!("127.0.0.1:{other}")]);
+        assert_eq!(
+            c.request(&Packet::new(EC_OP_SHUTDOWN)).unwrap().opcode,
+            EC_OP_NOOP
+        );
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
+    let saved = ServerMet::read(&std::fs::read(d.0.join("server.met")).unwrap()).unwrap();
+    let got: Vec<(u16, String)> = saved
+        .servers
+        .iter()
+        .map(ServerInfo::from_record)
+        .map(|s| (s.port, s.dyn_ip))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (alpha, "dyn.example.org".to_string()),
+            (other, String::new())
+        ]
+    );
+}
+
+/// `[emDynIP: ...]` on a static server: its mark follows the new name, and
+/// `staticservers.dat` is written with it.
+#[test]
+fn a_static_server_keeps_its_mark_when_it_names_itself() {
+    let d = TempDir::new("dyn-static");
+    std::fs::write(d.0.join("staticservers.dat"), "10.0.0.1:4661,0,One\n").unwrap();
+    std::fs::write(d.0.join("server.met"), met(&[info(1)]).write()).unwrap();
+    let mut list = ServerList::load(&d.0, &[a(1)]);
+    let at = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 4661);
+    assert!(list.is_static(at));
+    list.set_dyn_ip(at, "one.example.org");
+    assert!(list.is_static(at));
+    assert_eq!(list.find(at).unwrap().dyn_ip, "one.example.org");
+    assert!(list.changed());
+    list.save_statics(&d.0);
+    assert_eq!(
+        std::fs::read_to_string(d.0.join("staticservers.dat")).unwrap(),
+        "one.example.org:4661,0,One\n"
+    );
+}

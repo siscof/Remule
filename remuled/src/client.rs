@@ -1433,6 +1433,9 @@ pub async fn run(
                                     info!("[{t:>5}s] {name}: cancelled");
                                 }
                                 FileOp::Priority { .. } | FileOp::Category(_) => {}
+                                FileOp::SwapA4afHere => info!("[{t:>5}s] {name}: A4AF sources swapped to it"),
+                                FileOp::SwapA4afOthers => info!("[{t:>5}s] {name}: sources swapped to other files"),
+                                FileOp::A4afAuto(_) => {}
                             }
                         }
                         download_changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

@@ -176,6 +176,9 @@ pub struct Download {
     pub part_frequency: Vec<u16>,
     /// What its sources call it, and how many of them do.
     pub source_names: Vec<(String, u32)>,
+    /// Its sources asked for another file (A4AF), and `IsA4AFAuto`.
+    pub a4af: u32,
+    pub a4af_auto: bool,
 }
 
 /// ECIDs for the downloads, and their speeds.
@@ -243,6 +246,8 @@ impl DownloadIds {
                     requested: f.requested.clone(),
                     part_frequency: f.part_frequency.clone(),
                     source_names: f.source_names.clone(),
+                    a4af: f.a4af.min(u32::MAX as usize) as u32,
+                    a4af_auto: f.a4af_auto,
                 }
             })
             .collect();
@@ -675,7 +680,7 @@ pub fn partfile_tag(d: &Download, detail: u8) -> Tag {
         EC_TAG_PARTFILE_SOURCE_COUNT_XFER,
         d.transferring.into(),
     ));
-    add(int(EC_TAG_PARTFILE_SOURCE_COUNT_A4AF, 0));
+    add(int(EC_TAG_PARTFILE_SOURCE_COUNT_A4AF, d.a4af.into()));
     if d.transferring > 0 || detail != EC_DETAIL_UPDATE {
         add(int(EC_TAG_PARTFILE_SIZE_XFER, d.transferred));
         add(int(EC_TAG_PARTFILE_SIZE_DONE, d.completed));
@@ -690,7 +695,7 @@ pub fn partfile_tag(d: &Download, detail: u8) -> Tag {
     add(int(EC_TAG_PARTFILE_LOST_CORRUPTION, d.lost_to_corruption));
     add(int(EC_TAG_PARTFILE_GAINED_COMPRESSION, 0));
     add(int(EC_TAG_PARTFILE_SAVED_ICH, 0));
-    add(int(EC_TAG_PARTFILE_A4AFAUTO, 0));
+    add(int(EC_TAG_PARTFILE_A4AFAUTO, d.a4af_auto.into()));
     if detail != EC_DETAIL_UPDATE {
         add(int(EC_TAG_PARTFILE_PARTMETID, d.part_met_id.into()));
         add(Tag::empty(EC_TAG_PARTFILE_A4AF_SOURCES));
@@ -781,6 +786,12 @@ async fn partfile_cmd(
                 },
             },
             EC_OP_PARTFILE_SET_CAT => FileOp::Category(first() as u32),
+            EC_OP_PARTFILE_SWAP_A4AF_THIS => FileOp::SwapA4afHere,
+            EC_OP_PARTFILE_SWAP_A4AF_OTHERS => FileOp::SwapA4afOthers,
+            // Flipped, as the GUI's menu item flips it.
+            EC_OP_PARTFILE_SWAP_A4AF_THIS_AUTO => FileOp::A4afAuto(None),
+            // Set (`SetA4AFAuto`), so a repeated request does not undo itself.
+            EC_OP_PARTFILE_SET_A4AF_AUTO => FileOp::A4afAuto(Some(first() != 0)),
             _ => FileOp::Delete,
         };
         if t.name != EC_TAG_PARTFILE || t.ty != EC_TAGTYPE_HASH16 {
@@ -1036,7 +1047,11 @@ pub async fn answer(
         | EC_OP_PARTFILE_STOP
         | EC_OP_PARTFILE_DELETE
         | EC_OP_PARTFILE_PRIO_SET
-        | EC_OP_PARTFILE_SET_CAT => {
+        | EC_OP_PARTFILE_SET_CAT
+        | EC_OP_PARTFILE_SWAP_A4AF_THIS
+        | EC_OP_PARTFILE_SWAP_A4AF_THIS_AUTO
+        | EC_OP_PARTFILE_SET_A4AF_AUTO
+        | EC_OP_PARTFILE_SWAP_A4AF_OTHERS => {
             let categories = lock(conn.prefs).category_count();
             (partfile_cmd(req, s, categories, control).await, false)
         }
@@ -1196,6 +1211,10 @@ fn changes_downloads(opcode: u8) -> bool {
             | EC_OP_PARTFILE_DELETE
             | EC_OP_PARTFILE_PRIO_SET
             | EC_OP_PARTFILE_SET_CAT
+            | EC_OP_PARTFILE_SWAP_A4AF_THIS
+            | EC_OP_PARTFILE_SWAP_A4AF_THIS_AUTO
+            | EC_OP_PARTFILE_SET_A4AF_AUTO
+            | EC_OP_PARTFILE_SWAP_A4AF_OTHERS
             | EC_OP_DELETE_CATEGORY
             | EC_OP_DOWNLOAD_SEARCH_RESULT
     )

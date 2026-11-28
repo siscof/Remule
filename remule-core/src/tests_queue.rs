@@ -1354,3 +1354,52 @@ fn the_names_sources_give_the_file_are_counted() {
         [("Film (1).mkv".to_string(), 1), ("film.mkv".to_string(), 2)]
     );
 }
+
+/// A4AF: a peer that is a source of two files is asked for one; its source
+/// of the other is "asked for another file". Swapping to a file, or away
+/// from it to the peer's other file, changes which; a file with A4AF auto
+/// pulls its A4AF sources over every 15 minutes from a file without it; a
+/// paused file takes no swaps.
+#[test]
+fn a4af_sources_are_counted_and_swapped() {
+    let (dir, _d, h, _) = setup("q-a4af");
+    let mut q = DownloadQueue::new(config(&dir));
+    let (a, b) = (h.ed2k, Md4Hash([0x42; 16]));
+    q.add_file(PartFile::create(&dir.temp(), "a", a, SIZE).unwrap());
+    q.add_file(PartFile::create(&dir.temp(), "b", b, 1000).unwrap());
+    let now = Instant::now();
+    let ep = Endpoint::new(SocketAddrV4::new(Ipv4Addr::new(20, 0, 0, 1), 4662));
+    q.add_source(a, ep, Origin::Kad, now);
+    q.add_source(b, ep, Origin::Kad, now);
+    let a4af = |q: &DownloadQueue| {
+        let p = q.progress();
+        let of = |f: Md4Hash| p.iter().find(|x| x.hash == f).unwrap().a4af;
+        (of(a), of(b))
+    };
+    assert_eq!(a4af(&q), (0, 0), "nobody asked yet");
+    // One connection: whichever file it is for, the other's source waits.
+    q.tick(now);
+    let first = if a4af(&q) == (0, 1) { a } else { b };
+    let other = if first == a { b } else { a };
+    assert!(matches!(a4af(&q), (0, 1) | (1, 0)));
+    // Swapped to the other file.
+    assert!(q.swap_a4af_to(&other, now));
+    let want = if other == a { (0, 1) } else { (1, 0) };
+    assert_eq!(a4af(&q), want);
+    // And away from it again, to the peer's other file.
+    assert!(q.swap_a4af_others(&other, now));
+    assert_eq!(a4af(&q), if first == a { (0, 1) } else { (1, 0) });
+    // A4AF auto on `other`: pulled over at its next check.
+    assert!(q.set_a4af_auto(&other, true));
+    assert_eq!(q.a4af_auto(&other), Some(true));
+    q.tick(now + Duration::from_secs(1));
+    assert_eq!(a4af(&q), want);
+    // Paused, a file takes no swaps (and an unknown one is refused).
+    q.set_a4af_auto(&other, false);
+    assert!(q.swap_a4af_others(&other, now));
+    let before = a4af(&q);
+    assert!(q.pause(&other, now, &mut Vec::new()));
+    assert!(q.swap_a4af_to(&other, now));
+    assert_eq!(a4af(&q), before);
+    assert!(!q.swap_a4af_to(&Md4Hash([9; 16]), now));
+}

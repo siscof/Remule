@@ -47,6 +47,10 @@ pub struct FileEncoder {
     parts: RleData,
     gaps: RleData,
     reqs: RleData,
+    /// The source names this connection was told, by ID, with their counts
+    /// (`m_sourcenameItemMap`), and the last ID given (`m_sourcenameID`).
+    names: std::collections::BTreeMap<u32, (String, u32)>,
+    name_id: u32,
 }
 
 impl Default for FileEncoder {
@@ -55,14 +59,16 @@ impl Default for FileEncoder {
             parts: RleData::new(true),
             gaps: RleData::new(true),
             reqs: RleData::new(true),
+            names: Default::default(),
+            name_id: 0,
         }
     }
 }
 
 impl FileEncoder {
     /// `CPartFile_Encoder::Encode`: part availability (once known), the
-    /// gaps and the requested blocks, each only when it changed. Source
-    /// names are not kept yet.
+    /// gaps and the requested blocks, each only when it changed; then the
+    /// source names as changes to what the connection holds.
     pub fn encode_download(&mut self, d: &Download, parent: &mut Tag) {
         if !d.part_frequency.is_empty() {
             let (enc, changed) = self.parts.encode_u16(&d.part_frequency);
@@ -85,6 +91,47 @@ impl FileEncoder {
                 .children
                 .push(Tag::custom(EC_TAG_PARTFILE_REQ_STATUS, enc));
         }
+        if let Some(t) = self.encode_names(&d.source_names) {
+            parent.children.push(t);
+        }
+    }
+
+    /// The source names (`EC_TAG_PARTFILE_SOURCE_NAMES`): a name gone is
+    /// told by its ID with a count of 0, a changed count by its ID and the
+    /// count, a new name by a new ID with the name and its count. `None`
+    /// when nothing changed.
+    fn encode_names(&mut self, now: &[(String, u32)]) -> Option<Tag> {
+        let count = |c: u32| Tag::int(EC_TAG_PARTFILE_SOURCE_NAMES_COUNTS, c.into());
+        let mut left: std::collections::BTreeMap<&str, u32> =
+            now.iter().map(|(n, c)| (n.as_str(), *c)).collect();
+        let mut tag = Tag::empty(EC_TAG_PARTFILE_SOURCE_NAMES);
+        self.names
+            .retain(|&id, (name, known)| match left.remove(name.as_str()) {
+                None => {
+                    tag.children
+                        .push(Tag::int(EC_TAG_PARTFILE_SOURCE_NAMES, id.into()).with(count(0)));
+                    false
+                }
+                Some(c) => {
+                    if *known != c {
+                        tag.children
+                            .push(Tag::int(EC_TAG_PARTFILE_SOURCE_NAMES, id.into()).with(count(c)));
+                        *known = c;
+                    }
+                    true
+                }
+            });
+        for (name, c) in left {
+            self.name_id += 1;
+            let id = self.name_id;
+            tag.children.push(
+                Tag::int(EC_TAG_PARTFILE_SOURCE_NAMES, id.into())
+                    .with(Tag::string(EC_TAG_PARTFILE_SOURCE_NAMES, name))
+                    .with(count(c)),
+            );
+            self.names.insert(id, (name.to_owned(), c));
+        }
+        (!tag.children.is_empty()).then_some(tag)
     }
 }
 

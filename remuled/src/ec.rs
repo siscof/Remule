@@ -174,6 +174,8 @@ pub struct Download {
     pub requested: Vec<(u64, u64)>,
     /// How many sources have each part.
     pub part_frequency: Vec<u16>,
+    /// What its sources call it, and how many of them do.
+    pub source_names: Vec<(String, u32)>,
 }
 
 /// ECIDs for the downloads, and their speeds.
@@ -240,6 +242,7 @@ impl DownloadIds {
                     gaps: f.gaps.clone(),
                     requested: f.requested.clone(),
                     part_frequency: f.part_frequency.clone(),
+                    source_names: f.source_names.clone(),
                 }
             })
             .collect();

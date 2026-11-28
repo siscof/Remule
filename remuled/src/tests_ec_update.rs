@@ -386,3 +386,51 @@ fn the_partial_update_protocol_leaves_out_what_is_unchanged_and_names_what_is_go
     let p = legacy.reply(&[], &UpdateData::default(), false);
     assert!(removed(&p).is_empty());
 }
+
+/// Source names as `CPartFile_Encoder` sends them: new names with a new
+/// ID, the name and the count; afterwards only changes, a changed count by
+/// ID, a name gone by ID with a count of 0; nothing when nothing changed.
+#[test]
+fn source_names_are_sent_as_changes() {
+    use crate::ec_update::FileEncoder;
+    let mut enc = FileEncoder::default();
+    let names = |t: &Tag| -> Vec<(u64, String, u64)> {
+        t.children
+            .iter()
+            .find(|c| c.name == EC_TAG_PARTFILE_SOURCE_NAMES)
+            .map(|n| {
+                n.children
+                    .iter()
+                    .map(|c| {
+                        (
+                            c.as_int(),
+                            c.child_str(EC_TAG_PARTFILE_SOURCE_NAMES),
+                            c.child_int(EC_TAG_PARTFILE_SOURCE_NAMES_COUNTS),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut d = download(1, vec![(0, 9)]);
+    let mut poll = |d: &Download| {
+        let mut t = Tag::int(EC_TAG_PARTFILE, 1);
+        enc.encode_download(d, &mut t);
+        names(&t)
+    };
+    d.source_names = vec![("a.mkv".into(), 2), ("b.mkv".into(), 1)];
+    assert_eq!(poll(&d), [(1, "a.mkv".into(), 2), (2, "b.mkv".into(), 1)]);
+    assert!(poll(&d).is_empty());
+    d.source_names = vec![("a.mkv".into(), 3), ("c.mkv".into(), 1)];
+    assert_eq!(
+        poll(&d),
+        [
+            (1, String::new(), 3),
+            (2, String::new(), 0),
+            (3, "c.mkv".into(), 1)
+        ]
+    );
+    d.source_names.clear();
+    assert_eq!(poll(&d), [(1, String::new(), 0), (3, String::new(), 0)]);
+    assert!(poll(&d).is_empty());
+}

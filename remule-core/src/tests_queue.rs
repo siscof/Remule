@@ -1329,3 +1329,28 @@ fn a_firewalled_source_is_reasked_through_its_buddy() {
         rank: Some(4)
     }));
 }
+
+/// What each source calls the file (`SetClientFilename`, from its file
+/// name answer) is kept, and the progress counts the names.
+#[test]
+fn the_names_sources_give_the_file_are_counted() {
+    let (_dir, d, h, q) = setup("q-names");
+    let mut w = World::new(q);
+    for (last, name) in [(1, "film.mkv"), (2, "film.mkv"), (3, "Film (1).mkv")] {
+        let mut s = seeder_at(last, &d, &h, PartStatus::Complete);
+        s.name = name.into();
+        s.queue_first = true;
+        let ep = s.endpoint();
+        w.add_seeder(s);
+        w.add_source(h.ed2k, ep);
+    }
+    w.tick_until(10, |w| {
+        w.q.progress()
+            .first()
+            .is_some_and(|p| p.source_names.iter().map(|(_, c)| c).sum::<u32>() == 3)
+    });
+    assert_eq!(
+        w.q.progress()[0].source_names,
+        [("Film (1).mkv".to_string(), 1), ("film.mkv".to_string(), 2)]
+    );
+}

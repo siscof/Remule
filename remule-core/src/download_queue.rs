@@ -381,6 +381,9 @@ struct Source {
     udp_pending: bool,
     /// It said its queue is full (`IsRemoteQueueFull`).
     remote_queue_full: bool,
+    /// What it calls the file (`GetClientFilename`, from its file name
+    /// answer).
+    file_name: Option<String>,
 }
 
 /// A queued source is reasked over UDP this long before its TCP reask is
@@ -444,6 +447,8 @@ pub struct FileProgress {
     pub requested: Vec<(u64, u64)>,
     /// How many sources have each part.
     pub part_frequency: Vec<u16>,
+    /// What its sources call it, and how many of them do, by name.
+    pub source_names: Vec<(String, u32)>,
 }
 
 /// Download statistics.
@@ -769,6 +774,15 @@ impl DownloadQueue {
                     gaps: e.file.gaps().iter().collect(),
                     requested: e.file.requested_inclusive().to_vec(),
                     part_frequency: e.file.part_frequency().to_vec(),
+                    source_names: {
+                        let mut names = std::collections::BTreeMap::<String, u32>::new();
+                        for s in self.sources.values().filter(|s| s.file == hash) {
+                            if let Some(n) = &s.file_name {
+                                *names.entry(n.clone()).or_default() += 1;
+                            }
+                        }
+                        names.into_iter().collect()
+                    },
                 }
             })
             .collect();
@@ -863,6 +877,7 @@ impl DownloadQueue {
                 crypt_udp: false,
                 callback_unanswered: false,
                 callback_other_layout: false,
+                file_name: None,
                 udp_pending: false,
                 remote_queue_full: false,
             },
@@ -1438,6 +1453,7 @@ impl DownloadQueue {
         };
         let mut start_ident = false;
         let mut closed = None;
+        let mut told_name = None;
         let mut nothing_needed = false;
         let mut aich_answered = false;
         let mut exchanged = Vec::new();
@@ -1512,12 +1528,18 @@ impl DownloadQueue {
                     passed: matches!(r, IdentResult::Passed { .. }),
                 })),
                 Event::Closed(reason) => closed = Some(reason),
-                Event::FileName(_)
-                | Event::HashSetReceived
+                Event::FileName(n) => told_name = Some(n),
+                Event::HashSetReceived
                 | Event::BlockFailed(_)
                 | Event::DownloadStopped
                 | Event::SourcesRejected(_)
                 | Event::Unhandled(_) => {}
+            }
+        }
+        // SetClientFilename.
+        if let Some(n) = told_name.filter(|n| !n.is_empty()) {
+            if let Some(s) = self.sources.get_mut(&sid) {
+                s.file_name = Some(n);
             }
         }
         for ep in exchanged {

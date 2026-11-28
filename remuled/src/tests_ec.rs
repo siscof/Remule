@@ -469,6 +469,7 @@ fn download(ecid: u32, hash: u8, status: u8) -> Download {
         gaps: Vec::new(),
         requested: Vec::new(),
         part_frequency: Vec::new(),
+        source_names: Vec::new(),
     }
 }
 
@@ -563,6 +564,7 @@ fn download_ids_and_speeds_last_while_the_download_does() {
         gaps: Vec::new(),
         requested: Vec::new(),
         part_frequency: Vec::new(),
+        source_names: Vec::new(),
     };
     let mut ids = DownloadIds::default();
     let temp = std::path::Path::new("T");

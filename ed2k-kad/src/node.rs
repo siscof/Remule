@@ -376,6 +376,10 @@ pub struct Kad {
     shown_firewalled: bool,
     /// Record every datagram as an [`Event::Wire`].
     pub trace_wire: bool,
+    /// `KadStrictAichPublishers`: refuse the AICH hash a keyword publisher
+    /// sends when the routing table knows it at a Kad version before
+    /// 0x09, which cannot have meant it.
+    pub strict_aich_publishers: bool,
     wire: Vec<Wire>,
     /// Legacy challenges out (`CPacketTracking::listChallengeRequests`):
     /// IP, when, the contact, the challenge.
@@ -435,6 +439,7 @@ impl Kad {
             next_firewall_check: now + RECHECK_INTERVAL,
             shown_firewalled: true,
             trace_wire: false,
+            strict_aich_publishers: false,
             wire: Vec::new(),
             challenges: Vec::new(),
             serving_buddy: false,
@@ -2082,8 +2087,25 @@ impl Kad {
             && ((self.cfg.kad_id ^ target).chunk(0) <= SEARCH_TOLERANCE || is_lan_ip(ip))
     }
 
+    /// Whether the AICH hash a keyword publisher at `ip`:`port` sends is
+    /// taken: always, unless `KadStrictAichPublishers` is on and the
+    /// routing table knows the publisher at a version that predates AICH
+    /// keyword storage (`PeerSupportsAICHKeywordStorage`). Unknown
+    /// publishers, and those of unknown version, are taken: an advertised
+    /// version is no authentication.
+    fn takes_aich_from(&self, ip: u32, port: u16) -> bool {
+        if !self.strict_aich_publishers {
+            return true;
+        }
+        let version = self
+            .routing
+            .get_by_addr(ip, port, false)
+            .map_or(0, |c| c.version);
+        version == 0 || version >= ed2k_types::kad::version::V9_50A
+    }
+
     /// `Process2PublishKeyRequest`: the load to answer with, or `None` to stay silent.
-    fn publish_keys(
+    pub(crate) fn publish_keys(
         &mut self,
         key: UInt128,
         files: Vec<(UInt128, Vec<SizedTag>)>,
@@ -2116,7 +2138,7 @@ impl Kad {
                 } else if t.name.is(tag::KADAICHHASHPUB) {
                     if let TagValue::Bsob(b) = &t.value {
                         if let Ok(h) = <[u8; crate::aich::HASH_SIZE]>::try_from(&b[..]) {
-                            if e.aich_count() == 0 {
+                            if e.aich_count() == 0 && self.takes_aich_from(ip, port) {
                                 e.set_published_aich(&h);
                             }
                         }

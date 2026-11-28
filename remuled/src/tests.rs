@@ -111,7 +111,7 @@ fn an_amule_directory_loads() {
         "[eMule]\nNick=tester\nPort=4999\nUDPPort=4998\nMaxUpload=40\nMaxDownload=0\n\
          MaxConnections=77\nTempDir=tmp\nFilterLanIPs=0\nConnectToKad=1\nConnectToED2K=1\n\
          SlotAllocation=0\nQueueSizePref=7\nMaxSourcesPerFile=80\nShareHiddenFiles=1\n\
-         ServerKeepAliveTimeout=3\nKadSourceReaskMinutes=40\n",
+         ServerKeepAliveTimeout=3\nKadSourceReaskMinutes=40\nKadStrictAichPublishers=1\n",
     )
     .unwrap();
     std::fs::write(
@@ -146,6 +146,7 @@ fn an_amule_directory_loads() {
     assert_eq!(c.queue_size, 700);
     assert_eq!(c.max_sources_per_file, 80);
     assert!(c.share_hidden);
+    assert!(c.kad_strict_aich);
     assert_eq!(c.server_keepalive, Duration::from_secs(180), "in minutes");
     assert_eq!(c.kad_reask, Duration::from_secs(40 * 60));
     assert_eq!(
@@ -192,6 +193,7 @@ fn an_amule_directory_loads() {
     assert_eq!(l.client.queue_size, 5000);
     assert_eq!(l.client.max_sources_per_file, 300);
     assert!(!l.client.share_hidden);
+    assert!(!l.client.kad_strict_aich, "off by default");
     assert!(l.client.server_keepalive.is_zero());
     assert!(config::load(&e.0.join("missing")).is_err());
 }
@@ -310,6 +312,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         follow_symlinks: true,
         ipfilter_auto_update: None,
         share_exclude: Default::default(),
+        kad_strict_aich: false,
         server_keepalive: Duration::ZERO,
         kad_reask: Duration::from_secs(30 * 60),
         kad_max_searches: 30,

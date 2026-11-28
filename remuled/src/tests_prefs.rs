@@ -544,6 +544,7 @@ async fn changed_settings_reach_the_client() {
             assert!(!sw.add_servers_from_client, "off by default");
             assert_eq!(sw.dead_server_retries, Some(3), "on by default, 3 tries");
             assert!(!sw.share_hidden, "off by default");
+            assert!(!sw.kad_strict_aich, "off by default");
             assert_eq!(
                 sw.share_exclude,
                 remule_core::share_exclude::ShareExclude::amule_default(),
@@ -564,6 +565,15 @@ async fn changed_settings_reach_the_client() {
     }
     ec::answer(&paused(true), &s, false, &tx, &mut cv).await;
     assert!(rx.try_recv().is_err());
+    // `KadStrictAichPublishers`.
+    let strict = Packet::new(EC_OP_SET_PREFERENCES).with(
+        Tag::empty(EC_TAG_PREFS_KADEMLIA).with(Tag::int(EC_TAG_KADEMLIA_STRICT_AICH_PUBLISHERS, 1)),
+    );
+    ec::answer(&strict, &s, false, &tx, &mut cv).await;
+    match rx.try_recv() {
+        Ok(Control::Switches(sw)) => assert!(sw.kad_strict_aich),
+        other => panic!("{other:?}"),
+    }
     // `ExcludeSharePatterns`, with its regex switch.
     let exclude = |p: &str, re: bool| {
         Packet::new(EC_OP_SET_PREFERENCES).with(

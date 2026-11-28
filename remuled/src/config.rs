@@ -583,6 +583,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         server_keepalive: Duration::from_secs(
             60 * conf_int(&conf, "/eMule/ServerKeepAliveTimeout").map_or(0, |m| m.max(0) as u64),
         ),
+        kad_strict_aich: conf_int(&conf, "/eMule/KadStrictAichPublishers").is_some_and(|v| v != 0),
         share_hidden: conf_int(&conf, "/eMule/ShareHiddenFiles").is_some_and(|v| v != 0),
         follow_symlinks: follow_symlinks(&conf),
         ipfilter_auto_update: ipfilter_auto_update(&conf),

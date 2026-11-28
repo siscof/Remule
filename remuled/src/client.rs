@@ -169,6 +169,9 @@ pub struct ClientConfig {
     /// `ServerKeepAliveTimeout`: the server is pinged after this long
     /// without sending it anything (zero: never).
     pub server_keepalive: Duration,
+    /// `KadStrictAichPublishers`: AICH hashes from keyword publishers known
+    /// at a Kad version before 0x09 are refused.
+    pub kad_strict_aich: bool,
     /// `ShareHiddenFiles`: share files whose names start with a dot.
     pub share_hidden: bool,
     /// `FollowSymlinksInShares`: links in the shared folders are followed,
@@ -1142,6 +1145,7 @@ pub async fn run(
                     listening,
                     allow_lan: c.allow_lan,
                     trace_wire: kad::trace_from_env(),
+                    strict_aich_publishers: c.kad_strict_aich,
                     ip_filter: c.ip_filter.clone(),
                 },
             )
@@ -1995,6 +1999,12 @@ pub async fn run(
                             last_disk_check = None;
                         }
                         c.server_keepalive = s.server_keepalive;
+                        if s.kad_strict_aich != c.kad_strict_aich {
+                            c.kad_strict_aich = s.kad_strict_aich;
+                            if let Some(k) = &kad_node {
+                                k.handle.set_strict_aich_publishers(s.kad_strict_aich).await;
+                            }
+                        }
                         c.kad_max_searches = s.kad_max_searches;
                         // A shorter interval: the next search no later.
                         if s.kad_reask != c.kad_reask {
@@ -2678,6 +2688,7 @@ async fn restart_kad(
                 listening,
                 allow_lan: c.allow_lan,
                 trace_wire: kad::trace_from_env(),
+                strict_aich_publishers: c.kad_strict_aich,
                 ip_filter: c.ip_filter.clone(),
             },
         )

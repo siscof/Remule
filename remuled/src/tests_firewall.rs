@@ -289,6 +289,7 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         follow_symlinks: true,
         ipfilter_auto_update: None,
         share_exclude: Default::default(),
+        kad_strict_aich: false,
         server_keepalive: Duration::ZERO,
         kad_reask: Duration::from_secs(30 * 60),
         kad_max_searches: 30,

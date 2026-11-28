@@ -1258,6 +1258,8 @@ pub struct Switches {
     pub dead_server_retries: Option<u32>,
     /// `/eMule/ShareHiddenFiles`
     pub share_hidden: bool,
+    /// `/eMule/KadStrictAichPublishers`
+    pub kad_strict_aich: bool,
     /// `/eMule/ExcludeSharePatterns` and `ExcludeSharePatternsUseRegex`
     pub share_exclude: remule_core::share_exclude::ShareExclude,
     /// `/eMule/UAPPref`
@@ -1606,6 +1608,7 @@ impl PrefStore {
                     .min(u32::MAX.into()) as u32
             }),
             share_hidden: self.int(EC_TAG_DIRECTORIES_SHARE_HIDDEN) != 0,
+            kad_strict_aich: self.int(EC_TAG_KADEMLIA_STRICT_AICH_PUBLISHERS) != 0,
             share_exclude: remule_core::share_exclude::ShareExclude::new(
                 &self.text(EC_TAG_DIRECTORIES_EXCLUDE_PATTERNS),
                 self.int(EC_TAG_DIRECTORIES_EXCLUDE_REGEX) != 0,

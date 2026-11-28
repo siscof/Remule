@@ -717,11 +717,14 @@ async fn an_ec_client_drives_the_servers() {
         assert_eq!(r.opcode, EC_OP_NOOP);
         assert_eq!(names(&mut c), ["Alpha", "Gamma"]);
 
-        // amulecmd's connect: any server, the first that logs in.
+        // amulecmd's connect: any server, the first that logs in (two are
+        // tried at once without `SafeServerConnect`).
         let r = c.request(&Packet::new(EC_OP_CONNECT)).unwrap();
         assert_eq!(r.opcode, EC_OP_STRINGS);
         assert_eq!(r.message().unwrap(), "Connecting to eD2k...");
-        state_until(&mut c, |bits, p| bits == 1 && p == Some(alpha));
+        state_until(&mut c, |bits, p| {
+            bits == 1 && (p == Some(alpha) || p == Some(gamma))
+        });
         let r = c.request(&Packet::new(EC_OP_CONNECT)).unwrap();
         assert_eq!(r.message().unwrap(), "Already connected to eD2k.");
         let r = c.request(&Packet::new(EC_OP_DISCONNECT)).unwrap();

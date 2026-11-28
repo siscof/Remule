@@ -290,6 +290,7 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         ipfilter_auto_update: None,
         share_exclude: Default::default(),
         kad_strict_aich: false,
+        src_seeds: false,
         safe_connect: false,
         smart_id: Default::default(),
         server_keepalive: Duration::ZERO,

@@ -213,6 +213,8 @@ pub struct Tuning {
     pub file_buffer: u64,
     /// `AICHTrust`: the AICH root reported most is trusted.
     pub aich_trust_every_hash: bool,
+    /// `UseSrcSeeds`: rare downloads' sources saved at shutdown.
+    pub src_seeds: bool,
     /// `SourceReaskMinutes`: before asking a source again.
     pub reask: Duration,
     /// `FilterLanIPs`: LAN and loopback addresses are not taken as sources.
@@ -235,6 +237,7 @@ impl Default for Tuning {
             // aMule's default, 16 steps of 15000 bytes.
             file_buffer: 16 * 15000,
             aich_trust_every_hash: false,
+            src_seeds: false,
             reask: Duration::from_secs(15 * 60),
             filter_lan: true,
         }
@@ -480,6 +483,14 @@ pub async fn run_with(
     let mut direct_callbacks: HashMap<Ipv4Addr, Instant> = HashMap::new();
     let mut ticker = tokio::time::interval(config.tick);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // `LoadSourceSeeds` at start: what the last shutdown saved.
+    if queue.config().src_seeds {
+        for a in queue.load_seeds(Instant::now()) {
+            if let Action::Report(r) = a {
+                let _ = reports.send(r);
+            }
+        }
+    }
 
     let spawn = |conn: ConnId, how: How, conns: &mut HashMap<ConnId, ConnHandle>| {
         let (tx, rx) = mpsc::unbounded_channel();

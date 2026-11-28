@@ -2154,3 +2154,92 @@ fn a_sources_server_is_reported_from_its_hello() {
     w.tick_until(10, World::completed);
     assert!(w.reports.contains(&Report::PeerServer(server)));
 }
+
+/// `UseSrcSeeds`: at shutdown a rare download's HighID sources are saved
+/// next to its `.part.met`, and a queue started from it takes them again
+/// as source seeds (`SF_SOURCE_SEEDS`); off, nothing is written.
+#[test]
+fn source_seeds_survive_a_restart() {
+    let (dir, _d, h, mut q) = setup("q-seeds");
+    let now = Instant::now();
+    let src = |n: u8| {
+        let mut ep = Endpoint::new(SocketAddrV4::new(Ipv4Addr::new(10, n, 0, 2), 4662));
+        ep.user_hash = Some(Md4Hash([n; 16]));
+        ep.crypt = crypt::SUPPORTED;
+        ep
+    };
+    for n in 1..=3 {
+        q.add_source(h.ed2k, src(n), Origin::Server, now);
+    }
+    // A firewalled one, reached through a buddy: a LowID, not saved.
+    let mut fw = src(4);
+    fw.buddy = Some(crate::download_queue::BuddyRoute {
+        kad: SocketAddrV4::new(Ipv4Addr::new(10, 9, 9, 9), 4672),
+        id: ed2k_types::UInt128::new(9),
+    });
+    q.add_source(h.ed2k, fw, Origin::Kad, now);
+    let met = dir.temp().join("001.part.met");
+    let seeds = dir.temp().join("001.part.met.seeds");
+    assert!(met.is_file());
+
+    // Off (aMule's default): nothing saved.
+    q.shutdown(now);
+    assert!(!seeds.exists());
+    let mut t = tuning();
+    t.src_seeds = true;
+    q.set_tuning(&t);
+    q.shutdown(now);
+    assert!(seeds.is_file());
+
+    let mut c = config(&dir);
+    c.src_seeds = true;
+    let mut q = DownloadQueue::new(c);
+    assert!(q.add_file(PartFile::open(&met).unwrap()));
+    let reports = q.load_seeds(now);
+    assert_eq!(reports.len(), 3, "{reports:?}");
+    let mut got = q.sources_of(&h.ed2k);
+    got.sort_by_key(|(a, _, _)| *a);
+    let want: Vec<_> = (1..=3)
+        .map(|n| (src(n).addr, Origin::SourceSeeds, SourceState::Idle))
+        .collect();
+    assert_eq!(got, want);
+    assert_eq!(Origin::SourceSeeds.source_from(), 7);
+    assert_eq!(q.stats().by_origin, [0, 0, 0, 0, 3]);
+
+    // A damaged file is deleted, as aMule deletes it.
+    std::fs::write(&seeds, [0, 5, 1]).unwrap();
+    let mut q = DownloadQueue::new(config(&dir));
+    q.add_file(PartFile::open(&met).unwrap());
+    assert!(q.load_seeds(now).is_empty());
+    assert!(!seeds.exists());
+}
+
+/// A download with more than 20 sources is not seeded; of a rare one, at
+/// most ten, those connected first.
+#[test]
+fn only_rare_downloads_are_seeded() {
+    let (dir, _d, h, mut q) = setup("q-seeds-rare");
+    let now = Instant::now();
+    let mut t = tuning();
+    t.src_seeds = true;
+    q.set_tuning(&t);
+    for n in 1..=21 {
+        let ep = Endpoint::new(SocketAddrV4::new(Ipv4Addr::new(10, n, 0, 2), 4662));
+        q.add_source(h.ed2k, ep, Origin::Server, now);
+    }
+    q.save_seeds(1_800_000_000);
+    let seeds = dir.temp().join("001.part.met.seeds");
+    assert!(!seeds.exists(), "21 sources: not rare");
+
+    let (dir, _d, h, mut q) = setup("q-seeds-ten");
+    for n in 1..=15 {
+        let ep = Endpoint::new(SocketAddrV4::new(Ipv4Addr::new(10, n, 0, 2), 4662));
+        q.add_source(h.ed2k, ep, Origin::Server, now);
+    }
+    q.save_seeds(1_800_000_000);
+    let b = std::fs::read(dir.temp().join("001.part.met.seeds")).unwrap();
+    let back = crate::source_seeds::read(&b, 1_800_000_000).unwrap().unwrap();
+    assert_eq!(back.len(), 10);
+    // None connected: the newest first.
+    assert_eq!(back[0].id, u32::from_le_bytes([10, 15, 0, 2]));
+}

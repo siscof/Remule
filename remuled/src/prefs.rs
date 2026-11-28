@@ -1654,6 +1654,7 @@ impl PrefStore {
             preview_prio: self.int(EC_TAG_FILES_PREVIEW_PRIO) != 0,
             file_buffer: self.int(EC_TAG_CORETW_FILEBUFFER),
             aich_trust_every_hash: self.int(EC_TAG_FILES_AICH_TRUST) != 0,
+            src_seeds: self.int(EC_TAG_FILES_SAVE_SOURCES) != 0,
             filter_lan: self.int(EC_TAG_IPFILTER_FILTER_LAN) != 0,
             reask: std::time::Duration::from_secs(
                 60 * (self.int(EC_TAG_CORETW_SOURCE_REASK_MS) / 60000).clamp(15, 60),

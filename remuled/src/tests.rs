@@ -111,7 +111,8 @@ fn an_amule_directory_loads() {
         "[eMule]\nNick=tester\nPort=4999\nUDPPort=4998\nMaxUpload=40\nMaxDownload=0\n\
          MaxConnections=77\nTempDir=tmp\nFilterLanIPs=0\nConnectToKad=1\nConnectToED2K=1\n\
          SlotAllocation=0\nQueueSizePref=7\nMaxSourcesPerFile=80\nShareHiddenFiles=1\n\
-         ServerKeepAliveTimeout=3\nKadSourceReaskMinutes=40\nKadStrictAichPublishers=1\n",
+         ServerKeepAliveTimeout=3\nKadSourceReaskMinutes=40\nKadStrictAichPublishers=1\n\
+         [ExternalConnect]\nUseSrcSeeds=1\n",
     )
     .unwrap();
     std::fs::write(
@@ -147,6 +148,7 @@ fn an_amule_directory_loads() {
     assert_eq!(c.max_sources_per_file, 80);
     assert!(c.share_hidden);
     assert!(c.kad_strict_aich);
+    assert!(c.src_seeds);
     assert_eq!(c.server_keepalive, Duration::from_secs(180), "in minutes");
     assert_eq!(c.kad_reask, Duration::from_secs(40 * 60));
     assert_eq!(
@@ -194,6 +196,7 @@ fn an_amule_directory_loads() {
     assert_eq!(l.client.max_sources_per_file, 300);
     assert!(!l.client.share_hidden);
     assert!(!l.client.kad_strict_aich, "off by default");
+    assert!(!l.client.src_seeds, "off by default");
     assert!(l.client.server_keepalive.is_zero());
     assert!(config::load(&e.0.join("missing")).is_err());
 }
@@ -313,6 +316,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         ipfilter_auto_update: None,
         share_exclude: Default::default(),
         kad_strict_aich: false,
+        src_seeds: false,
         safe_connect: false,
         smart_id: Default::default(),
         server_keepalive: Duration::ZERO,
@@ -1023,6 +1027,8 @@ async fn lowid_server(
 /// `SmartIdCheck` (on by default): with `SmartIdState` at 3, the first
 /// LowID is refused and the next server tried, whose LowID is then taken;
 /// the state is written back to `amule.conf` as it changes.
+/// One attempt at a time (`SafeServerConnect`), so which server is
+/// refused is known.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lowid_after_a_highid_is_refused_once_more() {
     let d = TempDir::new("smart-id");
@@ -1035,7 +1041,8 @@ async fn a_lowid_after_a_highid_is_refused_once_more() {
     std::fs::write(
         amule.join("amule.conf"),
         format!(
-            "[eMule]\nNick=daemon\nPort={}\nConnectToKad=0\nConnectToED2K=1\nSmartIdState=3\n",
+            "[eMule]\nNick=daemon\nPort={}\nConnectToKad=0\nConnectToED2K=1\nSmartIdState=3\n\
+             SafeServerConnect=1\n",
             free_port()
         ),
     )

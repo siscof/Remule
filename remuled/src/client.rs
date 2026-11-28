@@ -169,6 +169,9 @@ pub struct ClientConfig {
     /// `ServerKeepAliveTimeout`: the server is pinged after this long
     /// without sending it anything (zero: never).
     pub server_keepalive: Duration,
+    /// `UseSrcSeeds`: rare downloads' sources saved at shutdown and taken
+    /// again at the next start.
+    pub src_seeds: bool,
     /// `SafeServerConnect`: one login attempt at a time, rather than two.
     pub safe_connect: bool,
     /// `SmartIdCheck` and `SmartIdState`: LowIDs refused after a HighID.
@@ -540,8 +543,8 @@ fn ec_status(i: EcInputs<'_>) -> Status {
         connections: q.connections as u32,
         sources: q.sources as u32,
         // GetSourceFrom: a server's sources as the local server's (SF_LOCAL_SERVER),
-        // Kad's, source exchange's, a link's (SF_LINK).
-        source_origins: [1u8, 3, 4, 6]
+        // Kad's, source exchange's, a link's (SF_LINK), the seeds'.
+        source_origins: [1u8, 3, 4, 6, 7]
             .into_iter()
             .zip(q.by_origin)
             .map(|(sf, n)| (sf, n as u64))
@@ -1104,6 +1107,7 @@ pub async fn run(
     qc.reask = c.reask;
     qc.ip_filter = c.ip_filter.clone();
     qc.bans = c.bans.clone();
+    qc.src_seeds = c.src_seeds;
     let ours_for_upload = qc.ours.clone();
     let ours_for_checks = qc.ours.clone();
     let queue = DownloadQueue::new(qc);

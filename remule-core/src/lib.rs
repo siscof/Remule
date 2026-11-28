@@ -37,6 +37,7 @@ pub mod part_file;
 pub mod publish;
 pub mod share_exclude;
 pub mod shared;
+pub mod source_seeds;
 pub mod statistics;
 pub mod udp_check;
 pub mod upload_queue;

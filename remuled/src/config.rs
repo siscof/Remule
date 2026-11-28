@@ -342,6 +342,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         .is_some_and(|v| v != 0);
 
     let servers = if prefs.connect_to_ed2k {
+        crate::bootstrap::unpack_local_server_met(dir, &mut notes);
         let statics = crate::ec_servers::read_static_servers(dir);
         let empty = ServerMet {
             version: 0,

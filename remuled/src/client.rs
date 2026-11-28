@@ -1851,7 +1851,13 @@ pub async fn run(
     if let Some(k) = kad_node {
         k.save().await?;
     }
-    server_list.save_if_changed(&c.config);
+    // ~CServerList: written at every shutdown while eD2k is on (a client
+    // without external connections, as remule's own commands run it, only
+    // when it changed).
+    match &c.ec {
+        Some(e) if e.ed2k => server_list.save(&c.config),
+        _ => server_list.save_if_changed(&c.config),
+    }
     for f in queue.progress() {
         info!(
             "{}: {} of {}{}",

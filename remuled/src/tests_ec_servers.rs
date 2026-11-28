@@ -842,8 +842,9 @@ async fn an_ec_client_stops_and_starts_kad() {
         .expect("the daemon did not stop")
         .unwrap()
         .unwrap();
-    // Kad's state was saved when it stopped.
+    // Kad's state was saved when it stopped; eD2k is off, so no server.met.
     assert!(d.0.join("preferencesKad.dat").is_file());
+    assert!(!d.0.join("server.met").exists());
 }
 
 /// A web server that answers every request with `body`.
@@ -1302,4 +1303,56 @@ async fn a_server_added_by_name_is_resolved_and_connected_to() {
         .iter()
         .map(ServerInfo::from_record)
         .any(|s| s.dyn_ip == "localhost" && s.port == beta));
+}
+
+/// `~CServerList`: with eD2k on, `server.met` is written at shutdown even
+/// when nothing changed (here: one written with the old `0x0E` header
+/// comes back with aMule's `0xE0`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_server_list_is_written_at_every_shutdown() {
+    let d = TempDir::new("save-at-exit");
+    let ec_port = free_port();
+    std::fs::write(
+        d.0.join("amule.conf"),
+        format!(
+            "[eMule]\nPort={}\nUDPPort={}\nConnectToKad=0\nConnectToED2K=1\nAutoconnect=0\n\
+             [ExternalConnect]\nAcceptExternalConnections=1\nECPort={ec_port}\nECPassword={SECRET}\n",
+            free_port(),
+            free_port()
+        ),
+    )
+    .unwrap();
+    let old = ServerMet {
+        version: 0x0E,
+        servers: vec![record(free_port(), "Alpha")],
+        legacy_counts: false,
+    }
+    .write();
+    assert_eq!(old[0], 0x0E);
+    std::fs::write(d.0.join("server.met"), &old).unwrap();
+    let loaded = config::load(&d.0).unwrap();
+    let daemon = tokio::spawn(crate::client::run(
+        loaded.client,
+        Vec::new(),
+        Vec::new(),
+        std::future::pending(),
+    ));
+    wait_for_ec(ec_port).await;
+    tokio::task::spawn_blocking(move || {
+        let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        assert_eq!(
+            c.request(&Packet::new(EC_OP_SHUTDOWN)).unwrap().opcode,
+            EC_OP_NOOP
+        );
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
+    let now = std::fs::read(d.0.join("server.met")).unwrap();
+    assert_eq!(now[0], 0xE0);
+    assert_eq!(ServerMet::read(&now).unwrap().servers.len(), 1);
 }

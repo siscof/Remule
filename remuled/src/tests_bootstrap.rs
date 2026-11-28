@@ -276,3 +276,43 @@ async fn server_lists_and_nodes_dat_are_fetched_and_kept() {
         assert!(!e.0.join("nodes.dat.download").exists());
     }
 }
+
+/// A packed local `server.met` (`LoadServerMet` runs `UnpackArchive` on
+/// it) is replaced by the list it holds; one that holds none is left,
+/// with a note; a plain one is not touched.
+#[test]
+fn a_packed_local_server_met_is_unpacked_in_place() {
+    use std::io::Write;
+    let d = TempDir::new("packed-met");
+    let path = d.0.join("server.met");
+    let plain = ServerMet {
+        version: VERSION,
+        servers: vec![ServerRecord {
+            ip: Ipv4Addr::new(198, 51, 100, 1),
+            port: 4661,
+            tags: Vec::new(),
+        }],
+        legacy_counts: false,
+    }
+    .write();
+    let gz = |b: &[u8]| {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(b).unwrap();
+        e.finish().unwrap()
+    };
+    let mut notes = Vec::new();
+    std::fs::write(&path, gz(&plain)).unwrap();
+    bootstrap::unpack_local_server_met(&d.0, &mut notes);
+    assert_eq!(std::fs::read(&path).unwrap(), plain);
+    assert!(notes.is_empty());
+    // Plain: as it is.
+    bootstrap::unpack_local_server_met(&d.0, &mut notes);
+    assert_eq!(std::fs::read(&path).unwrap(), plain);
+    // Packed text: left, and told.
+    let junk = gz(b"<html>not a list</html>");
+    std::fs::write(&path, &junk).unwrap();
+    bootstrap::unpack_local_server_met(&d.0, &mut notes);
+    assert_eq!(std::fs::read(&path).unwrap(), junk);
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].contains("unknown format encountered"), "{notes:?}");
+}

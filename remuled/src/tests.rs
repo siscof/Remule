@@ -506,6 +506,58 @@ fn the_ip_filter_loads_as_amule_does() {
     assert_eq!(std::fs::read(dir.join("ipfilter.dat")).unwrap(), list);
 }
 
+/// An IP filter update asks for the list only if newer than `ipfilter.dat`
+/// when that came from the same URL (`checkDownloadNewer`), keeps the file
+/// on a 304 (`HTTP_Skipped`), and asks in full again once the file was
+/// deleted (`CIPFilter::CIPFilter`).
+#[tokio::test]
+async fn an_ip_filter_update_is_skipped_when_not_newer() {
+    use ed2k_formats::amule_conf::ConfFile;
+
+    let d = TempDir::new("ipfilter-newer");
+    let dir = &d.0;
+    let conf = || ConfFile::from_bytes(&std::fs::read(dir.join("amule.conf")).unwrap_or_default());
+    let f = config::ip_filter(dir, &conf(), &mut Vec::new(), &mut Vec::new());
+    let (url, mut seen) =
+        crate::http::tests::conditional_web(b"1.0.0.0 - 1.0.0.255 , 0 , a\n").await;
+    let dat = dir.join("ipfilter.dat");
+
+    // Not downloaded before: in full, and the URL remembered.
+    client::update_ip_filter(dir.clone(), url.clone(), f.clone()).await;
+    assert!(!seen.recv().await.unwrap().contains("if-modified-since"));
+    assert!(f.blocks_client(Ipv4Addr::new(1, 0, 0, 5)));
+    assert_eq!(conf().get(config::IPFILTER_LAST_URL), Some(url.as_str()));
+
+    // From the same URL: dated as the file, which a 304 leaves alone.
+    std::fs::write(&dat, "2.0.0.0 - 2.0.0.255 , 0 , mine\n").unwrap();
+    let mtime = std::fs::metadata(&dat).unwrap().modified().unwrap();
+    client::update_ip_filter(dir.clone(), url.clone(), f.clone()).await;
+    let head = seen.recv().await.unwrap();
+    let date = crate::http::http_date(mtime).to_ascii_lowercase();
+    assert!(
+        head.contains(&format!("\r\nif-modified-since: {date}\r\n")),
+        "{head}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&dat).unwrap(),
+        "2.0.0.0 - 2.0.0.255 , 0 , mine\n"
+    );
+
+    // From another URL: in full.
+    let other = format!("{url}?mirror");
+    client::update_ip_filter(dir.clone(), other.clone(), f.clone()).await;
+    assert!(!seen.recv().await.unwrap().contains("if-modified-since"));
+    assert_eq!(conf().get(config::IPFILTER_LAST_URL), Some(other.as_str()));
+    assert!(std::fs::read_to_string(&dat).unwrap().ends_with(", a\n"));
+
+    // The file deleted: the placeholder made, the URL forgotten.
+    std::fs::remove_file(&dat).unwrap();
+    config::ip_filter(dir, &conf(), &mut Vec::new(), &mut Vec::new());
+    assert_eq!(conf().get(config::IPFILTER_LAST_URL), Some(""));
+    client::update_ip_filter(dir.clone(), other, f.clone()).await;
+    assert!(!seen.recv().await.unwrap().contains("if-modified-since"));
+}
+
 /// With loopback blocked in `ipfilter_static.dat`, the daemon neither logs
 /// into a server on 127.0.0.1 nor talks to a peer connecting from there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -191,6 +191,11 @@ const IPFILTER_STATIC_PLACEHOLDER: &str = concat!(
     "# place them in this file. aMule will not change this file.\n",
 );
 
+/// `GetLastHTTPDownloadURL(HTTP_IPFilter)`: the URL `ipfilter.dat` was last
+/// downloaded from. Only an update from that same URL asks for the list if
+/// newer than the file there (`checkDownloadNewer`).
+pub const IPFILTER_LAST_URL: &str = "/HTTPDownload/URL_1";
+
 /// The names an IP filter archive's list goes by (`ipfilter_files`).
 pub const IPFILTER_MEMBERS: &[&str] = &["ipfilter.dat", "guardian.p2p", "guarding.p2p"];
 
@@ -257,6 +262,14 @@ pub fn ip_filter(
         if !p.exists() {
             if let Err(e) = std::fs::write(&p, text) {
                 notes.push(format!("{}: {e}", p.display()));
+            } else if name == "ipfilter.dat"
+                && conf.get(IPFILTER_LAST_URL).is_some_and(|u| !u.is_empty())
+            {
+                // `CIPFilter::CIPFilter`: downloaded again in full if the
+                // user deleted the file, whatever the placeholder's date.
+                if let Err(e) = update_conf(dir, |c| c.set(IPFILTER_LAST_URL, "")) {
+                    notes.push(e);
+                }
             }
         }
     }

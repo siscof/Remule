@@ -6,9 +6,8 @@
 //! Each node is its label, an untranslated format string ("Uptime: %s"),
 //! with its ID and key, its values (typed so the client can format them),
 //! and its visible children. The nodes, their order, IDs, keys and value
-//! types are aMule's; what remuled does not count yet (overheads, upload
-//! sessions, client types, Kad buddies) reads as zero, as on an aMule that
-//! has seen none.
+//! types are aMule's; what remuled does not count yet (overheads, client
+//! types, Kad buddies) reads as zero, as on an aMule that has seen none.
 
 use remule_ec::codes::*;
 use remule_ec::{Packet, Tag};
@@ -36,11 +35,23 @@ pub struct TreeData {
     pub average_connections: f64,
     pub active_uploads: u64,
     pub waiting_uploads: u64,
+    /// Upload slots ended this session having sent something, and not
+    /// (`AddSuccessfulUpload`, `AddFailedUpload`).
+    pub upload_sessions_success: u64,
+    pub upload_sessions_failed: u64,
+    /// Seconds the successful ones lasted, together (`AddUploadTime`).
+    pub upload_time_total: u64,
     pub found_sources: u64,
     /// Sources sending us data.
     pub active_downloads: u64,
+    /// Peers the IP filter blocked, each check counted (`AddFilteredClient`).
+    pub clients_filtered: u64,
     pub servers_total: u64,
     pub servers_failed: u64,
+    /// Servers removed this session (`DeleteServer`).
+    pub servers_deleted: u64,
+    /// Servers the IP filter blocked, each check counted (`AddFilteredServer`).
+    pub servers_filtered: u64,
     pub users_on_working: u64,
     pub files_on_working: u64,
     pub total_users: u64,
@@ -239,12 +250,12 @@ pub fn tree(d: &TreeData) -> Tag {
         (
             "Total successful upload sessions: %s",
             "upload_sessions_success",
-            counter(0),
+            counter(d.upload_sessions_success),
         ),
         (
             "Total failed upload sessions: %s",
             "upload_sessions_failed",
-            counter(0),
+            counter(d.upload_sessions_failed),
         ),
     ];
     for (label, key, values) in up {
@@ -252,13 +263,18 @@ pub fn tree(d: &TreeData) -> Tag {
     }
     // The total upload time, a counter outside the tree, takes an ID.
     ids.next();
-    // Averaged over no successful session: hidden.
+    // `CStatTreeItemAverage` (dmTime): the total time over the successful
+    // sessions, as a 32-bit time; hidden over none.
+    let avg_time = d
+        .upload_time_total
+        .checked_div(d.upload_sessions_success)
+        .unwrap_or(0);
     let mut avg = ids.node(
         "Average upload time: %s",
         Some("upload_avg_time"),
-        Vec::new(),
+        vec![typed(avg_time & u64::from(u32::MAX), EC_VALUE_TIME)],
     );
-    avg.visible = false;
+    avg.visible = d.upload_sessions_success != 0;
     uploads.children.push(avg);
 
     let mut downloads = ids.node("Downloads", Some("downloads"), Vec::new());
@@ -399,7 +415,11 @@ pub fn tree(d: &TreeData) -> Tag {
     // making but first in the list.
     let mut clients = ids.node("Clients", Some("clients"), Vec::new());
     let unknown = ids.node("Unknown: %s", Some("clients_unknown"), counter(0));
-    let filtered = ids.node("Filtered: %s", Some("clients_filtered"), counter(0));
+    let filtered = ids.node(
+        "Filtered: %s",
+        Some("clients_filtered"),
+        counter(d.clients_filtered),
+    );
     let banned = ids.node("Banned: %s", Some("clients_banned"), counter(0));
     let mut keys = ids.node("Kad receiver keys", Some("kad_receiver_keys"), Vec::new());
     for (name, valid, missing) in [
@@ -468,8 +488,16 @@ pub fn tree(d: &TreeData) -> Tag {
             vec![value(d.servers_failed)],
         ),
         ("Total: %s", "servers_total", counter(d.servers_total)),
-        ("Deleted Servers: %s", "servers_deleted", counter(0)),
-        ("Filtered Servers: %s", "servers_filtered", counter(0)),
+        (
+            "Deleted Servers: %s",
+            "servers_deleted",
+            counter(d.servers_deleted),
+        ),
+        (
+            "Filtered Servers: %s",
+            "servers_filtered",
+            counter(d.servers_filtered),
+        ),
         (
             "Users on Working Servers: %llu",
             "servers_users_working",
@@ -769,8 +797,14 @@ impl TreeTrack {
             connections: now.connections,
             active_uploads: now.active_uploads,
             waiting_uploads: now.waiting_uploads,
+            upload_sessions_success: now.upload_sessions.successful,
+            upload_sessions_failed: now.upload_sessions.failed,
+            upload_time_total: now.upload_sessions.upload_secs,
             found_sources: now.found_sources,
             active_downloads: now.active_downloads,
+            clients_filtered: now.clients_filtered,
+            servers_deleted: now.servers_deleted,
+            servers_filtered: now.servers_filtered,
             servers_total: now.servers.len() as u64,
             servers_failed: now.servers.iter().filter(|s| s.failed > 0).count() as u64,
             users_on_working: now
@@ -822,8 +856,15 @@ pub struct Moment {
     pub connections: u64,
     pub active_uploads: u64,
     pub waiting_uploads: u64,
+    /// How the upload slots ended so far.
+    pub upload_sessions: remule_core::upload_queue::SessionStats,
     pub found_sources: u64,
     pub active_downloads: u64,
+    /// What the IP filter blocked so far, peers and servers.
+    pub clients_filtered: u64,
+    pub servers_filtered: u64,
+    /// Servers removed this session.
+    pub servers_deleted: u64,
     pub servers: Vec<ed2k_formats::server_met::ServerInfo>,
     pub shared_count: u64,
     pub shared_size: u64,

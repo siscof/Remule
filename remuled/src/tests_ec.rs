@@ -608,6 +608,53 @@ fn download_ids_and_speeds_last_while_the_download_does() {
     assert!(v[0].ecid != one && v[0].ecid != two);
 }
 
+/// `EC_OP_RENAME_FILE`: a download in progress is renamed by the
+/// downloader, with aMule's refusals; anything else is a shared file's.
+#[tokio::test]
+async fn a_download_is_renamed_as_rename_file_renames_it() {
+    let s = Status {
+        downloads: vec![
+            download(1, 1, ec::ps::EMPTY),
+            download(2, 2, ec::ps::COMPLETE),
+            download(3, 3, ec::ps::COMPLETING),
+            download(4, 0xEE, ec::ps::READY),
+        ],
+        ..Default::default()
+    };
+    let rename = |b: u8, name: &str| {
+        Packet::new(EC_OP_RENAME_FILE)
+            .with(Tag::hash(EC_TAG_KNOWNFILE, [b; 16]))
+            .with(Tag::string(EC_TAG_PARTFILE_NAME, name))
+    };
+    let (r, _, seen) = ask(rename(1, "new name.iso"), &s, false).await;
+    assert_eq!(r.opcode, EC_OP_NOOP);
+    assert_eq!(
+        seen,
+        [format!("Rename(\"new name.iso\") {}", "01".repeat(16))]
+    );
+    for (b, name, why) in [
+        (1, "", "Invalid file name."),
+        (1, "../out.iso", "Unable to rename file."),
+        (1, "dir/out.iso", "Unable to rename file."),
+        (3, "x.iso", "Unable to rename file."),
+    ] {
+        let (r, _, seen) = ask(rename(b, name), &s, false).await;
+        assert_eq!(
+            (r.opcode, r.message().unwrap().as_str()),
+            (EC_OP_FAILED, why)
+        );
+        assert!(seen.is_empty(), "{name}: nothing forwarded");
+    }
+    // The downloader's own refusal is the reply.
+    let (r, ..) = ask(rename(0xEE, "x.iso"), &s, false).await;
+    assert_eq!(r.message().unwrap(), "disk full");
+    // A complete download, or no download: a shared file's rename.
+    for b in [2, 9] {
+        let (_, _, seen) = ask(rename(b, "x.iso"), &s, false).await;
+        assert_eq!(seen, ["shared"]);
+    }
+}
+
 #[tokio::test]
 async fn partfile_commands_check_their_targets() {
     let s = Status {
@@ -950,6 +997,22 @@ async fn an_ec_client_adds_pauses_and_cancels_a_download() {
         };
         assert_eq!(ask(cat(0)).opcode, EC_OP_NOOP);
         assert_eq!(ask(cat(3)).message().unwrap(), "No such category: 3");
+        // Renamed: shown at once, kept in the met; never to a path.
+        let rename = |n: &str| {
+            Packet::new(EC_OP_RENAME_FILE)
+                .with(Tag::hash(EC_TAG_KNOWNFILE, hash.0))
+                .with(Tag::string(EC_TAG_PARTFILE_NAME, n))
+        };
+        assert_eq!(ask(rename("Other Film.mkv")).opcode, EC_OP_NOOP);
+        queue_until(&mut ask, &|q| {
+            q.tags[0].child_str(EC_TAG_PARTFILE_NAME) == "Other Film.mkv"
+        });
+        assert_eq!(
+            remule_core::PartFile::open(&met).unwrap().name(),
+            "Other Film.mkv"
+        );
+        let r = ask(rename("../Other Film.mkv"));
+        assert_eq!(r.message().unwrap(), "Unable to rename file.");
         // Cancelled: gone from the queue and the disk.
         assert_eq!(
             ask(Packet::new(EC_OP_PARTFILE_DELETE).with(target())).opcode,

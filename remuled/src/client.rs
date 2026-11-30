@@ -1490,7 +1490,7 @@ pub async fn run(
                     }
                     Some(Control::File { file, op, reply }) => {
                         let (tx, rx) = oneshot::channel();
-                        let r = match cmd.send(Command::File { file, op, reply: tx }) {
+                        let r = match cmd.send(Command::File { file, op: op.clone(), reply: tx }) {
                             Ok(()) => rx.await.unwrap_or_else(|_| Err("Already shutting down.".into())),
                             Err(_) => Err("Already shutting down.".into()),
                         };
@@ -1510,6 +1510,10 @@ pub async fn run(
                                 FileOp::SwapA4afHere => info!("[{t:>5}s] {name}: A4AF sources swapped to it"),
                                 FileOp::SwapA4afOthers => info!("[{t:>5}s] {name}: sources swapped to other files"),
                                 FileOp::A4afAuto(_) => {}
+                                FileOp::Rename(new) => {
+                                    info!("[{t:>5}s] {name}: renamed to '{new}'");
+                                    names.insert(file, new);
+                                }
                             }
                         }
                         download_changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

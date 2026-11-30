@@ -333,6 +333,32 @@ fn a_file_downloads_from_one_seeder() {
     assert_eq!(w.q.stats().connections, 0);
 }
 
+/// `CSharedFileList::RenameFile` for a download: the name is saved in its
+/// met at once and the file completes under it; a finished one is left
+/// alone, an unknown one is not found.
+#[test]
+fn a_renamed_download_keeps_and_completes_under_its_new_name() {
+    let (dir, d, h, mut q) = setup("q-rename");
+    assert_eq!(q.rename(&Md4Hash([9; 16]), "x.bin"), None);
+    assert_eq!(q.rename(&h.ed2k, "new name.bin"), Some(true));
+    let met = q.files().next().unwrap().met_path().to_owned();
+    assert_eq!(PartFile::open(&met).unwrap().name(), "new name.bin");
+    assert_eq!(q.progress()[0].name, "new name.bin");
+
+    let mut w = World::new(q);
+    let s = seeder_at(1, &d, &h, PartStatus::Complete);
+    let ep = s.endpoint();
+    w.add_seeder(s);
+    w.add_source(h.ed2k, ep);
+    w.tick_until(10, World::completed);
+    let path = dir.incoming().join("new name.bin");
+    assert_eq!(std::fs::read(&path).unwrap(), *d);
+    assert!(!dir.incoming().join("test file.bin").exists());
+    // Complete: refused, and its name kept.
+    assert_eq!(w.q.rename(&h.ed2k, "later.bin"), Some(false));
+    assert_eq!(w.q.files().next().unwrap().name(), "new name.bin");
+}
+
 #[test]
 fn source_exchange_finds_the_rest() {
     let (_dir, d, h, q) = setup("q-sx");

@@ -232,6 +232,48 @@ fn a_slot_ends_with_its_connection() {
 }
 
 #[test]
+fn ended_slots_are_counted_successful_or_failed() {
+    use crate::upload_queue::SessionStats;
+    let mut q = two_slots();
+    let t = Instant::now();
+    let (h1, h2) = (Md4Hash([1; 16]), Md4Hash([2; 16]));
+    // The first gets a slot at once, the second a second later.
+    ask(&mut q, asker(1), t);
+    ask(&mut q, asker(2), t);
+    q.process(0, t + Duration::from_secs(2));
+    assert_eq!(q.slot_count(), 2);
+    // One sent something and ends 90.5 s on; the other sent nothing.
+    q.sent(&h1, 1000, t + Duration::from_secs(10));
+    assert!(q.ended_at(&h1, t + Duration::from_millis(90_500)));
+    q.set_connected(&h2, false);
+    assert!(
+        !q.ended_at(&h1, t + Duration::from_secs(100)),
+        "counted once"
+    );
+    assert_eq!(
+        q.session_stats(),
+        SessionStats {
+            successful: 1,
+            failed: 1,
+            upload_secs: 90,
+        }
+    );
+    // A slot given back for others to have their turn ended too.
+    let t = t + Duration::from_secs(200);
+    ask(&mut q, asker(1), t);
+    ask(&mut q, asker(2), t);
+    q.process(0, t + Duration::from_secs(2));
+    ask(&mut q, asker(3), t + Duration::from_secs(4));
+    q.process(0, t + Duration::from_secs(6));
+    assert_eq!(
+        q.sent(&h1, 11 << 20, t + Duration::from_secs(30)),
+        Some(QueueAction::TakeSlot(h1))
+    );
+    assert_eq!(q.session_stats().successful, 2);
+    assert_eq!(q.session_stats().upload_secs, 90 + 30);
+}
+
+#[test]
 fn credits_are_kept_in_clients_met() {
     let dir = TempDir::new("credits");
     let cfg = dir.0.join("config");

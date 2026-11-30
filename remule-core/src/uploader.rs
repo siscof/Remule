@@ -448,7 +448,7 @@ impl Uploader {
                     }
                 }
                 Event::UploadEnded => {
-                    self.queue.ended(&p.user_hash);
+                    self.queue.ended_at(&p.user_hash, now);
                 }
                 Event::AichRequested { hash, part, root } => {
                     send.push(self.aich_answer(hash, part, root));

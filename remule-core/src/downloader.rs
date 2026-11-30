@@ -55,6 +55,9 @@ pub enum Command {
     Progress(tokio::sync::oneshot::Sender<(Vec<FileProgress>, QueueStats)>),
     /// The upload slots and their peers.
     Uploads(tokio::sync::oneshot::Sender<Vec<crate::uploader::UploadView>>),
+    /// The upload slots held now, and how those that ended went (for the
+    /// statistics tree); none without an uploader.
+    UploadSessions(tokio::sync::oneshot::Sender<(usize, crate::upload_queue::SessionStats)>),
     /// The file data received and sent so far: the session's counts for
     /// the statistics.
     Traffic(tokio::sync::oneshot::Sender<crate::statistics::Totals>),
@@ -541,6 +544,12 @@ pub async fn run_with(
                             });
                         }
                         let _ = reply.send(v);
+                        Vec::new()
+                    }
+                    Some(Command::UploadSessions(reply)) => {
+                        let _ = reply.send(uploader.as_ref().map_or_else(Default::default, |u| {
+                            (u.queue().slot_count(), u.queue().session_stats())
+                        }));
                         Vec::new()
                     }
                     Some(Command::Traffic(reply)) => {

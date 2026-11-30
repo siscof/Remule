@@ -1685,6 +1685,14 @@ pub async fn run(
                             }
                             None => (0, 0),
                         };
+                        // The slots held, and how those that ended went.
+                        let (slots, upload_sessions) = {
+                            let (tx, rx) = oneshot::channel();
+                            match cmd.send(Command::UploadSessions(tx)) {
+                                Ok(()) => rx.await.unwrap_or_default(),
+                                Err(_) => Default::default(),
+                            }
+                        };
                         let moment = crate::ec_stats::Moment {
                             uptime: statistics.uptime(now_i).as_secs(),
                             session_sent: session.sent,
@@ -1695,10 +1703,14 @@ pub async fn run(
                                 .filter(|_| server.is_some())
                                 .map(|(_, t)| u64::from(unix_now().saturating_sub(t))),
                             connections: view.connections.into(),
-                            active_uploads: 0,
+                            active_uploads: slots as u64,
                             waiting_uploads: view.upload_queue.into(),
+                            upload_sessions,
                             found_sources: view.sources.into(),
                             active_downloads: view.downloads.iter().map(|d| u64::from(d.transferring)).sum(),
+                            clients_filtered: c.ip_filter.as_ref().map_or(0, |f| f.filtered_clients()),
+                            servers_filtered: c.ip_filter.as_ref().map_or(0, |f| f.filtered_servers()),
+                            servers_deleted: server_list.deleted(),
                             servers: server_list.entries().to_vec(),
                             shared_count,
                             shared_size,

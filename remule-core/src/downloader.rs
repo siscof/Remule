@@ -53,6 +53,8 @@ pub enum Command {
     },
     /// Where each file stands, and the bytes received so far.
     Progress(tokio::sync::oneshot::Sender<(Vec<FileProgress>, QueueStats)>),
+    /// The upload slots and their peers.
+    Uploads(tokio::sync::oneshot::Sender<Vec<crate::uploader::UploadView>>),
     /// The file data received and sent so far: the session's counts for
     /// the statistics.
     Traffic(tokio::sync::oneshot::Sender<crate::statistics::Totals>),
@@ -179,6 +181,30 @@ enum NetEvent {
 struct ConnHandle {
     tx: mpsc::UnboundedSender<Packet>,
     task: JoinHandle<()>,
+    /// File data written to the peer so far (`GetSessionUp`, counted as it
+    /// leaves, not as it is queued).
+    sent: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// The file data a part packet carries: its payload less the hash and the
+/// offsets (`OP_SENDINGPART`, `_I64`) or the offset and packed size
+/// (`OP_COMPRESSEDPART`, `_I64`). 0 for any other packet.
+fn part_data_len(p: &Packet) -> u64 {
+    use ed2k_types::ed2k::client_tcp::{Extended as X, Standard as S};
+    use ed2k_types::Protocol;
+    let header = if p.protocol == Protocol::Edonkey as u8 && p.opcode == u8::from(S::SendingPart) {
+        24
+    } else if p.protocol == Protocol::Emule as u8 {
+        match X::try_from(p.opcode) {
+            Ok(X::SendingPartI64) => 32,
+            Ok(X::CompressedPart) => 24,
+            Ok(X::CompressedPartI64) => 28,
+            _ => return 0,
+        }
+    } else {
+        return 0;
+    };
+    (p.payload.len() as u64).saturating_sub(header)
 }
 
 enum How {
@@ -192,6 +218,7 @@ async fn conn_task(
     mut rx: mpsc::UnboundedReceiver<Packet>,
     events: mpsc::UnboundedSender<NetEvent>,
     cfg: ConnConfig,
+    sent: Arc<std::sync::atomic::AtomicU64>,
 ) {
     let how_addr = match &how {
         How::Outgoing(a, _) => Some(*a),
@@ -260,6 +287,10 @@ async fn conn_task(
             }
             if writer.send(&p, Priority::Control).await.is_err() {
                 break;
+            }
+            let data = part_data_len(&p);
+            if data > 0 {
+                sent.fetch_add(data, std::sync::atomic::Ordering::Relaxed);
             }
         }
         let _ = writer.shutdown().await;
@@ -343,8 +374,16 @@ pub async fn run_with(
 
     let spawn = |conn: ConnId, how: How, conns: &mut HashMap<ConnId, ConnHandle>| {
         let (tx, rx) = mpsc::unbounded_channel();
-        let task = tokio::spawn(conn_task(conn, how, rx, net_tx.clone(), conn_cfg.clone()));
-        conns.insert(conn, ConnHandle { tx, task });
+        let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let task = tokio::spawn(conn_task(
+            conn,
+            how,
+            rx,
+            net_tx.clone(),
+            conn_cfg.clone(),
+            sent.clone(),
+        ));
+        conns.insert(conn, ConnHandle { tx, task, sent });
     };
 
     loop {
@@ -491,6 +530,17 @@ pub async fn run_with(
                         .collect(),
                     Some(Command::Progress(reply)) => {
                         let _ = reply.send((queue.progress(), queue.stats()));
+                        Vec::new()
+                    }
+                    Some(Command::Uploads(reply)) => {
+                        let mut v = uploader.as_ref().map(|u| u.uploads()).unwrap_or_default();
+                        // What actually went out on each peer's connection.
+                        for u in &mut v {
+                            u.wire_sent = u.conn.and_then(|c| conns.get(&c)).map(|h| {
+                                h.sent.load(std::sync::atomic::Ordering::Relaxed)
+                            });
+                        }
+                        let _ = reply.send(v);
                         Vec::new()
                     }
                     Some(Command::Traffic(reply)) => {

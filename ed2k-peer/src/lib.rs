@@ -19,6 +19,7 @@ pub mod hello;
 pub mod packets;
 pub mod part_status;
 pub mod secident;
+pub mod software;
 pub mod sources;
 pub mod udp;
 pub mod upload;

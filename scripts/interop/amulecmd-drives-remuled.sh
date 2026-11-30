@@ -8,8 +8,9 @@
 # server in server.met (fake_ed2k_server.py, which also answers searches)
 # and a shared folder. amulecmd, built from the aMule-org source remule is
 # ported from, logs in with the SRP login and runs what a user would:
-# status, servers, shared files, adding, pausing, resuming and cancelling a
-# download, a search and downloading its result, and shutdown. Each answer
+# status, servers, shared files, an upload to a remule downloader (show ul),
+# adding, pausing, resuming and cancelling a download, a search and
+# downloading its result, and shutdown. Each answer
 # is checked against what remuled must have said. Nothing touches the real
 # network.
 #
@@ -17,11 +18,13 @@
 # Environment:
 #   REMULED=target/release/remuled   the daemon
 #   AMULECMD=amulecmd                aMule's command-line client
+#   REMULE=target/release/remule     the downloader taking the upload
 #   KEEP=1                           keep the work directory
 
 set -euo pipefail
 
 REMULED=$(realpath "${REMULED:-target/release/remuled}")
+REMULE=$(realpath "${REMULE:-target/release/remule}")
 AMULECMD=${AMULECMD:-amulecmd}
 HERE=$(dirname "$(realpath "$0")")
 TCP_PORT=4662
@@ -31,6 +34,7 @@ EC_PASS=interop
 
 command -v "$AMULECMD" >/dev/null || { echo "missing $AMULECMD"; exit 2; }
 [ -x "$REMULED" ] || { echo "missing $REMULED (cargo build --release -p remuled)"; exit 2; }
+[ -x "$REMULE" ] || { echo "missing $REMULE (cargo build --release -p remule-cli)"; exit 2; }
 
 WORK=$(mktemp -d)
 CFG="$WORK/amule"
@@ -112,6 +116,7 @@ ConnectToED2K=1
 Autoconnect=1
 Reconnect=1
 FilterLanIPs=0
+MaxUpload=1
 [ExternalConnect]
 AcceptExternalConnections=1
 ECAddress=127.0.0.1
@@ -164,6 +169,15 @@ expect 10 "127\.0\.0\.1:$SERVER_PORT|127\.0\.0\.1.*$SERVER_PORT" show servers
 expect 60 "interop shared file\.bin" show shared
 # The statistics tree, as amulecmd prints it.
 expect 10 "Number of Shared Files: 1" statistics
+
+# An upload: a remule downloader takes the shared file from remuled, at
+# 1 KiB/s (MaxUpload=1), so its slot is there long enough to be listed.
+LINK=$("$REMULE" hash "$WORK/share/interop shared file.bin" | grep -m1 '^ed2k://')
+"$REMULE" download "${LINK}|sources,127.0.0.1:$TCP_PORT|/" --allow-lan --nick "interop downloader" \
+	--config "$WORK/dl" --temp "$WORK/dl/temp" --incoming "$WORK/dl/incoming" \
+	--port 4700 --udp-port 4710 --duration 120 >"$WORK/downloader.log" 2>&1 &
+PIDS+=($!)
+expect 60 "interop downloader.*interop shared file\.bin" show ul
 
 # A download from a link: listed, paused, resumed, cancelled.
 HASH=0123456789ABCDEF0123456789ABCDEF

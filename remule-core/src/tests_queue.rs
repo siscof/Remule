@@ -822,12 +822,39 @@ async fn one_remule_downloads_from_another() {
         origin: Origin::Manual,
     })
     .unwrap();
-    let queue = tokio::time::timeout(
+    let downloading = tokio::spawn(tokio::time::timeout(
         Duration::from_secs(120),
         run(DownloadQueue::new(cfg), dl, None, cmd_rx, rep),
-    )
-    .await
-    .expect("download timed out");
+    ));
+    // Meanwhile the sharer tells who it uploads to: the peer's hello, its
+    // connection, and the file data actually written to it.
+    let mut seen = None;
+    while !downloading.is_finished() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        a_cmd.send(Command::Uploads(tx)).unwrap();
+        if let Some(u) = rx
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|u| u.wire_sent.unwrap_or(0) > 0)
+        {
+            seen = Some(u);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let u = seen.expect("never saw the upload with data on the wire");
+    assert_eq!(u.slot.file, h.ed2k);
+    assert!(u.conn.is_some() && u.connected);
+    assert_eq!(
+        u.hello.and_then(|h| h.user_hash.into()),
+        Some(Md4Hash([0x77; 16]))
+    );
+    assert!(
+        u.wire_sent.unwrap() <= u.slot.sent,
+        "on the wire, at most what was handed over"
+    );
+    let queue = downloading.await.unwrap().expect("download timed out");
     assert!(queue.all_done());
     let path = dir.incoming().join("shared.bin");
     let mut got = Vec::new();

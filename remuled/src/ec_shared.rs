@@ -465,6 +465,13 @@ pub struct SharedState {
     comments: HashMap<Md4Hash, (String, u8)>,
 }
 
+impl SharedState {
+    /// A shared file's ECID, given on first use.
+    pub fn ecid(&mut self, hash: &Md4Hash) -> u32 {
+        *self.ids.entry(*hash).or_insert_with(next_ecid)
+    }
+}
+
 /// Where a reload looks.
 #[derive(Debug, Clone)]
 pub struct ReloadDirs {

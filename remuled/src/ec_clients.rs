@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! The client list as EC tells it (`CClientList`, `CEC_UpDownClient_Tag`):
+//! the peers we upload to and the peers that are sources of our
+//! downloads, one [`Client`] each, with one ECID each, kept while the peer
+//! stays listed.
+//!
+//! aMule has one `CUpDownClient` object per peer, its ECID given when it is
+//! made. Remule keeps the upload side and the download side apart, so a
+//! peer is told by its user hash when it is known, else by its address,
+//! and keeps its ECID when its hash becomes known.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddrV4};
+
+use ed2k_peer::download::State;
+use ed2k_peer::Hello;
+use ed2k_types::Md4Hash;
+use remule_core::download_queue::{Origin, SourcePeer, SourceState};
+use remule_core::uploader::UploadView;
+
+use crate::ec::{ds, sf, us, Client, SourceSide};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PeerKey {
+    Hash(Md4Hash),
+    Addr(SocketAddrV4),
+}
+
+/// What [`ClientIds::view`] makes.
+#[derive(Debug, Default)]
+pub struct ClientsView {
+    /// The peers with an upload slot (`GetUploadingList`), sources or not.
+    pub uploads: Vec<Client>,
+    /// The sources' peers without an upload slot.
+    pub sources: Vec<Client>,
+    /// Each download's A4AF clients, by ECID (`GetA4AFList`).
+    pub a4af: HashMap<Md4Hash, Vec<u32>>,
+}
+
+/// The ECIDs given in one view.
+#[derive(Default)]
+struct Seen {
+    ids: HashMap<PeerKey, u32>,
+    used: std::collections::HashSet<u32>,
+}
+
+/// The clients' ECIDs, kept while each is listed, and what each upload
+/// slot had been sent a second ago (for its speed).
+#[derive(Debug, Default)]
+pub struct ClientIds {
+    ids: HashMap<PeerKey, u32>,
+    sent: HashMap<Md4Hash, u64>,
+}
+
+/// Where the files a client is told with come from.
+pub struct Files<'a> {
+    /// A shared or downloaded file's ECID and name, for the upload side.
+    pub upload: &'a mut dyn FnMut(&Md4Hash) -> (u32, String),
+    /// A download's ECID, 0 when it has none.
+    pub download: &'a dyn Fn(&Md4Hash) -> u32,
+}
+
+/// `GetUserIDHybrid`: a HighID turned round, a LowID as is.
+fn id_hybrid(id: u32) -> u32 {
+    if ed2k_server::packets::is_low_id(id) {
+        id
+    } else {
+        id.swap_bytes()
+    }
+}
+
+/// What a client tells of itself in its hello.
+fn fill_hello(c: &mut Client, hello: &Hello) {
+    let soft = ed2k_peer::software::identify(hello);
+    c.name = hello.name.clone().unwrap_or_default();
+    c.id_hybrid = id_hybrid(hello.id);
+    c.soft = soft.soft;
+    c.soft_version = soft.version;
+    c.mod_version = hello.mod_version.clone().unwrap_or_default();
+    c.port = hello.port;
+    c.kad_port = hello.kad_port;
+    c.server = hello.server;
+    c.ext_protocol = hello.emule_version.is_some();
+}
+
+/// `GetDownloadState`, as far as the queue tells it.
+fn download_state(p: &SourcePeer) -> u8 {
+    match (p.session, p.state) {
+        (Some(State::Downloading), _) => ds::DOWNLOADING,
+        (Some(State::ReqHashSet), _) => ds::REQHASHSET,
+        (_, SourceState::Idle) => ds::NONE,
+        (_, SourceState::Connecting) => ds::CONNECTING,
+        (_, SourceState::Connected) => ds::CONNECTED,
+        (_, SourceState::OnQueue) => ds::ONQUEUE,
+        (_, SourceState::NoNeededParts) => ds::NONEEDEDPARTS,
+    }
+}
+
+/// `GetSourceFrom`.
+fn source_from(o: Origin) -> u8 {
+    match o {
+        Origin::Server => sf::LOCAL_SERVER,
+        Origin::Kad => sf::KADEMLIA,
+        Origin::SourceExchange => sf::SOURCE_EXCHANGE,
+        Origin::Manual => sf::LINK,
+    }
+}
+
+impl ClientIds {
+    /// The ECID of the peer with this hash (when known) and address: the
+    /// one it had, by hash, else by address; a new one otherwise.
+    fn ecid(&mut self, seen: &mut Seen, hash: Option<Md4Hash>, addr: Option<SocketAddrV4>) -> u32 {
+        let key = match (hash, addr) {
+            (Some(h), _) => PeerKey::Hash(h),
+            (None, Some(a)) => PeerKey::Addr(a),
+            (None, None) => return crate::ec_shared::next_ecid(),
+        };
+        if let Some(&id) = seen.ids.get(&key) {
+            return id;
+        }
+        let by_addr = addr.and_then(|a| self.ids.get(&PeerKey::Addr(a)));
+        let id = self
+            .ids
+            .get(&key)
+            .or(by_addr)
+            .copied()
+            .filter(|id| !seen.used.contains(id))
+            .unwrap_or_else(crate::ec_shared::next_ecid);
+        seen.ids.insert(key, id);
+        seen.used.insert(id);
+        id
+    }
+
+    /// The clients as EC tells them; called once a second.
+    pub fn view(
+        &mut self,
+        slots: Vec<UploadView>,
+        peers: Vec<SourcePeer>,
+        files: Files<'_>,
+    ) -> ClientsView {
+        let mut seen = Seen::default();
+        let mut sent = HashMap::new();
+        let mut uploads: Vec<Client> = Vec::with_capacity(slots.len());
+        // The upload slots by address, for a source not known by hash.
+        let mut slot_at: HashMap<SocketAddrV4, usize> = HashMap::new();
+        let mut slot_of: HashMap<Md4Hash, usize> = HashMap::new();
+        for v in slots {
+            let hash = v.slot.user_hash;
+            // What left on the wire, else what was handed over.
+            let now = v.wire_sent.unwrap_or(v.slot.sent);
+            let before = self.sent.get(&hash).copied().unwrap_or(now);
+            sent.insert(hash, now);
+            let ip = match v.slot.ip {
+                IpAddr::V4(a) => a,
+                IpAddr::V6(_) => std::net::Ipv4Addr::UNSPECIFIED,
+            };
+            let (file_ecid, file_name) = (files.upload)(&v.slot.file);
+            let mut c = Client {
+                user_hash: hash,
+                ip: ip.octets(),
+                speed: now.saturating_sub(before),
+                session_up: now,
+                uploaded_total: v.uploaded_total,
+                downloaded_total: v.downloaded_total,
+                upload_state: us::UPLOADING,
+                ident: v.ident as u8,
+                connected: v.connected,
+                file_ecid,
+                file_name,
+                soft: ed2k_peer::software::so::UNKNOWN,
+                ..Default::default()
+            };
+            if let Some(h) = &v.hello {
+                fill_hello(&mut c, h);
+            }
+            let addr = (c.port != 0).then(|| SocketAddrV4::new(ip, c.port));
+            c.ecid = self.ecid(&mut seen, Some(hash), addr);
+            if let Some(a) = addr {
+                slot_at.insert(a, uploads.len());
+            }
+            slot_of.insert(hash, uploads.len());
+            uploads.push(c);
+        }
+        let mut sources = Vec::new();
+        let mut a4af: HashMap<Md4Hash, Vec<u32>> = HashMap::new();
+        for p in peers {
+            let side = SourceSide {
+                state: download_state(&p),
+                from: source_from(p.origin),
+                request_file: (files.download)(&p.file),
+                remote_filename: p.file_name.clone().unwrap_or_default(),
+                remote_rank: if p.remote_queue_full {
+                    0xffff
+                } else {
+                    p.remote_rank.unwrap_or(0)
+                },
+                parts: p.parts.clone(),
+            };
+            let slot = p
+                .user_hash
+                .and_then(|h| slot_of.get(&h))
+                .or_else(|| slot_at.get(&p.addr))
+                .copied();
+            let ecid = match slot {
+                Some(i) => {
+                    uploads[i].source = Some(side);
+                    uploads[i].ecid
+                }
+                None => {
+                    let mut c = Client {
+                        user_hash: p.user_hash.unwrap_or_default(),
+                        ip: p.addr.ip().octets(),
+                        port: p.addr.port(),
+                        upload_state: us::NONE,
+                        connected: p.session.is_some(),
+                        source: Some(side),
+                        soft: ed2k_peer::software::so::UNKNOWN,
+                        ..Default::default()
+                    };
+                    if let Some(h) = &p.hello {
+                        fill_hello(&mut c, h);
+                    }
+                    c.ecid = self.ecid(&mut seen, p.user_hash, Some(p.addr));
+                    let ecid = c.ecid;
+                    sources.push(c);
+                    ecid
+                }
+            };
+            for f in &p.a4af {
+                a4af.entry(*f).or_default().push(ecid);
+            }
+        }
+        self.ids = seen.ids;
+        self.sent = sent;
+        ClientsView {
+            uploads,
+            sources,
+            a4af,
+        }
+    }
+}

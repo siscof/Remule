@@ -116,6 +116,7 @@ fn updates_carry_changes_by_ecid_and_bars_as_diffs() {
         shared: vec![shared(3)],
         servers: vec![server(9)],
         friends: Vec::new(),
+        clients: Vec::new(),
     };
     let mut dl = vec![
         download(5, vec![(0, 29_999_999)]),
@@ -349,6 +350,7 @@ fn the_partial_update_protocol_leaves_out_what_is_unchanged_and_names_what_is_go
         shared: vec![shared(3)],
         servers: Vec::new(),
         friends: Vec::new(),
+        clients: Vec::new(),
     };
     let mut dl = vec![download(5, vec![(0, 9)]), download(2, vec![(0, 9)])];
     let files = |p: &Packet| {
@@ -433,4 +435,123 @@ fn source_names_are_sent_as_changes() {
     d.source_names.clear();
     assert_eq!(poll(&d), [(1, String::new(), 0), (3, String::new(), 0)]);
     assert!(poll(&d).is_empty());
+}
+
+fn client(ecid: u32, rank: u16) -> ec::Client {
+    ec::Client {
+        ecid,
+        user_hash: Md4Hash([ecid as u8; 16]),
+        name: format!("peer {ecid}"),
+        ip: [10, 0, 0, ecid as u8],
+        port: 4662,
+        upload_state: ec::us::NONE,
+        connected: true,
+        source: Some(ec::SourceSide {
+            state: ec::ds::ONQUEUE,
+            from: ec::sf::KADEMLIA,
+            request_file: 5,
+            remote_filename: "film.mkv".into(),
+            remote_rank: rank,
+            parts: Some(vec![true, false, true]),
+        }),
+        ..Default::default()
+    }
+}
+
+fn clients_of(p: &Packet) -> &Tag {
+    p.tag(EC_TAG_CLIENT).expect("the clients")
+}
+
+/// `Get_EC_Response_GetUpdate`'s clients: each as `CEC_UpDownClient_Tag`
+/// at `EC_DETAIL_INC_UPDATE` by its ECID, all its fields the first time,
+/// then only what changed; a client gone is left out and, back, goes out
+/// in full again (its value map was forgotten, `ForgetECObject`).
+#[test]
+fn updates_carry_the_clients_by_ecid_with_what_changed() {
+    let mut st = UpdateState::default();
+    let mut data = UpdateData {
+        clients: vec![client(40, 12), client(41, 3)],
+        ..Default::default()
+    };
+    let p = st.reply(&[], &data, false);
+    let c = clients_of(&p);
+    let ids: Vec<u64> = c.children.iter().map(Tag::as_int).collect();
+    assert_eq!(ids, [40, 41]);
+    let t = &c.children[0];
+    assert_eq!(t.name, EC_TAG_CLIENT);
+    assert_eq!(t.child_str(EC_TAG_CLIENT_NAME), "peer 40");
+    assert_eq!(t.child_int(EC_TAG_CLIENT_REQUEST_FILE), 5);
+    assert_eq!(t.child_str(EC_TAG_CLIENT_REMOTE_FILENAME), "film.mkv");
+    assert_eq!(t.child_int(EC_TAG_CLIENT_DOWNLOAD_STATE), 1);
+    assert_eq!(t.child_int(EC_TAG_CLIENT_UPLOAD_STATE), 8);
+    assert_eq!(t.child_int(EC_TAG_CLIENT_FROM), 3);
+    assert_eq!(t.child_int(EC_TAG_CLIENT_REMOTE_QUEUE_RANK), 12);
+    assert_eq!(t.child_int(EC_TAG_CLIENT_AVAILABLE_PARTS), 2);
+    // Parts 0 and 2, a bit each from the low one.
+    assert_eq!(t.child(EC_TAG_CLIENT_PART_STATUS).unwrap().data, [0b101]);
+    // Sent at this level whatever the state.
+    assert!(t.has(EC_TAG_CLIENT_DOWN_SPEED));
+    assert!(t.has(EC_TAG_CLIENT_SCORE_RATIO));
+    // Nothing new: bare ECIDs.
+    let p = st.reply(&[], &data, false);
+    let c = clients_of(&p);
+    assert_eq!(c.children.len(), 2);
+    assert!(c.children.iter().all(|t| t.children.is_empty()), "{c:?}");
+    // A new rank and a full source: only those.
+    data.clients[0].source.as_mut().unwrap().remote_rank = 7;
+    data.clients[1].source.as_mut().unwrap().parts = Some(vec![true; 3]);
+    let p = st.reply(&[], &data, false);
+    let c = clients_of(&p);
+    assert_eq!(names(&c.children[0]), [EC_TAG_CLIENT_REMOTE_QUEUE_RANK]);
+    assert_eq!(c.children[0].child_int(EC_TAG_CLIENT_REMOTE_QUEUE_RANK), 7);
+    assert_eq!(
+        names(&c.children[1]),
+        [EC_TAG_CLIENT_AVAILABLE_PARTS, EC_TAG_CLIENT_PART_STATUS]
+    );
+    assert!(c.children[1]
+        .child(EC_TAG_CLIENT_PART_STATUS)
+        .unwrap()
+        .data
+        .is_empty());
+    // 41 gone: left out. Back: in full.
+    let back = data.clients.pop().unwrap();
+    let p = st.reply(&[], &data, false);
+    let ids: Vec<u64> = clients_of(&p).children.iter().map(Tag::as_int).collect();
+    assert_eq!(ids, [40]);
+    data.clients.push(back);
+    let p = st.reply(&[], &data, false);
+    let again = &clients_of(&p).children[1];
+    assert_eq!(again.as_int(), 41);
+    assert_eq!(again.child_str(EC_TAG_CLIENT_NAME), "peer 41");
+}
+
+/// A download's A4AF sources go as their clients' ECIDs
+/// (`EC_TAG_PARTFILE_A4AF_SOURCES`), and again only when they change.
+#[test]
+fn a_downloads_a4af_sources_are_its_clients_ecids() {
+    let mut st = UpdateState::default();
+    let data = UpdateData::default();
+    let mut d = download(5, vec![(0, 9)]);
+    d.a4af_ids = vec![40, 41];
+    let p = st.reply(std::slice::from_ref(&d), &data, false);
+    let a4af = p
+        .tag(EC_TAG_PARTFILE)
+        .unwrap()
+        .child(EC_TAG_PARTFILE_A4AF_SOURCES)
+        .unwrap();
+    let ids: Vec<(u16, u64)> = a4af.children.iter().map(|t| (t.name, t.as_int())).collect();
+    assert_eq!(ids, [(EC_TAG_ECID, 40), (EC_TAG_ECID, 41)]);
+    let p = st.reply(std::slice::from_ref(&d), &data, false);
+    assert!(!p
+        .tag(EC_TAG_PARTFILE)
+        .unwrap()
+        .has(EC_TAG_PARTFILE_A4AF_SOURCES));
+    d.a4af_ids = vec![41];
+    let p = st.reply(std::slice::from_ref(&d), &data, false);
+    let a4af = p
+        .tag(EC_TAG_PARTFILE)
+        .unwrap()
+        .child(EC_TAG_PARTFILE_A4AF_SOURCES)
+        .unwrap();
+    assert_eq!(a4af.children.len(), 1);
 }

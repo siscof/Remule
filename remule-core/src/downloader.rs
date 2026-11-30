@@ -55,6 +55,8 @@ pub enum Command {
     Progress(tokio::sync::oneshot::Sender<(Vec<FileProgress>, QueueStats)>),
     /// The upload slots and their peers.
     Uploads(tokio::sync::oneshot::Sender<Vec<crate::uploader::UploadView>>),
+    /// The download sources' peers (the client list's download side).
+    Sources(tokio::sync::oneshot::Sender<Vec<crate::download_queue::SourcePeer>>),
     /// The file data received and sent so far: the session's counts for
     /// the statistics.
     Traffic(tokio::sync::oneshot::Sender<crate::statistics::Totals>),
@@ -530,6 +532,10 @@ pub async fn run_with(
                         .collect(),
                     Some(Command::Progress(reply)) => {
                         let _ = reply.send((queue.progress(), queue.stats()));
+                        Vec::new()
+                    }
+                    Some(Command::Sources(reply)) => {
+                        let _ = reply.send(queue.source_peers());
                         Vec::new()
                     }
                     Some(Command::Uploads(reply)) => {

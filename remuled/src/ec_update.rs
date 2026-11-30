@@ -16,7 +16,7 @@ use remule_ec::codes::*;
 use remule_ec::rle::RleData;
 use remule_ec::{Packet, Tag};
 
-use crate::ec::Download;
+use crate::ec::{Client, Download};
 use crate::ec_shared::SharedBase;
 
 /// `CValueMap`: the last value sent of each tag of one object.
@@ -152,6 +152,8 @@ pub struct UpdateData {
     pub shared: Vec<SharedBase>,
     pub servers: Vec<UpdateServer>,
     pub friends: Vec<crate::friends::FriendView>,
+    /// The clients: the upload slots, then the sources' peers.
+    pub clients: Vec<Client>,
 }
 
 /// One connection's view: what it was sent of each object.
@@ -162,6 +164,8 @@ pub struct UpdateState {
     /// The files alive at the last update (`m_lastSentFileIds`), for the
     /// partial-update protocol's removals.
     last_sent: Vec<u32>,
+    /// The clients of the last update, whose value maps go with them.
+    last_clients: std::collections::HashSet<u32>,
 }
 
 /// `CEC_Server_Tag(server, valuemap)`: every field, by ECID.
@@ -192,9 +196,11 @@ impl UpdateState {
     /// `Get_EC_Response_GetUpdate`: every download and shared file in ECID
     /// order with what changed (a file with nothing new is a bare ECID,
     /// which a client that infers removal from absence reads as "still
-    /// there"), then the clients (none are tracked yet), the servers and
-    /// the friends. A file seen for the first time starts from
-    /// nothing; one gone is forgotten.
+    /// there"), then every client (`CEC_UpDownClient_Tag` with what changed;
+    /// one gone is left out, which tells it is gone, and its value map is
+    /// dropped as `ForgetECObject` does), the servers and the friends. A
+    /// file seen for the first time starts from nothing; one gone is
+    /// forgotten.
     ///
     /// With the partial-update protocol (`partial`), a file with nothing new
     /// is left out instead, and each file of the last update that is gone
@@ -258,7 +264,19 @@ impl UpdateState {
             }
             self.last_sent = current;
         }
-        p = p.with(Tag::empty(EC_TAG_CLIENT));
+        let mut clients = Tag::empty(EC_TAG_CLIENT);
+        let current: std::collections::HashSet<u32> = data.clients.iter().map(|c| c.ecid).collect();
+        for gone in self.last_clients.difference(&current) {
+            self.maps.remove(gone);
+        }
+        self.last_clients = current;
+        for c in &data.clients {
+            let map = self.maps.entry(c.ecid).or_default();
+            clients
+                .children
+                .push(map.filter(crate::ec::client_tag(c, EC_DETAIL_INC_UPDATE)));
+        }
+        p = p.with(clients);
         let mut servers = Tag::empty(EC_TAG_SERVER);
         for s in &data.servers {
             let map = self.maps.entry(s.ecid).or_default();

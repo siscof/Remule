@@ -123,7 +123,7 @@ pub enum Command {
 }
 
 /// What [`Command::File`] does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileOp {
     /// `PauseFile`.
     Pause,
@@ -143,6 +143,9 @@ pub enum FileOp {
     SwapA4afOthers,
     /// `SetA4AFAuto`, or flipped (`PartFile_Swap_A4AF_Auto`) with `None`.
     A4afAuto(Option<bool>),
+    /// `RenameFile`: the download's name, saved in its met. Refused while
+    /// it completes.
+    Rename(String),
 }
 
 /// Settings for [`run`].
@@ -654,6 +657,11 @@ pub async fn run_with(
                                 let on = on.unwrap_or_else(|| !queue.a4af_auto(&file).unwrap_or(false));
                                 found(queue.set_a4af_auto(&file, on))
                             }
+                            FileOp::Rename(name) => match queue.rename(&file, &name) {
+                                Some(true) => Ok(()),
+                                Some(false) => Err("Unable to rename file.".into()),
+                                None => Err("File not found.".into()),
+                            },
                             FileOp::Delete => match queue.remove(&file, now, &mut out) {
                                 Some(f) => f.delete().map_err(|e| e.to_string()),
                                 None => missing(),

@@ -540,6 +540,16 @@ impl PartFile {
         }
     }
 
+    /// `CPartFile::SetFileName`: the name the met keeps, shows and the
+    /// file completes under. Marks the met dirty if it changed
+    /// (`MarkMetDirty`); aMule cleans nothing here.
+    pub fn set_name(&mut self, name: &str) {
+        if self.info.name != name {
+            self.info.name = name.to_owned();
+            self.dirty = true;
+        }
+    }
+
     pub fn set_paused(&mut self, paused: bool) {
         if self.info.paused != paused {
             self.info.paused = paused;

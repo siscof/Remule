@@ -830,6 +830,25 @@ impl DownloadQueue {
     }
 
     /// `ResumeFile`: asked for again, sources taken again, saved.
+    /// `CSharedFileList::RenameFile` for a download: its name set
+    /// (`CPartFile::SetFileName`) and its met saved (`SavePartFile`).
+    /// `None` if the file is not here; `Some(false)`, untouched, if it is
+    /// completing or complete (`PS_COMPLETING`: aMule refuses it).
+    pub fn rename(&mut self, hash: &Md4Hash, name: &str) -> Option<bool> {
+        let e = self.files.get_mut(hash)?;
+        if e.done
+            || matches!(
+                e.file.status(),
+                crate::part_file::Status::Completing | crate::part_file::Status::Complete
+            )
+        {
+            return Some(false);
+        }
+        e.file.set_name(name);
+        let _ = e.file.save();
+        Some(true)
+    }
+
     /// A download's priority or category, saved at once. False if the
     /// file is not here.
     pub fn set_file(&mut self, hash: &Md4Hash, f: impl FnOnce(&mut PartFile)) -> bool {

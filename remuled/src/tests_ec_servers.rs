@@ -381,6 +381,7 @@ fn servers_are_added_and_removed_as_the_server_list_does_it() {
         message(&r),
         "You are connected to the server you are trying to delete. please disconnect first."
     );
+    assert_eq!(w.list.deleted(), 0, "nothing removed yet");
     let (r, e) = w.ask(Packet::new(EC_OP_SERVER_REMOVE).with(srv(3)));
     assert_eq!((r.opcode, e), (EC_OP_NOOP, vec![]));
     assert!(w
@@ -388,6 +389,11 @@ fn servers_are_added_and_removed_as_the_server_list_does_it() {
         .find(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 3), 4661))
         .is_none());
     assert!(!w.connector.servers().contains(&a(3)));
+    // Counted deleted (`theStats::DeleteServer`), once.
+    assert_eq!(w.list.deleted(), 1);
+    w.list
+        .remove(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 3), 4661));
+    assert_eq!(w.list.deleted(), 1);
 }
 
 #[test]

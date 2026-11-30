@@ -6,6 +6,7 @@
 //! resolved by [`ed2k_formats::ipfilter`].
 
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
 use ed2k_formats::ipfilter::IpFilter;
@@ -18,6 +19,10 @@ pub const DEFAULT_LEVEL: u32 = 127;
 #[derive(Debug)]
 pub struct AddressFilter {
     inner: RwLock<Inner>,
+    /// Peers and servers blocked so far (`theStats::AddFilteredClient`,
+    /// `AddFilteredServer`): every check that blocked counts, as in aMule.
+    filtered_clients: AtomicU64,
+    filtered_servers: AtomicU64,
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +37,8 @@ impl Clone for AddressFilter {
     fn clone(&self) -> Self {
         AddressFilter {
             inner: RwLock::new(self.read().clone()),
+            filtered_clients: AtomicU64::new(self.filtered_clients()),
+            filtered_servers: AtomicU64::new(self.filtered_servers()),
         }
     }
 }
@@ -48,6 +55,8 @@ impl AddressFilter {
                 clients,
                 servers,
             }),
+            filtered_clients: AtomicU64::new(0),
+            filtered_servers: AtomicU64::new(0),
         }
     }
 
@@ -56,7 +65,7 @@ impl AddressFilter {
     }
 
     /// A reloaded filter in place of this one (`OnIPFilterEvent`), for
-    /// everything that shares it.
+    /// everything that shares it. What was counted blocked is kept.
     pub fn replace(&self, other: AddressFilter) {
         let new = other.read().clone();
         *self.inner.write().unwrap_or_else(|e| e.into_inner()) = new;
@@ -65,18 +74,71 @@ impl AddressFilter {
     /// `IsFiltered(ip, false)`: a peer, as a source or connecting to us.
     pub fn blocks_client(&self, ip: Ipv4Addr) -> bool {
         let f = self.read();
-        f.clients && f.filter.is_filtered_v4(ip, f.level)
+        let blocked = f.clients && f.filter.is_filtered_v4(ip, f.level);
+        if blocked {
+            self.filtered_clients.fetch_add(1, Ordering::Relaxed);
+        }
+        blocked
     }
 
     /// `IsFiltered(ip, true)`: a server.
     pub fn blocks_server(&self, ip: Ipv4Addr) -> bool {
         let f = self.read();
-        f.servers && f.filter.is_filtered_v4(ip, f.level)
+        let blocked = f.servers && f.filter.is_filtered_v4(ip, f.level);
+        if blocked {
+            self.filtered_servers.fetch_add(1, Ordering::Relaxed);
+        }
+        blocked
+    }
+
+    /// Peers blocked so far, each check counted (the statistics'
+    /// "Filtered" clients, `s_filtered`).
+    pub fn filtered_clients(&self) -> u64 {
+        self.filtered_clients.load(Ordering::Relaxed)
+    }
+
+    /// Servers blocked so far, each check counted (`s_filteredServers`).
+    pub fn filtered_servers(&self) -> u64 {
+        self.filtered_servers.load(Ordering::Relaxed)
     }
 
     /// Ranges blocked at this level (`BanCount`).
     pub fn ban_count(&self) -> usize {
         let f = self.read();
         f.filter.ban_count(f.level)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed2k_formats::ipfilter::IpFilterFile;
+
+    fn filter(clients: bool, servers: bool) -> AddressFilter {
+        let f = IpFilterFile::parse(b"10.0.0.0 - 10.255.255.255 , 0 , test\n");
+        AddressFilter::new(IpFilter::build(&[&f]), DEFAULT_LEVEL, clients, servers)
+    }
+
+    #[test]
+    fn each_blocking_check_is_counted() {
+        let f = filter(true, true);
+        let blocked = Ipv4Addr::new(10, 1, 2, 3);
+        let free = Ipv4Addr::new(11, 1, 2, 3);
+        assert!(f.blocks_client(blocked));
+        assert!(f.blocks_client(blocked), "a check again counts again");
+        assert!(!f.blocks_client(free));
+        assert!(f.blocks_server(blocked));
+        assert!(!f.blocks_server(free));
+        assert_eq!((f.filtered_clients(), f.filtered_servers()), (2, 1));
+        // A reload keeps what was counted; a copy starts from it.
+        f.replace(filter(false, false));
+        assert!(
+            !f.blocks_client(blocked),
+            "clients not filtered: not counted"
+        );
+        assert!(!f.blocks_server(blocked));
+        assert_eq!((f.filtered_clients(), f.filtered_servers()), (2, 1));
+        let copy = f.clone();
+        assert_eq!((copy.filtered_clients(), copy.filtered_servers()), (2, 1));
     }
 }

@@ -153,6 +153,18 @@ pub struct SlotView {
     pub sent: u64,
 }
 
+/// How the upload slots ended, for the statistics (`theStats::
+/// AddSuccessfulUpload`, `AddFailedUpload`, `AddUploadTime`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionStats {
+    /// Slots that sent something before they ended.
+    pub successful: u64,
+    /// Slots that ended having sent nothing.
+    pub failed: u64,
+    /// The successful slots' time, in whole seconds each.
+    pub upload_secs: u64,
+}
+
 /// At most this many from one address wait at once (`IsWithinUploadScopeLimit`).
 const MAX_WAITING_PER_ADDRESS: usize = 3;
 /// Slots one address takes while others can use them (`MaxUploadSlotsPerScope`).
@@ -171,6 +183,8 @@ pub struct UploadQueue {
     allow_kicking: bool,
     /// Who is connected now.
     connected: HashMap<Md4Hash, bool>,
+    /// How the slots ended so far.
+    sessions: SessionStats,
 }
 
 /// The file priority factor of the score.
@@ -277,6 +291,24 @@ impl UploadQueue {
     }
 
     /// The file a peer with a slot is downloading.
+    /// How the slots ended so far.
+    pub fn session_stats(&self) -> SessionStats {
+        self.sessions
+    }
+
+    /// `CUploadQueue::RemoveFromUploadQueue`'s statistics for a slot that
+    /// ended: successful, with its time, when it sent something, else
+    /// failed. aMule asks `GetTransferredUp`, all a client was ever sent;
+    /// here it is what this slot sent.
+    fn count_ended(&mut self, s: &Slot, now: Instant) {
+        if s.sent > 0 {
+            self.sessions.successful += 1;
+            self.sessions.upload_secs += now.saturating_duration_since(s.started).as_secs();
+        } else {
+            self.sessions.failed += 1;
+        }
+    }
+
     pub fn slot_file(&self, hash: &Md4Hash) -> Option<Md4Hash> {
         self.slots
             .iter()
@@ -484,6 +516,7 @@ impl UploadQueue {
         }
         self.allow_kicking = false;
         let s = self.slots.remove(i);
+        self.count_ended(&s, now);
         let connected = self.connected.get(hash).copied().unwrap_or(false);
         self.waiting.push(Waiting {
             asker: s.asker,
@@ -501,9 +534,18 @@ impl UploadQueue {
     /// The slot ended (`RemoveFromUploadQueue`): the peer cancelled or
     /// finished, or its connection went. It is not put back in the queue.
     pub fn ended(&mut self, hash: &Md4Hash) -> bool {
-        let before = self.slots.len();
-        self.slots.retain(|s| &s.asker.user_hash != hash);
-        self.slots.len() != before
+        self.ended_at(hash, Instant::now())
+    }
+
+    /// [`UploadQueue::ended`], at `now`.
+    pub fn ended_at(&mut self, hash: &Md4Hash, now: Instant) -> bool {
+        let mut found = false;
+        while let Some(i) = self.slots.iter().position(|s| &s.asker.user_hash == hash) {
+            let s = self.slots.remove(i);
+            self.count_ended(&s, now);
+            found = true;
+        }
+        found
     }
 
     /// Whether the peer is connected now. A waiting peer keeps its place

@@ -13,7 +13,8 @@
 //! * `EC_OP_SHARED_FILE_SET_COMMENT`: the user's comment and rating of a
 //!   file, kept in `amule.conf` as aMule keeps them.
 //! * `EC_OP_RENAME_FILE`: a complete shared file renamed on disk, in its
-//!   own folder.
+//!   own folder (a download in progress is renamed by the downloader,
+//!   from [`crate::ec`]).
 //! * `EC_OP_VERIFY_LOCAL_DATA`: a shared file checked against its hashes
 //!   (`CVerifyLocalDataTask`), answered at once; the outcome is logged.
 //! * `EC_OP_SET_SHARED_DIRS`: the shared folders replaced and saved, a

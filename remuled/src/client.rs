@@ -1420,7 +1420,7 @@ pub async fn run(
                     }
                     Some(Control::File { file, op, reply }) => {
                         let (tx, rx) = oneshot::channel();
-                        let r = match cmd.send(Command::File { file, op, reply: tx }) {
+                        let r = match cmd.send(Command::File { file, op: op.clone(), reply: tx }) {
                             Ok(()) => rx.await.unwrap_or_else(|_| Err("Already shutting down.".into())),
                             Err(_) => Err("Already shutting down.".into()),
                         };
@@ -1440,6 +1440,10 @@ pub async fn run(
                                 FileOp::SwapA4afHere => info!("[{t:>5}s] {name}: A4AF sources swapped to it"),
                                 FileOp::SwapA4afOthers => info!("[{t:>5}s] {name}: sources swapped to other files"),
                                 FileOp::A4afAuto(_) => {}
+                                FileOp::Rename(new) => {
+                                    info!("[{t:>5}s] {name}: renamed to '{new}'");
+                                    names.insert(file, new);
+                                }
                             }
                         }
                         download_changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1615,6 +1619,14 @@ pub async fn run(
                             }
                             None => (0, 0),
                         };
+                        // The slots held, and how those that ended went.
+                        let (slots, upload_sessions) = {
+                            let (tx, rx) = oneshot::channel();
+                            match cmd.send(Command::UploadSessions(tx)) {
+                                Ok(()) => rx.await.unwrap_or_default(),
+                                Err(_) => Default::default(),
+                            }
+                        };
                         let moment = crate::ec_stats::Moment {
                             uptime: statistics.uptime(now_i).as_secs(),
                             session_sent: session.sent,
@@ -1625,10 +1637,14 @@ pub async fn run(
                                 .filter(|_| server.is_some())
                                 .map(|(_, t)| u64::from(unix_now().saturating_sub(t))),
                             connections: view.connections.into(),
-                            active_uploads: 0,
+                            active_uploads: slots as u64,
                             waiting_uploads: view.upload_queue.into(),
+                            upload_sessions,
                             found_sources: view.sources.into(),
                             active_downloads: view.downloads.iter().map(|d| u64::from(d.transferring)).sum(),
+                            clients_filtered: c.ip_filter.as_ref().map_or(0, |f| f.filtered_clients()),
+                            servers_filtered: c.ip_filter.as_ref().map_or(0, |f| f.filtered_servers()),
+                            servers_deleted: server_list.deleted(),
                             servers: server_list.entries().to_vec(),
                             shared_count,
                             shared_size,
@@ -1999,16 +2015,28 @@ pub async fn run(
 }
 
 /// `CIPFilter::Update` and `DownloadFinished`: `ipfilter.dat` fetched to
-/// `ipfilter.download`, put in place, and the filter read again.
-async fn update_ip_filter(dir: PathBuf, url: String, filter: Arc<AddressFilter>) {
-    let body = match crate::http::fetch(&url).await {
-        Ok(b) => b,
+/// `ipfilter.download`, put in place, and the filter read again. As aMule
+/// (`checkDownloadNewer`), only if newer than the file there when that was
+/// downloaded from the same URL: else nothing changes (`HTTP_Skipped`).
+pub(crate) async fn update_ip_filter(dir: PathBuf, url: String, filter: Arc<AddressFilter>) {
+    let body = match crate::http::fetch_if_newer(&url, ip_filter_since(&dir, &url)).await {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            info!("Skipped download of ipfilter.dat, because requested file is not newer.");
+            return;
+        }
         Err(e) => {
             debug!("ipfilter.dat from {url}: {e}");
             warn!("Failed to download ipfilter.dat from {url}");
             return;
         }
     };
+    // `SetLastHTTPDownloadURL`, on any download, as aMule.
+    if let Err(e) =
+        crate::config::update_conf(&dir, |c| c.set(crate::config::IPFILTER_LAST_URL, &url))
+    {
+        warn!("{e}");
+    }
     // Unlike aMule, which replaces the file first and only then finds it
     // unreadable, a download that unpacks to no list keeps the filter there
     // is: an update must not lift the blocks of a working one.
@@ -2028,6 +2056,20 @@ async fn update_ip_filter(dir: PathBuf, url: String, filter: Arc<AddressFilter>)
     info!("Successfully updated ipfilter.dat");
     let _ =
         tokio::task::spawn_blocking(move || crate::config::reload_ip_filter(&dir, &filter)).await;
+}
+
+/// The `If-Modified-Since` of an IP filter update from `url`
+/// (`CHTTPDownloadThread::CHTTPDownloadThread`): `ipfilter.dat`'s
+/// modification time, if it is there and was last downloaded from `url`.
+fn ip_filter_since(dir: &Path, url: &str) -> Option<std::time::SystemTime> {
+    let conf = std::fs::read(dir.join("amule.conf")).ok()?;
+    let conf = ed2k_formats::amule_conf::ConfFile::from_bytes(&conf);
+    if conf.get(crate::config::IPFILTER_LAST_URL) != Some(url) {
+        return None;
+    }
+    let meta = std::fs::metadata(dir.join("ipfilter.dat")).ok()?;
+    debug!("URL {url} matches and file ipfilter.dat exists, only download if newer");
+    meta.is_file().then(|| meta.modified().ok()).flatten()
 }
 
 /// Kad on the client UDP port when there is one (shared, as in aMule),

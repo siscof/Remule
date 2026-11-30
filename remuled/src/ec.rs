@@ -1078,6 +1078,57 @@ async fn partfile_cmd(
     response.unwrap_or_else(|| Packet::new(EC_OP_NOOP))
 }
 
+/// `EC_OP_RENAME_FILE` for a download in progress: aMule looks the hash
+/// up in the download queue first (`GetFileByID`), then in the known
+/// files, and `CSharedFileList::RenameFile` sets a part file's name and
+/// saves its met (`SetFileName`, `SavePartFile`) unless it is completing.
+/// `None` when the hash names no such download: a complete one is renamed
+/// on disk as a shared file ([`crate::ec_shared`]).
+async fn rename_download(
+    req: &Packet,
+    s: &Status,
+    control: &mpsc::UnboundedSender<Control>,
+) -> Option<Packet> {
+    let hash = req
+        .tag(EC_TAG_KNOWNFILE)
+        .filter(|t| t.ty == EC_TAGTYPE_HASH16)
+        .and_then(Tag::as_hash)
+        .map(Md4Hash)?;
+    let d = s
+        .downloads
+        .iter()
+        .find(|d| d.hash == hash && d.status != ps::COMPLETE)?;
+    let name = req
+        .tag(EC_TAG_PARTFILE_NAME)
+        .map(Tag::as_str)
+        .unwrap_or_default();
+    if name.is_empty() {
+        return Some(failed("Invalid file name."));
+    }
+    // A plain file name only (`IsBareFileName`), whatever the file.
+    if !remule_core::shared::is_bare_file_name(&name) {
+        warn!(
+            "Refused to rename '{}' to '{name}': the new name must be a plain file name,              not a path.",
+            d.name
+        );
+        return Some(failed("Unable to rename file."));
+    }
+    if d.status == ps::COMPLETING {
+        return Some(failed("Unable to rename file."));
+    }
+    let (reply, rx) = oneshot::channel();
+    let sent = control.send(Control::File {
+        file: hash,
+        op: FileOp::Rename(name),
+        reply,
+    });
+    Some(match (sent, rx.await) {
+        (Ok(()), Ok(Ok(()))) => Packet::new(EC_OP_NOOP),
+        (Ok(()), Ok(Err(e))) => failed(&e),
+        _ => failed("Already shutting down."),
+    })
+}
+
 /// What came of a request: the reply, and whether it shut the daemon down.
 pub async fn answer(
     req: &Packet,
@@ -1086,6 +1137,12 @@ pub async fn answer(
     control: &mpsc::UnboundedSender<Control>,
     conn: &mut ConnView<'_>,
 ) -> (Packet, bool) {
+    // A download is looked for first, then a shared file.
+    if req.opcode == EC_OP_RENAME_FILE {
+        if let Some(p) = rename_download(req, s, control).await {
+            return (p, false);
+        }
+    }
     match req.opcode {
         // Only incremental: aMule has no other answer for it.
         EC_OP_GET_UPDATE if detail(req) == EC_DETAIL_INC_UPDATE => {
@@ -1439,6 +1496,7 @@ fn changes_downloads(opcode: u8) -> bool {
             | EC_OP_PARTFILE_SWAP_A4AF_OTHERS
             | EC_OP_DELETE_CATEGORY
             | EC_OP_DOWNLOAD_SEARCH_RESULT
+            | EC_OP_RENAME_FILE
     )
 }
 

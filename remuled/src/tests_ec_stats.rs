@@ -217,6 +217,50 @@ fn values_carry_their_types() {
     );
 }
 
+/// Upload sessions, filtered and deleted: counted, and the average upload
+/// time shown once a session succeeded.
+#[test]
+fn sessions_and_filtered_and_deleted_are_counted() {
+    use remule_core::upload_queue::SessionStats;
+    let d = TreeTrack::default().data(Moment {
+        active_uploads: 2,
+        upload_sessions: SessionStats {
+            successful: 3,
+            failed: 4,
+            upload_secs: 3 * 600 + 2,
+        },
+        clients_filtered: 5,
+        servers_filtered: 6,
+        servers_deleted: 7,
+        ..Default::default()
+    });
+    let t = tree(&d);
+    for (key, want) in [
+        ("active_uploads", 2),
+        ("upload_sessions_success", 3),
+        ("upload_sessions_failed", 4),
+        ("clients_filtered", 5),
+        ("servers_filtered", 6),
+        ("servers_deleted", 7),
+    ] {
+        let v = val(find(&t, key).unwrap());
+        assert_eq!(
+            (v.as_int(), typ(v)),
+            (want, Some(EC_VALUE_ISTRING.into())),
+            "{key}"
+        );
+    }
+    // Whole seconds, rounded down.
+    let v = val(find(&t, "upload_avg_time").unwrap());
+    assert_eq!((v.as_int(), typ(v)), (600, Some(EC_VALUE_TIME.into())));
+    // Only failed sessions: nothing to average.
+    let t = tree(&TreeData {
+        upload_sessions_failed: 1,
+        ..Default::default()
+    });
+    assert!(find(&t, "upload_avg_time").is_none());
+}
+
 #[test]
 fn the_tracker_follows_rates_connections_and_the_first_transfer() {
     let mut tr = TreeTrack::default();

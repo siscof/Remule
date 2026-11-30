@@ -57,6 +57,9 @@ pub enum Command {
     Uploads(tokio::sync::oneshot::Sender<Vec<crate::uploader::UploadView>>),
     /// The download sources' peers (the client list's download side).
     Sources(tokio::sync::oneshot::Sender<Vec<crate::download_queue::SourcePeer>>),
+    /// The upload slots held now, and how those that ended went (for the
+    /// statistics tree); none without an uploader.
+    UploadSessions(tokio::sync::oneshot::Sender<(usize, crate::upload_queue::SessionStats)>),
     /// The file data received and sent so far: the session's counts for
     /// the statistics.
     Traffic(tokio::sync::oneshot::Sender<crate::statistics::Totals>),
@@ -122,7 +125,7 @@ pub enum Command {
 }
 
 /// What [`Command::File`] does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileOp {
     /// `PauseFile`.
     Pause,
@@ -142,6 +145,9 @@ pub enum FileOp {
     SwapA4afOthers,
     /// `SetA4AFAuto`, or flipped (`PartFile_Swap_A4AF_Auto`) with `None`.
     A4afAuto(Option<bool>),
+    /// `RenameFile`: the download's name, saved in its met. Refused while
+    /// it completes.
+    Rename(String),
 }
 
 /// Settings for [`run`].
@@ -549,6 +555,12 @@ pub async fn run_with(
                         let _ = reply.send(v);
                         Vec::new()
                     }
+                    Some(Command::UploadSessions(reply)) => {
+                        let _ = reply.send(uploader.as_ref().map_or_else(Default::default, |u| {
+                            (u.queue().slot_count(), u.queue().session_stats())
+                        }));
+                        Vec::new()
+                    }
                     Some(Command::Traffic(reply)) => {
                         let _ = reply.send(crate::statistics::Totals {
                             received: queue.stats().received,
@@ -651,6 +663,11 @@ pub async fn run_with(
                                 let on = on.unwrap_or_else(|| !queue.a4af_auto(&file).unwrap_or(false));
                                 found(queue.set_a4af_auto(&file, on))
                             }
+                            FileOp::Rename(name) => match queue.rename(&file, &name) {
+                                Some(true) => Ok(()),
+                                Some(false) => Err("Unable to rename file.".into()),
+                                None => Err("File not found.".into()),
+                            },
                             FileOp::Delete => match queue.remove(&file, now, &mut out) {
                                 Some(f) => f.delete().map_err(|e| e.to_string()),
                                 None => missing(),

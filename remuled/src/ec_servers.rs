@@ -80,6 +80,8 @@ pub struct ServerList {
     changed: bool,
     /// Those `staticservers.dat` keeps (`IsStaticMember`), by [`key`].
     statics: std::collections::HashSet<(String, u16)>,
+    /// Servers removed this session (`theStats::DeleteServer`).
+    deleted: u64,
 }
 
 /// A server as `GetServerByAddress` knows it: its host name when it has a
@@ -210,6 +212,7 @@ impl ServerList {
             entries,
             changed: false,
             statics: Default::default(),
+            deleted: 0,
         }
     }
 
@@ -384,11 +387,20 @@ impl ServerList {
         self.changed = true;
     }
 
-    /// `RemoveServer`.
+    /// `RemoveServer`: a listed server removed is counted deleted
+    /// (`theStats::DeleteServer`).
     pub fn remove(&mut self, a: SocketAddrV4) {
+        let before = self.entries.len();
         self.entries
             .retain(|s| !(s.ip == Some(*a.ip()) && s.port == a.port()));
+        self.deleted += (before - self.entries.len()) as u64;
         self.changed = true;
+    }
+
+    /// Servers removed this session, by the user or as dead (the
+    /// statistics' "Deleted Servers").
+    pub fn deleted(&self) -> u64 {
+        self.deleted
     }
 
     /// `RemoveServer(server, fromUser = true)`: a static server is written

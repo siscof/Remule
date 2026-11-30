@@ -2069,16 +2069,28 @@ pub async fn run(
 }
 
 /// `CIPFilter::Update` and `DownloadFinished`: `ipfilter.dat` fetched to
-/// `ipfilter.download`, put in place, and the filter read again.
-async fn update_ip_filter(dir: PathBuf, url: String, filter: Arc<AddressFilter>) {
-    let body = match crate::http::fetch(&url).await {
-        Ok(b) => b,
+/// `ipfilter.download`, put in place, and the filter read again. As aMule
+/// (`checkDownloadNewer`), only if newer than the file there when that was
+/// downloaded from the same URL: else nothing changes (`HTTP_Skipped`).
+pub(crate) async fn update_ip_filter(dir: PathBuf, url: String, filter: Arc<AddressFilter>) {
+    let body = match crate::http::fetch_if_newer(&url, ip_filter_since(&dir, &url)).await {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            info!("Skipped download of ipfilter.dat, because requested file is not newer.");
+            return;
+        }
         Err(e) => {
             debug!("ipfilter.dat from {url}: {e}");
             warn!("Failed to download ipfilter.dat from {url}");
             return;
         }
     };
+    // `SetLastHTTPDownloadURL`, on any download, as aMule.
+    if let Err(e) =
+        crate::config::update_conf(&dir, |c| c.set(crate::config::IPFILTER_LAST_URL, &url))
+    {
+        warn!("{e}");
+    }
     // Unlike aMule, which replaces the file first and only then finds it
     // unreadable, a download that unpacks to no list keeps the filter there
     // is: an update must not lift the blocks of a working one.
@@ -2098,6 +2110,20 @@ async fn update_ip_filter(dir: PathBuf, url: String, filter: Arc<AddressFilter>)
     info!("Successfully updated ipfilter.dat");
     let _ =
         tokio::task::spawn_blocking(move || crate::config::reload_ip_filter(&dir, &filter)).await;
+}
+
+/// The `If-Modified-Since` of an IP filter update from `url`
+/// (`CHTTPDownloadThread::CHTTPDownloadThread`): `ipfilter.dat`'s
+/// modification time, if it is there and was last downloaded from `url`.
+fn ip_filter_since(dir: &Path, url: &str) -> Option<std::time::SystemTime> {
+    let conf = std::fs::read(dir.join("amule.conf")).ok()?;
+    let conf = ed2k_formats::amule_conf::ConfFile::from_bytes(&conf);
+    if conf.get(crate::config::IPFILTER_LAST_URL) != Some(url) {
+        return None;
+    }
+    let meta = std::fs::metadata(dir.join("ipfilter.dat")).ok()?;
+    debug!("URL {url} matches and file ipfilter.dat exists, only download if newer");
+    meta.is_file().then(|| meta.modified().ok()).flatten()
 }
 
 /// Kad on the client UDP port when there is one (shared, as in aMule),

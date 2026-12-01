@@ -70,6 +70,7 @@ pub async fn connect_back(
     user_hash: Md4Hash,
     connect_options: u8,
     ours: Hello,
+    overhead: Arc<remule_net::Overhead>,
 ) -> Result<(), String> {
     let within =
         |what: &'static str| move |_| format!("{to}: no {what} within {CONNECTION_TIMEOUT:?}");
@@ -86,7 +87,8 @@ pub async fn connect_back(
     } else {
         Handshake::Plain
     };
-    let cfg = ConnConfig::new(Arc::new(Bandwidth::new(0, 0)));
+    let cfg = ConnConfig::new(Arc::new(Bandwidth::new(0, 0)))
+        .counted(overhead, remule_net::overhead::Link::Peer);
     let (mut reader, mut writer) =
         tokio::time::timeout(CONNECTION_TIMEOUT, establish(stream, handshake, cfg))
             .await

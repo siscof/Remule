@@ -1827,3 +1827,38 @@ fn receiver_keys_are_counted_per_request() {
     );
     assert_eq!(k.iter().map(|c| c.valid + c.missing).sum::<u64>(), 3);
 }
+
+/// What Kad costs, as aMule counts it: a packet sent by its payload, a
+/// packet received by the datagram's size, and what obfuscation added.
+#[test]
+fn kad_counts_its_overhead() {
+    let mut rng = StdRng::seed_from_u64(11);
+    let ids = [UInt128::new(rng.gen()), UInt128::new(rng.gen())];
+    let mut net = Net::new(&ids, &mut rng);
+    let hello = KadPacket::HelloReq(Hello {
+        id: ids[1],
+        tcp_port: 4662,
+        version: 9,
+        udp_port: None,
+        misc_options: 0,
+    });
+    let plain = hello.to_datagram().len() as u64;
+    let d = net.nodes[1].send_to_test(&hello, net.addrs[0], 9, Some(ids[0]), net.now);
+    let wire = d.bytes.len() as u64;
+    assert!(wire > plain, "obfuscated");
+    let o = net.nodes[1].stats.overhead;
+    assert_eq!(
+        (o.sent, o.sent_packets, o.crypt_sent),
+        (plain - 2, 1, wire - plain)
+    );
+    let (from, now) = (net.addrs[1], net.now);
+    let out = net.nodes[0].handle(from, &d.bytes, now);
+    let o = net.nodes[0].stats.overhead;
+    assert_eq!(
+        (o.received, o.received_packets, o.crypt_received),
+        (wire, 1, wire - plain)
+    );
+    // Node 0 answered, and counted that.
+    assert_eq!(o.sent_packets, out.send.len() as u64);
+    assert!(o.sent_packets >= 1);
+}

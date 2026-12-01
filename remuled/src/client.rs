@@ -41,7 +41,7 @@ use remule_core::statistics::{Statistics, Totals};
 use remule_core::upload_queue::{UploadConfig, UploadQueue};
 use remule_core::uploader::Uploader;
 use remule_core::PartFile;
-use remule_net::Bandwidth;
+use remule_net::{Bandwidth, Overhead};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
@@ -88,6 +88,8 @@ pub struct ClientConfig {
     pub config: PathBuf,
     pub user_hash: Md4Hash,
     pub identity: Arc<Identity>,
+    /// What the protocols cost: every link counts its packets here.
+    pub overhead: Arc<Overhead>,
     /// Servers to try in turn; the first that logs in is used.
     pub servers: Vec<SocketAddr>,
     pub obfuscate_server: bool,
@@ -273,6 +275,7 @@ fn attempt(a: Attempt, c: &ClientConfig) -> Attempting {
     login.crypt_requested = a.obfuscated;
     let mut opts = ConnectOptions::new(login);
     opts.obfuscate = a.obfuscated;
+    opts.overhead = Some(c.overhead.clone());
     // OP_GETSERVERLIST after the login, with AddServerListFromServer.
     opts.session.ask_server_list = c.add_servers_from_server;
     Box::pin(async move {
@@ -341,6 +344,8 @@ struct EcInputs<'a> {
     kad_carried: crate::ec::KadCarried,
     /// The buddies' links and counters.
     buddies: remule_core::buddy::BuddyView,
+    /// The links' overhead (Kad's comes with its counts).
+    overhead: remule_net::overhead::Totals,
 }
 
 /// The client as the EC replies tell it.
@@ -379,6 +384,7 @@ fn ec_status(i: EcInputs<'_>) -> Status {
         carried.add(&snap.stats);
     }
     let kad_receiver_keys = carried.receiver_keys;
+    let overhead = crate::ec::with_kad_overhead(i.overhead, &carried.overhead);
     let buddy = crate::ec::BuddyStatus {
         kad: carried.buddy,
         links: i.buddies,
@@ -431,6 +437,9 @@ fn ec_status(i: EcInputs<'_>) -> Status {
         banned: 0,
         kad_receiver_keys,
         buddy,
+        overhead,
+        // Set by the caller, which keeps the samples.
+        overhead_rate: (0, 0),
         downloads,
         // Set by the caller, once the downloads have their ECIDs.
         uploads: Vec::new(),
@@ -826,7 +835,7 @@ pub async fn run(
     let udp_port = if c.udp_port == 0 {
         None
     } else {
-        match UdpPort::bind(c.udp_port, c.user_hash, ed2k_udp_tx).await {
+        match UdpPort::bind(c.udp_port, c.user_hash, ed2k_udp_tx, c.overhead.clone()).await {
             Ok(p) => Some(p),
             Err(e) => {
                 warn!("UDP port {}: {e} (no UDP reasks, no Kad)", c.udp_port);
@@ -837,15 +846,19 @@ pub async fn run(
     let (udp_out_tx, mut udp_out_rx) = mpsc::unbounded_channel::<UdpOut>();
     // The server UDP port (TCP + 3): global searches over the other servers.
     let (server_udp_tx, mut server_udp_rx) = mpsc::unbounded_channel();
-    let server_udp =
-        match crate::server_udp::ServerUdp::bind(c.tcp_port.saturating_add(3), server_udp_tx).await
-        {
-            Ok(s) => Some(s),
-            Err(e) => {
-                warn!("Server UDP: {e} (global searches ask the connected server only)");
-                None
-            }
-        };
+    let server_udp = match crate::server_udp::ServerUdp::bind(
+        c.tcp_port.saturating_add(3),
+        server_udp_tx,
+        c.overhead.clone(),
+    )
+    .await
+    {
+        Ok(s) => Some(s),
+        Err(e) => {
+            warn!("Server UDP: {e} (global searches ask the connected server only)");
+            None
+        }
+    };
     // Server lists and nodes.dat fetched for EC requests.
     let (met_tx, mut met_rx) = mpsc::unbounded_channel::<MetFetch>();
     let mut server_met_busy = false;
@@ -886,6 +899,7 @@ pub async fn run(
     let mut dc = DownloaderConfig::new(Arc::new(Bandwidth::new(c.max_upload, c.max_download)));
     dc.stop_when_done = c.stop_when_done;
     dc.udp = udp_port.as_ref().map(|_| udp_out_tx);
+    dc.overhead = Some(c.overhead.clone());
     let (cmd, cmd_rx) = mpsc::unbounded_channel();
     let (rep_tx, mut reports) = mpsc::unbounded_channel();
     let uploader = match &shares {
@@ -927,6 +941,7 @@ pub async fn run(
     // What the Kad nodes stopped so far counted (aMule's counts are the
     // session's, Kad restarts or not).
     let mut kad_carried = crate::ec::KadCarried::default();
+    let mut overhead_rate = crate::ec::OverheadRate::default();
     let mut kad_node = match &c.kad {
         Some(k) => Some(
             start_kad(
@@ -1200,8 +1215,9 @@ pub async fn run(
             d = server_udp_rx.recv() => {
                 if let Some((from, datagram)) = d {
                     if let Some(u) = &server_udp {
+                        let plain = crate::server_udp::decode(&datagram, from, server_list.entries(), public_ip);
+                        u.count_received(&datagram, &plain);
                         if u.trace() {
-                            let plain = crate::server_udp::decode(&datagram, from, server_list.entries(), public_ip);
                             eprintln!(
                                 "server udp <- {from} {:#04x} {}",
                                 plain.get(1).copied().unwrap_or(0),
@@ -1364,8 +1380,9 @@ pub async fn run(
                         if !blocked && connect_backs.len() < MAX_CONNECT_BACKS {
                             let mut hello = ours_for_checks.clone();
                             hello.id = our_id;
+                            let overhead = c.overhead.clone();
                             connect_backs.spawn(async move {
-                                if let Err(e) = firewall::connect_back(tcp, user_hash, connect_options, hello).await {
+                                if let Err(e) = firewall::connect_back(tcp, user_hash, connect_options, hello, overhead).await {
                                     debug!("Kad firewall check for {tcp}: {e}");
                                 }
                             });
@@ -1700,6 +1717,7 @@ pub async fn run(
                             servers_deleted: server_list.deleted(),
                             kad_receiver_keys: view.kad_receiver_keys,
                             buddy: view.buddy.clone(),
+                            overhead: view.overhead,
                             servers: server_list.entries().to_vec(),
                             shared_count,
                             shared_size,
@@ -1788,7 +1806,9 @@ pub async fn run(
                                         Err(_) => Default::default(),
                                     }
                                 },
+                                overhead: c.overhead.totals(),
                             });
+                            status.overhead_rate = overhead_rate.sample(&status.overhead);
                             // The clients: the upload slots, the peers
                             // waiting for one and the sources' peers, each file by its ECID (a
                             // download's, else the shared file's).

@@ -218,6 +218,22 @@ pub struct Stats {
     pub receiver_keys: [ReceiverKeyCount; ReceiverKeyHandler::COUNT],
     /// The buddy business as Kad sees it.
     pub buddy: BuddyStats,
+    /// What Kad costs, as aMule's overhead counters see it.
+    pub overhead: Overhead,
+}
+
+/// Kad's part of aMule's overhead counters: each packet sent, by its
+/// payload (`AddUpOverheadKad(GetPacketSize())`), each received, by the
+/// datagram's size (`AddDownOverheadKad(length)`), and what obfuscation
+/// added each way (`AddUpOverheadCrypt`, `AddDownOverheadCrypt`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Overhead {
+    pub sent: u64,
+    pub sent_packets: u64,
+    pub received: u64,
+    pub received_packets: u64,
+    pub crypt_sent: u64,
+    pub crypt_received: u64,
 }
 
 /// `CBuddyStats`, the part Kad counts: requests to serve as a buddy and
@@ -846,6 +862,7 @@ impl Kad {
             self.track(ip, op, now);
         }
         let plain = p.to_datagram();
+        let plain_len = plain.len() as u64;
         let receiver_key = key.value_for(self.routing.public_ip);
         let id = crypt_id.filter(|id| !id.is_zero() && version >= 6);
         let ckey = match (id, receiver_key) {
@@ -869,6 +886,10 @@ impl Kad {
         if ckey.is_some() {
             self.stats.obfuscated_out += 1;
         }
+        let o = &mut self.stats.overhead;
+        o.sent += plain_len.saturating_sub(2);
+        o.sent_packets += 1;
+        o.crypt_sent += (bytes.len() as u64).saturating_sub(plain_len);
         self.record_wire(Wire {
             incoming: false,
             peer: to,
@@ -1257,6 +1278,11 @@ impl Kad {
                 }
             }
         };
+        // Counted once it reads as Kad (`CClientUDPSocket::OnPacketReceived`).
+        let o = &mut self.stats.overhead;
+        o.received += datagram.len() as u64;
+        o.received_packets += 1;
+        o.crypt_received += (datagram.len() - plain.len().min(datagram.len())) as u64;
         // No unobfuscated packets from port 53 (DNS).
         if port == 53 && sender_key.is_empty() {
             return out;

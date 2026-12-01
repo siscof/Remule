@@ -18,6 +18,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, Wr
 use tokio_util::codec::{Decoder, Encoder};
 
 use crate::codec::{CodecError, PacketCodec};
+use crate::overhead::{Dir, Link, Overhead};
 use crate::throttle::{send_size, Bandwidth, Priority, RateLimiter};
 
 /// The most read at once (aMule reads up to the end of the current packet).
@@ -68,6 +69,8 @@ pub struct ConnConfig {
     /// Count reads against the download bucket.
     pub download_throttled: bool,
     pub max_payload: u32,
+    /// Where the packets each way are counted, and what the other end is.
+    pub overhead: Option<(Arc<Overhead>, Link)>,
 }
 
 impl ConnConfig {
@@ -76,7 +79,14 @@ impl ConnConfig {
             bandwidth,
             download_throttled: true,
             max_payload: crate::codec::MAX_PACKET_SIZE,
+            overhead: None,
         }
+    }
+
+    /// Count the packets each way in `overhead`, as going to `link`.
+    pub fn counted(mut self, overhead: Arc<Overhead>, link: Link) -> Self {
+        self.overhead = Some((overhead, link));
+        self
     }
 }
 
@@ -130,6 +140,7 @@ where
         bandwidth: config.bandwidth.clone(),
         throttled: config.download_throttled,
         received: 0,
+        overhead: config.overhead.clone(),
     };
     let writer = PacketWriter {
         io: w,
@@ -137,6 +148,7 @@ where
         codec: PacketCodec::new(),
         bandwidth: config.bandwidth,
         sent: 0,
+        overhead: config.overhead,
     };
     Ok((reader, writer))
 }
@@ -198,6 +210,7 @@ pub struct PacketReader<R> {
     bandwidth: Arc<Bandwidth>,
     throttled: bool,
     received: u64,
+    overhead: Option<(Arc<Overhead>, Link)>,
 }
 
 impl<R: AsyncRead + Unpin> PacketReader<R> {
@@ -216,6 +229,9 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
     pub async fn recv(&mut self) -> Result<Option<Packet>, NetError> {
         loop {
             if let Some(p) = self.codec.decode(&mut self.buf)? {
+                if let Some((o, link)) = &self.overhead {
+                    o.tcp(*link, Dir::Down, p.protocol, p.opcode, p.payload.len());
+                }
                 return Ok(Some(p));
             }
             let want = self.codec.wanted(self.buf.len()).clamp(1, READ_CHUNK);
@@ -258,6 +274,7 @@ pub struct PacketWriter<W> {
     codec: PacketCodec,
     bandwidth: Arc<Bandwidth>,
     sent: u64,
+    overhead: Option<(Arc<Overhead>, Link)>,
 }
 
 impl<W: AsyncWrite + Unpin> PacketWriter<W> {
@@ -276,6 +293,15 @@ impl<W: AsyncWrite + Unpin> PacketWriter<W> {
     pub async fn send(&mut self, packet: &Packet, priority: Priority) -> Result<(), NetError> {
         let mut frame = BytesMut::new();
         self.codec.encode(packet, &mut frame)?;
+        if let Some((o, link)) = &self.overhead {
+            o.tcp(
+                *link,
+                Dir::Up,
+                packet.protocol,
+                packet.opcode,
+                packet.payload.len(),
+            );
+        }
         let data = self.crypt.seal(&frame);
         let limiter = &self.bandwidth.upload;
         let mut rest = &data[..];

@@ -20,6 +20,7 @@ use ed2k_kad::node::Datagram;
 use ed2k_types::ed2k::client_udp::Opcode;
 use ed2k_types::{Md4Hash, Protocol};
 use remule_core::download_queue::UdpOut;
+use remule_net::overhead::{self, Dir, Overhead};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -41,6 +42,7 @@ pub struct UdpPort {
     kad_in: KadIn,
     trace: bool,
     task: JoinHandle<()>,
+    overhead: Arc<Overhead>,
     pub port: u16,
 }
 
@@ -117,6 +119,7 @@ impl UdpPort {
         port: u16,
         user_hash: Md4Hash,
         ed2k: mpsc::UnboundedSender<Ed2kDatagram>,
+        overhead: Arc<Overhead>,
     ) -> std::io::Result<UdpPort> {
         let socket = Arc::new(UdpSocket::bind(("0.0.0.0", port)).await?);
         let port = socket.local_addr()?.port();
@@ -128,12 +131,14 @@ impl UdpPort {
             ed2k,
             kad_in.clone(),
             trace,
+            overhead.clone(),
         ));
         Ok(UdpPort {
             socket,
             kad_in,
             trace,
             task,
+            overhead,
             port,
         })
     }
@@ -163,6 +168,7 @@ impl UdpPort {
     /// Send an eD2k client datagram.
     pub async fn send_ed2k(&self, d: &UdpOut, public_ip: Option<Ipv4Addr>) {
         let (bytes, obfuscated) = encode(d, public_ip);
+        count(&self.overhead, Dir::Up, &d.payload, bytes.len());
         if self.trace {
             eprintln!(
                 "udp -> {} {} {}",
@@ -181,6 +187,7 @@ async fn receive(
     ed2k: mpsc::UnboundedSender<Ed2kDatagram>,
     kad_in: KadIn,
     trace: bool,
+    overhead: Arc<Overhead>,
 ) {
     let mut buf = vec![0u8; 16384];
     loop {
@@ -193,6 +200,7 @@ async fn receive(
         let datagram = &buf[..n];
         match classify(datagram, from, user_hash) {
             Some(d) => {
+                count(&overhead, Dir::Down, &d.payload, n);
                 if trace {
                     eprintln!(
                         "udp <- {} {} {}",
@@ -209,6 +217,24 @@ async fn receive(
                     let _ = tx.try_send((from, datagram.to_vec()));
                 }
             }
+        }
+    }
+}
+
+/// An eD2k datagram's overhead (`CClientUDPSocket`): its payload by
+/// opcode, and what obfuscation added to the `wire` bytes.
+fn count(o: &Overhead, dir: Dir, payload: &[u8], wire: usize) {
+    let kind = overhead::peer_udp(dir, payload.get(1).copied().unwrap_or(0));
+    let bytes = payload.len().saturating_sub(2) as u64;
+    let crypt = wire.saturating_sub(payload.len()) as u64;
+    match dir {
+        Dir::Up => {
+            o.up(kind, bytes);
+            o.up_crypt(crypt);
+        }
+        Dir::Down => {
+            o.down(kind, bytes);
+            o.down_crypt(crypt);
         }
     }
 }
@@ -255,5 +281,32 @@ mod tests {
         assert!(!d.obfuscated);
         // Kad, plain: not eD2k.
         assert!(classify(&[0xE4, 0x01], from, theirs).is_none());
+    }
+
+    /// A reask ping is a file request each way, by its payload; what
+    /// obfuscation added is crypt overhead.
+    #[test]
+    fn datagrams_count_their_overhead() {
+        use remule_net::overhead::Kind;
+        let ping = vec![
+            0xC5, 0x90, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        ];
+        let out = UdpOut {
+            to: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 4672),
+            payload: ping.clone(),
+            obfuscate_for: Some(Md4Hash([0x42; 16])),
+        };
+        let (bytes, _) = encode(&out, Some(Ipv4Addr::new(203, 0, 113, 9)));
+        let o = Overhead::default();
+        count(&o, Dir::Up, &ping, bytes.len());
+        count(&o, Dir::Down, &ping, ping.len());
+        let t = o.totals();
+        let f = Kind::FileRequest as usize;
+        assert_eq!((t.up.bytes[f], t.up.packets[f]), (16, 1));
+        assert_eq!(t.up.crypt, (bytes.len() - ping.len()) as u64);
+        assert_eq!((t.down.bytes[f], t.down.crypt), (16, 0));
+        // A direct callback request is Other.
+        count(&o, Dir::Down, &[0xC5, 0x95, 0, 0], 4);
+        assert_eq!(o.totals().down.bytes[Kind::Other as usize], 2);
     }
 }

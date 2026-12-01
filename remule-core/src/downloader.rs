@@ -167,6 +167,8 @@ pub struct DownloaderConfig {
     /// application owns the UDP port (shared with Kad, as in aMule).
     /// Without it, nothing is sent over UDP.
     pub udp: Option<mpsc::UnboundedSender<UdpOut>>,
+    /// Where the peer packets each way are counted.
+    pub overhead: Option<Arc<remule_net::Overhead>>,
 }
 
 impl DownloaderConfig {
@@ -177,6 +179,7 @@ impl DownloaderConfig {
             stop_when_done: false,
             max_padding: remule_net::conn::DEFAULT_MAX_PADDING,
             udp: None,
+            overhead: None,
         }
     }
 }
@@ -374,7 +377,10 @@ pub async fn run_with(
     let mut peer_addrs: HashMap<ConnId, SocketAddr> = HashMap::new();
     let (net_tx, mut net_rx) = mpsc::unbounded_channel();
     let mut conns: HashMap<ConnId, ConnHandle> = HashMap::new();
-    let conn_cfg = ConnConfig::new(config.bandwidth.clone());
+    let mut conn_cfg = ConnConfig::new(config.bandwidth.clone());
+    if let Some(o) = &config.overhead {
+        conn_cfg = conn_cfg.counted(o.clone(), remule_net::overhead::Link::Peer);
+    }
     let own_hash = queue.config().ours.user_hash;
     let mut buddies = Buddies::new(queue.config().ours.clone());
     let mut udp_checks = UdpChecks::new(queue.config().ours.clone());

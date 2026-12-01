@@ -19,6 +19,7 @@ use remule_core::downloader::FileOp;
 use remule_ec::codes::*;
 use remule_ec::server::{AuthLimiter, Credentials, Identity, Limits, Received, ServerConn};
 use remule_ec::{Packet, Tag};
+use remule_net::overhead::{Kind, Totals as Overhead};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -117,6 +118,7 @@ pub fn add_kad_buddy(a: &mut ed2k_kad::node::BuddyStats, b: &ed2k_kad::node::Bud
 pub struct KadCarried {
     pub receiver_keys: KadReceiverKeys,
     pub buddy: ed2k_kad::node::BuddyStats,
+    pub overhead: ed2k_kad::node::Overhead,
 }
 
 impl KadCarried {
@@ -124,6 +126,48 @@ impl KadCarried {
     pub fn add(&mut self, s: &ed2k_kad::node::Stats) {
         add_receiver_keys(&mut self.receiver_keys, &s.receiver_keys);
         add_kad_buddy(&mut self.buddy, &s.buddy);
+        let (a, b) = (&mut self.overhead, &s.overhead);
+        a.sent += b.sent;
+        a.sent_packets += b.sent_packets;
+        a.received += b.received;
+        a.received_packets += b.received_packets;
+        a.crypt_sent += b.crypt_sent;
+        a.crypt_received += b.crypt_received;
+    }
+}
+
+/// The links' overhead with Kad's: its packets as Kad, its crypt bytes.
+pub fn with_kad_overhead(links: Overhead, kad: &ed2k_kad::node::Overhead) -> Overhead {
+    let k = Kind::Kad as usize;
+    let mut t = links;
+    t.up.bytes[k] += kad.sent;
+    t.up.packets[k] += kad.sent_packets;
+    t.up.crypt += kad.crypt_sent;
+    t.down.bytes[k] += kad.received;
+    t.down.packets[k] += kad.received_packets;
+    t.down.crypt += kad.crypt_received;
+    t
+}
+
+/// `CPreciseRateCounter(5000)`, the overhead rates: bytes per second each
+/// way over the last 5 seconds, from the totals taken once a second.
+#[derive(Clone, Debug, Default)]
+pub struct OverheadRate {
+    samples: std::collections::VecDeque<(u64, u64)>,
+}
+
+impl OverheadRate {
+    /// Takes this second's totals: the rates up and down.
+    pub fn sample(&mut self, t: &Overhead) -> (u64, u64) {
+        self.samples.push_back((t.up.total().0, t.down.total().0));
+        while self.samples.len() > 6 {
+            self.samples.pop_front();
+        }
+        let n = self.samples.len() as u64 - 1;
+        match (self.samples.front(), self.samples.back()) {
+            (Some(a), Some(b)) if n > 0 => ((b.0 - a.0) / n, (b.1 - a.1) / n),
+            _ => (0, 0),
+        }
     }
 }
 
@@ -170,6 +214,10 @@ pub struct Status {
     pub kad_receiver_keys: KadReceiverKeys,
     /// The Kad buddies, the session's counters and the links now.
     pub buddy: BuddyStatus,
+    /// What the protocols cost this session, each way, Kad's included.
+    pub overhead: Overhead,
+    /// Bytes per second of it, up and down ([`OverheadRate`]).
+    pub overhead_rate: (u64, u64),
     /// The download queue, in the client's order.
     pub downloads: Vec<Download>,
     /// The peers with an upload slot (`GetUploadingList`).
@@ -696,10 +744,9 @@ pub fn stats_reply(s: &Status, detail: u8) -> Packet {
     let mut p = Packet::new(EC_OP_STATS);
     let int = |name: u16, v: u64| Tag::int(name, v);
     if detail == EC_DETAIL_FULL || detail == EC_DETAIL_INC_UPDATE {
-        // Overhead is not measured yet: 0, as an idle aMule says.
         p = p
-            .with(int(EC_TAG_STATS_UP_OVERHEAD, 0))
-            .with(int(EC_TAG_STATS_DOWN_OVERHEAD, 0))
+            .with(int(EC_TAG_STATS_UP_OVERHEAD, s.overhead_rate.0))
+            .with(int(EC_TAG_STATS_DOWN_OVERHEAD, s.overhead_rate.1))
             .with(int(EC_TAG_STATS_BANNED_COUNT, s.banned.into()))
             .with(int(EC_TAG_STATS_SESSION_SENT_BYTES, s.session_sent))
             .with(int(EC_TAG_STATS_SESSION_RECEIVED_BYTES, s.session_received))

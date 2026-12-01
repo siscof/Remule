@@ -201,6 +201,8 @@ fn busy() -> Status {
         banned: 0,
         kad_receiver_keys: Default::default(),
         buddy: Default::default(),
+        overhead: Default::default(),
+        overhead_rate: (0, 0),
         downloads: Vec::new(),
         uploads: Vec::new(),
         waiting_clients: Vec::new(),
@@ -1324,4 +1326,53 @@ fn the_stats_tell_the_buddy() {
     assert_eq!(p.tag(EC_TAG_STATS_BUDDY_PORT).unwrap().as_int(), 4672);
     assert_eq!(p.tag(EC_TAG_STATS_BUDDY_SERVED).unwrap().as_int(), 1);
     assert_eq!(p.tag(EC_TAG_STATS_BUDDY_SERVED_LIMIT).unwrap().as_int(), 1);
+}
+
+/// The overhead rates: bytes per second over the last 5 seconds, crypt
+/// bytes left out; Kad's counts go in with the links'.
+#[test]
+fn overhead_rates_and_kad_overhead() {
+    use remule_net::overhead::{Kind, Totals};
+    let mut r = ec::OverheadRate::default();
+    let mut t = Totals::default();
+    assert_eq!(r.sample(&t), (0, 0));
+    for _ in 0..10 {
+        t.up.add(Kind::Other, 100);
+        t.down.add(Kind::Server, 30);
+        t.up.crypt += 1_000;
+        assert!(matches!(r.sample(&t), (100, 30)));
+    }
+    // Quiet again: the window empties second by second.
+    let rates: Vec<_> = (0..6).map(|_| r.sample(&t)).collect();
+    assert_eq!(rates[0], (80, 24));
+    assert_eq!(rates[5], (0, 0));
+
+    let kad = ed2k_kad::node::Overhead {
+        sent: 50,
+        sent_packets: 2,
+        received: 90,
+        received_packets: 3,
+        crypt_sent: 4,
+        crypt_received: 5,
+    };
+    let mut carried = ec::KadCarried::default();
+    let stats = ed2k_kad::node::Stats {
+        overhead: kad,
+        ..Default::default()
+    };
+    carried.add(&stats);
+    carried.add(&stats);
+    let all = ec::with_kad_overhead(t, &carried.overhead);
+    let k = Kind::Kad as usize;
+    assert_eq!((all.up.bytes[k], all.up.packets[k]), (100, 4));
+    assert_eq!((all.down.bytes[k], all.down.packets[k]), (180, 6));
+    assert_eq!((all.up.crypt, all.down.crypt), (10_008, 10));
+    assert_eq!(all.up.total(), (1_100, 14));
+
+    // The stats tell the rates.
+    let mut s = busy();
+    s.overhead_rate = (120, 45);
+    let p = ec::stats_reply(&s, EC_DETAIL_FULL);
+    assert_eq!(p.tag(EC_TAG_STATS_UP_OVERHEAD).unwrap().as_int(), 120);
+    assert_eq!(p.tag(EC_TAG_STATS_DOWN_OVERHEAD).unwrap().as_int(), 45);
 }

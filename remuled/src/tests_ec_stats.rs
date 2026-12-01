@@ -589,3 +589,46 @@ fn kad_buddy_counts_add_up() {
         (3, 5, 30)
     );
 }
+
+/// The overheads: each kind's bytes and packets, the total of them all
+/// (Other only there), and the crypt bytes, each way.
+#[test]
+fn overheads_are_counted() {
+    use remule_net::overhead::{Counts, Kind, Totals};
+    let mut up = Counts::default();
+    up.add(Kind::FileRequest, 40);
+    up.add(Kind::FileRequest, 24);
+    up.add(Kind::SourceExchange, 16);
+    up.add(Kind::Server, 100);
+    up.add(Kind::Kad, 35);
+    up.add(Kind::Other, 60);
+    up.crypt = 18;
+    let mut down = Counts::default();
+    down.add(Kind::Kad, 70);
+    down.crypt = 7;
+    let d = TreeData {
+        overhead: Totals { up, down },
+        ..Default::default()
+    };
+    let t = tree(&d, 0);
+    let packets = |key: &str| {
+        let v = val(find(&t, key).unwrap());
+        let n = v.child(EC_TAG_STAT_NODE_VALUE).unwrap();
+        (v.as_int(), n.as_int(), typ(v), typ(n))
+    };
+    let (b, s) = (Some(EC_VALUE_BYTES.into()), Some(EC_VALUE_ISHORT.into()));
+    assert_eq!(packets("upload_total_overhead"), (275, 6, b, s));
+    assert_eq!(packets("upload_filereq_overhead"), (64, 2, b, s));
+    assert_eq!(packets("upload_srcexch_overhead"), (16, 1, b, s));
+    assert_eq!(packets("upload_server_overhead"), (100, 1, b, s));
+    assert_eq!(packets("upload_kad_overhead"), (35, 1, b, s));
+    assert_eq!(packets("download_total_overhead"), (70, 1, b, s));
+    assert_eq!(packets("download_kad_overhead"), (70, 1, b, s));
+    assert_eq!(packets("download_server_overhead"), (0, 0, b, s));
+    let crypt = |key: &str| {
+        let v = val(find(&t, key).unwrap());
+        (v.as_int(), typ(v))
+    };
+    assert_eq!(crypt("upload_crypt_overhead"), (18, b));
+    assert_eq!(crypt("download_crypt_overhead"), (7, b));
+}

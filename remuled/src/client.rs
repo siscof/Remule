@@ -341,6 +341,8 @@ struct EcInputs<'a> {
     download_ids: &'a mut DownloadIds,
     /// The connected server as `server.met` lists it.
     listed: Option<&'a ed2k_formats::server_met::ServerInfo>,
+    /// The files each eD2k user shares, by the servers (`GetAvgFile`).
+    server_avg_file: u32,
     /// The connected server's ECID.
     server_ecid: u32,
     /// The receiver keys counted by the Kad nodes stopped this session.
@@ -400,6 +402,11 @@ fn ec_status(i: EcInputs<'_>) -> Status {
             id,
             public_ip: snap.public_ip,
             users: snap.estimated_users,
+            files: crate::ec::kad_files(
+                i.server_avg_file,
+                snap.index.keyword_keys,
+                snap.estimated_users,
+            ),
             nodes: snap.contacts as u32,
             since: since.filter(|_| snap.connected),
         },
@@ -1908,6 +1915,7 @@ pub async fn run(
                                     Some((SocketAddr::V4(a), _)) => server_list.find(a),
                                     _ => None,
                                 },
+                                server_avg_file: crate::ec_servers::avg_file(server_list.entries()),
                                 server_ecid: match server_since {
                                     Some((SocketAddr::V4(a), _)) => server_ids.id(a),
                                     _ => 0,

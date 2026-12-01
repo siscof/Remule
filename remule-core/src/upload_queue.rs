@@ -208,6 +208,18 @@ pub struct UploadQueue {
     transferred_up: HashMap<Md4Hash, u64>,
 }
 
+/// `UpdateAutoUpPriority`: a file on automatic priority is high with at
+/// most one client for it, normal up to 20, low beyond.
+pub fn auto_up_priority(queued: usize) -> u32 {
+    if queued > 20 {
+        priority::LOW
+    } else if queued > 1 {
+        priority::NORMAL
+    } else {
+        priority::HIGH
+    }
+}
+
 /// The file priority factor of the score.
 fn priority_factor(p: u32) -> f32 {
     match p {
@@ -249,12 +261,34 @@ impl UploadQueue {
         n.min(MAX_UP_CLIENTS_ALLOWED) as usize
     }
 
-    /// `CalculateScoreInternal` for a waiting peer.
-    fn score(w: &Waiting, now: Instant) -> u32 {
+    /// [`UploadQueue::queued_for`] for every file that has clients.
+    pub fn queued_counts(&self) -> HashMap<Md4Hash, usize> {
+        let mut n: HashMap<Md4Hash, usize> = HashMap::new();
+        for f in self
+            .waiting
+            .iter()
+            .map(|w| w.file)
+            .chain(self.slots.iter().map(|s| s.file))
+        {
+            *n.entry(f).or_default() += 1;
+        }
+        n
+    }
+
+    /// The clients a file is the upload file of, waiting or with a slot
+    /// (`GetQueuedCount`).
+    pub fn queued_for(&self, file: &Md4Hash) -> usize {
+        self.waiting.iter().filter(|w| &w.file == file).count()
+            + self.slots.iter().filter(|s| &s.file == file).count()
+    }
+
+    /// `CalculateScoreInternal` for a waiting peer, its file's priority
+    /// being `auto_prio` when automatic.
+    fn score(w: &Waiting, now: Instant, auto_prio: u32) -> u32 {
         let mut s = now.saturating_duration_since(w.wait_start).as_secs_f32();
         s *= w.asker.score_ratio;
         s *= priority_factor(if w.auto_priority {
-            priority::HIGH
+            auto_prio
         } else {
             w.priority
         });
@@ -266,9 +300,15 @@ impl UploadQueue {
 
     /// The waiting peers, best first.
     fn sort(&mut self, now: Instant) {
+        // Each file's automatic priority, by its clients now.
+        let auto: HashMap<Md4Hash, u32> = self
+            .queued_counts()
+            .into_iter()
+            .map(|(f, n)| (f, auto_up_priority(n)))
+            .collect();
         // Stable: equal scores keep their order of arrival.
         self.waiting
-            .sort_by_key(|w| std::cmp::Reverse(Self::score(w, now)));
+            .sort_by_key(|w| std::cmp::Reverse(Self::score(w, now, auto[&w.file])));
     }
 
     fn rank_of(&self, hash: &Md4Hash) -> Option<u16> {
@@ -291,6 +331,7 @@ impl UploadQueue {
     /// The waiting peers, in the order of their last sort (best first),
     /// each with its score at `now`.
     pub fn waiting(&self, now: Instant) -> Vec<WaitingView> {
+        let counts = self.queued_counts();
         self.waiting
             .iter()
             .enumerate()
@@ -301,7 +342,7 @@ impl UploadQueue {
                 wait_start: w.wait_start,
                 hello: w.asker.hello.clone(),
                 rank: (i + 1).min(u16::MAX as usize) as u16,
-                score: Self::score(w, now),
+                score: Self::score(w, now, auto_up_priority(counts[&w.file])),
             })
             .collect()
     }

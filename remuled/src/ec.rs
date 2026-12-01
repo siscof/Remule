@@ -409,6 +409,9 @@ pub struct SourceSide {
     /// second.
     pub transferred_down: u64,
     pub down_speed: u64,
+    /// `GetNextRequestedPart` (0xffff for none) and `GetLastDownloadingPart`.
+    pub next_requested_part: u16,
+    pub last_downloading_part: u16,
 }
 
 /// `EUploadState`.
@@ -541,9 +544,14 @@ pub fn client_tag(u: &Client, detail: u8) -> Tag {
                 add(Tag::custom(EC_TAG_CLIENT_PART_STATUS, bit_buffer(p)));
             }
         }
-        // No block is asked for per part yet.
-        add(int(EC_TAG_CLIENT_NEXT_REQUESTED_PART, 0xffff));
-        add(int(EC_TAG_CLIENT_LAST_DOWNLOADING_PART, 0));
+        add(int(
+            EC_TAG_CLIENT_NEXT_REQUESTED_PART,
+            s.next_requested_part.into(),
+        ));
+        add(int(
+            EC_TAG_CLIENT_LAST_DOWNLOADING_PART,
+            s.last_downloading_part.into(),
+        ));
     }
     t
 }

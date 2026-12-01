@@ -60,6 +60,8 @@ fn peer(last: u8, hash: Option<Md4Hash>) -> SourcePeer {
         conn: None,
         obfuscated: false,
         transferred_down: 0,
+        last_downloading_part: 1,
+        next_requested_part: 2,
     }
 }
 
@@ -325,4 +327,8 @@ fn a_source_tells_what_it_sent_us() {
     let t = crate::ec::client_tag(c, EC_DETAIL_FULL);
     assert_eq!(t.child_int(EC_TAG_PARTFILE_SIZE_XFER), 30_720);
     assert_eq!(t.child(EC_TAG_CLIENT_DOWN_SPEED).unwrap().as_double(), 20.0);
+    // The parts: the next asked for, the last it sent.
+    let t = crate::ec::client_tag(c, EC_DETAIL_INC_UPDATE);
+    assert_eq!(t.child_int(EC_TAG_CLIENT_NEXT_REQUESTED_PART), 2);
+    assert_eq!(t.child_int(EC_TAG_CLIENT_LAST_DOWNLOADING_PART), 1);
 }

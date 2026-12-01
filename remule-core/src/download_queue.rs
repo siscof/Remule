@@ -394,6 +394,8 @@ struct Source {
     remote_rank: Option<u16>,
     /// The file data it sent us (`m_nTransferredDown`).
     received: u64,
+    /// The part of the last block it sent us (`m_lastDownloadingPart`).
+    last_downloading_part: u16,
 }
 
 /// A queued source is reasked over UDP this long before its TCP reask is
@@ -496,10 +498,29 @@ pub struct SourcePeer {
     pub file_name: Option<String>,
     /// The file data it sent us (`GetTransferredDown`).
     pub transferred_down: u64,
+    /// The part of the last block it sent us (`GetLastDownloadingPart`),
+    /// and of the first block asked of it in another part, 0xffff for
+    /// none (`GetNextRequestedPart`).
+    pub last_downloading_part: u16,
+    pub next_requested_part: u16,
     /// Its connection, while it has one, and whether that came up
     /// obfuscated (filled in by the downloader, which owns connections).
     pub conn: Option<ConnId>,
     pub obfuscated: bool,
+}
+
+/// `GetNextRequestedPart`: the part of the first pending block that is not
+/// the last downloading one, else of the last pending block; 0xffff with
+/// none pending.
+pub fn next_requested_part(pending: &[u16], last_downloading: u16) -> u16 {
+    let mut part = 0xffff;
+    for &p in pending {
+        part = p;
+        if p != last_downloading {
+            break;
+        }
+    }
+    part
 }
 
 /// Download statistics.
@@ -1143,6 +1164,20 @@ impl DownloadQueue {
                     conn: s.conn,
                     obfuscated: false,
                     transferred_down: s.received,
+                    last_downloading_part: s.last_downloading_part,
+                    next_requested_part: {
+                        let pending: Vec<u16> = s
+                            .conn
+                            .and_then(|c| self.conns.get(&c))
+                            .and_then(|c| c.session.as_ref())
+                            .map(|ses| {
+                                ses.pending_blocks()
+                                    .map(|b| (b.start / ed2k_types::ed2k::PARTSIZE) as u16)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        next_requested_part(&pending, s.last_downloading_part)
+                    },
                 }
             })
             .collect()
@@ -1251,6 +1286,7 @@ impl DownloadQueue {
                 hello: None,
                 remote_rank: None,
                 received: 0,
+                last_downloading_part: 0,
             },
         );
         out.push(Action::Report(Report::SourceAdded {
@@ -1890,6 +1926,8 @@ impl DownloadQueue {
                     out.push(Action::Report(Report::DownloadStarted { file, addr }));
                 }
                 Event::Received(r) => {
+                    s.last_downloading_part =
+                        (r.start / ed2k_types::ed2k::PARTSIZE).min(u16::MAX.into()) as u16;
                     s.received += r.end - r.start;
                     self.received += r.end - r.start;
                 }

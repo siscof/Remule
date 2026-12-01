@@ -455,6 +455,8 @@ fn client(ecid: u32, rank: u16) -> ec::Client {
             parts: Some(vec![true, false, true]),
             transferred_down: 0,
             down_speed: 0,
+            next_requested_part: 0xffff,
+            last_downloading_part: 0,
         }),
         ..Default::default()
     }

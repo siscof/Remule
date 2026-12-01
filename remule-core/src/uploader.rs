@@ -79,6 +79,12 @@ pub struct UploadView {
     /// It waits in the queue (`US_ONUPLOADQUEUE`) rather than holding a
     /// slot: `slot.started` is when it began waiting, `slot.sent` 0.
     pub on_queue: bool,
+    /// Waiting: its place in our queue, 1 first, and its score; 0 with a
+    /// slot.
+    pub rank: u16,
+    pub score: u32,
+    /// `GetCreditRatio`: what it gave us against what we gave it, 1 to 10.
+    pub credit_ratio: f32,
 }
 
 /// The upload side.
@@ -279,9 +285,9 @@ impl Uploader {
     /// The peers waiting in the queue (`GetWaitingList`), told as
     /// [`uploads`](Self::uploads) tells the slots, with `on_queue` set; a
     /// peer away from us by the hello it last sent.
-    pub fn waiting(&self) -> Vec<UploadView> {
+    pub fn waiting(&self, now: Instant) -> Vec<UploadView> {
         self.queue
-            .waiting()
+            .waiting(now)
             .into_iter()
             .map(|w| {
                 let slot = crate::upload_queue::SlotView {
@@ -291,7 +297,9 @@ impl Uploader {
                     started: w.wait_start,
                     sent: 0,
                 };
-                self.view_of(slot, true)
+                let mut v = self.view_of(slot, true);
+                (v.rank, v.score) = (w.rank, w.score);
+                v
             })
             .collect()
     }
@@ -314,6 +322,12 @@ impl Uploader {
             uploaded_total: credits.map_or(0, |c| c.uploaded),
             downloaded_total: credits.map_or(0, |c| c.downloaded),
             on_queue,
+            rank: 0,
+            score: 0,
+            credit_ratio: ed2k_crypto::credits::credit_ratio(
+                credits.map_or(0, |c| c.downloaded),
+                credits.map_or(0, |c| c.uploaded),
+            ),
             slot,
         }
     }

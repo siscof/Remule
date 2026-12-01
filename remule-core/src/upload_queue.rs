@@ -166,6 +166,10 @@ pub struct WaitingView {
     pub wait_start: Instant,
     /// Its last hello.
     pub hello: Option<ed2k_peer::Hello>,
+    /// Its place, 1 first, as of the last sort
+    /// (`GetUploadQueueWaitingPosition`), and its score now (`GetScore`).
+    pub rank: u16,
+    pub score: u32,
 }
 
 /// How the upload slots ended, for the statistics (`theStats::
@@ -284,16 +288,20 @@ impl UploadQueue {
         self.waiting.len()
     }
 
-    /// The waiting peers, in the order of their last sort (best first).
-    pub fn waiting(&self) -> Vec<WaitingView> {
+    /// The waiting peers, in the order of their last sort (best first),
+    /// each with its score at `now`.
+    pub fn waiting(&self, now: Instant) -> Vec<WaitingView> {
         self.waiting
             .iter()
-            .map(|w| WaitingView {
+            .enumerate()
+            .map(|(i, w)| WaitingView {
                 user_hash: w.asker.user_hash,
                 ip: w.asker.ip,
                 file: w.file,
                 wait_start: w.wait_start,
                 hello: w.asker.hello.clone(),
+                rank: (i + 1).min(u16::MAX as usize) as u16,
+                score: Self::score(w, now),
             })
             .collect()
     }

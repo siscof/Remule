@@ -36,6 +36,9 @@ fn slot(last: u8, sent: u64) -> UploadView {
         uploaded_total: 0,
         downloaded_total: 0,
         on_queue: false,
+        rank: 0,
+        score: 0,
+        credit_ratio: 1.0,
     }
 }
 
@@ -144,6 +147,7 @@ fn a_waiting_peer_is_a_client_on_the_queue() {
     let mut waiting = slot(3, 0);
     waiting.on_queue = true;
     waiting.connected = false;
+    (waiting.rank, waiting.score, waiting.credit_ratio) = (2, 345, 2.5);
     let v = view(
         &mut ids,
         vec![slot(1, 500), waiting.clone()],
@@ -156,6 +160,16 @@ fn a_waiting_peer_is_a_client_on_the_queue() {
     assert_eq!(v.uploads[0].upload_state, us::UPLOADING);
     let w = &v.waiting[0];
     assert_eq!(w.upload_state, us::ONUPLOADQUEUE);
+    // Its place, score and credit ratio, as the client tag tells them.
+    assert_eq!(
+        (w.waiting_position, w.score, w.credit_ratio_milli),
+        (2, 345, 2500)
+    );
+    let t = crate::ec::client_tag(w, remule_ec::codes::EC_DETAIL_INC_UPDATE);
+    use remule_ec::codes::*;
+    assert_eq!(t.child_int(EC_TAG_CLIENT_WAITING_POSITION), 2);
+    assert_eq!(t.child_int(EC_TAG_CLIENT_SCORE), 345);
+    assert_eq!(t.child(EC_TAG_CLIENT_SCORE_RATIO).unwrap().as_double(), 2.5);
     assert_eq!(w.name, "uploader");
     let soft = ed2k_peer::software::identify(waiting.hello.as_ref().unwrap());
     assert_eq!((w.soft, w.version_id), (soft.soft, soft.version_id));

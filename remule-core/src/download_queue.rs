@@ -497,6 +497,9 @@ pub struct QueueStats {
     pub received: u64,
     pub connections: usize,
     pub sources: usize,
+    /// The sources by where they were found (`AddSourceOrigin`): server,
+    /// Kad, source exchange, given by hand (a link).
+    pub by_origin: [usize; 4],
 }
 
 /// The queue.
@@ -1102,10 +1105,20 @@ impl DownloadQueue {
     }
 
     pub fn stats(&self) -> QueueStats {
+        let mut by_origin = [0usize; 4];
+        for s in self.sources.values() {
+            by_origin[match s.origin {
+                Origin::Server => 0,
+                Origin::Kad => 1,
+                Origin::SourceExchange => 2,
+                Origin::Manual => 3,
+            }] += 1;
+        }
         QueueStats {
             received: self.received,
             connections: self.conns.len(),
             sources: self.sources.len(),
+            by_origin,
         }
     }
 

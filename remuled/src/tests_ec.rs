@@ -196,6 +196,7 @@ fn busy() -> Status {
         shared_files: 7,
         connections: 3,
         sources: 9,
+        source_origins: Vec::new(),
         upload_queue: 0,
         banned: 0,
         downloads: Vec::new(),

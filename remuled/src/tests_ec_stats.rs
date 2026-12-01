@@ -7,7 +7,7 @@ use ed2k_formats::server_met::ServerInfo;
 use remule_ec::codes::*;
 use remule_ec::{Packet, Tag};
 
-use crate::ec_stats::{tree, tree_reply, Moment, TreeData, TreeTrack};
+use crate::ec_stats::{tree, tree_reply, ClientSoft, Moment, TreeData, TreeTrack};
 
 fn find<'a>(t: &'a Tag, key: &str) -> Option<&'a Tag> {
     if t.child(EC_TAG_STAT_NODE_KEY).map(Tag::as_str).as_deref() == Some(key) {
@@ -40,7 +40,7 @@ fn val(t: &Tag) -> &Tag {
 
 #[test]
 fn the_tree_is_amules_nodes_in_amules_order() {
-    let t = tree(&TreeData::default());
+    let t = tree(&TreeData::default(), 0);
     assert_eq!(
         (t.name, t.as_str()),
         (EC_TAG_STATTREE_NODE, "Statistics".into())
@@ -141,7 +141,7 @@ fn values_carry_their_types() {
         shared_size: 3_000,
         ..Default::default()
     };
-    let t = tree(&d);
+    let t = tree(&d, 0);
     let v = val(find(&t, "uptime").unwrap());
     assert_eq!((v.as_int(), typ(v)), (100, Some(EC_VALUE_TIME.into())));
     // Session bytes, with every session's beside them.
@@ -200,17 +200,20 @@ fn values_carry_their_types() {
     assert_eq!(typ(v), Some(EC_VALUE_TIME.into()));
 
     // Nothing transferred: no ratio, said so.
-    let t = tree(&TreeData::default());
+    let t = tree(&TreeData::default(), 0);
     let r = find(&t, "ul_dl_ratio").unwrap();
     assert_eq!(val(r).as_str(), "Not available");
     assert_eq!(val(r).child_str(EC_TAG_STAT_VALUE_ENUM), "not_available");
     assert!(r.child(EC_TAG_STAT_NODE_RATIO).is_none());
     // Uploading more than downloading.
-    let t = tree(&TreeData {
-        session_sent: 500,
-        session_received: 100,
-        ..Default::default()
-    });
+    let t = tree(
+        &TreeData {
+            session_sent: 500,
+            session_received: 100,
+            ..Default::default()
+        },
+        0,
+    );
     assert_eq!(
         val(find(&t, "ul_dl_ratio").unwrap()).as_str(),
         "5.00 : 1 (5.00 : 1)"
@@ -234,7 +237,7 @@ fn sessions_and_filtered_and_deleted_are_counted() {
         servers_deleted: 7,
         ..Default::default()
     });
-    let t = tree(&d);
+    let t = tree(&d, 0);
     for (key, want) in [
         ("active_uploads", 2),
         ("upload_sessions_success", 3),
@@ -254,10 +257,13 @@ fn sessions_and_filtered_and_deleted_are_counted() {
     let v = val(find(&t, "upload_avg_time").unwrap());
     assert_eq!((v.as_int(), typ(v)), (600, Some(EC_VALUE_TIME.into())));
     // Only failed sessions: nothing to average.
-    let t = tree(&TreeData {
-        upload_sessions_failed: 1,
-        ..Default::default()
-    });
+    let t = tree(
+        &TreeData {
+            upload_sessions_failed: 1,
+            ..Default::default()
+        },
+        0,
+    );
     assert!(find(&t, "upload_avg_time").is_none());
 }
 
@@ -323,4 +329,121 @@ fn the_web_detail_adds_the_version_and_nick() {
     );
     assert_eq!(r.tag(EC_TAG_SERVER_VERSION).unwrap().as_str(), "remuled 1");
     assert_eq!(r.tag(EC_TAG_USER_NICK).unwrap().as_str(), "me");
+}
+
+/// Clients by software and version (`AddKnownClient`), unknown ones
+/// apart; sources by origin (`AddSourceOrigin`): the nodes aMule makes as
+/// it runs, numbered after every fixed node, sorted by count ahead of the
+/// fixed ones, each with its share; version lists capped on request.
+#[test]
+fn clients_and_source_origins_are_counted() {
+    use ed2k_peer::software::{make_client_version as v, so};
+    let c = |soft: u8, version_id: u32, version: &str| ClientSoft {
+        soft,
+        version_id,
+        version: version.into(),
+    };
+    let d = TreeData {
+        clients: vec![
+            c(so::AMULE, v(2, 3, 3), "v2.3.3"),
+            c(so::AMULE, v(2, 3, 3), "v2.3.3"),
+            c(so::AMULE, v(2, 3, 1), "v2.3.1"),
+            c(so::EMULE, v(0, 50, 0), "v0.50a"),
+            c(so::UNKNOWN, 0, "Unknown"),
+        ],
+        found_sources: 4,
+        source_origins: vec![(1, 3), (3, 1), (4, 0), (6, 0)],
+        ..Default::default()
+    };
+    let t = tree(&d, 0);
+    let clients = find(&t, "clients").unwrap();
+    assert_eq!(
+        labels(clients),
+        [
+            "Total: %i Known: %i",
+            "aMule: %s",
+            "eMule: %s",
+            "Unknown: %s",
+            "Filtered: %s",
+            "Banned: %s"
+        ]
+    );
+    let total = find(&t, "clients_total").unwrap();
+    let values: Vec<u64> = total
+        .children
+        .iter()
+        .filter(|c| c.name == EC_TAG_STAT_NODE_VALUE)
+        .map(Tag::as_int)
+        .collect();
+    assert_eq!(values, [5, 4]);
+    assert_eq!(val(find(&t, "clients_unknown").unwrap()).as_int(), 1);
+    // aMule: three of four known (75 %), its versions and OS apart.
+    let amule = nodes(clients)[1];
+    let v_amule = val(amule);
+    assert_eq!(v_amule.as_int(), 3);
+    assert_eq!(
+        v_amule.child(EC_TAG_STAT_NODE_VALUE).unwrap().as_double(),
+        75.0
+    );
+    assert_eq!(labels(amule), ["Version", "Operating System"]);
+    let versions = nodes(amule)[0];
+    assert_eq!(labels(versions), ["v2.3.3: %s", "v2.3.1: %s"]);
+    assert!(
+        versions.child(EC_TAG_STAT_NODE_RAW).is_none(),
+        "no raw value on the list node"
+    );
+    let first = nodes(versions)[0];
+    assert_eq!(val(first).as_int(), 2);
+    assert_eq!(
+        first.child(EC_TAG_STAT_NODE_RAW).unwrap().as_str(),
+        "v2.3.3"
+    );
+    assert_eq!(labels(nodes(amule)[1]), ["Not Received: %s"]);
+    // eMule: its versions right under it, with their share.
+    let emule = nodes(clients)[2];
+    assert_eq!(labels(emule), ["v0.50a: %s"]);
+    let ev = val(nodes(emule)[0]);
+    assert_eq!(ev.child(EC_TAG_STAT_NODE_VALUE).unwrap().as_double(), 100.0);
+    // Found sources: by origin, the empty ones hidden.
+    let found = find(&t, "found_sources").unwrap();
+    assert_eq!(labels(found), ["Local Server: %s", "Kad: %s"]);
+    assert_eq!(
+        val(nodes(found)[0])
+            .child(EC_TAG_STAT_NODE_VALUE)
+            .unwrap()
+            .as_double(),
+        75.0
+    );
+    // The nodes made as the client runs come after every fixed one.
+    let fixed_max = id(find(&tree(&TreeData::default(), 0), "statistics").unwrap()).max(
+        all_ids(&tree(&TreeData::default(), 0))
+            .into_iter()
+            .max()
+            .unwrap(),
+    );
+    for n in [amule, emule, versions, nodes(found)[0]] {
+        assert!(id(n) > fixed_max, "{} after the fixed nodes", n.as_str());
+    }
+    let mut ids = all_ids(&t);
+    let count = ids.len();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), count, "every ID once");
+    // Capped at one: one version of aMule's.
+    let capped = tree(&d, 1);
+    let versions = nodes(nodes(find(&capped, "clients").unwrap())[1])[0];
+    assert_eq!(labels(versions), ["v2.3.3: %s"]);
+    // As EC_OP_GET_STATSTREE asks for it.
+    let req = Packet::new(EC_OP_GET_STATSTREE).with(Tag::int(EC_TAG_STATTREE_CAPPING, 1));
+    let r = tree_reply(&req, &d, "v", "n");
+    let versions = nodes(nodes(find(&r.tags[0], "clients").unwrap())[1])[0];
+    assert_eq!(nodes(versions).len(), 1);
+}
+
+fn all_ids(t: &Tag) -> Vec<u64> {
+    let mut out = vec![id(t)];
+    for c in nodes(t) {
+        out.extend(all_ids(c));
+    }
+    out
 }

@@ -109,6 +109,8 @@ pub struct Status {
     pub shared_files: u32,
     pub connections: u32,
     pub sources: u32,
+    /// The sources by origin (`SF_*`, count), as the statistics show them.
+    pub source_origins: Vec<(u8, u64)>,
     pub upload_queue: u32,
     pub banned: u32,
     /// The download queue, in the client's order.
@@ -199,6 +201,9 @@ pub struct Client {
     /// `SO_*`, `GetSoftVerStr`, `GetClientModString`.
     pub soft: u8,
     pub soft_version: String,
+    /// `GetVersion` (`MAKE_CLIENT_VERSION`): what the statistics key a
+    /// version by.
+    pub version_id: u32,
     pub mod_version: String,
     pub ip: [u8; 4],
     pub port: u16,

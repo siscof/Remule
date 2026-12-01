@@ -399,6 +399,13 @@ fn ec_status(i: EcInputs<'_>) -> Status {
         shared_files: i.shared as u32,
         connections: q.connections as u32,
         sources: q.sources as u32,
+        // GetSourceFrom: a server's sources as the local server's (SF_LOCAL_SERVER),
+        // Kad's, source exchange's, a link's (SF_LINK).
+        source_origins: [1u8, 3, 4, 6]
+            .into_iter()
+            .zip(q.by_origin)
+            .map(|(sf, n)| (sf, n as u64))
+            .collect(),
         upload_queue: 0,
         banned: 0,
         downloads,
@@ -1641,6 +1648,22 @@ pub async fn run(
                             waiting_uploads: view.upload_queue.into(),
                             upload_sessions,
                             found_sources: view.sources.into(),
+                            source_origins: view.source_origins.clone(),
+                            clients: {
+                                // Each peer once (an upload slot and a source
+                                // are one client).
+                                let mut seen = std::collections::HashSet::new();
+                                view.uploads
+                                    .iter()
+                                    .chain(&view.source_clients)
+                                    .filter(|c| seen.insert(c.ecid))
+                                    .map(|c| crate::ec_stats::ClientSoft {
+                                        soft: c.soft,
+                                        version_id: c.version_id,
+                                        version: c.soft_version.clone(),
+                                    })
+                                    .collect()
+                            },
                             active_downloads: view.downloads.iter().map(|d| u64::from(d.transferring)).sum(),
                             clients_filtered: c.ip_filter.as_ref().map_or(0, |f| f.filtered_clients()),
                             servers_filtered: c.ip_filter.as_ref().map_or(0, |f| f.filtered_servers()),

@@ -837,7 +837,7 @@ fn a_waiting_peer_is_listed_with_its_last_hello() {
     queue_then_go_idle(&mut up, &mut d, now);
     assert_eq!(up.uploads().len(), 2);
     assert!(up.uploads().iter().all(|u| !u.on_queue));
-    let w = up.waiting();
+    let w = up.waiting(now);
     assert_eq!(w.len(), 1);
     let w = &w[0];
     assert!(w.on_queue && !w.connected && w.conn.is_none());
@@ -845,10 +845,15 @@ fn a_waiting_peer_is_listed_with_its_last_hello() {
     assert_eq!(w.slot.ip, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)));
     assert_eq!(w.slot.file, d.pf.hash());
     assert_eq!(w.slot.sent, 0);
+    // First in the queue; no credits yet: a ratio of 1.
+    assert_eq!((w.rank, w.credit_ratio), (1, 1.0));
+    // Its score grows with its wait (`CalculateScoreInternal`).
+    let later = up.waiting(now + Duration::from_secs(600));
+    assert!(later[0].score > w.score, "{} {}", later[0].score, w.score);
     let hello = w.hello.as_ref().expect("its hello kept");
     assert_eq!((hello.name.as_deref(), hello.port), (Some("getter"), 4711));
     // The queue alone tells the same.
-    let q = up.queue().waiting();
+    let q = up.queue().waiting(now);
     assert_eq!(q.len(), 1);
     assert_eq!(q[0].hello.as_ref(), Some(hello));
     assert_eq!(up.queue().hello_of(&Md4Hash([0x11; 16])), Some(hello));

@@ -186,6 +186,9 @@ impl ClientIds {
                 speed: now.saturating_sub(before),
                 session_up: now,
                 uploaded_total: v.uploaded_total,
+                waiting_position: v.rank,
+                score: v.score,
+                credit_ratio_milli: (v.credit_ratio * 1000.0).round() as u32,
                 downloaded_total: v.downloaded_total,
                 upload_state: if v.on_queue {
                     us::ONUPLOADQUEUE

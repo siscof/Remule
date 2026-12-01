@@ -573,7 +573,7 @@ pub async fn run_with(
                             .as_ref()
                             .map(|u| {
                                 let mut v = u.uploads();
-                                v.extend(u.waiting());
+                                v.extend(u.waiting(Instant::now()));
                                 v
                             })
                             .unwrap_or_default();

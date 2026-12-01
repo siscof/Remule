@@ -343,6 +343,12 @@ pub struct Client {
     pub session_up: u64,
     pub uploaded_total: u64,
     pub downloaded_total: u64,
+    /// Waiting in our upload queue: its place, 1 first
+    /// (`GetUploadQueueWaitingPosition`), and its score (`GetScore`).
+    pub waiting_position: u16,
+    pub score: u32,
+    /// `GetCreditRatio`, in thousandths (1000 to 10000).
+    pub credit_ratio_milli: u32,
     /// [`us`]: [`us::UPLOADING`] for an upload slot.
     pub upload_state: u8,
     /// `EIdentState`.
@@ -423,7 +429,7 @@ pub fn client_tag(u: &Client, detail: u8) -> Tag {
     add(Tag::string(EC_TAG_CLIENT_NAME, &u.name));
     add(Tag::hash(EC_TAG_CLIENT_HASH, u.user_hash.0));
     add(int(EC_TAG_CLIENT_USER_ID, u.id_hybrid.into()));
-    add(int(EC_TAG_CLIENT_SCORE, 0));
+    add(int(EC_TAG_CLIENT_SCORE, u.score.into()));
     add(int(EC_TAG_CLIENT_SOFTWARE, u.soft.into()));
     add(Tag::string(EC_TAG_CLIENT_SOFT_VER_STR, &u.soft_version));
     add(Tag::string(EC_TAG_CLIENT_MOD_VERSION, &u.mod_version));
@@ -452,7 +458,10 @@ pub fn client_tag(u: &Client, detail: u8) -> Tag {
     add(int(EC_TAG_CLIENT_IDENT_STATE, u.ident.into()));
     add(int(EC_TAG_CLIENT_CONNECTED, u.connected.into()));
     add(int(EC_TAG_CLIENT_EXT_PROTOCOL, u.ext_protocol.into()));
-    add(int(EC_TAG_CLIENT_WAITING_POSITION, 0));
+    add(int(
+        EC_TAG_CLIENT_WAITING_POSITION,
+        u.waiting_position.into(),
+    ));
     add(int(
         EC_TAG_CLIENT_REMOTE_QUEUE_RANK,
         src.map_or(0, |s| s.remote_rank).into(),
@@ -479,7 +488,10 @@ pub fn client_tag(u: &Client, detail: u8) -> Tag {
         return t;
     }
     add(int(EC_TAG_CLIENT_IS_FRIEND, 0));
-    add(Tag::double(EC_TAG_CLIENT_SCORE_RATIO, 0.0));
+    add(Tag::double(
+        EC_TAG_CLIENT_SCORE_RATIO,
+        f64::from(u.credit_ratio_milli) / 1000.0,
+    ));
     add(int(EC_TAG_CLIENT_DISABLE_VIEW_SHARED, 0));
     add(int(EC_TAG_CLIENT_VERSION, 0));
     add(Tag::string(EC_TAG_CLIENT_OS_INFO, ""));

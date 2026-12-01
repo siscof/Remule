@@ -509,6 +509,8 @@ pub struct SourcePeer {
     pub next_requested_part: u16,
     /// Its rank before the last it told (`GetOldRemoteQueueRank`).
     pub old_remote_rank: Option<u16>,
+    /// Its OS, as it told it this connection (`GetClientOSInfo`).
+    pub os_info: Option<String>,
     /// Its connection, while it has one, and whether that came up
     /// obfuscated (filled in by the downloader, which owns connections).
     pub conn: Option<ConnId>,
@@ -1173,6 +1175,12 @@ impl DownloadQueue {
                     transferred_down: s.received,
                     last_downloading_part: s.last_downloading_part,
                     old_remote_rank: s.old_remote_rank,
+                    os_info: s
+                        .conn
+                        .and_then(|c| self.conns.get(&c))
+                        .and_then(|c| c.session.as_ref())
+                        .and_then(|ses| ses.peer_os())
+                        .map(str::to_owned),
                     next_requested_part: {
                         let pending: Vec<u16> = s
                             .conn

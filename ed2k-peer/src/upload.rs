@@ -166,6 +166,10 @@ pub struct UploadSession {
     /// ([`UploadSession::connect`]); one asked for through our Kad buddy
     /// does not ([`UploadSession::connect_on_request`]).
     give_slot: bool,
+    /// Its OS, as it told it (`m_sClientOSInfo`), and whether we told
+    /// ours (`m_OSInfo_sent`).
+    peer_os: Option<String>,
+    os_sent: bool,
 }
 
 /// `IsUploadCompressible`: formats compressed by design, video and
@@ -260,6 +264,11 @@ fn deflate(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 impl UploadSession {
+    /// Its OS, as it told it (`GetClientOSInfo`).
+    pub fn peer_os(&self) -> Option<&str> {
+        self.peer_os.as_deref()
+    }
+
     /// A peer connected to us and sent `hello`: answer it.
     pub fn accepted(
         ours: Hello,
@@ -277,6 +286,8 @@ impl UploadSession {
             early_ident_state: None,
             no_compression: false,
             give_slot: false,
+            peer_os: None,
+            os_sent: false,
         };
         let mut out = Output::default();
         // An eMule without CT_EMULE_VERSION expects the old capability packet.
@@ -285,6 +296,11 @@ impl UploadSession {
                 .push(MuleInfo::Info(s.our_mule_info()).to_packet(false)?);
         }
         out.send.push(s.ours.to_hello_answer()?);
+        // Our OS, to one that takes it (`ProcessHelloPacket`).
+        if crate::hello::supports_os_info(&hello) {
+            out.send.push(crate::hello::os_info_packet()?);
+            s.os_sent = true;
+        }
         s.peer_said_hello(hello, &mut out);
         Ok((s, out))
     }
@@ -307,6 +323,8 @@ impl UploadSession {
             early_ident_state: None,
             no_compression: false,
             give_slot: true,
+            peer_os: None,
+            os_sent: false,
         };
         Ok((s, hello))
     }
@@ -524,6 +542,18 @@ impl UploadSession {
             };
         }
         match packet {
+            // `ET_OS_INFO`: its OS; ours back, if not sent yet.
+            PeerPacket::MuleInfo {
+                info: MuleInfo::OsInfo { os, .. },
+                ..
+            } => {
+                self.peer_os = os;
+                if !self.os_sent {
+                    self.os_sent = true;
+                    out.send
+                        .push(crate::hello::os_info_packet().map_err(|e| e.to_string())?);
+                }
+            }
             // An old eMule sends its capabilities separately.
             PeerPacket::MuleInfo {
                 info: MuleInfo::Info(info),

@@ -603,3 +603,32 @@ impl MuleInfo {
         Ok(MuleInfo::Info(i))
     }
 }
+
+/// `CamuleApp::OSType`: the first word of the OS's description, as aMule
+/// tells it in `ET_OS_INFO`.
+pub fn os_type() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "Windows",
+        "linux" => "Linux",
+        "macos" => "macOS",
+        "freebsd" => "FreeBSD",
+        "openbsd" => "OpenBSD",
+        "netbsd" => "NetBSD",
+        _ => "Unknown",
+    }
+}
+
+/// `SendMuleInfoPacket(false, true)`: our OS on the recycled eMule info.
+pub fn os_info_packet() -> Result<Packet, TagError> {
+    MuleInfo::OsInfo {
+        version: EmuleInfo::amule(0, 0, None).version,
+        os: Some(os_type().to_owned()),
+    }
+    .to_packet(false)
+}
+
+/// `m_fOsInfoSupport`: its hello's compatibility options say it takes
+/// `ET_OS_INFO`.
+pub fn supports_os_info(hello: &Hello) -> bool {
+    hello.compat_options.is_some_and(|c| c & 1 != 0)
+}

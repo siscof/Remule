@@ -87,6 +87,8 @@ pub struct UploadView {
     pub credit_ratio: f32,
     /// Its connection came up obfuscated (filled in by the downloader).
     pub obfuscated: bool,
+    /// Its OS, as it told it this connection (`GetClientOSInfo`).
+    pub os_info: Option<String>,
 }
 
 /// The upload side.
@@ -327,6 +329,7 @@ impl Uploader {
             rank: 0,
             score: 0,
             obfuscated: false,
+            os_info: peer.and_then(|p| p.session.peer_os()).map(str::to_owned),
             credit_ratio: ed2k_crypto::credits::credit_ratio(
                 credits.map_or(0, |c| c.downloaded),
                 credits.map_or(0, |c| c.uploaded),

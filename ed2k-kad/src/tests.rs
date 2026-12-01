@@ -1622,6 +1622,9 @@ fn a_udp_firewall_round() {
         .unwrap();
     assert!(n == 2 || n == 3);
     assert!(!net.nodes[0].udp_firewall.peek().1, "not verified yet");
+    let now = net.now;
+    let snap = crate::driver::snapshot(&mut net.nodes[0], now);
+    assert!(!snap.udp_firewalled, "open until a test says otherwise");
     // The TCP half: node 0 asks with its ports and key; node n answers.
     let (internal, external, key) = net.nodes[0].udp_check_request(*tested.ip());
     assert_eq!((internal, external), (4672, 4672));
@@ -1640,6 +1643,9 @@ fn a_udp_firewall_round() {
         "open, verified"
     );
     assert!(!net.nodes[0].udp_firewalled(net.now));
+    let now = net.now;
+    let snap = crate::driver::snapshot(&mut net.nodes[0], now);
+    assert_eq!((snap.udp_firewalled, snap.udp_verified), (false, true));
 
     // A node that knows us (a transfer with us, say) answers with an
     // error: proves nothing.

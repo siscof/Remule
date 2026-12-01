@@ -178,6 +178,7 @@ fn busy() -> Status {
         kad: Some(KadStatus {
             connected: true,
             firewalled: true,
+            udp_firewalled: true,
             id: UInt128::new(0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10),
             public_ip: Ipv4Addr::new(5, 6, 7, 8),
             users: 123_456,
@@ -295,6 +296,12 @@ fn statistics_follow_the_detail_level() {
         get(&cmd, EC_TAG_STATS_KAD_IP_ADDRESS),
         Some(u32::from_le_bytes([5, 6, 7, 8]).into())
     );
+    // The UDP firewall test's answer (`IsFirewalledUDP(true)`).
+    assert_eq!(get(&cmd, EC_TAG_STATS_KAD_FIREWALLED_UDP), Some(1));
+    let mut open = busy();
+    open.kad.as_mut().unwrap().udp_firewalled = false;
+    let p = ec::stats_reply(&open, EC_DETAIL_CMD);
+    assert_eq!(get(&p, EC_TAG_STATS_KAD_FIREWALLED_UDP), Some(0));
     // The session and totals only at the GUI's levels.
     assert_eq!(get(&cmd, EC_TAG_STATS_UPTIME_SECONDS), None);
     let full = ec::stats_reply(&s, EC_DETAIL_FULL);

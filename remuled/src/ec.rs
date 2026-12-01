@@ -59,6 +59,8 @@ pub struct KadStatus {
     pub connected: bool,
     /// The TCP firewall check's answer.
     pub firewalled: bool,
+    /// The UDP firewall test's (`IsFirewalledUDP(true)`).
+    pub udp_firewalled: bool,
     pub id: UInt128,
     /// Our IP as nodes tell it (unspecified if unknown).
     pub public_ip: Ipv4Addr,
@@ -75,6 +77,7 @@ impl Default for KadStatus {
         KadStatus {
             connected: false,
             firewalled: false,
+            udp_firewalled: false,
             id: UInt128::ZERO,
             public_ip: Ipv4Addr::UNSPECIFIED,
             users: 0,
@@ -796,9 +799,11 @@ pub fn stats_reply(s: &Status, detail: u8) -> Packet {
                 kad.map_or(0, |k| k.nodes).into(),
             ));
         if let Some(k) = kad.filter(|k| k.connected) {
-            // UDP firewalled is sent as 0 yet.
             p = p
-                .with(int(EC_TAG_STATS_KAD_FIREWALLED_UDP, 0))
+                .with(int(
+                    EC_TAG_STATS_KAD_FIREWALLED_UDP,
+                    k.udp_firewalled.into(),
+                ))
                 .with(int(
                     EC_TAG_STATS_KAD_IP_ADDRESS,
                     u32::from_le_bytes(k.public_ip.octets()).into(),

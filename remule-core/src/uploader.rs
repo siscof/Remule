@@ -204,6 +204,12 @@ impl Uploader {
         self.ours.id = id;
     }
 
+    /// Our buddy in our hellos, as [`crate::download_queue::DownloadQueue::set_hello_buddy`]
+    /// gives it.
+    pub fn set_hello_buddy(&mut self, buddy: Option<(u32, u16)>) {
+        self.ours.buddy = buddy;
+    }
+
     /// Our Kad UDP port in our hellos (0: Kad not connected).
     pub fn set_kad_port(&mut self, port: u16) {
         self.ours.kad_port = port;

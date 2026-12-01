@@ -282,6 +282,16 @@ impl Buddies {
         self.own.as_ref().filter(|l| l.up).map(|l| l.addr)
     }
 
+    /// Our buddy's IP and client UDP port, once the link is up: what our
+    /// hellos tell while we are firewalled (`CT_EMULE_BUDDYIP`,
+    /// `CT_EMULE_BUDDYUDP`).
+    pub fn own_buddy_udp(&self) -> Option<(std::net::Ipv4Addr, u16)> {
+        self.own
+            .as_ref()
+            .filter(|l| l.up)
+            .map(|l| (*l.addr.ip(), l.udp_port))
+    }
+
     /// We serve a buddy: Kad makes no more offers.
     pub fn serving(&self) -> bool {
         self.served.is_some()

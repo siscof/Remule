@@ -98,6 +98,8 @@ fn our_buddy() {
         }]
     );
     assert_eq!(b.own_buddy(), Some(addr));
+    // What our hellos tell of it: its IP and client UDP port.
+    assert_eq!(b.own_buddy_udp(), Some((*addr.ip(), answer.udp_port)));
     let v = b.view(t0);
     assert_eq!(
         (v.status, v.buddy),

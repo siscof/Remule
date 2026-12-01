@@ -342,6 +342,7 @@ fn clients_and_source_origins_are_counted() {
         soft,
         version_id,
         version: version.into(),
+        os: String::new(),
     };
     let d = TreeData {
         clients: vec![
@@ -643,4 +644,31 @@ fn banned_peers_are_counted() {
     let t = tree(&d, 0);
     let v = val(find(&t, "clients_banned").unwrap());
     assert_eq!(v.as_int(), 3);
+}
+
+/// The clients that tell their OS (aMule's family): under "Operating
+/// System", a counter for each OS told, by count, "Not Received" last.
+#[test]
+fn clients_are_counted_by_their_os() {
+    use ed2k_peer::software::{make_client_version as v, so};
+    let c = |os: &str| ClientSoft {
+        soft: so::AMULE,
+        version_id: v(2, 3, 3),
+        version: "v2.3.3".into(),
+        os: os.into(),
+    };
+    let d = TreeData {
+        clients: vec![c("Linux"), c("Windows"), c("Linux"), c("")],
+        ..Default::default()
+    };
+    let t = tree(&d, 0);
+    let clients = find(&t, "clients").unwrap();
+    let amule = nodes(clients)
+        .into_iter()
+        .find(|n| n.as_str() == "aMule: %s")
+        .unwrap();
+    let os = nodes(amule)[1];
+    assert_eq!(labels(os), ["Linux: %s", "Windows: %s", "Not Received: %s"]);
+    let linux = nodes(os)[0];
+    assert_eq!(val(linux).as_int(), 2);
 }

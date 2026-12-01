@@ -1615,3 +1615,20 @@ fn our_hello_tells_our_buddy() {
     assert!(q.set_hello_buddy(None));
     assert_eq!(q.config().ours.buddy, None);
 }
+
+/// `GetTransferredDown`: each source counts the file data it sent us.
+#[test]
+fn a_source_counts_what_it_sent() {
+    let (_dir, d, h, q) = setup("q-received");
+    let mut w = World::new(q);
+    // The first part only: the download does not finish, the source stays.
+    let s = seeder_at(1, &d, &h, PartStatus::Parts(vec![true, false, false]));
+    let ep = s.endpoint();
+    w.add_seeder(s);
+    w.add_source(h.ed2k, ep);
+    w.tick_until(10, |w| w.q.stats().received >= PARTSIZE);
+    let received = w.q.stats().received;
+    let peers = w.q.source_peers();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].transferred_down, received);
+}

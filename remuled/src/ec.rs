@@ -405,6 +405,10 @@ pub struct SourceSide {
     /// Whether it has each part of that file (`GetPartStatus`), once it
     /// said.
     pub parts: Option<Vec<bool>>,
+    /// The file data it sent us (`GetTransferredDown`), and over the last
+    /// second.
+    pub transferred_down: u64,
+    pub down_speed: u64,
 }
 
 /// `EUploadState`.
@@ -471,13 +475,16 @@ pub fn client_tag(u: &Client, detail: u8) -> Tag {
     add(int(EC_TAG_CLIENT_SERVER_PORT, sport.into()));
     add(Tag::string(EC_TAG_CLIENT_SERVER_NAME, &u.server_name));
     add(int(EC_TAG_CLIENT_UP_SPEED, u.speed));
-    // The download speed per source is not kept.
+    // `GetDisplayKBpsDown`: KiB/s.
     if down_state == ds::DOWNLOADING || detail == EC_DETAIL_INC_UPDATE {
-        add(Tag::double(EC_TAG_CLIENT_DOWN_SPEED, 0.0));
+        let speed = src.map_or(0, |s| s.down_speed);
+        add(Tag::double(EC_TAG_CLIENT_DOWN_SPEED, speed as f64 / 1024.0));
     }
     add(int(EC_TAG_CLIENT_UPLOAD_SESSION, u.session_up));
-    // GetTransferredDown: not counted per source.
-    add(int(EC_TAG_PARTFILE_SIZE_XFER, 0));
+    add(int(
+        EC_TAG_PARTFILE_SIZE_XFER,
+        src.map_or(0, |s| s.transferred_down),
+    ));
     add(int(EC_TAG_CLIENT_UPLOAD_TOTAL, u.uploaded_total));
     add(int(EC_TAG_CLIENT_DOWNLOAD_TOTAL, u.downloaded_total));
     add(int(EC_TAG_CLIENT_UPLOAD_STATE, u.upload_state.into()));

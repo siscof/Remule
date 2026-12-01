@@ -1976,3 +1976,38 @@ fn a_lost_connection_is_told_once() {
     net.nodes[0].handle(b, &KadPacket::Ping.to_datagram(), t1);
     assert!(lost(&net.nodes[0].tick(t1 + DISCONNECT_DELAY)));
 }
+
+/// `StopSearch`: a stopped keyword lookup is gone at once; it asks no one
+/// more and tells no end.
+#[test]
+fn a_stopped_search_ends_at_once() {
+    let mut rng = StdRng::seed_from_u64(23);
+    let ids = [UInt128::new(rng.gen()), UInt128::new(rng.gen())];
+    let mut net = Net::new(&ids, &mut rng);
+    let a = net.addrs[1];
+    let mut v = true;
+    net.nodes[0].routing.add(
+        ids[1],
+        u32::from(*a.ip()),
+        a.port(),
+        4662,
+        8,
+        UdpKey::default(),
+        &mut v,
+        false,
+        false,
+        1000,
+    );
+    let now = net.now;
+    let (sid, _, _) = net.nodes[0]
+        .search_keyword(&SearchParams::new("ubuntu iso"), now)
+        .unwrap();
+    assert_eq!(net.nodes[0].searches().count(), 1);
+    assert!(net.nodes[0].stop_search(sid));
+    assert!(!net.nodes[0].stop_search(sid), "stopped once");
+    assert_eq!(net.nodes[0].searches().count(), 0);
+    let events = net.run(60);
+    assert!(!events
+        .iter()
+        .any(|(i, e)| *i == 0 && matches!(e, Event::SearchDone { search, .. } if *search == sid)));
+}

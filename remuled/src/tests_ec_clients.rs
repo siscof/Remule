@@ -230,3 +230,37 @@ fn the_queue_length_is_the_peers_waiting() {
         2
     );
 }
+
+/// `GetServerName`: the name our list gives a client's server, its
+/// address when it has none, else "Unknown"; `GetVersion` as identified.
+#[test]
+fn a_client_tells_its_server_name_and_version() {
+    use crate::ec::Client;
+    use ed2k_formats::server_met::ServerInfo;
+    use remule_ec::codes::*;
+    let at = |n: u8| SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, n), 4661);
+    let listed = |n: u8, name: &str| ServerInfo {
+        ip: Some(*at(n).ip()),
+        port: 4661,
+        name: name.into(),
+        ..Default::default()
+    };
+    let servers = [listed(1, "big server"), listed(2, "")];
+    let client = |server| Client {
+        server,
+        version_id: 0x0003_0200,
+        ..Default::default()
+    };
+    let mut clients = [
+        client(Some(at(1))),
+        client(Some(at(2))),
+        client(Some(at(3))),
+        client(None),
+    ];
+    Client::name_servers(&mut clients, &servers);
+    let names: Vec<_> = clients.iter().map(|c| c.server_name.as_str()).collect();
+    assert_eq!(names, ["big server", "10.0.0.2:4661", "Unknown", "Unknown"]);
+    let t = crate::ec::client_tag(&clients[0], EC_DETAIL_INC_UPDATE);
+    assert_eq!(t.child_str(EC_TAG_CLIENT_SERVER_NAME), "big server");
+    assert_eq!(t.child_int(EC_TAG_CLIENT_VERSION), 0x0003_0200);
+}

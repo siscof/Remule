@@ -57,7 +57,7 @@ fn challenge(now: Instant, user: &Md4Hash) -> u32 {
     (now.elapsed().subsec_nanos() ^ u32::from(user.0[0])) | 1
 }
 
-fn unix_now() -> u32 {
+pub(crate) fn unix_now() -> u32 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as u32)
@@ -202,34 +202,19 @@ impl Uploader {
         Some(Action::Report(Report::VerifyDue(file)))
     }
 
+    /// `SharedFileReverifyDays` changed (0: off): the files' schedules
+    /// stay, as aMule's do.
+    pub fn set_reverify_days(&mut self, days: u32) {
+        self.reverify_days = days;
+    }
+
     /// `UpdateClientMeta(true)`: what a peer's hello tells, into its
     /// credits' metadata (its history), a session counted.
     fn record_meta(&mut self, hello: &Hello, ip: IpAddr) {
-        let Some(credits) = self.credits.as_mut() else {
-            return;
-        };
-        let soft = ed2k_peer::software::identify(hello);
-        let ip = match ip {
-            IpAddr::V4(v4) => u32::from_le_bytes(v4.octets()),
-            IpAddr::V6(_) => 0,
-        };
-        // `GetObfuscationStatus` as far as the hello tells.
-        let obfuscation = match hello.misc2 {
-            Some(m) if m.supports_crypt => 2,
-            _ => 3,
-        };
-        let u = crate::credits::MetaUpdate {
-            name: hello.name.clone().unwrap_or_default(),
-            ip,
-            port: hello.port,
-            kad_port: hello.kad_port,
-            version: soft.version_id,
-            client_soft: soft.soft,
-            mod_version: hello.mod_version.clone().unwrap_or_default(),
-            source_from: 0,
-            obfuscation,
-        };
-        credits.update_meta(&hello.user_hash, &u, unix_now(), true);
+        if let Some(c) = self.credits.as_mut() {
+            let u = crate::credits::MetaUpdate::from_hello(hello, ip, 0);
+            c.update_meta(&hello.user_hash, &u, unix_now(), true);
+        }
     }
 
     /// Share the client's ban list.
@@ -299,6 +284,11 @@ impl Uploader {
     }
 
     /// Our Kad UDP port in our hellos (0: Kad not connected).
+    /// Our nick, in the hellos from now on.
+    pub fn set_nick(&mut self, nick: &str) {
+        self.ours.name = Some(nick.to_string());
+    }
+
     pub fn set_kad_port(&mut self, port: u16) {
         self.ours.kad_port = port;
     }

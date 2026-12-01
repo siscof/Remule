@@ -49,6 +49,19 @@ pub enum Origin {
     Manual,
 }
 
+impl Origin {
+    /// `GetSourceFrom` (`ESourceFrom`): a server's as the local server's,
+    /// Kad's, source exchange's, a link's.
+    pub fn source_from(self) -> u8 {
+        match self {
+            Origin::Server => 1,
+            Origin::Kad => 3,
+            Origin::SourceExchange => 4,
+            Origin::Manual => 6,
+        }
+    }
+}
+
 /// Obfuscation flags as servers, Kad and source exchange give them
 /// (`SetConnectOptions`): bit 0 supported, 1 requested, 2 required.
 pub mod crypt {
@@ -246,6 +259,14 @@ pub struct UdpOut {
 /// What happened, for the application to show or log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Report {
+    /// A source's hello (`UpdateClientMeta`): what it tells, for its
+    /// history in `clients.met`; `count_session` the first time this
+    /// source is met.
+    PeerMet {
+        user: Md4Hash,
+        meta: crate::credits::MetaUpdate,
+        count_session: bool,
+    },
     /// A shared file is due to be checked again (`MaybeScheduleVerification`,
     /// `SharedFileReverifyDays`): the application runs "Verify Local Data".
     VerifyDue(Md4Hash),
@@ -376,6 +397,8 @@ struct Source {
     last_source_answer: Option<Instant>,
     /// Its client UDP port and UDP version, from its hello.
     udp: Option<(u16, u8)>,
+    /// `m_metaSessionCounted`: its visit counted in its history.
+    meta_counted: bool,
     /// Obfuscate datagrams to it (`ShouldReceiveCryptUDPPackets`).
     crypt_udp: bool,
     /// A callback through its buddy went unasked-for (no connection came):
@@ -681,6 +704,11 @@ impl DownloadQueue {
     /// Our Kad UDP port in our hellos (0: Kad not connected).
     pub fn set_kad_port(&mut self, port: u16) {
         self.config.ours.kad_port = port;
+    }
+
+    /// Our nick, in the hellos from now on.
+    pub fn set_nick(&mut self, nick: &str) {
+        self.config.ours.name = Some(nick.to_string());
     }
 
     pub fn set_our_id(&mut self, id: u32, public_ip: Option<Ipv4Addr>) {
@@ -1353,6 +1381,7 @@ impl DownloadQueue {
                 aich_root: None,
                 last_source_answer: None,
                 udp: None,
+                meta_counted: false,
                 crypt_udp: false,
                 callback_unanswered: false,
                 callback_other_layout: false,
@@ -1973,6 +2002,16 @@ impl DownloadQueue {
                     s.endpoint.user_hash.get_or_insert(h.user_hash);
                     s.hello = Some(h.clone());
                     start_ident = self.config.identity.is_some();
+                    out.push(Action::Report(Report::PeerMet {
+                        user: h.user_hash,
+                        meta: crate::credits::MetaUpdate::from_hello(
+                            &h,
+                            std::net::IpAddr::V4(*s.endpoint.addr.ip()),
+                            s.origin.source_from(),
+                        ),
+                        count_session: !s.meta_counted,
+                    }));
+                    s.meta_counted = true;
                     note_udp(s, &h, self.config.request_obfuscation);
                 }
                 Event::PeerParts(p) => {

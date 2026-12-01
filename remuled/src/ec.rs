@@ -735,6 +735,13 @@ pub enum Control {
         up_kbps: u32,
         down_kbps: u32,
     },
+    /// `/eMule/SharedFileReverifyDays` changed: the checks follow it now.
+    ReverifyDays(u32),
+    /// `/eMule/Nick` changed: the hellos and server logins from now on
+    /// carry it.
+    Nick(String),
+    /// Switches aMule reads when it needs them changed: they apply now.
+    Switches(crate::prefs::Switches),
     /// `CDownloadQueue::AddLink`, one link: true when it was taken.
     AddLink {
         link: String,
@@ -1503,9 +1510,24 @@ pub async fn answer(
         EC_OP_SET_PREFERENCES => {
             let mut prefs = lock(conn.prefs);
             let before = prefs.limits();
+            let days_before = prefs.reverify_days();
+            let nick_before = prefs.nick();
+            let switches_before = prefs.switches();
             let reply = prefs.apply(req);
+            let nick = prefs.nick();
+            let switches = prefs.switches();
             let (up, down) = prefs.limits();
+            let days = prefs.reverify_days();
             drop(prefs);
+            if days != days_before {
+                let _ = control.send(Control::ReverifyDays(days));
+            }
+            if nick != nick_before {
+                let _ = control.send(Control::Nick(nick));
+            }
+            if switches != switches_before {
+                let _ = control.send(Control::Switches(switches));
+            }
             if (up, down) != before {
                 let _ = control.send(Control::Limits {
                     up_kbps: up.min(u32::MAX.into()) as u32,

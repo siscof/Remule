@@ -76,6 +76,37 @@ fn server_offers_go_in_batches_within_the_limits() {
     assert_eq!(p.server_offer(&s, flags::LARGEFILES, 0, 0).len(), 3);
 }
 
+/// `WriteCompleteFilePartStatus` and `CreateSrcInfoPacket`'s markers: the
+/// parts a check found corrupt are withheld from peers, and the file is
+/// offered to servers as incomplete.
+#[test]
+fn corrupt_parts_are_withheld() {
+    use ed2k_types::ed2k::PARTSIZE;
+    let dir = TempDir::new("publish-corrupt");
+    let size = 2 * PARTSIZE + 100;
+    let mut s = shares(&dir, &[("a.bin", size)]);
+    let hash = Md4Hash([1; 16]);
+    let info = s.shared_info(&hash).unwrap();
+    assert_eq!(info.parts, ed2k_peer::PartStatus::Complete);
+    let path = s.get(&hash).unwrap().1.to_path_buf();
+    assert!(s.record_verify(
+        &hash,
+        &path,
+        size,
+        1_700_000_000,
+        ("1".into(), String::new())
+    ));
+    let info = s.shared_info(&hash).unwrap();
+    assert_eq!(
+        info.parts,
+        ed2k_peer::PartStatus::Parts(vec![true, false, true])
+    );
+    assert!(info.has_range(&(0..PARTSIZE)));
+    assert!(!info.has_range(&(PARTSIZE - 10..PARTSIZE + 10)));
+    let offered = Publisher::new().server_offer(&s, flags::COMPRESSION, 0, 0);
+    assert!(!offered[0].complete);
+}
+
 #[test]
 fn kad_publishes_go_in_turn() {
     let dir = TempDir::new("publish-kad");

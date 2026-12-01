@@ -1508,6 +1508,28 @@ fn source_peers_tell_their_hello_state_rank_and_parts() {
     assert_eq!(parts.len() as u64, ed2k_peer::part_status::part_count(SIZE));
     assert!(parts.iter().all(|b| *b));
     assert!(p.a4af.is_empty());
+    // `UpdateClientMeta`: its hello reported for its history, as a link's
+    // source, the visit counted once.
+    let met: Vec<_> = w
+        .reports
+        .iter()
+        .filter_map(|r| match r {
+            Report::PeerMet {
+                user,
+                meta,
+                count_session,
+            } if *user == hash => Some((meta, *count_session)),
+            _ => None,
+        })
+        .collect();
+    assert!(!met.is_empty());
+    assert_eq!(met.iter().filter(|(_, c)| *c).count(), 1);
+    assert!(met[0].1);
+    let (meta, _) = met[0];
+    assert_eq!(meta.name, "seeder");
+    assert_eq!(meta.source_from, 6);
+    assert_eq!(meta.ip, u32::from_le_bytes(ep.addr.ip().octets()));
+    assert_eq!(meta.port, ep.addr.port());
 }
 
 /// A peer that is a source of two files shows once, for the file it is
@@ -1612,6 +1634,21 @@ fn our_hello_tells_the_kad_port() {
     assert_eq!(h.kad_port, 4672);
     q.set_kad_port(0);
     assert_eq!(q.config().ours.kad_port, 0);
+}
+
+/// A new nick is in the hellos from then on (`CT_NAME`).
+#[test]
+fn our_hello_tells_a_new_nick() {
+    let dir = TempDir::new("q-nick");
+    let mut q = DownloadQueue::new(config(&dir));
+    q.set_nick("someone else");
+    let hello = q.config().ours.to_hello().unwrap();
+    let Ok(ed2k_peer::PeerPacket::Hello(h)) =
+        ed2k_peer::PeerPacket::parse(hello, Default::default())
+    else {
+        panic!()
+    };
+    assert_eq!(h.name.as_deref(), Some("someone else"));
 }
 
 /// Our buddy in our hellos (`CT_EMULE_BUDDYIP`, `CT_EMULE_BUDDYUDP`), in

@@ -486,3 +486,64 @@ async fn changed_limits_reach_the_client() {
     ec::answer(&set(50), &s, false, &tx, &mut cv).await;
     assert!(rx.try_recv().is_err());
 }
+
+/// A changed `SharedFileReverifyDays`, nick or switch reaches the client
+/// at once (`Control::ReverifyDays`, `Nick`, `Switches`), once per change.
+#[tokio::test]
+async fn changed_settings_reach_the_client() {
+    use crate::ec::{self, Control};
+    let d = TempDir::new("reverify-live");
+    let prefs = std::sync::Mutex::new(store(&d.0, ""));
+    let history = std::sync::Mutex::new(crate::graphs::History::new());
+    let mut cv = ec::ConnView {
+        log: crate::applog::global().cursor(),
+        partial: false,
+        search: Default::default(),
+        update: Default::default(),
+        prefs: &prefs,
+        history: &history,
+        version: "remuled test",
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let s = ec::Status::default();
+    let set = |days: u64| {
+        Packet::new(EC_OP_SET_PREFERENCES).with(
+            Tag::empty(EC_TAG_PREFS_FILES).with(Tag::int(EC_TAG_FILES_SHARED_REVERIFY_DAYS, days)),
+        )
+    };
+    ec::answer(&set(7), &s, false, &tx, &mut cv).await;
+    match rx.try_recv() {
+        Ok(Control::ReverifyDays(7)) => {}
+        other => panic!("{other:?}"),
+    }
+    ec::answer(&set(7), &s, false, &tx, &mut cv).await;
+    assert!(rx.try_recv().is_err());
+    // A new nick, the same way.
+    let nick = |n: &str| {
+        Packet::new(EC_OP_SET_PREFERENCES)
+            .with(Tag::empty(EC_TAG_PREFS_GENERAL).with(Tag::string(EC_TAG_USER_NICK, n)))
+    };
+    ec::answer(&nick("someone"), &s, false, &tx, &mut cv).await;
+    match rx.try_recv() {
+        Ok(Control::Nick(n)) => assert_eq!(n, "someone"),
+        other => panic!("{other:?}"),
+    }
+    ec::answer(&nick("someone"), &s, false, &tx, &mut cv).await;
+    assert!(rx.try_recv().is_err());
+    // The switches aMule reads when it needs them.
+    let paused = |on: bool| {
+        Packet::new(EC_OP_SET_PREFERENCES)
+            .with(Tag::empty(EC_TAG_PREFS_FILES).with(Tag::int(EC_TAG_FILES_NEW_PAUSED, on.into())))
+    };
+    ec::answer(&paused(true), &s, false, &tx, &mut cv).await;
+    match rx.try_recv() {
+        Ok(Control::Switches(sw)) => {
+            assert!(sw.new_files_paused);
+            assert!(sw.reconnect, "unchanged, on by default");
+            assert!(!sw.add_servers_from_server && !sw.static_only);
+        }
+        other => panic!("{other:?}"),
+    }
+    ec::answer(&paused(true), &s, false, &tx, &mut cv).await;
+    assert!(rx.try_recv().is_err());
+}

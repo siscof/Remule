@@ -88,6 +88,12 @@ impl Connector {
         }
     }
 
+    /// `Reconnect`: whether a lost connection is followed by another
+    /// attempt.
+    pub fn set_reconnect(&mut self, on: bool) {
+        self.reconnect = on;
+    }
+
     /// `AutoConnectStaticOnly`.
     pub fn set_static_only(&mut self, on: bool) {
         self.static_only = on;

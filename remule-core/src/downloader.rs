@@ -75,12 +75,17 @@ pub enum Command {
     /// Our Kad UDP port, while Kad is connected, else 0 (`CT_EMULE_UDPPORTS`'
     /// upper half): the hellos from now on carry it.
     SetKadPort(u16),
+    /// Our nick changed (`/eMule/Nick`): the hellos from now on carry it
+    /// (`CT_NAME`, `GetUserNick` read for each hello).
+    SetNick(String),
     /// New speed limits, KiB/s, 0 for none: the bandwidth buckets and the
     /// upload slots follow them.
     SetLimits {
         up_kbps: u32,
         down_kbps: u32,
     },
+    /// `SharedFileReverifyDays` changed (0: off).
+    SetReverifyDays(u32),
     /// Pause, stop, resume or cancel a download; the reply is false when
     /// it is not in the queue (or could not be deleted).
     File {
@@ -638,10 +643,25 @@ pub async fn run_with(
                         }
                         Vec::new()
                     }
+                    Some(Command::SetReverifyDays(days)) => {
+                        if let Some(up) = uploader.as_mut() {
+                            up.set_reverify_days(days);
+                        }
+                        Vec::new()
+                    }
                     Some(Command::SetKadPort(port)) => {
                         queue.set_kad_port(port);
                         if let Some(up) = uploader.as_mut() {
                             up.set_kad_port(port);
+                        }
+                        buddies.set_ours(queue.config().ours.clone());
+                        udp_checks.set_ours(queue.config().ours.clone());
+                        Vec::new()
+                    }
+                    Some(Command::SetNick(nick)) => {
+                        queue.set_nick(&nick);
+                        if let Some(up) = uploader.as_mut() {
+                            up.set_nick(&nick);
                         }
                         buddies.set_ours(queue.config().ours.clone());
                         udp_checks.set_ours(queue.config().ours.clone());
@@ -799,6 +819,17 @@ pub async fn run_with(
                 Action::SendUdp(d) => {
                     if let Some(tx) = &config.udp {
                         let _ = tx.send(d);
+                    }
+                }
+                // A source's hello goes into its history, kept with the
+                // credits (`UpdateClientMeta`).
+                Action::Report(Report::PeerMet {
+                    user,
+                    meta,
+                    count_session,
+                }) => {
+                    if let Some(c) = uploader.as_mut().and_then(|u| u.credits_mut()) {
+                        c.update_meta(&user, &meta, crate::uploader::unix_now(), count_session);
                     }
                 }
                 Action::Report(r) => {

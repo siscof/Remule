@@ -1232,6 +1232,19 @@ fn lines(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The switches that apply while running ([`PrefStore::switches`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Switches {
+    /// `/eMule/AddNewFilesPaused`
+    pub new_files_paused: bool,
+    /// `/eMule/AddServerListFromServer`
+    pub add_servers_from_server: bool,
+    /// `/eMule/Reconnect`
+    pub reconnect: bool,
+    /// `/eMule/AutoConnectStaticOnly`
+    pub static_only: bool,
+}
+
 impl PrefStore {
     /// Read from `amule.conf` (`conf`) and the config directory's lists.
     pub fn load(
@@ -1519,6 +1532,23 @@ impl PrefStore {
     /// `/eMule/MaxUpload` and `MaxDownload`, KiB/s, 0 for no limit.
     pub fn limits(&self) -> (u64, u64) {
         (self.int(EC_TAG_CONN_MAX_UL), self.int(EC_TAG_CONN_MAX_DL))
+    }
+
+    /// The switches aMule reads each time it needs them, so a change
+    /// applies at once.
+    pub fn switches(&self) -> Switches {
+        Switches {
+            new_files_paused: self.int(EC_TAG_FILES_NEW_PAUSED) != 0,
+            add_servers_from_server: self.int(EC_TAG_SERVERS_ADD_FROM_SERVER) != 0,
+            reconnect: self.int(EC_TAG_CONN_RECONNECT) != 0,
+            static_only: self.int(EC_TAG_SERVERS_AUTOCONN_STATIC_ONLY) != 0,
+        }
+    }
+
+    /// `/eMule/SharedFileReverifyDays` (0: off).
+    pub fn reverify_days(&self) -> u32 {
+        self.int(EC_TAG_FILES_SHARED_REVERIFY_DAYS)
+            .min(u32::MAX.into()) as u32
     }
 
     /// `/eMule/UploadCapacity` and `DownloadCapacity`, kB/s, for the graphs.

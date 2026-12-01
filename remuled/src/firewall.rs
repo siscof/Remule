@@ -61,17 +61,28 @@ impl Reachability {
     }
 }
 
+/// How a firewall check is acked (`KS_CONNECTED_FWCHECK`), by the Kad
+/// version the node's hello answer gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ack {
+    /// `OP_KAD_FWTCPCHECK_ACK` over the connection (version 7 and up): sent.
+    Tcp,
+    /// `KADEMLIA_FIREWALLED_ACK_RES` over UDP, for Kad to send.
+    Udp,
+}
+
 /// Answer a Kad node's firewall check: connect to it at `to` (obfuscated
 /// when its `connect_options` say it supports that and its user hash is
 /// known, as `TryToConnect` decides for us, who request obfuscation), send
-/// `ours` as our hello, and once its answer comes, `OP_KAD_FWTCPCHECK_ACK`.
+/// `ours` as our hello, and once its answer comes, ack: over this
+/// connection for Kad version 7 and up, else over UDP ([`Ack::Udp`]).
 pub async fn connect_back(
     to: SocketAddrV4,
     user_hash: Md4Hash,
     connect_options: u8,
     ours: Hello,
     overhead: Arc<remule_net::Overhead>,
-) -> Result<(), String> {
+) -> Result<Ack, String> {
     let within =
         |what: &'static str| move |_| format!("{to}: no {what} within {CONNECTION_TIMEOUT:?}");
     let stream = tokio::time::timeout(CONNECTION_TIMEOUT, TcpStream::connect(to))
@@ -100,14 +111,20 @@ pub async fn connect_back(
         .await
         .map_err(|e| format!("{to}: {e}"))?;
     // `ConnectionEstablished` comes with its hello answer.
-    tokio::time::timeout(CONNECTION_TIMEOUT, async {
+    let kad_version = tokio::time::timeout(CONNECTION_TIMEOUT, async {
         loop {
             match reader.recv().await {
                 Ok(Some(p))
                     if p.protocol == u8::from(Protocol::Edonkey)
                         && p.opcode == u8::from(Standard::HelloAnswer) =>
                 {
-                    return Ok(());
+                    // `GetKadVersion`: from its misc options 2.
+                    return Ok(match ed2k_peer::PeerPacket::parse(p, Default::default()) {
+                        Ok(ed2k_peer::PeerPacket::HelloAnswer(h)) => {
+                            h.misc2.map_or(0, |m| m.kad_version)
+                        }
+                        _ => 0,
+                    });
                 }
                 Ok(Some(_)) => {}
                 Ok(None) => return Err(format!("{to}: closed before its hello answer")),
@@ -117,6 +134,10 @@ pub async fn connect_back(
     })
     .await
     .map_err(within("hello answer"))??;
+    if kad_version < 7 {
+        let _ = writer.shutdown().await;
+        return Ok(Ack::Udp);
+    }
     let ack = Packet::new(Protocol::Emule, Extended::KadFwTcpCheckAck, Vec::new());
     writer
         .send(&ack, Priority::Control)
@@ -126,7 +147,7 @@ pub async fn connect_back(
     // read the ack is enough here.
     tokio::time::sleep(Duration::from_secs(1)).await;
     let _ = writer.shutdown().await;
-    Ok(())
+    Ok(Ack::Tcp)
 }
 
 #[cfg(test)]

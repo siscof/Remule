@@ -46,6 +46,9 @@ fn base() -> SharedBase {
         file_name: "/srv/share".into(),
         dir: "/srv/share".into(),
         up_priority: 12,
+        requests: 2,
+        accepts: 1,
+        transferred: 5_000,
         requests_all: 7,
         accepts_all: 3,
         transferred_all: 99_999,
@@ -108,6 +111,10 @@ fn shared_files_are_told_as_cec_shared_file_tag_tells_them() {
     assert_eq!(t.child_int(EC_TAG_KNOWNFILE_REQ_COUNT_ALL), 7);
     assert_eq!(t.child_int(EC_TAG_KNOWNFILE_ACCEPT_COUNT_ALL), 3);
     assert_eq!(t.child_int(EC_TAG_KNOWNFILE_XFERRED_ALL), 99_999);
+    // This session's.
+    assert_eq!(t.child_int(EC_TAG_KNOWNFILE_REQ_COUNT), 2);
+    assert_eq!(t.child_int(EC_TAG_KNOWNFILE_ACCEPT_COUNT), 1);
+    assert_eq!(t.child_int(EC_TAG_KNOWNFILE_XFERRED), 5_000);
     assert_eq!(t.child_int(EC_TAG_PARTFILE_SIZE_FULL), 1234);
     assert_eq!(t.child_str(EC_TAG_KNOWNFILE_AICH_MASTERHASH), "AICHROOT");
     assert_eq!(

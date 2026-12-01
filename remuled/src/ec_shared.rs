@@ -64,6 +64,10 @@ pub struct SharedBase {
     pub dir: String,
     /// `PR_*`, plus 10 when automatic.
     pub up_priority: u8,
+    /// This session's upload statistics (`CStatisticFile`), and all time's.
+    pub requests: u32,
+    pub accepts: u32,
+    pub transferred: u64,
     pub requests_all: u32,
     pub accepts_all: u32,
     pub transferred_all: u64,
@@ -92,18 +96,18 @@ pub fn ed2k_link(name: &str, size: u64, hash: &Md4Hash) -> String {
 
 /// `CEC_SharedFile_Tag(file, detail_level, NULL, name)`: a tag named
 /// `name` (`EC_TAG_KNOWNFILE`, or `EC_TAG_PARTFILE` for a download, which
-/// adds its own after). Session upload statistics, complete-source counts,
-/// upload activity, others' comments and media data are not kept yet: their zeros
-/// and blanks are sent, as for a file nobody asked for.
+/// adds its own after). Complete-source counts, upload activity, others'
+/// comments and media data are not kept yet: their zeros and blanks are
+/// sent, as for a file nobody asked for.
 pub fn shared_tag(name: u16, b: &SharedBase, detail: u8) -> Tag {
     let int = |n: u16, v: u64| Tag::int(n, v);
     let mut t = Tag::int(name, b.ecid.into());
     let mut add = |c: Tag| t.children.push(c);
-    add(int(EC_TAG_KNOWNFILE_REQ_COUNT, 0));
+    add(int(EC_TAG_KNOWNFILE_REQ_COUNT, b.requests.into()));
     add(int(EC_TAG_KNOWNFILE_REQ_COUNT_ALL, b.requests_all.into()));
-    add(int(EC_TAG_KNOWNFILE_ACCEPT_COUNT, 0));
+    add(int(EC_TAG_KNOWNFILE_ACCEPT_COUNT, b.accepts.into()));
     add(int(EC_TAG_KNOWNFILE_ACCEPT_COUNT_ALL, b.accepts_all.into()));
-    add(int(EC_TAG_KNOWNFILE_XFERRED, 0));
+    add(int(EC_TAG_KNOWNFILE_XFERRED, b.transferred));
     add(int(EC_TAG_KNOWNFILE_XFERRED_ALL, b.transferred_all));
     add(Tag::string(EC_TAG_KNOWNFILE_AICH_MASTERHASH, &b.aich));
     add(int(EC_TAG_KNOWNFILE_PRIO, b.up_priority.into()));
@@ -170,6 +174,10 @@ pub fn shared_base(ecid: u32, f: &KnownFile, path: &Path) -> SharedBase {
         file_name: dir.clone(),
         dir,
         up_priority: ec_priority(f.up_priority, f.auto_priority),
+        // The session's come from `SharedFiles::session_stats`.
+        requests: 0,
+        accepts: 0,
+        transferred: 0,
         requests_all: f.all_time_requests,
         accepts_all: f.all_time_accepts,
         transferred_all: f.all_time_transferred,
@@ -696,6 +704,8 @@ impl SharedState {
                     .entry(f.hash)
                     .or_insert_with(|| self.ids.get(&f.hash).copied().unwrap_or_else(next_ecid));
                 let mut b = shared_base(ecid, f, path);
+                let st = s.session_stats(&f.hash);
+                (b.requests, b.accepts, b.transferred) = (st.requests, st.accepts, st.transferred);
                 if let Some((comment, rating)) = self.comments.get(&f.hash) {
                     b.comment = comment.clone();
                     b.rating = *rating;

@@ -664,6 +664,23 @@ fn a_waiting_peer_is_called_back_when_a_slot_frees() {
         panic!("not complete");
     };
     assert_eq!(fs::read(path).unwrap(), content);
+    // The file's statistics (`CStatisticFile`): one request (it waited),
+    // one slot given (the callback), all its bytes; all time's too.
+    let shares = up.shares().lock().unwrap();
+    let st = shares.session_stats(&file);
+    assert_eq!(
+        (st.requests, st.accepts, st.transferred),
+        (1, 1, content.len() as u64)
+    );
+    let (f, _) = shares.get(&file).unwrap();
+    assert_eq!(
+        (
+            f.all_time_requests,
+            f.all_time_accepts,
+            f.all_time_transferred
+        ),
+        (1, 1, content.len() as u64)
+    );
 }
 
 #[test]

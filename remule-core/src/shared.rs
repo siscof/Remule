@@ -75,6 +75,17 @@ pub struct SharedFiles {
     /// Shared files: where each is.
     shared: HashMap<Md4Hash, PathBuf>,
     dirty: bool,
+    /// Each file's upload statistics this session (`CStatisticFile`).
+    session: HashMap<Md4Hash, FileStats>,
+}
+
+/// A file's upload statistics for a session (`CStatisticFile`): peers
+/// that asked for it, slots given for it, and bytes sent of it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileStats {
+    pub requests: u32,
+    pub accepts: u32,
+    pub transferred: u64,
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -132,6 +143,7 @@ impl SharedFiles {
             known2: Known2Met::default(),
             shared: HashMap::new(),
             dirty: false,
+            session: HashMap::new(),
         };
         match fs::read(dir.join(KNOWN_MET)) {
             Ok(b) => {
@@ -350,6 +362,36 @@ impl SharedFiles {
         let i = *self.by_hash.get(hash)?;
         self.dirty = true;
         Some(&mut self.records[i])
+    }
+
+    /// `CStatisticFile::AddRequest`: a peer asked for `hash` (this session
+    /// and all time). Nothing for a file not shared.
+    pub fn add_request(&mut self, hash: &Md4Hash) {
+        if let Some(f) = self.get_mut(hash) {
+            f.all_time_requests = f.all_time_requests.saturating_add(1);
+            self.session.entry(*hash).or_default().requests += 1;
+        }
+    }
+
+    /// `AddAccepted`: a slot was given for `hash`.
+    pub fn add_accepted(&mut self, hash: &Md4Hash) {
+        if let Some(f) = self.get_mut(hash) {
+            f.all_time_accepts = f.all_time_accepts.saturating_add(1);
+            self.session.entry(*hash).or_default().accepts += 1;
+        }
+    }
+
+    /// `AddTransferred`: `bytes` of `hash` were sent.
+    pub fn add_transferred(&mut self, hash: &Md4Hash, bytes: u64) {
+        if let Some(f) = self.get_mut(hash) {
+            f.all_time_transferred = f.all_time_transferred.saturating_add(bytes);
+            self.session.entry(*hash).or_default().transferred += bytes;
+        }
+    }
+
+    /// `hash`'s upload statistics this session.
+    pub fn session_stats(&self, hash: &Md4Hash) -> FileStats {
+        self.session.get(hash).copied().unwrap_or_default()
     }
 
     /// The shared files, by name.

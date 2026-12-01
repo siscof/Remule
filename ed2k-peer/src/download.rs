@@ -217,6 +217,10 @@ pub struct Session {
     early_ident_state: Option<(Need, u32)>,
     /// The AICH recovery asked for (`m_fAICHRequested`): part and root.
     aich_request: Option<(u16, AichHash)>,
+    /// Its OS, as it told it (`m_sClientOSInfo`), and whether we told
+    /// ours (`m_OSInfo_sent`).
+    peer_os: Option<String>,
+    os_sent: bool,
 }
 
 /// `IsLowID`
@@ -247,6 +251,8 @@ impl Session {
             ident: None,
             early_ident_state: None,
             aich_request: None,
+            peer_os: None,
+            os_sent: false,
         }
     }
 
@@ -293,6 +299,11 @@ impl Session {
 
     pub fn state(&self) -> State {
         self.state
+    }
+
+    /// Its OS, as it told it (`GetClientOSInfo`).
+    pub fn peer_os(&self) -> Option<&str> {
+        self.peer_os.as_deref()
     }
 
     pub fn peer(&self) -> Option<&Hello> {
@@ -599,7 +610,18 @@ impl Session {
                     out.send.push(reply);
                 }
             }
-            PeerPacket::MuleInfo { .. } => {}
+            // `ET_OS_INFO`: its OS; ours back, if not sent yet.
+            PeerPacket::MuleInfo {
+                info: MuleInfo::OsInfo { os, .. },
+                ..
+            } => {
+                self.peer_os = os;
+                if !self.os_sent {
+                    self.os_sent = true;
+                    out.send
+                        .push(crate::hello::os_info_packet().map_err(|e| e.to_string())?);
+                }
+            }
             p if handshaking => {
                 // CheckHandshakeFinished: aMule ignores or refuses these.
                 out.events.push(Event::Unhandled(Box::new(p)));

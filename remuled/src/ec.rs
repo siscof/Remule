@@ -361,6 +361,8 @@ pub struct Client {
     /// `HasDisabledSharedFiles`: its hello's misc options say so, or it
     /// sent none.
     pub no_view_shared: bool,
+    /// `GetClientOSInfo`: its OS, as it told it.
+    pub os_info: String,
     /// `GetCreditRatio`, in thousandths (1000 to 10000).
     pub credit_ratio_milli: u32,
     /// [`us`]: [`us::UPLOADING`] for an upload slot.
@@ -565,7 +567,7 @@ pub fn client_tag(u: &Client, detail: u8) -> Tag {
         u.no_view_shared.into(),
     ));
     add(int(EC_TAG_CLIENT_VERSION, u.version_id.into()));
-    add(Tag::string(EC_TAG_CLIENT_OS_INFO, ""));
+    add(Tag::string(EC_TAG_CLIENT_OS_INFO, &u.os_info));
     let parts = src.and_then(|s| s.parts.as_deref());
     let available = parts.map_or(0, |p| p.iter().filter(|b| **b).count());
     add(int(EC_TAG_CLIENT_AVAILABLE_PARTS, available as u64));

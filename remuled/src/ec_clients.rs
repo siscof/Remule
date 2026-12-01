@@ -220,6 +220,7 @@ impl ClientIds {
                 // Until a hello tells (`m_fNoViewSharedFiles = true`).
                 no_view_shared: true,
                 obfuscation: obfuscation_status(v.hello.as_ref(), v.obfuscated),
+                os_info: v.os_info.clone().unwrap_or_default(),
                 ..Default::default()
             };
             if let Some(h) = &v.hello {
@@ -271,6 +272,9 @@ impl ClientIds {
                     if p.obfuscated {
                         uploads[i].obfuscation = 1;
                     }
+                    if let (true, Some(os)) = (uploads[i].os_info.is_empty(), &p.os_info) {
+                        uploads[i].os_info = os.clone();
+                    }
                     uploads[i].ecid
                 }
                 None => {
@@ -285,6 +289,7 @@ impl ClientIds {
                         // Until a hello tells (`m_fNoViewSharedFiles = true`).
                         no_view_shared: true,
                         obfuscation: obfuscation_status(p.hello.as_ref(), p.obfuscated),
+                        os_info: p.os_info.clone().unwrap_or_default(),
                         ..Default::default()
                     };
                     if let Some(h) = &p.hello {

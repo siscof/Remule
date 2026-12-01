@@ -40,6 +40,7 @@ fn slot(last: u8, sent: u64) -> UploadView {
         score: 0,
         credit_ratio: 1.0,
         obfuscated: false,
+        os_info: None,
     }
 }
 
@@ -63,6 +64,7 @@ fn peer(last: u8, hash: Option<Md4Hash>) -> SourcePeer {
         last_downloading_part: 1,
         next_requested_part: 2,
         old_remote_rank: Some(20),
+        os_info: Some("Linux".into()),
     }
 }
 
@@ -332,8 +334,9 @@ fn a_source_tells_what_it_sent_us() {
     let t = crate::ec::client_tag(c, EC_DETAIL_INC_UPDATE);
     assert_eq!(t.child_int(EC_TAG_CLIENT_NEXT_REQUESTED_PART), 2);
     assert_eq!(t.child_int(EC_TAG_CLIENT_LAST_DOWNLOADING_PART), 1);
-    // Its rank before the last it told.
+    // Its rank before the last it told; its OS.
     assert_eq!(t.child_int(EC_TAG_CLIENT_OLD_REMOTE_QUEUE_RANK), 20);
+    assert_eq!(t.child_str(EC_TAG_CLIENT_OS_INFO), "Linux");
 }
 
 /// `IsFriend` and `GetFriendSlot`: a client our friend list has, by hash,

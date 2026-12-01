@@ -570,3 +570,18 @@ fn queue_ranks_follow_the_protocol() {
     ));
     let _ = Shares::shared(&Vec::<SharedInfo>::new(), &Md4Hash([0; 16]));
 }
+
+/// `ET_OS_INFO`: we tell our OS after answering the hello of a peer that
+/// takes it; it answers with its own, once; each side keeps the other's.
+#[test]
+fn os_info_is_exchanged_once() {
+    let p = Pair::new("a.txt", text(1000), Some(4), 0);
+    let ours = crate::hello::os_type();
+    assert_eq!(p.up.peer_os(), Some(ours));
+    assert_eq!(p.down.peer_os(), Some(ours));
+    // A peer that does not take it is not told.
+    let mut h = hello(9, 0x0A00_0009);
+    h.compat_options = None;
+    assert!(!crate::hello::supports_os_info(&h));
+    assert!(crate::hello::supports_os_info(&hello(9, 0x0A00_0009)));
+}

@@ -75,6 +75,9 @@ pub struct UploadView {
     /// What we sent it and it sent us, all sessions (its credits).
     pub uploaded_total: u64,
     pub downloaded_total: u64,
+    /// It waits in the queue (`US_ONUPLOADQUEUE`) rather than holding a
+    /// slot: `slot.started` is when it began waiting, `slot.sent` 0.
+    pub on_queue: bool,
 }
 
 /// The upload side.
@@ -219,25 +222,50 @@ impl Uploader {
         self.queue
             .slots()
             .into_iter()
-            .map(|slot| {
-                let found = self
-                    .peers
-                    .iter()
-                    .find(|(_, p)| p.user_hash == slot.user_hash);
-                let (conn, peer) = (found.map(|(c, _)| *c), found.map(|(_, p)| p));
-                let credits = self.credits.as_ref().and_then(|c| c.get(&slot.user_hash));
-                UploadView {
-                    conn,
-                    wire_sent: None,
-                    hello: peer.and_then(|p| p.session.peer().cloned()),
-                    connected: peer.is_some(),
-                    ident: peer.map_or(IdentState::NotAvailable, |p| p.ident),
-                    uploaded_total: credits.map_or(0, |c| c.uploaded),
-                    downloaded_total: credits.map_or(0, |c| c.downloaded),
-                    slot,
-                }
+            .map(|slot| self.view_of(slot, false))
+            .collect()
+    }
+
+    /// The peers waiting in the queue (`GetWaitingList`), told as
+    /// [`uploads`](Self::uploads) tells the slots, with `on_queue` set; a
+    /// peer away from us by the hello it last sent.
+    pub fn waiting(&self) -> Vec<UploadView> {
+        self.queue
+            .waiting()
+            .into_iter()
+            .map(|w| {
+                let slot = crate::upload_queue::SlotView {
+                    user_hash: w.user_hash,
+                    ip: w.ip,
+                    file: w.file,
+                    started: w.wait_start,
+                    sent: 0,
+                };
+                self.view_of(slot, true)
             })
             .collect()
+    }
+
+    fn view_of(&self, slot: crate::upload_queue::SlotView, on_queue: bool) -> UploadView {
+        let found = self
+            .peers
+            .iter()
+            .find(|(_, p)| p.user_hash == slot.user_hash);
+        let (conn, peer) = (found.map(|(c, _)| *c), found.map(|(_, p)| p));
+        let credits = self.credits.as_ref().and_then(|c| c.get(&slot.user_hash));
+        UploadView {
+            conn,
+            wire_sent: None,
+            hello: peer
+                .and_then(|p| p.session.peer().cloned())
+                .or_else(|| self.queue.hello_of(&slot.user_hash).cloned()),
+            connected: peer.is_some(),
+            ident: peer.map_or(IdentState::NotAvailable, |p| p.ident),
+            uploaded_total: credits.map_or(0, |c| c.uploaded),
+            downloaded_total: credits.map_or(0, |c| c.downloaded),
+            on_queue,
+            slot,
+        }
     }
 
     /// What secure identification needs, when we have a key.
@@ -406,6 +434,7 @@ impl Uploader {
                             .and_then(|h| h.misc1)
                             .map_or(0, |m| m.udp_version),
                         crypt_udp,
+                        hello,
                     };
                     match self.queue.request(asker, file, prio, auto, self.rate, now) {
                         Answer::Slot => {

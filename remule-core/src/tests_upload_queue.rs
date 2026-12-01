@@ -25,6 +25,7 @@ fn asker(n: u8) -> Asker {
         udp_port: 4672,
         udp_version: 4,
         crypt_udp: false,
+        hello: None,
     }
 }
 
@@ -367,6 +368,7 @@ fn a_shared_file_uploads_into_a_part_file() {
         udp_port: 0,
         udp_version: 0,
         crypt_udp: false,
+        hello: None,
     };
     let (mut up, out) = UploadSession::accepted(hello(0x22, 0x0200_000A), peer_hello).unwrap();
     let mut to_down: VecDeque<Packet> = out.send.into();
@@ -790,4 +792,32 @@ fn udp_reasks_find_the_waiting_peer() {
         q.udp_reask(ip(7), 2000, FILE, t),
         UdpReask::Waiting { user, .. } if user == Md4Hash([6; 16])
     ));
+}
+
+/// A peer waiting in the queue is listed (`GetWaitingList`) with the hello
+/// it last sent, also once its connection has closed (aMule keeps its
+/// client object), apart from the slots.
+#[test]
+fn a_waiting_peer_is_listed_with_its_last_hello() {
+    let dir = TempDir::new("upload-waiting-list");
+    let (mut up, mut d, _, now) = callback_setup(&dir);
+    queue_then_go_idle(&mut up, &mut d, now);
+    assert_eq!(up.uploads().len(), 2);
+    assert!(up.uploads().iter().all(|u| !u.on_queue));
+    let w = up.waiting();
+    assert_eq!(w.len(), 1);
+    let w = &w[0];
+    assert!(w.on_queue && !w.connected && w.conn.is_none());
+    assert_eq!(w.slot.user_hash, Md4Hash([0x11; 16]));
+    assert_eq!(w.slot.ip, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)));
+    assert_eq!(w.slot.file, d.pf.hash());
+    assert_eq!(w.slot.sent, 0);
+    let hello = w.hello.as_ref().expect("its hello kept");
+    assert_eq!((hello.name.as_deref(), hello.port), (Some("getter"), 4711));
+    // The queue alone tells the same.
+    let q = up.queue().waiting();
+    assert_eq!(q.len(), 1);
+    assert_eq!(q[0].hello.as_ref(), Some(hello));
+    assert_eq!(up.queue().hello_of(&Md4Hash([0x11; 16])), Some(hello));
+    assert_eq!(up.queue().hello_of(&Md4Hash([0x12; 16])), None);
 }

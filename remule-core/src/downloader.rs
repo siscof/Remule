@@ -53,7 +53,8 @@ pub enum Command {
     },
     /// Where each file stands, and the bytes received so far.
     Progress(tokio::sync::oneshot::Sender<(Vec<FileProgress>, QueueStats)>),
-    /// The upload slots and their peers.
+    /// The upload slots and their peers, then the peers waiting in the
+    /// upload queue (`on_queue`).
     Uploads(tokio::sync::oneshot::Sender<Vec<crate::uploader::UploadView>>),
     /// The download sources' peers (the client list's download side).
     Sources(tokio::sync::oneshot::Sender<Vec<crate::download_queue::SourcePeer>>),
@@ -545,7 +546,15 @@ pub async fn run_with(
                         Vec::new()
                     }
                     Some(Command::Uploads(reply)) => {
-                        let mut v = uploader.as_ref().map(|u| u.uploads()).unwrap_or_default();
+                        // The slots, then the peers waiting.
+                        let mut v = uploader
+                            .as_ref()
+                            .map(|u| {
+                                let mut v = u.uploads();
+                                v.extend(u.waiting());
+                                v
+                            })
+                            .unwrap_or_default();
                         // What actually went out on each peer's connection.
                         for u in &mut v {
                             u.wire_sent = u.conn.and_then(|c| conns.get(&c)).map(|h| {

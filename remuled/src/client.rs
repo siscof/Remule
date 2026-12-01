@@ -411,6 +411,7 @@ fn ec_status(i: EcInputs<'_>) -> Status {
         downloads,
         // Set by the caller, once the downloads have their ECIDs.
         uploads: Vec::new(),
+        waiting_clients: Vec::new(),
         source_clients: Vec::new(),
         // Set by the caller, which counts the changes.
         applied: 0,
@@ -1650,11 +1651,12 @@ pub async fn run(
                             found_sources: view.sources.into(),
                             source_origins: view.source_origins.clone(),
                             clients: {
-                                // Each peer once (an upload slot and a source
-                                // are one client).
+                                // Each peer once (an upload slot or a place in
+                                // the queue and a source are one client).
                                 let mut seen = std::collections::HashSet::new();
                                 view.uploads
                                     .iter()
+                                    .chain(&view.waiting_clients)
                                     .chain(&view.source_clients)
                                     .filter(|c| seen.insert(c.ecid))
                                     .map(|c| crate::ec_stats::ClientSoft {
@@ -1749,8 +1751,8 @@ pub async fn run(
                                 shared: shares.as_ref().map_or(0, |s| s.lock().unwrap_or_else(|e| e.into_inner()).shared_count()),
                                 now,
                             });
-                            // The clients: the upload slots and the
-                            // sources' peers, each file by its ECID (a
+                            // The clients: the upload slots, the peers
+                            // waiting for one and the sources' peers, each file by its ECID (a
                             // download's, else the shared file's).
                             {
                                 let (tx, rx) = oneshot::channel();
@@ -1774,6 +1776,7 @@ pub async fn run(
                                     d.a4af_ids = clients.a4af.remove(&d.hash).unwrap_or_default();
                                 }
                                 status.uploads = clients.uploads;
+                                status.waiting_clients = clients.waiting;
                                 status.source_clients = clients.sources;
                             }
                             tree_track.sample(

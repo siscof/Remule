@@ -895,8 +895,9 @@ pub async fn run(
 
     let mut ours = Hello::amule(c.user_hash, our_id, c.tcp_port, c.nick.clone());
     ours.udp_port = udp_port.as_ref().map_or(0, |p| p.port);
+    // `GetAdvertisedKadVersion`: advertised whether Kad runs or not.
     ours.misc2 = Some(MiscOptions2::amule(
-        0,
+        ed2k_kad::node::VERSION,
         CryptSettings {
             supported: true,
             requested: true,
@@ -1176,6 +1177,7 @@ pub async fn run(
                             kad_since = None;
                             next_kad_ask = None;
                             kad_searches.clear();
+                            let _ = cmd.send(Command::SetKadPort(0));
                         }
                         let file = c.config.join("nodes.dat");
                         let tmp = c.config.join("nodes.dat.download");
@@ -1370,6 +1372,10 @@ pub async fn run(
                         info!("[{:>5}s] Kad connected", start.elapsed().as_secs());
                         kad_connected = Some(Instant::now());
                         kad_since = Some(unix_now());
+                        // Our hellos tell our Kad port while Kad is connected.
+                        if let Some(p) = &udp_port {
+                            let _ = cmd.send(Command::SetKadPort(p.port));
+                        }
                         let warmup = c.kad.as_ref().map_or(KAD_WARMUP, |k| k.warmup);
                         next_kad_ask = Some(Instant::now() + Duration::from_secs(warmup));
                     }
@@ -1401,6 +1407,10 @@ pub async fn run(
                         if !blocked && connect_backs.len() < MAX_CONNECT_BACKS {
                             let mut hello = ours_for_checks.clone();
                             hello.id = our_id;
+                            hello.kad_port = match (&udp_port, kad_connected) {
+                                (Some(p), Some(_)) => p.port,
+                                _ => 0,
+                            };
                             let overhead = c.overhead.clone();
                             connect_backs.spawn(async move {
                                 match firewall::connect_back(tcp, user_hash, connect_options, hello, overhead).await {
@@ -1446,7 +1456,10 @@ pub async fn run(
                         debug!("[{:>5}s] Kad: callback request from {from}", start.elapsed().as_secs());
                         let _ = cmd.send(Command::BuddyCallback { buddy_id, file, from });
                     }
-                    None => kad_node = None,
+                    None => {
+                        kad_node = None;
+                        let _ = cmd.send(Command::SetKadPort(0));
+                    }
                 }
             }
             // A firewall check got through to a node before Kad version 7:
@@ -1637,6 +1650,7 @@ pub async fn run(
                                         }
                                         info!("[{:>5}s] Kad stopped", t.as_secs());
                                     }
+                                    let _ = cmd.send(Command::SetKadPort(0));
                                     kad_connected = None;
                                     kad_since = None;
                                     next_kad_ask = None;

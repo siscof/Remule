@@ -72,6 +72,9 @@ pub enum Command {
         id: u32,
         public_ip: Option<std::net::Ipv4Addr>,
     },
+    /// Our Kad UDP port, while Kad is connected, else 0 (`CT_EMULE_UDPPORTS`'
+    /// upper half): the hellos from now on carry it.
+    SetKadPort(u16),
     /// Pause, stop, resume or cancel a download; the reply is false when
     /// it is not in the queue (or could not be deleted).
     File {
@@ -588,6 +591,15 @@ pub async fn run_with(
                             received: queue.stats().received,
                             sent: uploader.as_ref().map_or(0, |u| u.sent_total()),
                         });
+                        Vec::new()
+                    }
+                    Some(Command::SetKadPort(port)) => {
+                        queue.set_kad_port(port);
+                        if let Some(up) = uploader.as_mut() {
+                            up.set_kad_port(port);
+                        }
+                        buddies.set_ours(queue.config().ours.clone());
+                        udp_checks.set_ours(queue.config().ours.clone());
                         Vec::new()
                     }
                     Some(Command::SetOurId { id, public_ip }) => {

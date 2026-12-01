@@ -204,6 +204,11 @@ impl Uploader {
         self.ours.id = id;
     }
 
+    /// Our Kad UDP port in our hellos (0: Kad not connected).
+    pub fn set_kad_port(&mut self, port: u16) {
+        self.ours.kad_port = port;
+    }
+
     /// Bytes uploaded since start.
     pub fn sent_total(&self) -> u64 {
         self.sent_total

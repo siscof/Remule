@@ -64,6 +64,13 @@ pub struct SharedBase {
     pub dir: String,
     /// `PR_*`, plus 10 when automatic.
     pub up_priority: u8,
+    /// Its upload activity now: the clients it is the upload file of,
+    /// waiting or with a slot (`GetQueuedCount`), those uploading
+    /// (`GetTransferringClientCount`) and their speed together
+    /// (`GetUploadDatarate`).
+    pub on_queue: u32,
+    pub uploading: u32,
+    pub upload_speed: u64,
     /// This session's upload statistics (`CStatisticFile`), and all time's.
     pub requests: u32,
     pub accepts: u32,
@@ -96,8 +103,8 @@ pub fn ed2k_link(name: &str, size: u64, hash: &Md4Hash) -> String {
 
 /// `CEC_SharedFile_Tag(file, detail_level, NULL, name)`: a tag named
 /// `name` (`EC_TAG_KNOWNFILE`, or `EC_TAG_PARTFILE` for a download, which
-/// adds its own after). Complete-source counts, upload activity, others'
-/// comments and media data are not kept yet: their zeros and blanks are
+/// adds its own after). Complete-source counts, others' comments and media
+/// data are not kept yet: their zeros and blanks are
 /// sent, as for a file nobody asked for.
 pub fn shared_tag(name: u16, b: &SharedBase, detail: u8) -> Tag {
     let int = |n: u16, v: u64| Tag::int(n, v);
@@ -122,13 +129,9 @@ pub fn shared_tag(name: u16, b: &SharedBase, detail: u8) -> Tag {
         // Hashing is done before a file is listed.
         add(int(EC_TAG_KNOWNFILE_HASHED_PART_COUNT, 0));
     }
-    for n in [
-        EC_TAG_KNOWNFILE_ON_QUEUE,
-        EC_TAG_KNOWNFILE_UPLOAD_SPEED,
-        EC_TAG_KNOWNFILE_UPLOADING_COUNT,
-    ] {
-        add(int(n, 0));
-    }
+    add(int(EC_TAG_KNOWNFILE_ON_QUEUE, b.on_queue.into()));
+    add(int(EC_TAG_KNOWNFILE_UPLOAD_SPEED, b.upload_speed));
+    add(int(EC_TAG_KNOWNFILE_UPLOADING_COUNT, b.uploading.into()));
     add(int(EC_TAG_KNOWNFILE_LAST_UPLOAD, b.last_upload.into()));
     // Only for a file verified once.
     if let Some((date, md4, aich)) = &b.verify {
@@ -174,7 +177,11 @@ pub fn shared_base(ecid: u32, f: &KnownFile, path: &Path) -> SharedBase {
         file_name: dir.clone(),
         dir,
         up_priority: ec_priority(f.up_priority, f.auto_priority),
-        // The session's come from `SharedFiles::session_stats`.
+        // The activity comes from `SharedState::set_activity`, the session's
+        // statistics from `SharedFiles::session_stats`.
+        on_queue: 0,
+        uploading: 0,
+        upload_speed: 0,
         requests: 0,
         accepts: 0,
         transferred: 0,
@@ -472,9 +479,26 @@ pub struct SharedState {
     /// The user's comments and ratings, by file (`amule.conf`'s groups
     /// named by hash).
     comments: HashMap<Md4Hash, (String, u8)>,
+    /// Each file's upload activity, by ECID: on queue, uploading, speed.
+    activity: HashMap<u32, (u32, u32, u64)>,
 }
 
 impl SharedState {
+    /// The upload activity from the clients now: those with a slot
+    /// (uploading) and those waiting, each counted for the file it is
+    /// sent or waits for (`m_ClientUploadList`).
+    pub fn set_activity(&mut self, uploads: &[crate::ec::Client], waiting: &[crate::ec::Client]) {
+        self.activity.clear();
+        for c in uploads.iter().chain(waiting) {
+            let a = self.activity.entry(c.file_ecid).or_default();
+            a.0 += 1;
+            if c.upload_state == crate::ec::us::UPLOADING {
+                a.1 += 1;
+                a.2 += c.speed;
+            }
+        }
+    }
+
     /// A shared file's ECID, given on first use.
     pub fn ecid(&mut self, hash: &Md4Hash) -> u32 {
         *self.ids.entry(*hash).or_insert_with(next_ecid)
@@ -706,6 +730,9 @@ impl SharedState {
                 let mut b = shared_base(ecid, f, path);
                 let st = s.session_stats(&f.hash);
                 (b.requests, b.accepts, b.transferred) = (st.requests, st.accepts, st.transferred);
+                if let Some(&(q, u, speed)) = self.activity.get(&ecid) {
+                    (b.on_queue, b.uploading, b.upload_speed) = (q, u, speed);
+                }
                 if let Some((comment, rating)) = self.comments.get(&f.hash) {
                     b.comment = comment.clone();
                     b.rating = *rating;

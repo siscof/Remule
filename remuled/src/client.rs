@@ -1915,6 +1915,8 @@ pub async fn run(
                                     download: &|h| download_ids.ecid_of(h).unwrap_or(0),
                                 });
                                 clients.into_status(&mut status);
+                                // Each shared file's upload activity, from them.
+                                shared_state.set_activity(&status.uploads, &status.waiting_clients);
                             }
                             tree_track.sample(
                                 statistics.uptime(now).as_secs(),

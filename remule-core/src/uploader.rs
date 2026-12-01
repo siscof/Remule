@@ -527,7 +527,7 @@ impl Uploader {
                             break;
                         };
                         let n = data.len() as u64;
-                        s.add_transferred(&hash, n);
+                        s.add_transferred(&hash, n, unix_now());
                         send.extend(p.session.block_packets(b, &data, self.rate as u32, &name));
                         self.sent_total += n;
                         self.window.1 += n;

@@ -381,10 +381,12 @@ impl SharedFiles {
         }
     }
 
-    /// `AddTransferred`: `bytes` of `hash` were sent.
-    pub fn add_transferred(&mut self, hash: &Md4Hash, bytes: u64) {
+    /// `AddTransferred`: `bytes` of `hash` were sent at `now` (unix time),
+    /// its last upload (`SetLastUpload`).
+    pub fn add_transferred(&mut self, hash: &Md4Hash, bytes: u64, now: u32) {
         if let Some(f) = self.get_mut(hash) {
             f.all_time_transferred = f.all_time_transferred.saturating_add(bytes);
+            f.last_uploaded = now;
             self.session.entry(*hash).or_default().transferred += bytes;
         }
     }

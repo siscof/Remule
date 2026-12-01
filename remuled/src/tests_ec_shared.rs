@@ -46,6 +46,9 @@ fn base() -> SharedBase {
         file_name: "/srv/share".into(),
         dir: "/srv/share".into(),
         up_priority: 12,
+        on_queue: 3,
+        uploading: 1,
+        upload_speed: 2_048,
         requests: 2,
         accepts: 1,
         transferred: 5_000,
@@ -115,6 +118,10 @@ fn shared_files_are_told_as_cec_shared_file_tag_tells_them() {
     assert_eq!(t.child_int(EC_TAG_KNOWNFILE_REQ_COUNT), 2);
     assert_eq!(t.child_int(EC_TAG_KNOWNFILE_ACCEPT_COUNT), 1);
     assert_eq!(t.child_int(EC_TAG_KNOWNFILE_XFERRED), 5_000);
+    // Its upload activity.
+    assert_eq!(t.child_int(EC_TAG_KNOWNFILE_ON_QUEUE), 3);
+    assert_eq!(t.child_int(EC_TAG_KNOWNFILE_UPLOADING_COUNT), 1);
+    assert_eq!(t.child_int(EC_TAG_KNOWNFILE_UPLOAD_SPEED), 2_048);
     assert_eq!(t.child_int(EC_TAG_PARTFILE_SIZE_FULL), 1234);
     assert_eq!(t.child_str(EC_TAG_KNOWNFILE_AICH_MASTERHASH), "AICHROOT");
     assert_eq!(
@@ -204,6 +211,68 @@ fn ecids_are_one_counter_and_last_while_shared() {
     let back = st.list(&shares.lock().unwrap());
     assert_ne!(back[0].ecid, first[0].ecid);
     assert_eq!(back[1].ecid, first[1].ecid);
+}
+
+/// Each file's upload activity, from the clients (`m_ClientUploadList`):
+/// all of those it is the upload file of, those uploading and their
+/// speed; its statistics this session; its last upload.
+#[test]
+fn a_file_tells_its_upload_activity() {
+    use crate::ec::{us, Client};
+    let d = TempDir::new("activity");
+    let share = d.0.join("share");
+    std::fs::create_dir_all(&share).unwrap();
+    std::fs::write(share.join("a.bin"), b"aaaa").unwrap();
+    std::fs::write(share.join("b.bin"), b"bbbbbb").unwrap();
+    let shares = Mutex::new(SharedFiles::load(&d.0).unwrap());
+    let dirs = ReloadDirs {
+        dirs: vec![share.clone()],
+        reserved: Vec::new(),
+        incoming: None,
+    };
+    ec_shared::reload_now(&shares, &dirs);
+    let mut st = SharedState::default();
+    let first = st.list(&shares.lock().unwrap());
+    let (a, b) = (first[0].ecid, first[1].ecid);
+    let client = |file_ecid, upload_state, speed| Client {
+        file_ecid,
+        upload_state,
+        speed,
+        ..Default::default()
+    };
+    st.set_activity(
+        &[
+            client(a, us::UPLOADING, 1000),
+            client(a, us::UPLOADING, 500),
+        ],
+        &[
+            client(a, us::ONUPLOADQUEUE, 0),
+            client(b, us::ONUPLOADQUEUE, 0),
+        ],
+    );
+    let hash_a = first[0].hash;
+    {
+        let mut s = shares.lock().unwrap();
+        s.add_request(&hash_a);
+        s.add_accepted(&hash_a);
+        s.add_transferred(&hash_a, 4, 1_700_000_123);
+    }
+    let l = st.list(&shares.lock().unwrap());
+    assert_eq!(
+        (l[0].on_queue, l[0].uploading, l[0].upload_speed),
+        (3, 2, 1500)
+    );
+    assert_eq!(
+        (l[1].on_queue, l[1].uploading, l[1].upload_speed),
+        (1, 0, 0)
+    );
+    assert_eq!((l[0].requests, l[0].accepts, l[0].transferred), (1, 1, 4));
+    assert_eq!(l[0].last_upload, 1_700_000_123);
+    assert_eq!((l[1].requests, l[1].last_upload), (0, 0));
+    // Nobody now: nothing.
+    st.set_activity(&[], &[]);
+    let l = st.list(&shares.lock().unwrap());
+    assert_eq!((l[0].on_queue, l[0].uploading), (0, 0));
 }
 
 #[tokio::test]

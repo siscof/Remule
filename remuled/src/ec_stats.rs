@@ -12,6 +12,15 @@
 use remule_ec::codes::*;
 use remule_ec::{Packet, Tag};
 
+/// A client as the statistics count it: its software (`SO_*`), version
+/// (`GetVersion`) and version string (`GetVersionString`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClientSoft {
+    pub soft: u8,
+    pub version_id: u32,
+    pub version: String,
+}
+
 /// What the tree's values come from.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TreeData {
@@ -42,6 +51,10 @@ pub struct TreeData {
     /// Seconds the successful ones lasted, together (`AddUploadTime`).
     pub upload_time_total: u64,
     pub found_sources: u64,
+    /// The sources by origin (`SF_*`, count).
+    pub source_origins: Vec<(u8, u64)>,
+    /// Every client's software and version.
+    pub clients: Vec<ClientSoft>,
     /// Sources sending us data.
     pub active_downloads: u64,
     /// Peers the IP filter blocked, each check counted (`AddFilteredClient`).
@@ -64,28 +77,64 @@ pub struct TreeData {
 
 /// One node, being built.
 struct Node {
-    label: &'static str,
+    label: std::borrow::Cow<'static, str>,
+    /// 0 until [`Ids::number_new`] numbers it: a node made as the client
+    /// runs (a client software, a version, a source origin), which aMule
+    /// makes after every fixed one.
     id: u32,
     key: Option<&'static str>,
+    /// `SetRawValue`.
+    raw: Option<String>,
     values: Vec<Tag>,
     visible: bool,
+    /// `stCapChildren`: at most the request's capping of its children.
+    cap: bool,
     children: Vec<Node>,
 }
 
 impl Node {
-    fn tag(&self) -> Option<Tag> {
+    /// `CreateECTag(max_children)`: `max` is the request's capping less
+    /// one, so no capping (0) lets every child through.
+    fn tag(&self, max: u32) -> Option<Tag> {
         if !self.visible {
             return None;
         }
-        let mut t = Tag::string(EC_TAG_STATTREE_NODE, self.label)
+        let mut t = Tag::string(EC_TAG_STATTREE_NODE, &self.label)
             .with(Tag::int(EC_TAG_STATTREE_NODEID, self.id.into()));
         if let Some(k) = self.key {
             t = t.with(Tag::string(EC_TAG_STAT_NODE_KEY, k));
         }
+        if let Some(r) = self.raw.as_deref().filter(|r| !r.is_empty()) {
+            t = t.with(Tag::string(EC_TAG_STAT_NODE_RAW, r));
+        }
         t.children.extend(self.values.iter().cloned());
-        t.children
-            .extend(self.children.iter().filter_map(Node::tag));
+        let mut left = max;
+        for c in &self.children {
+            if let Some(ct) = c.tag(max) {
+                t.children.push(ct);
+                if self.cap {
+                    if left == 0 {
+                        break;
+                    }
+                    left -= 1;
+                }
+            }
+        }
         Some(t)
+    }
+
+    /// A node made as the client runs, numbered later.
+    fn new(label: String, key: Option<&'static str>, values: Vec<Tag>) -> Node {
+        Node {
+            label: label.into(),
+            id: 0,
+            key,
+            raw: None,
+            values,
+            visible: true,
+            cap: false,
+            children: Vec::new(),
+        }
     }
 }
 
@@ -100,12 +149,25 @@ impl Ids {
 
     fn node(&mut self, label: &'static str, key: Option<&'static str>, values: Vec<Tag>) -> Node {
         Node {
-            label,
+            label: label.into(),
             id: self.next(),
             key,
+            raw: None,
             values,
             visible: true,
+            cap: false,
             children: Vec::new(),
+        }
+    }
+
+    /// The nodes made as the client runs, after every fixed one, in tree
+    /// order.
+    fn number_new(&mut self, n: &mut Node) {
+        if n.id == 0 {
+            n.id = self.next();
+        }
+        for c in &mut n.children {
+            self.number_new(c);
         }
     }
 }
@@ -131,6 +193,139 @@ fn double(v: f64) -> Tag {
 /// A `CStatTreeItemCounter` / `NativeCounter` shown as a number.
 fn counter(v: u64) -> Vec<Tag> {
     vec![typed(v, EC_VALUE_ISTRING)]
+}
+
+/// A counter with `stShowPercent`: its share of its parent's count.
+fn counter_pct(v: u64, of: u64) -> Vec<Tag> {
+    let pct = if of == 0 {
+        0.0
+    } else {
+        v as f64 / of as f64 * 100.0
+    };
+    vec![typed(v, EC_VALUE_ISTRING).with(
+        Tag::double(EC_TAG_STAT_NODE_VALUE, pct)
+            .with(Tag::int(EC_TAG_STAT_VALUE_TYPE, EC_VALUE_DOUBLE.into())),
+    )]
+}
+
+/// `ValueSort`: children whose ID is in `0x100..=0x7fffffff` (made as the
+/// client runs) by count, highest first, ahead of the fixed ones, which go
+/// by ID, highest first. `ids` are the children's IDs within their parent.
+fn value_sort(children: Vec<(u32, u64, Node)>) -> Vec<Node> {
+    let dynamic = |id: u32| (0x100..=0x7fff_ffff).contains(&id);
+    let mut c = children;
+    c.sort_by(|a, b| {
+        if dynamic(a.0) && dynamic(b.0) {
+            b.1.cmp(&a.1)
+        } else {
+            b.0.cmp(&a.0)
+        }
+    });
+    c.into_iter().map(|(_, _, n)| n).collect()
+}
+
+/// `OriginToText`.
+fn origin_text(sf: u8) -> &'static str {
+    match sf {
+        1 => "Local Server",
+        2 => "Remote Server",
+        3 => "Kad",
+        4 => "Source Exchange",
+        5 => "Passive",
+        6 => "Link",
+        7 => "Source Seeds",
+        8 => "Search Result",
+        _ => "Unknown",
+    }
+}
+
+/// `GetSoftID`: one node for the names that read alike.
+fn soft_id(soft: u8) -> u32 {
+    use ed2k_peer::software::so;
+    0x100
+        + u32::from(match soft {
+            so::OLDEMULE => so::EMULE,
+            so::NEW_SHAREAZA | so::NEW2_SHAREAZA => so::SHAREAZA,
+            so::NEW2_MLDONKEY => so::NEW_MLDONKEY,
+            s => s,
+        })
+}
+
+/// `SupportsOSInfo`.
+fn supports_os_info(soft: u8) -> bool {
+    use ed2k_peer::software::so;
+    matches!(soft, so::AMULE | so::HYDRANODE | so::NEW2_MLDONKEY)
+}
+
+/// `AddKnownClient` for every known client: a node for each software
+/// (`GetSoftName`), its count and share; under it its versions (or, for
+/// clients that tell their OS, a "Version" and an "Operating System"
+/// node). remule keeps no peer's OS (`ET_OS_INFO`): "Not Received".
+fn software_nodes(clients: &[ClientSoft]) -> Vec<(u32, u64, Node)> {
+    use ed2k_peer::software::{so, soft_name};
+    let known: Vec<&ClientSoft> = clients.iter().filter(|c| c.soft != so::UNKNOWN).collect();
+    let total = known.len() as u64;
+    let mut by_soft: std::collections::BTreeMap<u32, Vec<&ClientSoft>> = Default::default();
+    for c in &known {
+        by_soft.entry(soft_id(c.soft)).or_default().push(c);
+    }
+    let mut out = Vec::new();
+    for (id, group) in by_soft {
+        // The node is made for the first of its kind: its name and flags.
+        let first = group[0].soft;
+        let count = group.len() as u64;
+        let os = supports_os_info(first);
+        let mut versions: std::collections::BTreeMap<u32, (String, u64)> = Default::default();
+        for c in &group {
+            versions
+                .entry(c.version_id)
+                .or_insert_with(|| (c.version.clone(), 0))
+                .1 += 1;
+        }
+        let version_nodes: Vec<(u32, u64, Node)> = versions
+            .into_iter()
+            .map(|(vid, (text, n))| {
+                let label = if text.is_empty() {
+                    "Unknown".to_owned()
+                } else {
+                    text.clone()
+                };
+                // Its share only where its parent is the software's counter.
+                let values = if os {
+                    counter(n)
+                } else {
+                    counter_pct(n, count)
+                };
+                let mut v = Node::new(format!("{label}: %s"), Some("client_version"), values);
+                v.raw = Some(text);
+                (vid, n, v)
+            })
+            .collect();
+        let mut node = Node::new(
+            format!("{}: %s", soft_name(first)),
+            None,
+            counter_pct(count, total),
+        );
+        if os {
+            let mut ver = Node::new("Version".into(), Some("client_versions"), Vec::new());
+            ver.cap = true;
+            ver.children = value_sort(version_nodes);
+            let mut osn = Node::new(
+                "Operating System".into(),
+                Some("client_operating_system"),
+                Vec::new(),
+            );
+            let mut nr = Node::new("Not Received: %s".into(), Some("client_os"), counter(count));
+            nr.raw = None;
+            osn.children = vec![nr];
+            node.children = vec![ver, osn];
+        } else {
+            node.cap = true;
+            node.children = value_sort(version_nodes);
+        }
+        out.push((id, count, node));
+    }
+    out
 }
 
 /// `CStatTreeItemPackets` / `PacketTotals`: bytes, with the packet count.
@@ -192,7 +387,7 @@ fn average_speed(bytes: u64, uptime: u64) -> Vec<Tag> {
 }
 
 /// The whole tree, as `CreateECTag` makes it from the root.
-pub fn tree(d: &TreeData) -> Tag {
+pub fn tree(d: &TreeData, cap: u32) -> Tag {
     let mut ids = Ids(0);
     let mut root = ids.node("Statistics", Some("statistics"), Vec::new());
     root.children
@@ -326,7 +521,26 @@ pub fn tree(d: &TreeData) -> Tag {
         ),
     ];
     for (label, key, values) in down {
-        downloads.children.push(ids.node(label, Some(key), values));
+        let mut n = ids.node(label, Some(key), values);
+        // Its children: the sources by origin (`AddSourceOrigin`), each
+        // shown while it has any, with its share.
+        if key == "found_sources" {
+            let origins = d
+                .source_origins
+                .iter()
+                .filter(|(_, c)| *c > 0)
+                .map(|&(sf, c)| {
+                    let o = Node::new(
+                        format!("{}: %s", origin_text(sf)),
+                        None,
+                        counter_pct(c, d.found_sources),
+                    );
+                    (0x100 + u32::from(sf), c, o)
+                })
+                .collect();
+            n.children = value_sort(origins);
+        }
+        downloads.children.push(n);
     }
     let ratio_node = ids.node(
         "Session UL:DL Ratio (Total): %s",
@@ -414,7 +628,17 @@ pub fn tree(d: &TreeData) -> Tag {
     // Clients: sorted by ID, highest first; "Total" comes last in the
     // making but first in the list.
     let mut clients = ids.node("Clients", Some("clients"), Vec::new());
-    let unknown = ids.node("Unknown: %s", Some("clients_unknown"), counter(0));
+    let unknown_count = d
+        .clients
+        .iter()
+        .filter(|c| c.soft == ed2k_peer::software::so::UNKNOWN)
+        .count() as u64;
+    let known_count = d.clients.len() as u64 - unknown_count;
+    let unknown = ids.node(
+        "Unknown: %s",
+        Some("clients_unknown"),
+        counter(unknown_count),
+    );
     let filtered = ids.node(
         "Filtered: %s",
         Some("clients_filtered"),
@@ -466,12 +690,22 @@ pub fn tree(d: &TreeData) -> Tag {
             .push(ids.node("Keys missing: %s", Some(missing), counter(0)));
         keys.children.push(h);
     }
+    // CStatTreeItemTotalClients: known and unknown, then known.
     let total = ids.node(
         "Total: %i Known: %i",
         Some("clients_total"),
-        vec![value(0), value(0)],
+        vec![value(known_count + unknown_count), value(known_count)],
     );
-    clients.children = vec![total, unknown, filtered, banned];
+    // ValueSort: Total (0x80000000), the software by count, then Unknown
+    // (6), Filtered (2), Banned (1).
+    let mut fixed = vec![
+        (0x8000_0000, 0, total),
+        (6, 0, unknown),
+        (2, 0, filtered),
+        (1, 0, banned),
+    ];
+    fixed.extend(software_nodes(&d.clients));
+    clients.children = value_sort(fixed);
     root.children.push(clients);
     root.children.push(keys);
 
@@ -717,14 +951,18 @@ pub fn tree(d: &TreeData) -> Tag {
     buddies.children = vec![serving, own];
     root.children.push(buddies);
 
-    root.tag().expect("the root is visible")
+    ids.number_new(&mut root);
+    root.tag(cap.wrapping_sub(1)).expect("the root is visible")
 }
 
-/// `EC_OP_GET_STATSTREE`: the tree; for the web interface also the
-/// daemon's version and nick. Capping only limits nodes that list peers,
-/// which are not kept yet.
+/// `EC_OP_GET_STATSTREE`: the tree, its version lists capped at the
+/// request's `EC_TAG_STATTREE_CAPPING` (none without one); for the web
+/// interface also the daemon's version and nick.
 pub fn tree_reply(req: &Packet, d: &TreeData, version: &str, nick: &str) -> Packet {
-    let mut p = Packet::new(EC_OP_STATSTREE).with(tree(d));
+    let cap = req
+        .tag(EC_TAG_STATTREE_CAPPING)
+        .map_or(0, |t| t.as_int() as u32);
+    let mut p = Packet::new(EC_OP_STATSTREE).with(tree(d, cap));
     let detail = req
         .tag(EC_TAG_DETAIL_LEVEL)
         .map_or(EC_DETAIL_FULL, |t| t.as_int() as u8);
@@ -801,6 +1039,8 @@ impl TreeTrack {
             upload_sessions_failed: now.upload_sessions.failed,
             upload_time_total: now.upload_sessions.upload_secs,
             found_sources: now.found_sources,
+            source_origins: now.source_origins,
+            clients: now.clients,
             active_downloads: now.active_downloads,
             clients_filtered: now.clients_filtered,
             servers_deleted: now.servers_deleted,
@@ -859,6 +1099,11 @@ pub struct Moment {
     /// How the upload slots ended so far.
     pub upload_sessions: remule_core::upload_queue::SessionStats,
     pub found_sources: u64,
+    /// The sources by origin (`SF_*`, count).
+    pub source_origins: Vec<(u8, u64)>,
+    /// Every client: its software and version (`AddKnownClient`, or
+    /// `AddUnknownClient` for `SO_UNKNOWN`).
+    pub clients: Vec<ClientSoft>,
     pub active_downloads: u64,
     /// What the IP filter blocked so far, peers and servers.
     pub clients_filtered: u64,

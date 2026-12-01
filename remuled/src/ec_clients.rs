@@ -76,6 +76,7 @@ fn fill_hello(c: &mut Client, hello: &Hello) {
     c.id_hybrid = id_hybrid(hello.id);
     c.soft = soft.soft;
     c.soft_version = soft.version;
+    c.version_id = soft.version_id;
     c.mod_version = hello.mod_version.clone().unwrap_or_default();
     c.port = hello.port;
     c.kad_port = hello.kad_port;

@@ -44,6 +44,15 @@ pub struct Software {
     pub version: String,
     /// `m_fullClientVerString`: name, mod and version together.
     pub full: String,
+    /// `m_nClientVersion` as `ReGetClientSoft` leaves it
+    /// (`MAKE_CLIENT_VERSION`, eDonkey's scaled): what the statistics key a
+    /// version by.
+    pub version_id: u32,
+}
+
+/// `MAKE_CLIENT_VERSION`.
+pub const fn make_client_version(major: u32, minor: u32, update: u32) -> u32 {
+    major * 100 * 10 * 100 + minor * 100 * 10 + update * 100
 }
 
 /// `GetSoftName`.
@@ -143,6 +152,7 @@ pub fn identify(hello: &Hello) -> Software {
             name: "Unknown".into(),
             version: "Unknown".into(),
             full: "Unknown".into(),
+            version_id: 0,
         };
     }
     // CT_EMULE_VERSION: the compatible client in the top byte, the version
@@ -151,7 +161,7 @@ pub fn identify(hello: &Hello) -> Software {
         Some(v) => ((v >> 24) as u8, 0x99u8, v & 0x00FF_FFFF),
         None => (0, 0, hello.version.unwrap_or(0)),
     };
-    let (soft, soft_string, version) = if hash_type(&hello.user_hash.0) == so::EMULE {
+    let (soft, soft_string, version, version_id) = if hash_type(&hello.user_hash.0) == so::EMULE {
         let mut soft = compatible;
         let mut soft_string = soft_name_with_mod(soft, mod_version);
         let lower_mod = mod_version.to_lowercase();
@@ -172,33 +182,39 @@ pub fn identify(hello: &Hello) -> Software {
                 soft_string = "eMule".into();
             }
         }
-        let version = if emule_version == 0 {
-            String::new()
+        let (version, version_id) = if emule_version == 0 {
+            (String::new(), make_client_version(0, 0, 0))
         } else if emule_version != 0x99 {
             let min = u32::from(emule_version >> 4) * 10 + u32::from(emule_version & 0x0f);
-            match soft {
+            let v = match soft {
                 so::AMULE => format!("1.x (based on eMule v0.{min})"),
                 so::LPHANT => "< v0.05".into(),
                 _ => format!("v0.{min}"),
-            }
+            };
+            (v, make_client_version(0, min, 0))
         } else {
             let major = (client_version >> 17) & 0x7f;
             let minor = (client_version >> 10) & 0x7f;
             let update = (client_version >> 7) & 0x07;
-            format_version(soft, major, minor, update)
+            (
+                format_version(soft, major, minor, update),
+                make_client_version(major, minor, update),
+            )
         };
-        (soft, soft_string, version)
+        (soft, soft_string, version, version_id)
     } else if hash_type(&hello.user_hash.0) == so::MLDONKEY {
         (
             so::MLDONKEY,
             soft_name(so::MLDONKEY).to_owned(),
             format!("v0.{client_version}"),
+            make_client_version(0, client_version, 0),
         )
     } else if hash_type(&hello.user_hash.0) == so::OLDEMULE {
         (
             so::OLDEMULE,
             soft_name(so::OLDEMULE).to_owned(),
             format!("v0.{client_version}"),
+            make_client_version(0, client_version, 0),
         )
     } else {
         let v = client_version.wrapping_mul(10);
@@ -206,6 +222,7 @@ pub fn identify(hello: &Hello) -> Software {
             so::EDONKEY,
             soft_name(so::EDONKEY).to_owned(),
             format!("v{}.{}", v / 100_000, (v / 1000) % 100),
+            v,
         )
     };
     let full = format_software(&soft_string, mod_version, &version);
@@ -214,6 +231,7 @@ pub fn identify(hello: &Hello) -> Software {
         name: soft_string,
         version,
         full,
+        version_id,
     }
 }
 
@@ -242,6 +260,7 @@ mod tests {
             (so::AMULE, "aMule", "v2.3.3")
         );
         assert_eq!(s.full, "aMule v2.3.3");
+        assert_eq!(s.version_id, make_client_version(2, 3, 3));
         // eMule 0.50a: the update as a letter.
         h.emule_version = Some(ed2k_version(0, 50, 0));
         let s = identify(&h);

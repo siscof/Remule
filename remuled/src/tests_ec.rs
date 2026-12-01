@@ -200,6 +200,7 @@ fn busy() -> Status {
         upload_queue: 0,
         banned: 0,
         kad_receiver_keys: Default::default(),
+        buddy: Default::default(),
         downloads: Vec::new(),
         uploads: Vec::new(),
         waiting_clients: Vec::new(),
@@ -1197,4 +1198,130 @@ async fn the_upload_slots_are_told_as_client_tags() {
     .await;
     assert_eq!(r.tags.len(), 1);
     assert_eq!(r.tags[0].child_str(EC_TAG_CLIENT_NAME), "peer six");
+}
+
+/// What the buddies counted, as `MakeKadBuddyTag` tells it; what remule
+/// does not do reads 0.
+pub(crate) fn buddy_status() -> ec::BuddyStatus {
+    use ed2k_kad::node::BuddyStats as KadBuddy;
+    use remule_core::buddy::{BuddyStats, BuddyView};
+    ec::BuddyStatus {
+        kad: KadBuddy {
+            requests_received: 11,
+            requests_offered: 12,
+            requests_refused_firewalled: 13,
+            requests_refused_full: 14,
+            requests_rate_limited: 15,
+            callbacks_rate_limited: 16,
+            callback_requests_peak: 17,
+            searches: 18,
+            requests_sent: 19,
+            offers_received: 20,
+            needed_secs: 21,
+            without_buddy_secs: 22,
+        },
+        links: BuddyView {
+            stats: BuddyStats {
+                offers_expired: 31,
+                offers_superseded: 32,
+                served_started: 33,
+                served_ended: 34,
+                served_timed_out: 35,
+                served_ended_ms: 36_000,
+                callbacks: 37,
+                callback_bytes: 38,
+                callbacks_no_buddy: 39,
+                callbacks_mismatched: 40,
+                reasks: 41,
+                reask_bytes: 42,
+                reasks_no_buddy: 43,
+                reasks_mismatched: 44,
+                reasks_malformed: 45,
+                peak_relay_bytes_per_minute: 46,
+                own_connect_attempts: 47,
+                own_connect_failures: 48,
+                own_connected: 49,
+                own_ended: 50,
+                own_timed_out: 51,
+                own_ended_ms: 52_000,
+                own_callbacks_received: 53,
+                own_reasks_received: 54,
+            },
+            pending: 2,
+            served_now: 1,
+            served_linked_ms: 4_500,
+            own_linked_ms: 0,
+            status: 2,
+            buddy: Some((Ipv4Addr::new(192, 0, 2, 50), 4672)),
+        },
+    }
+}
+
+#[test]
+fn the_kad_buddy_tag_carries_the_counters() {
+    let t = ec::kad_buddy_tag(&buddy_status());
+    assert_eq!(t.children.len(), 41);
+    for (name, want) in [
+        (EC_TAG_KAD_BUDDY_PENDING, 2),
+        (EC_TAG_KAD_BUDDY_SERVING_REQUESTS, 11),
+        (EC_TAG_KAD_BUDDY_SERVING_OFFERED, 12),
+        (EC_TAG_KAD_BUDDY_SERVING_REFUSED_FIREWALLED, 13),
+        (EC_TAG_KAD_BUDDY_SERVING_REFUSED_FULL, 14),
+        (EC_TAG_KAD_BUDDY_SERVING_REFUSED_CONFLICT, 0),
+        (EC_TAG_KAD_BUDDY_SERVING_RATE_LIMITED, 15),
+        (EC_TAG_KAD_BUDDY_SERVING_OFFERS_EXPIRED, 31),
+        (EC_TAG_KAD_BUDDY_SERVING_OFFERS_SUPERSEDED, 32),
+        (EC_TAG_KAD_BUDDY_SERVING_OFFERS_DUPLICATE, 0),
+        (EC_TAG_KAD_BUDDY_SERVING_STARTED, 33),
+        (EC_TAG_KAD_BUDDY_SERVING_RELEASED_EXTRA, 0),
+        (EC_TAG_KAD_BUDDY_SERVING_ENDED, 34),
+        (EC_TAG_KAD_BUDDY_SERVING_TIMED_OUT, 35),
+        // The ended links' 36 s and the one now, 4.5 s.
+        (EC_TAG_KAD_BUDDY_SERVING_SECONDS, 40),
+        (EC_TAG_KAD_BUDDY_SERVING_CALLBACKS, 37),
+        (EC_TAG_KAD_BUDDY_SERVING_CALLBACK_BYTES, 38),
+        (EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_NO_BUDDY, 39),
+        (EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_MISMATCHED, 40),
+        (EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_RATE_LIMITED, 16),
+        (EC_TAG_KAD_BUDDY_SERVING_REASKS, 41),
+        (EC_TAG_KAD_BUDDY_SERVING_REASK_BYTES, 42),
+        (EC_TAG_KAD_BUDDY_SERVING_REASKS_NO_BUDDY, 43),
+        (EC_TAG_KAD_BUDDY_SERVING_REASKS_MISMATCHED, 44),
+        (EC_TAG_KAD_BUDDY_SERVING_REASKS_MALFORMED, 45),
+        (EC_TAG_KAD_BUDDY_SERVING_RELAY_BYTES_PEAK, 46),
+        (EC_TAG_KAD_BUDDY_SERVING_CALLBACK_REQUESTS_PEAK, 17),
+        (EC_TAG_KAD_BUDDY_OWN_SEARCHES, 18),
+        (EC_TAG_KAD_BUDDY_OWN_REQUESTS, 19),
+        (EC_TAG_KAD_BUDDY_OWN_REQUESTS_SKIPPED, 0),
+        (EC_TAG_KAD_BUDDY_OWN_OFFERS, 20),
+        (EC_TAG_KAD_BUDDY_OWN_CONNECT_ATTEMPTS, 47),
+        (EC_TAG_KAD_BUDDY_OWN_CONNECT_FAILURES, 48),
+        (EC_TAG_KAD_BUDDY_OWN_CONNECTED, 49),
+        (EC_TAG_KAD_BUDDY_OWN_ENDED, 50),
+        (EC_TAG_KAD_BUDDY_OWN_TIMED_OUT, 51),
+        (EC_TAG_KAD_BUDDY_OWN_SECONDS, 52),
+        (EC_TAG_KAD_BUDDY_OWN_CALLBACKS, 53),
+        (EC_TAG_KAD_BUDDY_OWN_REASKS, 54),
+        (EC_TAG_KAD_BUDDY_OWN_NEEDED_SECONDS, 21),
+        (EC_TAG_KAD_BUDDY_OWN_MISSING_SECONDS, 22),
+    ] {
+        assert_eq!(t.child_int(name), want, "{name:#x}");
+    }
+}
+
+/// The full statistics tell the buddy: linked, its IP and UDP port, how
+/// many we serve, of one at most.
+#[test]
+fn the_stats_tell_the_buddy() {
+    let mut s = busy();
+    s.buddy = buddy_status();
+    let p = ec::stats_reply(&s, EC_DETAIL_FULL);
+    assert_eq!(p.tag(EC_TAG_STATS_BUDDY_STATUS).unwrap().as_int(), 2);
+    assert_eq!(
+        p.tag(EC_TAG_STATS_BUDDY_IP).unwrap().as_int(),
+        u64::from(u32::from_le_bytes([192, 0, 2, 50]))
+    );
+    assert_eq!(p.tag(EC_TAG_STATS_BUDDY_PORT).unwrap().as_int(), 4672);
+    assert_eq!(p.tag(EC_TAG_STATS_BUDDY_SERVED).unwrap().as_int(), 1);
+    assert_eq!(p.tag(EC_TAG_STATS_BUDDY_SERVED_LIMIT).unwrap().as_int(), 1);
 }

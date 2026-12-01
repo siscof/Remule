@@ -1384,6 +1384,27 @@ fn a_firewalled_node_finds_a_buddy() {
     };
     let out = net.nodes[0].handle(net.addrs[9], &req.to_datagram(), net.now);
     assert!(out.send.is_empty() && out.events.is_empty());
+
+    // The counters (`CBuddyStats`): our search, its requests and the one
+    // offer for our ID (not the stray); the request we refused,
+    // firewalled; the one node 5 answered; node 6 refused all, serving.
+    let b = &net.nodes[0].stats.buddy;
+    assert_eq!((b.searches, b.offers_received), (1, 1));
+    assert!(b.requests_sent >= 2, "{b:?}");
+    assert_eq!((b.requests_received, b.requests_refused_firewalled), (1, 1));
+    // Connected and firewalled with no buddy: every second of it needed
+    // one, and went without.
+    assert!(
+        b.needed_secs > 0 && b.without_buddy_secs == b.needed_secs,
+        "{b:?}"
+    );
+    let b5 = &net.nodes[5].stats.buddy;
+    assert_eq!((b5.requests_received, b5.requests_offered), (1, 1));
+    let b6 = &net.nodes[6].stats.buddy;
+    assert_eq!(b6.requests_offered, 0);
+    assert_eq!(b6.requests_refused_full, b6.requests_received);
+    // An open node does not need a buddy.
+    assert_eq!(net.nodes[1].stats.buddy.needed_secs, 0);
 }
 
 /// `KADEMLIA_CALLBACK_REQ` reaches the application with the asker's
@@ -1412,6 +1433,29 @@ fn callback_requests_reach_the_application() {
             file: Md4Hash([7; 16]),
             from: SocketAddrV4::new(*net.addrs[1].ip(), 4711),
         }]
+    );
+    // The most from one IP in a minute (`callbackRequestsPerClient`).
+    // The second within the minute is over the flood limit (one a
+    // minute), counted either way.
+    let out = net.nodes[0].handle(net.addrs[1], &req.to_datagram(), 1010);
+    assert!(out.events.is_empty());
+    assert_eq!(net.nodes[0].stats.buddy.callback_requests_peak, 2);
+    assert_eq!(net.nodes[0].stats.buddy.callbacks_rate_limited, 1);
+    // Buddy requests: two a minute; the third is not handled.
+    let find = KadPacket::FindBuddyReq {
+        buddy_id: UInt128::new(5),
+        user_hash: UInt128::new(6),
+        tcp_port: 7,
+    };
+    for t in 1020..1023 {
+        net.nodes[0].handle(net.addrs[1], &find.to_datagram(), t);
+    }
+    let b = &net.nodes[0].stats.buddy;
+    assert_eq!((b.requests_received, b.requests_rate_limited), (2, 1));
+    net.nodes[0].handle(net.addrs[1], &req.to_datagram(), 1070);
+    assert_eq!(
+        net.nodes[0].stats.buddy.callback_requests_peak, 2,
+        "a new minute"
     );
 }
 

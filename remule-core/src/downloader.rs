@@ -53,6 +53,8 @@ pub enum Command {
     },
     /// Where each file stands, and the bytes received so far.
     Progress(tokio::sync::oneshot::Sender<(Vec<FileProgress>, QueueStats)>),
+    /// The buddies' counters and state.
+    Buddies(tokio::sync::oneshot::Sender<crate::buddy::BuddyView>),
     /// The upload slots and their peers, then the peers waiting in the
     /// upload queue (`on_queue`).
     Uploads(tokio::sync::oneshot::Sender<Vec<crate::uploader::UploadView>>),
@@ -491,7 +493,7 @@ pub async fn run_with(
                         conns.remove(&c);
                         peer_addrs.remove(&c);
                         if buddies.owns(c) {
-                            buddies.closed(c)
+                            buddies.closed(c, now)
                         } else if udp_checks.owns(c) {
                             udp_checks.closed(c)
                         } else { match uploader.as_mut() {
@@ -564,6 +566,10 @@ pub async fn run_with(
                         let _ = reply.send(v);
                         Vec::new()
                     }
+                    Some(Command::Buddies(reply)) => {
+                        let _ = reply.send(buddies.view(Instant::now()));
+                        Vec::new()
+                    }
                     Some(Command::UploadSessions(reply)) => {
                         let _ = reply.send(uploader.as_ref().map_or_else(Default::default, |u| {
                             (u.queue().slot_count(), u.queue().session_stats())
@@ -620,7 +626,7 @@ pub async fn run_with(
                         Vec::new()
                     }
                     Some(Command::BuddyCallback { buddy_id, file, from }) => {
-                        buddies.relay(buddy_id, file, from)
+                        buddies.relay(buddy_id, file, from, now)
                     }
                     Some(Command::Udp { from, datagram }) => {
                         if datagram.get(1) == Some(&(UdpOpcode::DirectCallbackReq as u8)) {
@@ -641,9 +647,12 @@ pub async fn run_with(
                             // For the firewalled node we serve as its buddy.
                             match ed2k_peer::udp::UdpPacket::parse(&datagram, None) {
                                 Ok(ed2k_peer::udp::UdpPacket::ReaskCallbackUdp { buddy_id, ping }) => {
-                                    buddies.relay_reask(from, buddy_id, &ping)
+                                    buddies.relay_reask(from, buddy_id, &ping, now)
                                 }
-                                _ => Vec::new(),
+                                _ => {
+                                    buddies.reask_malformed();
+                                    Vec::new()
+                                }
                             }
                         } else if datagram.get(1) == Some(&(UdpOpcode::ReaskFilePing as u8)) {
                             match uploader.as_mut() {

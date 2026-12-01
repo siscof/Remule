@@ -521,3 +521,71 @@ fn receiver_keys_add_up() {
         }
     );
 }
+
+/// The Kad buddy rows (`KadBuddyRowValues`): each counter, the refusals,
+/// unused offers and drops summed, times in seconds, bytes as bytes.
+#[test]
+fn kad_buddies_are_counted() {
+    let d = TreeTrack::default().data(Moment {
+        buddy: crate::tests_ec::buddy_status(),
+        ..Default::default()
+    });
+    let t = tree(&d, 0);
+    let plain = None;
+    let time = Some(u64::from(EC_VALUE_TIME));
+    let bytes = Some(u64::from(EC_VALUE_BYTES));
+    for (key, want, ty) in [
+        ("kad_buddies_served", 1, plain),
+        ("kad_buddies_requests_received", 11, plain),
+        ("kad_buddies_offers_sent", 12, plain),
+        ("kad_buddies_requests_refused", 13 + 14, plain),
+        ("kad_buddies_requests_rate_limited", 15, plain),
+        ("kad_buddies_offers_unused", 31 + 32, plain),
+        ("kad_buddies_served_started", 33, plain),
+        ("kad_buddies_served_timed_out", 35, plain),
+        ("kad_buddies_time_served", 40, time),
+        ("kad_buddies_callbacks_relayed", 37, plain),
+        ("kad_buddies_reasks_relayed", 41, plain),
+        ("kad_buddies_relayed_data", 38 + 42, bytes),
+        ("kad_buddies_callbacks_dropped", 39 + 40 + 16, plain),
+        ("kad_buddies_reasks_dropped", 43 + 44 + 45, plain),
+        ("kad_buddies_busiest_minute", 46, bytes),
+        ("kad_buddies_own_searches", 18, plain),
+        ("kad_buddies_own_requests_sent", 19, plain),
+        ("kad_buddies_own_offers_received", 20, plain),
+        ("kad_buddies_own_connect_failures", 48, plain),
+        ("kad_buddies_own_connected", 49, plain),
+        ("kad_buddies_own_timed_out", 51, plain),
+        ("kad_buddies_own_needed", 21, time),
+        ("kad_buddies_own_missing", 22, time),
+        ("kad_buddies_own_callbacks", 53, plain),
+        ("kad_buddies_own_reasks", 54, plain),
+    ] {
+        let v = val(find(&t, key).unwrap());
+        assert_eq!((v.as_int(), typ(v)), (want, ty), "{key}");
+    }
+}
+
+/// A stopped Kad node's buddy counts are added to the running one's; the
+/// peak is the higher.
+#[test]
+fn kad_buddy_counts_add_up() {
+    use ed2k_kad::node::BuddyStats;
+    let mut a = BuddyStats {
+        searches: 1,
+        callback_requests_peak: 5,
+        needed_secs: 10,
+        ..Default::default()
+    };
+    let b = BuddyStats {
+        searches: 2,
+        callback_requests_peak: 3,
+        needed_secs: 20,
+        ..Default::default()
+    };
+    crate::ec::add_kad_buddy(&mut a, &b);
+    assert_eq!(
+        (a.searches, a.callback_requests_peak, a.needed_secs),
+        (3, 5, 30)
+    );
+}

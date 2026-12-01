@@ -95,6 +95,45 @@ pub fn add_receiver_keys(a: &mut KadReceiverKeys, b: &KadReceiverKeys) {
     }
 }
 
+/// Adds `b`'s buddy counts to `a`'s; the peak is the higher one.
+pub fn add_kad_buddy(a: &mut ed2k_kad::node::BuddyStats, b: &ed2k_kad::node::BuddyStats) {
+    a.requests_received += b.requests_received;
+    a.requests_offered += b.requests_offered;
+    a.requests_refused_firewalled += b.requests_refused_firewalled;
+    a.requests_refused_full += b.requests_refused_full;
+    a.requests_rate_limited += b.requests_rate_limited;
+    a.callbacks_rate_limited += b.callbacks_rate_limited;
+    a.callback_requests_peak = a.callback_requests_peak.max(b.callback_requests_peak);
+    a.searches += b.searches;
+    a.requests_sent += b.requests_sent;
+    a.offers_received += b.offers_received;
+    a.needed_secs += b.needed_secs;
+    a.without_buddy_secs += b.without_buddy_secs;
+}
+
+/// What the Kad nodes stopped this session counted: aMule's counts are the
+/// session's, Kad restarted or not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KadCarried {
+    pub receiver_keys: KadReceiverKeys,
+    pub buddy: ed2k_kad::node::BuddyStats,
+}
+
+impl KadCarried {
+    /// Adds a Kad node's counts.
+    pub fn add(&mut self, s: &ed2k_kad::node::Stats) {
+        add_receiver_keys(&mut self.receiver_keys, &s.receiver_keys);
+        add_kad_buddy(&mut self.buddy, &s.buddy);
+    }
+}
+
+/// The Kad buddies: what Kad counted this session, and the links.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BuddyStatus {
+    pub kad: ed2k_kad::node::BuddyStats,
+    pub links: remule_core::buddy::BuddyView,
+}
+
 /// What the client is doing, as the EC replies need it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Status {
@@ -129,6 +168,8 @@ pub struct Status {
     /// this session (`AddKadReceiverKeyObservation`), every Kad node run
     /// this session counted.
     pub kad_receiver_keys: KadReceiverKeys,
+    /// The Kad buddies, the session's counters and the links now.
+    pub buddy: BuddyStatus,
     /// The download queue, in the client's order.
     pub downloads: Vec<Download>,
     /// The peers with an upload slot (`GetUploadingList`).
@@ -708,7 +749,7 @@ pub fn stats_reply(s: &Status, detail: u8) -> Packet {
                 kad.map_or(0, |k| k.nodes).into(),
             ));
         if let Some(k) = kad.filter(|k| k.connected) {
-            // UDP firewalled is not tested yet; the buddy is not kept.
+            // UDP firewalled is sent as 0 yet.
             p = p
                 .with(int(EC_TAG_STATS_KAD_FIREWALLED_UDP, 0))
                 .with(int(
@@ -716,66 +757,130 @@ pub fn stats_reply(s: &Status, detail: u8) -> Packet {
                     u32::from_le_bytes(k.public_ip.octets()).into(),
                 ))
                 .with(int(EC_TAG_STATS_KAD_IN_LAN_MODE, 0))
-                .with(int(EC_TAG_STATS_BUDDY_STATUS, 0))
-                .with(int(EC_TAG_STATS_BUDDY_IP, 0))
-                .with(int(EC_TAG_STATS_BUDDY_PORT, 0))
-                .with(int(EC_TAG_STATS_BUDDY_SERVED, 0))
-                .with(int(EC_TAG_STATS_BUDDY_SERVED_LIMIT, 0));
+                .with(int(EC_TAG_STATS_BUDDY_STATUS, s.buddy.links.status.into()))
+                .with(int(
+                    EC_TAG_STATS_BUDDY_IP,
+                    s.buddy
+                        .links
+                        .buddy
+                        .map_or(0, |(ip, _)| u32::from_le_bytes(ip.octets()).into()),
+                ))
+                .with(int(
+                    EC_TAG_STATS_BUDDY_PORT,
+                    s.buddy.links.buddy.map_or(0, |(_, port)| port.into()),
+                ))
+                .with(int(
+                    EC_TAG_STATS_BUDDY_SERVED,
+                    s.buddy.links.served_now.into(),
+                ))
+                // `CClientList::MaxServedBuddies`
+                .with(int(EC_TAG_STATS_BUDDY_SERVED_LIMIT, 1));
         }
     }
     p.with(connstate_tag(s, detail))
 }
 
-/// `MakeKadBuddyTag`: the buddy counters, serving and own, in aMule's order.
-pub fn kad_buddy_tag() -> Tag {
+/// `MakeKadBuddyTag`: the buddy counters, serving and own, in aMule's
+/// order. What remule does not do reads 0: refusing a node it already
+/// knows (conflict), duplicate offers, releasing an extra buddy, skipping
+/// a node that failed us.
+pub fn kad_buddy_tag(b: &BuddyStatus) -> Tag {
+    let (k, l, v) = (&b.kad, &b.links.stats, &b.links);
     let mut t = Tag::empty(EC_TAG_KAD_BUDDY);
     t.children = [
-        EC_TAG_KAD_BUDDY_PENDING,
-        EC_TAG_KAD_BUDDY_SERVING_REQUESTS,
-        EC_TAG_KAD_BUDDY_SERVING_OFFERED,
-        EC_TAG_KAD_BUDDY_SERVING_REFUSED_FIREWALLED,
-        EC_TAG_KAD_BUDDY_SERVING_REFUSED_FULL,
-        EC_TAG_KAD_BUDDY_SERVING_REFUSED_CONFLICT,
-        EC_TAG_KAD_BUDDY_SERVING_RATE_LIMITED,
-        EC_TAG_KAD_BUDDY_SERVING_OFFERS_EXPIRED,
-        EC_TAG_KAD_BUDDY_SERVING_OFFERS_SUPERSEDED,
-        EC_TAG_KAD_BUDDY_SERVING_OFFERS_DUPLICATE,
-        EC_TAG_KAD_BUDDY_SERVING_STARTED,
-        EC_TAG_KAD_BUDDY_SERVING_RELEASED_EXTRA,
-        EC_TAG_KAD_BUDDY_SERVING_ENDED,
-        EC_TAG_KAD_BUDDY_SERVING_TIMED_OUT,
-        EC_TAG_KAD_BUDDY_SERVING_SECONDS,
-        EC_TAG_KAD_BUDDY_SERVING_CALLBACKS,
-        EC_TAG_KAD_BUDDY_SERVING_CALLBACK_BYTES,
-        EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_NO_BUDDY,
-        EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_MISMATCHED,
-        EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_RATE_LIMITED,
-        EC_TAG_KAD_BUDDY_SERVING_REASKS,
-        EC_TAG_KAD_BUDDY_SERVING_REASK_BYTES,
-        EC_TAG_KAD_BUDDY_SERVING_REASKS_NO_BUDDY,
-        EC_TAG_KAD_BUDDY_SERVING_REASKS_MISMATCHED,
-        EC_TAG_KAD_BUDDY_SERVING_REASKS_MALFORMED,
-        EC_TAG_KAD_BUDDY_SERVING_RELAY_BYTES_PEAK,
-        EC_TAG_KAD_BUDDY_SERVING_CALLBACK_REQUESTS_PEAK,
-        EC_TAG_KAD_BUDDY_OWN_SEARCHES,
-        EC_TAG_KAD_BUDDY_OWN_REQUESTS,
-        EC_TAG_KAD_BUDDY_OWN_REQUESTS_SKIPPED,
-        EC_TAG_KAD_BUDDY_OWN_OFFERS,
-        EC_TAG_KAD_BUDDY_OWN_CONNECT_ATTEMPTS,
-        EC_TAG_KAD_BUDDY_OWN_CONNECT_FAILURES,
-        EC_TAG_KAD_BUDDY_OWN_CONNECTED,
-        EC_TAG_KAD_BUDDY_OWN_ENDED,
-        EC_TAG_KAD_BUDDY_OWN_TIMED_OUT,
-        EC_TAG_KAD_BUDDY_OWN_SECONDS,
-        EC_TAG_KAD_BUDDY_OWN_CALLBACKS,
-        EC_TAG_KAD_BUDDY_OWN_REASKS,
-        EC_TAG_KAD_BUDDY_OWN_NEEDED_SECONDS,
-        EC_TAG_KAD_BUDDY_OWN_MISSING_SECONDS,
+        (EC_TAG_KAD_BUDDY_PENDING, v.pending.into()),
+        (EC_TAG_KAD_BUDDY_SERVING_REQUESTS, k.requests_received),
+        (EC_TAG_KAD_BUDDY_SERVING_OFFERED, k.requests_offered),
+        (
+            EC_TAG_KAD_BUDDY_SERVING_REFUSED_FIREWALLED,
+            k.requests_refused_firewalled,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_SERVING_REFUSED_FULL,
+            k.requests_refused_full,
+        ),
+        (EC_TAG_KAD_BUDDY_SERVING_REFUSED_CONFLICT, 0),
+        (
+            EC_TAG_KAD_BUDDY_SERVING_RATE_LIMITED,
+            k.requests_rate_limited,
+        ),
+        (EC_TAG_KAD_BUDDY_SERVING_OFFERS_EXPIRED, l.offers_expired),
+        (
+            EC_TAG_KAD_BUDDY_SERVING_OFFERS_SUPERSEDED,
+            l.offers_superseded,
+        ),
+        (EC_TAG_KAD_BUDDY_SERVING_OFFERS_DUPLICATE, 0),
+        (EC_TAG_KAD_BUDDY_SERVING_STARTED, l.served_started),
+        (EC_TAG_KAD_BUDDY_SERVING_RELEASED_EXTRA, 0),
+        (EC_TAG_KAD_BUDDY_SERVING_ENDED, l.served_ended),
+        (EC_TAG_KAD_BUDDY_SERVING_TIMED_OUT, l.served_timed_out),
+        (EC_TAG_KAD_BUDDY_SERVING_SECONDS, buddy_served_secs(b)),
+        (EC_TAG_KAD_BUDDY_SERVING_CALLBACKS, l.callbacks),
+        (EC_TAG_KAD_BUDDY_SERVING_CALLBACK_BYTES, l.callback_bytes),
+        (
+            EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_NO_BUDDY,
+            l.callbacks_no_buddy,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_MISMATCHED,
+            l.callbacks_mismatched,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_RATE_LIMITED,
+            k.callbacks_rate_limited,
+        ),
+        (EC_TAG_KAD_BUDDY_SERVING_REASKS, l.reasks),
+        (EC_TAG_KAD_BUDDY_SERVING_REASK_BYTES, l.reask_bytes),
+        (EC_TAG_KAD_BUDDY_SERVING_REASKS_NO_BUDDY, l.reasks_no_buddy),
+        (
+            EC_TAG_KAD_BUDDY_SERVING_REASKS_MISMATCHED,
+            l.reasks_mismatched,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_SERVING_REASKS_MALFORMED,
+            l.reasks_malformed,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_SERVING_RELAY_BYTES_PEAK,
+            l.peak_relay_bytes_per_minute,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_SERVING_CALLBACK_REQUESTS_PEAK,
+            k.callback_requests_peak,
+        ),
+        (EC_TAG_KAD_BUDDY_OWN_SEARCHES, k.searches),
+        (EC_TAG_KAD_BUDDY_OWN_REQUESTS, k.requests_sent),
+        (EC_TAG_KAD_BUDDY_OWN_REQUESTS_SKIPPED, 0),
+        (EC_TAG_KAD_BUDDY_OWN_OFFERS, k.offers_received),
+        (
+            EC_TAG_KAD_BUDDY_OWN_CONNECT_ATTEMPTS,
+            l.own_connect_attempts,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_OWN_CONNECT_FAILURES,
+            l.own_connect_failures,
+        ),
+        (EC_TAG_KAD_BUDDY_OWN_CONNECTED, l.own_connected),
+        (EC_TAG_KAD_BUDDY_OWN_ENDED, l.own_ended),
+        (EC_TAG_KAD_BUDDY_OWN_TIMED_OUT, l.own_timed_out),
+        (
+            EC_TAG_KAD_BUDDY_OWN_SECONDS,
+            (l.own_ended_ms + v.own_linked_ms) / 1000,
+        ),
+        (EC_TAG_KAD_BUDDY_OWN_CALLBACKS, l.own_callbacks_received),
+        (EC_TAG_KAD_BUDDY_OWN_REASKS, l.own_reasks_received),
+        (EC_TAG_KAD_BUDDY_OWN_NEEDED_SECONDS, k.needed_secs),
+        (EC_TAG_KAD_BUDDY_OWN_MISSING_SECONDS, k.without_buddy_secs),
     ]
     .into_iter()
-    .map(|n| Tag::int(n, 0))
+    .map(|(n, v)| Tag::int(n, v))
     .collect();
     t
+}
+
+/// Seconds served as a buddy: the ended links and the one now.
+pub fn buddy_served_secs(b: &BuddyStatus) -> u64 {
+    (b.links.stats.served_ended_ms + b.links.served_linked_ms) / 1000
 }
 
 /// `FormatPackedClientVersion`: `major * 100000 + minor * 1000 + update *
@@ -1269,11 +1374,10 @@ pub async fn answer(
         EC_OP_STAT_REQ => {
             let d = detail(req);
             let mut p = stats_reply(s, d);
-            // `MakeKadBuddyTag`, when asked for: no buddy is kept or
-            // served yet, so every counter is 0.
+            // `MakeKadBuddyTag`, when asked for.
             if d != EC_DETAIL_UPDATE && req.tag(EC_TAG_KAD_BUDDY).is_some() {
                 let at = p.tags.len().saturating_sub(1);
-                p.tags.insert(at, kad_buddy_tag());
+                p.tags.insert(at, kad_buddy_tag(&s.buddy));
             }
             // `AddLoggerTag`: the lines this connection has not seen, after
             // the banned count, at the GUI's levels.

@@ -306,9 +306,9 @@ fn follow(next: Next, c: &ClientConfig, attempting: &mut Option<Attempting>, t: 
 }
 
 /// Before a Kad node stops: what it counted, kept for the session.
-async fn carry_kad_counts(k: &kad::KadNode, carried: &mut crate::ec::KadReceiverKeys) {
+async fn carry_kad_counts(k: &kad::KadNode, carried: &mut crate::ec::KadCarried) {
     if let Some(snap) = k.handle.snapshot().await {
-        crate::ec::add_receiver_keys(carried, &snap.stats.receiver_keys);
+        carried.add(&snap.stats);
     }
 }
 
@@ -338,7 +338,9 @@ struct EcInputs<'a> {
     /// The connected server's ECID.
     server_ecid: u32,
     /// The receiver keys counted by the Kad nodes stopped this session.
-    kad_keys_carried: crate::ec::KadReceiverKeys,
+    kad_carried: crate::ec::KadCarried,
+    /// The buddies' links and counters.
+    buddies: remule_core::buddy::BuddyView,
 }
 
 /// The client as the EC replies tell it.
@@ -372,10 +374,15 @@ fn ec_status(i: EcInputs<'_>) -> Status {
     });
     let ed2k_since = i.server.and_then(|(_, s)| s).map(|(_, t)| t);
     // The session's: the stopped nodes' and this one's.
-    let mut kad_receiver_keys = i.kad_keys_carried;
+    let mut carried = i.kad_carried;
     if let Some((Some(snap), ..)) = &i.kad {
-        crate::ec::add_receiver_keys(&mut kad_receiver_keys, &snap.stats.receiver_keys);
+        carried.add(&snap.stats);
     }
+    let kad_receiver_keys = carried.receiver_keys;
+    let buddy = crate::ec::BuddyStatus {
+        kad: carried.buddy,
+        links: i.buddies,
+    };
     let kad = i.kad.map(|(snap, id, since)| match snap {
         Some(snap) => KadStatus {
             connected: snap.connected,
@@ -423,6 +430,7 @@ fn ec_status(i: EcInputs<'_>) -> Status {
         upload_queue: 0,
         banned: 0,
         kad_receiver_keys,
+        buddy,
         downloads,
         // Set by the caller, once the downloads have their ECIDs.
         uploads: Vec::new(),
@@ -918,7 +926,7 @@ pub async fn run(
 
     // What the Kad nodes stopped so far counted (aMule's counts are the
     // session's, Kad restarts or not).
-    let mut kad_keys_carried = crate::ec::KadReceiverKeys::default();
+    let mut kad_carried = crate::ec::KadCarried::default();
     let mut kad_node = match &c.kad {
         Some(k) => Some(
             start_kad(
@@ -1124,7 +1132,7 @@ pub async fn run(
                     Some(Ok(body)) => {
                         let t = start.elapsed();
                         if let Some(k) = kad_node.take() {
-                            carry_kad_counts(&k, &mut kad_keys_carried).await;
+                            carry_kad_counts(&k, &mut kad_carried).await;
                             if let Err(e) = k.save().await {
                                 warn!("Kad: {e}");
                             }
@@ -1545,7 +1553,7 @@ pub async fn run(
                                 Effect::Follow(next) => follow(next, &c, &mut attempting, t),
                                 Effect::StopKad => {
                                     if let Some(k) = kad_node.take() {
-                                        carry_kad_counts(&k, &mut kad_keys_carried).await;
+                                        carry_kad_counts(&k, &mut kad_carried).await;
                                         if let Err(e) = k.save().await {
                                             warn!("Kad: {e}");
                                         }
@@ -1691,6 +1699,7 @@ pub async fn run(
                             servers_filtered: c.ip_filter.as_ref().map_or(0, |f| f.filtered_servers()),
                             servers_deleted: server_list.deleted(),
                             kad_receiver_keys: view.kad_receiver_keys,
+                            buddy: view.buddy.clone(),
                             servers: server_list.entries().to_vec(),
                             shared_count,
                             shared_size,
@@ -1771,7 +1780,14 @@ pub async fn run(
                                 },
                                 shared: shares.as_ref().map_or(0, |s| s.lock().unwrap_or_else(|e| e.into_inner()).shared_count()),
                                 now,
-                                kad_keys_carried,
+                                kad_carried,
+                                buddies: {
+                                    let (tx, rx) = oneshot::channel();
+                                    match cmd.send(Command::Buddies(tx)) {
+                                        Ok(()) => rx.await.unwrap_or_default(),
+                                        Err(_) => Default::default(),
+                                    }
+                                },
                             });
                             // The clients: the upload slots, the peers
                             // waiting for one and the sources' peers, each file by its ECID (a

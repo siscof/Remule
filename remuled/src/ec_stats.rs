@@ -7,7 +7,7 @@
 //! with its ID and key, its values (typed so the client can format them),
 //! and its visible children. The nodes, their order, IDs, keys and value
 //! types are aMule's; what remuled does not count yet (overheads, banned
-//! clients, Kad buddies) reads as zero, as on an aMule that has seen none.
+//! clients) reads as zero, as on an aMule that has seen none.
 
 use remule_ec::codes::*;
 use remule_ec::{Packet, Tag};
@@ -67,6 +67,8 @@ pub struct TreeData {
     pub servers_filtered: u64,
     /// The Kad requests with and without our receiver key, by handler.
     pub kad_receiver_keys: crate::ec::KadReceiverKeys,
+    /// The Kad buddies.
+    pub buddy: crate::ec::BuddyStatus,
     pub users_on_working: u64,
     pub files_on_working: u64,
     pub total_users: u64,
@@ -799,10 +801,41 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
         Vec::new(),
     );
     let mut own = ids.node("Our Own Buddy", Some("kad_buddies_own"), Vec::new());
-    // `kadBuddyRows`: none of this is kept yet; zero, in its display mode.
+    // `kadBuddyRows`, each in its display mode, with `KadBuddyRowValues`.
     const PLAIN: u8 = 0;
     const TIME: u8 = 1;
     const BYTES: u8 = 2;
+    let (k, l) = (&d.buddy.kad, &d.buddy.links.stats);
+    let values: [u64; 25] = [
+        d.buddy.links.served_now.into(),
+        k.requests_received,
+        k.requests_offered,
+        // Refused firewalled, full or in conflict (remule refuses no node
+        // for being known already).
+        k.requests_refused_firewalled + k.requests_refused_full,
+        k.requests_rate_limited,
+        // Expired, superseded or duplicate (none are duplicates here).
+        l.offers_expired + l.offers_superseded,
+        l.served_started,
+        l.served_timed_out,
+        crate::ec::buddy_served_secs(&d.buddy),
+        l.callbacks,
+        l.reasks,
+        l.callback_bytes + l.reask_bytes,
+        l.callbacks_no_buddy + l.callbacks_mismatched + k.callbacks_rate_limited,
+        l.reasks_no_buddy + l.reasks_mismatched + l.reasks_malformed,
+        l.peak_relay_bytes_per_minute,
+        k.searches,
+        k.requests_sent,
+        k.offers_received,
+        l.own_connect_failures,
+        l.own_connected,
+        l.own_timed_out,
+        k.needed_secs,
+        k.without_buddy_secs,
+        l.own_callbacks_received,
+        l.own_reasks_received,
+    ];
     let rows: [(bool, &str, &str, u8); 25] = [
         (true, "kad_buddies_served", "Served Now: %llu", PLAIN),
         (
@@ -940,11 +973,11 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
             PLAIN,
         ),
     ];
-    for (is_serving, key, label, mode) in rows {
+    for ((is_serving, key, label, mode), n) in rows.into_iter().zip(values) {
         let v = match mode {
-            TIME => typed(0, EC_VALUE_TIME),
-            BYTES => typed(0, EC_VALUE_BYTES),
-            _ => value(0),
+            TIME => typed(n, EC_VALUE_TIME),
+            BYTES => typed(n, EC_VALUE_BYTES),
+            _ => value(n),
         };
         let n = ids.node(label, Some(key), vec![v]);
         if is_serving {
@@ -1051,6 +1084,7 @@ impl TreeTrack {
             servers_deleted: now.servers_deleted,
             servers_filtered: now.servers_filtered,
             kad_receiver_keys: now.kad_receiver_keys,
+            buddy: now.buddy,
             servers_total: now.servers.len() as u64,
             servers_failed: now.servers.iter().filter(|s| s.failed > 0).count() as u64,
             users_on_working: now
@@ -1118,6 +1152,8 @@ pub struct Moment {
     pub servers_deleted: u64,
     /// The Kad requests with and without our receiver key, by handler.
     pub kad_receiver_keys: crate::ec::KadReceiverKeys,
+    /// The Kad buddies.
+    pub buddy: crate::ec::BuddyStatus,
     pub servers: Vec<ed2k_formats::server_met::ServerInfo>,
     pub shared_count: u64,
     pub shared_size: u64,

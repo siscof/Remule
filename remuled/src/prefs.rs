@@ -1521,6 +1521,12 @@ impl PrefStore {
         (self.int(EC_TAG_CONN_MAX_UL), self.int(EC_TAG_CONN_MAX_DL))
     }
 
+    /// `/eMule/SharedFileReverifyDays` (0: off).
+    pub fn reverify_days(&self) -> u32 {
+        self.int(EC_TAG_FILES_SHARED_REVERIFY_DAYS)
+            .min(u32::MAX.into()) as u32
+    }
+
     /// `/eMule/UploadCapacity` and `DownloadCapacity`, kB/s, for the graphs.
     pub fn capacities(&self) -> (u64, u64) {
         (self.int(EC_TAG_CONN_UL_CAP), self.int(EC_TAG_CONN_DL_CAP))

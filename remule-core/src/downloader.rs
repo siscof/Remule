@@ -81,6 +81,8 @@ pub enum Command {
         up_kbps: u32,
         down_kbps: u32,
     },
+    /// `SharedFileReverifyDays` changed (0: off).
+    SetReverifyDays(u32),
     /// Pause, stop, resume or cancel a download; the reply is false when
     /// it is not in the queue (or could not be deleted).
     File {
@@ -635,6 +637,12 @@ pub async fn run_with(
                         config.bandwidth.set_limits(up_kbps, down_kbps);
                         if let Some(up) = uploader.as_mut() {
                             up.queue_mut().set_max_upload(up_kbps);
+                        }
+                        Vec::new()
+                    }
+                    Some(Command::SetReverifyDays(days)) => {
+                        if let Some(up) = uploader.as_mut() {
+                            up.set_reverify_days(days);
                         }
                         Vec::new()
                     }

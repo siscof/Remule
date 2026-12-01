@@ -486,3 +486,36 @@ async fn changed_limits_reach_the_client() {
     ec::answer(&set(50), &s, false, &tx, &mut cv).await;
     assert!(rx.try_recv().is_err());
 }
+
+/// A changed `SharedFileReverifyDays` reaches the client at once
+/// (`Control::ReverifyDays`), once per change.
+#[tokio::test]
+async fn changed_reverify_days_reach_the_client() {
+    use crate::ec::{self, Control};
+    let d = TempDir::new("reverify-live");
+    let prefs = std::sync::Mutex::new(store(&d.0, ""));
+    let history = std::sync::Mutex::new(crate::graphs::History::new());
+    let mut cv = ec::ConnView {
+        log: crate::applog::global().cursor(),
+        partial: false,
+        search: Default::default(),
+        update: Default::default(),
+        prefs: &prefs,
+        history: &history,
+        version: "remuled test",
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let s = ec::Status::default();
+    let set = |days: u64| {
+        Packet::new(EC_OP_SET_PREFERENCES).with(
+            Tag::empty(EC_TAG_PREFS_FILES).with(Tag::int(EC_TAG_FILES_SHARED_REVERIFY_DAYS, days)),
+        )
+    };
+    ec::answer(&set(7), &s, false, &tx, &mut cv).await;
+    match rx.try_recv() {
+        Ok(Control::ReverifyDays(7)) => {}
+        other => panic!("{other:?}"),
+    }
+    ec::answer(&set(7), &s, false, &tx, &mut cv).await;
+    assert!(rx.try_recv().is_err());
+}

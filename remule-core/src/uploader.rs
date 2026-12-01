@@ -202,6 +202,12 @@ impl Uploader {
         Some(Action::Report(Report::VerifyDue(file)))
     }
 
+    /// `SharedFileReverifyDays` changed (0: off): the files' schedules
+    /// stay, as aMule's do.
+    pub fn set_reverify_days(&mut self, days: u32) {
+        self.reverify_days = days;
+    }
+
     /// `UpdateClientMeta(true)`: what a peer's hello tells, into its
     /// credits' metadata (its history), a session counted.
     fn record_meta(&mut self, hello: &Hello, ip: IpAddr) {

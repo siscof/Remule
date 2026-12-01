@@ -1774,6 +1774,9 @@ pub async fn run(
                         info!("[{:>5}s] speed limits now {up_kbps} kB/s up, {down_kbps} kB/s down (0: none)", start.elapsed().as_secs());
                         let _ = cmd.send(Command::SetLimits { up_kbps, down_kbps });
                     }
+                    Some(Control::ReverifyDays(days)) => {
+                        let _ = cmd.send(Command::SetReverifyDays(days));
+                    }
                     Some(Control::IpFilterReload) => {
                         if let Some(f) = c.ip_filter.clone() {
                             let dir = c.config.clone();

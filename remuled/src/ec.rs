@@ -369,6 +369,9 @@ pub struct Client {
     pub no_view_shared: bool,
     /// `GetClientOSInfo`: its OS, as it told it.
     pub os_info: String,
+    /// `GetModCapabilities().KnownBits()`: its `CT_MOD_MISCOPTIONS`, the
+    /// five known bits.
+    pub mod_capabilities: u32,
     /// `GetUpPartStatus`: what it has of the file it asks us for, a flag
     /// per part, when it said; and the complete sources of it it knows of
     /// (`GetUpCompleteSourcesCount`).
@@ -491,8 +494,8 @@ fn bit_buffer(bits: &[bool]) -> Vec<u8> {
     v
 }
 
-/// `CEC_UpDownClient_Tag`. What remule does not keep (its country, the
-/// mod capabilities) goes as zeros and blanks.
+/// `CEC_UpDownClient_Tag`. What remule does not keep (its country) is
+/// left out.
 pub fn client_tag(u: &Client, detail: u8) -> Tag {
     let ip = |a: std::net::Ipv4Addr| u64::from(u32::from_le_bytes(a.octets()));
     let int = |name: u16, v: u64| Tag::int(name, v);
@@ -550,7 +553,10 @@ pub fn client_tag(u: &Client, detail: u8) -> Tag {
     add(int(EC_TAG_CLIENT_OBFUSCATION_STATUS, u.obfuscation.into()));
     add(int(EC_TAG_CLIENT_KAD_PORT, u.kad_port.into()));
     add(int(EC_TAG_CLIENT_FRIEND_SLOT, u.friend_slot.into()));
-    add(int(EC_TAG_CLIENT_MOD_CAPABILITIES, 0));
+    add(int(
+        EC_TAG_CLIENT_MOD_CAPABILITIES,
+        u.mod_capabilities.into(),
+    ));
     if detail == EC_DETAIL_UPDATE {
         return t;
     }

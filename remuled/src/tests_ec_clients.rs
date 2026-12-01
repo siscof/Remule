@@ -415,3 +415,18 @@ fn a_client_tells_what_it_has_of_our_file() {
         "not said: not sent"
     );
 }
+
+/// `GetModCapabilities().KnownBits()`: its `CT_MOD_MISCOPTIONS`, the
+/// reserved bits dropped.
+#[test]
+fn a_client_tells_its_mod_capabilities() {
+    use remule_ec::codes::*;
+    let mut ids = ClientIds::default();
+    let mut s = slot(1, 0);
+    s.hello.as_mut().unwrap().mod_misc_options = Some(0xFFFF_FF25);
+    let v = view(&mut ids, vec![s, slot(2, 0)], Vec::new());
+    assert_eq!(v.uploads[0].mod_capabilities, 0x05);
+    let t = crate::ec::client_tag(&v.uploads[0], EC_DETAIL_FULL);
+    assert_eq!(t.child_int(EC_TAG_CLIENT_MOD_CAPABILITIES), 0x05);
+    assert_eq!(v.uploads[1].mod_capabilities, 0);
+}

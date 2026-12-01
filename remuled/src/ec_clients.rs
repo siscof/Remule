@@ -101,6 +101,8 @@ fn fill_hello(c: &mut Client, hello: &Hello) {
     c.kad_port = hello.kad_port;
     c.server = hello.server;
     c.ext_protocol = hello.emule_version.is_some();
+    // `CPeerCapabilities::SetFromWire`: the reserved bits dropped.
+    c.mod_capabilities = hello.mod_misc_options.unwrap_or(0) & 0x1F;
     // `m_fNoViewSharedFiles`: assumed until its misc options tell.
     c.no_view_shared = hello.misc1.is_none_or(|m| m.no_view_shared_files);
 }

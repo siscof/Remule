@@ -1355,3 +1355,22 @@ fn results_tell_their_media() {
         .tag(EC_DETAIL_UPDATE, 0)
         .has(EC_TAG_KNOWNFILE_MEDIA_CODEC));
 }
+
+/// `StopSearch`: a stopped search gives up the Kad lookup that fed it,
+/// for Kad to stop; an eD2k-only one has none.
+#[test]
+fn a_stopped_search_gives_up_its_kad_lookup() {
+    let mut list = SearchList::default();
+    let plan = list
+        .plan(Kind::Kad, &SearchParams::new("film"), KAD)
+        .unwrap();
+    list.begin(&plan, Some(7), Instant::now());
+    assert_eq!(list.stop(), Some(7));
+    assert_eq!(list.stop(), None, "once");
+    // Its results no longer count.
+    list.kad_result(7, keyword(5, "film.avi", 4));
+    assert!(list.results().is_empty());
+    let mut list = SearchList::default();
+    local(&mut list, Instant::now());
+    assert_eq!(list.stop(), None);
+}

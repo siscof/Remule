@@ -548,6 +548,18 @@ impl Kad {
         out
     }
 
+    /// `CSearchManager::StopSearch`: the lookup `id` ends now; what it
+    /// would still have found is not asked for. `false` when none runs.
+    pub fn stop_search(&mut self, id: u32) -> bool {
+        match self.searches.remove(&id) {
+            Some(s) => {
+                self.by_target.remove(&s.target);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Start a `NODEFWCHECKUDP` lookup (`FindNodeFWCheckUDP`).
     fn start_udp_check_lookup(&mut self, now: u64, out: &mut Output) {
         let ids: Vec<u32> = self

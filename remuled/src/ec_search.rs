@@ -722,20 +722,24 @@ impl SearchList {
         }
     }
 
-    /// `StopSearch()`: no more results, the results kept.
-    pub fn stop(&mut self) {
+    /// `StopSearch()`: no more results, the results kept. The Kad lookup
+    /// that fed it, if one ran, for Kad to stop
+    /// (`CSearchManager::StopSearch`).
+    pub fn stop(&mut self) -> Option<u32> {
         match self.kind {
             Kind::Global | Kind::All | Kind::Local => {
                 self.finish_ed2k();
-                if self.kind == Kind::All {
-                    self.kad_id = None;
-                }
                 self.current = false;
+                if self.kind == Kind::All {
+                    self.kad_id.take()
+                } else {
+                    None
+                }
             }
             Kind::Kad => {
-                self.kad_id = None;
                 self.kad_finished = true;
                 self.current = false;
+                self.kad_id.take()
             }
         }
     }
@@ -1430,14 +1434,21 @@ impl Searches {
             }
             EC_OP_SEARCH_STOP => {
                 let id = self.asked(req, ctx);
+                let mut kad = None;
                 if req.tag(EC_TAG_SEARCH_CLOSE).is_some() {
                     // A tab closed: stopped, its results freed.
+                    if let Some(s) = self.by_id.iter_mut().find(|s| s.id == id) {
+                        kad = s.list.stop();
+                    }
                     self.by_id.retain(|s| s.id != id);
                     if self.current == id {
                         self.current = 0;
                     }
                 } else if let Some(s) = self.touch(id) {
-                    s.list.stop();
+                    kad = s.list.stop();
+                }
+                if let (Some(k), Some(handle)) = (kad, net.kad) {
+                    handle.stop_search(k).await;
                 }
                 (Packet::new(EC_OP_MISC_DATA), None)
             }
@@ -1485,7 +1496,9 @@ pub async fn serve(
     let p = match req.opcode {
         EC_OP_SEARCH_START => start(req, &mut searches.legacy, &mut searches.by_id, &net).await,
         EC_OP_SEARCH_STOP => {
-            searches.legacy.stop();
+            if let (Some(k), Some(handle)) = (searches.legacy.stop(), net.kad) {
+                handle.stop_search(k).await;
+            }
             Packet::new(EC_OP_MISC_DATA)
         }
         EC_OP_SEARCH_RESULTS => searches.legacy.results_reply(req, status),

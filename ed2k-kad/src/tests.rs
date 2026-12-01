@@ -1028,7 +1028,8 @@ fn the_tcp_firewall_check() {
     // An hour later: a recheck. Open until it has its answers, and firewalled
     // a grace period after them when nobody got through.
     net.now += crate::firewall::RECHECK_INTERVAL;
-    assert!(net.nodes[0].tick(net.now).events.is_empty());
+    // (Nothing heard for that hour: the connection is lost meanwhile.)
+    assert_eq!(net.nodes[0].tick(net.now).events, [Event::LostConnection]);
     for i in 1..=KADEMLIAFIREWALLCHECKS as usize {
         assert_eq!(hello_to_0(&mut net, i).len(), 1);
         assert!(!net.nodes[0].is_firewalled(net.now));
@@ -1949,4 +1950,29 @@ fn kad_1_firewall_checks_are_answered() {
         .events
         .iter()
         .any(|e| matches!(e, Event::FirewallCheck { .. })));
+}
+
+/// `HasLostConnection`: nothing heard for `DISCONNECT_DELAY` after having
+/// had contact is told once; new contact makes it tellable again.
+#[test]
+fn a_lost_connection_is_told_once() {
+    use crate::node::DISCONNECT_DELAY;
+    let mut rng = StdRng::seed_from_u64(19);
+    let ids = [UInt128::new(rng.gen()), UInt128::new(rng.gen())];
+    let mut net = Net::new(&ids, &mut rng);
+    let b = net.addrs[1];
+    let lost = |out: &crate::node::Output| out.events.contains(&Event::LostConnection);
+    // Never connected: nothing to lose.
+    let t0 = net.now;
+    assert!(!lost(&net.nodes[0].tick(t0 + DISCONNECT_DELAY + 1)));
+    net.nodes[0].handle(b, &KadPacket::Ping.to_datagram(), t0);
+    assert!(net.nodes[0].is_connected(t0));
+    assert!(!lost(&net.nodes[0].tick(t0 + DISCONNECT_DELAY - 1)));
+    assert!(lost(&net.nodes[0].tick(t0 + DISCONNECT_DELAY)));
+    assert!(!net.nodes[0].is_connected(t0 + DISCONNECT_DELAY));
+    assert!(!lost(&net.nodes[0].tick(t0 + DISCONNECT_DELAY + 60)));
+    // Contact again, then lost again.
+    let t1 = t0 + DISCONNECT_DELAY + 120;
+    net.nodes[0].handle(b, &KadPacket::Ping.to_datagram(), t1);
+    assert!(lost(&net.nodes[0].tick(t1 + DISCONNECT_DELAY)));
 }

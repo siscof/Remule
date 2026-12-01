@@ -91,6 +91,10 @@ pub struct Datagram {
 pub enum Event {
     /// The first packet from the network.
     Connected,
+    /// Nothing from the network for [`DISCONNECT_DELAY`] after having had
+    /// contact (`HasLostConnection`): aMule stops Kad then, and starts it
+    /// again when it reconnects by itself. Told once.
+    LostConnection,
     Found {
         search: u32,
         found: Found,
@@ -347,6 +351,8 @@ pub struct Kad {
     next_search: u32,
     tracked: Vec<(u32, u8, u64)>,
     last_contact: u64,
+    /// [`Event::LostConnection`] was told since the last contact.
+    lost_told: bool,
     next_self_lookup: u64,
     big_timer: u64,
     next_consolidate: u64,
@@ -411,6 +417,7 @@ impl Kad {
             next_search: 1,
             tracked: Vec::new(),
             last_contact: 0,
+            lost_told: false,
             next_self_lookup: now + 3 * 60,
             big_timer: now,
             next_consolidate: now + 45 * 60,
@@ -1164,6 +1171,10 @@ impl Kad {
     pub fn tick(&mut self, now: u64) -> Output {
         let mut out = Output::default();
         self.account_buddy_time(now);
+        if self.last_contact != 0 && !self.is_connected(now) && !self.lost_told {
+            self.lost_told = true;
+            out.events.push(Event::LostConnection);
+        }
         self.tracked
             .retain(|&(_, _, t)| now.saturating_sub(t) < TRACK_TIME);
 
@@ -1372,6 +1383,7 @@ impl Kad {
             }
         }
         self.last_contact = now;
+        self.lost_told = false;
         // `AddKadReceiverKeyObservation`, as each of these handlers starts
         // (the Kad 1 firewall check too, which we do not answer).
         if let Some(h) = ReceiverKeyHandler::of(&packet) {

@@ -688,6 +688,28 @@ impl Uploader {
             self.rate = (self.window.1 as f64 / secs) as u64;
             self.window = (now, 0);
         }
+        // `UpdateAutoUpPriority`: each file on automatic priority follows
+        // its clients.
+        {
+            let counts = self.queue.queued_counts();
+            let mut shares = self.shares.lock().unwrap_or_else(|e| e.into_inner());
+            let changed: Vec<(Md4Hash, u32)> = shares
+                .files()
+                .into_iter()
+                .filter(|(f, _)| f.auto_priority)
+                .filter_map(|(f, _)| {
+                    let p = crate::upload_queue::auto_up_priority(
+                        counts.get(&f.hash).copied().unwrap_or(0),
+                    );
+                    (p != f.up_priority).then_some((f.hash, p))
+                })
+                .collect();
+            for (hash, p) in changed {
+                if let Some(f) = shares.get_mut(&hash) {
+                    f.up_priority = p;
+                }
+            }
+        }
         // Who last asked long ago starts over (aMule forgets the client).
         self.aggressive.retain(|_, a| {
             a.last_request()

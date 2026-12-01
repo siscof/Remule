@@ -959,3 +959,33 @@ fn aich_requests_count_as_aggressive() {
     assert!(!answered(&a), "{a:?}");
     assert!(bans.is_banned(ip, t + Duration::from_secs(4)));
 }
+
+/// `UpdateAutoUpPriority`: high with at most one client for the file,
+/// normal up to 20, low beyond; a shared file on automatic priority
+/// follows its clients.
+#[test]
+fn automatic_upload_priority_follows_the_clients() {
+    use crate::upload_queue::auto_up_priority;
+    use ed2k_formats::known_met::priority;
+    assert_eq!(auto_up_priority(0), priority::HIGH);
+    assert_eq!(auto_up_priority(1), priority::HIGH);
+    assert_eq!(auto_up_priority(2), priority::NORMAL);
+    assert_eq!(auto_up_priority(20), priority::NORMAL);
+    assert_eq!(auto_up_priority(21), priority::LOW);
+
+    let dir = TempDir::new("upload-auto-priority");
+    let (mut up, mut d, _, now) = callback_setup(&dir);
+    queue_then_go_idle(&mut up, &mut d, now);
+    let file = d.pf.hash();
+    // One client for it (waiting): high, whatever it was.
+    assert_eq!(up.queue().queued_for(&file), 1);
+    {
+        let mut s = up.shares().lock().unwrap();
+        let f = s.get_mut(&file).unwrap();
+        assert!(f.auto_priority);
+        f.up_priority = priority::LOW;
+    }
+    up.tick(now + Duration::from_secs(50), &mut || 99);
+    let s = up.shares().lock().unwrap();
+    assert_eq!(s.get(&file).unwrap().0.up_priority, priority::HIGH);
+}

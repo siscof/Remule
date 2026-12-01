@@ -678,6 +678,23 @@ fn connect_any(ctx: &mut Ctx<'_>, out: &mut Vec<Effect>) {
     out.push(Effect::Follow(next));
 }
 
+/// `CServerList::GetAvgFile`: the files each user shares, by the servers
+/// that tell their users and files and take over 1000 files from a client
+/// (50 more, for those that take fewer); 0 below 500,000 users in all.
+pub fn avg_file(servers: &[ServerInfo]) -> u32 {
+    let (users, files) = servers
+        .iter()
+        .filter(|s| s.users != 0 && s.files != 0 && s.soft_files > 1000)
+        .fold((0u32, 0u32), |(u, f), s| {
+            (u.wrapping_add(s.users), f.wrapping_add(s.files))
+        });
+    if users > 500_000 {
+        files / users + 50
+    } else {
+        0
+    }
+}
+
 /// `CServerList::FilterServers`, once the IP filter changed: the listed
 /// servers it now blocks are removed (`RemoveServer`, counted filtered and
 /// deleted; one known by its host name is spared). When the one we are

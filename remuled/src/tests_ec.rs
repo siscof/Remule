@@ -182,6 +182,7 @@ fn busy() -> Status {
             id: UInt128::new(0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10),
             public_ip: Ipv4Addr::new(5, 6, 7, 8),
             users: 123_456,
+            files: 13_333_248,
             nodes: 147,
             since: Some(1_700_000_010),
         }),
@@ -292,6 +293,7 @@ fn statistics_follow_the_detail_level() {
     assert_eq!(get(&cmd, EC_TAG_STATS_ED2K_USERS), Some(1000));
     assert_eq!(get(&cmd, EC_TAG_STATS_KAD_USERS), Some(123_456));
     assert_eq!(get(&cmd, EC_TAG_STATS_KAD_NODES), Some(147));
+    assert_eq!(get(&cmd, EC_TAG_STATS_KAD_FILES), Some(13_333_248));
     assert_eq!(
         get(&cmd, EC_TAG_STATS_KAD_IP_ADDRESS),
         Some(u32::from_le_bytes([5, 6, 7, 8]).into())
@@ -1389,4 +1391,37 @@ fn overhead_rates_and_kad_overhead() {
     let p = ec::stats_reply(&s, EC_DETAIL_FULL);
     assert_eq!(p.tag(EC_TAG_STATS_UP_OVERHEAD).unwrap().as_int(), 120);
     assert_eq!(p.tag(EC_TAG_STATS_DOWN_OVERHEAD).unwrap().as_int(), 45);
+}
+
+/// `SetKademliaFiles`: users times the files each shares, by the servers'
+/// average (`GetAvgFile`, once they count over 500,000 users) or the
+/// keywords Kad indexes, the larger, and at least 108.
+#[test]
+fn kad_files_are_estimated_as_amule_estimates_them() {
+    use ed2k_formats::server_met::ServerInfo;
+    let server = |users, files, soft_files| ServerInfo {
+        users,
+        files,
+        soft_files,
+        ..Default::default()
+    };
+    // Too few users: no server average; nor from servers without a
+    // file limit over 1000.
+    assert_eq!(
+        crate::ec_servers::avg_file(&[server(400_000, 9_000_000, 2000)]),
+        0
+    );
+    assert_eq!(
+        crate::ec_servers::avg_file(&[server(600_000, 9_000_000, 500)]),
+        0
+    );
+    let busy = [
+        server(300_000, 30_000_000, 5000),
+        server(300_000, 30_000_000, 5000),
+    ];
+    assert_eq!(crate::ec_servers::avg_file(&busy), 100 + 50);
+    // The larger of the two, at least 108.
+    assert_eq!(ec::kad_files(0, 0, 1000), 108_000);
+    assert_eq!(ec::kad_files(150, 120, 1000), 150_000);
+    assert_eq!(ec::kad_files(0, 400, 1000), 400_000);
 }

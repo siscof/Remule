@@ -66,6 +66,8 @@ pub struct KadStatus {
     pub public_ip: Ipv4Addr,
     /// Estimated users on the network.
     pub users: u32,
+    /// Estimated files on the network ([`kad_files`]).
+    pub files: u32,
     /// Contacts in the routing table.
     pub nodes: u32,
     /// Unix time it connected.
@@ -81,10 +83,22 @@ impl Default for KadStatus {
             id: UInt128::ZERO,
             public_ip: Ipv4Addr::UNSPECIFIED,
             users: 0,
+            files: 0,
             nodes: 0,
             since: None,
         }
     }
+}
+
+/// `CPrefs::SetKademliaFiles`: there is no knowing how many files Kad
+/// has, so the users times the files each shares: the servers' average
+/// (`server_avg`, [`crate::ec_servers::avg_file`]) or the keywords we
+/// index, the larger, and at least 108.
+pub fn kad_files(server_avg: u32, keyword_keys: usize, users: u32) -> u32 {
+    let avg = server_avg
+        .max(keyword_keys.min(u32::MAX as usize) as u32)
+        .max(108);
+    avg.wrapping_mul(users)
 }
 
 /// Valid and missing receiver keys, by `ed2k_kad::node::ReceiverKeyHandler`.
@@ -797,7 +811,10 @@ pub fn stats_reply(s: &Status, detail: u8) -> Packet {
                 kad.map_or(0, |k| k.users).into(),
             ))
             .with(int(EC_TAG_STATS_ED2K_FILES, ed2k_files.into()))
-            .with(int(EC_TAG_STATS_KAD_FILES, 0))
+            .with(int(
+                EC_TAG_STATS_KAD_FILES,
+                kad.map_or(0, |k| k.files).into(),
+            ))
             .with(int(
                 EC_TAG_STATS_KAD_NODES,
                 kad.map_or(0, |k| k.nodes).into(),

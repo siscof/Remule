@@ -304,6 +304,12 @@ pub struct Download {
     pub lost_to_corruption: u64,
     /// Bytes compressed blocks saved (`GetGainDueToCompression`).
     pub gained_by_compression: u64,
+    /// When data last came in (`GetLastChangeDatetime`), the seconds spent
+    /// downloading (`GetDlActiveTime`), and the parts some source has
+    /// (`GetAvailablePartCount`).
+    pub last_received: u32,
+    pub dl_active_time: u32,
+    pub available_parts: u16,
     /// The missing ranges, inclusive (the gap bar).
     pub gaps: Vec<(u64, u64)>,
     /// The blocks being downloaded, inclusive.
@@ -681,6 +687,9 @@ impl DownloadIds {
                     last_seen_complete: f.last_seen_complete,
                     lost_to_corruption: f.lost_to_corruption,
                     gained_by_compression: f.gained_by_compression,
+                    last_received: f.last_changed,
+                    dl_active_time: f.dl_active_time,
+                    available_parts: f.part_frequency.iter().filter(|&&n| n > 0).count() as u16,
                     gaps: f.gaps.clone(),
                     requested: f.requested.clone(),
                     part_frequency: f.part_frequency.clone(),
@@ -1203,6 +1212,11 @@ pub fn partfile_tag(d: &Download, detail: u8) -> Tag {
         add(int(EC_TAG_PARTFILE_SIZE_XFER, d.transferred));
         add(int(EC_TAG_PARTFILE_SIZE_DONE, d.completed));
         add(int(EC_TAG_PARTFILE_SPEED, d.speed));
+        // `GetKBpsDown`, KiB/s: the last second's here.
+        add(Tag::double(
+            EC_TAG_PARTFILE_SPEED_SMOOTHED,
+            d.speed as f64 / 1024.0,
+        ));
     }
     add(int(EC_TAG_PARTFILE_PRIO, d.priority.into()));
     add(int(EC_TAG_PARTFILE_CAT, d.category.into()));
@@ -1210,6 +1224,17 @@ pub fn partfile_tag(d: &Download, detail: u8) -> Tag {
         EC_TAG_PARTFILE_LAST_SEEN_COMP,
         d.last_seen_complete.into(),
     ));
+    add(int(EC_TAG_PARTFILE_LAST_RECV, d.last_received.into()));
+    add(int(
+        EC_TAG_PARTFILE_DOWNLOAD_ACTIVE,
+        d.dl_active_time.into(),
+    ));
+    add(int(
+        EC_TAG_PARTFILE_AVAILABLE_PARTS,
+        d.available_parts.into(),
+    ));
+    // Hashing is done when a download completes, not shown as it goes.
+    add(int(EC_TAG_PARTFILE_HASHED_PART_COUNT, 0));
     add(int(EC_TAG_PARTFILE_LOST_CORRUPTION, d.lost_to_corruption));
     add(int(
         EC_TAG_PARTFILE_GAINED_COMPRESSION,

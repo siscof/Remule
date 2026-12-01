@@ -778,3 +778,17 @@ mod aich_recovery {
         assert!(view.wants_sources());
     }
 }
+
+/// `m_lastDateChanged`: when data last came in; a new download has none.
+#[test]
+fn a_download_remembers_when_data_last_came() {
+    let dir = TempDir::new("pf-last-changed");
+    let (mut pf, d, _) = new_multi(&dir);
+    assert_eq!(pf.last_changed(), 0);
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as u32;
+    download(&mut pf, &d, &PartStatus::Complete, None);
+    assert!(pf.last_changed() >= before);
+}

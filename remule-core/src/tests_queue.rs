@@ -1649,3 +1649,33 @@ fn the_next_requested_part() {
     assert_eq!(next_requested_part(&[3, 3], 3), 3);
     assert_eq!(next_requested_part(&[1, 3], 3), 1);
 }
+
+/// `SetActive` / `GetDlActiveTime`: while connected, a download counts the
+/// time it is neither paused nor stopped, in whole seconds; not connected,
+/// nothing.
+#[test]
+fn downloads_count_their_active_time() {
+    let dir = TempDir::new("q-active");
+    let mut q = DownloadQueue::new(config(&dir));
+    let h = Md4Hash([5; 16]);
+    q.add_file(PartFile::create(&dir.temp(), "x", h, 100).unwrap());
+    let t0 = Instant::now();
+    let active = |q: &DownloadQueue| q.file(&h).unwrap().dl_active_time();
+    // Not connected: nothing counts.
+    q.set_our_id(0, None);
+    q.tick(t0);
+    q.tick(t0 + Duration::from_secs(10));
+    assert_eq!(active(&q), 0);
+    // Connected (a server login): from the next tick on.
+    q.set_our_id(0x0200_000A, None);
+    q.tick(t0 + Duration::from_secs(10));
+    q.tick(t0 + Duration::from_millis(12_500));
+    assert_eq!(active(&q), 2);
+    q.tick(t0 + Duration::from_secs(13));
+    assert_eq!(active(&q), 3, "the half second carried over");
+    // Paused: no more.
+    let mut out = Vec::new();
+    q.pause(&h, t0 + Duration::from_secs(13), &mut out);
+    q.tick(t0 + Duration::from_secs(20));
+    assert_eq!(active(&q), 3);
+}

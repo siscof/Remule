@@ -460,6 +460,10 @@ pub struct FileProgress {
     pub lost_to_corruption: u64,
     /// Bytes compressed blocks saved (`GetGainDueToCompression`).
     pub gained_by_compression: u64,
+    /// When data last came in, unix time (`GetLastChangeDatetime`), and
+    /// the seconds spent downloading (`GetDlActiveTime`).
+    pub last_changed: u32,
+    pub dl_active_time: u32,
     /// The missing ranges, inclusive.
     pub gaps: Vec<(u64, u64)>,
     /// The blocks being downloaded, inclusive.
@@ -553,6 +557,9 @@ pub struct DownloadQueue {
     dead: HashMap<(Md4Hash, SocketAddrV4), Instant>,
     next_id: u64,
     last_flush: Option<Instant>,
+    /// Where the downloads' active time was last counted up to
+    /// (`SetActive`); `None` while not connected.
+    active_since: Option<Instant>,
     rng: u64,
     received: u64,
     /// The file each peer was last asked for (`m_reqfile`): its sources of
@@ -584,10 +591,36 @@ impl DownloadQueue {
             dead: HashMap::new(),
             next_id: 1,
             last_flush: None,
+            active_since: None,
             rng: seed,
             received: 0,
             asked_file: HashMap::new(),
         }
+    }
+
+    /// `SetActive` / `GetDlActiveTime`: while connected (to a server or
+    /// Kad), each download neither paused, stopped nor done counts the
+    /// time, in whole seconds.
+    fn count_active(&mut self, now: Instant) {
+        let connected = self.config.ours.id != 0 || self.config.ours.kad_port != 0;
+        if !connected {
+            self.active_since = None;
+            return;
+        }
+        let Some(since) = self.active_since else {
+            self.active_since = Some(now);
+            return;
+        };
+        let secs = now.saturating_duration_since(since).as_secs();
+        if secs == 0 {
+            return;
+        }
+        for e in self.files.values_mut() {
+            if !e.done && !e.stopped && !e.file.is_paused() {
+                e.file.add_dl_active(secs.min(u32::MAX.into()) as u32);
+            }
+        }
+        self.active_since = Some(since + Duration::from_secs(secs));
     }
 
     /// Whether the IP filter blocks this peer (`IsFiltered(ip, false)`).
@@ -1094,6 +1127,8 @@ impl DownloadQueue {
                     last_seen_complete: e.file.info().last_seen_complete,
                     lost_to_corruption: e.file.lost_to_corruption(),
                     gained_by_compression: e.file.gained_by_compression(),
+                    last_changed: e.file.last_changed(),
+                    dl_active_time: e.file.dl_active_time(),
                     gaps: e.file.gaps().iter().collect(),
                     requested: e.file.requested_inclusive().to_vec(),
                     part_frequency: e.file.part_frequency().to_vec(),
@@ -1480,6 +1515,7 @@ impl DownloadQueue {
     pub fn tick(&mut self, now: Instant) -> Vec<Action> {
         let mut out = Vec::new();
         self.dead.retain(|_, until| *until > now);
+        self.count_active(now);
 
         let ids: Vec<ConnId> = self.conns.keys().copied().collect();
         for conn in ids {

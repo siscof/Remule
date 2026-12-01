@@ -83,6 +83,18 @@ impl Default for KadStatus {
     }
 }
 
+/// Valid and missing receiver keys, by `ed2k_kad::node::ReceiverKeyHandler`.
+pub type KadReceiverKeys =
+    [ed2k_kad::node::ReceiverKeyCount; ed2k_kad::node::ReceiverKeyHandler::COUNT];
+
+/// Adds `b`'s counts to `a`'s.
+pub fn add_receiver_keys(a: &mut KadReceiverKeys, b: &KadReceiverKeys) {
+    for (a, b) in a.iter_mut().zip(b) {
+        a.valid += b.valid;
+        a.missing += b.missing;
+    }
+}
+
 /// What the client is doing, as the EC replies need it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Status {
@@ -113,6 +125,10 @@ pub struct Status {
     pub source_origins: Vec<(u8, u64)>,
     pub upload_queue: u32,
     pub banned: u32,
+    /// The Kad requests that carried the receiver key we gave, and not,
+    /// this session (`AddKadReceiverKeyObservation`), every Kad node run
+    /// this session counted.
+    pub kad_receiver_keys: KadReceiverKeys,
     /// The download queue, in the client's order.
     pub downloads: Vec<Download>,
     /// The peers with an upload slot (`GetUploadingList`).

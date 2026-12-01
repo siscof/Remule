@@ -447,3 +447,77 @@ fn all_ids(t: &Tag) -> Vec<u64> {
     }
     out
 }
+
+/// Each Kad request's receiver keys, valid and missing, under its handler
+/// in aMule's order (`EKadReceiverKeyHandler`).
+#[test]
+fn kad_receiver_keys_are_counted_per_handler() {
+    use ed2k_kad::node::ReceiverKeyCount;
+    let mut keys = crate::ec::KadReceiverKeys::default();
+    for (i, k) in keys.iter_mut().enumerate() {
+        *k = ReceiverKeyCount {
+            valid: 10 + i as u64,
+            missing: 20 + i as u64,
+        };
+    }
+    let d = TreeTrack::default().data(Moment {
+        kad_receiver_keys: keys,
+        ..Default::default()
+    });
+    let t = tree(&d, 0);
+    let handlers = [
+        "keyword_publish",
+        "source_publish",
+        "notes_publish",
+        "firewall_check",
+        "firewall_check2",
+        "find_buddy",
+        "callback",
+    ];
+    for (i, h) in handlers.iter().enumerate() {
+        for (kind, want) in [("valid", 10 + i as u64), ("missing", 20 + i as u64)] {
+            let key = format!("kad_recv_key_{h}_{kind}");
+            let v = val(find(&t, &key).unwrap());
+            assert_eq!(
+                (v.as_int(), typ(v)),
+                (want, Some(EC_VALUE_ISTRING.into())),
+                "{key}"
+            );
+        }
+    }
+}
+
+/// The session's counts: the stopped Kad nodes' added to the running one's.
+#[test]
+fn receiver_keys_add_up() {
+    use ed2k_kad::node::ReceiverKeyCount;
+    let mut a = crate::ec::KadReceiverKeys::default();
+    a[0] = ReceiverKeyCount {
+        valid: 1,
+        missing: 2,
+    };
+    let mut b = crate::ec::KadReceiverKeys::default();
+    b[0] = ReceiverKeyCount {
+        valid: 3,
+        missing: 4,
+    };
+    b[6] = ReceiverKeyCount {
+        valid: 5,
+        missing: 0,
+    };
+    crate::ec::add_receiver_keys(&mut a, &b);
+    assert_eq!(
+        a[0],
+        ReceiverKeyCount {
+            valid: 4,
+            missing: 6
+        }
+    );
+    assert_eq!(
+        a[6],
+        ReceiverKeyCount {
+            valid: 5,
+            missing: 0
+        }
+    );
+}

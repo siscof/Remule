@@ -1718,3 +1718,68 @@ fn the_ip_filter_keeps_contacts_out() {
     );
     assert!(net.nodes[0].routing.get(ids[3]).is_some());
 }
+
+/// Each of the seven requests aMule counts (`AddKadReceiverKeyObservation`)
+/// is counted valid when it carries the verify key we gave its sender, else
+/// missing; other packets are not counted.
+#[test]
+fn receiver_keys_are_counted_per_request() {
+    use crate::node::{ReceiverKeyCount, ReceiverKeyHandler as H};
+    let mut rng = StdRng::seed_from_u64(11);
+    let ids = [UInt128::new(rng.gen()), UInt128::new(rng.gen())];
+    let mut net = Net::new(&ids, &mut rng);
+    let (a, b) = (net.addrs[0], net.addrs[1]);
+    // The key node 0 gives node 1 (as its answers to node 1 carry it).
+    let key = UdpKey::new(
+        net.nodes[0].verify_key(u32::from(*b.ip())),
+        net.nodes[1].public_ip(),
+    );
+    // A hello is not counted.
+    let hello = KadPacket::HelloReq(Hello {
+        id: ids[1],
+        tcp_port: 4662,
+        version: 9,
+        udp_port: None,
+        misc_options: 0,
+    });
+    let d = net.nodes[1].packet_for_test(&hello, a, 9, Some(ids[0]), key, net.now);
+    net.nodes[0].handle(b, &d.bytes, net.now);
+    assert_eq!(net.nodes[0].stats.packets_in, 1);
+    assert_eq!(
+        net.nodes[0].stats.receiver_keys,
+        [ReceiverKeyCount::default(); H::COUNT]
+    );
+
+    let buddy = KadPacket::FindBuddyReq {
+        buddy_id: UInt128::new(1),
+        user_hash: UInt128::new(2),
+        tcp_port: 4662,
+    };
+    // Keyed with node 0's key: valid.
+    let d = net.nodes[1].packet_for_test(&buddy, a, 9, Some(ids[0]), key, net.now);
+    net.nodes[0].handle(b, &d.bytes, net.now);
+    // Plain: missing; so is a callback request.
+    net.nodes[0].handle(b, &buddy.to_datagram(), net.now);
+    let callback = KadPacket::CallbackReq {
+        buddy_id: UInt128::new(1),
+        file: UInt128::new(3),
+        tcp_port: 4662,
+    };
+    net.nodes[0].handle(b, &callback.to_datagram(), net.now);
+    let k = &net.nodes[0].stats.receiver_keys;
+    assert_eq!(
+        k[H::FindBuddy as usize],
+        ReceiverKeyCount {
+            valid: 1,
+            missing: 1
+        }
+    );
+    assert_eq!(
+        k[H::Callback as usize],
+        ReceiverKeyCount {
+            valid: 0,
+            missing: 1
+        }
+    );
+    assert_eq!(k.iter().map(|c| c.valid + c.missing).sum::<u64>(), 3);
+}

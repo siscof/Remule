@@ -1729,6 +1729,13 @@ pub async fn answer(
         op if crate::ec_servers::is_server_request(op) => {
             (crate::ec_servers::ask(req, control).await, false)
         }
+        // `CKnownFile::VerifyLocalData` on a file still downloading: not
+        // checked, and said so.
+        EC_OP_VERIFY_LOCAL_DATA if downloading_named(req, s).is_some() => {
+            let name = downloading_named(req, s).unwrap_or_default();
+            info!("Verify Local Data: {name} is still downloading, so it was not checked.");
+            (Packet::new(EC_OP_NOOP), false)
+        }
         EC_OP_GET_SHARED_FILES
         | EC_OP_SHAREDFILES_RELOAD
         | EC_OP_SHARED_SET_PRIO
@@ -1871,6 +1878,16 @@ struct Shared<'a> {
     prefs: &'a Mutex<crate::prefs::PrefStore>,
     history: &'a Mutex<crate::graphs::History>,
     applied: &'a DownloadChanges,
+}
+
+/// The name of the download, not yet complete, that `req`'s
+/// `EC_TAG_KNOWNFILE` names by hash.
+fn downloading_named(req: &Packet, s: &Status) -> Option<String> {
+    let hash = req.tag(EC_TAG_KNOWNFILE)?.as_hash()?;
+    s.downloads
+        .iter()
+        .find(|d| d.hash.0 == hash && d.status != ps::COMPLETE)
+        .map(|d| d.name.clone())
 }
 
 /// `EC_LOG_LINES_PER_MESSAGE`: a big backlog goes over a few polls.

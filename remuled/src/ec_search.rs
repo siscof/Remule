@@ -216,6 +216,10 @@ pub struct Plan {
     pub server_64bit: bool,
     /// The Kad keyword search to start.
     pub kad: Option<SearchParams>,
+    /// The type results must be of (`m_resultTypes`): the one asked for,
+    /// unless none, "Any" or programs (whose search takes archives and
+    /// disc images too).
+    pub result_type: Option<FileType>,
 }
 
 /// The search and its results.
@@ -235,6 +239,8 @@ pub struct SearchList {
     kad_id: Option<u32>,
     kad_finished: bool,
     started: Option<Instant>,
+    /// Results must be of this type ([`Plan::result_type`]).
+    result_type: Option<FileType>,
     /// The request kept for the other servers (`m_searchPacket`), and how
     /// far the sweep over them got.
     sweep: Option<Sweep>,
@@ -359,6 +365,7 @@ impl SearchList {
             server: server.filter(|_| net.ed2k_connected),
             server_64bit,
             kad: start_kad.then(|| params.clone()),
+            result_type: params.file_type.filter(|t| *t != FileType::Program),
         })
     }
 
@@ -370,6 +377,7 @@ impl SearchList {
         if !keep_ed2k {
             self.kind = plan.kind;
             self.current = true;
+            self.result_type = plan.result_type;
         }
         if plan.kind == Kind::Kad {
             self.kad_finished = false;
@@ -399,6 +407,15 @@ impl SearchList {
         if f.size == 0 || f.size > MAX_FILE_SIZE {
             debug!("Dropped result with filesize {}: {}", f.size, f.name);
             return;
+        }
+        // `AddToList`: a result not of the type asked for is dropped (by
+        // its name's extension, `GetFileTypeByName`).
+        if let Some(want) = self.result_type {
+            let got = FileType::of_name(&f.name);
+            if got != Some(want) {
+                debug!("Dropped result type {got:?} != {want:?}, file {}", f.name);
+                return;
+            }
         }
         let Some(i) = self
             .results

@@ -351,15 +351,19 @@ async fn the_daemon_runs_the_kad_firewall_check() {
     let hello = until(&mut r, |p| is(p, Protocol::Edonkey, Standard::Hello.into()))
         .await
         .expect("the daemon's hello");
-    assert_eq!(
+    let Ok(ed2k_peer::PeerPacket::Hello(h)) =
         ed2k_peer::PeerPacket::parse(hello, Default::default())
-            .ok()
-            .and_then(|p| match p {
-                ed2k_peer::PeerPacket::Hello(h) => Some(h.user_hash),
-                _ => None,
-            }),
-        Some(user_hash)
+    else {
+        panic!("not a hello")
+    };
+    assert_eq!(h.user_hash, user_hash);
+    // The Kad version it speaks (`GetAdvertisedKadVersion`), and, Kad
+    // being connected, its Kad port (`CT_EMULE_UDPPORTS`).
+    assert_eq!(
+        h.misc2.map(|m| m.kad_version),
+        Some(ed2k_kad::node::VERSION)
     );
+    assert_eq!((h.kad_port, h.udp_port), (udp_port, udp_port));
     // Kad version 9 in its hello answer: the ack comes over TCP.
     let mut answer = Hello::amule(asker.hash, 0, port, "asker");
     answer.misc2 = Some(ed2k_peer::hello::MiscOptions2::amule(

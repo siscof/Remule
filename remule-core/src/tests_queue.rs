@@ -1575,3 +1575,22 @@ fn a_source_banned_later_is_dropped() {
     )));
     assert_eq!(q.source_count(&Md4Hash([5; 16])), 0);
 }
+
+/// Our Kad port goes into the hellos while Kad is connected, and out again.
+#[test]
+fn our_hello_tells_the_kad_port() {
+    let dir = TempDir::new("q-kad-port");
+    let mut q = DownloadQueue::new(config(&dir));
+    assert_eq!(q.config().ours.kad_port, 0);
+    q.set_kad_port(4672);
+    assert_eq!(q.config().ours.kad_port, 4672);
+    let hello = q.config().ours.to_hello().unwrap();
+    let Ok(ed2k_peer::PeerPacket::Hello(h)) =
+        ed2k_peer::PeerPacket::parse(hello, Default::default())
+    else {
+        panic!()
+    };
+    assert_eq!(h.kad_port, 4672);
+    q.set_kad_port(0);
+    assert_eq!(q.config().ours.kad_port, 0);
+}

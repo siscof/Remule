@@ -589,6 +589,11 @@ impl DownloadQueue {
         self.config.reachable = reachable;
     }
 
+    /// Our Kad UDP port in our hellos (0: Kad not connected).
+    pub fn set_kad_port(&mut self, port: u16) {
+        self.config.ours.kad_port = port;
+    }
+
     pub fn set_our_id(&mut self, id: u32, public_ip: Option<Ipv4Addr>) {
         self.config.ours.id = id;
         self.config.our_public_ip = public_ip;

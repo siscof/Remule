@@ -526,7 +526,13 @@ impl Uploader {
                 Event::UploadEnded => {
                     self.queue.ended_at(&p.user_hash, now);
                 }
+                // Each answer reads a hash set from disk: repeats count as
+                // aggressive, as upload requests do (`OP_AICHREQUEST`).
                 Event::AichRequested { hash, part, root } => {
+                    let (user, ip) = (p.user_hash, p.ip);
+                    if self.banned_for_asking(user, ip, now) {
+                        continue;
+                    }
                     send.push(self.aich_answer(hash, part, root));
                 }
                 Event::Identified(r) => {

@@ -1543,3 +1543,35 @@ fn banned_peers_are_refused() {
         1
     );
 }
+
+/// A source banned after it was taken is dropped when its turn comes
+/// (`TryToConnect`), not connected to.
+#[test]
+fn a_source_banned_later_is_dropped() {
+    use crate::bans::BanList;
+    use crate::download_queue::{Action, Report};
+
+    let dir = TempDir::new("q-banned-later");
+    let now = Instant::now();
+    let bans = Arc::new(BanList::default());
+    let mut c = config(&dir);
+    c.bans = bans.clone();
+    let mut q = DownloadQueue::new(c);
+    q.add_file(PartFile::create(&dir.temp(), "x", Md4Hash([5; 16]), 100).unwrap());
+    let ip = Ipv4Addr::new(5, 6, 7, 8);
+    let ep = Endpoint::new(SocketAddrV4::new(ip, 4662));
+    assert!(!q
+        .add_source(Md4Hash([5; 16]), ep, Origin::Server, now)
+        .is_empty());
+    bans.ban(ip, now);
+    let a = q.tick(now);
+    assert!(
+        !a.iter().any(|a| matches!(a, Action::Connect { .. })),
+        "{a:?}"
+    );
+    assert!(a.iter().any(|a| matches!(
+        a,
+        Action::Report(Report::SourceDropped { why, .. }) if why == "banned"
+    )));
+    assert_eq!(q.source_count(&Md4Hash([5; 16])), 0);
+}

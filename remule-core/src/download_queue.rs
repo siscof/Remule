@@ -492,6 +492,10 @@ pub struct SourcePeer {
     pub parts: Option<Vec<bool>>,
     /// What it calls the asked file (`GetClientFilename`).
     pub file_name: Option<String>,
+    /// Its connection, while it has one, and whether that came up
+    /// obfuscated (filled in by the downloader, which owns connections).
+    pub conn: Option<ConnId>,
+    pub obfuscated: bool,
 }
 
 /// Download statistics.
@@ -1132,6 +1136,8 @@ impl DownloadQueue {
                     remote_queue_full: s.remote_queue_full,
                     parts,
                     file_name: s.file_name.clone(),
+                    conn: s.conn,
+                    obfuscated: false,
                 }
             })
             .collect()

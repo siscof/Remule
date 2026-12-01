@@ -39,6 +39,7 @@ fn slot(last: u8, sent: u64) -> UploadView {
         rank: 0,
         score: 0,
         credit_ratio: 1.0,
+        obfuscated: false,
     }
 }
 
@@ -56,6 +57,8 @@ fn peer(last: u8, hash: Option<Md4Hash>) -> SourcePeer {
         remote_queue_full: false,
         parts: Some(vec![true, false, true]),
         file_name: Some("film.mkv".into()),
+        conn: None,
+        obfuscated: false,
     }
 }
 
@@ -263,4 +266,37 @@ fn a_client_tells_its_server_name_and_version() {
     let t = crate::ec::client_tag(&clients[0], EC_DETAIL_INC_UPDATE);
     assert_eq!(t.child_str(EC_TAG_CLIENT_SERVER_NAME), "big server");
     assert_eq!(t.child_int(EC_TAG_CLIENT_VERSION), 0x0003_0200);
+}
+
+/// `GetObfuscationStatus`: enabled once a connection came up obfuscated,
+/// supported when its hello says it supports it, else not supported; a
+/// client that is both a slot and a source is enabled by either
+/// connection.
+#[test]
+fn a_client_tells_its_obfuscation_status() {
+    use crate::ec_clients::obfuscation_status;
+    use ed2k_peer::hello::{CryptSettings, MiscOptions2};
+    let mut h = Hello::amule(Md4Hash([1; 16]), 0x0A00_0001, 4662, "x");
+    h.misc2 = Some(MiscOptions2::amule(
+        8,
+        CryptSettings {
+            supported: true,
+            requested: true,
+            required: false,
+        },
+    ));
+    assert_eq!(obfuscation_status(Some(&h), true), 1);
+    assert_eq!(obfuscation_status(Some(&h), false), 2);
+    h.misc2 = None;
+    assert_eq!(obfuscation_status(Some(&h), false), 3);
+    assert_eq!(obfuscation_status(None, false), 3);
+    // In the client view: the slot plain, the same peer as a source over
+    // an obfuscated connection.
+    let mut ids = ClientIds::default();
+    let mut p = peer(1, Some(Md4Hash([1; 16])));
+    p.obfuscated = true;
+    let v = view(&mut ids, vec![slot(1, 0)], vec![p]);
+    assert_eq!(v.uploads[0].obfuscation, 1);
+    let v = view(&mut ids, vec![slot(1, 0)], Vec::new());
+    assert_eq!(v.uploads[0].obfuscation, 3);
 }

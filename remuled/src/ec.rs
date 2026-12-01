@@ -350,6 +350,8 @@ pub struct Client {
     /// (`GetUploadQueueWaitingPosition`), and its score (`GetScore`).
     pub waiting_position: u16,
     pub score: u32,
+    /// `GetObfuscationStatus` (`OBST_*`).
+    pub obfuscation: u8,
     /// `GetCreditRatio`, in thousandths (1000 to 10000).
     pub credit_ratio_milli: u32,
     /// [`us`]: [`us::UPLOADING`] for an upload slot.
@@ -492,7 +494,7 @@ pub fn client_tag(u: &Client, detail: u8) -> Tag {
         src.map_or(0, |s| s.remote_rank).into(),
     ));
     add(int(EC_TAG_CLIENT_OLD_REMOTE_QUEUE_RANK, 0));
-    add(int(EC_TAG_CLIENT_OBFUSCATION_STATUS, 0));
+    add(int(EC_TAG_CLIENT_OBFUSCATION_STATUS, u.obfuscation.into()));
     add(int(EC_TAG_CLIENT_KAD_PORT, u.kad_port.into()));
     add(int(EC_TAG_CLIENT_FRIEND_SLOT, 0));
     add(int(EC_TAG_CLIENT_MOD_CAPABILITIES, 0));

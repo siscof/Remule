@@ -101,6 +101,8 @@ fn fill_hello(c: &mut Client, hello: &Hello) {
     c.kad_port = hello.kad_port;
     c.server = hello.server;
     c.ext_protocol = hello.emule_version.is_some();
+    // `m_fNoViewSharedFiles`: assumed until its misc options tell.
+    c.no_view_shared = hello.misc1.is_none_or(|m| m.no_view_shared_files);
 }
 
 /// `GetObfuscationStatus`, we supporting and requesting obfuscation:
@@ -215,6 +217,8 @@ impl ClientIds {
                 file_ecid,
                 file_name,
                 soft: ed2k_peer::software::so::UNKNOWN,
+                // Until a hello tells (`m_fNoViewSharedFiles = true`).
+                no_view_shared: true,
                 obfuscation: obfuscation_status(v.hello.as_ref(), v.obfuscated),
                 ..Default::default()
             };
@@ -278,6 +282,8 @@ impl ClientIds {
                         connected: p.session.is_some(),
                         source: Some(side),
                         soft: ed2k_peer::software::so::UNKNOWN,
+                        // Until a hello tells (`m_fNoViewSharedFiles = true`).
+                        no_view_shared: true,
                         obfuscation: obfuscation_status(p.hello.as_ref(), p.obfuscated),
                         ..Default::default()
                     };

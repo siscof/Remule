@@ -1955,8 +1955,10 @@ pub async fn run(
                                     download: &|h| download_ids.ecid_of(h).unwrap_or(0),
                                 });
                                 clients.into_status(&mut status);
+                                let friend_list = friends.view();
                                 for list in [&mut status.uploads, &mut status.waiting_clients, &mut status.source_clients] {
                                     crate::ec::Client::name_servers(list, server_list.entries());
+                                    crate::ec::Client::mark_friends(list, &friend_list);
                                 }
                                 // Each shared file's upload activity, from them.
                                 shared_state.set_activity(&status.uploads, &status.waiting_clients);

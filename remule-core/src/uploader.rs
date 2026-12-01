@@ -488,7 +488,20 @@ impl Uploader {
                         crypt_udp,
                         hello,
                     };
-                    match self.queue.request(asker, file, prio, auto, self.rate, now) {
+                    let had_slot = self.queue.has_slot(&p.user_hash);
+                    let answer = self.queue.request(asker, file, prio, auto, self.rate, now);
+                    {
+                        // `AddClientToQueue`'s `AddRequest`, and
+                        // `AddUpNextClient`'s `AddAccepted` for a new slot.
+                        let mut s = self.shares.lock().unwrap_or_else(|e| e.into_inner());
+                        if answer != Answer::Refused {
+                            s.add_request(&file);
+                        }
+                        if answer == Answer::Slot && !had_slot {
+                            s.add_accepted(&file);
+                        }
+                    }
+                    match answer {
                         Answer::Slot => {
                             send.push(p.session.accept());
                             out.push(Action::Report(Report::UploadStarted {
@@ -502,7 +515,7 @@ impl Uploader {
                 }
                 Event::BlocksRequested { hash, blocks } => {
                     let shares = self.shares.clone();
-                    let s = shares.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut s = shares.lock().unwrap_or_else(|e| e.into_inner());
                     let name = s
                         .get(&hash)
                         .map(|(f, _)| f.name.clone())
@@ -514,6 +527,7 @@ impl Uploader {
                             break;
                         };
                         let n = data.len() as u64;
+                        s.add_transferred(&hash, n);
                         send.extend(p.session.block_packets(b, &data, self.rate as u32, &name));
                         self.sent_total += n;
                         self.window.1 += n;
@@ -675,6 +689,10 @@ impl Uploader {
                     match found {
                         Some((&conn, p)) => {
                             let file = p.session.file().unwrap_or(Md4Hash([0; 16]));
+                            self.shares
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .add_accepted(&file);
                             out.push(Action::Send {
                                 conn,
                                 packets: vec![p.session.accept()],
@@ -686,7 +704,17 @@ impl Uploader {
                         }
                     }
                 }
-                QueueAction::CallBack(user) => out.extend(self.call_back(user, now, new_conn)),
+                QueueAction::CallBack(user) => {
+                    // Its slot is given now (`AddUpNextClient`), it to be
+                    // called.
+                    if let Some(file) = self.queue.slot_file(&user) {
+                        self.shares
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .add_accepted(&file);
+                    }
+                    out.extend(self.call_back(user, now, new_conn))
+                }
                 QueueAction::TakeSlot(user) => {
                     self.queue.ended(&user);
                 }

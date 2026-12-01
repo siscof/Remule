@@ -1465,6 +1465,11 @@ impl DownloadQueue {
             if busy.contains(&addr) {
                 continue;
             }
+            // Banned since it was taken (`TryToConnect`): the source goes.
+            if self.config.bans.is_banned(*addr.ip(), now) {
+                self.drop_source(id, "banned", now, &mut out);
+                continue;
+            }
             busy.push(addr);
             started += 1;
             // A source that takes UDP only (`SupportsDirectUDPCallback`):

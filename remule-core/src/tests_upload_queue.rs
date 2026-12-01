@@ -879,3 +879,45 @@ fn an_aggressive_peer_is_banned() {
         assert!(up.udp_reask(from, &ping, at).is_empty());
     }
 }
+
+/// `OP_AICHREQUEST` counts as aggressive too: each answer reads a hash set
+/// from disk. A peer that has asked for an upload and then sends four
+/// AICH requests in quick succession (3, 6, 9, 12) is banned at the fourth,
+/// unanswered.
+#[test]
+fn aich_requests_count_as_aggressive() {
+    use std::sync::Arc;
+
+    use crate::bans::BanList;
+    use crate::download_queue::Action;
+    use ed2k_codec::Packet;
+    use ed2k_peer::PeerPacket;
+
+    let dir = TempDir::new("upload-aich-aggressive");
+    let (mut up, mut d, _, now) = callback_setup(&dir);
+    let bans = Arc::new(BanList::default());
+    up.set_bans(bans.clone());
+    queue_then_go_idle(&mut up, &mut d, now);
+    // It connects again.
+    let hello = ed2k_peer::Hello::to_hello(&downloader_hello()).unwrap();
+    let PeerPacket::Hello(h) = PeerPacket::parse(hello, Default::default()).unwrap() else {
+        panic!()
+    };
+    let ip = Ipv4Addr::new(10, 0, 0, 9);
+    let t = now + Duration::from_secs(60);
+    up.accept(2, h, IpAddr::V4(ip), t);
+    let ask = |up: &mut crate::uploader::Uploader, at| {
+        let p: Packet =
+            ed2k_peer::packets::aich_request(d.pf.hash(), 0, ed2k_types::AichHash([7; 20]));
+        up.packet(2, p, at)
+    };
+    let answered = |a: &[Action]| a.iter().any(|a| matches!(a, Action::Send { conn: 2, .. }));
+    for i in 1..=3 {
+        let a = ask(&mut up, t + Duration::from_secs(i));
+        assert!(answered(&a), "{a:?}");
+    }
+    assert!(!bans.is_banned(ip, t));
+    let a = ask(&mut up, t + Duration::from_secs(4));
+    assert!(!answered(&a), "{a:?}");
+    assert!(bans.is_banned(ip, t + Duration::from_secs(4)));
+}

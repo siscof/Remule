@@ -354,6 +354,13 @@ pub struct Client {
     pub score: u32,
     /// `GetObfuscationStatus` (`OBST_*`).
     pub obfuscation: u8,
+    /// `IsFriend`, and the friend slot its friend entry gives
+    /// (`GetFriendSlot`) ([`Client::mark_friends`]).
+    pub is_friend: bool,
+    pub friend_slot: bool,
+    /// `HasDisabledSharedFiles`: its hello's misc options say so, or it
+    /// sent none.
+    pub no_view_shared: bool,
     /// `GetCreditRatio`, in thousandths (1000 to 10000).
     pub credit_ratio_milli: u32,
     /// [`us`]: [`us::UPLOADING`] for an upload slot.
@@ -370,6 +377,23 @@ pub struct Client {
 }
 
 impl Client {
+    /// `m_Friend`: each of `clients` our friend list has, by user hash, or
+    /// by address when the friend's hash is not known; its friend slot.
+    pub fn mark_friends(clients: &mut [Client], friends: &[crate::friends::FriendView]) {
+        for c in clients {
+            let addr = (u32::from_le_bytes(c.ip), c.port);
+            let f = friends.iter().find(|f| {
+                if f.user_hash != [0; 16] {
+                    f.user_hash == c.user_hash.0
+                } else {
+                    (f.ip, f.port) == addr
+                }
+            });
+            c.is_friend = f.is_some();
+            c.friend_slot = f.is_some_and(|f| f.friend_slot);
+        }
+    }
+
     /// `GetServerName` for each of `clients`: the name `servers` lists for
     /// its server (or its address, when it has none), else "Unknown".
     pub fn name_servers(clients: &mut [Client], servers: &[ed2k_formats::server_met::ServerInfo]) {
@@ -513,7 +537,7 @@ pub fn client_tag(u: &Client, detail: u8) -> Tag {
     ));
     add(int(EC_TAG_CLIENT_OBFUSCATION_STATUS, u.obfuscation.into()));
     add(int(EC_TAG_CLIENT_KAD_PORT, u.kad_port.into()));
-    add(int(EC_TAG_CLIENT_FRIEND_SLOT, 0));
+    add(int(EC_TAG_CLIENT_FRIEND_SLOT, u.friend_slot.into()));
     add(int(EC_TAG_CLIENT_MOD_CAPABILITIES, 0));
     if detail == EC_DETAIL_UPDATE {
         return t;
@@ -531,12 +555,15 @@ pub fn client_tag(u: &Client, detail: u8) -> Tag {
     if detail != EC_DETAIL_INC_UPDATE {
         return t;
     }
-    add(int(EC_TAG_CLIENT_IS_FRIEND, 0));
+    add(int(EC_TAG_CLIENT_IS_FRIEND, u.is_friend.into()));
     add(Tag::double(
         EC_TAG_CLIENT_SCORE_RATIO,
         f64::from(u.credit_ratio_milli) / 1000.0,
     ));
-    add(int(EC_TAG_CLIENT_DISABLE_VIEW_SHARED, 0));
+    add(int(
+        EC_TAG_CLIENT_DISABLE_VIEW_SHARED,
+        u.no_view_shared.into(),
+    ));
     add(int(EC_TAG_CLIENT_VERSION, u.version_id.into()));
     add(Tag::string(EC_TAG_CLIENT_OS_INFO, ""));
     let parts = src.and_then(|s| s.parts.as_deref());

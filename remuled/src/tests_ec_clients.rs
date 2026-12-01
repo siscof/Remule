@@ -335,3 +335,59 @@ fn a_source_tells_what_it_sent_us() {
     // Its rank before the last it told.
     assert_eq!(t.child_int(EC_TAG_CLIENT_OLD_REMOTE_QUEUE_RANK), 20);
 }
+
+/// `IsFriend` and `GetFriendSlot`: a client our friend list has, by hash,
+/// or by address for a friend whose hash is not known;
+/// `HasDisabledSharedFiles`: what its hello's misc options say, true
+/// until a hello tells.
+#[test]
+fn a_client_tells_friendship_and_shared_view() {
+    use crate::ec::Client;
+    use crate::friends::FriendView;
+    use remule_ec::codes::*;
+    let friend = |hash: [u8; 16], ip: [u8; 4], port, slot| FriendView {
+        user_hash: hash,
+        ip: u32::from_le_bytes(ip),
+        port,
+        friend_slot: slot,
+        ..Default::default()
+    };
+    let friends = [
+        friend([7; 16], [0; 4], 0, true),
+        friend([0; 16], [10, 0, 0, 9], 4662, false),
+    ];
+    let client = |hash: u8, ip: [u8; 4], port| Client {
+        user_hash: Md4Hash([hash; 16]),
+        ip,
+        port,
+        ..Default::default()
+    };
+    let mut clients = [
+        client(7, [1, 2, 3, 4], 1),
+        client(8, [10, 0, 0, 9], 4662),
+        client(9, [10, 0, 0, 9], 4663),
+    ];
+    Client::mark_friends(&mut clients, &friends);
+    let marks: Vec<_> = clients
+        .iter()
+        .map(|c| (c.is_friend, c.friend_slot))
+        .collect();
+    assert_eq!(marks, [(true, true), (true, false), (false, false)]);
+    let t = crate::ec::client_tag(&clients[0], EC_DETAIL_INC_UPDATE);
+    assert_eq!(t.child_int(EC_TAG_CLIENT_IS_FRIEND), 1);
+    assert_eq!(t.child_int(EC_TAG_CLIENT_FRIEND_SLOT), 1);
+
+    // Its hello's misc options; none heard: hidden.
+    let mut ids = ClientIds::default();
+    let mut open = slot(1, 0);
+    let mut misc = ed2k_peer::hello::MiscOptions1::amule();
+    misc.no_view_shared_files = false;
+    open.hello.as_mut().unwrap().misc1 = Some(misc);
+    let mut quiet = slot(2, 0);
+    quiet.hello = None;
+    let v = view(&mut ids, vec![open, quiet], Vec::new());
+    assert_eq!(
+        (v.uploads[0].no_view_shared, v.uploads[1].no_view_shared),
+        (false, true)
+    );
+}

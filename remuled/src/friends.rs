@@ -32,7 +32,7 @@ pub struct FriendList {
 }
 
 /// A friend as the update tells it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FriendView {
     pub ecid: u32,
     pub name: String,

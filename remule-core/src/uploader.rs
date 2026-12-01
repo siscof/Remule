@@ -38,6 +38,9 @@ struct Peer {
     last_seen: Instant,
     /// Our hello, to send once a callback connects.
     hello: Option<Packet>,
+    /// What it has of the file it asks for, as its request said
+    /// (`m_upPartStatus`).
+    up_parts: Option<ed2k_peer::PartStatus>,
 }
 
 /// Where a waiting peer can be called back.
@@ -89,6 +92,10 @@ pub struct UploadView {
     pub obfuscated: bool,
     /// Its OS, as it told it this connection (`GetClientOSInfo`).
     pub os_info: Option<String>,
+    /// What it has of the file it asks for (`GetUpPartStatus`), a flag
+    /// per part of that file; `None` when it did not say, or said for
+    /// another size.
+    pub up_parts: Option<Vec<bool>>,
 }
 
 /// The upload side.
@@ -264,6 +271,7 @@ impl Uploader {
                 ident: IdentState::NotAvailable,
                 last_seen: now,
                 hello: None,
+                up_parts: None,
             },
         );
         self.queue.set_connected(&user_hash, true);
@@ -330,6 +338,25 @@ impl Uploader {
             score: 0,
             obfuscated: false,
             os_info: peer.and_then(|p| p.session.peer_os()).map(str::to_owned),
+            up_parts: {
+                let size = self
+                    .shares
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&slot.file)
+                    .map(|(f, _)| f.size);
+                match (peer.and_then(|p| p.up_parts.as_ref()), size) {
+                    (Some(parts), Some(size)) => {
+                        let n = ed2k_peer::part_status::part_count(size) as usize;
+                        match parts {
+                            ed2k_peer::PartStatus::Complete => Some(vec![true; n]),
+                            ed2k_peer::PartStatus::Parts(v) if v.len() == n => Some(v.clone()),
+                            ed2k_peer::PartStatus::Parts(_) => None,
+                        }
+                    }
+                    _ => None,
+                }
+            },
             credit_ratio: ed2k_crypto::credits::credit_ratio(
                 credits.map_or(0, |c| c.downloaded),
                 credits.map_or(0, |c| c.uploaded),
@@ -620,9 +647,13 @@ impl Uploader {
                         self.remember_callback(&h, ip);
                     }
                 }
-                Event::FileRequested { .. }
-                | Event::SourcesRequested { .. }
-                | Event::Unhandled(_) => {}
+                // `ProcessExtendedInfo`: what it has of the file.
+                Event::FileRequested { parts, .. } => {
+                    if parts.is_some() {
+                        p.up_parts = parts;
+                    }
+                }
+                Event::SourcesRequested { .. } | Event::Unhandled(_) => {}
             }
         }
         if !send.is_empty() {
@@ -803,6 +834,7 @@ impl Uploader {
                 ident: IdentState::NotAvailable,
                 last_seen: now,
                 hello: Some(hello),
+                up_parts: None,
             },
         );
         vec![Action::Connect {
@@ -836,6 +868,7 @@ impl Uploader {
                 ident: IdentState::NotAvailable,
                 last_seen: now,
                 hello: Some(hello),
+                up_parts: None,
             },
         );
         vec![Action::Connect {
@@ -872,6 +905,7 @@ impl Uploader {
                 ident: IdentState::NotAvailable,
                 last_seen: now,
                 hello: Some(hello),
+                up_parts: None,
             },
         );
         vec![Action::Connect {

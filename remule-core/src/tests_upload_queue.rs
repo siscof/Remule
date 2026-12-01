@@ -989,3 +989,30 @@ fn automatic_upload_priority_follows_the_clients() {
     let s = up.shares().lock().unwrap();
     assert_eq!(s.get(&file).unwrap().0.up_priority, priority::HIGH);
 }
+
+/// `GetUpPartStatus`: what a peer has of the file it asks us for, as its
+/// file request said, a flag per part of that file.
+#[test]
+fn an_upload_peer_tells_what_it_has() {
+    use ed2k_codec::Packet;
+    use ed2k_peer::download::Session;
+    use ed2k_peer::PeerPacket;
+
+    let dir = TempDir::new("upload-up-parts");
+    let (mut up, mut d, _, now) = callback_setup(&dir);
+    let (session, hello) = {
+        let view = d.view();
+        Session::connect(downloader_hello(), &view, now).unwrap()
+    };
+    d.session = Some(session);
+    let p = Packet::parse_tcp(&hello.to_tcp_bytes().unwrap()).unwrap();
+    let PeerPacket::Hello(h) = PeerPacket::parse(p, Default::default()).unwrap() else {
+        panic!()
+    };
+    let actions = up.accept(1, h, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)), now);
+    d.pump(&mut up, 1, actions, now);
+    let w = up.waiting(now);
+    assert_eq!(w.len(), 1);
+    // A new download: none of its three parts yet.
+    assert_eq!(w[0].up_parts, Some(vec![false; 3]));
+}

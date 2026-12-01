@@ -1774,6 +1774,14 @@ pub async fn run(
                         info!("[{:>5}s] speed limits now {up_kbps} kB/s up, {down_kbps} kB/s down (0: none)", start.elapsed().as_secs());
                         let _ = cmd.send(Command::SetLimits { up_kbps, down_kbps });
                     }
+                    Some(Control::Switches(s)) => {
+                        c.new_files_paused = s.new_files_paused;
+                        c.add_servers_from_server = s.add_servers_from_server;
+                        c.reconnect = s.reconnect;
+                        c.static_only = s.static_only;
+                        connector.set_reconnect(s.reconnect);
+                        connector.set_static_only(s.static_only);
+                    }
                     Some(Control::Nick(nick)) => {
                         c.nick = nick.clone();
                         let _ = cmd.send(Command::SetNick(nick));

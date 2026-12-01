@@ -487,10 +487,10 @@ async fn changed_limits_reach_the_client() {
     assert!(rx.try_recv().is_err());
 }
 
-/// A changed `SharedFileReverifyDays` or nick reaches the client at once
-/// (`Control::ReverifyDays`, `Control::Nick`), once per change.
+/// A changed `SharedFileReverifyDays`, nick or switch reaches the client
+/// at once (`Control::ReverifyDays`, `Nick`, `Switches`), once per change.
 #[tokio::test]
-async fn changed_reverify_days_and_nick_reach_the_client() {
+async fn changed_settings_reach_the_client() {
     use crate::ec::{self, Control};
     let d = TempDir::new("reverify-live");
     let prefs = std::sync::Mutex::new(store(&d.0, ""));
@@ -529,5 +529,21 @@ async fn changed_reverify_days_and_nick_reach_the_client() {
         other => panic!("{other:?}"),
     }
     ec::answer(&nick("someone"), &s, false, &tx, &mut cv).await;
+    assert!(rx.try_recv().is_err());
+    // The switches aMule reads when it needs them.
+    let paused = |on: bool| {
+        Packet::new(EC_OP_SET_PREFERENCES)
+            .with(Tag::empty(EC_TAG_PREFS_FILES).with(Tag::int(EC_TAG_FILES_NEW_PAUSED, on.into())))
+    };
+    ec::answer(&paused(true), &s, false, &tx, &mut cv).await;
+    match rx.try_recv() {
+        Ok(Control::Switches(sw)) => {
+            assert!(sw.new_files_paused);
+            assert!(sw.reconnect, "unchanged, on by default");
+            assert!(!sw.add_servers_from_server && !sw.static_only);
+        }
+        other => panic!("{other:?}"),
+    }
+    ec::answer(&paused(true), &s, false, &tx, &mut cv).await;
     assert!(rx.try_recv().is_err());
 }

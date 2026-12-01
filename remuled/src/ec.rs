@@ -740,6 +740,8 @@ pub enum Control {
     /// `/eMule/Nick` changed: the hellos and server logins from now on
     /// carry it.
     Nick(String),
+    /// Switches aMule reads when it needs them changed: they apply now.
+    Switches(crate::prefs::Switches),
     /// `CDownloadQueue::AddLink`, one link: true when it was taken.
     AddLink {
         link: String,
@@ -1510,8 +1512,10 @@ pub async fn answer(
             let before = prefs.limits();
             let days_before = prefs.reverify_days();
             let nick_before = prefs.nick();
+            let switches_before = prefs.switches();
             let reply = prefs.apply(req);
             let nick = prefs.nick();
+            let switches = prefs.switches();
             let (up, down) = prefs.limits();
             let days = prefs.reverify_days();
             drop(prefs);
@@ -1520,6 +1524,9 @@ pub async fn answer(
             }
             if nick != nick_before {
                 let _ = control.send(Control::Nick(nick));
+            }
+            if switches != switches_before {
+                let _ = control.send(Control::Switches(switches));
             }
             if (up, down) != before {
                 let _ = control.send(Control::Limits {

@@ -21,6 +21,38 @@ use ed2k_types::{AichHash, Md4Hash};
 /// `MAX_FILE_SIZE`: the largest file eD2k can name (256 GiB).
 const MAX_FILE_SIZE: u64 = 0x40_0000_0000;
 
+/// `CSharedFileVerifySchedule`: when a shared file is due to be checked
+/// again by itself (`SharedFileReverifyDays`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VerifySchedule {
+    /// When a check was last asked for, in ms of uptime.
+    last_attempt: Option<u64>,
+}
+
+impl VerifySchedule {
+    /// `IsDue`: every `days` (0: never), since it was last verified
+    /// (`verified`, unix time, 0 for never) and since it was last asked
+    /// for this run.
+    pub fn is_due(&self, days: u32, verified: u32, now: u64, uptime_ms: u64) -> bool {
+        if days == 0 {
+            return false;
+        }
+        let interval = u64::from(days) * 86_400;
+        if let Some(last) = self.last_attempt {
+            if uptime_ms >= last && uptime_ms - last < interval * 1000 {
+                return false;
+            }
+        }
+        let verified = u64::from(verified);
+        verified == 0 || now < verified || now - verified >= interval
+    }
+
+    /// `OnQueued`: a check was asked for.
+    pub fn on_queued(&mut self, uptime_ms: u64) {
+        self.last_attempt = Some(uptime_ms);
+    }
+}
+
 /// What a check is made against: a shared file as it was hashed.
 #[derive(Clone, Debug)]
 pub struct VerifyTarget {
@@ -268,5 +300,31 @@ impl VerifyOutcome {
             } => Some((encode_md4(md4), encode_aich(aich_blocks))),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod schedule_tests {
+    use super::VerifySchedule;
+
+    /// `CSharedFileVerifySchedule::IsDue`: never with 0 days; a file never
+    /// verified, or verified `days` ago, is due; once asked for, not again
+    /// for `days` of uptime.
+    #[test]
+    fn checks_are_due_every_so_many_days() {
+        let day = 86_400u64;
+        let now = 1_700_000_000u64;
+        let mut s = VerifySchedule::default();
+        assert!(!s.is_due(0, 0, now, 0));
+        assert!(s.is_due(3, 0, now, 0), "never verified");
+        assert!(!s.is_due(3, (now - 2 * day) as u32, now, 0));
+        assert!(s.is_due(3, (now - 3 * day) as u32, now, 0));
+        assert!(
+            s.is_due(3, (now + 10) as u32, now, 0),
+            "a date ahead of now"
+        );
+        s.on_queued(5_000);
+        assert!(!s.is_due(3, 0, now, 5_000 + 2 * day * 1000));
+        assert!(s.is_due(3, 0, now, 5_000 + 3 * day * 1000));
     }
 }

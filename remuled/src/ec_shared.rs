@@ -521,7 +521,7 @@ pub struct SharedState {
     comments: HashMap<Md4Hash, (String, u8)>,
     /// Each file's upload activity, by ECID: on queue, uploading, speed,
     /// and its complete sources as its clients tell them.
-    activity: HashMap<u32, (u32, u32, u64, (u16, u16, u16))>,
+    activity: HashMap<u32, Activity>,
 }
 
 impl SharedState {
@@ -858,18 +858,48 @@ fn rename(shares: &Mutex<SharedFiles>, hash: &Md4Hash, name: &str) -> Result<(),
     }
 }
 
+/// A file's upload activity: on queue, uploading, speed, complete sources.
+type Activity = (u32, u32, u64, (u16, u16, u16));
+
+/// Runs its closure when dropped.
+struct Defer<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> Drop for Defer<F> {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
 /// `CKnownFile::VerifyLocalData` and `CVerifyLocalDataTask`: the check
 /// runs off the client's loop, its outcome is logged as aMule logs it and
 /// recorded in `known.met` if the file is still the one checked.
 pub fn verify_local_data(shares: Arc<Mutex<SharedFiles>>, hash: Md4Hash) {
+    verify_local_data_then(shares, hash, None);
+}
+
+/// [`verify_local_data`], clearing `running` when the check ends.
+pub fn verify_local_data_then(
+    shares: Arc<Mutex<SharedFiles>>,
+    hash: Md4Hash,
+    running: Option<Arc<std::sync::atomic::AtomicBool>>,
+) {
+    let clear = move || {
+        if let Some(r) = &running {
+            r.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    };
     let Some(target) = shares
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .verify_target(&hash)
     else {
+        clear();
         return;
     };
     tokio::task::spawn_blocking(move || {
+        let _done = Defer(Some(clear));
         let outcome = remule_core::verify::verify(&target);
         let (critical, line) = outcome.report(&target.path);
         if critical {

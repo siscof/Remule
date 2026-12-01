@@ -246,6 +246,9 @@ pub struct UdpOut {
 /// What happened, for the application to show or log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Report {
+    /// A shared file is due to be checked again (`MaybeScheduleVerification`,
+    /// `SharedFileReverifyDays`): the application runs "Verify Local Data".
+    VerifyDue(Md4Hash),
     SourceAdded {
         file: Md4Hash,
         addr: SocketAddrV4,

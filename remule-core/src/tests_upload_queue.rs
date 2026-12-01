@@ -605,6 +605,10 @@ fn a_waiting_peer_is_called_back_when_a_slot_frees() {
 
     let dir = TempDir::new("upload-callback");
     let (mut up, mut d, content, now) = callback_setup(&dir);
+    // Checked every day: the file, never verified, is checked once as it
+    // is uploaded (`MaybeScheduleVerification`).
+    let verifying = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    up.set_reverify(1, verifying.clone());
     queue_then_go_idle(&mut up, &mut d, now);
     let parts = d.session.as_ref().unwrap().peer_parts().cloned();
 
@@ -650,6 +654,12 @@ fn a_waiting_peer_is_called_back_when_a_slot_frees() {
     // The hello answer gives it the slot, and the file goes over.
     let rest = d.pump(&mut up, 7, actions, now);
     let file = d.pf.hash();
+    let due: Vec<_> = rest
+        .iter()
+        .filter(|a| matches!(a, Action::Report(Report::VerifyDue(f)) if *f == file))
+        .collect();
+    assert_eq!(due.len(), 1, "once, however many blocks");
+    assert!(verifying.load(std::sync::atomic::Ordering::SeqCst));
     assert!(
         rest.iter().any(|a| matches!(
             a,

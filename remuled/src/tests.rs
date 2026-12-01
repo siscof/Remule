@@ -260,6 +260,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         config: getter.join("config"),
         overhead: Default::default(),
         bans: Default::default(),
+        reverify_days: 0,
         user_hash: Md4Hash([0x33; 16]),
         identity: client::load_identity(&getter.join("cryptkey.dat")).unwrap(),
         servers: Vec::new(),

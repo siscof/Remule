@@ -127,6 +127,13 @@ pub struct Uploader {
     /// The peers we download from now (`DS_DOWNLOADING`): never banned for
     /// asking.
     downloading: HashSet<Md4Hash>,
+    /// `SharedFileReverifyDays` (0: off), whether a check runs now (shared
+    /// with the application, which runs them), each file's schedule, and
+    /// when the uploader started (for the uptime).
+    reverify_days: u32,
+    verifying: Arc<std::sync::atomic::AtomicBool>,
+    schedules: HashMap<Md4Hash, crate::verify::VerifySchedule>,
+    started: Instant,
 }
 
 impl std::fmt::Debug for Uploader {
@@ -163,7 +170,36 @@ impl Uploader {
             bans: Arc::default(),
             aggressive: HashMap::new(),
             downloading: HashSet::new(),
+            reverify_days: 0,
+            verifying: Arc::default(),
+            schedules: HashMap::new(),
+            started: Instant::now(),
         }
+    }
+
+    /// Check a shared file again every `days` (`SharedFileReverifyDays`, 0
+    /// for never) when it is asked for; `verifying` is set while a check
+    /// runs (by us when we ask, cleared by the application at its end).
+    pub fn set_reverify(&mut self, days: u32, verifying: Arc<std::sync::atomic::AtomicBool>) {
+        self.reverify_days = days;
+        self.verifying = verifying;
+    }
+
+    /// `MaybeScheduleVerification`: `file` is asked for; a check of it, if
+    /// due and none runs.
+    fn maybe_reverify(&mut self, file: Md4Hash, verified: u32, now: Instant) -> Option<Action> {
+        use std::sync::atomic::Ordering;
+        let uptime = now.saturating_duration_since(self.started).as_millis() as u64;
+        let schedule = self.schedules.entry(file).or_default();
+        if !schedule.is_due(self.reverify_days, verified, u64::from(unix_now()), uptime) {
+            return None;
+        }
+        // `AddTaskIfNoneOfType`: one check at a time.
+        if self.verifying.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        schedule.on_queued(uptime);
+        Some(Action::Report(Report::VerifyDue(file)))
     }
 
     /// Share the client's ban list.
@@ -574,6 +610,20 @@ impl Uploader {
                     }
                 }
                 Event::BlocksRequested { hash, blocks } => {
+                    // `AddReqBlock`: a due check of the file, asked for
+                    // as it is uploaded.
+                    let verified = self
+                        .shares
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&hash)
+                        .map(|(f, _)| f.verify_date);
+                    if let Some(v) = verified {
+                        out.extend(self.maybe_reverify(hash, v, now));
+                    }
+                    let Some(p) = self.peers.get_mut(&conn) else {
+                        break;
+                    };
                     let shares = self.shares.clone();
                     let mut s = shares.lock().unwrap_or_else(|e| e.into_inner());
                     let name = s

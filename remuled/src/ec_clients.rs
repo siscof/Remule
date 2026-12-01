@@ -40,6 +40,20 @@ pub struct ClientsView {
     pub a4af: HashMap<Md4Hash, Vec<u32>>,
 }
 
+impl ClientsView {
+    /// Into the status: the clients, each download's A4AF clients, and the
+    /// upload queue's length (`GetWaitingUserCount`: the peers waiting).
+    pub fn into_status(mut self, s: &mut crate::ec::Status) {
+        for d in &mut s.downloads {
+            d.a4af_ids = self.a4af.remove(&d.hash).unwrap_or_default();
+        }
+        s.upload_queue = self.waiting.len() as u32;
+        s.uploads = self.uploads;
+        s.waiting_clients = self.waiting;
+        s.source_clients = self.sources;
+    }
+}
+
 /// The ECIDs given in one view.
 #[derive(Default)]
 struct Seen {

@@ -202,6 +202,36 @@ impl Uploader {
         Some(Action::Report(Report::VerifyDue(file)))
     }
 
+    /// `UpdateClientMeta(true)`: what a peer's hello tells, into its
+    /// credits' metadata (its history), a session counted.
+    fn record_meta(&mut self, hello: &Hello, ip: IpAddr) {
+        let Some(credits) = self.credits.as_mut() else {
+            return;
+        };
+        let soft = ed2k_peer::software::identify(hello);
+        let ip = match ip {
+            IpAddr::V4(v4) => u32::from_le_bytes(v4.octets()),
+            IpAddr::V6(_) => 0,
+        };
+        // `GetObfuscationStatus` as far as the hello tells.
+        let obfuscation = match hello.misc2 {
+            Some(m) if m.supports_crypt => 2,
+            _ => 3,
+        };
+        let u = crate::credits::MetaUpdate {
+            name: hello.name.clone().unwrap_or_default(),
+            ip,
+            port: hello.port,
+            kad_port: hello.kad_port,
+            version: soft.version_id,
+            client_soft: soft.soft,
+            mod_version: hello.mod_version.clone().unwrap_or_default(),
+            source_from: 0,
+            obfuscation,
+        };
+        credits.update_meta(&hello.user_hash, &u, unix_now(), true);
+    }
+
     /// Share the client's ban list.
     pub fn set_bans(&mut self, bans: Arc<BanList>) {
         self.bans = bans;
@@ -295,6 +325,7 @@ impl Uploader {
         let mut send = output.send;
         if let Some(peer) = session.peer().cloned() {
             self.remember_callback(&peer, ip);
+            self.record_meta(&peer, ip);
         }
         if let Some(cfg) = self.ident_config(&user_hash, ip) {
             send.extend(
@@ -698,11 +729,12 @@ impl Uploader {
                 Event::Closed(_) => close = true,
                 // A peer we connected to on request: now we know who it is.
                 Event::Handshake(h) => {
+                    let ip = p.ip;
                     if p.user_hash == Md4Hash([0; 16]) {
                         p.user_hash = h.user_hash;
-                        let ip = p.ip;
                         self.remember_callback(&h, ip);
                     }
+                    self.record_meta(&h, ip);
                 }
                 // `ProcessExtendedInfo`: what it has of the file.
                 Event::FileRequested {

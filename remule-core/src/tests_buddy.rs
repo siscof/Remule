@@ -10,6 +10,10 @@ use ed2k_peer::{BuddyCallback, Hello, PeerPacket};
 use ed2k_types::{Md4Hash, UInt128};
 
 use crate::buddy::{other_layout, same_buddy_id, Buddies, ForUploader, PING_INTERVAL};
+
+fn size(p: &Packet) -> u64 {
+    p.payload.len() as u64 + 6
+}
 use crate::download_queue::{Action, ConnId, Report};
 
 fn ours() -> Hello {
@@ -94,6 +98,15 @@ fn our_buddy() {
         }]
     );
     assert_eq!(b.own_buddy(), Some(addr));
+    let v = b.view(t0);
+    assert_eq!(
+        (v.status, v.buddy),
+        (2, Some((*addr.ip(), answer.udp_port)))
+    );
+    assert_eq!(
+        (v.stats.own_connect_attempts, v.stats.own_connected),
+        (1, 1)
+    );
 
     // Pings every ten minutes.
     assert!(b
@@ -128,6 +141,8 @@ fn our_buddy() {
         tcp_port: requester.port(),
     });
     assert!(b.packet(conn, wire(c), t1).1.is_empty());
+    assert_eq!(b.view(t1).stats.own_callbacks_received, 2);
+    assert_eq!(b.view(t1).own_linked_ms, PING_INTERVAL.as_millis() as u64);
 
     // 25 minutes of silence: closed, lost, free for another offer.
     let a = b.tick(t1 + Duration::from_secs(25 * 60));
@@ -139,13 +154,29 @@ fn our_buddy() {
         [Report::BuddyLost { serving: false, .. }]
     ));
     assert!(!b.has_own());
+    let s = b.view(t1).stats;
+    assert_eq!(
+        (s.own_ended, s.own_timed_out, s.own_connect_failures),
+        (1, 1, 0)
+    );
+    assert_eq!(
+        s.own_ended_ms,
+        (PING_INTERVAL + Duration::from_secs(25 * 60)).as_millis() as u64
+    );
+    assert_eq!(b.view(t1).status, 0);
     // An offer that never comes up is given up after two minutes.
     let t2 = t1 + Duration::from_secs(30 * 60);
     b.offer(addr, 4672, theirs, 0, 9, t2);
+    assert_eq!((b.view(t2).status, b.view(t2).buddy), (1, None));
     assert!(b.tick(t2 + Duration::from_secs(119)).is_empty());
     let a = b.tick(t2 + Duration::from_secs(120));
     assert!(a.iter().any(|x| matches!(x, Action::Close { conn: 9 })));
     assert!(!b.has_own());
+    let s = b.view(t2).stats;
+    assert_eq!(
+        (s.own_connect_attempts, s.own_connect_failures, s.own_ended),
+        (2, 1, 1)
+    );
 }
 
 /// We serve: the node we offered to connects within two minutes and is
@@ -170,8 +201,13 @@ fn a_buddy_we_serve() {
     assert!(b.wants_incoming(&fw, fw_ip, t0 + Duration::from_secs(30)));
 
     let conn: ConnId = 3;
+    assert_eq!(b.view(t0).pending, 1);
     let a = b.accept(conn, &fw, fw_ip, t0);
     assert!(matches!(sent(&a)[..], [PeerPacket::HelloAnswer(_)]));
+    let v = b.view(t0);
+    assert_eq!((v.pending, v.served_now, v.status), (0, 1, 2));
+    assert_eq!(v.buddy, Some((fw_ip, fw.udp_port)));
+    assert_eq!(v.stats.served_started, 1);
     assert_eq!(
         reports(&a),
         vec![Report::BuddyLinked {
@@ -191,7 +227,7 @@ fn a_buddy_we_serve() {
 
     let asker = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 4711);
     for id in [buddy_id, other_layout(buddy_id)] {
-        let a = b.relay(id, Md4Hash([5; 16]), asker);
+        let a = b.relay(id, Md4Hash([5; 16]), asker, t0);
         assert_eq!(
             sent(&a),
             vec![PeerPacket::Callback(BuddyCallback {
@@ -202,14 +238,63 @@ fn a_buddy_we_serve() {
             })]
         );
     }
-    assert!(b.relay(UInt128::new(1), Md4Hash([5; 16]), asker).is_empty());
+    assert!(b
+        .relay(UInt128::new(1), Md4Hash([5; 16]), asker, t0)
+        .is_empty());
+    let one = size(&callback(&BuddyCallback {
+        buddy_id,
+        file: Md4Hash([5; 16]),
+        ip: *asker.ip(),
+        tcp_port: 4711,
+    }));
+    let s = b.view(t0).stats;
+    assert_eq!((s.callbacks, s.callback_bytes), (2, 2 * one));
+    assert_eq!((s.callbacks_mismatched, s.callbacks_no_buddy), (1, 0));
+    assert_eq!(s.peak_relay_bytes_per_minute, 2 * one);
 
-    let a = b.closed(conn);
+    let t1 = t0 + Duration::from_secs(200);
+    assert_eq!(b.view(t1).served_linked_ms, 200_000);
+    let a = b.closed(conn, t1);
     assert!(matches!(
         &reports(&a)[..],
         [Report::BuddyLost { serving: true, .. }]
     ));
     assert!(!b.serving());
+    let s = b.view(t1).stats;
+    assert_eq!(
+        (s.served_ended, s.served_ended_ms, s.served_timed_out),
+        (1, 200_000, 0)
+    );
+    // No buddy served now: dropped as such.
+    assert!(b.relay(buddy_id, Md4Hash([5; 16]), asker, t1).is_empty());
+    assert_eq!(b.view(t1).stats.callbacks_no_buddy, 1);
+}
+
+/// Offers whose node never connects expire; when one connects, the other
+/// offers are withdrawn (we serve one at a time).
+#[test]
+fn offers_expire_or_are_superseded() {
+    let t0 = Instant::now();
+    let mut b = Buddies::new(ours());
+    let ip = Ipv4Addr::new(192, 0, 2, 50);
+    b.expect(UInt128::new(1), Md4Hash([1; 16]), ip, t0);
+    let t1 = t0 + Duration::from_secs(121);
+    b.tick(t1);
+    assert_eq!(
+        (b.view(t1).pending, b.view(t1).stats.offers_expired),
+        (0, 1)
+    );
+    b.expect(UInt128::new(2), Md4Hash([2; 16]), ip, t1);
+    b.expect(UInt128::new(3), Md4Hash([3; 16]), ip, t1);
+    b.expect(UInt128::new(4), Md4Hash([4; 16]), ip, t1);
+    assert_eq!(b.view(t1).pending, 3);
+    let hello = Hello::amule(Md4Hash([3; 16]), 1, 4662, "fw");
+    b.accept(5, &hello, ip, t1);
+    let s = b.view(t1);
+    assert_eq!(
+        (s.pending, s.stats.offers_superseded, s.stats.offers_expired),
+        (0, 2, 1)
+    );
 }
 
 /// A reask for the firewalled node we serve (`OP_REASKCALLBACKUDP`, its ID
@@ -230,7 +315,7 @@ fn reasks_through_a_buddy() {
     let asker = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 4672);
     let ping = [[9u8; 16].as_slice(), &[0, 0, 1, 0]].concat();
     for id in [buddy_id, other_layout(buddy_id)] {
-        let a = b.relay_reask(asker, id.to_be_bytes(), &ping);
+        let a = b.relay_reask(asker, id.to_be_bytes(), &ping, t0);
         assert_eq!(
             sent(&a),
             vec![PeerPacket::ReaskCallbackTcp {
@@ -239,7 +324,12 @@ fn reasks_through_a_buddy() {
             }]
         );
     }
-    assert!(b.relay_reask(asker, [1; 16], &ping).is_empty());
+    assert!(b.relay_reask(asker, [1; 16], &ping, t0).is_empty());
+    b.reask_malformed();
+    let s = b.view(t0).stats;
+    let one = size(&reask_callback_tcp(asker, &ping));
+    assert_eq!((s.reasks, s.reask_bytes), (2, 2 * one));
+    assert_eq!((s.reasks_mismatched, s.reasks_malformed), (1, 1));
 
     // The firewalled side.
     let mut f = Buddies::new(ours());
@@ -258,4 +348,5 @@ fn reasks_through_a_buddy() {
             datagram
         }]
     );
+    assert_eq!(f.view(t0).stats.own_reasks_received, 1);
 }

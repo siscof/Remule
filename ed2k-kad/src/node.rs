@@ -216,6 +216,65 @@ pub struct Stats {
     /// sender, by [`ReceiverKeyHandler`]: how many did (valid) and did not
     /// (missing) (`CKadReceiverKeyCounts`).
     pub receiver_keys: [ReceiverKeyCount; ReceiverKeyHandler::COUNT],
+    /// The buddy business as Kad sees it.
+    pub buddy: BuddyStats,
+}
+
+/// `CBuddyStats`, the part Kad counts: requests to serve as a buddy and
+/// what came of them, and our own search for one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BuddyStats {
+    /// `KADEMLIA_FINDBUDDY_REQ` handled.
+    pub requests_received: u64,
+    /// Answered with an offer (`KADEMLIA_FINDBUDDY_RES`).
+    pub requests_offered: u64,
+    /// Refused: we are firewalled (TCP or UDP) ourselves.
+    pub requests_refused_firewalled: u64,
+    /// Refused: we already serve a buddy.
+    pub requests_refused_full: u64,
+    /// Dropped by the flood protection.
+    pub requests_rate_limited: u64,
+    /// `KADEMLIA_CALLBACK_REQ` dropped by the flood protection.
+    pub callbacks_rate_limited: u64,
+    /// The most `KADEMLIA_CALLBACK_REQ` from one IP within a minute
+    /// (`callbackRequestsPerClient.Peak()`).
+    pub callback_requests_peak: u64,
+    /// Buddy searches started.
+    pub searches: u64,
+    /// `KADEMLIA_FINDBUDDY_REQ` sent by them.
+    pub requests_sent: u64,
+    /// Offers for our buddy ID.
+    pub offers_received: u64,
+    /// Seconds connected and needing a buddy (`NeedsBuddy`), and of those
+    /// without one.
+    pub needed_secs: u64,
+    pub without_buddy_secs: u64,
+}
+
+/// `CMinutePeak`: counts per key in one-minute windows.
+#[derive(Debug, Clone, Default)]
+struct MinutePeak {
+    totals: HashMap<u32, u64>,
+    window_start: u64,
+}
+
+impl MinutePeak {
+    const MAX_KEYS: usize = 1024;
+
+    /// Adds one for `key` at `now` (seconds): the key's count this window
+    /// (0 when the window already has too many keys).
+    fn add(&mut self, key: u32, now: u64) -> u64 {
+        if now < self.window_start || now - self.window_start >= 60 {
+            self.totals.clear();
+            self.window_start = now;
+        }
+        if !self.totals.contains_key(&key) && self.totals.len() >= Self::MAX_KEYS {
+            return 0;
+        }
+        let n = self.totals.entry(key).or_default();
+        *n += 1;
+        *n
+    }
 }
 
 /// How many requests of one kind carried a valid receiver key, and not.
@@ -299,6 +358,11 @@ pub struct Kad {
     /// `m_nextFindBuddy`, and the flag it sets (`SetFindBuddy`).
     next_find_buddy: u64,
     find_buddy: bool,
+    /// We have a buddy, as the last buddy search was told.
+    have_buddy: bool,
+    /// When the buddy time was last accounted.
+    buddy_accounted: Option<u64>,
+    callback_requests: MinutePeak,
     /// `CUDPFirewallTester`, and the external port it needs first.
     pub udp_firewall: UdpFirewallTester,
     pub extern_port: ExternalPort,
@@ -349,6 +413,9 @@ impl Kad {
             // firewalled answer is not a false one.
             next_find_buddy: now + 5 * 60,
             find_buddy: false,
+            have_buddy: false,
+            buddy_accounted: None,
+            callback_requests: MinutePeak::default(),
             udp_firewall: UdpFirewallTester::default(),
             extern_port: ExternalPort::default(),
             next_extern_lookup: now,
@@ -482,6 +549,7 @@ impl Kad {
     /// [`Event::BuddyOffer`]. Not with obfuscation required (callbacks do
     /// not support it): the application does not call it then.
     pub fn buddy_search(&mut self, have_buddy: bool, now: u64) -> Option<(u32, Vec<Datagram>)> {
+        self.have_buddy = have_buddy;
         if self.next_find_buddy <= now {
             self.find_buddy = true;
             self.next_find_buddy = now + 20 * 60;
@@ -497,7 +565,27 @@ impl Kad {
         // Already going: try again next time.
         let started = self.start(SearchKind::FindBuddy, target, now)?;
         self.find_buddy = false;
+        self.stats.buddy.searches += 1;
         Some(started)
+    }
+
+    /// `NeedsBuddy`, with Kad connected: TCP-firewalled, and the direct
+    /// callback not available.
+    fn needs_buddy(&mut self, now: u64) -> bool {
+        self.is_connected(now) && self.is_firewalled(now) && self.direct_callback(now).is_none()
+    }
+
+    /// `AccountBuddyTime`: the time since the last call, while a buddy is
+    /// needed, and of that while there is none.
+    fn account_buddy_time(&mut self, now: u64) {
+        let elapsed = self.buddy_accounted.map_or(0, |t| now.saturating_sub(t));
+        self.buddy_accounted = Some(now);
+        if self.needs_buddy(now) {
+            self.stats.buddy.needed_secs += elapsed;
+            if !self.have_buddy {
+                self.stats.buddy.without_buddy_secs += elapsed;
+            }
+        }
     }
 
     /// `HasActiveLegacyChallenge`
@@ -881,15 +969,18 @@ impl Kad {
                 &to,
                 now,
             ),
-            Action::FindBuddy { to } => self.send_to_contact(
-                &KadPacket::FindBuddyReq {
-                    buddy_id: search_target,
-                    user_hash: UInt128::from_be_bytes(self.cfg.user_hash.0),
-                    tcp_port: self.cfg.tcp_port,
-                },
-                &to,
-                now,
-            ),
+            Action::FindBuddy { to } => {
+                self.stats.buddy.requests_sent += 1;
+                self.send_to_contact(
+                    &KadPacket::FindBuddyReq {
+                        buddy_id: search_target,
+                        user_hash: UInt128::from_be_bytes(self.cfg.user_hash.0),
+                        tcp_port: self.cfg.tcp_port,
+                    },
+                    &to,
+                    now,
+                )
+            }
             Action::PublishSource { to, tags } => self.send_to_contact(
                 &KadPacket::PublishSourceReq {
                     file: search_target,
@@ -1031,6 +1122,7 @@ impl Kad {
     /// Run the timers; call it about once a second.
     pub fn tick(&mut self, now: u64) -> Output {
         let mut out = Output::default();
+        self.account_buddy_time(now);
         self.tracked
             .retain(|&(_, _, t)| now.saturating_sub(t) < TRACK_TIME);
 
@@ -1187,10 +1279,26 @@ impl Kad {
             form,
             receiver_key_valid: valid_receiver_key,
         });
-        match self
+        // The buddy counters around the flood protection.
+        let opcode = packet.opcode();
+        let find_buddy = opcode == ed2k_types::kad::v1::Opcode::FindBuddyReq as u8;
+        let callback = opcode == ed2k_types::kad::v1::Opcode::CallbackReq as u8;
+        if callback {
+            let n = self.callback_requests.add(ip, now);
+            let peak = &mut self.stats.buddy.callback_requests_peak;
+            *peak = (*peak).max(n);
+        }
+        let admission = self
             .tracker
-            .admit(ip, packet.opcode(), valid_receiver_key, now * 1000)
-        {
+            .admit(ip, opcode, valid_receiver_key, now * 1000);
+        if !matches!(admission, Admission::Allowed) {
+            if find_buddy {
+                self.stats.buddy.requests_rate_limited += 1;
+            } else if callback {
+                self.stats.buddy.callbacks_rate_limited += 1;
+            }
+        }
+        match admission {
             Admission::Allowed => {}
             Admission::Drop => {
                 self.stats.flood_drops += 1;
@@ -1526,7 +1634,13 @@ impl Kad {
                 user_hash,
                 tcp_port,
             } => {
-                if self.is_firewalled(now) || self.udp_firewalled(now) || self.serving_buddy {
+                self.stats.buddy.requests_received += 1;
+                if self.is_firewalled(now) || self.udp_firewalled(now) {
+                    self.stats.buddy.requests_refused_firewalled += 1;
+                    return;
+                }
+                if self.serving_buddy {
+                    self.stats.buddy.requests_refused_full += 1;
                     return;
                 }
                 let res = KadPacket::FindBuddyRes {
@@ -1538,6 +1652,7 @@ impl Kad {
                 };
                 let d = self.packet(&res, from, 0, None, sender_key, now);
                 out.send.push(d);
+                self.stats.buddy.requests_offered += 1;
                 out.events.push(Event::BuddyRequest {
                     buddy_id,
                     user_hash: Md4Hash(user_hash.to_be_bytes()),
@@ -1558,6 +1673,7 @@ impl Kad {
                 if (buddy_id ^ UInt128::new(u128::MAX)) != self.cfg.kad_id {
                     return;
                 }
+                self.stats.buddy.offers_received += 1;
                 out.events.push(Event::BuddyOffer {
                     tcp: SocketAddrV4::new(*from.ip(), tcp_port),
                     kad_port: from.port(),

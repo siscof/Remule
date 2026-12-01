@@ -43,6 +43,8 @@ struct Link {
     addr: SocketAddrV4,
     /// Its Kad port (ours: published with our sources).
     kad_port: u16,
+    /// Its client UDP port, from its hello.
+    udp_port: u16,
     user_hash: Md4Hash,
     /// The hellos are done (`KS_CONNECTED_BUDDY`).
     up: bool,
@@ -58,6 +60,7 @@ impl Link {
             conn,
             addr,
             kad_port: 0,
+            udp_port: 0,
             user_hash,
             up: false,
             since: now,
@@ -96,6 +99,94 @@ pub enum ForUploader {
     },
 }
 
+/// `CBuddyStats`, the part the links count: the buddy we serve and our
+/// own, and what went through them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuddyStats {
+    /// Offers made over Kad whose node never connected in time.
+    pub offers_expired: u64,
+    /// Offers withdrawn: another node connected first.
+    pub offers_superseded: u64,
+    /// Buddies we started serving.
+    pub served_started: u64,
+    /// Served links that ended, those of them silent too long, and how
+    /// long the ended ones lasted.
+    pub served_ended: u64,
+    pub served_timed_out: u64,
+    pub served_ended_ms: u64,
+    /// `OP_CALLBACK` passed on to the buddy we serve, and their bytes.
+    pub callbacks: u64,
+    pub callback_bytes: u64,
+    /// Callback requests not passed on: we serve no buddy, or another.
+    pub callbacks_no_buddy: u64,
+    pub callbacks_mismatched: u64,
+    /// `OP_REASKCALLBACKTCP` passed on, and their bytes.
+    pub reasks: u64,
+    pub reask_bytes: u64,
+    /// `OP_REASKCALLBACKUDP` not passed on: no buddy, another, too short.
+    pub reasks_no_buddy: u64,
+    pub reasks_mismatched: u64,
+    pub reasks_malformed: u64,
+    /// The most bytes passed on to the buddy we serve within a minute.
+    pub peak_relay_bytes_per_minute: u64,
+    /// Connections to a buddy that offered, and of those that failed.
+    pub own_connect_attempts: u64,
+    pub own_connect_failures: u64,
+    /// Our own buddy links that came up, ended, went silent too long, and
+    /// how long the ended ones lasted.
+    pub own_connected: u64,
+    pub own_ended: u64,
+    pub own_timed_out: u64,
+    pub own_ended_ms: u64,
+    /// What our buddy passed on to us: `OP_CALLBACK` for our ID, and
+    /// `OP_REASKCALLBACKTCP`.
+    pub own_callbacks_received: u64,
+    pub own_reasks_received: u64,
+}
+
+/// The buddies as they are now, with the counters.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuddyView {
+    pub stats: BuddyStats,
+    /// Offers waiting for their node to connect (`GetPendingBuddyCount`).
+    pub pending: u32,
+    /// Buddies served now (`GetServedBuddyCount`).
+    pub served_now: u32,
+    /// How long the served link and our own have been up, in ms
+    /// (`GetServedLinkedMs`, `GetOwnBuddyLinkedMs`).
+    pub served_linked_ms: u64,
+    pub own_linked_ms: u64,
+    /// `GetBuddyStatus`: 0 no buddy, 1 connecting to our own, 2 linked
+    /// (ours, or one we serve).
+    pub status: u8,
+    /// The linked buddy's IP and client UDP port (`GetBuddy`).
+    pub buddy: Option<(Ipv4Addr, u16)>,
+}
+
+/// What a link went down for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Why {
+    Closed,
+    NotUp,
+    Silent,
+}
+
+impl Why {
+    fn text(self) -> &'static str {
+        match self {
+            Why::Closed => "connection closed",
+            Why::NotUp => "did not come up in time",
+            Why::Silent => "silent for 25 minutes",
+        }
+    }
+}
+
+/// `ed2k_codec`'s size of a TCP packet as aMule counts it
+/// (`GetPacketSize`): the payload and the 6-byte header.
+fn packet_size(p: &Packet) -> u64 {
+    p.payload.len() as u64 + 6
+}
+
 /// Both halves of the buddy business.
 #[derive(Debug)]
 pub struct Buddies {
@@ -105,6 +196,10 @@ pub struct Buddies {
     own: Option<Link>,
     served: Option<(Link, UInt128)>,
     expected: Vec<Expected>,
+    stats: BuddyStats,
+    /// Bytes passed on to the served buddy in the minute that started
+    /// then.
+    relay_minute: Option<(Instant, u64)>,
 }
 
 impl Buddies {
@@ -115,7 +210,55 @@ impl Buddies {
             own: None,
             served: None,
             expected: Vec::new(),
+            stats: BuddyStats::default(),
+            relay_minute: None,
         }
+    }
+
+    /// The counters and the state now.
+    pub fn view(&self, now: Instant) -> BuddyView {
+        let linked = |l: &Link| now.saturating_duration_since(l.since).as_millis() as u64;
+        let served = self.served.as_ref().map(|(l, _)| l).filter(|l| l.up);
+        let own = self.own.as_ref().filter(|l| l.up);
+        BuddyView {
+            stats: self.stats.clone(),
+            pending: self.expected.iter().filter(|e| e.until > now).count() as u32,
+            served_now: served.is_some() as u32,
+            served_linked_ms: served.map_or(0, linked),
+            own_linked_ms: own.map_or(0, linked),
+            status: if own.is_some() || served.is_some() {
+                2
+            } else if self.own.is_some() {
+                1
+            } else {
+                0
+            },
+            buddy: own.or(served).map(|l| (*l.addr.ip(), l.udp_port)),
+        }
+    }
+
+    /// Offers whose node did not come in time are dropped (and counted).
+    fn expire(&mut self, now: Instant) {
+        let before = self.expected.len();
+        self.expected.retain(|e| e.until > now);
+        self.stats.offers_expired += (before - self.expected.len()) as u64;
+    }
+
+    /// Bytes passed on to the buddy we serve: its minute's total, and the
+    /// highest so far.
+    fn relayed(&mut self, bytes: u64, now: Instant) {
+        let total = match &mut self.relay_minute {
+            Some((start, n)) if now.saturating_duration_since(*start) < Duration::from_secs(60) => {
+                *n += bytes;
+                *n
+            }
+            m => {
+                *m = Some((now, bytes));
+                bytes
+            }
+        };
+        let peak = &mut self.stats.peak_relay_bytes_per_minute;
+        *peak = (*peak).max(total);
     }
 
     /// Our hello changed (a new ID from the server).
@@ -169,6 +312,7 @@ impl Buddies {
         let mut link = Link::new(conn, tcp, user_hash, now);
         link.kad_port = kad_port;
         self.own = Some(link);
+        self.stats.own_connect_attempts += 1;
         vec![Action::Connect {
             conn,
             addr: SocketAddr::V4(tcp),
@@ -196,8 +340,8 @@ impl Buddies {
     /// `IncomingBuddy`: Kad offered to serve a firewalled node; it should
     /// connect within two minutes.
     pub fn expect(&mut self, buddy_id: UInt128, user_hash: Md4Hash, ip: Ipv4Addr, now: Instant) {
-        self.expected
-            .retain(|e| e.user_hash != user_hash && e.until > now);
+        self.expire(now);
+        self.expected.retain(|e| e.user_hash != user_hash);
         self.expected.push(Expected {
             buddy_id,
             user_hash,
@@ -235,7 +379,14 @@ impl Buddies {
         let addr = SocketAddrV4::new(ip, hello.port);
         let mut link = Link::new(conn, addr, e.user_hash, now);
         link.up = true;
+        link.udp_port = hello.udp_port;
         self.served = Some((link, e.buddy_id));
+        self.stats.served_started += 1;
+        self.relay_minute = None;
+        // The other offers are withdrawn: we serve one at a time.
+        self.expire(now);
+        self.stats.offers_superseded += self.expected.len() as u64;
+        self.expected.clear();
         let mut out = Vec::new();
         if let Ok(p) = self.ours.to_hello_answer() {
             out.push(Action::Send {
@@ -268,7 +419,10 @@ impl Buddies {
                 Ok(PeerPacket::HelloAnswer(h)) if !l.up => {
                     l.up = true;
                     l.user_hash = h.user_hash;
+                    l.udp_port = h.udp_port;
+                    l.since = now;
                     l.renew(now);
+                    self.stats.own_connected += 1;
                     out.push(Action::Report(Report::BuddyLinked {
                         addr: l.addr,
                         kad_port: l.kad_port,
@@ -280,6 +434,7 @@ impl Buddies {
                 Ok(PeerPacket::Callback(c)) => {
                     let ours = self.kad_id.map(|id| UInt128::new(u128::MAX) ^ id);
                     if ours.is_some_and(|b| same_buddy_id(c.buddy_id, b)) {
+                        self.stats.own_callbacks_received += 1;
                         callbacks.push(ForUploader::CallBack {
                             addr: SocketAddrV4::new(c.ip, c.tcp_port),
                             file: c.file,
@@ -287,6 +442,7 @@ impl Buddies {
                     }
                 }
                 Ok(PeerPacket::ReaskCallbackTcp { from, ping }) => {
+                    self.stats.own_reasks_received += 1;
                     let mut datagram = vec![
                         ed2k_types::Protocol::Emule as u8,
                         ed2k_types::ed2k::client_udp::Opcode::ReaskFilePing as u8,
@@ -318,18 +474,40 @@ impl Buddies {
     /// `ProcessCallbackRequest` and `BuildBuddyCallback`: a callback request
     /// came over Kad for `buddy_id`; if we serve that buddy (either
     /// layout), pass it on with the ID we know it by.
-    pub fn relay(&mut self, buddy_id: UInt128, file: Md4Hash, from: SocketAddrV4) -> Vec<Action> {
+    pub fn relay(
+        &mut self,
+        buddy_id: UInt128,
+        file: Md4Hash,
+        from: SocketAddrV4,
+        now: Instant,
+    ) -> Vec<Action> {
         match &self.served {
-            Some((l, id)) if l.up && same_buddy_id(buddy_id, *id) => vec![Action::Send {
-                conn: l.conn,
-                packets: vec![callback(&BuddyCallback {
+            Some((l, id)) if l.up && same_buddy_id(buddy_id, *id) => {
+                let p = callback(&BuddyCallback {
                     buddy_id: *id,
                     file,
                     ip: *from.ip(),
                     tcp_port: from.port(),
-                })],
-            }],
-            _ => Vec::new(),
+                });
+                let conn = l.conn;
+                let bytes = packet_size(&p);
+                self.stats.callbacks += 1;
+                self.stats.callback_bytes += bytes;
+                self.relayed(bytes, now);
+                vec![Action::Send {
+                    conn,
+                    packets: vec![p],
+                }]
+            }
+            // `RecordBuddyRelayDrop`
+            Some((l, _)) if l.up => {
+                self.stats.callbacks_mismatched += 1;
+                Vec::new()
+            }
+            _ => {
+                self.stats.callbacks_no_buddy += 1;
+                Vec::new()
+            }
         }
     }
 
@@ -341,38 +519,76 @@ impl Buddies {
         from: SocketAddrV4,
         buddy_id: [u8; 16],
         ping: &[u8],
+        now: Instant,
     ) -> Vec<Action> {
         match &self.served {
             Some((l, id)) if l.up && same_buddy_id(UInt128::from_be_bytes(buddy_id), *id) => {
+                let p = ed2k_peer::packets::reask_callback_tcp(from, ping);
+                let conn = l.conn;
+                let bytes = packet_size(&p);
+                self.stats.reasks += 1;
+                self.stats.reask_bytes += bytes;
+                self.relayed(bytes, now);
                 vec![Action::Send {
-                    conn: l.conn,
-                    packets: vec![ed2k_peer::packets::reask_callback_tcp(from, ping)],
+                    conn,
+                    packets: vec![p],
                 }]
             }
-            _ => Vec::new(),
+            Some((l, _)) if l.up => {
+                self.stats.reasks_mismatched += 1;
+                Vec::new()
+            }
+            _ => {
+                self.stats.reasks_no_buddy += 1;
+                Vec::new()
+            }
         }
     }
 
-    /// One of our connections closed.
-    pub fn closed(&mut self, conn: ConnId) -> Vec<Action> {
-        self.drop_link(conn, "connection closed")
+    /// An `OP_REASKCALLBACKUDP` too short to pass on.
+    pub fn reask_malformed(&mut self) {
+        self.stats.reasks_malformed += 1;
     }
 
-    fn drop_link(&mut self, conn: ConnId, why: &str) -> Vec<Action> {
+    /// One of our connections closed.
+    pub fn closed(&mut self, conn: ConnId, now: Instant) -> Vec<Action> {
+        self.drop_link(conn, Why::Closed, now)
+    }
+
+    /// A link goes: counted as ended (with its time) if it was up, as a
+    /// failed connection if it was our own and never came up
+    /// (`RecordBuddyFailure`), as timed out if it went silent
+    /// (`RecordBuddyTimeout`).
+    fn drop_link(&mut self, conn: ConnId, why: Why, now: Instant) -> Vec<Action> {
+        let lasted = |l: &Link| now.saturating_duration_since(l.since).as_millis() as u64;
         if self.own.as_ref().is_some_and(|l| l.conn == conn) {
             let l = self.own.take().unwrap();
+            if l.up {
+                self.stats.own_ended += 1;
+                self.stats.own_ended_ms += lasted(&l);
+            } else {
+                self.stats.own_connect_failures += 1;
+            }
+            if why == Why::Silent {
+                self.stats.own_timed_out += 1;
+            }
             return vec![Action::Report(Report::BuddyLost {
                 addr: l.addr,
                 serving: false,
-                why: why.to_owned(),
+                why: why.text().to_owned(),
             })];
         }
         if self.served.as_ref().is_some_and(|(l, _)| l.conn == conn) {
             let (l, _) = self.served.take().unwrap();
+            self.stats.served_ended += 1;
+            self.stats.served_ended_ms += lasted(&l);
+            if why == Why::Silent {
+                self.stats.served_timed_out += 1;
+            }
             return vec![Action::Report(Report::BuddyLost {
                 addr: l.addr,
                 serving: true,
-                why: why.to_owned(),
+                why: why.text().to_owned(),
             })];
         }
         Vec::new()
@@ -382,13 +598,13 @@ impl Buddies {
     /// expected nodes that never came.
     pub fn tick(&mut self, now: Instant) -> Vec<Action> {
         let mut out = Vec::new();
-        self.expected.retain(|e| e.until > now);
+        self.expire(now);
         let mut dead = Vec::new();
         if let Some(l) = self.own.as_mut() {
             if !l.up && now.saturating_duration_since(l.since) >= REQUEST_TIMEOUT {
-                dead.push((l.conn, "did not come up in time"));
+                dead.push((l.conn, Why::NotUp));
             } else if l.up && now.saturating_duration_since(l.last_received) >= RECEIVE_TIMEOUT {
-                dead.push((l.conn, "silent for 25 minutes"));
+                dead.push((l.conn, Why::Silent));
             } else if l.up && now >= l.next_ping {
                 l.next_ping = now + PING_INTERVAL;
                 out.push(Action::Send {
@@ -399,12 +615,12 @@ impl Buddies {
         }
         if let Some((l, _)) = &self.served {
             if now.saturating_duration_since(l.last_received) >= RECEIVE_TIMEOUT {
-                dead.push((l.conn, "silent for 25 minutes"));
+                dead.push((l.conn, Why::Silent));
             }
         }
         for (conn, why) in dead {
             out.push(Action::Close { conn });
-            out.extend(self.drop_link(conn, why));
+            out.extend(self.drop_link(conn, why, now));
         }
         out
     }

@@ -240,6 +240,12 @@ impl UploadQueue {
         }
     }
 
+    /// A new upload limit (`MaxUpload`, KiB/s, 0 for none): the slots
+    /// follow it.
+    pub fn set_max_upload(&mut self, kbps: u32) {
+        self.config.max_upload_kbps = kbps;
+    }
+
     pub fn config(&self) -> &UploadConfig {
         &self.config
     }

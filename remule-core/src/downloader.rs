@@ -75,6 +75,12 @@ pub enum Command {
     /// Our Kad UDP port, while Kad is connected, else 0 (`CT_EMULE_UDPPORTS`'
     /// upper half): the hellos from now on carry it.
     SetKadPort(u16),
+    /// New speed limits, KiB/s, 0 for none: the bandwidth buckets and the
+    /// upload slots follow them.
+    SetLimits {
+        up_kbps: u32,
+        down_kbps: u32,
+    },
     /// Pause, stop, resume or cancel a download; the reply is false when
     /// it is not in the queue (or could not be deleted).
     File {
@@ -623,6 +629,13 @@ pub async fn run_with(
                             received: queue.stats().received,
                             sent: uploader.as_ref().map_or(0, |u| u.sent_total()),
                         });
+                        Vec::new()
+                    }
+                    Some(Command::SetLimits { up_kbps, down_kbps }) => {
+                        config.bandwidth.set_limits(up_kbps, down_kbps);
+                        if let Some(up) = uploader.as_mut() {
+                            up.queue_mut().set_max_upload(up_kbps);
+                        }
                         Vec::new()
                     }
                     Some(Command::SetKadPort(port)) => {

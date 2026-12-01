@@ -367,6 +367,9 @@ async fn ask(req: Packet, s: &Status, shutting_down: bool) -> (Packet, bool, Vec
                     seen.push("stats tree".to_string());
                 }
                 Control::IpFilterReload => seen.push("ipfilter reload".to_string()),
+                Control::Limits { up_kbps, down_kbps } => {
+                    seen.push(format!("limits {up_kbps}/{down_kbps}"))
+                }
                 Control::ClientHistory(reply) => {
                     let _ = reply.send(Vec::new());
                     seen.push("client history".to_string());

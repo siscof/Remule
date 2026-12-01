@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use ed2k_formats::server_met::{ServerMet, ServerRecord};
 use ed2k_kad::search::KeywordResult;
 use ed2k_server::{SearchParams, SearchResult};
+use ed2k_types::tags::FileType;
 use ed2k_types::Md4Hash;
 use remule_ec::codes::*;
 use remule_ec::{Client, ConnectOptions, Packet, Tag};
@@ -1272,4 +1273,43 @@ async fn the_other_servers_are_asked_for_sources_over_udp() {
         .expect("the daemon did not stop")
         .unwrap()
         .unwrap();
+}
+
+/// `AddToList`'s type filter: a search for one type keeps only results of
+/// that type by their name's extension, from the server or Kad; programs,
+/// "Any" or no type keep everything.
+#[test]
+fn results_not_of_the_type_asked_for_are_dropped() {
+    let mut list = SearchList::default();
+    let mut params = SearchParams::new("film");
+    params.file_type = Some(FileType::Video);
+    let plan = list.plan(Kind::Local, &params, ED2K).unwrap();
+    assert_eq!(plan.result_type, Some(FileType::Video));
+    list.begin(&plan, None, Instant::now());
+    list.server_results(vec![
+        result(1, "film.avi", 1000, 1, 0),
+        result(2, "film.mp3", 1000, 1, 0),
+        result(3, "film", 1000, 1, 0),
+    ]);
+    let names: Vec<_> = list.results().iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["film.avi"]);
+    // Kad too.
+    let mut list = SearchList::default();
+    let plan = list.plan(Kind::Kad, &params, KAD).unwrap();
+    list.begin(&plan, Some(4), Instant::now());
+    list.kad_result(4, keyword(5, "film.mkv", 1));
+    list.kad_result(4, keyword(6, "film.iso", 1));
+    let names: Vec<_> = list.results().iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["film.mkv"]);
+    // Programs: their search takes archives and disc images too.
+    params.file_type = Some(FileType::Program);
+    let mut list = SearchList::default();
+    let plan = list.plan(Kind::Local, &params, ED2K).unwrap();
+    assert_eq!(plan.result_type, None);
+    list.begin(&plan, None, Instant::now());
+    list.server_results(vec![
+        result(1, "setup.exe", 1000, 1, 0),
+        result(2, "disc.iso", 1000, 1, 0),
+    ]);
+    assert_eq!(list.results().len(), 2);
 }

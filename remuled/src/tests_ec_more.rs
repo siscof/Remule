@@ -66,6 +66,21 @@ fn friends_are_added_given_the_slot_removed_and_saved() {
     assert_eq!((t.name, t.as_int()), (EC_TAG_FRIEND, u64::from(v[0].ecid)));
     assert_eq!(t.child_int(EC_TAG_FRIEND_CLIENT), 0);
     assert_eq!(t.child_int(EC_TAG_CLIENT_CONNECTED), 0);
+    // Linked to the client it is (`GetLinkedClient`): here by address,
+    // its hash being unknown; connected.
+    let mut linked = v.clone();
+    let peer = crate::ec::Client {
+        ecid: 99,
+        ip: [10, 0, 0, 1],
+        port: 4672,
+        connected: true,
+        ..Default::default()
+    };
+    crate::friends::link(&mut linked, &[peer]);
+    let t = crate::friends::friend_tag(&linked[1]);
+    assert_eq!(t.child_int(EC_TAG_FRIEND_CLIENT), 99);
+    assert_eq!(t.child_int(EC_TAG_CLIENT_CONNECTED), 1);
+    assert_eq!(linked[0].client, 0);
 
     // One friend holds the slot at most.
     let slot = |ecid: u32, on: u64| {

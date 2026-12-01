@@ -397,14 +397,7 @@ impl Client {
     /// by address when the friend's hash is not known; its friend slot.
     pub fn mark_friends(clients: &mut [Client], friends: &[crate::friends::FriendView]) {
         for c in clients {
-            let addr = (u32::from_le_bytes(c.ip), c.port);
-            let f = friends.iter().find(|f| {
-                if f.user_hash != [0; 16] {
-                    f.user_hash == c.user_hash.0
-                } else {
-                    (f.ip, f.port) == addr
-                }
-            });
+            let f = friends.iter().find(|f| f.is(c));
             c.is_friend = f.is_some();
             c.friend_slot = f.is_some_and(|f| f.friend_slot);
         }
@@ -1503,6 +1496,7 @@ pub async fn answer(
                 .chain(&s.source_clients)
                 .cloned()
                 .collect();
+            crate::friends::link(&mut data.friends, &data.clients);
             (conn.update.reply(&s.downloads, &data, conn.partial), false)
         }
         EC_OP_GET_PREFERENCES => (lock(conn.prefs).reply(req), false),

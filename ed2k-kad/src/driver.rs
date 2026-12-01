@@ -35,7 +35,9 @@ pub struct Snapshot {
     pub firewalled: bool,
     /// Our public IP as nodes tell it (unspecified if unknown).
     pub public_ip: Ipv4Addr,
-    /// The UDP firewall test's answer, and whether it is verified.
+    /// The UDP firewall test's answer (`IsFirewalledUDP(true)`: open until a
+    /// test says otherwise, the last answer while testing), and whether it
+    /// is verified.
     pub udp_firewalled: bool,
     pub udp_verified: bool,
     pub stats: Stats,
@@ -302,7 +304,7 @@ impl KadHandle {
     }
 }
 
-fn snapshot(kad: &Kad, now: u64) -> Snapshot {
+pub(crate) fn snapshot(kad: &mut Kad, now: u64) -> Snapshot {
     let mut by_type = [0; 5];
     let mut verified = 0;
     let mut contacts = 0;
@@ -322,7 +324,10 @@ fn snapshot(kad: &Kad, now: u64) -> Snapshot {
         external_port: kad.external_port,
         firewalled: kad.is_firewalled(now),
         public_ip: Ipv4Addr::from(kad.public_ip()),
-        udp_firewalled: kad.udp_firewall.peek().0,
+        udp_firewalled: {
+            let tcp = kad.is_firewalled(now);
+            kad.udp_firewall.is_firewalled(true, tcp, now)
+        },
         udp_verified: kad.udp_firewall.peek().1,
         stats: kad.stats.clone(),
         index: kad.index.stats(),
@@ -433,7 +438,7 @@ async fn run(
                         };
                         let _ = tx.send(id);
                     }
-                    Command::Snapshot(tx) => { let _ = tx.send(snapshot(&kad, t)); }
+                    Command::Snapshot(tx) => { let _ = tx.send(snapshot(&mut kad, t)); }
                     Command::Nodes(tx) => { let _ = tx.send(kad.nodes_to_save()); }
                     Command::Index(tx) => {
                         let _ = tx.send(IndexFiles {

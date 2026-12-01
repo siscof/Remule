@@ -396,6 +396,7 @@ fn ec_status(i: EcInputs<'_>) -> Status {
         Some(snap) => KadStatus {
             connected: snap.connected,
             firewalled: snap.firewalled,
+            udp_firewalled: snap.udp_firewalled,
             id,
             public_ip: snap.public_ip,
             users: snap.estimated_users,

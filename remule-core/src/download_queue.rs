@@ -706,6 +706,11 @@ impl DownloadQueue {
         self.config.ours.kad_port = port;
     }
 
+    /// Our nick, in the hellos from now on.
+    pub fn set_nick(&mut self, nick: &str) {
+        self.config.ours.name = Some(nick.to_string());
+    }
+
     pub fn set_our_id(&mut self, id: u32, public_ip: Option<Ipv4Addr>) {
         self.config.ours.id = id;
         self.config.our_public_ip = public_ip;

@@ -284,6 +284,11 @@ impl Uploader {
     }
 
     /// Our Kad UDP port in our hellos (0: Kad not connected).
+    /// Our nick, in the hellos from now on.
+    pub fn set_nick(&mut self, nick: &str) {
+        self.ours.name = Some(nick.to_string());
+    }
+
     pub fn set_kad_port(&mut self, port: u16) {
         self.ours.kad_port = port;
     }

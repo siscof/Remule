@@ -1636,6 +1636,21 @@ fn our_hello_tells_the_kad_port() {
     assert_eq!(q.config().ours.kad_port, 0);
 }
 
+/// A new nick is in the hellos from then on (`CT_NAME`).
+#[test]
+fn our_hello_tells_a_new_nick() {
+    let dir = TempDir::new("q-nick");
+    let mut q = DownloadQueue::new(config(&dir));
+    q.set_nick("someone else");
+    let hello = q.config().ours.to_hello().unwrap();
+    let Ok(ed2k_peer::PeerPacket::Hello(h)) =
+        ed2k_peer::PeerPacket::parse(hello, Default::default())
+    else {
+        panic!()
+    };
+    assert_eq!(h.name.as_deref(), Some("someone else"));
+}
+
 /// Our buddy in our hellos (`CT_EMULE_BUDDYIP`, `CT_EMULE_BUDDYUDP`), in
 /// the byte order of our ID; told when it changes.
 #[test]

@@ -487,10 +487,10 @@ async fn changed_limits_reach_the_client() {
     assert!(rx.try_recv().is_err());
 }
 
-/// A changed `SharedFileReverifyDays` reaches the client at once
-/// (`Control::ReverifyDays`), once per change.
+/// A changed `SharedFileReverifyDays` or nick reaches the client at once
+/// (`Control::ReverifyDays`, `Control::Nick`), once per change.
 #[tokio::test]
-async fn changed_reverify_days_reach_the_client() {
+async fn changed_reverify_days_and_nick_reach_the_client() {
     use crate::ec::{self, Control};
     let d = TempDir::new("reverify-live");
     let prefs = std::sync::Mutex::new(store(&d.0, ""));
@@ -517,5 +517,17 @@ async fn changed_reverify_days_reach_the_client() {
         other => panic!("{other:?}"),
     }
     ec::answer(&set(7), &s, false, &tx, &mut cv).await;
+    assert!(rx.try_recv().is_err());
+    // A new nick, the same way.
+    let nick = |n: &str| {
+        Packet::new(EC_OP_SET_PREFERENCES)
+            .with(Tag::empty(EC_TAG_PREFS_GENERAL).with(Tag::string(EC_TAG_USER_NICK, n)))
+    };
+    ec::answer(&nick("someone"), &s, false, &tx, &mut cv).await;
+    match rx.try_recv() {
+        Ok(Control::Nick(n)) => assert_eq!(n, "someone"),
+        other => panic!("{other:?}"),
+    }
+    ec::answer(&nick("someone"), &s, false, &tx, &mut cv).await;
     assert!(rx.try_recv().is_err());
 }

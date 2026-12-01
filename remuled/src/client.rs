@@ -759,7 +759,7 @@ fn share_files(c: &ClientConfig) -> Result<Arc<Mutex<SharedFiles>>, String> {
 /// `shutdown` completes, or every download is done when `stop_when_done`
 /// and nothing is shared. Everything is saved before returning.
 pub async fn run(
-    c: ClientConfig,
+    mut c: ClientConfig,
     files: Vec<PartFile>,
     link_sources: Vec<(Md4Hash, SocketAddrV4)>,
     shutdown: impl Future<Output = ()>,
@@ -1773,6 +1773,10 @@ pub async fn run(
                     Some(Control::Limits { up_kbps, down_kbps }) => {
                         info!("[{:>5}s] speed limits now {up_kbps} kB/s up, {down_kbps} kB/s down (0: none)", start.elapsed().as_secs());
                         let _ = cmd.send(Command::SetLimits { up_kbps, down_kbps });
+                    }
+                    Some(Control::Nick(nick)) => {
+                        c.nick = nick.clone();
+                        let _ = cmd.send(Command::SetNick(nick));
                     }
                     Some(Control::ReverifyDays(days)) => {
                         let _ = cmd.send(Command::SetReverifyDays(days));

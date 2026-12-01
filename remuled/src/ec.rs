@@ -737,6 +737,9 @@ pub enum Control {
     },
     /// `/eMule/SharedFileReverifyDays` changed: the checks follow it now.
     ReverifyDays(u32),
+    /// `/eMule/Nick` changed: the hellos and server logins from now on
+    /// carry it.
+    Nick(String),
     /// `CDownloadQueue::AddLink`, one link: true when it was taken.
     AddLink {
         link: String,
@@ -1506,12 +1509,17 @@ pub async fn answer(
             let mut prefs = lock(conn.prefs);
             let before = prefs.limits();
             let days_before = prefs.reverify_days();
+            let nick_before = prefs.nick();
             let reply = prefs.apply(req);
+            let nick = prefs.nick();
             let (up, down) = prefs.limits();
             let days = prefs.reverify_days();
             drop(prefs);
             if days != days_before {
                 let _ = control.send(Control::ReverifyDays(days));
+            }
+            if nick != nick_before {
+                let _ = control.send(Control::Nick(nick));
             }
             if (up, down) != before {
                 let _ = control.send(Control::Limits {

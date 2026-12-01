@@ -114,7 +114,9 @@ pub struct Status {
     /// The download queue, in the client's order.
     pub downloads: Vec<Download>,
     /// The peers with an upload slot (`GetUploadingList`).
-    pub uploads: Vec<Upload>,
+    pub uploads: Vec<Client>,
+    /// The download sources' peers without an upload slot.
+    pub source_clients: Vec<Client>,
     /// How many changes to the downloads the client had applied when it
     /// took this view ([`DownloadChanges`]).
     pub applied: u64,
@@ -181,11 +183,14 @@ pub struct Download {
     /// Its sources asked for another file (A4AF), and `IsA4AFAuto`.
     pub a4af: u32,
     pub a4af_auto: bool,
+    /// Those A4AF sources' clients, by ECID (`GetA4AFList`).
+    pub a4af_ids: Vec<u32>,
 }
 
-/// A peer with an upload slot, as `CEC_UpDownClient_Tag` tells it.
+/// A peer as `CEC_UpDownClient_Tag` tells it: one we upload to, a source
+/// of a download, or both.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Upload {
+pub struct Client {
     pub ecid: u32,
     pub user_hash: Md4Hash,
     pub name: String,
@@ -205,6 +210,8 @@ pub struct Upload {
     pub session_up: u64,
     pub uploaded_total: u64,
     pub downloaded_total: u64,
+    /// [`us`]: [`us::UPLOADING`] for an upload slot.
+    pub upload_state: u8,
     /// `EIdentState`.
     pub ident: u8,
     pub connected: bool,
@@ -212,16 +219,71 @@ pub struct Upload {
     /// The file it is sent, by ECID and name.
     pub file_ecid: u32,
     pub file_name: String,
+    /// What it is to our downloads, when it is a source.
+    pub source: Option<SourceSide>,
 }
 
-/// `EUploadState::US_UPLOADING`, `EDownloadState::DS_NONE`.
-pub const US_UPLOADING: u8 = 0;
-pub const DS_NONE: u8 = 13;
+/// A client's download side (`CUpDownClient` with a `m_reqfile`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceSide {
+    /// [`ds`].
+    pub state: u8,
+    /// `ESourceFrom`.
+    pub from: u8,
+    /// The download it is asked for, by ECID (`GetRequestFile`).
+    pub request_file: u32,
+    /// What it calls that file (`GetClientFilename`).
+    pub remote_filename: String,
+    /// `GetRemoteQueueRank`, 0xffff when its queue is full.
+    pub remote_rank: u16,
+    /// Whether it has each part of that file (`GetPartStatus`), once it
+    /// said.
+    pub parts: Option<Vec<bool>>,
+}
 
-/// `CEC_UpDownClient_Tag` for a peer we upload to.
-pub fn client_tag(u: &Upload, detail: u8) -> Tag {
+/// `EUploadState`.
+pub mod us {
+    pub const UPLOADING: u8 = 0;
+    pub const NONE: u8 = 8;
+}
+
+/// `EDownloadState`.
+pub mod ds {
+    pub const DOWNLOADING: u8 = 0;
+    pub const ONQUEUE: u8 = 1;
+    pub const CONNECTED: u8 = 2;
+    pub const CONNECTING: u8 = 3;
+    pub const REQHASHSET: u8 = 6;
+    pub const NONEEDEDPARTS: u8 = 7;
+    pub const NONE: u8 = 13;
+}
+
+/// `ESourceFrom`.
+pub mod sf {
+    pub const NONE: u8 = 0;
+    pub const LOCAL_SERVER: u8 = 1;
+    pub const KADEMLIA: u8 = 3;
+    pub const SOURCE_EXCHANGE: u8 = 4;
+    pub const LINK: u8 = 6;
+}
+
+/// `BitVector`'s buffer: eight flags a byte, the first in the low bit.
+fn bit_buffer(bits: &[bool]) -> Vec<u8> {
+    let mut v = vec![0u8; bits.len().div_ceil(8)];
+    for (i, _) in bits.iter().enumerate().filter(|(_, b)| **b) {
+        v[i / 8] |= 1 << (i % 8);
+    }
+    v
+}
+
+/// `CEC_UpDownClient_Tag`. What remule does not keep (score, credits
+/// ratio, obfuscation, version, OS, the part being downloaded) goes as
+/// zeros and blanks.
+pub fn client_tag(u: &Client, detail: u8) -> Tag {
     let ip = |a: std::net::Ipv4Addr| u64::from(u32::from_le_bytes(a.octets()));
     let int = |name: u16, v: u64| Tag::int(name, v);
+    let src = u.source.as_ref();
+    let down_state = src.map_or(ds::NONE, |s| s.state);
     let mut t = Tag::int(EC_TAG_CLIENT, u.ecid.into());
     let mut add = |c: Tag| t.children.push(c);
     add(Tag::string(EC_TAG_CLIENT_NAME, &u.name));
@@ -233,25 +295,34 @@ pub fn client_tag(u: &Upload, detail: u8) -> Tag {
     add(Tag::string(EC_TAG_CLIENT_MOD_VERSION, &u.mod_version));
     add(int(EC_TAG_CLIENT_USER_IP, ip(u.ip.into())));
     add(int(EC_TAG_CLIENT_USER_PORT, u.port.into()));
-    // SF_NONE: an uploader's peer is no source of ours.
-    add(int(EC_TAG_CLIENT_FROM, 0));
+    add(int(
+        EC_TAG_CLIENT_FROM,
+        src.map_or(sf::NONE, |s| s.from).into(),
+    ));
     let (sip, sport) = u.server.map_or((0, 0), |s| (ip(*s.ip()), s.port()));
     add(int(EC_TAG_CLIENT_SERVER_IP, sip));
     add(int(EC_TAG_CLIENT_SERVER_PORT, sport.into()));
     add(Tag::string(EC_TAG_CLIENT_SERVER_NAME, ""));
     add(int(EC_TAG_CLIENT_UP_SPEED, u.speed));
+    // The download speed per source is not kept.
+    if down_state == ds::DOWNLOADING || detail == EC_DETAIL_INC_UPDATE {
+        add(Tag::double(EC_TAG_CLIENT_DOWN_SPEED, 0.0));
+    }
     add(int(EC_TAG_CLIENT_UPLOAD_SESSION, u.session_up));
-    // GetTransferredDown: nothing from it while it only downloads.
+    // GetTransferredDown: not counted per source.
     add(int(EC_TAG_PARTFILE_SIZE_XFER, 0));
     add(int(EC_TAG_CLIENT_UPLOAD_TOTAL, u.uploaded_total));
     add(int(EC_TAG_CLIENT_DOWNLOAD_TOTAL, u.downloaded_total));
-    add(int(EC_TAG_CLIENT_UPLOAD_STATE, US_UPLOADING.into()));
-    add(int(EC_TAG_CLIENT_DOWNLOAD_STATE, DS_NONE.into()));
+    add(int(EC_TAG_CLIENT_UPLOAD_STATE, u.upload_state.into()));
+    add(int(EC_TAG_CLIENT_DOWNLOAD_STATE, down_state.into()));
     add(int(EC_TAG_CLIENT_IDENT_STATE, u.ident.into()));
     add(int(EC_TAG_CLIENT_CONNECTED, u.connected.into()));
     add(int(EC_TAG_CLIENT_EXT_PROTOCOL, u.ext_protocol.into()));
     add(int(EC_TAG_CLIENT_WAITING_POSITION, 0));
-    add(int(EC_TAG_CLIENT_REMOTE_QUEUE_RANK, 0));
+    add(int(
+        EC_TAG_CLIENT_REMOTE_QUEUE_RANK,
+        src.map_or(0, |s| s.remote_rank).into(),
+    ));
     add(int(EC_TAG_CLIENT_OLD_REMOTE_QUEUE_RANK, 0));
     add(int(EC_TAG_CLIENT_OBFUSCATION_STATUS, 0));
     add(int(EC_TAG_CLIENT_KAD_PORT, u.kad_port.into()));
@@ -262,8 +333,38 @@ pub fn client_tag(u: &Upload, detail: u8) -> Tag {
     }
     add(Tag::string(EC_TAG_PARTFILE_NAME, &u.file_name));
     add(int(EC_TAG_CLIENT_UPLOAD_FILE, u.file_ecid.into()));
-    add(int(EC_TAG_CLIENT_REQUEST_FILE, 0));
-    add(Tag::string(EC_TAG_CLIENT_REMOTE_FILENAME, ""));
+    add(int(
+        EC_TAG_CLIENT_REQUEST_FILE,
+        src.map_or(0, |s| s.request_file).into(),
+    ));
+    add(Tag::string(
+        EC_TAG_CLIENT_REMOTE_FILENAME,
+        src.map_or("", |s| s.remote_filename.as_str()),
+    ));
+    if detail != EC_DETAIL_INC_UPDATE {
+        return t;
+    }
+    add(int(EC_TAG_CLIENT_IS_FRIEND, 0));
+    add(Tag::double(EC_TAG_CLIENT_SCORE_RATIO, 0.0));
+    add(int(EC_TAG_CLIENT_DISABLE_VIEW_SHARED, 0));
+    add(int(EC_TAG_CLIENT_VERSION, 0));
+    add(Tag::string(EC_TAG_CLIENT_OS_INFO, ""));
+    let parts = src.and_then(|s| s.parts.as_deref());
+    let available = parts.map_or(0, |p| p.iter().filter(|b| **b).count());
+    add(int(EC_TAG_CLIENT_AVAILABLE_PARTS, available as u64));
+    if let Some(s) = src.filter(|s| s.request_file != 0) {
+        if let Some(p) = &s.parts {
+            if p.iter().all(|b| *b) {
+                // A full source: an empty tag.
+                add(Tag::empty(EC_TAG_CLIENT_PART_STATUS));
+            } else {
+                add(Tag::custom(EC_TAG_CLIENT_PART_STATUS, bit_buffer(p)));
+            }
+        }
+        // No block is asked for per part yet.
+        add(int(EC_TAG_CLIENT_NEXT_REQUESTED_PART, 0xffff));
+        add(int(EC_TAG_CLIENT_LAST_DOWNLOADING_PART, 0));
+    }
     t
 }
 
@@ -360,6 +461,8 @@ impl DownloadIds {
                     source_names: f.source_names.clone(),
                     a4af: f.a4af.min(u32::MAX as usize) as u32,
                     a4af_auto: f.a4af_auto,
+                    // Filled in by the caller, which knows the clients.
+                    a4af_ids: Vec::new(),
                 }
             })
             .collect();
@@ -810,7 +913,11 @@ pub fn partfile_tag(d: &Download, detail: u8) -> Tag {
     add(int(EC_TAG_PARTFILE_A4AFAUTO, d.a4af_auto.into()));
     if detail != EC_DETAIL_UPDATE {
         add(int(EC_TAG_PARTFILE_PARTMETID, d.part_met_id.into()));
-        add(Tag::empty(EC_TAG_PARTFILE_A4AF_SOURCES));
+        let mut a4af = Tag::empty(EC_TAG_PARTFILE_A4AF_SOURCES);
+        for id in &d.a4af_ids {
+            a4af.children.push(int(EC_TAG_ECID, (*id).into()));
+        }
+        add(a4af);
     }
     t
 }
@@ -1040,10 +1147,12 @@ pub async fn answer(
         // Only incremental: aMule has no other answer for it.
         EC_OP_GET_UPDATE if detail(req) == EC_DETAIL_INC_UPDATE => {
             let (reply, rx) = oneshot::channel();
-            let data = match control.send(Control::Update(reply)) {
+            let mut data: crate::ec_update::UpdateData = match control.send(Control::Update(reply))
+            {
                 Ok(()) => rx.await.unwrap_or_default(),
                 Err(_) => Default::default(),
             };
+            data.clients = s.uploads.iter().chain(&s.source_clients).cloned().collect();
             (conn.update.reply(&s.downloads, &data, conn.partial), false)
         }
         EC_OP_GET_PREFERENCES => (lock(conn.prefs).reply(req), false),

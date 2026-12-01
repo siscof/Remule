@@ -330,8 +330,6 @@ struct EcInputs<'a> {
     listed: Option<&'a ed2k_formats::server_met::ServerInfo>,
     /// The connected server's ECID.
     server_ecid: u32,
-    /// The peers with an upload slot.
-    uploads: Vec<crate::ec::Upload>,
 }
 
 /// The client as the EC replies tell it.
@@ -404,81 +402,13 @@ fn ec_status(i: EcInputs<'_>) -> Status {
         upload_queue: 0,
         banned: 0,
         downloads,
-        uploads: i.uploads,
+        // Set by the caller, once the downloads have their ECIDs.
+        uploads: Vec::new(),
+        source_clients: Vec::new(),
         // Set by the caller, which counts the changes.
         applied: 0,
         temp_free: crate::disk::free_space(&i.c.temp),
         incoming_free: crate::disk::free_space(&i.c.incoming),
-    }
-}
-
-/// ECIDs for the peers we upload to, kept while they have a slot, and
-/// what each had been sent a second ago (for its speed).
-#[derive(Debug, Default)]
-struct ClientIds(HashMap<Md4Hash, (u32, u64)>);
-
-impl ClientIds {
-    /// The upload slots as EC tells them; called once a second.
-    fn view(
-        &mut self,
-        slots: Vec<remule_core::uploader::UploadView>,
-        file: &mut dyn FnMut(&Md4Hash) -> (u32, String),
-    ) -> Vec<crate::ec::Upload> {
-        let mut seen = HashMap::new();
-        let out = slots
-            .into_iter()
-            .map(|v| {
-                let hash = v.slot.user_hash;
-                // What left on the wire, else what was handed over.
-                let sent = v.wire_sent.unwrap_or(v.slot.sent);
-                let (ecid, before) = self
-                    .0
-                    .get(&hash)
-                    .copied()
-                    .unwrap_or_else(|| (crate::ec_shared::next_ecid(), sent));
-                seen.insert(hash, (ecid, sent));
-                let hello = v.hello.as_ref();
-                let soft = hello.map(ed2k_peer::software::identify);
-                let id = hello.map_or(0, |h| h.id);
-                let (file_ecid, file_name) = file(&v.slot.file);
-                crate::ec::Upload {
-                    ecid,
-                    user_hash: hash,
-                    name: hello.and_then(|h| h.name.clone()).unwrap_or_default(),
-                    // GetUserIDHybrid: a HighID turned round, a LowID as is.
-                    id_hybrid: if ed2k_server::packets::is_low_id(id) {
-                        id
-                    } else {
-                        id.swap_bytes()
-                    },
-                    soft: soft
-                        .as_ref()
-                        .map_or(ed2k_peer::software::so::UNKNOWN, |s| s.soft),
-                    soft_version: soft.map(|s| s.version).unwrap_or_default(),
-                    mod_version: hello
-                        .and_then(|h| h.mod_version.clone())
-                        .unwrap_or_default(),
-                    ip: match v.slot.ip {
-                        std::net::IpAddr::V4(a) => a.octets(),
-                        std::net::IpAddr::V6(_) => [0; 4],
-                    },
-                    port: hello.map_or(0, |h| h.port),
-                    kad_port: hello.map_or(0, |h| h.kad_port),
-                    server: hello.and_then(|h| h.server),
-                    speed: sent.saturating_sub(before),
-                    session_up: sent,
-                    uploaded_total: v.uploaded_total,
-                    downloaded_total: v.downloaded_total,
-                    ident: v.ident as u8,
-                    connected: v.connected,
-                    ext_protocol: hello.is_some_and(|h| h.emule_version.is_some()),
-                    file_ecid,
-                    file_name,
-                }
-            })
-            .collect();
-        self.0 = seen;
-        out
     }
 }
 
@@ -1036,7 +966,7 @@ pub async fn run(
     let mut friends = crate::friends::FriendList::load(&c.config);
     // The servers' ECIDs, kept while they are listed.
     let mut server_ids = ServerIds::default();
-    let mut client_ids = ClientIds::default();
+    let mut client_ids = crate::ec_clients::ClientIds::default();
     // What the statistics tree shows that is not kept elsewhere.
     let mut tree_track = crate::ec_stats::TreeTrack::default();
     let reload_dirs = crate::ec_shared::ReloadDirs {
@@ -1748,7 +1678,7 @@ pub async fn run(
                             let is_static = server_list.is_static(addr);
                             Some(crate::ec_update::UpdateServer { ecid: server_ids.id(addr), info, tcp_flags, is_static })
                         }).collect();
-                        let _ = reply.send(crate::ec_update::UpdateData { shared, servers, friends: friends.view() });
+                        let _ = reply.send(crate::ec_update::UpdateData { shared, servers, friends: friends.view(), ..Default::default() });
                     }
                     None => ec_control = None,
                 }
@@ -1765,19 +1695,6 @@ pub async fn run(
                             let rates = Totals {
                                 sent: traffic.sent.saturating_sub(last_traffic.sent),
                                 received: traffic.received.saturating_sub(last_traffic.received),
-                            };
-                            // The upload slots, each file by its ECID (a
-                            // download's, else the shared file's).
-                            let uploads = {
-                                let (tx, rx) = oneshot::channel();
-                                let slots = match cmd.send(Command::Uploads(tx)) {
-                                    Ok(()) => rx.await.unwrap_or_default(),
-                                    Err(_) => Vec::new(),
-                                };
-                                client_ids.view(slots, &mut |h| {
-                                    let ecid = download_ids.ecid_of(h).unwrap_or_else(|| shared_state.ecid(h));
-                                    (ecid, names.get(h).cloned().unwrap_or_default())
-                                })
                             };
                             let mut status = ec_status(EcInputs {
                                 c: &c,
@@ -1808,8 +1725,34 @@ pub async fn run(
                                 },
                                 shared: shares.as_ref().map_or(0, |s| s.lock().unwrap_or_else(|e| e.into_inner()).shared_count()),
                                 now,
-                                uploads,
                             });
+                            // The clients: the upload slots and the
+                            // sources' peers, each file by its ECID (a
+                            // download's, else the shared file's).
+                            {
+                                let (tx, rx) = oneshot::channel();
+                                let slots = match cmd.send(Command::Uploads(tx)) {
+                                    Ok(()) => rx.await.unwrap_or_default(),
+                                    Err(_) => Vec::new(),
+                                };
+                                let (tx, rx) = oneshot::channel();
+                                let peers = match cmd.send(Command::Sources(tx)) {
+                                    Ok(()) => rx.await.unwrap_or_default(),
+                                    Err(_) => Vec::new(),
+                                };
+                                let mut clients = client_ids.view(slots, peers, crate::ec_clients::Files {
+                                    upload: &mut |h| {
+                                        let ecid = download_ids.ecid_of(h).unwrap_or_else(|| shared_state.ecid(h));
+                                        (ecid, names.get(h).cloned().unwrap_or_default())
+                                    },
+                                    download: &|h| download_ids.ecid_of(h).unwrap_or(0),
+                                });
+                                for d in &mut status.downloads {
+                                    d.a4af_ids = clients.a4af.remove(&d.hash).unwrap_or_default();
+                                }
+                                status.uploads = clients.uploads;
+                                status.source_clients = clients.sources;
+                            }
                             tree_track.sample(
                                 statistics.uptime(now).as_secs(),
                                 status.dl_speed,
@@ -1824,8 +1767,7 @@ pub async fn run(
                                 kbps_down: status.dl_speed as f32 / 1024.0,
                                 timestamp: statistics.uptime(now).as_secs_f64(),
                                 downloads: status.downloads.iter().map(|d| d.transferring).sum::<u32>().min(u16::MAX.into()) as u16,
-                                // Uploads are not counted per second yet.
-                                uploads: 0,
+                                uploads: status.uploads.len().min(u16::MAX.into()) as u16,
                                 connections: status.connections.min(u16::MAX.into()) as u16,
                                 kad_nodes: status.kad.as_ref().map_or(0, |k| k.nodes).min(u16::MAX.into()) as u16,
                                 kad_nodes_total: 0,

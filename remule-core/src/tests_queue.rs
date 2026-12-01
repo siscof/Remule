@@ -1456,3 +1456,60 @@ fn a4af_sources_are_counted_and_swapped() {
     assert_eq!(a4af(&q), before);
     assert!(!q.swap_a4af_to(&Md4Hash([9; 16]), now));
 }
+
+/// The sources' peers as the client list shows them: one per peer, with
+/// its hello, the file it is asked for, its state, its rank in the
+/// peer's queue, its parts of the file and what it calls the file.
+#[test]
+fn source_peers_tell_their_hello_state_rank_and_parts() {
+    let (_dir, d, h, q) = setup("q-peers");
+    let mut w = World::new(q);
+    let mut s = seeder_at(1, &d, &h, PartStatus::Complete);
+    s.queue_first = true;
+    s.name = "film.mkv".into();
+    let ep = s.endpoint();
+    let hash = s.hello.user_hash;
+    w.add_seeder(s);
+    w.add_source(h.ed2k, ep);
+    w.tick_until(10, |w| {
+        w.q.source_peers()
+            .first()
+            .is_some_and(|p| p.remote_rank.is_some() && p.file_name.is_some())
+    });
+    let peers = w.q.source_peers();
+    assert_eq!(peers.len(), 1);
+    let p = &peers[0];
+    assert_eq!((p.addr, p.file), (ep.addr, h.ed2k));
+    assert_eq!(p.user_hash, Some(hash));
+    assert_eq!(p.hello.as_ref().unwrap().name.as_deref(), Some("seeder"));
+    assert_eq!(p.state, SourceState::OnQueue);
+    assert_eq!(p.remote_rank, Some(3));
+    assert_eq!(p.file_name.as_deref(), Some("film.mkv"));
+    let parts = p.parts.as_ref().unwrap();
+    assert_eq!(parts.len() as u64, ed2k_peer::part_status::part_count(SIZE));
+    assert!(parts.iter().all(|b| *b));
+    assert!(p.a4af.is_empty());
+}
+
+/// A peer that is a source of two files shows once, for the file it is
+/// asked for, with the other as its A4AF file.
+#[test]
+fn a_source_of_two_files_is_one_peer_with_an_a4af_file() {
+    let (dir, _d, h, _) = setup("q-peers-a4af");
+    let mut q = DownloadQueue::new(config(&dir));
+    let (a, b) = (h.ed2k, Md4Hash([0x42; 16]));
+    q.add_file(PartFile::create(&dir.temp(), "a", a, SIZE).unwrap());
+    q.add_file(PartFile::create(&dir.temp(), "b", b, 1000).unwrap());
+    let now = Instant::now();
+    let ep = Endpoint::new(SocketAddrV4::new(Ipv4Addr::new(20, 0, 0, 1), 4662));
+    q.add_source(a, ep, Origin::Kad, now);
+    q.add_source(b, ep, Origin::Kad, now);
+    q.tick(now);
+    let peers = q.source_peers();
+    assert_eq!(peers.len(), 1);
+    let p = &peers[0];
+    let other = if p.file == a { b } else { a };
+    assert_eq!(p.a4af, [other]);
+    assert_eq!((p.origin, p.state), (Origin::Kad, SourceState::Connecting));
+    assert_eq!((p.user_hash, p.parts.as_ref()), (None, None));
+}

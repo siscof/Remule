@@ -384,6 +384,11 @@ struct Source {
     /// What it calls the file (`GetClientFilename`, from its file name
     /// answer).
     file_name: Option<String>,
+    /// Its hello, kept after the connection closes.
+    hello: Option<Box<Hello>>,
+    /// Its place in its upload queue, as it last told it
+    /// (`m_nRemoteQueueRank`).
+    remote_rank: Option<u16>,
 }
 
 /// A queued source is reasked over UDP this long before its TCP reask is
@@ -456,6 +461,34 @@ pub struct FileProgress {
     pub a4af: usize,
     /// `IsA4AFAuto`.
     pub a4af_auto: bool,
+}
+
+/// A source's peer as the client list shows it (the download side of
+/// `CUpDownClient`): one per peer, for the file it is asked for
+/// (`GetRequestFile`), with the other files it is a source of (its A4AF
+/// files, `m_A4AF_list`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourcePeer {
+    pub addr: SocketAddrV4,
+    pub user_hash: Option<Md4Hash>,
+    /// Its hello, once one was heard.
+    pub hello: Option<Hello>,
+    pub origin: Origin,
+    /// The file it is asked for.
+    pub file: Md4Hash,
+    /// The other files it is a source of.
+    pub a4af: Vec<Md4Hash>,
+    pub state: SourceState,
+    /// Its connection's session state, while connected.
+    pub session: Option<State>,
+    /// `GetRemoteQueueRank`, `IsRemoteQueueFull`.
+    pub remote_rank: Option<u16>,
+    pub remote_queue_full: bool,
+    /// Whether it has each part of the asked file (`GetPartStatus`), once
+    /// it said.
+    pub parts: Option<Vec<bool>>,
+    /// What it calls the asked file (`GetClientFilename`).
+    pub file_name: Option<String>,
 }
 
 /// Download statistics.
@@ -1012,6 +1045,62 @@ impl DownloadQueue {
         v
     }
 
+    /// Each source's peer (`CClientList`'s download clients), by address.
+    pub fn source_peers(&self) -> Vec<SourcePeer> {
+        let mut by_addr: std::collections::BTreeMap<SocketAddrV4, Vec<(u64, &Source)>> =
+            Default::default();
+        for (&id, s) in &self.sources {
+            by_addr.entry(s.endpoint.addr).or_default().push((id, s));
+        }
+        by_addr
+            .into_iter()
+            .map(|(addr, mut list)| {
+                list.sort_by_key(|(id, _)| *id);
+                let (a4af, asked): (Vec<_>, Vec<_>) =
+                    list.into_iter().partition(|(_, s)| self.is_a4af(s));
+                // The one asked for: connected first, then the oldest.
+                let (_, s) = asked
+                    .iter()
+                    .find(|(_, s)| s.conn.is_some())
+                    .or_else(|| asked.first())
+                    .or_else(|| a4af.first())
+                    .copied()
+                    .expect("a peer has a source");
+                let session = s
+                    .conn
+                    .and_then(|c| self.conns.get(&c))
+                    .and_then(|c| c.session.as_ref())
+                    .map(Session::state);
+                let parts = s.parts.as_ref().and_then(|p| {
+                    let e = self.files.get(&s.file)?;
+                    let n = ed2k_peer::part_status::part_count(e.file.size()) as usize;
+                    Some((0..n).map(|i| p.has(i)).collect())
+                });
+                SourcePeer {
+                    addr,
+                    user_hash: s
+                        .endpoint
+                        .user_hash
+                        .or_else(|| s.hello.as_ref().map(|h| h.user_hash)),
+                    hello: s.hello.as_deref().cloned(),
+                    origin: s.origin,
+                    file: s.file,
+                    a4af: a4af
+                        .iter()
+                        .map(|(_, o)| o.file)
+                        .filter(|f| *f != s.file)
+                        .collect(),
+                    state: s.state,
+                    session,
+                    remote_rank: s.remote_rank,
+                    remote_queue_full: s.remote_queue_full,
+                    parts,
+                    file_name: s.file_name.clone(),
+                }
+            })
+            .collect()
+    }
+
     pub fn stats(&self) -> QueueStats {
         QueueStats {
             received: self.received,
@@ -1102,6 +1191,8 @@ impl DownloadQueue {
                 file_name: None,
                 udp_pending: false,
                 remote_queue_full: false,
+                hello: None,
+                remote_rank: None,
             },
         );
         out.push(Action::Report(Report::SourceAdded {
@@ -1236,6 +1327,7 @@ impl DownloadQueue {
                 let s = self.sources.get_mut(&id).unwrap();
                 s.udp_pending = false;
                 s.remote_queue_full = false;
+                s.remote_rank = Some(rank);
                 s.last_asked = Some(now);
                 out.push(Action::Report(Report::Queued {
                     file,
@@ -1700,6 +1792,7 @@ impl DownloadQueue {
             match ev {
                 Event::Handshake(h) => {
                     s.endpoint.user_hash.get_or_insert(h.user_hash);
+                    s.hello = Some(h.clone());
                     start_ident = self.config.identity.is_some();
                     note_udp(s, &h, self.config.request_obfuscation);
                 }
@@ -1716,6 +1809,9 @@ impl DownloadQueue {
                     s.parts = Some(p);
                 }
                 Event::Queued { rank } => {
+                    if let Some(r) = rank {
+                        s.remote_rank = Some(r.min(u16::MAX.into()) as u16);
+                    }
                     // Once on entering the queue, then with each rank.
                     if s.state != SourceState::OnQueue || rank.is_some() {
                         out.push(Action::Report(Report::Queued { file, addr, rank }));

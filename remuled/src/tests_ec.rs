@@ -200,6 +200,7 @@ fn busy() -> Status {
         banned: 0,
         downloads: Vec::new(),
         uploads: Vec::new(),
+        source_clients: Vec::new(),
         applied: 0,
         temp_free: Some(5_000_000_000),
         incoming_free: None,
@@ -473,6 +474,7 @@ fn download(ecid: u32, hash: u8, status: u8) -> Download {
         source_names: Vec::new(),
         a4af: 0,
         a4af_auto: false,
+        a4af_ids: Vec::new(),
     }
 }
 
@@ -1133,7 +1135,7 @@ async fn the_log_is_read_as_amules_is() {
 /// some are.
 #[tokio::test]
 async fn the_upload_slots_are_told_as_client_tags() {
-    let up = |ecid: u32, name: &str| ec::Upload {
+    let up = |ecid: u32, name: &str| ec::Client {
         ecid,
         user_hash: Md4Hash([ecid as u8; 16]),
         name: name.into(),

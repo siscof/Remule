@@ -30,6 +30,7 @@ pub mod client;
 pub mod config;
 pub mod disk;
 pub mod ec;
+pub mod ec_clients;
 pub mod ec_search;
 pub mod ec_servers;
 pub mod ec_shared;
@@ -57,6 +58,8 @@ mod tests_applog;
 mod tests_bootstrap;
 #[cfg(test)]
 mod tests_ec;
+#[cfg(test)]
+mod tests_ec_clients;
 #[cfg(test)]
 mod tests_ec_more;
 #[cfg(test)]

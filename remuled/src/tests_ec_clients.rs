@@ -59,6 +59,7 @@ fn peer(last: u8, hash: Option<Md4Hash>) -> SourcePeer {
         file_name: Some("film.mkv".into()),
         conn: None,
         obfuscated: false,
+        transferred_down: 0,
     }
 }
 
@@ -299,4 +300,29 @@ fn a_client_tells_its_obfuscation_status() {
     assert_eq!(v.uploads[0].obfuscation, 1);
     let v = view(&mut ids, vec![slot(1, 0)], Vec::new());
     assert_eq!(v.uploads[0].obfuscation, 3);
+}
+
+/// `GetTransferredDown` and `GetDisplayKBpsDown`: what a source sent us,
+/// and over the last second, in KiB/s.
+#[test]
+fn a_source_tells_what_it_sent_us() {
+    use remule_ec::codes::*;
+    let mut ids = ClientIds::default();
+    let mut p = peer(4, None);
+    p.state = SourceState::Connected;
+    p.session = Some(State::Downloading);
+    p.transferred_down = 10_240;
+    let v = view(&mut ids, Vec::new(), vec![p.clone()]);
+    let s = v.sources[0].source.as_ref().unwrap();
+    assert_eq!(
+        (s.transferred_down, s.down_speed),
+        (10_240, 0),
+        "no speed on first sight"
+    );
+    p.transferred_down = 10_240 + 20_480;
+    let v = view(&mut ids, Vec::new(), vec![p]);
+    let c = &v.sources[0];
+    let t = crate::ec::client_tag(c, EC_DETAIL_FULL);
+    assert_eq!(t.child_int(EC_TAG_PARTFILE_SIZE_XFER), 30_720);
+    assert_eq!(t.child(EC_TAG_CLIENT_DOWN_SPEED).unwrap().as_double(), 20.0);
 }

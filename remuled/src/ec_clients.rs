@@ -67,6 +67,8 @@ struct Seen {
 pub struct ClientIds {
     ids: HashMap<PeerKey, u32>,
     sent: HashMap<Md4Hash, u64>,
+    /// What each source had sent us a second ago (for its speed).
+    received: HashMap<SocketAddrV4, u64>,
 }
 
 /// Where the files a client is told with come from.
@@ -229,8 +231,17 @@ impl ClientIds {
         }
         let mut sources = Vec::new();
         let mut a4af: HashMap<Md4Hash, Vec<u32>> = HashMap::new();
+        let mut received = HashMap::new();
         for p in peers {
+            let before = self
+                .received
+                .get(&p.addr)
+                .copied()
+                .unwrap_or(p.transferred_down);
+            received.insert(p.addr, p.transferred_down);
             let side = SourceSide {
+                transferred_down: p.transferred_down,
+                down_speed: p.transferred_down.saturating_sub(before),
                 state: download_state(&p),
                 from: source_from(p.origin),
                 request_file: (files.download)(&p.file),
@@ -282,6 +293,7 @@ impl ClientIds {
         }
         self.ids = seen.ids;
         self.sent = sent;
+        self.received = received;
         let (uploads, waiting) = uploads
             .into_iter()
             .partition(|c| c.upload_state == us::UPLOADING);

@@ -392,6 +392,8 @@ struct Source {
     /// Its place in its upload queue, as it last told it
     /// (`m_nRemoteQueueRank`).
     remote_rank: Option<u16>,
+    /// The file data it sent us (`m_nTransferredDown`).
+    received: u64,
 }
 
 /// A queued source is reasked over UDP this long before its TCP reask is
@@ -492,6 +494,8 @@ pub struct SourcePeer {
     pub parts: Option<Vec<bool>>,
     /// What it calls the asked file (`GetClientFilename`).
     pub file_name: Option<String>,
+    /// The file data it sent us (`GetTransferredDown`).
+    pub transferred_down: u64,
     /// Its connection, while it has one, and whether that came up
     /// obfuscated (filled in by the downloader, which owns connections).
     pub conn: Option<ConnId>,
@@ -1138,6 +1142,7 @@ impl DownloadQueue {
                     file_name: s.file_name.clone(),
                     conn: s.conn,
                     obfuscated: false,
+                    transferred_down: s.received,
                 }
             })
             .collect()
@@ -1245,6 +1250,7 @@ impl DownloadQueue {
                 remote_queue_full: false,
                 hello: None,
                 remote_rank: None,
+                received: 0,
             },
         );
         out.push(Action::Report(Report::SourceAdded {
@@ -1883,7 +1889,10 @@ impl DownloadQueue {
                     s.state = SourceState::Connected;
                     out.push(Action::Report(Report::DownloadStarted { file, addr }));
                 }
-                Event::Received(r) => self.received += r.end - r.start,
+                Event::Received(r) => {
+                    s.received += r.end - r.start;
+                    self.received += r.end - r.start;
+                }
                 Event::SourcesRequested => e.last_sources_asked = Some(now),
                 Event::Sources(list) => {
                     s.last_source_answer = Some(now);

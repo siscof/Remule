@@ -470,6 +470,7 @@ fn download(ecid: u32, hash: u8, status: u8) -> Download {
         completed: 2_500_000,
         transferred: 2_600_000,
         sources: 5,
+        not_current: 3,
         transferring: 0,
         status,
         stopped: false,
@@ -506,6 +507,7 @@ fn downloads_are_told_as_cec_partfile_tag_tells_them() {
     assert_eq!(cmd.child_int(EC_TAG_PARTFILE_SIZE_DONE), 2_500_000);
     assert_eq!(cmd.child_int(EC_TAG_PARTFILE_SIZE_XFER), 2_600_000);
     assert_eq!(cmd.child_int(EC_TAG_PARTFILE_SOURCE_COUNT), 5);
+    assert_eq!(cmd.child_int(EC_TAG_PARTFILE_SOURCE_COUNT_NOT_CURRENT), 3);
     assert_eq!(cmd.child_int(EC_TAG_PARTFILE_STATUS), 1);
     assert_eq!(cmd.child_int(EC_TAG_PARTFILE_PRIO), 11);
     assert_eq!(cmd.child_int(EC_TAG_KNOWNFILE_PRIO), 12);
@@ -621,6 +623,11 @@ fn download_ids_and_speeds_last_while_the_download_does() {
     assert_eq!((v[0].ecid, v[0].status), (two, ec::ps::COMPLETE));
     let v = ids.view(&[p(1, 0, S::Empty, false, false)], temp);
     assert!(v[0].ecid != one && v[0].ecid != two);
+    // `GetNotCurrentSourcesCount`: neither queued nor sending.
+    let mut busy = p(1, 3000, S::Ready, false, false);
+    (busy.sources, busy.queued, busy.downloading) = (7, 2, 1);
+    let v = ids.view(&[busy], temp);
+    assert_eq!((v[0].sources, v[0].not_current), (7, 4));
 }
 
 /// `EC_OP_RENAME_FILE`: a download in progress is renamed by the

@@ -823,7 +823,8 @@ pub async fn run(
         ..Default::default()
     };
     // Connections answering other Kad nodes' firewall checks.
-    let mut connect_backs: JoinSet<()> = JoinSet::new();
+    // Firewall checks answered; each ends with where a UDP ack goes, if one.
+    let mut connect_backs: JoinSet<Option<SocketAddrV4>> = JoinSet::new();
 
     let listener = match tokio::net::TcpListener::bind(("0.0.0.0", c.tcp_port)).await {
         Ok(l) => Some(l),
@@ -1394,8 +1395,7 @@ pub async fn run(
                     }
                     // Another node's firewall check: connect back, unless the
                     // IP filter blocks it or enough are running already.
-                    Some(KadEvent::FirewallCheck { tcp, user_hash, connect_options }) => {
-                        while connect_backs.try_join_next().is_some() {}
+                    Some(KadEvent::FirewallCheck { tcp, user_hash, connect_options, udp }) => {
                         let blocked = c.ip_filter.as_ref().is_some_and(|f| f.blocks_client(*tcp.ip()))
                             || c.bans.is_banned(*tcp.ip(), Instant::now());
                         if !blocked && connect_backs.len() < MAX_CONNECT_BACKS {
@@ -1403,8 +1403,13 @@ pub async fn run(
                             hello.id = our_id;
                             let overhead = c.overhead.clone();
                             connect_backs.spawn(async move {
-                                if let Err(e) = firewall::connect_back(tcp, user_hash, connect_options, hello, overhead).await {
-                                    debug!("Kad firewall check for {tcp}: {e}");
+                                match firewall::connect_back(tcp, user_hash, connect_options, hello, overhead).await {
+                                    Ok(firewall::Ack::Tcp) => None,
+                                    Ok(firewall::Ack::Udp) => Some(udp),
+                                    Err(e) => {
+                                        debug!("Kad firewall check for {tcp}: {e}");
+                                        None
+                                    }
                                 }
                             });
                         }
@@ -1442,6 +1447,13 @@ pub async fn run(
                         let _ = cmd.send(Command::BuddyCallback { buddy_id, file, from });
                     }
                     None => kad_node = None,
+                }
+            }
+            // A firewall check got through to a node before Kad version 7:
+            // Kad acks it over UDP.
+            Some(done) = connect_backs.join_next(), if !connect_backs.is_empty() => {
+                if let (Ok(Some(to)), Some(k)) = (done, &kad_node) {
+                    k.handle.firewalled_ack(to).await;
                 }
             }
             // `FilterServers` after the IP filter changed.

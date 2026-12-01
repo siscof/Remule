@@ -112,6 +112,9 @@ pub enum Event {
         user_hash: Md4Hash,
         /// Its connect options: bit 0 crypt supported, 1 requested, 2 required.
         connect_options: u8,
+        /// Where it asked from: a node before Kad version 7 is acked there,
+        /// over UDP ([`Kad::firewalled_ack`]), not over TCP.
+        udp: SocketAddrV4,
     },
     /// A datagram went out or came in (only with [`Kad::trace_wire`] set).
     Wire(Wire),
@@ -495,6 +498,20 @@ impl Kad {
     /// to its internal port, and its external one if different, keyed with
     /// its verify key; with an error when we already know it (`known`, or it
     /// is in our routing table), as the test would prove nothing.
+    /// `KADEMLIA_FIREWALLED_ACK_RES` to `to` (`SendNullPacket`, plain): we
+    /// got through to the TCP port of a node before Kad version 7 that
+    /// asked us to check it ([`Event::FirewallCheck`]).
+    pub fn firewalled_ack(&mut self, to: SocketAddrV4, now: u64) -> Datagram {
+        self.packet(
+            &KadPacket::FirewalledAckRes,
+            to,
+            0,
+            None,
+            UdpKey::default(),
+            now,
+        )
+    }
+
     pub fn answer_udp_check(
         &mut self,
         to: Ipv4Addr,
@@ -1829,6 +1846,25 @@ impl Kad {
                     tcp: SocketAddrV4::new(*from.ip(), tcp_port),
                     user_hash: Md4Hash(user_hash.to_be_bytes()),
                     connect_options,
+                    udp: from,
+                });
+            }
+            // `ProcessFirewalledRequest`: the Kad 1 check, from nodes before
+            // version 7: the same, but no user hash or connect options.
+            KadPacket::FirewalledReq { tcp_port } => {
+                if self.cfg.tcp_firewalled
+                    || (ip == self.ip_vote.get() && tcp_port == self.cfg.tcp_port)
+                {
+                    return;
+                }
+                let res = KadPacket::FirewalledRes { ip };
+                let d = self.packet(&res, from, 0, None, sender_key, now);
+                out.send.push(d);
+                out.events.push(Event::FirewallCheck {
+                    tcp: SocketAddrV4::new(*from.ip(), tcp_port),
+                    user_hash: Md4Hash::default(),
+                    connect_options: 0,
+                    udp: from,
                 });
             }
             // `ProcessFirewalledResponse`: a node we asked tells us our IP.
@@ -1857,11 +1893,7 @@ impl Kad {
                 }
                 self.recheck.add_confirmation();
             }
-            // Kad 1 checks (from nodes before version 7) are not answered:
-            // the ack would go back over UDP.
-            KadPacket::FirewalledReq { .. }
-            | KadPacket::PublishResAck
-            | KadPacket::Other { .. } => {}
+            KadPacket::PublishResAck | KadPacket::Other { .. } => {}
         }
     }
 }

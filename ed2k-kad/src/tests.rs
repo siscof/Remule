@@ -977,6 +977,7 @@ fn the_tcp_firewall_check() {
             tcp: SocketAddrV4::new(*us.ip(), 4662),
             user_hash: our_hash,
             connect_options: 0x03,
+            udp: us,
         }]
     );
     assert_eq!(net.nodes[0].public_ip(), u32::from(*us.ip()));
@@ -1893,4 +1894,59 @@ fn a_flooding_node_is_banned_and_told() {
     }
     assert_eq!(banned, vec![Event::Banned(*b.ip())]);
     assert_eq!(net.nodes[0].stats.bans, 1);
+}
+
+/// `ProcessFirewalledRequest`: a Kad 1 check (a node before version 7) is
+/// answered with its IP and handed to the application, which connects
+/// back and has Kad ack over UDP (`KADEMLIA_FIREWALLED_ACK_RES`, plain).
+#[test]
+fn kad_1_firewall_checks_are_answered() {
+    let mut rng = StdRng::seed_from_u64(17);
+    let ids = [UInt128::new(rng.gen()), UInt128::new(rng.gen())];
+    let mut net = Net::new(&ids, &mut rng);
+    let (a, b) = (net.addrs[0], net.addrs[1]);
+    let req = KadPacket::FirewalledReq { tcp_port: 4711 };
+    let now = net.now;
+    let out = net.nodes[0].handle(b, &req.to_datagram(), now);
+    let events: Vec<_> = out
+        .events
+        .into_iter()
+        .filter(|e| *e != Event::Connected)
+        .collect();
+    assert_eq!(
+        events,
+        [Event::FirewallCheck {
+            tcp: SocketAddrV4::new(*b.ip(), 4711),
+            user_hash: Md4Hash::default(),
+            connect_options: 0,
+            udp: b,
+        }]
+    );
+    let res: Vec<_> = out
+        .send
+        .iter()
+        .filter(|d| d.to == b)
+        .map(|d| read_as(&net.nodes[1], a, &d.bytes))
+        .collect();
+    assert_eq!(
+        res,
+        [KadPacket::FirewalledRes {
+            ip: u32::from(*b.ip())
+        }]
+    );
+    let ack = net.nodes[0].firewalled_ack(b, now);
+    assert_eq!(ack.to, b);
+    assert_eq!(
+        KadPacket::parse(&ack.bytes).unwrap(),
+        KadPacket::FirewalledAckRes
+    );
+    // A TCP-firewalled node does not check others.
+    let mut cfg = net.nodes[0].config().clone();
+    cfg.tcp_firewalled = true;
+    let mut closed = Kad::new(cfg, now);
+    let out = closed.handle(b, &req.to_datagram(), now);
+    assert!(!out
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::FirewallCheck { .. })));
 }

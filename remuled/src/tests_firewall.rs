@@ -360,15 +360,61 @@ async fn the_daemon_runs_the_kad_firewall_check() {
             }),
         Some(user_hash)
     );
-    let answer = Hello::amule(asker.hash, 0, port, "asker")
-        .to_hello_answer()
+    // Kad version 9 in its hello answer: the ack comes over TCP.
+    let mut answer = Hello::amule(asker.hash, 0, port, "asker");
+    answer.misc2 = Some(ed2k_peer::hello::MiscOptions2::amule(
+        9,
+        ed2k_peer::hello::CryptSettings::default(),
+    ));
+    w.send(&answer.to_hello_answer().unwrap(), Priority::Control)
+        .await
         .unwrap();
-    w.send(&answer, Priority::Control).await.unwrap();
     until(&mut r, |p| {
         is(p, Protocol::Emule, Extended::KadFwTcpCheckAck.into())
     })
     .await
     .expect("the ack");
+
+    // A node before Kad version 7 asks with the Kad 1 request: told its
+    // IP, connected to (plain: no user hash), and acked over UDP.
+    let old = Node::new(21).await;
+    let listener = tokio::net::TcpListener::bind((old.ip(), 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    old.send(&KadPacket::FirewalledReq { tcp_port: port }, udp)
+        .await;
+    let mut told = None;
+    while let Some(p) = old.recv(Duration::from_secs(5)).await {
+        if let KadPacket::FirewalledRes { ip } = p {
+            told = Some(Ipv4Addr::from(ip));
+            break;
+        }
+    }
+    assert_eq!(told, Some(old.ip()));
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .expect("the daemon connects back")
+        .unwrap();
+    let hs = Handshake::Incoming {
+        own_hash: old.hash,
+        max_padding: 0,
+        require: false,
+    };
+    let (mut r, mut w) = establish(stream, hs, cfg()).await.unwrap();
+    until(&mut r, |p| is(p, Protocol::Edonkey, Standard::Hello.into()))
+        .await
+        .expect("the daemon's hello");
+    let answer = Hello::amule(old.hash, 0, port, "old")
+        .to_hello_answer()
+        .unwrap();
+    w.send(&answer, Priority::Control).await.unwrap();
+    let mut acked = false;
+    while let Some(p) = old.recv(Duration::from_secs(5)).await {
+        if p == KadPacket::FirewalledAckRes {
+            acked = true;
+            break;
+        }
+    }
+    assert!(acked, "KADEMLIA_FIREWALLED_ACK_RES over UDP");
 
     stop_tx.send(()).unwrap();
     daemon.await.unwrap().unwrap();

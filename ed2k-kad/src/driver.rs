@@ -80,6 +80,7 @@ enum Command {
     StoreCounts(oneshot::Sender<(usize, usize)>),
     Bootstrap(SocketAddrV4),
     FirewallAck(Ipv4Addr),
+    FirewalledAck(SocketAddrV4),
     ServingBuddy(bool),
     DirectCallback(oneshot::Sender<Option<Option<u16>>>),
     UdpCheckRequest(Ipv4Addr, oneshot::Sender<(u16, u16, u32)>),
@@ -289,6 +290,11 @@ impl KadHandle {
         let _ = self.cmd.send(Command::FirewallAck(ip)).await;
     }
 
+    /// [`Kad::firewalled_ack`]
+    pub async fn firewalled_ack(&self, to: SocketAddrV4) {
+        let _ = self.cmd.send(Command::FirewalledAck(to)).await;
+    }
+
     pub async fn snapshot(&self) -> Option<Snapshot> {
         self.ask(Command::Snapshot).await
     }
@@ -409,6 +415,10 @@ async fn run(
                     }
                     Command::FirewallAck(ip) => {
                         kad.firewall_ack(ip, t);
+                    }
+                    Command::FirewalledAck(to) => {
+                        let d = kad.firewalled_ack(to, t);
+                        socket.send(vec![d]).await;
                     }
                     Command::ServingBuddy(serving) => kad.serving_buddy = serving,
                     Command::DirectCallback(tx) => {

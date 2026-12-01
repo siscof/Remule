@@ -6,8 +6,7 @@
 //! Each node is its label, an untranslated format string ("Uptime: %s"),
 //! with its ID and key, its values (typed so the client can format them),
 //! and its visible children. The nodes, their order, IDs, keys and value
-//! types are aMule's; what remuled does not count yet (banned clients)
-//! reads as zero, as on an aMule that has seen none.
+//! types are aMule's.
 
 use remule_ec::codes::*;
 use remule_ec::{Packet, Tag};
@@ -72,6 +71,8 @@ pub struct TreeData {
     pub buddy: crate::ec::BuddyStatus,
     /// What the protocols cost, each way.
     pub overhead: remule_net::overhead::Totals,
+    /// The peers banned now (`GetBannedCount`).
+    pub banned: u64,
     pub users_on_working: u64,
     pub files_on_working: u64,
     pub total_users: u64,
@@ -654,7 +655,7 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
         Some("clients_filtered"),
         counter(d.clients_filtered),
     );
-    let banned = ids.node("Banned: %s", Some("clients_banned"), counter(0));
+    let banned = ids.node("Banned: %s", Some("clients_banned"), counter(d.banned));
     let mut keys = ids.node("Kad receiver keys", Some("kad_receiver_keys"), Vec::new());
     for ((name, valid, missing), count) in [
         (
@@ -1092,6 +1093,7 @@ impl TreeTrack {
             kad_receiver_keys: now.kad_receiver_keys,
             buddy: now.buddy,
             overhead: now.overhead,
+            banned: now.banned,
             servers_total: now.servers.len() as u64,
             servers_failed: now.servers.iter().filter(|s| s.failed > 0).count() as u64,
             users_on_working: now
@@ -1163,6 +1165,8 @@ pub struct Moment {
     pub buddy: crate::ec::BuddyStatus,
     /// What the protocols cost, each way.
     pub overhead: remule_net::overhead::Totals,
+    /// The peers banned now.
+    pub banned: u64,
     pub servers: Vec<ed2k_formats::server_met::ServerInfo>,
     pub shared_count: u64,
     pub shared_size: u64,

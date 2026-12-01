@@ -409,6 +409,7 @@ pub async fn run_with(
                 let now = Instant::now();
                 let mut a = queue.tick(now);
                 if let Some(up) = uploader.as_mut() {
+                    up.set_downloading(queue.downloading_from());
                     a.extend(up.tick(now, &mut || queue.new_conn_id()));
                 }
                 a.extend(buddies.tick(now));
@@ -513,9 +514,9 @@ pub async fn run_with(
                 }
             }
             accepted = accept(listener.as_ref()) => match accepted {
-                // `CListenSocket::OnAccept`: a peer the IP filter blocks is
-                // hung up on before anything is read.
-                Some(stream) if matches!(stream.peer_addr(), Ok(std::net::SocketAddr::V4(a)) if queue.blocks(*a.ip())) => {
+                // `CListenSocket::OnAccept`: a peer the IP filter blocks, or
+                // a banned one, is hung up on before anything is read.
+                Some(stream) if matches!(stream.peer_addr(), Ok(std::net::SocketAddr::V4(a)) if queue.refuses(*a.ip(), Instant::now())) => {
                     drop(stream);
                     Vec::new()
                 }

@@ -19,6 +19,7 @@ use ed2k_crypto::udp::{self, ClientKey, OwnKeys, SendForm, VerifyKeys};
 use ed2k_kad::node::Datagram;
 use ed2k_types::ed2k::client_udp::Opcode;
 use ed2k_types::{Md4Hash, Protocol};
+use remule_core::bans::BanList;
 use remule_core::download_queue::UdpOut;
 use remule_net::overhead::{self, Dir, Overhead};
 use tokio::net::UdpSocket;
@@ -120,6 +121,7 @@ impl UdpPort {
         user_hash: Md4Hash,
         ed2k: mpsc::UnboundedSender<Ed2kDatagram>,
         overhead: Arc<Overhead>,
+        bans: Arc<BanList>,
     ) -> std::io::Result<UdpPort> {
         let socket = Arc::new(UdpSocket::bind(("0.0.0.0", port)).await?);
         let port = socket.local_addr()?.port();
@@ -132,6 +134,7 @@ impl UdpPort {
             kad_in.clone(),
             trace,
             overhead.clone(),
+            bans,
         ));
         Ok(UdpPort {
             socket,
@@ -188,6 +191,7 @@ async fn receive(
     kad_in: KadIn,
     trace: bool,
     overhead: Arc<Overhead>,
+    bans: Arc<BanList>,
 ) {
     let mut buf = vec![0u8; 16384];
     loop {
@@ -197,6 +201,11 @@ async fn receive(
             Err(_) => continue,
         };
         let SocketAddr::V4(from) = from else { continue };
+        // `CMuleUDPSocket::OnReceive`: nothing from a banned address, eD2k
+        // or Kad.
+        if bans.is_banned(*from.ip(), std::time::Instant::now()) {
+            continue;
+        }
         let datagram = &buf[..n];
         match classify(datagram, from, user_hash) {
             Some(d) => {
@@ -281,6 +290,30 @@ mod tests {
         assert!(!d.obfuscated);
         // Kad, plain: not eD2k.
         assert!(classify(&[0xE4, 0x01], from, theirs).is_none());
+    }
+
+    /// Nothing from a banned address gets through, eD2k or Kad.
+    #[tokio::test]
+    async fn banned_addresses_are_dropped() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let bans = Arc::new(BanList::default());
+        let port = UdpPort::bind(0, Md4Hash([0x42; 16]), tx, Arc::default(), bans.clone())
+            .await
+            .unwrap();
+        let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port.port);
+        let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ping = [0xC5, 0x90, 1, 2, 3];
+        bans.ban(Ipv4Addr::LOCALHOST, std::time::Instant::now());
+        sender.send_to(&ping, to).await.unwrap();
+        let wait = std::time::Duration::from_millis(300);
+        assert!(tokio::time::timeout(wait, rx.recv()).await.is_err());
+        bans.unban(Ipv4Addr::LOCALHOST);
+        sender.send_to(&ping, to).await.unwrap();
+        let d = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.payload, ping);
     }
 
     /// A reask ping is a file request each way, by its payload; what

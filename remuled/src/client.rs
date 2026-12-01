@@ -31,6 +31,7 @@ use ed2k_server::session::Event as ServerEvent;
 use ed2k_server::{ConnectOptions, Login, LoginInfo, ServerClient};
 use ed2k_types::ed2k::SERVERREASKTIME;
 use ed2k_types::Md4Hash;
+use remule_core::bans::BanList;
 use remule_core::credits::Credits;
 use remule_core::download_queue::{DownloadQueue, Endpoint, Origin, QueueConfig, Report};
 use remule_core::downloader::{self, Command, DownloaderConfig, FileOp};
@@ -90,6 +91,8 @@ pub struct ClientConfig {
     pub identity: Arc<Identity>,
     /// What the protocols cost: every link counts its packets here.
     pub overhead: Arc<Overhead>,
+    /// The banned peers (`CClientList`'s ban list).
+    pub bans: Arc<BanList>,
     /// Servers to try in turn; the first that logs in is used.
     pub servers: Vec<SocketAddr>,
     pub obfuscate_server: bool,
@@ -435,7 +438,7 @@ fn ec_status(i: EcInputs<'_>) -> Status {
             .collect(),
         // Set by the caller, with the clients (`ClientsView::into_status`).
         upload_queue: 0,
-        banned: 0,
+        banned: i.c.bans.count(i.now) as u32,
         kad_receiver_keys,
         buddy,
         overhead,
@@ -836,7 +839,15 @@ pub async fn run(
     let udp_port = if c.udp_port == 0 {
         None
     } else {
-        match UdpPort::bind(c.udp_port, c.user_hash, ed2k_udp_tx, c.overhead.clone()).await {
+        match UdpPort::bind(
+            c.udp_port,
+            c.user_hash,
+            ed2k_udp_tx,
+            c.overhead.clone(),
+            c.bans.clone(),
+        )
+        .await
+        {
             Ok(p) => Some(p),
             Err(e) => {
                 warn!("UDP port {}: {e} (no UDP reasks, no Kad)", c.udp_port);
@@ -894,6 +905,7 @@ pub async fn run(
     qc.filter_lan = !c.allow_lan;
     qc.reask = c.reask;
     qc.ip_filter = c.ip_filter.clone();
+    qc.bans = c.bans.clone();
     let ours_for_upload = qc.ours.clone();
     let ours_for_checks = qc.ours.clone();
     let queue = DownloadQueue::new(qc);
@@ -920,6 +932,10 @@ pub async fn run(
         }
         None => None,
     };
+    let uploader = uploader.map(|mut u| {
+        u.set_bans(c.bans.clone());
+        u
+    });
     let mut dl = tokio::spawn(downloader::run_with(
         queue, uploader, dc, listener, cmd_rx, rep_tx,
     ));
@@ -1377,7 +1393,8 @@ pub async fn run(
                     // IP filter blocks it or enough are running already.
                     Some(KadEvent::FirewallCheck { tcp, user_hash, connect_options }) => {
                         while connect_backs.try_join_next().is_some() {}
-                        let blocked = c.ip_filter.as_ref().is_some_and(|f| f.blocks_client(*tcp.ip()));
+                        let blocked = c.ip_filter.as_ref().is_some_and(|f| f.blocks_client(*tcp.ip()))
+                            || c.bans.is_banned(*tcp.ip(), Instant::now());
                         if !blocked && connect_backs.len() < MAX_CONNECT_BACKS {
                             let mut hello = ours_for_checks.clone();
                             hello.id = our_id;
@@ -1407,6 +1424,11 @@ pub async fn run(
                                 let _ = cmd.send(Command::UdpFirewallCheck { tcp, request });
                             }
                         }
+                    }
+                    // A flooding node is banned from the whole client.
+                    Some(KadEvent::Banned(ip)) => {
+                        debug!("[{:>5}s] Kad: {ip} banned for flooding", start.elapsed().as_secs());
+                        c.bans.ban(ip, Instant::now());
                     }
                     Some(KadEvent::UdpFirewalled(f)) => {
                         info!("[{:>5}s] Kad: UDP {}", start.elapsed().as_secs(),
@@ -1716,6 +1738,7 @@ pub async fn run(
                             clients_filtered: c.ip_filter.as_ref().map_or(0, |f| f.filtered_clients()),
                             servers_filtered: c.ip_filter.as_ref().map_or(0, |f| f.filtered_servers()),
                             servers_deleted: server_list.deleted(),
+                            banned: view.banned.into(),
                             kad_receiver_keys: view.kad_receiver_keys,
                             buddy: view.buddy.clone(),
                             overhead: view.overhead,

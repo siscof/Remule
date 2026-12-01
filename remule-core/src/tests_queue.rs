@@ -1513,3 +1513,33 @@ fn a_source_of_two_files_is_one_peer_with_an_a4af_file() {
     assert_eq!((p.origin, p.state), (Origin::Kad, SourceState::Connecting));
     assert_eq!((p.user_hash, p.parts.as_ref()), (None, None));
 }
+
+/// A banned peer is not taken as a source (`CPartFile::AddSources`), nor
+/// let in (`refuses`); once its ban lapses it is.
+#[test]
+fn banned_peers_are_refused() {
+    use crate::bans::{BanList, BAN_TIME};
+
+    let dir = TempDir::new("q-bans");
+    let now = Instant::now();
+    let bans = Arc::new(BanList::default());
+    let mut c = config(&dir);
+    c.bans = bans.clone();
+    let mut q = DownloadQueue::new(c);
+    q.add_file(PartFile::create(&dir.temp(), "x", Md4Hash([5; 16]), 100).unwrap());
+    let ip = Ipv4Addr::new(5, 6, 7, 8);
+    bans.ban(ip, now);
+    assert!(q.refuses(ip, now));
+    assert!(!q.blocks(ip), "not the IP filter's");
+    let ep = Endpoint::new(SocketAddrV4::new(ip, 4662));
+    assert!(q
+        .add_source(Md4Hash([5; 16]), ep, Origin::Server, now)
+        .is_empty());
+    let later = now + BAN_TIME;
+    assert!(!q.refuses(ip, later));
+    assert_eq!(
+        q.add_source(Md4Hash([5; 16]), ep, Origin::Server, later)
+            .len(),
+        1
+    );
+}

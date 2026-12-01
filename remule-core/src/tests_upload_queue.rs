@@ -821,3 +821,61 @@ fn a_waiting_peer_is_listed_with_its_last_hello() {
     assert_eq!(up.queue().hello_of(&Md4Hash([0x11; 16])), Some(hello));
     assert_eq!(up.queue().hello_of(&Md4Hash([0x12; 16])), None);
 }
+
+/// `CheckForAggressive`: a peer that asks again within `MIN_REQUESTTIME`
+/// scores 3 each time and is banned at 10: its fifth quick request goes
+/// unanswered and it leaves the queue. One we download from is spared.
+#[test]
+fn an_aggressive_peer_is_banned() {
+    use std::net::SocketAddrV4;
+    use std::sync::Arc;
+
+    use ed2k_peer::udp::UdpPacket;
+
+    use crate::bans::BanList;
+
+    for downloading in [false, true] {
+        let dir = TempDir::new("upload-aggressive");
+        let (mut up, mut d, _, now) = callback_setup(&dir);
+        let bans = Arc::new(BanList::default());
+        up.set_bans(bans.clone());
+        let user = Md4Hash([0x11; 16]);
+        if downloading {
+            up.set_downloading([user].into());
+        }
+        // Its first request, over TCP.
+        queue_then_go_idle(&mut up, &mut d, now);
+        let v = up
+            .queue()
+            .hello_of(&user)
+            .and_then(|h| h.misc1)
+            .map_or(0, |m| m.udp_version);
+        let ping = UdpPacket::ReaskFilePing {
+            file: d.pf.hash(),
+            parts: None,
+            complete_sources: None,
+        }
+        .to_datagram(v);
+        let ip = Ipv4Addr::new(10, 0, 0, 9);
+        let from = SocketAddrV4::new(ip, 4672);
+        // A minute apart: 3, 6, 9, answered.
+        for i in 1..=3 {
+            let a = up.udp_reask(from, &ping, now + Duration::from_secs(60 * i));
+            assert_eq!(a.len(), 1, "answered: {a:?}");
+        }
+        let at = now + Duration::from_secs(240);
+        let a = up.udp_reask(from, &ping, at);
+        assert_eq!(bans.is_banned(ip, at), !downloading);
+        if downloading {
+            assert_eq!(a.len(), 1);
+            assert_eq!(up.queue().waiting_count(), 1);
+            continue;
+        }
+        assert!(a.is_empty(), "{a:?}");
+        assert_eq!(up.queue().waiting_count(), 0);
+        assert_eq!(bans.count(at), 1);
+        // Banned, it gets nothing more.
+        let at = at + Duration::from_secs(1_000);
+        assert!(up.udp_reask(from, &ping, at).is_empty());
+    }
+}

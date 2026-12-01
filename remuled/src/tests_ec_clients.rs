@@ -41,6 +41,7 @@ fn slot(last: u8, sent: u64) -> UploadView {
         credit_ratio: 1.0,
         obfuscated: false,
         os_info: None,
+        up_parts: None,
     }
 }
 
@@ -392,5 +393,24 @@ fn a_client_tells_friendship_and_shared_view() {
     assert_eq!(
         (v.uploads[0].no_view_shared, v.uploads[1].no_view_shared),
         (false, true)
+    );
+}
+
+/// `GetUpPartStatus`: what an uploading client has of the file it asks
+/// us for, as a bit buffer, when it said.
+#[test]
+fn a_client_tells_what_it_has_of_our_file() {
+    use remule_ec::codes::*;
+    let mut ids = ClientIds::default();
+    let mut s = slot(1, 0);
+    s.up_parts = Some(vec![true, false, true]);
+    let v = view(&mut ids, vec![s, slot(2, 0)], Vec::new());
+    let t = crate::ec::client_tag(&v.uploads[0], EC_DETAIL_INC_UPDATE);
+    let tag = t.child(EC_TAG_CLIENT_UPLOAD_PART_STATUS).unwrap();
+    assert_eq!(tag.data, [0b101]);
+    let t = crate::ec::client_tag(&v.uploads[1], EC_DETAIL_INC_UPDATE);
+    assert!(
+        !t.has(EC_TAG_CLIENT_UPLOAD_PART_STATUS),
+        "not said: not sent"
     );
 }

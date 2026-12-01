@@ -221,6 +221,7 @@ impl ClientIds {
                 no_view_shared: true,
                 obfuscation: obfuscation_status(v.hello.as_ref(), v.obfuscated),
                 os_info: v.os_info.clone().unwrap_or_default(),
+                upload_parts: v.up_parts.clone(),
                 ..Default::default()
             };
             if let Some(h) = &v.hello {

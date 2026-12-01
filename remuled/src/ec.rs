@@ -369,6 +369,9 @@ pub struct Client {
     pub no_view_shared: bool,
     /// `GetClientOSInfo`: its OS, as it told it.
     pub os_info: String,
+    /// `GetUpPartStatus`: what it has of the file it asks us for, a flag
+    /// per part, when it said.
+    pub upload_parts: Option<Vec<bool>>,
     /// `GetCreditRatio`, in thousandths (1000 to 10000).
     pub credit_ratio_milli: u32,
     /// [`us`]: [`us::UPLOADING`] for an upload slot.
@@ -486,9 +489,8 @@ fn bit_buffer(bits: &[bool]) -> Vec<u8> {
     v
 }
 
-/// `CEC_UpDownClient_Tag`. What remule does not keep (score, credits
-/// ratio, obfuscation, version, OS, the part being downloaded) goes as
-/// zeros and blanks.
+/// `CEC_UpDownClient_Tag`. What remule does not keep (its country, the
+/// mod capabilities) goes as zeros and blanks.
 pub fn client_tag(u: &Client, detail: u8) -> Tag {
     let ip = |a: std::net::Ipv4Addr| u64::from(u32::from_le_bytes(a.octets()));
     let int = |name: u16, v: u64| Tag::int(name, v);
@@ -594,6 +596,9 @@ pub fn client_tag(u: &Client, detail: u8) -> Tag {
             EC_TAG_CLIENT_LAST_DOWNLOADING_PART,
             s.last_downloading_part.into(),
         ));
+    }
+    if let Some(p) = &u.upload_parts {
+        add(Tag::custom(EC_TAG_CLIENT_UPLOAD_PART_STATUS, bit_buffer(p)));
     }
     t
 }

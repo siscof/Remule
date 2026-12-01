@@ -181,3 +181,38 @@ fn a_waiting_peer_is_a_client_on_the_queue() {
     let v = view(&mut ids, vec![slot(1, 500), slot(3, 900)], Vec::new());
     assert_eq!(v.uploads[1].speed, 700);
 }
+
+/// The upload queue's length is the peers waiting in it: what the stats
+/// tell (`EC_TAG_STATS_UL_QUEUE_LEN`) and the tree's waiting uploads.
+#[test]
+fn the_queue_length_is_the_peers_waiting() {
+    let mut ids = ClientIds::default();
+    let on_queue = |n| {
+        let mut w = slot(n, 0);
+        w.on_queue = true;
+        w
+    };
+    let v = view(
+        &mut ids,
+        vec![slot(1, 500), on_queue(2), on_queue(3)],
+        vec![peer(4, None)],
+    );
+    let mut s = crate::ec::Status::default();
+    v.into_status(&mut s);
+    assert_eq!(s.upload_queue, 2);
+    assert_eq!(
+        (
+            s.uploads.len(),
+            s.waiting_clients.len(),
+            s.source_clients.len()
+        ),
+        (1, 2, 1)
+    );
+    let p = crate::ec::stats_reply(&s, remule_ec::codes::EC_DETAIL_FULL);
+    assert_eq!(
+        p.tag(remule_ec::codes::EC_TAG_STATS_UL_QUEUE_LEN)
+            .unwrap()
+            .as_int(),
+        2
+    );
+}

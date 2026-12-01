@@ -433,6 +433,7 @@ fn ec_status(i: EcInputs<'_>) -> Status {
             .zip(q.by_origin)
             .map(|(sf, n)| (sf, n as u64))
             .collect(),
+        // Set by the caller, with the clients (`ClientsView::into_status`).
         upload_queue: 0,
         banned: 0,
         kad_receiver_keys,
@@ -1823,19 +1824,14 @@ pub async fn run(
                                     Ok(()) => rx.await.unwrap_or_default(),
                                     Err(_) => Vec::new(),
                                 };
-                                let mut clients = client_ids.view(slots, peers, crate::ec_clients::Files {
+                                let clients = client_ids.view(slots, peers, crate::ec_clients::Files {
                                     upload: &mut |h| {
                                         let ecid = download_ids.ecid_of(h).unwrap_or_else(|| shared_state.ecid(h));
                                         (ecid, names.get(h).cloned().unwrap_or_default())
                                     },
                                     download: &|h| download_ids.ecid_of(h).unwrap_or(0),
                                 });
-                                for d in &mut status.downloads {
-                                    d.a4af_ids = clients.a4af.remove(&d.hash).unwrap_or_default();
-                                }
-                                status.uploads = clients.uploads;
-                                status.waiting_clients = clients.waiting;
-                                status.source_clients = clients.sources;
+                                clients.into_status(&mut status);
                             }
                             tree_track.sample(
                                 statistics.uptime(now).as_secs(),

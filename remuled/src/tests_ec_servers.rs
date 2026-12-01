@@ -1637,3 +1637,57 @@ async fn server_and_server_list_links_and_paused_downloads() {
         .unwrap()
         .unwrap();
 }
+
+/// `FilterServers` after the IP filter changed: the servers it now blocks
+/// leave the list, counted filtered and deleted, one known by its host
+/// name spared; when the one we are logged into goes, we hang up and
+/// connect to another.
+#[test]
+fn a_changed_ip_filter_drops_the_servers_it_blocks() {
+    use ed2k_formats::ipfilter::{IpFilter, IpFilterFile};
+    use remule_core::ip_filter::AddressFilter;
+
+    let addrs = [a(1), a(2), a(3)];
+    let mut by_name = info(3);
+    by_name.dyn_ip = "server3.example".into();
+    let mut list = ServerList::new(&addrs, Some(&met(&[info(1), info(2), by_name])));
+    let mut connector = Connector::new(addrs.to_vec(), false, true);
+    connector.connect_to(a(2));
+    connector.logged_in();
+    let none = AddressFilter::new(IpFilter::default(), 127, true, true);
+    let now = Instant::now();
+    assert!(ec_servers::filter_servers(&mut list, &mut connector, &none, now).is_empty());
+    assert_eq!(list.entries().len(), 3);
+    // 10.0.0.2 and .3 blocked: .2 goes (ours: hang up, try .1); .3 is
+    // known by name and stays.
+    let file = IpFilterFile::parse(b"10.0.0.2 - 10.0.0.3 , 100 , test\n");
+    let filter = AddressFilter::new(IpFilter::build(&[&file]), 127, true, true);
+    let e = ec_servers::filter_servers(&mut list, &mut connector, &filter, now);
+    let to1 = Next::Connect(Attempt {
+        addr: a(1),
+        obfuscated: false,
+    });
+    assert_eq!(
+        e,
+        [
+            Effect::CancelAttempt,
+            Effect::Disconnect,
+            Effect::Follow(to1)
+        ]
+    );
+    let left: Vec<_> = list.entries().iter().map(|s| s.ip).collect();
+    assert_eq!(
+        left,
+        [
+            Some(Ipv4Addr::new(10, 0, 0, 1)),
+            Some(Ipv4Addr::new(10, 0, 0, 3))
+        ]
+    );
+    assert_eq!((list.deleted(), filter.filtered_servers()), (1, 1));
+    // Not logged into one of them: nothing more to do.
+    let file = IpFilterFile::parse(b"10.0.0.1 - 10.0.0.1 , 100 , test\n");
+    let filter = AddressFilter::new(IpFilter::build(&[&file]), 127, true, true);
+    let e = ec_servers::filter_servers(&mut list, &mut connector, &filter, now);
+    assert!(e.is_empty(), "{e:?}");
+    assert_eq!(list.entries().len(), 1);
+}

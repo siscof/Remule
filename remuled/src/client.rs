@@ -878,6 +878,8 @@ pub async fn run(
     // A list of this update loaded (`m_serverMetLoaded`).
     let mut server_met_loaded = false;
     let (nodes_tx, mut nodes_rx) = mpsc::unbounded_channel::<Result<Vec<u8>, String>>();
+    // An IP filter reload or update is done: the servers it blocks go.
+    let (filter_done_tx, mut filter_done_rx) = mpsc::unbounded_channel::<()>();
     // The servers' status pings.
     let mut server_stats = crate::server_stats::ServerStats::default();
     // Sources asked of the other servers over UDP, and the downloads seen
@@ -1442,6 +1444,29 @@ pub async fn run(
                     None => kad_node = None,
                 }
             }
+            // `FilterServers` after the IP filter changed.
+            Some(()) = filter_done_rx.recv() => {
+                if let Some(f) = c.ip_filter.clone() {
+                    let t = start.elapsed();
+                    for e in crate::ec_servers::filter_servers(&mut server_list, &mut connector, &f, Instant::now()) {
+                        match e {
+                            Effect::CancelAttempt => attempting = None,
+                            Effect::Disconnect => {
+                                info!("[{:>5}s] disconnected from the server", t.as_secs());
+                                server = None;
+                                server_since = None;
+                                our_id = 0;
+                                let _ = cmd.send(Command::SetOurId { id: 0, public_ip: None });
+                                let was = reach;
+                                reach.high_id = false;
+                                log_reach(t, was, reach);
+                            }
+                            Effect::Follow(next) => follow(next, &c, &mut attempting, t),
+                            _ => {}
+                        }
+                    }
+                }
+            }
             r = &mut dl => {
                 finished = Some(r.map_err(|e| e.to_string())?);
                 break;
@@ -1666,7 +1691,11 @@ pub async fn run(
                     Some(Control::IpFilterReload) => {
                         if let Some(f) = c.ip_filter.clone() {
                             let dir = c.config.clone();
-                            tokio::task::spawn_blocking(move || crate::config::reload_ip_filter(&dir, &f));
+                            let done = filter_done_tx.clone();
+                            tokio::spawn(async move {
+                                let _ = tokio::task::spawn_blocking(move || crate::config::reload_ip_filter(&dir, &f)).await;
+                                let _ = done.send(());
+                            });
                         }
                     }
                     Some(Control::NodesUpdate(url)) => {
@@ -1677,7 +1706,11 @@ pub async fn run(
                     }
                     Some(Control::IpFilterUpdate(url)) => {
                         if let Some(f) = c.ip_filter.clone() {
-                            tokio::spawn(update_ip_filter(c.config.clone(), url, f));
+                            let (dir, done) = (c.config.clone(), filter_done_tx.clone());
+                            tokio::spawn(async move {
+                                update_ip_filter(dir, url, f).await;
+                                let _ = done.send(());
+                            });
                         }
                     }
                     Some(Control::Shared(req)) => {

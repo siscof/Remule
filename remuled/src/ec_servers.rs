@@ -678,6 +678,45 @@ fn connect_any(ctx: &mut Ctx<'_>, out: &mut Vec<Effect>) {
     out.push(Effect::Follow(next));
 }
 
+/// `CServerList::FilterServers`, once the IP filter changed: the listed
+/// servers it now blocks are removed (`RemoveServer`, counted filtered and
+/// deleted; one known by its host name is spared). When the one we are
+/// logged into is among them, we connect to another (`ConnectToAnyServer`).
+pub fn filter_servers(
+    list: &mut ServerList,
+    connector: &mut Connector,
+    filter: &AddressFilter,
+    now: Instant,
+) -> Vec<Effect> {
+    let blocked: Vec<SocketAddrV4> = list
+        .entries()
+        .iter()
+        .filter(|s| s.dyn_ip.is_empty())
+        .filter_map(|s| Some(SocketAddrV4::new(s.ip?, s.port)))
+        .filter(|a| filter.blocks_server(*a.ip()))
+        .collect();
+    let current = connector.connected().and_then(|a| v4(a.addr));
+    for &a in &blocked {
+        list.remove(a);
+        connector.remove(SocketAddr::V4(a));
+    }
+    let mut out = Vec::new();
+    if current.is_some_and(|c| blocked.contains(&c)) {
+        warn!("Local server is filtered by the IPFilters, reconnecting to a different server!");
+        connector.stop();
+        out.push(Effect::CancelAttempt);
+        if connector.disconnect() {
+            out.push(Effect::Disconnect);
+        }
+        let next = connector.start(now);
+        if next == Next::Idle {
+            warn!("No valid servers to which to connect found in server list");
+        }
+        out.push(Effect::Follow(next));
+    }
+    out
+}
+
 /// `ConnectToServer`.
 fn connect_to(ctx: &mut Ctx<'_>, addr: SocketAddrV4, out: &mut Vec<Effect>) {
     ctx.connector.stop();

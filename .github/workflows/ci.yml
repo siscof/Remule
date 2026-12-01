@@ -73,12 +73,22 @@ jobs:
   # edge-triggered epoll, and bytes that land before the wait is re-armed
   # never wake it (fixed upstream in 3.x, amule-org/amule ee5289884). The
   # stall hit a stock-2.3.3 source as often as remule.
+  #
+  # Split in parts that run side by side: the UDP reask, whose waits make
+  # it the longest, apart from the rest.
   amule-interop:
+    name: amule-interop (${{ matrix.source }}, ${{ matrix.part }})
     strategy:
       fail-fast: false
       matrix:
-        # amule: the control, the same aMule as the source instead of remule.
-        source: [remule, amule]
+        include:
+          - source: remule
+            part: transfers
+          - source: remule
+            part: reask
+          # amule: the control, the same aMule as the source instead of remule.
+          - source: amule
+            part: transfers
     runs-on: ubuntu-latest
     container: fedora:latest
     timeout-minutes: 20
@@ -104,39 +114,48 @@ jobs:
       - name: Build remule
         run: cargo build --release -p remule-cli
       - name: aMule downloads from remule
+        if: matrix.part == 'transfers'
         run: bash scripts/interop/amule-downloads-from-remule.sh
         env:
           SOURCE: ${{ matrix.source }}
       # MIGRATION_PLAN.md 4.M: aMule to remule obfuscated, remule found
       # through the server with its user hash.
       - name: aMule downloads from remule, obfuscated
-        if: matrix.source == 'remule'
+        if: matrix.source == 'remule' && matrix.part == 'transfers'
         run: bash scripts/interop/amule-downloads-from-remule.sh
         env:
           OBFUSCATED: 1
       # MIGRATION_PLAN.md 4.M: the other way, obfuscated; once is enough.
       - name: remule downloads from aMule, obfuscated
-        if: matrix.source == 'remule'
+        if: matrix.source == 'remule' && matrix.part == 'transfers'
         run: bash scripts/interop/remule-downloads-from-amule.sh
       # MIGRATION_PLAN.md 8.M: each resumes a download the other started.
       - name: aMule and remule resume each other's .part
-        if: matrix.source == 'remule'
+        if: matrix.source == 'remule' && matrix.part == 'transfers'
         run: bash scripts/interop/part-files-cross-resume.sh
       # MIGRATION_PLAN.md 8.6: remule, queued by aMule, asks again over UDP.
       - name: UDP reask, remule asks aMule
-        if: matrix.source == 'remule'
+        if: matrix.part == 'reask'
         run: bash scripts/interop/udp-reask-with-amule.sh
         env:
           DIRECTION: remule-asks
       # MIGRATION_PLAN.md 4.M: UDP obfuscation against aMule, on Kad.
       - name: Kad with aMule, obfuscated
-        if: matrix.source == 'remule'
+        if: matrix.source == 'remule' && matrix.part == 'transfers'
         run: bash scripts/interop/kad-obfuscated-with-amule.sh
 
   # MIGRATION_PLAN.md 11.M: the unmodified C++ amulecmd and amulegui drive
   # remuled. No release has the SRP login yet (it came after 3.2.0), so both
   # are built from the aMule-org commit remule is ported from, and cached.
+  #
+  # Split in parts that run side by side: amuleapi's curl suite, the
+  # longest, apart from the rest.
   amulecmd-interop:
+    name: amulecmd-interop (${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [clients, amuleapi]
     runs-on: ubuntu-latest
     container: fedora:latest
     timeout-minutes: 45
@@ -151,6 +170,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.part }}
       - name: Cache amulecmd, amulegui, amuleapi and amuled
         id: amulecmd-cache
         uses: actions/cache@v4
@@ -188,28 +209,36 @@ jobs:
           cp -R unittests/curl-tests /opt/amulecmd/tree/unittests/
           cp -R src/webapi/static /opt/amulecmd/tree/src/webapi/
       - name: Build remuled, remulecmd, remule-gui and gui_check
+        if: matrix.part == 'clients'
         run: |
           cargo build --release -p remuled -p remulecmd -p remule-gui -p remule-cli
           cargo build --release -p remule-ec --example gui_check
+      - name: Build remuled
+        if: matrix.part == 'amuleapi'
+        run: cargo build --release -p remuled
       # MIGRATION_PLAN.md 8.6: aMule, queued by remule, asks again over UDP.
       # Only this aMule has SourceReaskMinutes (1 minute here: its least,
       # 15, is lowered when it is built).
       - name: UDP reask, aMule asks remule
+        if: matrix.part == 'clients'
         run: bash scripts/interop/udp-reask-with-amule.sh
         env:
           DIRECTION: amule-asks
           AMULED: /opt/amulecmd/amuled
           AMULECMD: /opt/amulecmd/amulecmd
       - name: amulecmd drives remuled
+        if: matrix.part == 'clients'
         run: bash scripts/interop/amulecmd-drives-remuled.sh
         env:
           AMULECMD: /opt/amulecmd/amulecmd
       # MIGRATION_PLAN.md 11.9: remulecmd prints what amulecmd prints.
       - name: remulecmd matches amulecmd
+        if: matrix.part == 'clients'
         run: bash scripts/interop/remulecmd-matches-amulecmd.sh
         env:
           AMULECMD: /opt/amulecmd/amulecmd
       - name: amulegui drives remuled
+        if: matrix.part == 'clients'
         run: xvfb-run -a bash scripts/interop/amulegui-drives-remuled.sh
         env:
           AMULECMD: /opt/amulecmd/amulecmd
@@ -217,12 +246,14 @@ jobs:
       # MIGRATION_PLAN.md 13.M: remule-gui against the C++ amuled it was
       # written for: what it asks, then the GUI on each page, under Xvfb.
       - name: remule-gui against amuled
+        if: matrix.part == 'clients'
         run: xvfb-run -a -s '-screen 0 1400x900x24' bash scripts/interop/remule-gui-on-daemon.sh
         env:
           DAEMON: /opt/amulecmd/amuled
       # MIGRATION_PLAN.md 12.1: the unmodified amuleapi in front of remuled,
       # tested with aMule's own curl suite.
       - name: amuleapi's curl suite against remuled
+        if: matrix.part == 'amuleapi'
         run: bash scripts/interop/amuleapi-on-remuled.sh
         env:
           AMULEAPI: /opt/amulecmd/amuleapi
@@ -230,6 +261,7 @@ jobs:
       # MIGRATION_PLAN.md 12.M: aMule's web UI, served by the unmodified
       # amuleapi, driven in Chromium against remuled.
       - name: Install Playwright and Chromium
+        if: matrix.part == 'clients'
         run: |
           dnf install -y --setopt=install_weak_deps=False nodejs npm \
             nss atk at-spi2-atk cups-libs libdrm libxkbcommon mesa-libgbm alsa-lib \
@@ -238,6 +270,7 @@ jobs:
           npm install --no-audit --no-fund playwright@1.63.0
           npx playwright install chromium
       - name: aMule's web UI against remuled
+        if: matrix.part == 'clients'
         run: bash scripts/interop/webui-on-remuled.sh
         env:
           NODE_PATH: /opt/pw/node_modules

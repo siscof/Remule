@@ -173,10 +173,19 @@ for page in networks searches transfers shared statistics; do
 		>"$WORK/gui-$page.log" 2>&1 &
 	gui=$!
 	PIDS+=($gui)
-	sleep 6
-	kill -0 "$gui" 2>/dev/null || fail "remule-gui exited on the $page page"
-	after=$(daemon_log | grep -c "Access granted")
+	# Its login, within 30 s: the first start under Xvfb (fonts, GL) can
+	# take longer than the rest.
+	after=$before
+	for _ in $(seq 60); do
+		kill -0 "$gui" 2>/dev/null || fail "remule-gui exited on the $page page"
+		after=$(daemon_log | grep -c "Access granted")
+		[ "$after" -gt "$before" ] && break
+		sleep 0.5
+	done
 	[ "$after" -gt "$before" ] || fail "remule-gui did not log in ($page)"
+	# Then up a while on the page, its first requests answered.
+	sleep 3
+	kill -0 "$gui" 2>/dev/null || fail "remule-gui exited on the $page page"
 	if [ -n "${SHOTS:-}" ]; then
 		import -window root "$SHOTS/$page.png" 2>/dev/null || echo "no screenshot of $page"
 	fi

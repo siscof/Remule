@@ -1621,8 +1621,8 @@ fn our_hello_tells_our_buddy() {
 fn a_source_counts_what_it_sent() {
     let (_dir, d, h, q) = setup("q-received");
     let mut w = World::new(q);
-    // The first part only: the download does not finish, the source stays.
-    let s = seeder_at(1, &d, &h, PartStatus::Parts(vec![true, false, false]));
+    // The second part only: the download does not finish, the source stays.
+    let s = seeder_at(1, &d, &h, PartStatus::Parts(vec![false, true, false]));
     let ep = s.endpoint();
     w.add_seeder(s);
     w.add_source(h.ed2k, ep);
@@ -1631,4 +1631,17 @@ fn a_source_counts_what_it_sent() {
     let peers = w.q.source_peers();
     assert_eq!(peers.len(), 1);
     assert_eq!(peers[0].transferred_down, received);
+    // The part its blocks were of (`m_lastDownloadingPart`).
+    assert_eq!(peers[0].last_downloading_part, 1);
+}
+
+/// `GetNextRequestedPart`: the first pending block outside the part being
+/// downloaded, else the last pending one's part; 0xffff with none.
+#[test]
+fn the_next_requested_part() {
+    use crate::download_queue::next_requested_part;
+    assert_eq!(next_requested_part(&[], 3), 0xffff);
+    assert_eq!(next_requested_part(&[3, 3, 4, 5], 3), 4);
+    assert_eq!(next_requested_part(&[3, 3], 3), 3);
+    assert_eq!(next_requested_part(&[1, 3], 3), 1);
 }

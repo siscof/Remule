@@ -241,6 +241,8 @@ impl ClientIds {
             received.insert(p.addr, p.transferred_down);
             let side = SourceSide {
                 transferred_down: p.transferred_down,
+                next_requested_part: p.next_requested_part,
+                last_downloading_part: p.last_downloading_part,
                 down_speed: p.transferred_down.saturating_sub(before),
                 state: download_state(&p),
                 from: source_from(p.origin),

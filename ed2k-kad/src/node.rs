@@ -212,6 +212,48 @@ pub struct Stats {
     pub obfuscated_in: u64,
     /// Packets sent obfuscated.
     pub obfuscated_out: u64,
+    /// The requests that should carry the receiver key we gave their
+    /// sender, by [`ReceiverKeyHandler`]: how many did (valid) and did not
+    /// (missing) (`CKadReceiverKeyCounts`).
+    pub receiver_keys: [ReceiverKeyCount; ReceiverKeyHandler::COUNT],
+}
+
+/// How many requests of one kind carried a valid receiver key, and not.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReceiverKeyCount {
+    pub valid: u64,
+    pub missing: u64,
+}
+
+/// The requests whose receiver key is counted (`EKadReceiverKeyHandler`),
+/// in aMule's order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiverKeyHandler {
+    KeywordPublish,
+    SourcePublish,
+    NotesPublish,
+    FirewallCheck,
+    Firewall2Check,
+    FindBuddy,
+    Callback,
+}
+
+impl ReceiverKeyHandler {
+    pub const COUNT: usize = 7;
+
+    /// The handler a request goes to, if its key is counted.
+    pub fn of(packet: &KadPacket) -> Option<Self> {
+        Some(match packet {
+            KadPacket::PublishKeyReq { .. } => Self::KeywordPublish,
+            KadPacket::PublishSourceReq { .. } => Self::SourcePublish,
+            KadPacket::PublishNotesReq { .. } => Self::NotesPublish,
+            KadPacket::FirewalledReq { .. } => Self::FirewallCheck,
+            KadPacket::Firewalled2Req { .. } => Self::Firewall2Check,
+            KadPacket::FindBuddyReq { .. } => Self::FindBuddy,
+            KadPacket::CallbackReq { .. } => Self::Callback,
+            _ => return None,
+        })
+    }
 }
 
 /// The node.
@@ -599,7 +641,7 @@ impl Kad {
     }
 
     /// Our verify key for `ip` (`GetUDPVerifyKey`).
-    fn verify_key(&self, ip: u32) -> u32 {
+    pub(crate) fn verify_key(&self, ip: u32) -> u32 {
         udp::udp_verify_key(self.cfg.udp_key_secret, Ipv4Addr::from(ip))
     }
 
@@ -760,6 +802,21 @@ impl Kad {
         now: u64,
     ) -> Datagram {
         self.packet(p, to, version, crypt_id, UdpKey::default(), now)
+    }
+
+    /// As [`send_to_test`](Self::send_to_test), carrying `key` as the
+    /// receiver key.
+    #[cfg(test)]
+    pub(crate) fn packet_for_test(
+        &mut self,
+        p: &KadPacket,
+        to: SocketAddrV4,
+        version: u8,
+        crypt_id: Option<UInt128>,
+        key: UdpKey,
+        now: u64,
+    ) -> Datagram {
+        self.packet(p, to, version, crypt_id, key, now)
     }
 
     fn send_to_contact(&mut self, p: &KadPacket, c: &Contact, now: u64) -> Datagram {
@@ -1160,6 +1217,16 @@ impl Kad {
             }
         }
         self.last_contact = now;
+        // `AddKadReceiverKeyObservation`, as each of these handlers starts
+        // (the Kad 1 firewall check too, which we do not answer).
+        if let Some(h) = ReceiverKeyHandler::of(&packet) {
+            let c = &mut self.stats.receiver_keys[h as usize];
+            if valid_receiver_key {
+                c.valid += 1;
+            } else {
+                c.missing += 1;
+            }
+        }
         self.dispatch(packet, from, valid_receiver_key, sender_key, now, &mut out);
         out
     }

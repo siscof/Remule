@@ -199,6 +199,7 @@ fn busy() -> Status {
         source_origins: Vec::new(),
         upload_queue: 0,
         banned: 0,
+        kad_receiver_keys: Default::default(),
         downloads: Vec::new(),
         uploads: Vec::new(),
         waiting_clients: Vec::new(),

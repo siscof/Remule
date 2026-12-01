@@ -6,8 +6,8 @@
 //! Each node is its label, an untranslated format string ("Uptime: %s"),
 //! with its ID and key, its values (typed so the client can format them),
 //! and its visible children. The nodes, their order, IDs, keys and value
-//! types are aMule's; what remuled does not count yet (overheads, client
-//! types, Kad buddies) reads as zero, as on an aMule that has seen none.
+//! types are aMule's; what remuled does not count yet (overheads, banned
+//! clients, Kad buddies) reads as zero, as on an aMule that has seen none.
 
 use remule_ec::codes::*;
 use remule_ec::{Packet, Tag};
@@ -65,6 +65,8 @@ pub struct TreeData {
     pub servers_deleted: u64,
     /// Servers the IP filter blocked, each check counted (`AddFilteredServer`).
     pub servers_filtered: u64,
+    /// The Kad requests with and without our receiver key, by handler.
+    pub kad_receiver_keys: crate::ec::KadReceiverKeys,
     pub users_on_working: u64,
     pub files_on_working: u64,
     pub total_users: u64,
@@ -646,7 +648,7 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
     );
     let banned = ids.node("Banned: %s", Some("clients_banned"), counter(0));
     let mut keys = ids.node("Kad receiver keys", Some("kad_receiver_keys"), Vec::new());
-    for (name, valid, missing) in [
+    for ((name, valid, missing), count) in [
         (
             "Keyword publish",
             "kad_recv_key_keyword_publish_valid",
@@ -682,12 +684,15 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
             "kad_recv_key_callback_valid",
             "kad_recv_key_callback_missing",
         ),
-    ] {
+    ]
+    .into_iter()
+    .zip(d.kad_receiver_keys)
+    {
         let mut h = ids.node(name, None, Vec::new());
         h.children
-            .push(ids.node("Keys valid: %s", Some(valid), counter(0)));
+            .push(ids.node("Keys valid: %s", Some(valid), counter(count.valid)));
         h.children
-            .push(ids.node("Keys missing: %s", Some(missing), counter(0)));
+            .push(ids.node("Keys missing: %s", Some(missing), counter(count.missing)));
         keys.children.push(h);
     }
     // CStatTreeItemTotalClients: known and unknown, then known.
@@ -1045,6 +1050,7 @@ impl TreeTrack {
             clients_filtered: now.clients_filtered,
             servers_deleted: now.servers_deleted,
             servers_filtered: now.servers_filtered,
+            kad_receiver_keys: now.kad_receiver_keys,
             servers_total: now.servers.len() as u64,
             servers_failed: now.servers.iter().filter(|s| s.failed > 0).count() as u64,
             users_on_working: now
@@ -1110,6 +1116,8 @@ pub struct Moment {
     pub servers_filtered: u64,
     /// Servers removed this session.
     pub servers_deleted: u64,
+    /// The Kad requests with and without our receiver key, by handler.
+    pub kad_receiver_keys: crate::ec::KadReceiverKeys,
     pub servers: Vec<ed2k_formats::server_met::ServerInfo>,
     pub shared_count: u64,
     pub shared_size: u64,

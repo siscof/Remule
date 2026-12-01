@@ -127,6 +127,9 @@ pub enum Event {
     DownloadStarted,
     /// Data stored in the file.
     Received(Range<u64>),
+    /// A compressed piece inflated to this many bytes more than came in
+    /// (`m_iGainDueToCompression`).
+    CompressionGain(u64),
     /// A compressed block did not inflate; it was given back to the file.
     BlockFailed(Range<u64>),
     /// The transfer ended: the peer ran out of slots for us, or stalled.
@@ -855,6 +858,10 @@ impl Session {
         let end = start + buf.len() as u64;
         file.write(start, &buf);
         out.events.push(Event::Received(start..end));
+        if buf.len() > b.data.len() {
+            out.events
+                .push(Event::CompressionGain((buf.len() - b.data.len()) as u64));
+        }
         self.written(i, end, file, out);
     }
 

@@ -248,6 +248,7 @@ impl ClientIds {
                 from: source_from(p.origin),
                 request_file: (files.download)(&p.file),
                 remote_filename: p.file_name.clone().unwrap_or_default(),
+                old_remote_rank: p.old_remote_rank.unwrap_or(0),
                 remote_rank: if p.remote_queue_full {
                     0xffff
                 } else {

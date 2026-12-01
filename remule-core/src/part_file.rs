@@ -183,6 +183,8 @@ pub struct PartFile {
     events: Vec<FileEvent>,
     /// Bytes thrown away by failed hash checks (`m_iLostDueToCorruption`).
     lost_to_corruption: u64,
+    /// `m_iGainDueToCompression`.
+    gained_by_compression: u64,
     aich_status: AichStatus,
     aich_root: Option<AichHash>,
     aich_votes: RootVotes,
@@ -324,6 +326,7 @@ impl PartFile {
             rng: seed,
             events: Vec::new(),
             lost_to_corruption: 0,
+            gained_by_compression: 0,
             aich_status: if aich_root.is_some() {
                 AichStatus::Verified
             } else {
@@ -376,6 +379,8 @@ impl PartFile {
             pf.handle()?.set_len(size)?;
         }
 
+        // `LoadPartFile`: more present than came in, compressed blocks.
+        pf.gained_by_compression = pf.completed().saturating_sub(pf.info.transferred);
         pf.hash_set_needed = pf.info.part_hashes.len() != part_hash_count(size);
         if !pf.hash_set_needed && (0..pf.gaps.part_count()).any(|p| pf.gaps.is_part_complete(p)) {
             pf.status = Status::Ready;
@@ -452,6 +457,16 @@ impl PartFile {
 
     pub fn lost_to_corruption(&self) -> u64 {
         self.lost_to_corruption
+    }
+
+    /// Bytes compressed blocks saved (`GetGainDueToCompression`).
+    pub fn gained_by_compression(&self) -> u64 {
+        self.gained_by_compression
+    }
+
+    /// A compressed piece inflated to `bytes` more than came in.
+    pub fn add_compression_gain(&mut self, bytes: u64) {
+        self.gained_by_compression += bytes;
     }
 
     pub fn hash_set_needed(&self) -> bool {

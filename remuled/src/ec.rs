@@ -267,6 +267,9 @@ pub struct Download {
     pub completed: u64,
     pub transferred: u64,
     pub sources: u32,
+    /// Sources neither in their upload queue for it nor sending
+    /// (`GetNotCurrentSourcesCount`: not `DS_ONQUEUE` or `DS_DOWNLOADING`).
+    pub not_current: u32,
     /// Sources sending data.
     pub transferring: u32,
     /// `GetStatus()`: [`ps`].
@@ -557,6 +560,7 @@ impl DownloadIds {
                     completed: f.completed,
                     transferred: f.transferred,
                     sources: f.sources as u32,
+                    not_current: f.sources.saturating_sub(f.queued + f.downloading) as u32,
                     transferring: f.downloading as u32,
                     status,
                     stopped: f.stopped,
@@ -1072,7 +1076,10 @@ pub fn partfile_tag(d: &Download, detail: u8) -> Tag {
     add(int(EC_TAG_PARTFILE_STATUS, d.status.into()));
     add(int(EC_TAG_PARTFILE_STOPPED, d.stopped.into()));
     add(int(EC_TAG_PARTFILE_SOURCE_COUNT, d.sources.into()));
-    add(int(EC_TAG_PARTFILE_SOURCE_COUNT_NOT_CURRENT, 0));
+    add(int(
+        EC_TAG_PARTFILE_SOURCE_COUNT_NOT_CURRENT,
+        d.not_current.into(),
+    ));
     add(int(
         EC_TAG_PARTFILE_SOURCE_COUNT_XFER,
         d.transferring.into(),

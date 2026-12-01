@@ -272,6 +272,22 @@ fn ended_slots_are_counted_successful_or_failed() {
     );
     assert_eq!(q.session_stats().successful, 2);
     assert_eq!(q.session_stats().upload_secs, 90 + 30);
+    assert_eq!(q.transferred_up(&h1), 1000 + (11 << 20));
+    // A slot that sends nothing still counts successful for a peer sent
+    // something before (`GetTransferredUp`: every slot this run), and
+    // its time with it; one never sent anything fails.
+    let before = q.session_stats();
+    let t = t + Duration::from_secs(5_000);
+    q.remove(&Md4Hash([3; 16]));
+    q.remove(&h2);
+    // It waits again since its slot was given back; its turn comes.
+    ask(&mut q, asker(1), t);
+    q.process(0, t);
+    assert!(q.has_slot(&h1));
+    assert!(q.ended_at(&h1, t + Duration::from_secs(7)));
+    assert_eq!(q.session_stats().successful, before.successful + 1);
+    assert_eq!(q.session_stats().upload_secs, before.upload_secs + 7);
+    assert_eq!(q.transferred_up(&h2), 0);
 }
 
 #[test]

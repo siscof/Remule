@@ -1379,6 +1379,38 @@ pub async fn run(
                         let warmup = c.kad.as_ref().map_or(KAD_WARMUP, |k| k.warmup);
                         next_kad_ask = Some(Instant::now() + Duration::from_secs(warmup));
                     }
+                    // `HasLostConnection`: Kad is stopped, and started again
+                    // when we reconnect by ourselves (`Reconnect`); the new
+                    // node checks our firewall from the start.
+                    Some(KadEvent::LostConnection) => {
+                        let t = start.elapsed();
+                        if let Some(k) = kad_node.take() {
+                            carry_kad_counts(&k, &mut kad_carried).await;
+                            if let Err(e) = k.save().await {
+                                warn!("Kad: {e}");
+                            }
+                            info!("[{:>5}s] Kad: connection lost, stopped", t.as_secs());
+                        }
+                        let _ = cmd.send(Command::SetKadPort(0));
+                        kad_connected = None;
+                        kad_since = None;
+                        next_kad_ask = None;
+                        kad_searches.clear();
+                        // Firewalled again until a new check says otherwise.
+                        let was = reach;
+                        reach.kad_open = false;
+                        log_reach(t, was, reach);
+                        if c.reconnect {
+                            match restart_kad(&c, udp_port.as_ref(), listening, Vec::new()).await {
+                                Ok(n) => {
+                                    info!("[{:>5}s] Kad started again", t.as_secs());
+                                    let _ = cmd.send(Command::SetKadId(Some(n.prefs.kad_id)));
+                                    kad_node = Some(n);
+                                }
+                                Err(e) => warn!("Kad: {e}"),
+                            }
+                        }
+                    }
                     Some(KadEvent::Found { search, found: Found::Source(s) }) => {
                         if let (Some(&file), Some(ep)) = (kad_searches.get(&search), Endpoint::from_kad(&s)) {
                             let _ = cmd.send(Command::AddSources { file, sources: vec![ep], origin: Origin::Kad });

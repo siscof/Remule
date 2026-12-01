@@ -228,7 +228,8 @@ pub async fn run(a: KadArgs) -> Result<(), String> {
                     | Event::CallbackRequest { .. }
                     | Event::UdpFirewallCheck { .. }
                     | Event::UdpFirewalled(_)
-                    | Event::Banned(_) => {}
+                    | Event::Banned(_)
+                    | Event::LostConnection => {}
                 }
             }
             _ = tick.tick() => {

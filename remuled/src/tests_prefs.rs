@@ -453,3 +453,36 @@ fn containment_is_judged_as_amule_judges_it() {
         assert!(!within_roots(&through, &roots));
     }
 }
+
+/// A changed speed limit is applied while running: the EC handler tells
+/// the client loop (`Control::Limits`), once per change.
+#[tokio::test]
+async fn changed_limits_reach_the_client() {
+    use crate::ec::{self, Control};
+    let d = TempDir::new("limits-live");
+    let prefs = std::sync::Mutex::new(store(&d.0, ""));
+    let history = std::sync::Mutex::new(crate::graphs::History::new());
+    let mut cv = ec::ConnView {
+        log: crate::applog::global().cursor(),
+        partial: false,
+        search: Default::default(),
+        update: Default::default(),
+        prefs: &prefs,
+        history: &history,
+        version: "remuled test",
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let s = ec::Status::default();
+    let set = |up: u64| {
+        Packet::new(EC_OP_SET_PREFERENCES)
+            .with(Tag::empty(EC_TAG_PREFS_CONNECTIONS).with(Tag::int(EC_TAG_CONN_MAX_UL, up)))
+    };
+    ec::answer(&set(50), &s, false, &tx, &mut cv).await;
+    match rx.try_recv() {
+        Ok(Control::Limits { up_kbps, down_kbps }) => assert_eq!((up_kbps, down_kbps), (50, 0)),
+        other => panic!("{other:?}"),
+    }
+    // The same again: nothing to apply.
+    ec::answer(&set(50), &s, false, &tx, &mut cv).await;
+    assert!(rx.try_recv().is_err());
+}

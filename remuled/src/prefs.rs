@@ -1516,6 +1516,11 @@ impl PrefStore {
         self.int(EC_TAG_GENERAL_CHECK_NEW_VERSION) != 0
     }
 
+    /// `/eMule/MaxUpload` and `MaxDownload`, KiB/s, 0 for no limit.
+    pub fn limits(&self) -> (u64, u64) {
+        (self.int(EC_TAG_CONN_MAX_UL), self.int(EC_TAG_CONN_MAX_DL))
+    }
+
     /// `/eMule/UploadCapacity` and `DownloadCapacity`, kB/s, for the graphs.
     pub fn capacities(&self) -> (u64, u64) {
         (self.int(EC_TAG_CONN_UL_CAP), self.int(EC_TAG_CONN_DL_CAP))

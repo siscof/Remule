@@ -714,6 +714,12 @@ impl Status {
 #[derive(Debug)]
 pub enum Control {
     Shutdown,
+    /// The speed limits changed (`/eMule/MaxUpload`, `MaxDownload`, KiB/s,
+    /// 0 for none): applied now, as aMule's preferences take effect.
+    Limits {
+        up_kbps: u32,
+        down_kbps: u32,
+    },
     /// `CDownloadQueue::AddLink`, one link: true when it was taken.
     AddLink {
         link: String,
@@ -1462,7 +1468,20 @@ pub async fn answer(
             (conn.update.reply(&s.downloads, &data, conn.partial), false)
         }
         EC_OP_GET_PREFERENCES => (lock(conn.prefs).reply(req), false),
-        EC_OP_SET_PREFERENCES => (lock(conn.prefs).apply(req), false),
+        EC_OP_SET_PREFERENCES => {
+            let mut prefs = lock(conn.prefs);
+            let before = prefs.limits();
+            let reply = prefs.apply(req);
+            let (up, down) = prefs.limits();
+            drop(prefs);
+            if (up, down) != before {
+                let _ = control.send(Control::Limits {
+                    up_kbps: up.min(u32::MAX.into()) as u32,
+                    down_kbps: down.min(u32::MAX.into()) as u32,
+                });
+            }
+            (reply, false)
+        }
         EC_OP_GET_STATSTREE => {
             let (reply, rx) = oneshot::channel();
             let data = match control.send(Control::StatsTree(reply)) {

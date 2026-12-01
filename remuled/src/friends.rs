@@ -154,13 +154,39 @@ impl FriendList {
             .position(|(id, _)| u64::from(*id) == ecid)
     }
 
-    /// `Get_EC_Response_Friend`.
-    pub fn answer(&mut self, req: &Packet) -> Packet {
+    /// `Get_EC_Response_Friend`, `clients` the clients known now (the
+    /// upload slots, the waiting peers, the sources).
+    pub fn answer(&mut self, req: &Packet, clients: &[crate::ec::Client]) -> Packet {
         let oops = || failed("OOPS! OpCode processing error!");
         if let Some(add) = req.tag(EC_TAG_FRIEND_ADD) {
-            // A connected client: none is tracked yet.
-            if add.child(EC_TAG_CLIENT).is_some() {
-                return oops();
+            // A client by its ECID (`FindClientByECID`, `AddFriend(client)`).
+            if let Some(id) = add.child(EC_TAG_CLIENT) {
+                let Some(c) = clients.iter().find(|c| u64::from(c.ecid) == id.as_int()) else {
+                    return oops();
+                };
+                // `IsFriend`: once.
+                if self.view().iter().any(|f| f.is(c)) {
+                    return Packet::new(EC_OP_NOOP);
+                }
+                let ip = Ipv4Addr::from(c.ip);
+                let f = Friend {
+                    user_hash: c.user_hash,
+                    ip: (!ip.is_unspecified()).then_some(ip),
+                    port: c.port,
+                    name: if c.name.is_empty() {
+                        "?".into()
+                    } else {
+                        c.name.clone()
+                    },
+                    last_seen: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as u32),
+                    ..Default::default()
+                };
+                info!("Added friend {} ({ip}:{})", f.name, f.port);
+                self.push(f);
+                self.save();
+                return Packet::new(EC_OP_NOOP);
             }
             let (Some(hash), Some(ip), Some(port), Some(name)) = (
                 add.child(EC_TAG_FRIEND_HASH),

@@ -1756,7 +1756,11 @@ pub async fn run(
                         }
                     }
                     Some(Control::Friend { req, reply }) => {
-                        let _ = reply.send(friends.answer(&req));
+                        let clients: Vec<_> = ec_view.as_ref().map(|v| {
+                            let s = v.borrow();
+                            s.uploads.iter().chain(&s.waiting_clients).chain(&s.source_clients).cloned().collect()
+                        }).unwrap_or_default();
+                        let _ = reply.send(friends.answer(&req, &clients));
                     }
                     Some(Control::CategoryRemoved(cat, done)) => {
                         let _ = cmd.send(Command::RemoveCategory(cat));

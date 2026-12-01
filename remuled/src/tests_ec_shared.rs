@@ -61,6 +61,11 @@ fn base() -> SharedBase {
         verify: None,
         comment: "mine".into(),
         rating: 4,
+        media: crate::ec_search::Media {
+            length: 215,
+            artist: "An Artist".into(),
+            ..Default::default()
+        },
     }
 }
 
@@ -104,6 +109,8 @@ fn shared_files_are_told_as_cec_shared_file_tag_tells_them() {
             EC_TAG_PARTFILE_ED2K_LINK,
             EC_TAG_KNOWNFILE_COMMENT,
             EC_TAG_KNOWNFILE_RATING,
+            EC_TAG_KNOWNFILE_MEDIA_LENGTH,
+            EC_TAG_KNOWNFILE_MEDIA_ARTIST,
         ]
     );
     // What amulecmd's `show shared` prints: hash, folder and name,
@@ -114,6 +121,10 @@ fn shared_files_are_told_as_cec_shared_file_tag_tells_them() {
     assert_eq!(t.child_int(EC_TAG_KNOWNFILE_REQ_COUNT_ALL), 7);
     assert_eq!(t.child_int(EC_TAG_KNOWNFILE_ACCEPT_COUNT_ALL), 3);
     assert_eq!(t.child_int(EC_TAG_KNOWNFILE_XFERRED_ALL), 99_999);
+    // Its media metadata, only what is known.
+    assert_eq!(t.child_int(EC_TAG_KNOWNFILE_MEDIA_LENGTH), 215);
+    assert_eq!(t.child_str(EC_TAG_KNOWNFILE_MEDIA_ARTIST), "An Artist");
+    assert!(!t.has(EC_TAG_KNOWNFILE_MEDIA_CODEC));
     // This session's.
     assert_eq!(t.child_int(EC_TAG_KNOWNFILE_REQ_COUNT), 2);
     assert_eq!(t.child_int(EC_TAG_KNOWNFILE_ACCEPT_COUNT), 1);
@@ -587,4 +598,20 @@ fn comments_are_read_from_amule_conf() {
     let f = &st.list(&shares.lock().unwrap())[0];
     // A rating past 5 is read as 5.
     assert_eq!((f.comment.as_str(), f.rating), ("hello", 5));
+}
+
+/// A shared file's media metadata is what its `known.met` record keeps
+/// (`FT_MEDIA_*`, among the tags remule does not otherwise read).
+#[test]
+fn a_shared_file_tells_the_media_known_met_keeps() {
+    use ed2k_types::tags::FileTag;
+    let f = ed2k_formats::known_met::KnownFile {
+        other_tags: vec![
+            ed2k_codec::Tag::int(u8::from(FileTag::MediaBitrate), 320),
+            ed2k_codec::Tag::string(u8::from(FileTag::MediaTitle), "A Title".to_owned()),
+        ],
+        ..Default::default()
+    };
+    let b = ec_shared::shared_base(1, &f, std::path::Path::new("/srv/share/x.mp3"));
+    assert_eq!((b.media.bitrate, b.media.title.as_str()), (320, "A Title"));
 }

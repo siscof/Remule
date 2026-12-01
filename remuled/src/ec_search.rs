@@ -174,7 +174,7 @@ impl Media {
     }
 
     /// `AddMediaTagsPresent`: each value told, nothing for the rest.
-    fn tags(&self) -> Vec<Tag> {
+    pub fn tags(&self) -> Vec<Tag> {
         let mut out = Vec::new();
         for (name, v) in [
             (EC_TAG_KNOWNFILE_MEDIA_LENGTH, self.length),

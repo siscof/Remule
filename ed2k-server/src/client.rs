@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use ed2k_codec::Packet;
 use ed2k_types::Md4Hash;
-use remule_net::{establish, Bandwidth, ConnConfig, Handshake, NetError, Priority};
+use remule_net::overhead::Link;
+use remule_net::{establish, Bandwidth, ConnConfig, Handshake, NetError, Overhead, Priority};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -57,6 +58,8 @@ pub struct ConnectOptions {
     pub obfuscate: bool,
     pub bandwidth: Arc<Bandwidth>,
     pub connect_timeout: Duration,
+    /// Where the packets each way are counted.
+    pub overhead: Option<Arc<Overhead>>,
 }
 
 impl ConnectOptions {
@@ -67,6 +70,7 @@ impl ConnectOptions {
             obfuscate: false,
             bandwidth: Arc::new(Bandwidth::unlimited()),
             connect_timeout: Duration::from_secs(10),
+            overhead: None,
         }
     }
 }
@@ -117,6 +121,9 @@ impl ServerClient {
             Handshake::Plain
         };
         let mut cfg = ConnConfig::new(options.bandwidth.clone());
+        if let Some(o) = &options.overhead {
+            cfg = cfg.counted(o.clone(), Link::Server);
+        }
         // aMule does not count server traffic against the download limit.
         cfg.download_throttled = false;
         let (mut reader, mut writer) =

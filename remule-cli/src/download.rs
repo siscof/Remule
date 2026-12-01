@@ -135,6 +135,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         temp: a.temp.clone(),
         incoming: a.incoming.clone(),
         config: a.config.clone(),
+        overhead: Default::default(),
         user_hash: user_hash(&a.temp),
         identity: client::load_identity(&a.temp.join("cryptkey.dat"))?,
         servers: a.servers.clone(),

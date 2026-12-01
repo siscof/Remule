@@ -408,6 +408,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         temp: conf_path(dir, prefs.temp_dir.as_deref(), "Temp"),
         incoming: conf_path(dir, prefs.incoming_dir.as_deref(), "Incoming"),
         config: dir.to_path_buf(),
+        overhead: Default::default(),
         user_hash: user_hash(dir)?,
         identity: load_identity(&dir.join("cryptkey.dat"))?,
         servers,

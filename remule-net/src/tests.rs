@@ -434,3 +434,112 @@ async fn reads_are_throttled_and_refunded() {
     r.recv().await.unwrap();
     assert_eq!(bw.download.used(), 30_006);
 }
+
+// ------------------------------------------------------------------ overhead
+
+/// Each end counts what it sends and receives, sorted as aMule sorts it:
+/// a hello is Other, a file request a file request, a file block only by
+/// its header when sent and not at all when received; a server link counts
+/// everything sent as Server, and not its server list coming in.
+#[tokio::test]
+async fn connections_count_their_overhead() {
+    use crate::overhead::{Kind, Link, Overhead};
+    let (x, y) = tokio::io::duplex(1 << 16);
+    let (oa, ob) = (Arc::new(Overhead::default()), Arc::new(Overhead::default()));
+    let hello = packet(0x01, 30);
+    let ask = packet(0x58, 16); // OP_REQUESTFILENAME
+    let block = packet(0x46, 1_000); // OP_SENDINGPART
+    let side_a = async {
+        let cfg = config().counted(oa.clone(), Link::Peer);
+        let (_r, mut w) = establish(x, Handshake::Plain, cfg).await.unwrap();
+        for p in [&hello, &ask, &block] {
+            w.send(p, Priority::Control).await.unwrap();
+        }
+    };
+    let side_b = async {
+        let cfg = config().counted(ob.clone(), Link::Peer);
+        let (mut r, _w) = establish(y, Handshake::Plain, cfg).await.unwrap();
+        for _ in 0..3 {
+            r.recv().await.unwrap().unwrap();
+        }
+    };
+    tokio::join!(side_a, side_b);
+    let (up, down) = (oa.totals().up, ob.totals().down);
+    let (o, f) = (Kind::Other as usize, Kind::FileRequest as usize);
+    assert_eq!((up.bytes[o], up.packets[o]), (30, 1));
+    assert_eq!((up.bytes[f], up.packets[f]), (16 + 24, 2));
+    assert_eq!(up.total(), (30 + 16 + 24, 3));
+    assert_eq!((down.bytes[o], down.packets[o]), (30, 1));
+    assert_eq!((down.bytes[f], down.packets[f]), (16, 1));
+    assert_eq!(down.total(), (46, 2));
+    assert_eq!(oa.totals().down, Default::default());
+
+    // To a server: all sent counts, the server list coming in does not.
+    let (x, y) = tokio::io::duplex(1 << 16);
+    let o = Arc::new(Overhead::default());
+    let (mut r, mut w) = establish(
+        x,
+        Handshake::Plain,
+        config().counted(o.clone(), Link::Server),
+    )
+    .await
+    .unwrap();
+    let (mut sr, mut sw) = establish(y, Handshake::Plain, config()).await.unwrap();
+    w.send(&packet(0x01, 40), Priority::Control).await.unwrap(); // login
+    sr.recv().await.unwrap().unwrap();
+    sw.send(&packet(0x32, 12), Priority::Control).await.unwrap(); // OP_SERVERLIST
+    sw.send(&packet(0x38, 9), Priority::Control).await.unwrap(); // OP_SERVERMESSAGE
+    r.recv().await.unwrap().unwrap();
+    r.recv().await.unwrap().unwrap();
+    let t = o.totals();
+    let s = Kind::Server as usize;
+    assert_eq!((t.up.bytes[s], t.up.packets[s]), (40, 1));
+    assert_eq!((t.down.bytes[s], t.down.packets[s]), (9, 1));
+    assert_eq!(t.down.total(), (9, 1));
+}
+
+/// The kinds of the packets aMule names apart.
+#[test]
+fn overhead_kinds() {
+    use crate::overhead::{peer_tcp, peer_udp, server_tcp, server_udp, Dir, Kind};
+    let (ed2k, emule) = (u8::from(Protocol::Edonkey), u8::from(Protocol::Emule));
+    for (dir, protocol, opcode, kind) in [
+        (Dir::Up, ed2k, 0x4C, Some(Kind::Other)), // hello answer
+        (Dir::Down, ed2k, 0x47, Some(Kind::FileRequest)), // request parts
+        (Dir::Down, ed2k, 0x46, None),            // a block in
+        (Dir::Down, emule, 0x40, None),           // a packed block in
+        (Dir::Up, emule, 0xA2, Some(Kind::FileRequest)), // a 64-bit block out
+        (Dir::Up, emule, 0x81, Some(Kind::SourceExchange)), // request sources
+        (Dir::Down, emule, 0x84, Some(Kind::SourceExchange)),
+        (Dir::Down, emule, 0x9F, Some(Kind::Kad)), // buddy ping
+        (Dir::Up, emule, 0xA7, Some(Kind::Kad)),   // UDP firewall check
+        (Dir::Down, emule, 0x60, Some(Kind::Other)), // queue ranking
+        (Dir::Down, emule, 0x61, Some(Kind::FileRequest)), // file comment in
+        (Dir::Up, emule, 0x61, Some(Kind::Other)), // and out
+        (Dir::Down, emule, 0x85, None),            // public key in
+        (Dir::Up, emule, 0x85, Some(Kind::Other)), // and out
+        (Dir::Down, emule, 0x92, Some(Kind::FileRequest)), // multipacket
+        (Dir::Down, emule, 0x99, Some(Kind::FileRequest)), // callback
+        (Dir::Down, 0x77, 0x01, Some(Kind::Other)), // another protocol
+    ] {
+        assert_eq!(
+            peer_tcp(dir, protocol, opcode),
+            kind,
+            "{dir:?} {protocol:#x} {opcode:#x}"
+        );
+    }
+    assert_eq!(server_tcp(Dir::Up, ed2k, 0x14), Some(Kind::Server));
+    for op in [0x32, 0x34, 0x36, 0x05] {
+        assert_eq!(server_tcp(Dir::Down, ed2k, op), None);
+    }
+    assert_eq!(server_tcp(Dir::Down, ed2k, 0x42), Some(Kind::Server));
+    assert_eq!(server_tcp(Dir::Down, 0xD4, 0x32), Some(Kind::Server));
+    assert_eq!(server_udp(Dir::Up), Kind::Server);
+    assert_eq!(server_udp(Dir::Down), Kind::Other);
+    assert_eq!(peer_udp(Dir::Up, 0x90), Kind::FileRequest); // reask ping
+    assert_eq!(peer_udp(Dir::Down, 0x91), Kind::FileRequest); // reask ack
+    assert_eq!(peer_udp(Dir::Up, 0x93), Kind::FileRequest); // queue full out
+    assert_eq!(peer_udp(Dir::Down, 0x93), Kind::Other); // and in
+    assert_eq!(peer_udp(Dir::Down, 0x94), Kind::Other); // callback reask in
+    assert_eq!(peer_udp(Dir::Up, 0x95), Kind::Other); // direct callback
+}

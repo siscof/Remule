@@ -6,11 +6,12 @@
 //! Each node is its label, an untranslated format string ("Uptime: %s"),
 //! with its ID and key, its values (typed so the client can format them),
 //! and its visible children. The nodes, their order, IDs, keys and value
-//! types are aMule's; what remuled does not count yet (overheads, banned
-//! clients) reads as zero, as on an aMule that has seen none.
+//! types are aMule's; what remuled does not count yet (banned clients)
+//! reads as zero, as on an aMule that has seen none.
 
 use remule_ec::codes::*;
 use remule_ec::{Packet, Tag};
+use remule_net::overhead::Kind;
 
 /// A client as the statistics count it: its software (`SO_*`), version
 /// (`GetVersion`) and version string (`GetVersionString`).
@@ -69,6 +70,8 @@ pub struct TreeData {
     pub kad_receiver_keys: crate::ec::KadReceiverKeys,
     /// The Kad buddies.
     pub buddy: crate::ec::BuddyStatus,
+    /// What the protocols cost, each way.
+    pub overhead: remule_net::overhead::Totals,
     pub users_on_working: u64,
     pub files_on_working: u64,
     pub total_users: u64,
@@ -337,6 +340,11 @@ fn packets(bytes: u64, count: u64) -> Vec<Tag> {
     vec![typed(bytes, EC_VALUE_BYTES).with(typed(count, EC_VALUE_ISHORT))]
 }
 
+/// `CStatTreeItemPackets`: one kind's bytes and packets.
+fn overhead_packets(c: &remule_net::overhead::Counts, kind: Kind) -> Vec<Tag> {
+    packets(c.bytes[kind as usize], c.packets[kind as usize])
+}
+
 /// `CStatTreeItemUlDlCounter`: the session's bytes, with every session's.
 fn ul_dl(session: u64, total: u64) -> Vec<Tag> {
     vec![typed(session, EC_VALUE_BYTES).with(typed(total, EC_VALUE_BYTES))]
@@ -406,35 +414,34 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
             "upload_data",
             ul_dl(d.session_sent, d.total_sent),
         ),
-        (
-            "Total Overhead (Packets): %s",
-            "upload_total_overhead",
-            packets(0, 0),
-        ),
+        ("Total Overhead (Packets): %s", "upload_total_overhead", {
+            let (bytes, count) = d.overhead.up.total();
+            packets(bytes, count)
+        }),
         (
             "File Request Overhead (Packets): %s",
             "upload_filereq_overhead",
-            packets(0, 0),
+            overhead_packets(&d.overhead.up, Kind::FileRequest),
         ),
         (
             "Source Exchange Overhead (Packets): %s",
             "upload_srcexch_overhead",
-            packets(0, 0),
+            overhead_packets(&d.overhead.up, Kind::SourceExchange),
         ),
         (
             "Server Overhead (Packets): %s",
             "upload_server_overhead",
-            packets(0, 0),
+            overhead_packets(&d.overhead.up, Kind::Server),
         ),
         (
             "Kad Overhead (Packets): %s",
             "upload_kad_overhead",
-            packets(0, 0),
+            overhead_packets(&d.overhead.up, Kind::Kad),
         ),
         (
             "Crypt overhead (UDP): %s",
             "upload_crypt_overhead",
-            vec![typed(0, EC_VALUE_BYTES)],
+            vec![typed(d.overhead.up.crypt, EC_VALUE_BYTES)],
         ),
         (
             "Active Uploads: %s",
@@ -483,35 +490,34 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
             "download_data",
             ul_dl(d.session_received, d.total_received),
         ),
-        (
-            "Total Overhead (Packets): %s",
-            "download_total_overhead",
-            packets(0, 0),
-        ),
+        ("Total Overhead (Packets): %s", "download_total_overhead", {
+            let (bytes, count) = d.overhead.down.total();
+            packets(bytes, count)
+        }),
         (
             "File Request Overhead (Packets): %s",
             "download_filereq_overhead",
-            packets(0, 0),
+            overhead_packets(&d.overhead.down, Kind::FileRequest),
         ),
         (
             "Source Exchange Overhead (Packets): %s",
             "download_srcexch_overhead",
-            packets(0, 0),
+            overhead_packets(&d.overhead.down, Kind::SourceExchange),
         ),
         (
             "Server Overhead (Packets): %s",
             "download_server_overhead",
-            packets(0, 0),
+            overhead_packets(&d.overhead.down, Kind::Server),
         ),
         (
             "Kad Overhead (Packets): %s",
             "download_kad_overhead",
-            packets(0, 0),
+            overhead_packets(&d.overhead.down, Kind::Kad),
         ),
         (
             "Crypt overhead (UDP): %s",
             "download_crypt_overhead",
-            vec![typed(0, EC_VALUE_BYTES)],
+            vec![typed(d.overhead.down.crypt, EC_VALUE_BYTES)],
         ),
         (
             "Found Sources: %s",
@@ -1085,6 +1091,7 @@ impl TreeTrack {
             servers_filtered: now.servers_filtered,
             kad_receiver_keys: now.kad_receiver_keys,
             buddy: now.buddy,
+            overhead: now.overhead,
             servers_total: now.servers.len() as u64,
             servers_failed: now.servers.iter().filter(|s| s.failed > 0).count() as u64,
             users_on_working: now
@@ -1154,6 +1161,8 @@ pub struct Moment {
     pub kad_receiver_keys: crate::ec::KadReceiverKeys,
     /// The Kad buddies.
     pub buddy: crate::ec::BuddyStatus,
+    /// What the protocols cost, each way.
+    pub overhead: remule_net::overhead::Totals,
     pub servers: Vec<ed2k_formats::server_met::ServerInfo>,
     pub shared_count: u64,
     pub shared_size: u64,

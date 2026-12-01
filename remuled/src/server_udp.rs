@@ -15,6 +15,7 @@ use ed2k_codec::Packet;
 use ed2k_formats::server_met::ServerInfo;
 use ed2k_server::udp;
 use ed2k_types::ed2k::server_udp::flags;
+use remule_net::overhead::{self, Dir, Overhead};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -24,6 +25,7 @@ use tracing::warn;
 pub struct ServerUdp {
     socket: Arc<UdpSocket>,
     trace: bool,
+    overhead: Arc<Overhead>,
     task: JoinHandle<()>,
     pub port: u16,
 }
@@ -104,6 +106,7 @@ impl ServerUdp {
     pub async fn bind(
         port: u16,
         incoming: mpsc::UnboundedSender<(SocketAddrV4, Vec<u8>)>,
+        overhead: Arc<Overhead>,
     ) -> std::io::Result<ServerUdp> {
         let socket = match UdpSocket::bind(("0.0.0.0", port)).await {
             Ok(s) => s,
@@ -119,6 +122,7 @@ impl ServerUdp {
         Ok(ServerUdp {
             socket,
             trace,
+            overhead,
             task,
             port,
         })
@@ -129,6 +133,12 @@ impl ServerUdp {
         let Some((to, bytes, obfuscated)) = encode(packet, server, public_ip) else {
             return;
         };
+        // `AddUpOverheadServer(GetPacketSize())`, and the crypt bytes.
+        self.overhead
+            .up(overhead::server_udp(Dir::Up), packet.payload.len() as u64);
+        let plain = packet.payload.len() + 2;
+        self.overhead
+            .up_crypt(bytes.len().saturating_sub(plain) as u64);
         if self.trace {
             eprintln!(
                 "server udp -> {to} {:#04x} {}",
@@ -141,6 +151,8 @@ impl ServerUdp {
 
     /// Send a raw datagram (the obfuscated ping).
     pub async fn send_raw(&self, to: SocketAddrV4, bytes: &[u8]) {
+        self.overhead
+            .up(overhead::server_udp(Dir::Up), bytes.len() as u64);
         if self.trace {
             eprintln!("server udp -> {to} crypt ping");
         }
@@ -149,6 +161,22 @@ impl ServerUdp {
 
     pub fn trace(&self) -> bool {
         self.trace
+    }
+
+    /// A datagram that came in, and `plain`, what [`decode`] made of it
+    /// (`CServerUDPSocket::OnPacketReceived`): its payload as Other, or
+    /// all of it when it is too short or not eDonkey; the crypt bytes.
+    pub fn count_received(&self, datagram: &[u8], plain: &[u8]) {
+        let ed2k = plain.len() >= 2 && plain[0] == u8::from(ed2k_types::Protocol::Edonkey);
+        let bytes = if ed2k {
+            plain.len() - 2
+        } else {
+            datagram.len()
+        };
+        self.overhead
+            .down(overhead::server_udp(Dir::Down), bytes as u64);
+        self.overhead
+            .down_crypt(datagram.len().saturating_sub(plain.len()) as u64);
     }
 }
 

@@ -85,6 +85,8 @@ pub struct UploadView {
     pub score: u32,
     /// `GetCreditRatio`: what it gave us against what we gave it, 1 to 10.
     pub credit_ratio: f32,
+    /// Its connection came up obfuscated (filled in by the downloader).
+    pub obfuscated: bool,
 }
 
 /// The upload side.
@@ -324,6 +326,7 @@ impl Uploader {
             on_queue,
             rank: 0,
             score: 0,
+            obfuscated: false,
             credit_ratio: ed2k_crypto::credits::credit_ratio(
                 credits.map_or(0, |c| c.downloaded),
                 credits.map_or(0, |c| c.uploaded),

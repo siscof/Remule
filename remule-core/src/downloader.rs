@@ -201,6 +201,8 @@ struct ConnHandle {
     /// File data written to the peer so far (`GetSessionUp`, counted as it
     /// leaves, not as it is queued).
     sent: Arc<std::sync::atomic::AtomicU64>,
+    /// The connection came up obfuscated.
+    obfuscated: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The file data a part packet carries: its payload less the hash and the
@@ -236,6 +238,7 @@ async fn conn_task(
     events: mpsc::UnboundedSender<NetEvent>,
     cfg: ConnConfig,
     sent: Arc<std::sync::atomic::AtomicU64>,
+    obfuscated: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let how_addr = match &how {
         How::Outgoing(a, _) => Some(*a),
@@ -269,6 +272,7 @@ async fn conn_task(
         let _ = events.send(NetEvent::Closed(conn));
         return;
     };
+    obfuscated.store(writer.is_obfuscated(), std::sync::atomic::Ordering::Relaxed);
     if let (true, Some(a)) = (trace, &how_addr) {
         let kind = if writer.is_obfuscated() {
             "obfuscated"
@@ -395,6 +399,7 @@ pub async fn run_with(
     let spawn = |conn: ConnId, how: How, conns: &mut HashMap<ConnId, ConnHandle>| {
         let (tx, rx) = mpsc::unbounded_channel();
         let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let obfuscated = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let task = tokio::spawn(conn_task(
             conn,
             how,
@@ -402,8 +407,17 @@ pub async fn run_with(
             net_tx.clone(),
             conn_cfg.clone(),
             sent.clone(),
+            obfuscated.clone(),
         ));
-        conns.insert(conn, ConnHandle { tx, task, sent });
+        conns.insert(
+            conn,
+            ConnHandle {
+                tx,
+                task,
+                sent,
+                obfuscated,
+            },
+        );
     };
 
     loop {
@@ -564,7 +578,13 @@ pub async fn run_with(
                         Vec::new()
                     }
                     Some(Command::Sources(reply)) => {
-                        let _ = reply.send(queue.source_peers());
+                        let mut v = queue.source_peers();
+                        for s in &mut v {
+                            s.obfuscated = s.conn.and_then(|c| conns.get(&c)).is_some_and(|h| {
+                                h.obfuscated.load(std::sync::atomic::Ordering::Relaxed)
+                            });
+                        }
+                        let _ = reply.send(v);
                         Vec::new()
                     }
                     Some(Command::Uploads(reply)) => {
@@ -579,8 +599,10 @@ pub async fn run_with(
                             .unwrap_or_default();
                         // What actually went out on each peer's connection.
                         for u in &mut v {
-                            u.wire_sent = u.conn.and_then(|c| conns.get(&c)).map(|h| {
-                                h.sent.load(std::sync::atomic::Ordering::Relaxed)
+                            let h = u.conn.and_then(|c| conns.get(&c));
+                            u.wire_sent = h.map(|h| h.sent.load(std::sync::atomic::Ordering::Relaxed));
+                            u.obfuscated = h.is_some_and(|h| {
+                                h.obfuscated.load(std::sync::atomic::Ordering::Relaxed)
                             });
                         }
                         let _ = reply.send(v);

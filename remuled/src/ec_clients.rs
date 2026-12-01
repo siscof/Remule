@@ -101,6 +101,19 @@ fn fill_hello(c: &mut Client, hello: &Hello) {
     c.ext_protocol = hello.emule_version.is_some();
 }
 
+/// `GetObfuscationStatus`, we supporting and requesting obfuscation:
+/// enabled (1) once a connection with it came up obfuscated, supported
+/// (2) when it supports it, else not supported (3).
+pub fn obfuscation_status(hello: Option<&Hello>, obfuscated: bool) -> u8 {
+    if obfuscated {
+        return 1;
+    }
+    match hello.and_then(|h| h.misc2) {
+        Some(m) if m.supports_crypt => 2,
+        _ => 3,
+    }
+}
+
 /// `GetDownloadState`, as far as the queue tells it.
 fn download_state(p: &SourcePeer) -> u8 {
     match (p.session, p.state) {
@@ -200,6 +213,7 @@ impl ClientIds {
                 file_ecid,
                 file_name,
                 soft: ed2k_peer::software::so::UNKNOWN,
+                obfuscation: obfuscation_status(v.hello.as_ref(), v.obfuscated),
                 ..Default::default()
             };
             if let Some(h) = &v.hello {
@@ -236,6 +250,9 @@ impl ClientIds {
             let ecid = match slot {
                 Some(i) => {
                     uploads[i].source = Some(side);
+                    if p.obfuscated {
+                        uploads[i].obfuscation = 1;
+                    }
                     uploads[i].ecid
                 }
                 None => {
@@ -247,6 +264,7 @@ impl ClientIds {
                         connected: p.session.is_some(),
                         source: Some(side),
                         soft: ed2k_peer::software::so::UNKNOWN,
+                        obfuscation: obfuscation_status(p.hello.as_ref(), p.obfuscated),
                         ..Default::default()
                     };
                     if let Some(h) = &p.hello {

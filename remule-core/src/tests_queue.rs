@@ -1443,16 +1443,31 @@ fn a4af_sources_are_counted_and_swapped() {
     assert!(q.swap_a4af_to(&other, now));
     let want = if other == a { (0, 1) } else { (1, 0) };
     assert_eq!(a4af(&q), want);
-    // And away from it again, to the peer's other file.
+    // Not back to the file it was swapped away from, for 15 minutes
+    // (`PURGESOURCESWAPSTOP`).
+    assert!(q.swap_a4af_others(&other, now));
+    assert_eq!(a4af(&q), want, "suspended");
+    let now = now + crate::download_queue::SWAP_SUSPENSION;
+    // Then away from it again, to the peer's other file.
     assert!(q.swap_a4af_others(&other, now));
     assert_eq!(a4af(&q), if first == a { (0, 1) } else { (1, 0) });
-    // A4AF auto on `other`: pulled over at its next check.
+    // A4AF auto on `other`: pulled over at its next check, once its own
+    // suspension is over.
     assert!(q.set_a4af_auto(&other, true));
     assert_eq!(q.a4af_auto(&other), Some(true));
     q.tick(now + Duration::from_secs(1));
+    assert_eq!(
+        a4af(&q),
+        if first == a { (0, 1) } else { (1, 0) },
+        "suspended"
+    );
+    // (Its next check, 15 minutes after the last.)
+    let now = now + crate::download_queue::SWAP_SUSPENSION + Duration::from_secs(1);
+    q.tick(now);
     assert_eq!(a4af(&q), want);
     // Paused, a file takes no swaps (and an unknown one is refused).
     q.set_a4af_auto(&other, false);
+    let now = now + crate::download_queue::SWAP_SUSPENSION;
     assert!(q.swap_a4af_others(&other, now));
     let before = a4af(&q);
     assert!(q.pause(&other, now, &mut Vec::new()));

@@ -185,6 +185,9 @@ pub struct PartFile {
     lost_to_corruption: u64,
     /// `m_iGainDueToCompression`.
     gained_by_compression: u64,
+    /// `m_lastDateChanged`: when data last came in (unix time), the
+    /// `.part`'s date at load.
+    last_changed: u32,
     aich_status: AichStatus,
     aich_root: Option<AichHash>,
     aich_votes: RootVotes,
@@ -194,6 +197,13 @@ pub struct PartFile {
     aich_wanted: Vec<u16>,
     /// Bytes saved by AICH recovery.
     recovered_by_aich: u64,
+}
+
+/// Now, seconds since 1970.
+fn unix_now() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as u32)
 }
 
 /// The `.part`'s mtime as aMule stores it: seconds since 1970, 32 bits.
@@ -327,6 +337,7 @@ impl PartFile {
             events: Vec::new(),
             lost_to_corruption: 0,
             gained_by_compression: 0,
+            last_changed: 0,
             aich_status: if aich_root.is_some() {
                 AichStatus::Verified
             } else {
@@ -379,6 +390,7 @@ impl PartFile {
             pf.handle()?.set_len(size)?;
         }
 
+        pf.last_changed = pf.info.date;
         // `LoadPartFile`: more present than came in, compressed blocks.
         pf.gained_by_compression = pf.completed().saturating_sub(pf.info.transferred);
         pf.hash_set_needed = pf.info.part_hashes.len() != part_hash_count(size);
@@ -457,6 +469,22 @@ impl PartFile {
 
     pub fn lost_to_corruption(&self) -> u64 {
         self.lost_to_corruption
+    }
+
+    /// When data last came in, unix time (`GetLastChangeDatetime`).
+    pub fn last_changed(&self) -> u32 {
+        self.last_changed
+    }
+
+    /// Seconds spent downloading, all sessions (`GetDlActiveTime`), saved
+    /// in the met.
+    pub fn dl_active_time(&self) -> u32 {
+        self.info.dl_active_time
+    }
+
+    /// `SetActive`: `secs` more of it.
+    pub fn add_dl_active(&mut self, secs: u32) {
+        self.info.dl_active_time = self.info.dl_active_time.saturating_add(secs);
     }
 
     /// Bytes compressed blocks saved (`GetGainDueToCompression`).
@@ -956,6 +984,9 @@ impl PartFile {
         }
         self.buffered_bytes += kept;
         self.dirty = true;
+        if kept > 0 {
+            self.last_changed = unix_now();
+        }
         if self.gaps.is_complete()
             || self.buffered_writes >= FLUSH_WRITES
             || self.buffered_bytes >= self.buffer_limit

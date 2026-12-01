@@ -142,6 +142,9 @@ pub enum Event {
     },
     /// The UDP firewall test's answer changed: firewalled or open.
     UdpFirewalled(bool),
+    /// A node flooded us and is banned (`MassiveFlood`): aMule bans the
+    /// address from the whole client (`AddBannedClient`).
+    Banned(Ipv4Addr),
     /// Someone wants the firewalled node whose buddy ID is `buddy_id` to
     /// connect to it (`KADEMLIA_CALLBACK_REQ`): if we serve that buddy,
     /// send it `OP_CALLBACK` (`BuildBuddyCallback`).
@@ -1334,6 +1337,7 @@ impl Kad {
                 // Only keyed packets get here: the sender cannot be spoofed.
                 self.stats.bans += 1;
                 self.banned.insert(ip, now + BAN_TIME);
+                out.events.push(Event::Banned(*from.ip()));
                 if let Some(id) = self.routing.get_by_addr(ip, port, false).map(|c| c.id) {
                     if let Some(c) = self.routing.get_mut(id) {
                         c.kind = 4;

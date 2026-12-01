@@ -1862,3 +1862,29 @@ fn kad_counts_its_overhead() {
     assert_eq!(o.sent_packets, out.send.len() as u64);
     assert!(o.sent_packets >= 1);
 }
+
+/// A node flooding us with packets keyed with our verify key (`MassiveFlood`)
+/// is banned, and the application told, so the whole client bans it.
+#[test]
+fn a_flooding_node_is_banned_and_told() {
+    let mut rng = StdRng::seed_from_u64(13);
+    let ids = [UInt128::new(rng.gen()), UInt128::new(rng.gen())];
+    let mut net = Net::new(&ids, &mut rng);
+    let (a, b) = (net.addrs[0], net.addrs[1]);
+    let key = UdpKey::new(
+        net.nodes[0].verify_key(u32::from(*b.ip())),
+        net.nodes[1].public_ip(),
+    );
+    let mut banned = Vec::new();
+    for _ in 0..12 {
+        let d = net.nodes[1].packet_for_test(&KadPacket::Ping, a, 9, Some(ids[0]), key, net.now);
+        let out = net.nodes[0].handle(b, &d.bytes, net.now);
+        banned.extend(
+            out.events
+                .into_iter()
+                .filter(|e| matches!(e, Event::Banned(_))),
+        );
+    }
+    assert_eq!(banned, vec![Event::Banned(*b.ip())]);
+    assert_eq!(net.nodes[0].stats.bans, 1);
+}

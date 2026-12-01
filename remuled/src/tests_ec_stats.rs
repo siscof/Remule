@@ -632,3 +632,15 @@ fn overheads_are_counted() {
     assert_eq!(crypt("upload_crypt_overhead"), (18, b));
     assert_eq!(crypt("download_crypt_overhead"), (7, b));
 }
+
+/// The banned peers, under the clients.
+#[test]
+fn banned_peers_are_counted() {
+    let d = TreeData {
+        banned: 3,
+        ..Default::default()
+    };
+    let t = tree(&d, 0);
+    let v = val(find(&t, "clients_banned").unwrap());
+    assert_eq!(v.as_int(), 3);
+}

@@ -16,6 +16,7 @@
 //! * [`uploader`]: the upload side of a running client, without IO.
 //! * [`credits`]: upload and download credits, `clients.met`.
 //! * [`ip_filter`]: the IP filter as peers and servers are checked against it.
+//! * [`bans`]: banned peers, and the aggressive ones that get banned.
 //! * [`link`]: ed2k file links (`CED2KFileLink`).
 //! * [`publish`]: what to offer to the server and publish on Kad, and when.
 //! * [`statistics`]: the bytes sent and received, this session and in all,
@@ -23,6 +24,7 @@
 //! * [`downloader`]: the queue on tokio, with peer connections on
 //!   `remule-net`.
 
+pub mod bans;
 pub mod blocks;
 pub mod buddy;
 pub mod credits;

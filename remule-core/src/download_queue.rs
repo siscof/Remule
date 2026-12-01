@@ -180,6 +180,8 @@ pub struct QueueConfig {
     pub filter_lan: bool,
     /// Sources and incoming peers the IP filter blocks are dropped.
     pub ip_filter: Option<Arc<AddressFilter>>,
+    /// Banned peers: neither taken as sources nor let in.
+    pub bans: Arc<crate::bans::BanList>,
     /// Our key, for secure identification.
     pub identity: Option<Arc<Identity>>,
     pub our_public_ip: Option<Ipv4Addr>,
@@ -202,6 +204,7 @@ impl QueueConfig {
             request_obfuscation: true,
             filter_lan: true,
             ip_filter: None,
+            bans: Arc::default(),
             identity: None,
             our_public_ip: None,
             reachable: false,
@@ -556,6 +559,22 @@ impl DownloadQueue {
             .ip_filter
             .as_ref()
             .is_some_and(|f| f.blocks_client(ip))
+    }
+
+    /// The IP filter blocks this peer, or it is banned
+    /// (`CListenSocket::OnAccept`, `CPartFile::AddSources`).
+    pub fn refuses(&self, ip: Ipv4Addr, now: Instant) -> bool {
+        self.blocks(ip) || self.config.bans.is_banned(ip, now)
+    }
+
+    /// The peers sending us file data now (`DS_DOWNLOADING`), by user hash.
+    pub fn downloading_from(&self) -> std::collections::HashSet<Md4Hash> {
+        self.conns
+            .values()
+            .filter_map(|c| c.session.as_ref())
+            .filter(|s| s.state() == ed2k_peer::download::State::Downloading)
+            .filter_map(|s| s.peer().map(|h| h.user_hash))
+            .collect()
     }
 
     pub fn config(&self) -> &QueueConfig {
@@ -1154,7 +1173,7 @@ impl DownloadQueue {
         if ep.addr.port() == 0 || !is_good_ip(*ep.addr.ip(), self.config.filter_lan) {
             return false;
         }
-        if self.blocks(*ep.addr.ip()) {
+        if self.refuses(*ep.addr.ip(), now) {
             return false;
         }
         let our_ip = Ipv4Addr::from(self.config.ours.id.to_le_bytes());

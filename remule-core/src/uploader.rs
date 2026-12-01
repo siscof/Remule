@@ -6,7 +6,7 @@
 //! [`DownloadQueue`](crate::download_queue::DownloadQueue), so the
 //! [`downloader`](crate::downloader) runs both.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -23,6 +23,7 @@ use ed2k_peer::{Hello, PartStatus, PeerPacket};
 use ed2k_types::ed2k::{CONNECTION_TIMEOUT, PARTSIZE};
 use ed2k_types::Md4Hash;
 
+use crate::bans::{Aggressiveness, BanList};
 use crate::credits::Credits;
 use crate::download_queue::{Action, ConnId, Report, UdpOut};
 use crate::shared::SharedFiles;
@@ -97,6 +98,13 @@ pub struct Uploader {
     sent_total: u64,
     window: (Instant, u64),
     rate: u64,
+    /// The banned peers, shared with the rest of the client.
+    bans: Arc<BanList>,
+    /// How aggressively each peer asks for uploads.
+    aggressive: HashMap<Md4Hash, Aggressiveness>,
+    /// The peers we download from now (`DS_DOWNLOADING`): never banned for
+    /// asking.
+    downloading: HashSet<Md4Hash>,
 }
 
 impl std::fmt::Debug for Uploader {
@@ -130,7 +138,38 @@ impl Uploader {
             sent_total: 0,
             window: (Instant::now(), 0),
             rate: 0,
+            bans: Arc::default(),
+            aggressive: HashMap::new(),
+            downloading: HashSet::new(),
         }
+    }
+
+    /// Share the client's ban list.
+    pub fn set_bans(&mut self, bans: Arc<BanList>) {
+        self.bans = bans;
+    }
+
+    /// The peers we download from now, by user hash.
+    pub fn set_downloading(&mut self, peers: HashSet<Md4Hash>) {
+        self.downloading = peers;
+    }
+
+    /// `CheckForAggressive`, then `IsBanned`: an upload request from
+    /// `user` at `ip`. `true` when it is (now) banned: it is not answered,
+    /// and leaves the queue.
+    fn banned_for_asking(&mut self, user: Md4Hash, ip: IpAddr, now: Instant) -> bool {
+        let IpAddr::V4(v4) = ip else { return false };
+        let banned = self.bans.is_banned(v4, now);
+        let evil = self.aggressive.entry(user).or_default().request(now);
+        if evil && !banned && !self.downloading.contains(&user) {
+            self.bans.ban(v4, now);
+            self.queue.remove(&user);
+            return true;
+        }
+        if banned {
+            self.queue.remove(&user);
+        }
+        banned
     }
 
     pub fn shares(&self) -> &Arc<Mutex<SharedFiles>> {
@@ -369,6 +408,7 @@ impl Uploader {
             return send(UdpPacket::FileNotFound, 0, crypt);
         };
         match self.queue.udp_reask(ip, from.port(), file, now) {
+            UdpReask::Waiting { user, .. } if self.banned_for_asking(user, ip, now) => Vec::new(),
             UdpReask::Waiting {
                 user,
                 rank,
@@ -407,6 +447,13 @@ impl Uploader {
             };
             match e {
                 Event::UploadRequested(file) => {
+                    let (user, ip) = (p.user_hash, p.ip);
+                    if self.banned_for_asking(user, ip, now) {
+                        continue;
+                    }
+                    let Some(p) = self.peers.get_mut(&conn) else {
+                        break;
+                    };
                     let (prio, auto) = {
                         let s = self.shares.lock().unwrap_or_else(|e| e.into_inner());
                         s.get(&file)
@@ -590,6 +637,11 @@ impl Uploader {
             self.rate = (self.window.1 as f64 / secs) as u64;
             self.window = (now, 0);
         }
+        // Who last asked long ago starts over (aMule forgets the client).
+        self.aggressive.retain(|_, a| {
+            a.last_request()
+                .is_some_and(|t| now.saturating_duration_since(t) < crate::bans::BAN_TIME)
+        });
         let mut out = Vec::new();
         let idle: Vec<ConnId> = self
             .peers

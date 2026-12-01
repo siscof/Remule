@@ -212,6 +212,39 @@ pub fn encode_aich(parts: &[(u16, Vec<u8>)]) -> String {
         .join(";")
 }
 
+/// `DecodeCorrupted` then `IsPartCorrupt`: the parts of a file of `size`
+/// that `known.met`'s check results say are corrupt, each once, in order.
+/// An out-of-range or malformed entry is dropped, and so is an AICH part
+/// without a valid block.
+pub fn corrupt_parts(md4: &str, aich: &str, size: u64) -> Vec<u16> {
+    let count = size.div_ceil(PARTSIZE);
+    let mut parts: Vec<u16> = md4
+        .split(',')
+        .filter_map(|t| t.parse::<u64>().ok())
+        .filter(|&p| p < count)
+        .map(|p| p as u16)
+        .collect();
+    for token in aich.split(';') {
+        let Some((part, blocks)) = token.split_once(':') else {
+            continue;
+        };
+        let Some(part) = part.parse::<u64>().ok().filter(|&p| p < count) else {
+            continue;
+        };
+        let len = PARTSIZE.min(size - part * PARTSIZE);
+        let block_count = len.div_ceil(u64::from(ed2k_types::ed2k::EMBLOCKSIZE));
+        if blocks
+            .split('.')
+            .any(|b| b.parse::<u64>().is_ok_and(|b| b < block_count))
+        {
+            parts.push(part as u16);
+        }
+    }
+    parts.sort_unstable();
+    parts.dedup();
+    parts
+}
+
 /// `FormatCorruptedAICH`, the log's notation: `p: (b,b), p: (b)`.
 pub fn format_aich(parts: &[(u16, Vec<u8>)]) -> String {
     parts
@@ -326,5 +359,22 @@ mod schedule_tests {
         s.on_queued(5_000);
         assert!(!s.is_due(3, 0, now, 5_000 + 2 * day * 1000));
         assert!(s.is_due(3, 0, now, 5_000 + 3 * day * 1000));
+    }
+
+    /// `DecodeCorrupted`: out-of-range, repeated and malformed entries are
+    /// dropped; an AICH part counts only with a block inside it.
+    #[test]
+    fn corrupt_parts_are_decoded_as_amule_decodes_them() {
+        use super::corrupt_parts;
+        use ed2k_types::ed2k::PARTSIZE;
+        // Three parts, the last one block long.
+        let size = 2 * PARTSIZE + 100;
+        assert_eq!(corrupt_parts("", "", size), Vec::<u16>::new());
+        assert_eq!(corrupt_parts("2,x,0,2,3", "", size), vec![0, 2]);
+        assert_eq!(
+            corrupt_parts("", "1:0.52;2:1;2:0;5:0;bad", size),
+            vec![1, 2]
+        );
+        assert_eq!(corrupt_parts("1", "1:3", size), vec![1]);
     }
 }

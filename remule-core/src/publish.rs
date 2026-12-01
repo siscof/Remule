@@ -178,7 +178,12 @@ impl Publisher {
                     hash: f.hash,
                     name: f.name.clone(),
                     size: f.size,
-                    complete: true,
+                    // A file with parts a check found corrupt is offered
+                    // as incomplete: peers are told we lack those parts.
+                    complete: matches!(
+                        crate::shared::complete_file_parts(f),
+                        ed2k_peer::PartStatus::Complete
+                    ),
                     file_type: FileType::of_name(&f.name),
                 }
             })

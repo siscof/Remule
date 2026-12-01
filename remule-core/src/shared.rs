@@ -473,6 +473,19 @@ impl SharedFiles {
     }
 }
 
+/// `WriteCompleteFilePartStatus`: a complete file has every part, except
+/// those its last check found corrupt. Those are withheld from peers: not
+/// advertised, and a request for them is refused.
+pub(crate) fn complete_file_parts(f: &KnownFile) -> ed2k_peer::PartStatus {
+    let corrupt =
+        crate::verify::corrupt_parts(&f.verify_corrupt_md4, &f.verify_corrupt_aich, f.size);
+    if f.verify_date == 0 || corrupt.is_empty() {
+        return ed2k_peer::PartStatus::Complete;
+    }
+    let count = ed2k_peer::part_status::ed2k_part_count(f.size);
+    ed2k_peer::PartStatus::Parts((0..count).map(|i| !corrupt.contains(&(i as u16))).collect())
+}
+
 impl SharedFiles {
     /// What the upload session needs to know about a shared file.
     pub fn shared_info(&self, hash: &Md4Hash) -> Option<ed2k_peer::upload::SharedInfo> {
@@ -482,7 +495,7 @@ impl SharedFiles {
             name: f.name.clone(),
             size: f.size,
             part_hashes: f.part_hashes.clone(),
-            parts: ed2k_peer::PartStatus::Complete,
+            parts: complete_file_parts(f),
             aich_root: f.aich_hash.as_deref().and_then(|s| s.parse().ok()),
         })
     }

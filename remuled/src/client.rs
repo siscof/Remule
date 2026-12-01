@@ -213,6 +213,7 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
     let name = |h: &Md4Hash| names.get(h).cloned().unwrap_or_else(|| h.to_string());
     let line = match r {
         Report::VerifyDue(_)
+        | Report::PeerMet { .. }
         | Report::SourceAdded { .. }
         | Report::SourceDropped { .. }
         | Report::Queued { rank: None, .. }

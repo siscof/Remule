@@ -801,6 +801,17 @@ pub async fn run_with(
                         let _ = tx.send(d);
                     }
                 }
+                // A source's hello goes into its history, kept with the
+                // credits (`UpdateClientMeta`).
+                Action::Report(Report::PeerMet {
+                    user,
+                    meta,
+                    count_session,
+                }) => {
+                    if let Some(c) = uploader.as_mut().and_then(|u| u.credits_mut()) {
+                        c.update_meta(&user, &meta, crate::uploader::unix_now(), count_session);
+                    }
+                }
                 Action::Report(r) => {
                     // A finished download is shared at once.
                     if let (Report::Completed { path, .. }, Some(up)) = (&r, uploader.as_mut()) {

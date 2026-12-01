@@ -35,7 +35,7 @@ pub struct Credits {
 }
 
 /// What a peer's hello tells, for its metadata (`UpdateMeta`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MetaUpdate {
     pub name: String,
     /// In aMule's in-memory order (`u32::from_le_bytes(octets)`).
@@ -47,6 +47,35 @@ pub struct MetaUpdate {
     pub mod_version: String,
     pub source_from: u8,
     pub obfuscation: u8,
+}
+
+impl MetaUpdate {
+    /// `UpdateClientMeta`: what to record of the peer at `ip` that sent
+    /// `hello`, found as `source_from` says (`SF_*`, 0 for one that came to
+    /// us).
+    pub fn from_hello(hello: &ed2k_peer::Hello, ip: std::net::IpAddr, source_from: u8) -> Self {
+        let soft = ed2k_peer::software::identify(hello);
+        let ip = match ip {
+            std::net::IpAddr::V4(v4) => u32::from_le_bytes(v4.octets()),
+            std::net::IpAddr::V6(_) => 0,
+        };
+        // `GetObfuscationStatus` as far as the hello tells.
+        let obfuscation = match hello.misc2 {
+            Some(m) if m.supports_crypt => 2,
+            _ => 3,
+        };
+        MetaUpdate {
+            name: hello.name.clone().unwrap_or_default(),
+            ip,
+            port: hello.port,
+            kad_port: hello.kad_port,
+            version: soft.version_id,
+            client_soft: soft.soft,
+            mod_version: hello.mod_version.clone().unwrap_or_default(),
+            source_from,
+            obfuscation,
+        }
+    }
 }
 
 impl Credits {

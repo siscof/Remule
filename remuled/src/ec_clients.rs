@@ -18,7 +18,7 @@ use ed2k_types::Md4Hash;
 use remule_core::download_queue::{Origin, SourcePeer, SourceState};
 use remule_core::uploader::UploadView;
 
-use crate::ec::{ds, sf, us, Client, SourceSide};
+use crate::ec::{ds, us, Client, SourceSide};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum PeerKey {
@@ -135,12 +135,7 @@ fn download_state(p: &SourcePeer) -> u8 {
 
 /// `GetSourceFrom`.
 fn source_from(o: Origin) -> u8 {
-    match o {
-        Origin::Server => sf::LOCAL_SERVER,
-        Origin::Kad => sf::KADEMLIA,
-        Origin::SourceExchange => sf::SOURCE_EXCHANGE,
-        Origin::Manual => sf::LINK,
-    }
+    o.source_from()
 }
 
 impl ClientIds {

@@ -410,6 +410,10 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         config: dir.to_path_buf(),
         overhead: Default::default(),
         bans: Default::default(),
+        reverify_days: conf
+            .get("/eMule/SharedFileReverifyDays")
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0),
         user_hash: user_hash(dir)?,
         identity: load_identity(&dir.join("cryptkey.dat"))?,
         servers,

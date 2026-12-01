@@ -39,8 +39,10 @@ struct Peer {
     /// Our hello, to send once a callback connects.
     hello: Option<Packet>,
     /// What it has of the file it asks for, as its request said
-    /// (`m_upPartStatus`).
+    /// (`m_upPartStatus`), and the complete sources it knows of it
+    /// (`m_nUpCompleteSourcesCount`).
     up_parts: Option<ed2k_peer::PartStatus>,
+    up_complete_sources: u16,
 }
 
 /// Where a waiting peer can be called back.
@@ -96,6 +98,9 @@ pub struct UploadView {
     /// per part of that file; `None` when it did not say, or said for
     /// another size.
     pub up_parts: Option<Vec<bool>>,
+    /// The complete sources of that file it knows of, as it said
+    /// (`GetUpCompleteSourcesCount`).
+    pub up_complete_sources: u16,
 }
 
 /// The upload side.
@@ -122,6 +127,13 @@ pub struct Uploader {
     /// The peers we download from now (`DS_DOWNLOADING`): never banned for
     /// asking.
     downloading: HashSet<Md4Hash>,
+    /// `SharedFileReverifyDays` (0: off), whether a check runs now (shared
+    /// with the application, which runs them), each file's schedule, and
+    /// when the uploader started (for the uptime).
+    reverify_days: u32,
+    verifying: Arc<std::sync::atomic::AtomicBool>,
+    schedules: HashMap<Md4Hash, crate::verify::VerifySchedule>,
+    started: Instant,
 }
 
 impl std::fmt::Debug for Uploader {
@@ -158,7 +170,66 @@ impl Uploader {
             bans: Arc::default(),
             aggressive: HashMap::new(),
             downloading: HashSet::new(),
+            reverify_days: 0,
+            verifying: Arc::default(),
+            schedules: HashMap::new(),
+            started: Instant::now(),
         }
+    }
+
+    /// Check a shared file again every `days` (`SharedFileReverifyDays`, 0
+    /// for never) when it is asked for; `verifying` is set while a check
+    /// runs (by us when we ask, cleared by the application at its end).
+    pub fn set_reverify(&mut self, days: u32, verifying: Arc<std::sync::atomic::AtomicBool>) {
+        self.reverify_days = days;
+        self.verifying = verifying;
+    }
+
+    /// `MaybeScheduleVerification`: `file` is asked for; a check of it, if
+    /// due and none runs.
+    fn maybe_reverify(&mut self, file: Md4Hash, verified: u32, now: Instant) -> Option<Action> {
+        use std::sync::atomic::Ordering;
+        let uptime = now.saturating_duration_since(self.started).as_millis() as u64;
+        let schedule = self.schedules.entry(file).or_default();
+        if !schedule.is_due(self.reverify_days, verified, u64::from(unix_now()), uptime) {
+            return None;
+        }
+        // `AddTaskIfNoneOfType`: one check at a time.
+        if self.verifying.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        schedule.on_queued(uptime);
+        Some(Action::Report(Report::VerifyDue(file)))
+    }
+
+    /// `UpdateClientMeta(true)`: what a peer's hello tells, into its
+    /// credits' metadata (its history), a session counted.
+    fn record_meta(&mut self, hello: &Hello, ip: IpAddr) {
+        let Some(credits) = self.credits.as_mut() else {
+            return;
+        };
+        let soft = ed2k_peer::software::identify(hello);
+        let ip = match ip {
+            IpAddr::V4(v4) => u32::from_le_bytes(v4.octets()),
+            IpAddr::V6(_) => 0,
+        };
+        // `GetObfuscationStatus` as far as the hello tells.
+        let obfuscation = match hello.misc2 {
+            Some(m) if m.supports_crypt => 2,
+            _ => 3,
+        };
+        let u = crate::credits::MetaUpdate {
+            name: hello.name.clone().unwrap_or_default(),
+            ip,
+            port: hello.port,
+            kad_port: hello.kad_port,
+            version: soft.version_id,
+            client_soft: soft.soft,
+            mod_version: hello.mod_version.clone().unwrap_or_default(),
+            source_from: 0,
+            obfuscation,
+        };
+        credits.update_meta(&hello.user_hash, &u, unix_now(), true);
     }
 
     /// Share the client's ban list.
@@ -254,6 +325,7 @@ impl Uploader {
         let mut send = output.send;
         if let Some(peer) = session.peer().cloned() {
             self.remember_callback(&peer, ip);
+            self.record_meta(&peer, ip);
         }
         if let Some(cfg) = self.ident_config(&user_hash, ip) {
             send.extend(
@@ -272,6 +344,7 @@ impl Uploader {
                 last_seen: now,
                 hello: None,
                 up_parts: None,
+                up_complete_sources: 0,
             },
         );
         self.queue.set_connected(&user_hash, true);
@@ -338,6 +411,7 @@ impl Uploader {
             score: 0,
             obfuscated: false,
             os_info: peer.and_then(|p| p.session.peer_os()).map(str::to_owned),
+            up_complete_sources: peer.map_or(0, |p| p.up_complete_sources),
             up_parts: {
                 let size = self
                     .shares
@@ -567,6 +641,20 @@ impl Uploader {
                     }
                 }
                 Event::BlocksRequested { hash, blocks } => {
+                    // `AddReqBlock`: a due check of the file, asked for
+                    // as it is uploaded.
+                    let verified = self
+                        .shares
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&hash)
+                        .map(|(f, _)| f.verify_date);
+                    if let Some(v) = verified {
+                        out.extend(self.maybe_reverify(hash, v, now));
+                    }
+                    let Some(p) = self.peers.get_mut(&conn) else {
+                        break;
+                    };
                     let shares = self.shares.clone();
                     let mut s = shares.lock().unwrap_or_else(|e| e.into_inner());
                     let name = s
@@ -641,16 +729,24 @@ impl Uploader {
                 Event::Closed(_) => close = true,
                 // A peer we connected to on request: now we know who it is.
                 Event::Handshake(h) => {
+                    let ip = p.ip;
                     if p.user_hash == Md4Hash([0; 16]) {
                         p.user_hash = h.user_hash;
-                        let ip = p.ip;
                         self.remember_callback(&h, ip);
                     }
+                    self.record_meta(&h, ip);
                 }
                 // `ProcessExtendedInfo`: what it has of the file.
-                Event::FileRequested { parts, .. } => {
+                Event::FileRequested {
+                    parts,
+                    complete_sources,
+                    ..
+                } => {
                     if parts.is_some() {
                         p.up_parts = parts;
+                    }
+                    if let Some(n) = complete_sources {
+                        p.up_complete_sources = n;
                     }
                 }
                 Event::SourcesRequested { .. } | Event::Unhandled(_) => {}
@@ -835,6 +931,7 @@ impl Uploader {
                 last_seen: now,
                 hello: Some(hello),
                 up_parts: None,
+                up_complete_sources: 0,
             },
         );
         vec![Action::Connect {
@@ -869,6 +966,7 @@ impl Uploader {
                 last_seen: now,
                 hello: Some(hello),
                 up_parts: None,
+                up_complete_sources: 0,
             },
         );
         vec![Action::Connect {
@@ -906,6 +1004,7 @@ impl Uploader {
                 last_seen: now,
                 hello: Some(hello),
                 up_parts: None,
+                up_complete_sources: 0,
             },
         );
         vec![Action::Connect {

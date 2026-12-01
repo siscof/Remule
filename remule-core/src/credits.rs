@@ -14,7 +14,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use ed2k_crypto::credits::{score_ratio, IdentState};
-use ed2k_formats::clients_met::{ClientsMet, CreditRecord};
+use ed2k_formats::clients_met::{ClientMeta, ClientsMet, CreditRecord, MetaEntry};
 use ed2k_types::Md4Hash;
 
 /// `clients.met`
@@ -28,9 +28,25 @@ pub type HistoryEntry = (CreditRecord, Option<ed2k_formats::clients_met::ClientM
 pub struct Credits {
     path: PathBuf,
     records: HashMap<Md4Hash, CreditRecord>,
-    /// The metadata block after the records, kept as stored.
-    trailing: Vec<u8>,
+    /// What the metadata block after the records remembers of each peer,
+    /// and what was learnt of the peers met since (`m_meta`).
+    meta: HashMap<Md4Hash, ClientMeta>,
     dirty: bool,
+}
+
+/// What a peer's hello tells, for its metadata (`UpdateMeta`).
+#[derive(Debug, Clone, Default)]
+pub struct MetaUpdate {
+    pub name: String,
+    /// In aMule's in-memory order (`u32::from_le_bytes(octets)`).
+    pub ip: u32,
+    pub port: u16,
+    pub kad_port: u16,
+    pub version: u32,
+    pub client_soft: u8,
+    pub mod_version: String,
+    pub source_from: u8,
+    pub obfuscation: u8,
 }
 
 impl Credits {
@@ -53,11 +69,17 @@ impl Credits {
             .filter(|r| !r.is_expired(now))
             .map(|r| (r.key, r))
             .collect();
+        let meta = ed2k_formats::clients_met::read_trailer(&trailing)
+            .entries()
+            .iter()
+            .filter(|e| e.meta.is_populated())
+            .map(|e| (e.key, e.meta.clone()))
+            .collect();
         Ok(Credits {
             path,
             dirty: records.len() != before,
             records,
-            trailing,
+            meta,
         })
     }
 
@@ -125,20 +147,38 @@ impl Credits {
         score_ratio(ident, crypto_available, down, up)
     }
 
-    /// Every peer with credits, with what `clients.met`'s metadata block
-    /// remembers of it (`GetAllCredits`, `GetMeta`), by hash.
+    /// `UpdateMeta` from a peer's hello at `now`: its record made if it
+    /// has none; first seen once; a session counted when `count_session`;
+    /// the rest as it is now (an empty name keeps the one before).
+    pub fn update_meta(&mut self, hash: &Md4Hash, u: &MetaUpdate, now: u32, count_session: bool) {
+        self.entry(hash, now);
+        let m = self.meta.entry(*hash).or_default();
+        if m.first_seen == 0 {
+            m.first_seen = now;
+        }
+        if count_session {
+            m.sessions = m.sessions.saturating_add(1);
+        }
+        if !u.name.is_empty() {
+            m.name.clone_from(&u.name);
+        }
+        m.last_ip = u.ip;
+        m.last_port = u.port;
+        m.kad_port = u.kad_port;
+        m.version = u.version;
+        m.client_soft = u.client_soft;
+        m.mod_version.clone_from(&u.mod_version);
+        m.source_from = u.source_from;
+        m.obfuscation = u.obfuscation;
+    }
+
+    /// Every peer with credits (those met this run among them), with what
+    /// is known of it (`GetAllCredits`, `GetMeta`), by hash.
     pub fn history(&self) -> Vec<HistoryEntry> {
-        let meta: HashMap<Md4Hash, ed2k_formats::clients_met::ClientMeta> =
-            ed2k_formats::clients_met::read_trailer(&self.trailing)
-                .entries()
-                .iter()
-                .filter(|e| e.meta.is_populated())
-                .map(|e| (e.key, e.meta.clone()))
-                .collect();
         let mut out: Vec<_> = self
             .records
             .values()
-            .map(|r| (r.clone(), meta.get(&r.key).cloned()))
+            .map(|r| (r.clone(), self.meta.get(&r.key).cloned()))
             .collect();
         out.sort_by_key(|(r, _)| r.key.0);
         out
@@ -148,19 +188,21 @@ impl Credits {
         self.dirty
     }
 
-    /// `SaveList`: the records with traffic, through a temporary file.
+    /// `SaveList`: the records with traffic, and their metadata, through a
+    /// temporary file.
     pub fn save(&mut self) -> io::Result<()> {
-        let mut records: Vec<CreditRecord> = self
-            .records
-            .values()
-            .filter(|r| r.has_traffic())
-            .cloned()
-            .collect();
+        let mut records: Vec<CreditRecord> = self.records.values().cloned().collect();
         records.sort_by_key(|r| r.key.0);
-        let met = ClientsMet {
-            records,
-            trailing: self.trailing.clone(),
-        };
+        let mut meta: Vec<MetaEntry> = self
+            .meta
+            .iter()
+            .map(|(k, m)| MetaEntry {
+                key: *k,
+                meta: m.clone(),
+            })
+            .collect();
+        meta.sort_by_key(|e| e.key.0);
+        let met = ClientsMet::save(&records, &meta);
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir)?;
         }

@@ -605,6 +605,10 @@ fn a_waiting_peer_is_called_back_when_a_slot_frees() {
 
     let dir = TempDir::new("upload-callback");
     let (mut up, mut d, content, now) = callback_setup(&dir);
+    // Checked every day: the file, never verified, is checked once as it
+    // is uploaded (`MaybeScheduleVerification`).
+    let verifying = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    up.set_reverify(1, verifying.clone());
     queue_then_go_idle(&mut up, &mut d, now);
     let parts = d.session.as_ref().unwrap().peer_parts().cloned();
 
@@ -650,6 +654,12 @@ fn a_waiting_peer_is_called_back_when_a_slot_frees() {
     // The hello answer gives it the slot, and the file goes over.
     let rest = d.pump(&mut up, 7, actions, now);
     let file = d.pf.hash();
+    let due: Vec<_> = rest
+        .iter()
+        .filter(|a| matches!(a, Action::Report(Report::VerifyDue(f)) if *f == file))
+        .collect();
+    assert_eq!(due.len(), 1, "once, however many blocks");
+    assert!(verifying.load(std::sync::atomic::Ordering::SeqCst));
     assert!(
         rest.iter().any(|a| matches!(
             a,
@@ -1015,4 +1025,56 @@ fn an_upload_peer_tells_what_it_has() {
     assert_eq!(w.len(), 1);
     // A new download: none of its three parts yet.
     assert_eq!(w[0].up_parts, Some(vec![false; 3]));
+}
+
+/// `UpdateMeta`: a peer met is in the history with what its hello told,
+/// first seen once, each session counted, an empty name keeping the one
+/// before; saved, as aMule saves it, only with traffic.
+#[test]
+fn peers_met_are_in_the_history() {
+    use crate::credits::{Credits, MetaUpdate};
+    let dir = TempDir::new("credits-meta");
+    let mut c = Credits::load(&dir.0, 1_700_000_000).unwrap();
+    let (a, b) = (Md4Hash([0xA; 16]), Md4Hash([0xB; 16]));
+    let u = MetaUpdate {
+        name: "peer a".into(),
+        ip: u32::from_le_bytes([10, 0, 0, 1]),
+        port: 4662,
+        version: 7,
+        ..Default::default()
+    };
+    c.update_meta(&a, &u, 1_700_000_100, true);
+    let unnamed = MetaUpdate {
+        name: String::new(),
+        port: 4663,
+        ..u.clone()
+    };
+    c.update_meta(&a, &unnamed, 1_700_000_200, true);
+    c.update_meta(&b, &u, 1_700_000_300, true);
+    let h = c.history();
+    assert_eq!(h.len(), 2);
+    let ma = h
+        .iter()
+        .find(|(r, _)| r.key == a)
+        .unwrap()
+        .1
+        .clone()
+        .unwrap();
+    assert_eq!(
+        (
+            ma.name.as_str(),
+            ma.first_seen,
+            ma.sessions,
+            ma.last_port,
+            ma.version
+        ),
+        ("peer a", 1_700_000_100, 2, 4663, 7)
+    );
+    // Only a peer with traffic is saved, with its metadata.
+    c.add_uploaded(&a, 1000, 1_700_000_400);
+    c.save().unwrap();
+    let back = Credits::load(&dir.0, 1_700_000_500).unwrap().history();
+    assert_eq!(back.len(), 1);
+    let m = back[0].1.clone().expect("its metadata");
+    assert_eq!((m.name.as_str(), m.sessions), ("peer a", 2));
 }

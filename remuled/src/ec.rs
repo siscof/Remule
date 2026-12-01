@@ -369,9 +369,14 @@ pub struct Client {
     pub no_view_shared: bool,
     /// `GetClientOSInfo`: its OS, as it told it.
     pub os_info: String,
+    /// `GetModCapabilities().KnownBits()`: its `CT_MOD_MISCOPTIONS`, the
+    /// five known bits.
+    pub mod_capabilities: u32,
     /// `GetUpPartStatus`: what it has of the file it asks us for, a flag
-    /// per part, when it said.
+    /// per part, when it said; and the complete sources of it it knows of
+    /// (`GetUpCompleteSourcesCount`).
     pub upload_parts: Option<Vec<bool>>,
+    pub up_complete_sources: u16,
     /// `GetCreditRatio`, in thousandths (1000 to 10000).
     pub credit_ratio_milli: u32,
     /// [`us`]: [`us::UPLOADING`] for an upload slot.
@@ -392,14 +397,7 @@ impl Client {
     /// by address when the friend's hash is not known; its friend slot.
     pub fn mark_friends(clients: &mut [Client], friends: &[crate::friends::FriendView]) {
         for c in clients {
-            let addr = (u32::from_le_bytes(c.ip), c.port);
-            let f = friends.iter().find(|f| {
-                if f.user_hash != [0; 16] {
-                    f.user_hash == c.user_hash.0
-                } else {
-                    (f.ip, f.port) == addr
-                }
-            });
+            let f = friends.iter().find(|f| f.is(c));
             c.is_friend = f.is_some();
             c.friend_slot = f.is_some_and(|f| f.friend_slot);
         }
@@ -489,8 +487,8 @@ fn bit_buffer(bits: &[bool]) -> Vec<u8> {
     v
 }
 
-/// `CEC_UpDownClient_Tag`. What remule does not keep (its country, the
-/// mod capabilities) goes as zeros and blanks.
+/// `CEC_UpDownClient_Tag`. What remule does not keep (its country) is
+/// left out.
 pub fn client_tag(u: &Client, detail: u8) -> Tag {
     let ip = |a: std::net::Ipv4Addr| u64::from(u32::from_le_bytes(a.octets()));
     let int = |name: u16, v: u64| Tag::int(name, v);
@@ -548,7 +546,10 @@ pub fn client_tag(u: &Client, detail: u8) -> Tag {
     add(int(EC_TAG_CLIENT_OBFUSCATION_STATUS, u.obfuscation.into()));
     add(int(EC_TAG_CLIENT_KAD_PORT, u.kad_port.into()));
     add(int(EC_TAG_CLIENT_FRIEND_SLOT, u.friend_slot.into()));
-    add(int(EC_TAG_CLIENT_MOD_CAPABILITIES, 0));
+    add(int(
+        EC_TAG_CLIENT_MOD_CAPABILITIES,
+        u.mod_capabilities.into(),
+    ));
     if detail == EC_DETAIL_UPDATE {
         return t;
     }
@@ -1495,6 +1496,7 @@ pub async fn answer(
                 .chain(&s.source_clients)
                 .cloned()
                 .collect();
+            crate::friends::link(&mut data.friends, &data.clients);
             (conn.update.reply(&s.downloads, &data, conn.partial), false)
         }
         EC_OP_GET_PREFERENCES => (lock(conn.prefs).reply(req), false),
@@ -1721,6 +1723,13 @@ pub async fn answer(
         op if crate::ec_servers::is_server_request(op) => {
             (crate::ec_servers::ask(req, control).await, false)
         }
+        // `CKnownFile::VerifyLocalData` on a file still downloading: not
+        // checked, and said so.
+        EC_OP_VERIFY_LOCAL_DATA if downloading_named(req, s).is_some() => {
+            let name = downloading_named(req, s).unwrap_or_default();
+            info!("Verify Local Data: {name} is still downloading, so it was not checked.");
+            (Packet::new(EC_OP_NOOP), false)
+        }
         EC_OP_GET_SHARED_FILES
         | EC_OP_SHAREDFILES_RELOAD
         | EC_OP_SHARED_SET_PRIO
@@ -1863,6 +1872,16 @@ struct Shared<'a> {
     prefs: &'a Mutex<crate::prefs::PrefStore>,
     history: &'a Mutex<crate::graphs::History>,
     applied: &'a DownloadChanges,
+}
+
+/// The name of the download, not yet complete, that `req`'s
+/// `EC_TAG_KNOWNFILE` names by hash.
+fn downloading_named(req: &Packet, s: &Status) -> Option<String> {
+    let hash = req.tag(EC_TAG_KNOWNFILE)?.as_hash()?;
+    s.downloads
+        .iter()
+        .find(|d| d.hash.0 == hash && d.status != ps::COMPLETE)
+        .map(|d| d.name.clone())
 }
 
 /// `EC_LOG_LINES_PER_MESSAGE`: a big backlog goes over a few polls.

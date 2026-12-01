@@ -49,6 +49,7 @@ fn base() -> SharedBase {
         on_queue: 3,
         uploading: 1,
         upload_speed: 2_048,
+        complete_sources: (4, 3, 6),
         requests: 2,
         accepts: 1,
         transferred: 5_000,
@@ -129,6 +130,10 @@ fn shared_files_are_told_as_cec_shared_file_tag_tells_them() {
     assert_eq!(t.child_int(EC_TAG_KNOWNFILE_REQ_COUNT), 2);
     assert_eq!(t.child_int(EC_TAG_KNOWNFILE_ACCEPT_COUNT), 1);
     assert_eq!(t.child_int(EC_TAG_KNOWNFILE_XFERRED), 5_000);
+    // Its complete sources and the guesses.
+    assert_eq!(t.child_int(EC_TAG_KNOWNFILE_COMPLETE_SOURCES), 4);
+    assert_eq!(t.child_int(EC_TAG_KNOWNFILE_COMPLETE_SOURCES_LOW), 3);
+    assert_eq!(t.child_int(EC_TAG_KNOWNFILE_COMPLETE_SOURCES_HIGH), 6);
     // Its upload activity.
     assert_eq!(t.child_int(EC_TAG_KNOWNFILE_ON_QUEUE), 3);
     assert_eq!(t.child_int(EC_TAG_KNOWNFILE_UPLOADING_COUNT), 1);
@@ -614,4 +619,26 @@ fn a_shared_file_tells_the_media_known_met_keeps() {
     };
     let b = ec_shared::shared_base(1, &f, std::path::Path::new("/srv/share/x.mp3"));
     assert_eq!((b.media.bitrate, b.media.title.as_str()), (320, "A Title"));
+}
+
+/// `UpdatePartsInfo`: the clients that have the rarest part, weighed
+/// against the complete sources they say they know of: below 20 of them
+/// the median, else the 3/4 and 7/8 ones.
+#[test]
+fn complete_sources_are_guessed_as_amule_guesses_them() {
+    use crate::ec_shared::complete_sources;
+    assert_eq!(complete_sources(&[]), (0, 0, 0));
+    let full = [true, true, true];
+    let half = [true, false, true];
+    // Two have it all, one lacks a part: 2 seen; they say 0, 5, 9.
+    let few = [(&full[..], 0), (&full[..], 5), (&half[..], 9)];
+    // Sorted 0, 2, 5, 9: median 5, 3/4 the 9.
+    assert_eq!(complete_sources(&few), (5, 5, 9));
+    // Twenty-four all complete, each saying 1 to 24.
+    let many: Vec<(&[bool], u16)> = (1..=24).map(|n| (&full[..], n)).collect();
+    // Seen 24; sorted 1..=24 with 24 again: 3/4 is 19, 7/8 is 22.
+    assert_eq!(complete_sources(&many), (24, 24, 24));
+    let silent: Vec<(&[bool], u16)> = (0..24).map(|_| (&half[..], 30)).collect();
+    // Nobody has part 1: 0 seen, they all say 30.
+    assert_eq!(complete_sources(&silent), (30, 0, 30));
 }

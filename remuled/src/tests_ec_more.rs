@@ -49,11 +49,13 @@ fn friends_are_added_given_the_slot_removed_and_saved() {
     let mut l = FriendList::load(&d.0);
     assert!(l.view().is_empty());
     assert_eq!(
-        l.answer(&add_friend([203, 0, 113, 42], 4662, "one")).opcode,
+        l.answer(&add_friend([203, 0, 113, 42], 4662, "one"), &[])
+            .opcode,
         EC_OP_NOOP
     );
     assert_eq!(
-        l.answer(&add_friend([10, 0, 0, 1], 4672, "two")).opcode,
+        l.answer(&add_friend([10, 0, 0, 1], 4672, "two"), &[])
+            .opcode,
         EC_OP_NOOP
     );
     let v = l.view();
@@ -66,17 +68,32 @@ fn friends_are_added_given_the_slot_removed_and_saved() {
     assert_eq!((t.name, t.as_int()), (EC_TAG_FRIEND, u64::from(v[0].ecid)));
     assert_eq!(t.child_int(EC_TAG_FRIEND_CLIENT), 0);
     assert_eq!(t.child_int(EC_TAG_CLIENT_CONNECTED), 0);
+    // Linked to the client it is (`GetLinkedClient`): here by address,
+    // its hash being unknown; connected.
+    let mut linked = v.clone();
+    let peer = crate::ec::Client {
+        ecid: 99,
+        ip: [10, 0, 0, 1],
+        port: 4672,
+        connected: true,
+        ..Default::default()
+    };
+    crate::friends::link(&mut linked, &[peer]);
+    let t = crate::friends::friend_tag(&linked[1]);
+    assert_eq!(t.child_int(EC_TAG_FRIEND_CLIENT), 99);
+    assert_eq!(t.child_int(EC_TAG_CLIENT_CONNECTED), 1);
+    assert_eq!(linked[0].client, 0);
 
     // One friend holds the slot at most.
     let slot = |ecid: u32, on: u64| {
         Packet::new(EC_OP_FRIEND)
             .with(Tag::int(EC_TAG_FRIEND_FRIENDSLOT, on).with(Tag::int(EC_TAG_FRIEND, ecid.into())))
     };
-    assert_eq!(l.answer(&slot(v[0].ecid, 1)).opcode, EC_OP_NOOP);
-    assert_eq!(l.answer(&slot(v[1].ecid, 1)).opcode, EC_OP_NOOP);
+    assert_eq!(l.answer(&slot(v[0].ecid, 1), &[]).opcode, EC_OP_NOOP);
+    assert_eq!(l.answer(&slot(v[1].ecid, 1), &[]).opcode, EC_OP_NOOP);
     let now = l.view();
     assert!(!now[0].friend_slot && now[1].friend_slot);
-    assert_eq!(l.answer(&slot(999_999, 1)).opcode, EC_OP_FAILED);
+    assert_eq!(l.answer(&slot(999_999, 1), &[]).opcode, EC_OP_FAILED);
 
     // Saved in emfriends.met, as aMule reads it.
     let met = EmfriendsMet::read(&std::fs::read(d.0.join("emfriends.met")).unwrap()).unwrap();
@@ -91,13 +108,14 @@ fn friends_are_added_given_the_slot_removed_and_saved() {
         Packet::new(EC_OP_FRIEND)
             .with(Tag::empty(EC_TAG_FRIEND_REMOVE).with(Tag::int(EC_TAG_FRIEND, ecid.into())))
     };
-    assert_eq!(l.answer(&remove(v[0].ecid)).opcode, EC_OP_NOOP);
-    assert_eq!(l.answer(&remove(v[0].ecid)).opcode, EC_OP_NOOP);
+    assert_eq!(l.answer(&remove(v[0].ecid), &[]).opcode, EC_OP_NOOP);
+    assert_eq!(l.answer(&remove(v[0].ecid), &[]).opcode, EC_OP_NOOP);
     assert_eq!(l.view().len(), 1);
-    // A connected client, or browsing: no clients are kept yet.
+    // A client not known, or browsing: refused.
     let r = l.answer(
         &Packet::new(EC_OP_FRIEND)
             .with(Tag::empty(EC_TAG_FRIEND_ADD).with(Tag::int(EC_TAG_CLIENT, 5))),
+        &[],
     );
     assert_eq!(r.opcode, EC_OP_FAILED);
     let r = l.answer(
@@ -106,6 +124,7 @@ fn friends_are_added_given_the_slot_removed_and_saved() {
                 .with(Tag::int(EC_TAG_FRIEND, v[1].ecid.into()))
                 .with(Tag::int(EC_TAG_SEARCH_REF, 77)),
         ),
+        &[],
     );
     assert_eq!(r.message().unwrap(), "Client not found.");
     assert_eq!(r.tag(EC_TAG_SEARCH_REF).unwrap().as_int(), 77);
@@ -328,4 +347,36 @@ fn the_client_history_is_the_credits_with_their_metadata() {
     assert_eq!(format_client_version(0x14, v(4, 1, 2)), " v3.01c");
     assert_eq!(format_client_version(5, v(1, 0, 0)), "v1");
     assert_eq!(format_client_version(5, v(1, 2, 1)), "v1.2a");
+}
+
+/// `AddFriend(client)`: a client known now, by its ECID, made a friend
+/// with its name, hash and address; once.
+#[test]
+fn a_known_client_is_made_a_friend() {
+    use remule_ec::codes::*;
+    let d = std::env::temp_dir().join(format!("remuled-friend-client-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let mut l = crate::friends::FriendList::load(&d);
+    let c = crate::ec::Client {
+        ecid: 42,
+        name: "a peer".into(),
+        user_hash: ed2k_types::Md4Hash([7; 16]),
+        ip: [10, 0, 0, 3],
+        port: 4662,
+        ..Default::default()
+    };
+    let add = Packet::new(EC_OP_FRIEND)
+        .with(Tag::empty(EC_TAG_FRIEND_ADD).with(Tag::int(EC_TAG_CLIENT, 42)));
+    assert_eq!(l.answer(&add, std::slice::from_ref(&c)).opcode, EC_OP_NOOP);
+    assert_eq!(l.answer(&add, std::slice::from_ref(&c)).opcode, EC_OP_NOOP);
+    let v = l.view();
+    assert_eq!(v.len(), 1, "once");
+    assert_eq!(
+        (v[0].name.as_str(), v[0].user_hash, v[0].ip, v[0].port),
+        ("a peer", [7; 16], u32::from_le_bytes([10, 0, 0, 3]), 4662)
+    );
+    // Saved: a new list reads it back.
+    assert_eq!(crate::friends::FriendList::load(&d).view().len(), 1);
+    let _ = std::fs::remove_dir_all(&d);
 }

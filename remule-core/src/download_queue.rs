@@ -246,6 +246,9 @@ pub struct UdpOut {
 /// What happened, for the application to show or log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Report {
+    /// A shared file is due to be checked again (`MaybeScheduleVerification`,
+    /// `SharedFileReverifyDays`): the application runs "Verify Local Data".
+    VerifyDue(Md4Hash),
     SourceAdded {
         file: Md4Hash,
         addr: SocketAddrV4,
@@ -398,7 +401,14 @@ struct Source {
     last_downloading_part: u16,
     /// Its rank before the last it told (`m_nOldRemoteQueueRank`).
     old_remote_rank: Option<u16>,
+    /// The peer was swapped away from this file: not swapped back to it
+    /// before then (`m_A4AF_list[file].timestamp`, `PURGESOURCESWAPSTOP`).
+    swap_suspended_until: Option<Instant>,
 }
+
+/// `PURGESOURCESWAPSTOP`: how long a peer swapped away from a file is not
+/// swapped back to it.
+pub const SWAP_SUSPENSION: Duration = Duration::from_secs(15 * 60);
 
 /// A queued source is reasked over UDP this long before its TCP reask is
 /// due, giving UDP a chance to answer first (`CPartFile::Process`).
@@ -764,6 +774,21 @@ impl DownloadQueue {
         let Some(&target) = peer.iter().find(|id| self.sources[id].file == to) else {
             return false;
         };
+        // `IsValidSwapTarget`: not to a file it was swapped away from lately.
+        if self.sources[&target]
+            .swap_suspended_until
+            .is_some_and(|until| now < until)
+        {
+            return false;
+        }
+        // The file it leaves is suspended for it (`SwapToAnotherFile`).
+        let from = self.asked_file.get(&addr).copied();
+        if let Some(from) = from.filter(|f| *f != to) {
+            if let Some(id) = peer.iter().find(|id| self.sources[id].file == from) {
+                self.sources.get_mut(id).unwrap().swap_suspended_until =
+                    Some(now + SWAP_SUSPENSION);
+            }
+        }
         let last = peer
             .iter()
             .filter_map(|id| self.sources[id].last_asked)
@@ -1339,6 +1364,7 @@ impl DownloadQueue {
                 received: 0,
                 last_downloading_part: 0,
                 old_remote_rank: None,
+                swap_suspended_until: None,
             },
         );
         out.push(Action::Report(Report::SourceAdded {

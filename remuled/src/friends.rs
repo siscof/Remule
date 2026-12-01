@@ -41,18 +41,43 @@ pub struct FriendView {
     pub ip: u32,
     pub port: u16,
     pub friend_slot: bool,
+    /// The client it is linked to (`GetLinkedClient`), by ECID, 0 for
+    /// none, and whether that one is connected ([`link`]).
+    pub client: u32,
+    pub connected: bool,
 }
 
-/// `CEC_Friend_Tag(friend, valuemap)`: every field, by ECID. No friend is
-/// linked to a client yet: client 0, not connected.
+impl FriendView {
+    /// `FindFriend`'s match: by user hash, or by address for a friend
+    /// whose hash is not known.
+    pub fn is(&self, c: &crate::ec::Client) -> bool {
+        if self.user_hash != [0; 16] {
+            self.user_hash == c.user_hash.0
+        } else {
+            (self.ip, self.port) == (u32::from_le_bytes(c.ip), c.port)
+        }
+    }
+}
+
+/// Each friend linked to the client it is among `clients`, if one is.
+pub fn link(friends: &mut [FriendView], clients: &[crate::ec::Client]) {
+    for f in friends {
+        let c = clients.iter().find(|c| f.is(c));
+        f.client = c.map_or(0, |c| c.ecid);
+        f.connected = c.is_some_and(|c| c.connected);
+    }
+}
+
+/// `CEC_Friend_Tag(friend, valuemap)`: every field, by ECID, with the
+/// client it is linked to (0 for none) and whether that is connected.
 pub fn friend_tag(f: &FriendView) -> Tag {
     Tag::int(EC_TAG_FRIEND, f.ecid.into())
         .with(Tag::string(EC_TAG_FRIEND_NAME, &f.name))
         .with(Tag::hash(EC_TAG_FRIEND_HASH, f.user_hash))
         .with(Tag::int(EC_TAG_FRIEND_IP, f.ip.into()))
         .with(Tag::int(EC_TAG_FRIEND_PORT, f.port.into()))
-        .with(Tag::int(EC_TAG_FRIEND_CLIENT, 0))
-        .with(Tag::int(EC_TAG_CLIENT_CONNECTED, 0))
+        .with(Tag::int(EC_TAG_FRIEND_CLIENT, f.client.into()))
+        .with(Tag::int(EC_TAG_CLIENT_CONNECTED, f.connected.into()))
         .with(Tag::int(EC_TAG_FRIEND_FRIENDSLOT, f.friend_slot.into()))
 }
 
@@ -117,6 +142,8 @@ impl FriendList {
                 ip: f.ip.map_or(0, |ip| u32::from_le_bytes(ip.octets())),
                 port: f.port,
                 friend_slot: f.friend_slot,
+                client: 0,
+                connected: false,
             })
             .collect()
     }
@@ -127,13 +154,39 @@ impl FriendList {
             .position(|(id, _)| u64::from(*id) == ecid)
     }
 
-    /// `Get_EC_Response_Friend`.
-    pub fn answer(&mut self, req: &Packet) -> Packet {
+    /// `Get_EC_Response_Friend`, `clients` the clients known now (the
+    /// upload slots, the waiting peers, the sources).
+    pub fn answer(&mut self, req: &Packet, clients: &[crate::ec::Client]) -> Packet {
         let oops = || failed("OOPS! OpCode processing error!");
         if let Some(add) = req.tag(EC_TAG_FRIEND_ADD) {
-            // A connected client: none is tracked yet.
-            if add.child(EC_TAG_CLIENT).is_some() {
-                return oops();
+            // A client by its ECID (`FindClientByECID`, `AddFriend(client)`).
+            if let Some(id) = add.child(EC_TAG_CLIENT) {
+                let Some(c) = clients.iter().find(|c| u64::from(c.ecid) == id.as_int()) else {
+                    return oops();
+                };
+                // `IsFriend`: once.
+                if self.view().iter().any(|f| f.is(c)) {
+                    return Packet::new(EC_OP_NOOP);
+                }
+                let ip = Ipv4Addr::from(c.ip);
+                let f = Friend {
+                    user_hash: c.user_hash,
+                    ip: (!ip.is_unspecified()).then_some(ip),
+                    port: c.port,
+                    name: if c.name.is_empty() {
+                        "?".into()
+                    } else {
+                        c.name.clone()
+                    },
+                    last_seen: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as u32),
+                    ..Default::default()
+                };
+                info!("Added friend {} ({ip}:{})", f.name, f.port);
+                self.push(f);
+                self.save();
+                return Packet::new(EC_OP_NOOP);
             }
             let (Some(hash), Some(ip), Some(port), Some(name)) = (
                 add.child(EC_TAG_FRIEND_HASH),

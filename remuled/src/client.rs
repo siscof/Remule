@@ -93,6 +93,9 @@ pub struct ClientConfig {
     pub overhead: Arc<Overhead>,
     /// The banned peers (`CClientList`'s ban list).
     pub bans: Arc<BanList>,
+    /// `/eMule/SharedFileReverifyDays`: shared files checked again this
+    /// often, when uploaded (0: never).
+    pub reverify_days: u32,
     /// Servers to try in turn; the first that logs in is used.
     pub servers: Vec<SocketAddr>,
     pub obfuscate_server: bool,
@@ -209,7 +212,8 @@ pub fn existing_downloads(temp: &Path) -> Result<Vec<PartFile>, String> {
 fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
     let name = |h: &Md4Hash| names.get(h).cloned().unwrap_or_else(|| h.to_string());
     let line = match r {
-        Report::SourceAdded { .. }
+        Report::VerifyDue(_)
+        | Report::SourceAdded { .. }
         | Report::SourceDropped { .. }
         | Report::Queued { rank: None, .. }
         | Report::KadFirewallAck { .. }
@@ -944,8 +948,11 @@ pub async fn run(
         }
         None => None,
     };
+    // Whether a "Verify Local Data" runs (one at a time).
+    let verifying = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let uploader = uploader.map(|mut u| {
         u.set_bans(c.bans.clone());
+        u.set_reverify(c.reverify_days, verifying.clone());
         u
     });
     let mut dl = tokio::spawn(downloader::run_with(
@@ -1291,6 +1298,10 @@ pub async fn run(
             }
             r = reports.recv() => {
                 let Some(r) = r else { continue };
+                // `MaybeScheduleVerification`: a shared file due for a check.
+                if let (Report::VerifyDue(hash), Some(s)) = (&r, &shares) {
+                    crate::ec_shared::verify_local_data_then(s.clone(), *hash, Some(verifying.clone()));
+                }
                 if let (Report::KadFirewallAck { ip }, Some(k)) = (&r, &kad_node) {
                     k.handle.firewall_ack(*ip).await;
                 }
@@ -1745,7 +1756,11 @@ pub async fn run(
                         }
                     }
                     Some(Control::Friend { req, reply }) => {
-                        let _ = reply.send(friends.answer(&req));
+                        let clients: Vec<_> = ec_view.as_ref().map(|v| {
+                            let s = v.borrow();
+                            s.uploads.iter().chain(&s.waiting_clients).chain(&s.source_clients).cloned().collect()
+                        }).unwrap_or_default();
+                        let _ = reply.send(friends.answer(&req, &clients));
                     }
                     Some(Control::CategoryRemoved(cat, done)) => {
                         let _ = cmd.send(Command::RemoveCategory(cat));

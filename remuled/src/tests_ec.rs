@@ -1450,3 +1450,35 @@ fn kad_files_are_estimated_as_amule_estimates_them() {
     assert_eq!(ec::kad_files(150, 120, 1000), 150_000);
     assert_eq!(ec::kad_files(0, 400, 1000), 400_000);
 }
+
+/// `VerifyLocalData` on a file still downloading: not checked (and said
+/// so in the log); nothing is asked of the shared files.
+#[tokio::test]
+async fn a_download_is_not_verified() {
+    let log = crate::applog::global();
+    let s = Status {
+        downloads: vec![download(1, 0x31, ec::ps::READY)],
+        ..Default::default()
+    };
+    let prefs = std::sync::Mutex::new(crate::prefs::PrefStore::default());
+    let history = std::sync::Mutex::new(crate::graphs::History::new());
+    let mut cv = ec::ConnView {
+        log: log.cursor(),
+        partial: false,
+        search: Default::default(),
+        update: Default::default(),
+        prefs: &prefs,
+        history: &history,
+        version: "remuled test",
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let req = Packet::new(EC_OP_VERIFY_LOCAL_DATA).with(Tag::hash(EC_TAG_KNOWNFILE, [0x31; 16]));
+    let (r, _) = ec::answer(&req, &s, false, &tx, &mut cv).await;
+    assert_eq!(r.opcode, EC_OP_NOOP);
+    assert!(rx.try_recv().is_err(), "not handed to the shared files");
+    // A file not downloading goes on to the shared files.
+    let req = Packet::new(EC_OP_VERIFY_LOCAL_DATA).with(Tag::hash(EC_TAG_KNOWNFILE, [0x77; 16]));
+    ec::answer(&req, &s, false, &tx, &mut cv).await;
+    let got = rx.try_recv();
+    assert!(matches!(got, Ok(ec::Control::Shared(_))), "{got:?}");
+}

@@ -337,6 +337,9 @@ pub struct Client {
     pub port: u16,
     pub kad_port: u16,
     pub server: Option<std::net::SocketAddrV4>,
+    /// `GetServerName`: that server's name in our list, else "Unknown"
+    /// ([`Client::name_servers`]).
+    pub server_name: String,
     /// Bytes a second, over the last second.
     pub speed: u64,
     /// This session, and all sessions each way.
@@ -360,6 +363,28 @@ pub struct Client {
     pub file_name: String,
     /// What it is to our downloads, when it is a source.
     pub source: Option<SourceSide>,
+}
+
+impl Client {
+    /// `GetServerName` for each of `clients`: the name `servers` lists for
+    /// its server (or its address, when it has none), else "Unknown".
+    pub fn name_servers(clients: &mut [Client], servers: &[ed2k_formats::server_met::ServerInfo]) {
+        for c in clients {
+            let listed = c.server.and_then(|a| {
+                servers
+                    .iter()
+                    .find(|s| s.ip == Some(*a.ip()) && s.port == a.port())
+                    .map(|s| {
+                        if s.name.is_empty() {
+                            a.to_string()
+                        } else {
+                            s.name.clone()
+                        }
+                    })
+            });
+            c.server_name = listed.unwrap_or_else(|| "Unknown".to_owned());
+        }
+    }
 }
 
 /// A client's download side (`CUpDownClient` with a `m_reqfile`).
@@ -442,7 +467,7 @@ pub fn client_tag(u: &Client, detail: u8) -> Tag {
     let (sip, sport) = u.server.map_or((0, 0), |s| (ip(*s.ip()), s.port()));
     add(int(EC_TAG_CLIENT_SERVER_IP, sip));
     add(int(EC_TAG_CLIENT_SERVER_PORT, sport.into()));
-    add(Tag::string(EC_TAG_CLIENT_SERVER_NAME, ""));
+    add(Tag::string(EC_TAG_CLIENT_SERVER_NAME, &u.server_name));
     add(int(EC_TAG_CLIENT_UP_SPEED, u.speed));
     // The download speed per source is not kept.
     if down_state == ds::DOWNLOADING || detail == EC_DETAIL_INC_UPDATE {
@@ -493,7 +518,7 @@ pub fn client_tag(u: &Client, detail: u8) -> Tag {
         f64::from(u.credit_ratio_milli) / 1000.0,
     ));
     add(int(EC_TAG_CLIENT_DISABLE_VIEW_SHARED, 0));
-    add(int(EC_TAG_CLIENT_VERSION, 0));
+    add(int(EC_TAG_CLIENT_VERSION, u.version_id.into()));
     add(Tag::string(EC_TAG_CLIENT_OS_INFO, ""));
     let parts = src.and_then(|s| s.parts.as_deref());
     let available = parts.map_or(0, |p| p.iter().filter(|b| **b).count());

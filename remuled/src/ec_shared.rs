@@ -87,6 +87,8 @@ pub struct SharedBase {
     /// The user's own comment and rating (0 to 5, 0 for none).
     pub comment: String,
     pub rating: u8,
+    /// Its media metadata, as `known.met` keeps it (`FT_MEDIA_*`).
+    pub media: crate::ec_search::Media,
 }
 
 /// `CreateED2kLink(file, false)`: `ed2k://|file|NAME|SIZE|HASH|/`, the
@@ -103,8 +105,7 @@ pub fn ed2k_link(name: &str, size: u64, hash: &Md4Hash) -> String {
 
 /// `CEC_SharedFile_Tag(file, detail_level, NULL, name)`: a tag named
 /// `name` (`EC_TAG_KNOWNFILE`, or `EC_TAG_PARTFILE` for a download, which
-/// adds its own after). Complete-source counts, others' comments and media
-/// data are not kept yet: their zeros and blanks are
+/// adds its own after). Complete-source counts and others' comments are not kept yet: their zeros and blanks are
 /// sent, as for a file nobody asked for.
 pub fn shared_tag(name: u16, b: &SharedBase, detail: u8) -> Tag {
     let int = |n: u16, v: u64| Tag::int(n, v);
@@ -154,6 +155,10 @@ pub fn shared_tag(name: u16, b: &SharedBase, detail: u8) -> Tag {
         ));
         add(Tag::string(EC_TAG_KNOWNFILE_COMMENT, &b.comment));
         add(int(EC_TAG_KNOWNFILE_RATING, b.rating.into()));
+        // `AddMediaTagsPresent`: what is known of it, nothing for the rest.
+        for m in b.media.tags() {
+            add(m);
+        }
     }
     t
 }
@@ -200,6 +205,7 @@ pub fn shared_base(ecid: u32, f: &KnownFile, path: &Path) -> SharedBase {
         }),
         comment: String::new(),
         rating: 0,
+        media: crate::ec_search::Media::of_tags(&f.other_tags),
     }
 }
 

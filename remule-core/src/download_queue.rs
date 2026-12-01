@@ -396,6 +396,8 @@ struct Source {
     received: u64,
     /// The part of the last block it sent us (`m_lastDownloadingPart`).
     last_downloading_part: u16,
+    /// Its rank before the last it told (`m_nOldRemoteQueueRank`).
+    old_remote_rank: Option<u16>,
 }
 
 /// A queued source is reasked over UDP this long before its TCP reask is
@@ -456,6 +458,8 @@ pub struct FileProgress {
     /// Unix time a complete source was last seen.
     pub last_seen_complete: u32,
     pub lost_to_corruption: u64,
+    /// Bytes compressed blocks saved (`GetGainDueToCompression`).
+    pub gained_by_compression: u64,
     /// The missing ranges, inclusive.
     pub gaps: Vec<(u64, u64)>,
     /// The blocks being downloaded, inclusive.
@@ -503,6 +507,8 @@ pub struct SourcePeer {
     /// none (`GetNextRequestedPart`).
     pub last_downloading_part: u16,
     pub next_requested_part: u16,
+    /// Its rank before the last it told (`GetOldRemoteQueueRank`).
+    pub old_remote_rank: Option<u16>,
     /// Its connection, while it has one, and whether that came up
     /// obfuscated (filled in by the downloader, which owns connections).
     pub conn: Option<ConnId>,
@@ -1085,6 +1091,7 @@ impl DownloadQueue {
                     category: e.file.info().category,
                     last_seen_complete: e.file.info().last_seen_complete,
                     lost_to_corruption: e.file.lost_to_corruption(),
+                    gained_by_compression: e.file.gained_by_compression(),
                     gaps: e.file.gaps().iter().collect(),
                     requested: e.file.requested_inclusive().to_vec(),
                     part_frequency: e.file.part_frequency().to_vec(),
@@ -1165,6 +1172,7 @@ impl DownloadQueue {
                     obfuscated: false,
                     transferred_down: s.received,
                     last_downloading_part: s.last_downloading_part,
+                    old_remote_rank: s.old_remote_rank,
                     next_requested_part: {
                         let pending: Vec<u16> = s
                             .conn
@@ -1287,6 +1295,7 @@ impl DownloadQueue {
                 remote_rank: None,
                 received: 0,
                 last_downloading_part: 0,
+                old_remote_rank: None,
             },
         );
         out.push(Action::Report(Report::SourceAdded {
@@ -1421,6 +1430,7 @@ impl DownloadQueue {
                 let s = self.sources.get_mut(&id).unwrap();
                 s.udp_pending = false;
                 s.remote_queue_full = false;
+                s.old_remote_rank = s.remote_rank;
                 s.remote_rank = Some(rank);
                 s.last_asked = Some(now);
                 out.push(Action::Report(Report::Queued {
@@ -1909,6 +1919,8 @@ impl DownloadQueue {
                 }
                 Event::Queued { rank } => {
                     if let Some(r) = rank {
+                        // `SetRemoteQueueRank`: the rank before, kept.
+                        s.old_remote_rank = s.remote_rank;
                         s.remote_rank = Some(r.min(u16::MAX.into()) as u16);
                     }
                     // Once on entering the queue, then with each rank.
@@ -1925,6 +1937,7 @@ impl DownloadQueue {
                     s.state = SourceState::Connected;
                     out.push(Action::Report(Report::DownloadStarted { file, addr }));
                 }
+                Event::CompressionGain(n) => e.file.add_compression_gain(n),
                 Event::Received(r) => {
                     s.last_downloading_part =
                         (r.start / ed2k_types::ed2k::PARTSIZE).min(u16::MAX.into()) as u16;

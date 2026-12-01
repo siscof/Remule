@@ -62,6 +62,7 @@ fn peer(last: u8, hash: Option<Md4Hash>) -> SourcePeer {
         transferred_down: 0,
         last_downloading_part: 1,
         next_requested_part: 2,
+        old_remote_rank: Some(20),
     }
 }
 
@@ -331,4 +332,6 @@ fn a_source_tells_what_it_sent_us() {
     let t = crate::ec::client_tag(c, EC_DETAIL_INC_UPDATE);
     assert_eq!(t.child_int(EC_TAG_CLIENT_NEXT_REQUESTED_PART), 2);
     assert_eq!(t.child_int(EC_TAG_CLIENT_LAST_DOWNLOADING_PART), 1);
+    // Its rank before the last it told.
+    assert_eq!(t.child_int(EC_TAG_CLIENT_OLD_REMOTE_QUEUE_RANK), 20);
 }

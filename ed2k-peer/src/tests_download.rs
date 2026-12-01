@@ -319,8 +319,21 @@ fn download_through_a_multipacket_peer() {
     let stream = z.finish().unwrap();
     let (a, b) = stream.split_at(stream.len() / 2);
     let total = stream.len() as u32;
+    r.events();
     r.deliver(packets::compressed_part(FILE, 1000..2000, total, a));
     r.deliver(packets::compressed_part(FILE, 1000..2000, total, b));
+    // What the pieces inflated to beyond what came in, piece by piece as
+    // aMule counts it (`m_iGainDueToCompression`: a piece that inflates to
+    // less than came in counts nothing).
+    let gain: u64 = r
+        .events()
+        .iter()
+        .filter_map(|e| match e {
+            Event::CompressionGain(n) => Some(*n),
+            _ => None,
+        })
+        .sum();
+    assert!(gain >= 1000 - u64::from(total) && gain <= 1000, "{gain}");
     assert_eq!(r.requested(), [2 * PARTSIZE..2 * PARTSIZE + 1000]);
     assert_eq!(r.f.written_bytes(), 2000);
 

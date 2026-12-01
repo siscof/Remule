@@ -302,6 +302,8 @@ pub struct Download {
     pub category: u32,
     pub last_seen_complete: u32,
     pub lost_to_corruption: u64,
+    /// Bytes compressed blocks saved (`GetGainDueToCompression`).
+    pub gained_by_compression: u64,
     /// The missing ranges, inclusive (the gap bar).
     pub gaps: Vec<(u64, u64)>,
     /// The blocks being downloaded, inclusive.
@@ -409,6 +411,8 @@ pub struct SourceSide {
     /// second.
     pub transferred_down: u64,
     pub down_speed: u64,
+    /// `GetOldRemoteQueueRank`: its rank before the last it told.
+    pub old_remote_rank: u16,
     /// `GetNextRequestedPart` (0xffff for none) and `GetLastDownloadingPart`.
     pub next_requested_part: u16,
     pub last_downloading_part: u16,
@@ -503,7 +507,10 @@ pub fn client_tag(u: &Client, detail: u8) -> Tag {
         EC_TAG_CLIENT_REMOTE_QUEUE_RANK,
         src.map_or(0, |s| s.remote_rank).into(),
     ));
-    add(int(EC_TAG_CLIENT_OLD_REMOTE_QUEUE_RANK, 0));
+    add(int(
+        EC_TAG_CLIENT_OLD_REMOTE_QUEUE_RANK,
+        src.map_or(0, |s| s.old_remote_rank).into(),
+    ));
     add(int(EC_TAG_CLIENT_OBFUSCATION_STATUS, u.obfuscation.into()));
     add(int(EC_TAG_CLIENT_KAD_PORT, u.kad_port.into()));
     add(int(EC_TAG_CLIENT_FRIEND_SLOT, 0));
@@ -644,6 +651,7 @@ impl DownloadIds {
                     category: f.category,
                     last_seen_complete: f.last_seen_complete,
                     lost_to_corruption: f.lost_to_corruption,
+                    gained_by_compression: f.gained_by_compression,
                     gaps: f.gaps.clone(),
                     requested: f.requested.clone(),
                     part_frequency: f.part_frequency.clone(),
@@ -1168,7 +1176,10 @@ pub fn partfile_tag(d: &Download, detail: u8) -> Tag {
         d.last_seen_complete.into(),
     ));
     add(int(EC_TAG_PARTFILE_LOST_CORRUPTION, d.lost_to_corruption));
-    add(int(EC_TAG_PARTFILE_GAINED_COMPRESSION, 0));
+    add(int(
+        EC_TAG_PARTFILE_GAINED_COMPRESSION,
+        d.gained_by_compression,
+    ));
     add(int(EC_TAG_PARTFILE_SAVED_ICH, 0));
     add(int(EC_TAG_PARTFILE_A4AFAUTO, d.a4af_auto.into()));
     if detail != EC_DETAIL_UPDATE {

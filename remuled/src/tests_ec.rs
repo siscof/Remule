@@ -484,6 +484,7 @@ fn download(ecid: u32, hash: u8, status: u8) -> Download {
         category: 0,
         last_seen_complete: 0,
         lost_to_corruption: 0,
+        gained_by_compression: 0,
         gaps: Vec::new(),
         requested: Vec::new(),
         part_frequency: Vec::new(),
@@ -535,10 +536,14 @@ fn downloads_are_told_as_cec_partfile_tag_tells_them() {
     let busy = Download {
         transferring: 2,
         speed: 4096,
+        gained_by_compression: 7_777,
         ..d.clone()
     };
     let upd = ec::partfile_tag(&busy, EC_DETAIL_UPDATE);
     assert_eq!(upd.child_int(EC_TAG_PARTFILE_SPEED), 4096);
+    // What compressed blocks saved (`GetGainDueToCompression`).
+    let full = ec::partfile_tag(&busy, EC_DETAIL_FULL);
+    assert_eq!(full.child_int(EC_TAG_PARTFILE_GAINED_COMPRESSION), 7_777);
 
     // The queue: all of them, or those asked for by ECID.
     let s = Status {
@@ -583,6 +588,7 @@ fn download_ids_and_speeds_last_while_the_download_does() {
         category: 0,
         last_seen_complete: 0,
         lost_to_corruption: 0,
+        gained_by_compression: 0,
         gaps: Vec::new(),
         requested: Vec::new(),
         part_frequency: Vec::new(),

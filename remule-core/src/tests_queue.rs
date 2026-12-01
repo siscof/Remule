@@ -1095,8 +1095,12 @@ fn a_queued_source_is_reasked_over_udp_first() {
         parts: Some(PartStatus::Complete),
         rank: 2,
     };
+    let rank_before = w.q.source_peers()[0].remote_rank;
     let a = w.q.udp_packet(udp_addr, &ack.to_datagram(4), w.now);
     w.run(a.into());
+    // `SetRemoteQueueRank`: the rank before is kept.
+    let p = &w.q.source_peers()[0];
+    assert_eq!((p.remote_rank, p.old_remote_rank), (Some(2), rank_before));
     assert!(w.reports.contains(&Report::Queued {
         file: h.ed2k,
         addr: ep.addr,

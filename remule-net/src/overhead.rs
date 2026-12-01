@@ -5,13 +5,13 @@
 //! (`AddUpOverheadCrypt`, `AddDownOverheadCrypt`).
 //!
 //! aMule counts at each of its ~180 send and receive sites; here the same
-//! choices are made in one place per link, by opcode ([`server_tcp`],
+//! choices are made in one place per link, by opcode ([`server_tcp()`],
 //! [`peer_tcp`], [`server_udp`], [`peer_udp`]), and the links count what
 //! they send and receive. A size is what aMule counts: the payload
 //! (`GetPacketSize`), a file block's header only (`UploadPacketBuilder`),
 //! a received packed packet by its packed size.
 //!
-//! Kad keeps its own counts ([`ed2k_kad`]'s node sees the decrypted
+//! Kad keeps its own counts (`ed2k_kad`'s node sees the decrypted
 //! sizes); the application adds them in.
 
 use std::sync::atomic::{AtomicU64, Ordering};

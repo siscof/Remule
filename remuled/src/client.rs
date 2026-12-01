@@ -1830,6 +1830,7 @@ pub async fn run(
                                         soft: c.soft,
                                         version_id: c.version_id,
                                         version: c.soft_version.clone(),
+                                        os: c.os_info.clone(),
                                     })
                                     .collect()
                             },

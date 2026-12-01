@@ -19,6 +19,21 @@ pub struct ClientSoft {
     pub soft: u8,
     pub version_id: u32,
     pub version: String,
+    /// The OS it told (`GetClientOSInfo`), empty when it told none.
+    pub os: String,
+}
+
+/// `GetIdFromString`: the ID an OS name's node takes.
+fn id_from_string(s: &str) -> u32 {
+    let mut id: u32 = 0;
+    for c in s.encode_utf16() {
+        let old = id;
+        id = id.wrapping_add(u32::from(c));
+        id <<= 2;
+        id ^= old;
+        id = id.wrapping_sub(old);
+    }
+    ((id >> 1).wrapping_add(id) | 0x0000_0100) & 0x7fff_ffff
 }
 
 /// What the tree's values come from.
@@ -268,7 +283,7 @@ fn supports_os_info(soft: u8) -> bool {
 /// `AddKnownClient` for every known client: a node for each software
 /// (`GetSoftName`), its count and share; under it its versions (or, for
 /// clients that tell their OS, a "Version" and an "Operating System"
-/// node). remule keeps no peer's OS (`ET_OS_INFO`): "Not Received".
+/// node, a counter for each OS told, "Not Received" for none).
 fn software_nodes(clients: &[ClientSoft]) -> Vec<(u32, u64, Node)> {
     use ed2k_peer::software::{so, soft_name};
     let known: Vec<&ClientSoft> = clients.iter().filter(|c| c.soft != so::UNKNOWN).collect();
@@ -323,9 +338,24 @@ fn software_nodes(clients: &[ClientSoft]) -> Vec<(u32, u64, Node)> {
                 Some("client_operating_system"),
                 Vec::new(),
             );
-            let mut nr = Node::new("Not Received: %s".into(), Some("client_os"), counter(count));
-            nr.raw = None;
-            osn.children = vec![nr];
+            let mut by_os: std::collections::BTreeMap<&str, u64> = Default::default();
+            for c in &group {
+                *by_os.entry(c.os.as_str()).or_default() += 1;
+            }
+            let os_nodes = by_os
+                .into_iter()
+                .map(|(name, n)| {
+                    let (id, label, raw) = if name.is_empty() {
+                        (0, "Not Received".to_owned(), None)
+                    } else {
+                        (id_from_string(name), name.to_owned(), Some(name.to_owned()))
+                    };
+                    let mut o = Node::new(format!("{label}: %s"), Some("client_os"), counter(n));
+                    o.raw = raw;
+                    (id, n, o)
+                })
+                .collect();
+            osn.children = value_sort(os_nodes);
             node.children = vec![ver, osn];
         } else {
             node.cap = true;

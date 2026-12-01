@@ -370,8 +370,10 @@ pub struct Client {
     /// `GetClientOSInfo`: its OS, as it told it.
     pub os_info: String,
     /// `GetUpPartStatus`: what it has of the file it asks us for, a flag
-    /// per part, when it said.
+    /// per part, when it said; and the complete sources of it it knows of
+    /// (`GetUpCompleteSourcesCount`).
     pub upload_parts: Option<Vec<bool>>,
+    pub up_complete_sources: u16,
     /// `GetCreditRatio`, in thousandths (1000 to 10000).
     pub credit_ratio_milli: u32,
     /// [`us`]: [`us::UPLOADING`] for an upload slot.

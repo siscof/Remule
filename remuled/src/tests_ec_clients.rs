@@ -42,6 +42,7 @@ fn slot(last: u8, sent: u64) -> UploadView {
         obfuscated: false,
         os_info: None,
         up_parts: None,
+        up_complete_sources: 0,
     }
 }
 

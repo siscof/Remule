@@ -39,8 +39,10 @@ struct Peer {
     /// Our hello, to send once a callback connects.
     hello: Option<Packet>,
     /// What it has of the file it asks for, as its request said
-    /// (`m_upPartStatus`).
+    /// (`m_upPartStatus`), and the complete sources it knows of it
+    /// (`m_nUpCompleteSourcesCount`).
     up_parts: Option<ed2k_peer::PartStatus>,
+    up_complete_sources: u16,
 }
 
 /// Where a waiting peer can be called back.
@@ -96,6 +98,9 @@ pub struct UploadView {
     /// per part of that file; `None` when it did not say, or said for
     /// another size.
     pub up_parts: Option<Vec<bool>>,
+    /// The complete sources of that file it knows of, as it said
+    /// (`GetUpCompleteSourcesCount`).
+    pub up_complete_sources: u16,
 }
 
 /// The upload side.
@@ -272,6 +277,7 @@ impl Uploader {
                 last_seen: now,
                 hello: None,
                 up_parts: None,
+                up_complete_sources: 0,
             },
         );
         self.queue.set_connected(&user_hash, true);
@@ -338,6 +344,7 @@ impl Uploader {
             score: 0,
             obfuscated: false,
             os_info: peer.and_then(|p| p.session.peer_os()).map(str::to_owned),
+            up_complete_sources: peer.map_or(0, |p| p.up_complete_sources),
             up_parts: {
                 let size = self
                     .shares
@@ -648,9 +655,16 @@ impl Uploader {
                     }
                 }
                 // `ProcessExtendedInfo`: what it has of the file.
-                Event::FileRequested { parts, .. } => {
+                Event::FileRequested {
+                    parts,
+                    complete_sources,
+                    ..
+                } => {
                     if parts.is_some() {
                         p.up_parts = parts;
+                    }
+                    if let Some(n) = complete_sources {
+                        p.up_complete_sources = n;
                     }
                 }
                 Event::SourcesRequested { .. } | Event::Unhandled(_) => {}
@@ -835,6 +849,7 @@ impl Uploader {
                 last_seen: now,
                 hello: Some(hello),
                 up_parts: None,
+                up_complete_sources: 0,
             },
         );
         vec![Action::Connect {
@@ -869,6 +884,7 @@ impl Uploader {
                 last_seen: now,
                 hello: Some(hello),
                 up_parts: None,
+                up_complete_sources: 0,
             },
         );
         vec![Action::Connect {
@@ -906,6 +922,7 @@ impl Uploader {
                 last_seen: now,
                 hello: Some(hello),
                 up_parts: None,
+                up_complete_sources: 0,
             },
         );
         vec![Action::Connect {

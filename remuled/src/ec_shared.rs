@@ -71,6 +71,9 @@ pub struct SharedBase {
     pub on_queue: u32,
     pub uploading: u32,
     pub upload_speed: u64,
+    /// Its complete sources, and the low and high guesses
+    /// ([`complete_sources`]).
+    pub complete_sources: (u16, u16, u16),
     /// This session's upload statistics (`CStatisticFile`), and all time's.
     pub requests: u32,
     pub accepts: u32,
@@ -105,7 +108,7 @@ pub fn ed2k_link(name: &str, size: u64, hash: &Md4Hash) -> String {
 
 /// `CEC_SharedFile_Tag(file, detail_level, NULL, name)`: a tag named
 /// `name` (`EC_TAG_KNOWNFILE`, or `EC_TAG_PARTFILE` for a download, which
-/// adds its own after). Complete-source counts and others' comments are not kept yet: their zeros and blanks are
+/// adds its own after). Others' comments are not kept yet: their zeros and blanks are
 /// sent, as for a file nobody asked for.
 pub fn shared_tag(name: u16, b: &SharedBase, detail: u8) -> Tag {
     let int = |n: u16, v: u64| Tag::int(n, v);
@@ -119,13 +122,10 @@ pub fn shared_tag(name: u16, b: &SharedBase, detail: u8) -> Tag {
     add(int(EC_TAG_KNOWNFILE_XFERRED_ALL, b.transferred_all));
     add(Tag::string(EC_TAG_KNOWNFILE_AICH_MASTERHASH, &b.aich));
     add(int(EC_TAG_KNOWNFILE_PRIO, b.up_priority.into()));
-    for n in [
-        EC_TAG_KNOWNFILE_COMPLETE_SOURCES_LOW,
-        EC_TAG_KNOWNFILE_COMPLETE_SOURCES_HIGH,
-        EC_TAG_KNOWNFILE_COMPLETE_SOURCES,
-    ] {
-        add(int(n, 0));
-    }
+    let (count, lo, hi) = b.complete_sources;
+    add(int(EC_TAG_KNOWNFILE_COMPLETE_SOURCES_LOW, lo.into()));
+    add(int(EC_TAG_KNOWNFILE_COMPLETE_SOURCES_HIGH, hi.into()));
+    add(int(EC_TAG_KNOWNFILE_COMPLETE_SOURCES, count.into()));
     if name == EC_TAG_KNOWNFILE {
         // Hashing is done before a file is listed.
         add(int(EC_TAG_KNOWNFILE_HASHED_PART_COUNT, 0));
@@ -163,6 +163,39 @@ pub fn shared_tag(name: u16, b: &SharedBase, detail: u8) -> Tag {
     t
 }
 
+/// `CKnownFile::UpdatePartsInfo`: a shared file's complete sources, low
+/// and high guesses, from `clients`, the parts each has of it (all of one
+/// size, a flag per part) and the complete sources each knows of. The
+/// count is how many of them have the rarest part; the guesses weigh it
+/// against what they say, as aMule does below and above 20 of them.
+pub fn complete_sources(clients: &[(&[bool], u16)]) -> (u16, u16, u16) {
+    let parts = clients.first().map_or(0, |(p, _)| p.len());
+    let mut freq = vec![0u16; parts];
+    let mut count: Vec<u16> = Vec::with_capacity(clients.len() + 1);
+    for (p, told) in clients.iter().filter(|(p, _)| p.len() == parts) {
+        for (i, _) in p.iter().enumerate().filter(|(_, b)| **b) {
+            freq[i] = freq[i].saturating_add(1);
+        }
+        count.push(*told);
+    }
+    let mut complete = freq.iter().copied().min().unwrap_or(0);
+    count.push(complete);
+    count.sort_unstable();
+    let n = count.len();
+    let (i, j, k) = (n >> 1, (n * 3) >> 2, (n * 7) >> 3);
+    let (lo, hi);
+    if n < 20 {
+        lo = count[i].max(complete);
+        complete = lo;
+        hi = count[j].max(complete);
+    } else {
+        lo = complete;
+        complete = count[j].max(lo);
+        hi = count[k].max(complete);
+    }
+    (complete, lo, hi)
+}
+
 /// `PR_*` as EC sends it: plus 10 when automatic.
 pub fn ec_priority(p: u32, auto: bool) -> u8 {
     (p as u8).saturating_add(if auto { 10 } else { 0 })
@@ -187,6 +220,7 @@ pub fn shared_base(ecid: u32, f: &KnownFile, path: &Path) -> SharedBase {
         on_queue: 0,
         uploading: 0,
         upload_speed: 0,
+        complete_sources: (0, 0, 0),
         requests: 0,
         accepts: 0,
         transferred: 0,
@@ -485,8 +519,9 @@ pub struct SharedState {
     /// The user's comments and ratings, by file (`amule.conf`'s groups
     /// named by hash).
     comments: HashMap<Md4Hash, (String, u8)>,
-    /// Each file's upload activity, by ECID: on queue, uploading, speed.
-    activity: HashMap<u32, (u32, u32, u64)>,
+    /// Each file's upload activity, by ECID: on queue, uploading, speed,
+    /// and its complete sources as its clients tell them.
+    activity: HashMap<u32, (u32, u32, u64, (u16, u16, u16))>,
 }
 
 impl SharedState {
@@ -495,12 +530,22 @@ impl SharedState {
     /// sent or waits for (`m_ClientUploadList`).
     pub fn set_activity(&mut self, uploads: &[crate::ec::Client], waiting: &[crate::ec::Client]) {
         self.activity.clear();
+        let mut told: HashMap<u32, Vec<(&[bool], u16)>> = HashMap::new();
         for c in uploads.iter().chain(waiting) {
             let a = self.activity.entry(c.file_ecid).or_default();
             a.0 += 1;
             if c.upload_state == crate::ec::us::UPLOADING {
                 a.1 += 1;
                 a.2 += c.speed;
+            }
+            let t = told.entry(c.file_ecid).or_default();
+            if let Some(p) = &c.upload_parts {
+                t.push((p, c.up_complete_sources));
+            }
+        }
+        for (ecid, clients) in told {
+            if let Some(a) = self.activity.get_mut(&ecid) {
+                a.3 = complete_sources(&clients);
             }
         }
     }
@@ -736,8 +781,9 @@ impl SharedState {
                 let mut b = shared_base(ecid, f, path);
                 let st = s.session_stats(&f.hash);
                 (b.requests, b.accepts, b.transferred) = (st.requests, st.accepts, st.transferred);
-                if let Some(&(q, u, speed)) = self.activity.get(&ecid) {
+                if let Some(&(q, u, speed, complete)) = self.activity.get(&ecid) {
                     (b.on_queue, b.uploading, b.upload_speed) = (q, u, speed);
+                    b.complete_sources = complete;
                 }
                 if let Some((comment, rating)) = self.comments.get(&f.hash) {
                     b.comment = comment.clone();

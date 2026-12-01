@@ -1313,3 +1313,45 @@ fn results_not_of_the_type_asked_for_are_dropped() {
     ]);
     assert_eq!(list.results().len(), 2);
 }
+
+/// `AddMediaTagsPresent`: a hit's media metadata, as a server's
+/// `FT_MEDIA_*` tags or Kad's keyword result tell it; only what was told.
+#[test]
+fn results_tell_their_media() {
+    use ed2k_types::tags::FileTag;
+    let mut list = SearchList::default();
+    let plan = list
+        .plan(Kind::Local, &SearchParams::new("song"), ED2K)
+        .unwrap();
+    list.begin(&plan, None, Instant::now());
+    let mut r = result(1, "song.mp3", 4_000_000, 3, 1);
+    r.tags = vec![
+        ed2k_codec::Tag::int(u8::from(FileTag::MediaLength), 215),
+        ed2k_codec::Tag::int(u8::from(FileTag::MediaBitrate), 192),
+        ed2k_codec::Tag::string(u8::from(FileTag::MediaArtist), "An Artist".to_owned()),
+    ];
+    list.server_results(vec![r]);
+    let t = list.results()[0].tag(EC_DETAIL_FULL, 0);
+    assert_eq!(t.child_int(EC_TAG_KNOWNFILE_MEDIA_LENGTH), 215);
+    assert_eq!(t.child_int(EC_TAG_KNOWNFILE_MEDIA_BITRATE), 192);
+    assert_eq!(t.child_str(EC_TAG_KNOWNFILE_MEDIA_ARTIST), "An Artist");
+    assert!(!t.has(EC_TAG_KNOWNFILE_MEDIA_CODEC), "not told: not sent");
+    // Kad's.
+    let mut list = SearchList::default();
+    let plan = list
+        .plan(Kind::Kad, &SearchParams::new("song"), KAD)
+        .unwrap();
+    list.begin(&plan, Some(3), Instant::now());
+    let mut k = keyword(2, "song.ogg", 5);
+    k.codec = "vorbis".into();
+    k.title = "A Song".into();
+    list.kad_result(3, k);
+    let t = list.results()[0].tag(EC_DETAIL_FULL, 0);
+    assert_eq!(t.child_str(EC_TAG_KNOWNFILE_MEDIA_CODEC), "vorbis");
+    assert_eq!(t.child_str(EC_TAG_KNOWNFILE_MEDIA_TITLE), "A Song");
+    assert!(!t.has(EC_TAG_KNOWNFILE_MEDIA_LENGTH));
+    // Not at UPDATE.
+    assert!(!list.results()[0]
+        .tag(EC_DETAIL_UPDATE, 0)
+        .has(EC_TAG_KNOWNFILE_MEDIA_CODEC));
+}

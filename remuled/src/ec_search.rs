@@ -112,11 +112,96 @@ pub struct SearchFile {
     pub children: Vec<SearchFile>,
     /// A child's parent's ECID.
     pub parent: Option<u32>,
+    /// Its media metadata, as the hit told it (`FT_MEDIA_*`).
+    pub media: Media,
+}
+
+/// A hit's media metadata (`FT_MEDIA_LENGTH`, `_BITRATE`, `_CODEC`,
+/// `_ARTIST`, `_ALBUM`, `_TITLE`); 0 or empty when not told.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Media {
+    pub length: u32,
+    pub bitrate: u32,
+    pub codec: String,
+    pub artist: String,
+    pub album: String,
+    pub title: String,
+}
+
+impl Media {
+    /// From a server's result tags.
+    pub fn of_tags(tags: &[ed2k_codec::Tag]) -> Media {
+        use ed2k_types::tags::FileTag;
+        let mut m = Media::default();
+        for t in tags {
+            let id = match t.name.as_bytes() {
+                [id] => FileTag::try_from(*id).ok(),
+                _ => None,
+            };
+            let int = || t.as_int().unwrap_or(0).min(u32::MAX.into()) as u32;
+            let text = || t.as_str().unwrap_or_default().to_owned();
+            match id {
+                Some(FileTag::MediaLength) => m.length = int(),
+                Some(FileTag::MediaBitrate) => m.bitrate = int(),
+                Some(FileTag::MediaCodec) => m.codec = text(),
+                Some(FileTag::MediaArtist) => m.artist = text(),
+                Some(FileTag::MediaAlbum) => m.album = text(),
+                Some(FileTag::MediaTitle) => m.title = text(),
+                _ => {}
+            }
+        }
+        m
+    }
+
+    /// What `other` tells that this does not.
+    fn fill_from(&mut self, other: &Media) {
+        if self.length == 0 {
+            self.length = other.length;
+        }
+        if self.bitrate == 0 {
+            self.bitrate = other.bitrate;
+        }
+        for (mine, theirs) in [
+            (&mut self.codec, &other.codec),
+            (&mut self.artist, &other.artist),
+            (&mut self.album, &other.album),
+            (&mut self.title, &other.title),
+        ] {
+            if mine.is_empty() {
+                mine.clone_from(theirs);
+            }
+        }
+    }
+
+    /// `AddMediaTagsPresent`: each value told, nothing for the rest.
+    fn tags(&self) -> Vec<Tag> {
+        let mut out = Vec::new();
+        for (name, v) in [
+            (EC_TAG_KNOWNFILE_MEDIA_LENGTH, self.length),
+            (EC_TAG_KNOWNFILE_MEDIA_BITRATE, self.bitrate),
+        ] {
+            if v != 0 {
+                out.push(Tag::int(name, v.into()));
+            }
+        }
+        for (name, v) in [
+            (EC_TAG_KNOWNFILE_MEDIA_CODEC, &self.codec),
+            (EC_TAG_KNOWNFILE_MEDIA_ARTIST, &self.artist),
+            (EC_TAG_KNOWNFILE_MEDIA_ALBUM, &self.album),
+            (EC_TAG_KNOWNFILE_MEDIA_TITLE, &self.title),
+        ] {
+            if !v.is_empty() {
+                out.push(Tag::string(name, v));
+            }
+        }
+        out
+    }
 }
 
 impl SearchFile {
     /// `MergeResults`.
     fn merge(&mut self, o: &SearchFile) {
+        self.media.fill_from(&o.media);
         self.sources.merge(o.sources);
         self.complete.merge(o.complete);
         self.rating = match (self.rating, o.rating) {
@@ -191,6 +276,9 @@ impl SearchFile {
             }
             if self.rating != 0 {
                 add(Tag::int(EC_TAG_KNOWNFILE_RATING, self.rating.into()));
+            }
+            for m in self.media.tags() {
+                add(m);
             }
         }
         t
@@ -546,8 +634,10 @@ impl SearchList {
             } else {
                 Vec::new()
             };
+            let media = Media::of_tags(&r.tags);
             self.add(SearchFile {
                 ecid,
+                media,
                 hash: r.hash,
                 name: r.name,
                 size: r.size,
@@ -573,8 +663,17 @@ impl SearchList {
             return;
         }
         let ecid = self.ecid();
+        let media = Media {
+            length: k.length,
+            bitrate: k.bitrate,
+            codec: k.codec.clone(),
+            artist: k.artist.clone(),
+            album: k.album.clone(),
+            title: k.title.clone(),
+        };
         self.add(SearchFile {
             ecid,
+            media,
             hash: k.hash,
             name: k.name,
             size: k.size,

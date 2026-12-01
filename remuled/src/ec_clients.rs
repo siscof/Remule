@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! The client list as EC tells it (`CClientList`, `CEC_UpDownClient_Tag`):
-//! the peers we upload to and the peers that are sources of our
-//! downloads, one [`Client`] each, with one ECID each, kept while the peer
+//! the peers we upload to, the peers waiting in our upload queue and the
+//! peers that are sources of our downloads, one [`Client`] each, with one ECID each, kept while the peer
 //! stays listed.
 //!
 //! aMule has one `CUpDownClient` object per peer, its ECID given when it is
@@ -31,7 +31,10 @@ enum PeerKey {
 pub struct ClientsView {
     /// The peers with an upload slot (`GetUploadingList`), sources or not.
     pub uploads: Vec<Client>,
-    /// The sources' peers without an upload slot.
+    /// The peers waiting in the upload queue (`GetWaitingList`), sources
+    /// or not.
+    pub waiting: Vec<Client>,
+    /// The sources' peers neither with an upload slot nor waiting.
     pub sources: Vec<Client>,
     /// Each download's A4AF clients, by ECID (`GetA4AFList`).
     pub a4af: HashMap<Md4Hash, Vec<u32>>,
@@ -132,7 +135,8 @@ impl ClientIds {
         id
     }
 
-    /// The clients as EC tells them; called once a second.
+    /// The clients as EC tells them; called once a second. `slots` are the
+    /// upload slots and the peers waiting for one (`on_queue`).
     pub fn view(
         &mut self,
         slots: Vec<UploadView>,
@@ -148,9 +152,15 @@ impl ClientIds {
         for v in slots {
             let hash = v.slot.user_hash;
             // What left on the wire, else what was handed over.
-            let now = v.wire_sent.unwrap_or(v.slot.sent);
+            let now = if v.on_queue {
+                0
+            } else {
+                v.wire_sent.unwrap_or(v.slot.sent)
+            };
             let before = self.sent.get(&hash).copied().unwrap_or(now);
-            sent.insert(hash, now);
+            if !v.on_queue {
+                sent.insert(hash, now);
+            }
             let ip = match v.slot.ip {
                 IpAddr::V4(a) => a,
                 IpAddr::V6(_) => std::net::Ipv4Addr::UNSPECIFIED,
@@ -163,7 +173,11 @@ impl ClientIds {
                 session_up: now,
                 uploaded_total: v.uploaded_total,
                 downloaded_total: v.downloaded_total,
-                upload_state: us::UPLOADING,
+                upload_state: if v.on_queue {
+                    us::ONUPLOADQUEUE
+                } else {
+                    us::UPLOADING
+                },
                 ident: v.ident as u8,
                 connected: v.connected,
                 file_ecid,
@@ -233,8 +247,12 @@ impl ClientIds {
         }
         self.ids = seen.ids;
         self.sent = sent;
+        let (uploads, waiting) = uploads
+            .into_iter()
+            .partition(|c| c.upload_state == us::UPLOADING);
         ClientsView {
             uploads,
+            waiting,
             sources,
             a4af,
         }

@@ -117,7 +117,10 @@ pub struct Status {
     pub downloads: Vec<Download>,
     /// The peers with an upload slot (`GetUploadingList`).
     pub uploads: Vec<Client>,
-    /// The download sources' peers without an upload slot.
+    /// The peers waiting in the upload queue (`GetWaitingList`).
+    pub waiting_clients: Vec<Client>,
+    /// The download sources' peers neither with an upload slot nor
+    /// waiting.
     pub source_clients: Vec<Client>,
     /// How many changes to the downloads the client had applied when it
     /// took this view ([`DownloadChanges`]).
@@ -249,6 +252,7 @@ pub struct SourceSide {
 /// `EUploadState`.
 pub mod us {
     pub const UPLOADING: u8 = 0;
+    pub const ONUPLOADQUEUE: u8 = 1;
     pub const NONE: u8 = 8;
 }
 
@@ -1157,7 +1161,13 @@ pub async fn answer(
                 Ok(()) => rx.await.unwrap_or_default(),
                 Err(_) => Default::default(),
             };
-            data.clients = s.uploads.iter().chain(&s.source_clients).cloned().collect();
+            data.clients = s
+                .uploads
+                .iter()
+                .chain(&s.waiting_clients)
+                .chain(&s.source_clients)
+                .cloned()
+                .collect();
             (conn.update.reply(&s.downloads, &data, conn.partial), false)
         }
         EC_OP_GET_PREFERENCES => (lock(conn.prefs).reply(req), false),

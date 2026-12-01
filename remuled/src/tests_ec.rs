@@ -201,6 +201,7 @@ fn busy() -> Status {
         banned: 0,
         downloads: Vec::new(),
         uploads: Vec::new(),
+        waiting_clients: Vec::new(),
         source_clients: Vec::new(),
         applied: 0,
         temp_free: Some(5_000_000_000),

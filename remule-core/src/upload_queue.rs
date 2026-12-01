@@ -73,6 +73,9 @@ pub struct Asker {
     pub udp_version: u8,
     /// Answer it obfuscated (`ShouldReceiveCryptUDPPackets`).
     pub crypt_udp: bool,
+    /// Its last hello: who it is, kept while it waits away from us (aMule
+    /// keeps the client object of a peer on the queue).
+    pub hello: Option<ed2k_peer::Hello>,
 }
 
 /// What the queue makes of a UDP reask (`OP_REASKFILEPING`).
@@ -151,6 +154,18 @@ pub struct SlotView {
     pub started: Instant,
     /// Bytes sent this session (`GetSessionUp`).
     pub sent: u64,
+}
+
+/// A peer waiting in the queue (`GetWaitingList`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaitingView {
+    pub user_hash: Md4Hash,
+    pub ip: IpAddr,
+    /// The file it waits for.
+    pub file: Md4Hash,
+    pub wait_start: Instant,
+    /// Its last hello.
+    pub hello: Option<ed2k_peer::Hello>,
 }
 
 /// How the upload slots ended, for the statistics (`theStats::
@@ -265,6 +280,30 @@ impl UploadQueue {
 
     pub fn waiting_count(&self) -> usize {
         self.waiting.len()
+    }
+
+    /// The waiting peers, in the order of their last sort (best first).
+    pub fn waiting(&self) -> Vec<WaitingView> {
+        self.waiting
+            .iter()
+            .map(|w| WaitingView {
+                user_hash: w.asker.user_hash,
+                ip: w.asker.ip,
+                file: w.file,
+                wait_start: w.wait_start,
+                hello: w.asker.hello.clone(),
+            })
+            .collect()
+    }
+
+    /// The last hello of a peer waiting or with a slot.
+    pub fn hello_of(&self, hash: &Md4Hash) -> Option<&ed2k_peer::Hello> {
+        self.slots
+            .iter()
+            .map(|s| &s.asker)
+            .chain(self.waiting.iter().map(|w| &w.asker))
+            .find(|a| &a.user_hash == hash)
+            .and_then(|a| a.hello.as_ref())
     }
 
     pub fn slot_count(&self) -> usize {

@@ -35,6 +35,7 @@ fn slot(last: u8, sent: u64) -> UploadView {
         ident: IdentState::NotAvailable,
         uploaded_total: 0,
         downloaded_total: 0,
+        on_queue: false,
     }
 }
 
@@ -131,4 +132,52 @@ fn a_peer_without_a_hello_is_of_unknown_software() {
     let mut ids = ClientIds::default();
     let v = view(&mut ids, Vec::new(), vec![peer(3, None)]);
     assert_eq!(v.sources[0].soft, ed2k_peer::software::so::UNKNOWN);
+}
+
+/// A peer waiting in our upload queue is a client on the queue
+/// (`US_ONUPLOADQUEUE`), told by its last hello, with nothing sent and no
+/// speed; one that is also a source is one client with both sides, and it
+/// keeps its ECID when its slot comes.
+#[test]
+fn a_waiting_peer_is_a_client_on_the_queue() {
+    let mut ids = ClientIds::default();
+    let mut waiting = slot(3, 0);
+    waiting.on_queue = true;
+    waiting.connected = false;
+    let v = view(
+        &mut ids,
+        vec![slot(1, 500), waiting.clone()],
+        vec![peer(3, Some(Md4Hash([3; 16]))), peer(4, None)],
+    );
+    assert_eq!(
+        (v.uploads.len(), v.waiting.len(), v.sources.len()),
+        (1, 1, 1)
+    );
+    assert_eq!(v.uploads[0].upload_state, us::UPLOADING);
+    let w = &v.waiting[0];
+    assert_eq!(w.upload_state, us::ONUPLOADQUEUE);
+    assert_eq!(w.name, "uploader");
+    let soft = ed2k_peer::software::identify(waiting.hello.as_ref().unwrap());
+    assert_eq!((w.soft, w.version_id), (soft.soft, soft.version_id));
+    assert_ne!(w.soft, ed2k_peer::software::so::UNKNOWN);
+    assert_eq!((w.speed, w.session_up), (0, 0));
+    assert_eq!((w.file_ecid, w.file_name.as_str()), (7, "film.mkv"));
+    assert!(!w.connected);
+    assert_eq!(
+        w.source.as_ref().unwrap().request_file,
+        5,
+        "a source too: one client"
+    );
+    assert_eq!(v.sources[0].ip, [10, 0, 0, 4]);
+    // Its slot comes: the same client, uploading, its speed from then on.
+    let ecid = w.ecid;
+    let v = view(&mut ids, vec![slot(1, 500), slot(3, 200)], Vec::new());
+    assert!(v.waiting.is_empty());
+    let up = v.uploads.iter().find(|c| c.ip == [10, 0, 0, 3]).unwrap();
+    assert_eq!(
+        (up.ecid, up.upload_state, up.speed),
+        (ecid, us::UPLOADING, 0)
+    );
+    let v = view(&mut ids, vec![slot(1, 500), slot(3, 900)], Vec::new());
+    assert_eq!(v.uploads[1].speed, 700);
 }

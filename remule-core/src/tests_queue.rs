@@ -1594,3 +1594,24 @@ fn our_hello_tells_the_kad_port() {
     q.set_kad_port(0);
     assert_eq!(q.config().ours.kad_port, 0);
 }
+
+/// Our buddy in our hellos (`CT_EMULE_BUDDYIP`, `CT_EMULE_BUDDYUDP`), in
+/// the byte order of our ID; told when it changes.
+#[test]
+fn our_hello_tells_our_buddy() {
+    let dir = TempDir::new("q-hello-buddy");
+    let mut q = DownloadQueue::new(config(&dir));
+    let buddy = (Ipv4Addr::new(198, 51, 100, 7), 4672);
+    assert!(q.set_hello_buddy(Some(buddy)));
+    assert!(!q.set_hello_buddy(Some(buddy)), "unchanged");
+    let hello = q.config().ours.to_hello().unwrap();
+    let Ok(ed2k_peer::PeerPacket::Hello(h)) =
+        ed2k_peer::PeerPacket::parse(hello, Default::default())
+    else {
+        panic!()
+    };
+    let (ip, port) = h.buddy.expect("the buddy tags");
+    assert_eq!((Ipv4Addr::from(ip.to_le_bytes()), port), buddy);
+    assert!(q.set_hello_buddy(None));
+    assert_eq!(q.config().ours.buddy, None);
+}

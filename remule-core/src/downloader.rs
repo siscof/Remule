@@ -410,6 +410,16 @@ pub async fn run_with(
         let actions = tokio::select! {
             _ = ticker.tick() => {
                 let now = Instant::now();
+                // `SendHelloTypePacket`: our buddy in our hellos while we
+                // are firewalled and have one.
+                let buddy = buddies.own_buddy_udp().filter(|_| !queue.config().reachable);
+                if queue.set_hello_buddy(buddy) {
+                    if let Some(up) = uploader.as_mut() {
+                        up.set_hello_buddy(queue.config().ours.buddy);
+                    }
+                    buddies.set_ours(queue.config().ours.clone());
+                    udp_checks.set_ours(queue.config().ours.clone());
+                }
                 let mut a = queue.tick(now);
                 if let Some(up) = uploader.as_mut() {
                     up.set_downloading(queue.downloading_from());

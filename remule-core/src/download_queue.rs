@@ -589,6 +589,15 @@ impl DownloadQueue {
         self.config.reachable = reachable;
     }
 
+    /// Our buddy in our hellos (`None`: no buddy, or not firewalled):
+    /// `true` when that changed them.
+    pub fn set_hello_buddy(&mut self, buddy: Option<(Ipv4Addr, u16)>) -> bool {
+        let b = buddy.map(|(ip, port)| (u32::from_le_bytes(ip.octets()), port));
+        let changed = self.config.ours.buddy != b;
+        self.config.ours.buddy = b;
+        changed
+    }
+
     /// Our Kad UDP port in our hellos (0: Kad not connected).
     pub fn set_kad_port(&mut self, port: u16) {
         self.config.ours.kad_port = port;

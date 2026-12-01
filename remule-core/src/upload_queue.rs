@@ -200,6 +200,8 @@ pub struct UploadQueue {
     connected: HashMap<Md4Hash, bool>,
     /// How the slots ended so far.
     sessions: SessionStats,
+    /// What each peer was sent this run, every slot (`m_nTransferredUp`).
+    transferred_up: HashMap<Md4Hash, u64>,
 }
 
 /// The file priority factor of the score.
@@ -336,16 +338,21 @@ impl UploadQueue {
     }
 
     /// `CUploadQueue::RemoveFromUploadQueue`'s statistics for a slot that
-    /// ended: successful, with its time, when it sent something, else
-    /// failed. aMule asks `GetTransferredUp`, all a client was ever sent;
-    /// here it is what this slot sent.
+    /// ended: successful, with its time, when the peer was ever sent
+    /// something this run (`GetTransferredUp`, every slot it had), else
+    /// failed.
     fn count_ended(&mut self, s: &Slot, now: Instant) {
-        if s.sent > 0 {
+        if self.transferred_up(&s.asker.user_hash) > 0 {
             self.sessions.successful += 1;
             self.sessions.upload_secs += now.saturating_duration_since(s.started).as_secs();
         } else {
             self.sessions.failed += 1;
         }
+    }
+
+    /// What `user` was sent this run, every slot (`GetTransferredUp`).
+    pub fn transferred_up(&self, user: &Md4Hash) -> u64 {
+        self.transferred_up.get(user).copied().unwrap_or(0)
     }
 
     pub fn slot_file(&self, hash: &Md4Hash) -> Option<Md4Hash> {
@@ -545,6 +552,7 @@ impl UploadQueue {
         let i = self.slots.iter().position(|s| &s.asker.user_hash == hash)?;
         let s = &mut self.slots[i];
         s.sent += bytes;
+        *self.transferred_up.entry(*hash).or_default() += bytes;
         if !self.allow_kicking || s.priority == priority::POWERSHARE {
             return None;
         }

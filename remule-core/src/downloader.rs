@@ -175,12 +175,15 @@ pub enum FileOp {
 pub struct Tuning {
     /// `SlotAllocation`: KiB/s each upload slot should get (at least 1).
     pub slot_allocation_kbps: u32,
+    /// `QueueSizePref` × 100: peers kept waiting for an upload slot.
+    pub queue_size: usize,
 }
 
 impl Default for Tuning {
     fn default() -> Self {
         Tuning {
             slot_allocation_kbps: 10,
+            queue_size: 5000,
         }
     }
 }

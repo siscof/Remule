@@ -72,6 +72,7 @@ fn slot_counts_follow_a_changed_allocation() {
     assert_eq!(q.max_slots(0), 10);
     let alloc = |kbps| crate::downloader::Tuning {
         slot_allocation_kbps: kbps,
+        ..Default::default()
     };
     q.set_tuning(&alloc(25));
     assert_eq!(q.max_slots(0), 4);
@@ -232,6 +233,13 @@ fn limits_on_addresses_and_queue_size() {
     ask(&mut q, asker(4), t);
     assert_eq!(q.waiting_count(), 6);
     assert_eq!(ask(&mut q, asker(5), t), Answer::Refused);
+    // A bigger `QueueSizePref` while running: room for it now.
+    q.set_tuning(&crate::downloader::Tuning {
+        queue_size: 7,
+        ..Default::default()
+    });
+    assert_eq!(ask(&mut q, asker(5), t), Answer::Queued(7));
+    assert_eq!(ask(&mut q, asker(6), t), Answer::Refused);
     // Peers that stop asking are dropped after an hour.
     q.process(0, t + Duration::from_secs(3601));
     assert_eq!(q.waiting_count(), 0);

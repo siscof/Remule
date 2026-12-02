@@ -460,6 +460,9 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         // `SetSlotAllocation` at load: at least 1.
         slot_allocation: conf_int(&conf, "/eMule/SlotAllocation")
             .map_or(10, |n| n.clamp(1, i64::from(u32::MAX)) as u32),
+        // aMule keeps it in a byte (`s_iQueueSize`), in hundreds.
+        queue_size: usize::from(conf_int(&conf, "/eMule/QueueSizePref").map_or(50, |n| n as u8))
+            * 100,
         upload: true,
         share: shared_dirs(dir),
         // Not assumed: a HighID login or Kad's firewall check tell as it runs.

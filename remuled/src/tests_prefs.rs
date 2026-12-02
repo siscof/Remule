@@ -568,19 +568,21 @@ async fn changed_tuning_reaches_the_client() {
     };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let s = ec::Status::default();
-    let ask =
-        |page: u16, tag: Tag| Packet::new(EC_OP_SET_PREFERENCES).with(Tag::empty(page).with(tag));
+    const CONN: u16 = EC_TAG_PREFS_CONNECTIONS;
+    const TWEAKS: u16 = EC_TAG_PREFS_CORETWEAKS;
     let mut expect = Tuning::default();
     assert_eq!(prefs.lock().unwrap().tuning(), expect, "aMule's defaults");
+    // Each change: its page, its tag and value, and the settings after it.
     let mut changes: Vec<(Packet, Tuning)> = Vec::new();
+    let mut change = |page: u16, tag: u16, v: u64, expect: Tuning| {
+        let req = Packet::new(EC_OP_SET_PREFERENCES).with(Tag::empty(page).with(Tag::int(tag, v)));
+        changes.push((req, expect));
+    };
     expect.slot_allocation_kbps = 25;
-    changes.push((
-        ask(
-            EC_TAG_PREFS_CONNECTIONS,
-            Tag::int(EC_TAG_CONN_SLOT_ALLOCATION, 25),
-        ),
-        expect,
-    ));
+    change(CONN, EC_TAG_CONN_SLOT_ALLOCATION, 25, expect);
+    // `SetQueueSize`: in hundreds.
+    expect.queue_size = 1200;
+    change(TWEAKS, EC_TAG_CORETW_UL_QUEUE, 1250, expect);
     for (req, expect) in changes {
         ec::answer(&req, &s, false, &tx, &mut cv).await;
         match rx.try_recv() {

@@ -272,6 +272,7 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         max_download: 0,
         max_upload: 0,
         slot_allocation: 10,
+        queue_size: 5000,
         upload: true,
         share: Vec::new(),
         reachable: false,

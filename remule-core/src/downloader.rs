@@ -200,6 +200,8 @@ pub struct Tuning {
     pub preview_prio: bool,
     /// `FileBufferSizePref` in bytes: buffered before a download writes.
     pub file_buffer: u64,
+    /// `AICHTrust`: the AICH root reported most is trusted.
+    pub aich_trust_every_hash: bool,
     /// `SourceReaskMinutes`: before asking a source again.
     pub reask: Duration,
     /// `FilterLanIPs`: LAN and loopback addresses are not taken as sources.
@@ -220,6 +222,7 @@ impl Default for Tuning {
             preview_prio: false,
             // aMule's default, 16 steps of 15000 bytes.
             file_buffer: 16 * 15000,
+            aich_trust_every_hash: false,
             reask: Duration::from_secs(15 * 60),
             filter_lan: true,
         }

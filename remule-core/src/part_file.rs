@@ -641,6 +641,11 @@ impl PartFile {
         self.aich_votes.trust_every_hash = on;
     }
 
+    /// Whether the root reported most is trusted (`IsTrustingEveryHash`).
+    pub fn trusts_every_aich_hash(&self) -> bool {
+        self.aich_votes.trust_every_hash
+    }
+
     /// `RequestAICHRecovery`, as far as the file goes: with a trusted root,
     /// a part bigger than one block, and no request out for it.
     fn want_aich_recovery(&mut self, part: u16) {

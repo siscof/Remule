@@ -817,7 +817,12 @@ fn connections_respect_the_limits() {
 #[test]
 fn a_corrupt_part_is_recovered_through_aich() {
     let (_dir, d, h, mut q) = setup("q-aich");
-    q.file_mut(&h.ed2k).unwrap().set_trust_every_aich_hash(true);
+    // `AICHTrust`, as the preferences hand it over.
+    q.set_tuning(&crate::downloader::Tuning {
+        aich_trust_every_hash: true,
+        ..tuning()
+    });
+    assert!(q.file(&h.ed2k).unwrap().trusts_every_aich_hash());
     let mut w = World::new(q);
     // The first seeder has parts 0 and 1 and spoils one byte of part 0.
     let first = seeder_at(1, &d, &h, parts(3, &[0, 1]));

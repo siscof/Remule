@@ -199,6 +199,9 @@ pub struct QueueConfig {
     /// `FileBufferSizePref` in bytes: each download writes to disk once
     /// this much is buffered.
     pub file_buffer: u64,
+    /// `AICHTrust`: the AICH root reported most is trusted, however few
+    /// peers report it.
+    pub aich_trust_every_hash: bool,
     /// Before asking a source again (`GetSourceReaskTime`, 15 minutes);
     /// twice that for one with nothing we need.
     pub reask: Duration,
@@ -237,6 +240,7 @@ impl QueueConfig {
             paranoid: true,
             preview_prio: false,
             file_buffer: crate::part_file::DEFAULT_BUFFER_LIMIT,
+            aich_trust_every_hash: false,
             reask: Duration::from_secs(15 * 60),
             dead_delay: Duration::from_secs(45 * 60),
             flush_every: Duration::from_secs(60),
@@ -751,6 +755,7 @@ impl DownloadQueue {
         self.config.paranoid = t.paranoid;
         self.config.preview_prio = t.preview_prio;
         self.config.file_buffer = t.file_buffer;
+        self.config.aich_trust_every_hash = t.aich_trust_every_hash;
         let files: Vec<Md4Hash> = self.files.keys().copied().collect();
         for h in files {
             self.apply_file_settings(&h);
@@ -841,6 +846,7 @@ impl DownloadQueue {
         let c = &self.config;
         let preview_prio = c.preview_prio;
         let file_buffer = c.file_buffer;
+        let trust = c.aich_trust_every_hash;
         let Some(e) = self.files.get_mut(hash) else {
             return;
         };
@@ -852,6 +858,8 @@ impl DownloadQueue {
         e.file.set_preview_priority(preview_prio && previewable);
         // `GetFileBufferSize`.
         e.file.set_buffer_limit(file_buffer);
+        // `IsTrustingEveryHash`.
+        e.file.set_trust_every_aich_hash(trust);
     }
 
     /// A source of a file its peer is not being asked for (A4AF).

@@ -266,6 +266,7 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         Report::Completed { file, path } => {
             format!("{}: COMPLETE -> {}", name(file), path.display())
         }
+        Report::NextStarted { file } => format!("{}: resumed, the next download", name(file)),
         Report::CompletionFailed { file, corrupt } => {
             format!(
                 "{}: final check failed, parts {corrupt:?} again",
@@ -1068,6 +1069,9 @@ pub async fn run(
     if let Some(e) = &c.ec {
         // `GetCatPath`: each category's folder for its finished downloads.
         let _ = cmd.send(Command::SetCategoryDirs(e.prefs.category_dirs()));
+        // The queues' settings as `amule.conf` gives them, those only the
+        // preferences read (`StartNextFile`) among them.
+        let _ = cmd.send(Command::SetTuning(e.prefs.tuning()));
         if let Some(l) = ec::listen(e).await {
             let (tx, rx) = watch::channel(Status::default());
             let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
@@ -1363,6 +1367,11 @@ pub async fn run(
                 }
                 if matches!(r, Report::Completed { .. }) {
                     done += 1;
+                }
+                // `StartNextFile` resumed it: asked for sources again.
+                if let Report::NextStarted { file } = &r {
+                    paused.remove(file);
+                    download_changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
                 // The UDP firewall test's TCP half: its end, and others'
                 // requests, are Kad's to act on.

@@ -187,6 +187,9 @@ pub struct Tuning {
     pub max_sources_per_file: usize,
     /// `MaxConnections`: connections at once.
     pub max_connections: usize,
+    /// `StartNextFile`: a completed or cancelled download resumes a paused
+    /// one.
+    pub start_next_file: bool,
     /// `SourceReaskMinutes`: before asking a source again.
     pub reask: Duration,
     /// `FilterLanIPs`: LAN and loopback addresses are not taken as sources.
@@ -200,6 +203,7 @@ impl Default for Tuning {
             queue_size: 5000,
             max_sources_per_file: 300,
             max_connections: 500,
+            start_next_file: false,
             reask: Duration::from_secs(15 * 60),
             filter_lan: true,
         }
@@ -824,10 +828,24 @@ pub async fn run_with(
                                 Some(false) => Err("Unable to rename file.".into()),
                                 None => Err("File not found.".into()),
                             },
-                            FileOp::Delete => match queue.remove(&file, now, &mut out) {
-                                Some(f) => f.delete().map_err(|e| e.to_string()),
-                                None => missing(),
-                            },
+                            FileOp::Delete => {
+                                // `EC_OP_PARTFILE_DELETE`: one not paused
+                                // makes room for the next (`StartNextFile`).
+                                let next = queue
+                                    .files()
+                                    .find(|f| f.hash() == file)
+                                    .filter(|f| !f.is_paused())
+                                    .map(|f| f.info().category);
+                                match queue.remove(&file, now, &mut out) {
+                                    Some(f) => {
+                                        if let Some(cat) = next {
+                                            queue.start_next_file(cat, &mut out);
+                                        }
+                                        f.delete().map_err(|e| e.to_string())
+                                    }
+                                    None => missing(),
+                                }
+                            }
                         };
                         let _ = reply.send(r);
                         out

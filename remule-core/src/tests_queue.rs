@@ -355,6 +355,54 @@ fn a_download_completes_into_a_changed_incoming_folder() {
     assert_eq!(std::fs::read(path).unwrap(), *d);
 }
 
+/// `StartNextFile`: a completed download resumes the paused one of the
+/// highest priority (the first added among equals), and says so; off, it
+/// resumes none.
+#[test]
+fn a_completed_download_starts_the_next_paused_one() {
+    use ed2k_formats::part_met::priority;
+    for on in [false, true] {
+        let (dir, d, h, mut q) = setup(if on { "q-next-on" } else { "q-next-off" });
+        let paused = |name: &str, n: u8, prio: u32| {
+            let mut f = PartFile::create(&dir.temp(), name, Md4Hash([n; 16]), 100).unwrap();
+            f.set_down_priority(prio, false);
+            f.set_paused(true);
+            f
+        };
+        q.add_file(paused("low.bin", 0x51, priority::LOW));
+        q.add_file(paused("high1.bin", 0x52, priority::HIGH));
+        q.add_file(paused("high2.bin", 0x53, priority::HIGH));
+        let mut t = tuning();
+        t.start_next_file = on;
+        q.set_tuning(&t);
+        let mut w = World::new(q);
+        let s = seeder_at(1, &d, &h, PartStatus::Complete);
+        let ep = s.endpoint();
+        w.add_seeder(s);
+        w.add_source(h.ed2k, ep);
+        w.tick_until(10, World::completed);
+        let started: Vec<_> = w
+            .reports
+            .iter()
+            .filter_map(|r| match r {
+                Report::NextStarted { file } => Some(*file),
+                _ => None,
+            })
+            .collect();
+        let resumed: Vec<_> =
+            w.q.files()
+                .filter(|f| f.hash() != h.ed2k && !f.is_paused())
+                .map(|f| f.hash())
+                .collect();
+        if on {
+            assert_eq!(started, [Md4Hash([0x52; 16])]);
+            assert_eq!(resumed, [Md4Hash([0x52; 16])]);
+        } else {
+            assert!(started.is_empty() && resumed.is_empty());
+        }
+    }
+}
+
 /// `GetCatPath`: a download in a category completes into that category's
 /// folder, made if missing.
 #[test]
@@ -594,9 +642,14 @@ fn the_source_limit_follows_a_change() {
     assert_eq!(q.config().reask, Duration::from_secs(40 * 60));
 }
 
-/// The settings a running queue starts from.
+/// The settings of a queue made with [`config`], as a client changes them.
 fn tuning() -> crate::downloader::Tuning {
-    crate::downloader::Tuning::default()
+    crate::downloader::Tuning {
+        filter_lan: false,
+        reask: Duration::from_secs(5),
+        max_connections: 50,
+        ..Default::default()
+    }
 }
 
 #[test]

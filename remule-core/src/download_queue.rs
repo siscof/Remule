@@ -183,6 +183,9 @@ pub struct QueueConfig {
     pub max_new_per_tick: usize,
     /// Sources kept per file (`GetMaxSourcePerFile`).
     pub max_sources_per_file: usize,
+    /// `StartNextFile`: a download completed, or cancelled while not
+    /// paused, resumes a paused one ([`DownloadQueue::start_next_file`]).
+    pub start_next_file: bool,
     /// Before asking a source again (`GetSourceReaskTime`, 15 minutes);
     /// twice that for one with nothing we need.
     pub reask: Duration,
@@ -215,6 +218,7 @@ impl QueueConfig {
             max_connections: 50,
             max_new_per_tick: 10,
             max_sources_per_file: 300,
+            start_next_file: false,
             reask: Duration::from_secs(15 * 60),
             dead_delay: Duration::from_secs(45 * 60),
             flush_every: Duration::from_secs(60),
@@ -315,6 +319,11 @@ pub enum Report {
     Completed {
         file: Md4Hash,
         path: PathBuf,
+    },
+    /// `StartNextFile`: this paused download was resumed because another
+    /// completed or was cancelled.
+    NextStarted {
+        file: Md4Hash,
     },
     /// The file failed its final check; the named parts are missing again.
     CompletionFailed {
@@ -460,6 +469,8 @@ struct FileEntry {
     /// `m_is_A4AF_auto`, and when it last pulled sources over.
     a4af_auto: bool,
     last_a4af_check: Option<Instant>,
+    /// Its place in the queue (`m_filelist`'s order): earlier, smaller.
+    order: u64,
 }
 
 /// One file's progress.
@@ -716,6 +727,7 @@ impl DownloadQueue {
         self.config.max_sources_per_file = t.max_sources_per_file;
         self.config.max_connections = t.max_connections;
         self.config.reask = t.reask;
+        self.config.start_next_file = t.start_next_file;
         self.config.filter_lan = t.filter_lan;
     }
 
@@ -776,6 +788,8 @@ impl DownloadQueue {
         if self.files.contains_key(&hash) {
             return false;
         }
+        let order = self.next_id;
+        self.next_id += 1;
         self.files.insert(
             hash,
             FileEntry {
@@ -785,6 +799,7 @@ impl DownloadQueue {
                 stopped: false,
                 a4af_auto: false,
                 last_a4af_check: None,
+                order,
             },
         );
         let e = self.files.get_mut(&hash).unwrap();
@@ -1071,6 +1086,33 @@ impl DownloadQueue {
             if !e.done {
                 let _ = e.file.save();
             }
+        }
+    }
+
+    /// `CDownloadQueue::StartNextFile` after `old` (in category `cat`)
+    /// completed or was cancelled: with `StartNextFile` on, the paused
+    /// download of the highest priority is resumed, the first in the queue
+    /// among equals (`SFindBestPF`), and reported.
+    pub fn start_next_file(&mut self, _cat: u32, out: &mut Vec<Action>) {
+        if !self.config.start_next_file {
+            return;
+        }
+        let best = self
+            .files
+            .iter()
+            .filter(|(_, e)| {
+                !e.done
+                    && e.file.is_paused()
+                    && !matches!(
+                        e.file.status(),
+                        crate::part_file::Status::Completing | crate::part_file::Status::Complete
+                    )
+            })
+            .min_by_key(|(_, e)| (std::cmp::Reverse(e.file.info().down_priority), e.order))
+            .map(|(h, _)| *h);
+        if let Some(file) = best {
+            self.resume(&file);
+            out.push(Action::Report(Report::NextStarted { file }));
         }
     }
 
@@ -2335,6 +2377,8 @@ impl DownloadQueue {
                 e.done = true;
                 self.sources.retain(|_, s| s.file != file);
                 out.push(Action::Report(Report::Completed { file, path }));
+                // `CompleteFile` ends with `StartNextFile`.
+                self.start_next_file(cat, out);
             }
             Ok(Completion::Corrupt(corrupt)) => {
                 out.push(Action::Report(Report::CompletionFailed { file, corrupt }));

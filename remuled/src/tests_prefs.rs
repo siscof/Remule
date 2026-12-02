@@ -609,6 +609,7 @@ async fn changed_tuning_reaches_the_client() {
     let s = ec::Status::default();
     const CONN: u16 = EC_TAG_PREFS_CONNECTIONS;
     const TWEAKS: u16 = EC_TAG_PREFS_CORETWEAKS;
+    const FILES: u16 = EC_TAG_PREFS_FILES;
     let mut expect = Tuning::default();
     assert_eq!(prefs.lock().unwrap().tuning(), expect, "aMule's defaults");
     // Each change: its page, its tag and value, and the settings after it.
@@ -626,6 +627,8 @@ async fn changed_tuning_reaches_the_client() {
     change(CONN, EC_TAG_CONN_MAX_FILE_SOURCES, 40, expect);
     expect.max_connections = 120;
     change(CONN, EC_TAG_CONN_MAX_CONN, 120, expect);
+    expect.start_next_file = true;
+    change(FILES, EC_TAG_FILES_START_NEXT_PAUSED, 1, expect);
     // `SetSourceReaskTime`: whole minutes, 15 to 60.
     expect.reask = std::time::Duration::from_secs(20 * 60);
     change(

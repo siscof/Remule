@@ -1237,6 +1237,8 @@ fn lines(text: &str) -> Vec<String> {
 pub struct FilterSettings {
     /// `IpFilterClients`: peers are filtered.
     pub clients: bool,
+    /// `IpFilterServers`: servers are filtered.
+    pub servers: bool,
 }
 
 /// The switches that apply while running ([`PrefStore::switches`]).
@@ -1574,6 +1576,7 @@ impl PrefStore {
     pub fn ip_filter_settings(&self) -> FilterSettings {
         FilterSettings {
             clients: self.int(EC_TAG_IPFILTER_CLIENTS) != 0,
+            servers: self.int(EC_TAG_IPFILTER_SERVERS) != 0,
         }
     }
 

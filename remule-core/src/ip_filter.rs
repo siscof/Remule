@@ -84,6 +84,19 @@ impl AddressFilter {
         self.read().clients
     }
 
+    /// `SetFilteringServers`: whether servers are filtered.
+    pub fn set_servers(&self, on: bool) {
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .servers = on;
+    }
+
+    /// Whether servers are filtered (`IpFilterServers`).
+    pub fn filters_servers(&self) -> bool {
+        self.read().servers
+    }
+
     /// `IsFiltered(ip, false)`: a peer, as a source or connecting to us.
     pub fn blocks_client(&self, ip: Ipv4Addr) -> bool {
         let f = self.read();
@@ -153,5 +166,19 @@ mod tests {
         assert_eq!((f.filtered_clients(), f.filtered_servers()), (2, 1));
         let copy = f.clone();
         assert_eq!((copy.filtered_clients(), copy.filtered_servers()), (2, 1));
+    }
+
+    #[test]
+    fn peers_and_servers_are_filtered_as_the_switches_now_say() {
+        let f = filter(false, false);
+        let blocked = Ipv4Addr::new(10, 1, 2, 3);
+        assert!(!f.blocks_client(blocked) && !f.blocks_server(blocked));
+        f.set_clients(true);
+        assert!(f.filters_clients() && f.blocks_client(blocked));
+        assert!(!f.filters_servers() && !f.blocks_server(blocked));
+        f.set_servers(true);
+        assert!(f.blocks_server(blocked));
+        f.set_clients(false);
+        assert!(!f.blocks_client(blocked));
     }
 }

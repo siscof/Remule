@@ -1935,6 +1935,14 @@ pub async fn run(
                                     let _ = cmd.send(Command::FilterClients);
                                 }
                             }
+                            // `SetFilteringServers`: turned on, the servers
+                            // it blocks are removed (`FilterServers`).
+                            if s.servers != f.filters_servers() {
+                                f.set_servers(s.servers);
+                                if s.servers {
+                                    let _ = filter_done_tx.send(());
+                                }
+                            }
                         }
                     }
                     Some(Control::IpFilterReload) => {

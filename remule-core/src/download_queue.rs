@@ -174,6 +174,9 @@ pub struct QueueConfig {
     pub ours: Hello,
     /// Where finished files go.
     pub incoming: PathBuf,
+    /// Where the finished files of each category go, by index; an empty
+    /// one, or a category not listed, means [`QueueConfig::incoming`].
+    pub category_dirs: Vec<PathBuf>,
     /// Connections at once.
     pub max_connections: usize,
     /// New connections per tick (aMule: `MAXCONPER5SEC` in five seconds).
@@ -208,6 +211,7 @@ impl QueueConfig {
         QueueConfig {
             ours,
             incoming,
+            category_dirs: Vec::new(),
             max_connections: 50,
             max_new_per_tick: 10,
             max_sources_per_file: 300,
@@ -704,6 +708,35 @@ impl DownloadQueue {
     /// Our Kad UDP port in our hellos (0: Kad not connected).
     pub fn set_kad_port(&mut self, port: u16) {
         self.config.ours.kad_port = port;
+    }
+
+    /// The settings changed while running: the sources taken and the
+    /// connections made from now on follow them.
+    pub fn set_tuning(&mut self, t: &crate::downloader::Tuning) {
+        self.config.max_sources_per_file = t.max_sources_per_file;
+        self.config.max_connections = t.max_connections;
+        self.config.reask = t.reask;
+        self.config.filter_lan = t.filter_lan;
+    }
+
+    /// Where the downloads completed from now on go (`GetIncomingDir`,
+    /// read at each completion).
+    pub fn set_incoming(&mut self, dir: PathBuf) {
+        self.config.incoming = dir;
+    }
+
+    /// Each category's folder, by index (`GetCatPath`, read at each
+    /// completion).
+    pub fn set_category_dirs(&mut self, dirs: Vec<PathBuf>) {
+        self.config.category_dirs = dirs;
+    }
+
+    /// `GetCatPath`: where a finished file of category `cat` goes.
+    fn completed_dir(&self, cat: u32) -> PathBuf {
+        match self.config.category_dirs.get(cat as usize) {
+            Some(d) if !d.as_os_str().is_empty() => d.clone(),
+            _ => self.config.incoming.clone(),
+        }
     }
 
     /// Our nick, in the hellos from now on.
@@ -2287,7 +2320,13 @@ impl DownloadQueue {
     /// `CompleteFile`: hang up, check the whole file, move it to incoming.
     fn complete_file(&mut self, file: Md4Hash, now: Instant, out: &mut Vec<Action>) {
         self.close_file_conns(file, now, out);
-        let incoming = self.config.incoming.clone();
+        let Some(cat) = self.files.get(&file).map(|e| e.file.info().category) else {
+            return;
+        };
+        let incoming = self.completed_dir(cat);
+        if !incoming.is_dir() {
+            let _ = std::fs::create_dir_all(&incoming);
+        }
         let Some(e) = self.files.get_mut(&file) else {
             return;
         };

@@ -246,6 +246,13 @@ impl UploadQueue {
         self.config.max_upload_kbps = kbps;
     }
 
+    /// The settings changed while running: the slots and the waiting
+    /// list follow them from now on.
+    pub fn set_tuning(&mut self, t: &crate::downloader::Tuning) {
+        self.config.slot_allocation_kbps = t.slot_allocation_kbps.max(1);
+        self.config.queue_size = t.queue_size;
+    }
+
     pub fn config(&self) -> &UploadConfig {
         &self.config
     }

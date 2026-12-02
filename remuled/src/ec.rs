@@ -742,6 +742,14 @@ pub enum Control {
     Nick(String),
     /// Switches aMule reads when it needs them changed: they apply now.
     Switches(crate::prefs::Switches),
+    /// `/eMule/IncomingDir` changed: the downloads completed from now on
+    /// go there, and the shared files' reloads walk it.
+    Incoming(std::path::PathBuf),
+    /// The categories' folders, by index, after a category was created,
+    /// changed or deleted.
+    CategoryDirs(Vec<std::path::PathBuf>),
+    /// The queues' settings changed: they apply now.
+    Tuning(remule_core::downloader::Tuning),
     /// `CDownloadQueue::AddLink`, one link: true when it was taken.
     AddLink {
         link: String,
@@ -1512,9 +1520,13 @@ pub async fn answer(
             let before = prefs.limits();
             let days_before = prefs.reverify_days();
             let nick_before = prefs.nick();
+            let incoming_before = prefs.incoming();
             let switches_before = prefs.switches();
+            let tuning_before = prefs.tuning();
             let reply = prefs.apply(req);
+            let tuning = prefs.tuning();
             let nick = prefs.nick();
+            let incoming = prefs.incoming();
             let switches = prefs.switches();
             let (up, down) = prefs.limits();
             let days = prefs.reverify_days();
@@ -1522,11 +1534,17 @@ pub async fn answer(
             if days != days_before {
                 let _ = control.send(Control::ReverifyDays(days));
             }
+            if incoming != incoming_before && !incoming.is_empty() {
+                let _ = control.send(Control::Incoming(incoming.into()));
+            }
             if nick != nick_before {
                 let _ = control.send(Control::Nick(nick));
             }
             if switches != switches_before {
                 let _ = control.send(Control::Switches(switches));
+            }
+            if tuning != tuning_before {
+                let _ = control.send(Control::Tuning(tuning));
             }
             if (up, down) != before {
                 let _ = control.send(Control::Limits {
@@ -1718,11 +1736,17 @@ pub async fn answer(
                 return (Packet::new(EC_OP_NOOP), false);
             }
             let mut p = lock(conn.prefs);
+            let before = p.category_dirs();
             let r = if req.opcode == EC_OP_CREATE_CATEGORY {
                 p.create_category(&req.tags[0])
             } else {
                 p.update_category_from(&req.tags[0])
             };
+            let dirs = p.category_dirs();
+            drop(p);
+            if dirs != before {
+                let _ = control.send(Control::CategoryDirs(dirs));
+            }
             (category_reply(r), false)
         }
         EC_OP_DELETE_CATEGORY => {
@@ -1739,6 +1763,8 @@ pub async fn answer(
                 {
                     let _ = applied.await;
                 }
+                let dirs = lock(conn.prefs).category_dirs();
+                let _ = control.send(Control::CategoryDirs(dirs));
             }
             (category_reply(r), false)
         }

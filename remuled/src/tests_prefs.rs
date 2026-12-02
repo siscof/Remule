@@ -541,9 +541,152 @@ async fn changed_settings_reach_the_client() {
             assert!(sw.new_files_paused);
             assert!(sw.reconnect, "unchanged, on by default");
             assert!(!sw.add_servers_from_server && !sw.static_only);
+            assert_eq!(sw.dead_server_retries, Some(3), "on by default, 3 tries");
         }
         other => panic!("{other:?}"),
     }
     ec::answer(&paused(true), &s, false, &tx, &mut cv).await;
+    assert!(rx.try_recv().is_err());
+    // `RemoveDeadServer` and `DeadServerRetry`.
+    let servers = |tags: Vec<Tag>| {
+        let mut page = Tag::empty(EC_TAG_PREFS_SERVERS);
+        for t in tags {
+            page = page.with(t);
+        }
+        Packet::new(EC_OP_SET_PREFERENCES).with(page)
+    };
+    ec::answer(
+        &servers(vec![
+            Tag::int(EC_TAG_SERVERS_REMOVE_DEAD, 1),
+            Tag::int(EC_TAG_SERVERS_DEAD_SERVER_RETRIES, 5),
+        ]),
+        &s,
+        false,
+        &tx,
+        &mut cv,
+    )
+    .await;
+    match rx.try_recv() {
+        Ok(Control::Switches(sw)) => assert_eq!(sw.dead_server_retries, Some(5)),
+        other => panic!("{other:?}"),
+    }
+    ec::answer(
+        &servers(vec![Tag::int(EC_TAG_SERVERS_REMOVE_DEAD, 0)]),
+        &s,
+        false,
+        &tx,
+        &mut cv,
+    )
+    .await;
+    match rx.try_recv() {
+        Ok(Control::Switches(sw)) => assert_eq!(sw.dead_server_retries, None),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A changed queue setting reaches the client at once
+/// (`Control::Tuning`), once per change.
+#[tokio::test]
+async fn changed_tuning_reaches_the_client() {
+    use crate::ec::{self, Control};
+    use remule_core::downloader::Tuning;
+    let d = TempDir::new("tuning-live");
+    let prefs = std::sync::Mutex::new(store(&d.0, ""));
+    let history = std::sync::Mutex::new(crate::graphs::History::new());
+    let mut cv = ec::ConnView {
+        log: crate::applog::global().cursor(),
+        partial: false,
+        search: Default::default(),
+        update: Default::default(),
+        prefs: &prefs,
+        history: &history,
+        version: "remuled test",
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let s = ec::Status::default();
+    const CONN: u16 = EC_TAG_PREFS_CONNECTIONS;
+    const TWEAKS: u16 = EC_TAG_PREFS_CORETWEAKS;
+    let mut expect = Tuning::default();
+    assert_eq!(prefs.lock().unwrap().tuning(), expect, "aMule's defaults");
+    // Each change: its page, its tag and value, and the settings after it.
+    let mut changes: Vec<(Packet, Tuning)> = Vec::new();
+    let mut change = |page: u16, tag: u16, v: u64, expect: Tuning| {
+        let req = Packet::new(EC_OP_SET_PREFERENCES).with(Tag::empty(page).with(Tag::int(tag, v)));
+        changes.push((req, expect));
+    };
+    expect.slot_allocation_kbps = 25;
+    change(CONN, EC_TAG_CONN_SLOT_ALLOCATION, 25, expect);
+    // `SetQueueSize`: in hundreds.
+    expect.queue_size = 1200;
+    change(TWEAKS, EC_TAG_CORETW_UL_QUEUE, 1250, expect);
+    expect.max_sources_per_file = 40;
+    change(CONN, EC_TAG_CONN_MAX_FILE_SOURCES, 40, expect);
+    expect.max_connections = 120;
+    change(CONN, EC_TAG_CONN_MAX_CONN, 120, expect);
+    // `SetSourceReaskTime`: whole minutes, 15 to 60.
+    expect.reask = std::time::Duration::from_secs(20 * 60);
+    change(
+        TWEAKS,
+        EC_TAG_CORETW_SOURCE_REASK_MS,
+        20 * 60000 + 59999,
+        expect,
+    );
+    expect.reask = std::time::Duration::from_secs(15 * 60);
+    change(TWEAKS, EC_TAG_CORETW_SOURCE_REASK_MS, 60000, expect);
+    expect.filter_lan = false;
+    change(EC_TAG_PREFS_SECURITY, EC_TAG_IPFILTER_FILTER_LAN, 0, expect);
+    for (req, expect) in changes {
+        ec::answer(&req, &s, false, &tx, &mut cv).await;
+        match rx.try_recv() {
+            Ok(Control::Tuning(t)) => assert_eq!(t, expect),
+            other => panic!("{other:?}"),
+        }
+        // The same again: nothing to apply.
+        ec::answer(&req, &s, false, &tx, &mut cv).await;
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+/// A new incoming folder inside the allowed roots reaches the client at
+/// once (`Control::Incoming`), as its canonical path; a refused one does
+/// not.
+#[tokio::test]
+async fn a_changed_incoming_folder_reaches_the_client() {
+    use crate::ec::{self, Control};
+    let d = TempDir::new("incoming-live");
+    let inside = d.0.join("root").join("done");
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::write(
+        d.0.join("allowed-remote-dirs.dat"),
+        format!("{}\n", d.0.join("root").display()),
+    )
+    .unwrap();
+    let prefs = std::sync::Mutex::new(store(&d.0, ""));
+    let history = std::sync::Mutex::new(crate::graphs::History::new());
+    let mut cv = ec::ConnView {
+        log: crate::applog::global().cursor(),
+        partial: false,
+        search: Default::default(),
+        update: Default::default(),
+        prefs: &prefs,
+        history: &history,
+        version: "remuled test",
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let s = ec::Status::default();
+    let set = |dir: &str| {
+        Packet::new(EC_OP_SET_PREFERENCES).with(
+            Tag::empty(EC_TAG_PREFS_DIRECTORIES)
+                .with(Tag::string(EC_TAG_DIRECTORIES_INCOMING, dir)),
+        )
+    };
+    ec::answer(&set("/outside"), &s, false, &tx, &mut cv).await;
+    assert!(rx.try_recv().is_err(), "refused: nothing to apply");
+    ec::answer(&set(&inside.display().to_string()), &s, false, &tx, &mut cv).await;
+    match rx.try_recv() {
+        Ok(Control::Incoming(dir)) => assert_eq!(dir, crate::prefs::canonical(&inside)),
+        other => panic!("{other:?}"),
+    }
+    ec::answer(&set(&inside.display().to_string()), &s, false, &tx, &mut cv).await;
     assert!(rx.try_recv().is_err());
 }

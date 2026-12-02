@@ -369,7 +369,10 @@ async fn ask(req: Packet, s: &Status, shutting_down: bool) -> (Packet, bool, Vec
                 Control::IpFilterReload => seen.push("ipfilter reload".to_string()),
                 Control::ReverifyDays(d) => seen.push(format!("reverify {d}")),
                 Control::Nick(n) => seen.push(format!("nick {n}")),
+                Control::Incoming(d) => seen.push(format!("incoming {}", d.display())),
+                Control::CategoryDirs(d) => seen.push(format!("category dirs {d:?}")),
                 Control::Switches(s) => seen.push(format!("switches {s:?}")),
+                Control::Tuning(t) => seen.push(format!("tuning {t:?}")),
                 Control::Limits { up_kbps, down_kbps } => {
                     seen.push(format!("limits {up_kbps}/{down_kbps}"))
                 }

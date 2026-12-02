@@ -1243,6 +1243,8 @@ pub struct Switches {
     pub reconnect: bool,
     /// `/eMule/AutoConnectStaticOnly`
     pub static_only: bool,
+    /// `/eMule/DeadServerRetry` when `/eMule/RemoveDeadServer` is on.
+    pub dead_server_retries: Option<u32>,
 }
 
 impl PrefStore {
@@ -1331,6 +1333,15 @@ impl PrefStore {
     }
 
     /// How many categories there are, the default one included.
+    /// Each category's folder, by index (the default one's empty: the
+    /// incoming folder), for the downloads completed in it.
+    pub fn category_dirs(&self) -> Vec<std::path::PathBuf> {
+        self.categories
+            .iter()
+            .map(|c| c.path.clone().into())
+            .collect()
+    }
+
     pub fn category_count(&self) -> u32 {
         self.categories.len() as u32
     }
@@ -1521,6 +1532,11 @@ impl PrefStore {
         }
     }
 
+    /// `/eMule/IncomingDir`, as configured (empty: the default).
+    pub fn incoming(&self) -> String {
+        self.text(EC_TAG_DIRECTORIES_INCOMING)
+    }
+
     pub fn nick(&self) -> String {
         self.text(EC_TAG_USER_NICK)
     }
@@ -1542,6 +1558,27 @@ impl PrefStore {
             add_servers_from_server: self.int(EC_TAG_SERVERS_ADD_FROM_SERVER) != 0,
             reconnect: self.int(EC_TAG_CONN_RECONNECT) != 0,
             static_only: self.int(EC_TAG_SERVERS_AUTOCONN_STATIC_ONLY) != 0,
+            dead_server_retries: (self.int(EC_TAG_SERVERS_REMOVE_DEAD) != 0).then(|| {
+                self.int(EC_TAG_SERVERS_DEAD_SERVER_RETRIES)
+                    .min(u32::MAX.into()) as u32
+            }),
+        }
+    }
+
+    /// The queues' settings a change applies to while running.
+    pub fn tuning(&self) -> remule_core::downloader::Tuning {
+        remule_core::downloader::Tuning {
+            slot_allocation_kbps: self
+                .int(EC_TAG_CONN_SLOT_ALLOCATION)
+                .clamp(1, u32::MAX.into()) as u32,
+            max_sources_per_file: usize::from(self.int(EC_TAG_CONN_MAX_FILE_SOURCES) as u16),
+            max_connections: usize::from(self.int(EC_TAG_CONN_MAX_CONN) as u16),
+            filter_lan: self.int(EC_TAG_IPFILTER_FILTER_LAN) != 0,
+            reask: std::time::Duration::from_secs(
+                60 * (self.int(EC_TAG_CORETW_SOURCE_REASK_MS) / 60000).clamp(15, 60),
+            ),
+            // `SetQueueSize`: hundreds, kept in a byte.
+            queue_size: usize::from((self.int(EC_TAG_CORETW_UL_QUEUE) / 100) as u8) * 100,
         }
     }
 
@@ -1679,6 +1716,14 @@ impl PrefStore {
                         Val::I(DEFAULT_TCP_PORT.into())
                     }
                     (EC_TAG_CONN_SLOT_ALLOCATION, Val::I(n)) => Val::I(n.max(1)),
+                    // `SetSourceReaskTime`, `SetKadSourceReaskTime`: whole
+                    // minutes within their ranges.
+                    (EC_TAG_CORETW_SOURCE_REASK_MS, Val::I(ms)) => {
+                        Val::I((ms / 60000).clamp(15, 60) * 60000)
+                    }
+                    (EC_TAG_CORETW_KAD_REASK_MS, Val::I(ms)) => {
+                        Val::I((ms / 60000).clamp(30, 60) * 60000)
+                    }
                     (EC_TAG_DIRECTORIES_INCOMING | EC_TAG_DIRECTORIES_TEMP, Val::S(dir)) => {
                         let current = self.text(r.tag);
                         if same_dir(&dir, &current) {

@@ -64,6 +64,11 @@ fn read_opt(path: &Path) -> Option<Vec<u8>> {
 }
 
 /// A path from `amule.conf`, relative ones taken from the config directory.
+/// An integer setting of `amule.conf`, when present and readable.
+fn conf_int(conf: &ConfFile, key: &str) -> Option<i64> {
+    conf.get(key).and_then(ed2k_formats::amule_conf::parse_long)
+}
+
 fn conf_path(dir: &Path, p: Option<&str>, default: &str) -> PathBuf {
     match p {
         Some(p) if Path::new(p).is_absolute() => PathBuf::from(p),
@@ -452,6 +457,16 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
             .map_or(DEFAULT_MAX_CONNECTIONS, usize::from),
         max_download: prefs.max_download,
         max_upload: prefs.max_upload,
+        // `SetSlotAllocation` at load: at least 1.
+        slot_allocation: conf_int(&conf, "/eMule/SlotAllocation")
+            .map_or(10, |n| n.clamp(1, i64::from(u32::MAX)) as u32),
+        // aMule keeps it in a byte (`s_iQueueSize`), in hundreds.
+        // `GetMaxSourcePerFile`, kept in 16 bits.
+        max_sources_per_file: usize::from(
+            conf_int(&conf, "/eMule/MaxSourcesPerFile").map_or(300, |n| n as u16),
+        ),
+        queue_size: usize::from(conf_int(&conf, "/eMule/QueueSizePref").map_or(50, |n| n as u8))
+            * 100,
         upload: true,
         share: shared_dirs(dir),
         // Not assumed: a HighID login or Kad's firewall check tell as it runs.

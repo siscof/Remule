@@ -333,6 +333,55 @@ fn a_file_downloads_from_one_seeder() {
     assert_eq!(w.q.stats().connections, 0);
 }
 
+/// The incoming folder changed while running: a download completed after
+/// that goes to the new one (`GetIncomingDir` read at completion).
+#[test]
+fn a_download_completes_into_a_changed_incoming_folder() {
+    let (dir, d, h, mut q) = setup("q-new-incoming");
+    let moved = dir.incoming().join("moved");
+    std::fs::create_dir_all(&moved).unwrap();
+    q.set_incoming(moved.clone());
+    let mut w = World::new(q);
+    let s = seeder_at(1, &d, &h, PartStatus::Complete);
+    let ep = s.endpoint();
+    w.add_seeder(s);
+    w.add_source(h.ed2k, ep);
+    w.tick_until(10, World::completed);
+    let path = moved.join("test file.bin");
+    assert!(w.reports.contains(&Report::Completed {
+        file: h.ed2k,
+        path: path.clone()
+    }));
+    assert_eq!(std::fs::read(path).unwrap(), *d);
+}
+
+/// `GetCatPath`: a download in a category completes into that category's
+/// folder, made if missing.
+#[test]
+fn a_download_completes_into_its_category_folder() {
+    let dir = TempDir::new("q-category-dir");
+    let d = Arc::new(data(SIZE, 21));
+    let h = Arc::new(hashes(&d));
+    let mut q = DownloadQueue::new(config(&dir));
+    let mut pf = PartFile::create(&dir.temp(), "test file.bin", h.ed2k, SIZE).unwrap();
+    pf.set_category(1);
+    assert!(q.add_file(pf));
+    let films = dir.incoming().join("films");
+    q.set_category_dirs(vec![std::path::PathBuf::new(), films.clone()]);
+    let mut w = World::new(q);
+    let s = seeder_at(1, &d, &h, PartStatus::Complete);
+    let ep = s.endpoint();
+    w.add_seeder(s);
+    w.add_source(h.ed2k, ep);
+    w.tick_until(10, World::completed);
+    let path = films.join("test file.bin");
+    assert!(w.reports.contains(&Report::Completed {
+        file: h.ed2k,
+        path: path.clone()
+    }));
+    assert_eq!(std::fs::read(path).unwrap(), *d);
+}
+
 /// `CSharedFileList::RenameFile` for a download: the name is saved in its
 /// met at once and the file completes under it; a finished one is left
 /// alone, an unknown one is not found.
@@ -507,6 +556,47 @@ fn bad_and_duplicate_sources_are_refused() {
     assert!(q
         .add_source(Md4Hash([5; 16]), ep([127, 0, 0, 1], 4662), Origin::Kad, now)
         .is_empty());
+    // `FilterLanIPs` turned off while running: taken from then on.
+    q.set_tuning(&crate::downloader::Tuning {
+        filter_lan: false,
+        ..Default::default()
+    });
+    q.add_source(
+        Md4Hash([5; 16]),
+        ep([192, 168, 1, 2], 4662),
+        Origin::Kad,
+        now,
+    );
+    assert_eq!(q.source_count(&Md4Hash([5; 16])), 1);
+}
+
+/// `MaxSourcesPerFile` and `SourceReaskMinutes` changed while running:
+/// the queue follows them from then on.
+#[test]
+fn the_source_limit_follows_a_change() {
+    let (_dir, _d, h, mut q) = setup("q-max-sources");
+    let now = Instant::now();
+    let ep = |i: u8| Endpoint::new(SocketAddrV4::new(Ipv4Addr::new(30, 0, 0, i), 4662));
+    let mut t = tuning();
+    t.max_sources_per_file = 2;
+    q.set_tuning(&t);
+    for i in 1..=3 {
+        q.add_source(h.ed2k, ep(i), Origin::Kad, now);
+    }
+    assert_eq!(q.source_count(&h.ed2k), 2);
+    t.max_sources_per_file = 3;
+    q.set_tuning(&t);
+    q.add_source(h.ed2k, ep(3), Origin::Kad, now);
+    assert_eq!(q.source_count(&h.ed2k), 3);
+    // `SourceReaskMinutes` too: the reasks from then on wait that long.
+    t.reask = Duration::from_secs(40 * 60);
+    q.set_tuning(&t);
+    assert_eq!(q.config().reask, Duration::from_secs(40 * 60));
+}
+
+/// The settings a running queue starts from.
+fn tuning() -> crate::downloader::Tuning {
+    crate::downloader::Tuning::default()
 }
 
 #[test]
@@ -591,6 +681,12 @@ fn connections_respect_the_limits() {
     assert_eq!(connects(&q.tick(now + Duration::from_secs(1))).len(), 1);
     assert!(connects(&q.tick(now + Duration::from_secs(2))).is_empty());
     assert_eq!(q.stats().connections, 4);
+    // `MaxConnections` raised while running: room for two more.
+    let mut t = tuning();
+    t.max_connections = 6;
+    q.set_tuning(&t);
+    assert_eq!(connects(&q.tick(now + Duration::from_secs(3))).len(), 2);
+    assert!(connects(&q.tick(now + Duration::from_secs(4))).is_empty());
 }
 
 #[test]

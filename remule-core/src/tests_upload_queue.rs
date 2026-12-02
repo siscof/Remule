@@ -61,6 +61,26 @@ fn slot_counts_follow_the_limit() {
     assert_eq!(limited(5), 2);
 }
 
+/// A `SlotAllocation` changed while running: the slot count follows it
+/// (at least 1 KiB/s each).
+#[test]
+fn slot_counts_follow_a_changed_allocation() {
+    let mut q = UploadQueue::new(UploadConfig {
+        max_upload_kbps: 100,
+        ..Default::default()
+    });
+    assert_eq!(q.max_slots(0), 10);
+    let alloc = |kbps| crate::downloader::Tuning {
+        slot_allocation_kbps: kbps,
+        ..Default::default()
+    };
+    q.set_tuning(&alloc(25));
+    assert_eq!(q.max_slots(0), 4);
+    q.set_tuning(&alloc(0));
+    assert_eq!(q.config().slot_allocation_kbps, 1);
+    assert_eq!(q.max_slots(0), 100);
+}
+
 #[test]
 fn the_first_gets_a_slot_the_others_wait_their_turn() {
     let mut q = two_slots();
@@ -213,6 +233,13 @@ fn limits_on_addresses_and_queue_size() {
     ask(&mut q, asker(4), t);
     assert_eq!(q.waiting_count(), 6);
     assert_eq!(ask(&mut q, asker(5), t), Answer::Refused);
+    // A bigger `QueueSizePref` while running: room for it now.
+    q.set_tuning(&crate::downloader::Tuning {
+        queue_size: 7,
+        ..Default::default()
+    });
+    assert_eq!(ask(&mut q, asker(5), t), Answer::Queued(7));
+    assert_eq!(ask(&mut q, asker(6), t), Answer::Refused);
     // Peers that stop asking are dropped after an hour.
     q.process(0, t + Duration::from_secs(3601));
     assert_eq!(q.waiting_count(), 0);

@@ -122,6 +122,12 @@ pub struct ClientConfig {
     /// KiB/s, 0 for no limit.
     pub max_download: u32,
     pub max_upload: u32,
+    /// `SlotAllocation`: KiB/s each upload slot should get.
+    pub slot_allocation: u32,
+    /// `QueueSizePref` × 100: peers kept waiting for an upload slot.
+    pub queue_size: usize,
+    /// `MaxSourcesPerFile`: sources kept per download.
+    pub max_sources_per_file: usize,
     /// Share the incoming directory and [`ClientConfig::share`], and upload
     /// to those who ask.
     pub upload: bool,
@@ -719,12 +725,30 @@ fn unix_now() -> u32 {
         .map_or(0, |d| d.as_secs() as u32)
 }
 
+/// `FindSharedFiles`: the categories' folders are shared too (the default
+/// one's being the incoming folder).
+fn category_folders(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    dirs.into_iter()
+        .skip(1)
+        .filter(|d| !d.as_os_str().is_empty())
+        .collect()
+}
+
 /// Scan the shared directories (and incoming), hashing what known.met does
 /// not know, as aMule does at start-up.
 fn share_files(c: &ClientConfig) -> Result<Arc<Mutex<SharedFiles>>, String> {
     let mut s = SharedFiles::load(&c.config).map_err(|e| format!("{}: {e}", c.config.display()))?;
     let mut dirs = c.share.clone();
     dirs.push(c.incoming.clone());
+    for d in category_folders(
+        c.ec.as_ref()
+            .map(|e| e.prefs.category_dirs())
+            .unwrap_or_default(),
+    ) {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
     let r = s.scan(
         &ScanOptions {
             dirs,
@@ -918,6 +942,7 @@ pub async fn run(
     ));
     let mut qc = QueueConfig::new(ours, c.incoming.clone());
     qc.max_connections = c.max_connections;
+    qc.max_sources_per_file = c.max_sources_per_file;
     qc.identity = Some(c.identity.clone());
     qc.filter_lan = !c.allow_lan;
     qc.reask = c.reask;
@@ -942,6 +967,8 @@ pub async fn run(
                 s.clone(),
                 UploadQueue::new(UploadConfig {
                     max_upload_kbps: c.max_upload,
+                    slot_allocation_kbps: c.slot_allocation.max(1),
+                    queue_size: c.queue_size,
                     ..Default::default()
                 }),
                 Some(credits),
@@ -1019,6 +1046,8 @@ pub async fn run(
     let download_changes = Arc::new(ec::DownloadChanges::new(0));
     let mut ec_control: Option<mpsc::UnboundedReceiver<Control>> = None;
     if let Some(e) = &c.ec {
+        // `GetCatPath`: each category's folder for its finished downloads.
+        let _ = cmd.send(Command::SetCategoryDirs(e.prefs.category_dirs()));
         if let Some(l) = ec::listen(e).await {
             let (tx, rx) = watch::channel(Status::default());
             let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
@@ -1055,10 +1084,15 @@ pub async fn run(
     let mut client_ids = crate::ec_clients::ClientIds::default();
     // What the statistics tree shows that is not kept elsewhere.
     let mut tree_track = crate::ec_stats::TreeTrack::default();
-    let reload_dirs = crate::ec_shared::ReloadDirs {
+    let mut reload_dirs = crate::ec_shared::ReloadDirs {
         dirs: c.share.iter().chain([&c.incoming]).cloned().collect(),
         reserved: vec![c.temp.clone(), c.config.clone()],
         incoming: Some((c.config.clone(), c.incoming.clone())),
+        categories: category_folders(
+            c.ec.as_ref()
+                .map(|e| e.prefs.category_dirs())
+                .unwrap_or_default(),
+        ),
     };
 
     let start = Instant::now();
@@ -1779,8 +1813,42 @@ pub async fn run(
                         c.add_servers_from_server = s.add_servers_from_server;
                         c.reconnect = s.reconnect;
                         c.static_only = s.static_only;
+                        c.dead_server_retries = s.dead_server_retries;
                         connector.set_reconnect(s.reconnect);
                         connector.set_static_only(s.static_only);
+                    }
+                    Some(Control::Tuning(t)) => {
+                        c.slot_allocation = t.slot_allocation_kbps;
+                        c.queue_size = t.queue_size;
+                        c.max_sources_per_file = t.max_sources_per_file;
+                        c.max_connections = t.max_connections;
+                        c.reask = t.reask;
+                        c.allow_lan = !t.filter_lan;
+                        if let Some(k) = &kad_node {
+                            k.handle.set_filter_lan(t.filter_lan).await;
+                        }
+                        let _ = cmd.send(Command::SetTuning(t));
+                    }
+                    // `GetIncomingDir` is read at each completion and each
+                    // reload of the shared files.
+                    Some(Control::CategoryDirs(dirs)) => {
+                        // Walked by the shared files' reloads from now on.
+                        reload_dirs.categories = category_folders(dirs.clone());
+                        let _ = cmd.send(Command::SetCategoryDirs(dirs));
+                    }
+                    Some(Control::Incoming(dir)) => {
+                        if let Err(e) = std::fs::create_dir_all(&dir) {
+                            warn!("{}: {e}", dir.display());
+                        }
+                        info!("[{:>5}s] incoming folder now {}", start.elapsed().as_secs(), dir.display());
+                        if let Some(d) = reload_dirs.dirs.iter_mut().find(|d| **d == c.incoming) {
+                            *d = dir.clone();
+                        }
+                        if let Some((_, i)) = reload_dirs.incoming.as_mut() {
+                            *i = dir.clone();
+                        }
+                        c.incoming = dir.clone();
+                        let _ = cmd.send(Command::SetIncoming(dir));
                     }
                     Some(Control::Nick(nick)) => {
                         c.nick = nick.clone();
@@ -2056,7 +2124,7 @@ pub async fn run(
                         let (tx, rx) = oneshot::channel();
                         if cmd.send(Command::Progress(tx)).is_ok() {
                             if let Ok((files, _)) = rx.await {
-                                let max_udp = crate::global_sources::max_sources_udp(300);
+                                let max_udp = crate::global_sources::max_sources_udp(c.max_sources_per_file.min(u32::MAX as usize) as u32);
                                 let downloads: Vec<crate::global_sources::Wanted> = files.iter()
                                     .filter(|f| matches!(f.status, remule_core::part_file::Status::Ready | remule_core::part_file::Status::Empty)
                                         && !f.paused && !f.stopped && !f.done

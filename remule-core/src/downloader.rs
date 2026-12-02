@@ -86,6 +86,14 @@ pub enum Command {
     },
     /// `SharedFileReverifyDays` changed (0: off).
     SetReverifyDays(u32),
+    /// Settings changed while running ([`Tuning`]): they apply now.
+    SetTuning(Tuning),
+    /// `/eMule/IncomingDir` changed: the downloads completed from now on
+    /// go there.
+    SetIncoming(std::path::PathBuf),
+    /// Each download category's folder, by index (empty: the incoming
+    /// folder): a download completed from now on goes to its category's.
+    SetCategoryDirs(Vec<std::path::PathBuf>),
     /// Pause, stop, resume or cancel a download; the reply is false when
     /// it is not in the queue (or could not be deleted).
     File {
@@ -165,6 +173,37 @@ pub enum FileOp {
     /// `RenameFile`: the download's name, saved in its met. Refused while
     /// it completes.
     Rename(String),
+}
+
+/// The queues' settings a client can change while they run, as aMule
+/// reads each from its preferences when it needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tuning {
+    /// `SlotAllocation`: KiB/s each upload slot should get (at least 1).
+    pub slot_allocation_kbps: u32,
+    /// `QueueSizePref` × 100: peers kept waiting for an upload slot.
+    pub queue_size: usize,
+    /// `MaxSourcesPerFile`: sources kept per download.
+    pub max_sources_per_file: usize,
+    /// `MaxConnections`: connections at once.
+    pub max_connections: usize,
+    /// `SourceReaskMinutes`: before asking a source again.
+    pub reask: Duration,
+    /// `FilterLanIPs`: LAN and loopback addresses are not taken as sources.
+    pub filter_lan: bool,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Tuning {
+            slot_allocation_kbps: 10,
+            queue_size: 5000,
+            max_sources_per_file: 300,
+            max_connections: 500,
+            reask: Duration::from_secs(15 * 60),
+            filter_lan: true,
+        }
+    }
 }
 
 /// Settings for [`run`].
@@ -641,6 +680,21 @@ pub async fn run_with(
                         if let Some(up) = uploader.as_mut() {
                             up.queue_mut().set_max_upload(up_kbps);
                         }
+                        Vec::new()
+                    }
+                    Some(Command::SetTuning(t)) => {
+                        queue.set_tuning(&t);
+                        if let Some(up) = uploader.as_mut() {
+                            up.queue_mut().set_tuning(&t);
+                        }
+                        Vec::new()
+                    }
+                    Some(Command::SetCategoryDirs(dirs)) => {
+                        queue.set_category_dirs(dirs);
+                        Vec::new()
+                    }
+                    Some(Command::SetIncoming(dir)) => {
+                        queue.set_incoming(dir);
                         Vec::new()
                     }
                     Some(Command::SetReverifyDays(days)) => {

@@ -261,6 +261,9 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         new_auto_down: true,
         alloc_full: false,
         min_free_space: 0,
+        online_sig: false,
+        online_sig_dir: PathBuf::new(),
+        online_sig_every: Duration::from_secs(5),
         dead_server_retries: None,
         kad: Some(KadSettings {
             dir: kad_dir,

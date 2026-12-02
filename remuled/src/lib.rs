@@ -42,6 +42,7 @@ pub mod global_sources;
 pub mod graphs;
 pub mod http;
 pub mod kad;
+pub mod onlinesig;
 pub mod prefs;
 pub mod server_conn;
 pub mod server_stats;

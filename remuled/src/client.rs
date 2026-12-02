@@ -120,6 +120,11 @@ pub struct ClientConfig {
     pub new_auto_down: bool,
     /// `AllocateFullFile`: a new download's space reserved at once.
     pub alloc_full: bool,
+    /// `OnlineSignature`: `onlinesig.dat` and `amulesig.dat` written in
+    /// `online_sig_dir` (`OSDirectory`) every `online_sig_every`.
+    pub online_sig: bool,
+    pub online_sig_dir: PathBuf,
+    pub online_sig_every: Duration,
     /// `CheckDiskspace` with `MinFreeDiskSpace`, in bytes: the space kept
     /// free in the temp folder (0: unchecked, a part kept all the same).
     pub min_free_space: u64,
@@ -1195,6 +1200,8 @@ pub async fn run(
     }
     let mut statistics = Statistics::new(before, start);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    // When the online signature was last written (`msPrevOS`).
+    let mut last_sig: Option<Instant> = None;
     // `DISKSPACERECHECKTIME`: the temp folder's free space, once a minute.
     let mut last_disk_check: Option<Instant> = None;
     let mut next_status = Duration::ZERO;
@@ -1237,6 +1244,8 @@ pub async fn run(
                         our_id = li.id;
                         tree_track.logins += 1;
                         server_since = connector.connected().map(|a| (a.addr, unix_now()));
+                        // `OnlineSig` at each login.
+                        last_sig = None;
                         // `GetPublicIP`: a HighID is our IP.
                         let before = public_ip;
                         public_ip = li.public_ip.or_else(|| {
@@ -1926,6 +1935,11 @@ pub async fn run(
                         c.new_auto_up = s.new_auto_up;
                         c.new_auto_down = s.new_auto_down;
                         c.alloc_full = s.alloc_full;
+                        if (c.online_sig, c.online_sig_every) != (s.online_sig, s.online_sig_every) {
+                            c.online_sig = s.online_sig;
+                            c.online_sig_every = s.online_sig_every;
+                            last_sig = None;
+                        }
                         if c.min_free_space != s.min_free_space {
                             c.min_free_space = s.min_free_space;
                             // Checked again at the next tick.
@@ -2152,7 +2166,9 @@ pub async fn run(
                 if cmd.send(Command::Traffic(tx)).is_ok() {
                     if let Ok(traffic) = rx.await {
                         statistics.update(traffic, now);
-                        if let Some(view) = &ec_view {
+                        let sig_due = c.online_sig
+                            && last_sig.is_none_or(|at| now.saturating_duration_since(at) >= c.online_sig_every);
+                        if ec_view.is_some() || sig_due {
                             let rates = Totals {
                                 sent: traffic.sent.saturating_sub(last_traffic.sent),
                                 received: traffic.received.saturating_sub(last_traffic.received),
@@ -2250,7 +2266,16 @@ pub async fn run(
                             // Taken after every change handled so far: this
                             // loop handles changes and ticks in turn.
                             status.applied = download_changes.load(std::sync::atomic::Ordering::SeqCst);
-                            view.send_replace(status);
+                            // `OnlineSig`, every `OnlineSignatureUpdate`.
+                            if sig_due {
+                                last_sig = Some(now);
+                                if let Some(sig) = crate::onlinesig::configured(true, &c.online_sig_dir, 0) {
+                                    crate::onlinesig::write(&sig, Some(&status), &c.nick, env!("CARGO_PKG_VERSION"));
+                                }
+                            }
+                            if let Some(view) = &ec_view {
+                                view.send_replace(status);
+                            }
                         }
                         last_traffic = traffic;
                     }
@@ -2493,6 +2518,12 @@ pub async fn run(
         crate::stats::save_logged(&c.config, &mut statistics, &totals);
     }
     summary.totals = statistics.totals();
+    // `OnlineSig(true)`: zeroed on the way out.
+    if c.online_sig {
+        if let Some(sig) = crate::onlinesig::configured(true, &c.online_sig_dir, 0) {
+            crate::onlinesig::write(&sig, None, &c.nick, env!("CARGO_PKG_VERSION"));
+        }
+    }
     info!("{}", crate::stats::summary(&statistics, now));
     Ok(summary)
 }

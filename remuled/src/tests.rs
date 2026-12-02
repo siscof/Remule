@@ -287,6 +287,9 @@ async fn the_daemon_shares_from_an_amule_directory() {
         new_auto_down: true,
         alloc_full: false,
         min_free_space: 0,
+        online_sig: false,
+        online_sig_dir: PathBuf::new(),
+        online_sig_every: Duration::from_secs(5),
         dead_server_retries: None,
         kad: None,
         tcp_port: free_port(),
@@ -722,6 +725,54 @@ IPFilterURL={url}
     }
     stop_tx.send(()).unwrap();
     daemon.await.unwrap().unwrap();
+}
+
+/// `OnlineSignature`: the daemon writes `onlinesig.dat` and `amulesig.dat`
+/// in `OSDirectory` while running, and zeroes them on the way out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_online_signature_is_written_and_zeroed() {
+    let d = TempDir::new("onlinesig");
+    let amule = d.0.join("amule");
+    let sig = d.0.join("sig");
+    std::fs::create_dir_all(&amule).unwrap();
+    std::fs::create_dir_all(&sig).unwrap();
+    std::fs::write(
+        amule.join("amule.conf"),
+        format!(
+            "[eMule]
+Nick=signer
+Port={}
+ConnectToKad=0
+ConnectToED2K=0
+             OnlineSignature=1
+OnlineSignatureUpdate=1
+OSDirectory={}
+",
+            free_port(),
+            // Backslashes are escapes in amule.conf.
+            sig.display().to_string().replace('\\', "\\\\")
+        ),
+    )
+    .unwrap();
+    let loaded = config::load(&amule).unwrap();
+    assert!(loaded.client.online_sig);
+    assert_eq!(loaded.client.online_sig_dir, sig);
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let daemon = tokio::spawn(client::run(loaded.client, Vec::new(), Vec::new(), async {
+        let _ = stop_rx.await;
+    }));
+    let mut tries = 0;
+    while !sig.join("amulesig.dat").exists() {
+        tries += 1;
+        assert!(tries < 100, "no signature written");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop_tx.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
+    let emule = std::fs::read_to_string(sig.join("onlinesig.dat")).unwrap();
+    assert_eq!(emule.lines().collect::<Vec<_>>(), ["0", "0.0|0.0|0"]);
+    let amule_sig = std::fs::read_to_string(sig.join("amulesig.dat")).unwrap();
+    assert_eq!(amule_sig.lines().nth(10), Some("signer"));
 }
 
 /// `CheckDiskspace` and `MinFreeDiskSpace` (megabytes) as

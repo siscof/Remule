@@ -497,6 +497,14 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         share: shared_dirs(dir),
         new_auto_down: conf_int(&conf, "/eMule/DAPPref").is_none_or(|v| v != 0),
         alloc_full: conf_int(&conf, "/eMule/AllocateFullFile").is_some_and(|v| v != 0),
+        online_sig: conf_int(&conf, "/eMule/OnlineSignature").is_some_and(|v| v != 0),
+        online_sig_dir: conf
+            .get("/eMule/OSDirectory")
+            .filter(|d| !d.is_empty())
+            .map_or_else(|| dir.to_owned(), PathBuf::from),
+        online_sig_every: Duration::from_secs(
+            conf_int(&conf, "/eMule/OnlineSignatureUpdate").map_or(5, |s| s.max(0) as u64),
+        ),
         min_free_space: min_free_space(
             conf_int(&conf, "/eMule/CheckDiskspace").is_none_or(|v| v != 0),
             conf_int(&conf, "/eMule/MinFreeDiskSpace").map_or(500, |m| m.max(0) as u64),

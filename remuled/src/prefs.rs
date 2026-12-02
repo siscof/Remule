@@ -1264,6 +1264,9 @@ pub struct Switches {
     pub new_auto_down: bool,
     /// `/eMule/AllocateFullFile`
     pub alloc_full: bool,
+    /// `/eMule/OnlineSignature`, and `OnlineSignatureUpdate` (seconds).
+    pub online_sig: bool,
+    pub online_sig_every: std::time::Duration,
     /// `/eMule/CheckDiskspace` with `/eMule/MinFreeDiskSpace`, in bytes
     /// (0 when not checked).
     pub min_free_space: u64,
@@ -1602,6 +1605,8 @@ impl PrefStore {
             new_auto_up: self.int(EC_TAG_FILES_NEW_AUTO_UL_PRIO) != 0,
             new_auto_down: self.int(EC_TAG_FILES_NEW_AUTO_DL_PRIO) != 0,
             alloc_full: self.int(EC_TAG_FILES_ALLOC_FULL_SIZE) != 0,
+            online_sig: self.int(EC_TAG_ONLINESIG_ENABLED) != 0,
+            online_sig_every: std::time::Duration::from_secs(self.int(EC_TAG_ONLINESIG_UPDATE)),
             min_free_space: crate::config::min_free_space(
                 self.int(EC_TAG_FILES_CHECK_FREE_SPACE) != 0,
                 self.int(EC_TAG_FILES_MIN_FREE_SPACE),

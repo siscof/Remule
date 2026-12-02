@@ -277,6 +277,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         reverify_days: 0,
         user_hash: Md4Hash([0x33; 16]),
         identity: client::load_identity(&getter.join("cryptkey.dat")).unwrap(),
+        sec_ident: true,
         servers: Vec::new(),
         obfuscate_server: false,
         autoconnect: true,
@@ -832,6 +833,30 @@ fn links_in_the_shares_are_followed_only_when_asked() {
     };
     assert_eq!(scan(false), [root.join("link.bin")]);
     assert!(scan(true).is_empty());
+}
+
+/// `UseSecIdent`: read at start; off, our hellos offer no secure
+/// identification (`CryptoAvailable` false).
+#[test]
+fn secure_identification_is_offered_only_when_asked() {
+    let d = TempDir::new("sec-ident");
+    assert!(
+        config::load(&d.0).unwrap().client.sec_ident,
+        "on by default"
+    );
+    std::fs::write(
+        d.0.join("amule.conf"),
+        "[ExternalConnect]
+UseSecIdent=0
+",
+    )
+    .unwrap();
+    assert!(!config::load(&d.0).unwrap().client.sec_ident);
+    let mut ours = ed2k_peer::Hello::amule(Md4Hash([1; 16]), 0, 4662, "me");
+    client::sec_ident_offered(&mut ours, true);
+    assert_eq!(ours.misc1.unwrap().secure_ident, 3);
+    client::sec_ident_offered(&mut ours, false);
+    assert_eq!(ours.misc1.unwrap().secure_ident, 0);
 }
 
 /// `CheckDiskspace` and `MinFreeDiskSpace` (megabytes) as

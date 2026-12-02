@@ -251,6 +251,7 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         reverify_days: 0,
         user_hash,
         identity: client::load_identity(&d.0.join("cryptkey.dat")).unwrap(),
+        sec_ident: true,
         servers: Vec::new(),
         obfuscate_server: false,
         autoconnect: false,

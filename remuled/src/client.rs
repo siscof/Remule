@@ -98,6 +98,8 @@ pub struct ClientConfig {
     pub config: PathBuf,
     pub user_hash: Md4Hash,
     pub identity: Arc<Identity>,
+    /// `UseSecIdent`: secure identification offered and done with it.
+    pub sec_ident: bool,
     /// What the protocols cost: every link counts its packets here.
     pub overhead: Arc<Overhead>,
     /// The banned peers (`CClientList`'s ban list).
@@ -708,6 +710,17 @@ pub(crate) fn new_download_settings(f: &mut PartFile, paused: bool, auto_down: b
     }
 }
 
+/// `CryptoAvailable`: with `UseSecIdent` off our hellos offer no secure
+/// identification (`SecIdent::SupportedVersions` 0), so no peer asks for
+/// it, and none is asked of them.
+pub(crate) fn sec_ident_offered(ours: &mut Hello, on: bool) {
+    if !on {
+        if let Some(m) = ours.misc1.as_mut() {
+            m.secure_ident = 0;
+        }
+    }
+}
+
 /// `CAllocateFileTask`: a new download's space reserved beside it, if the
 /// temp folder has room for it.
 fn allocate_in_background(path: PathBuf, size: u64) {
@@ -1032,6 +1045,7 @@ pub async fn run(
     let mut public_ip: Option<std::net::Ipv4Addr> = None;
 
     let mut ours = Hello::amule(c.user_hash, our_id, c.tcp_port, c.nick.clone());
+    sec_ident_offered(&mut ours, c.sec_ident);
     ours.udp_port = udp_port.as_ref().map_or(0, |p| p.port);
     // `GetAdvertisedKadVersion`: advertised whether Kad runs or not.
     ours.misc2 = Some(MiscOptions2::amule(
@@ -1045,7 +1059,7 @@ pub async fn run(
     let mut qc = QueueConfig::new(ours, c.incoming.clone());
     qc.max_connections = c.max_connections;
     qc.max_sources_per_file = c.max_sources_per_file;
-    qc.identity = Some(c.identity.clone());
+    qc.identity = c.sec_ident.then(|| c.identity.clone());
     qc.filter_lan = !c.allow_lan;
     qc.reask = c.reask;
     qc.ip_filter = c.ip_filter.clone();
@@ -1065,7 +1079,7 @@ pub async fn run(
                 .map_err(|e| format!("{}: {e}", c.config.display()))?;
             Some(Uploader::new(
                 ours_for_upload,
-                Some(c.identity.clone()),
+                c.sec_ident.then(|| c.identity.clone()),
                 s.clone(),
                 UploadQueue::new(UploadConfig {
                     max_upload_kbps: c.max_upload,

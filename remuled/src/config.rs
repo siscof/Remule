@@ -487,6 +487,8 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
             .unwrap_or(0),
         user_hash: user_hash(dir)?,
         identity: load_identity(&dir.join("cryptkey.dat"))?,
+        // `InitalizeCrypting`: at start only.
+        sec_ident: conf_int(&conf, "/ExternalConnect/UseSecIdent").is_none_or(|v| v != 0),
         servers,
         obfuscate_server: false,
         autoconnect: prefs.autoconnect,

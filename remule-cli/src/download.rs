@@ -140,6 +140,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         reverify_days: 0,
         user_hash: user_hash(&a.temp),
         identity: client::load_identity(&a.temp.join("cryptkey.dat"))?,
+        sec_ident: true,
         servers: a.servers.clone(),
         obfuscate_server: a.obfuscate_server,
         autoconnect: true,

@@ -190,6 +190,8 @@ pub struct Tuning {
     /// `StartNextFile`: a completed or cancelled download resumes a paused
     /// one.
     pub start_next_file: bool,
+    /// `StartNextFileSameCat`: one in the same category first.
+    pub start_next_same_cat: bool,
     /// `SourceReaskMinutes`: before asking a source again.
     pub reask: Duration,
     /// `FilterLanIPs`: LAN and loopback addresses are not taken as sources.
@@ -204,6 +206,7 @@ impl Default for Tuning {
             max_sources_per_file: 300,
             max_connections: 500,
             start_next_file: false,
+            start_next_same_cat: false,
             reask: Duration::from_secs(15 * 60),
             filter_lan: true,
         }

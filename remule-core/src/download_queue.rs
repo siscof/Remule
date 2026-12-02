@@ -186,6 +186,8 @@ pub struct QueueConfig {
     /// `StartNextFile`: a download completed, or cancelled while not
     /// paused, resumes a paused one ([`DownloadQueue::start_next_file`]).
     pub start_next_file: bool,
+    /// `StartNextFileSameCat`: one in the same category first.
+    pub start_next_same_cat: bool,
     /// Before asking a source again (`GetSourceReaskTime`, 15 minutes);
     /// twice that for one with nothing we need.
     pub reask: Duration,
@@ -219,6 +221,7 @@ impl QueueConfig {
             max_new_per_tick: 10,
             max_sources_per_file: 300,
             start_next_file: false,
+            start_next_same_cat: false,
             reask: Duration::from_secs(15 * 60),
             dead_delay: Duration::from_secs(45 * 60),
             flush_every: Duration::from_secs(60),
@@ -728,6 +731,7 @@ impl DownloadQueue {
         self.config.max_connections = t.max_connections;
         self.config.reask = t.reask;
         self.config.start_next_file = t.start_next_file;
+        self.config.start_next_same_cat = t.start_next_same_cat;
         self.config.filter_lan = t.filter_lan;
     }
 
@@ -1092,28 +1096,40 @@ impl DownloadQueue {
     /// `CDownloadQueue::StartNextFile` after `old` (in category `cat`)
     /// completed or was cancelled: with `StartNextFile` on, the paused
     /// download of the highest priority is resumed, the first in the queue
-    /// among equals (`SFindBestPF`), and reported.
-    pub fn start_next_file(&mut self, _cat: u32, out: &mut Vec<Action>) {
+    /// among equals (`SFindBestPF`), and reported. With
+    /// `StartNextFileSameCat`, one in category `cat` if there is one.
+    pub fn start_next_file(&mut self, cat: u32, out: &mut Vec<Action>) {
         if !self.config.start_next_file {
             return;
         }
         let best = self
-            .files
+            .config
+            .start_next_same_cat
+            .then(|| self.next_paused(Some(cat)))
+            .flatten()
+            .or_else(|| self.next_paused(None));
+        if let Some(file) = best {
+            self.resume(&file);
+            out.push(Action::Report(Report::NextStarted { file }));
+        }
+    }
+
+    /// `SFindBestPF`: the paused download to resume, in category `cat`
+    /// when given.
+    fn next_paused(&self, cat: Option<u32>) -> Option<Md4Hash> {
+        self.files
             .iter()
             .filter(|(_, e)| {
                 !e.done
                     && e.file.is_paused()
+                    && cat.is_none_or(|c| e.file.info().category == c)
                     && !matches!(
                         e.file.status(),
                         crate::part_file::Status::Completing | crate::part_file::Status::Complete
                     )
             })
             .min_by_key(|(_, e)| (std::cmp::Reverse(e.file.info().down_priority), e.order))
-            .map(|(h, _)| *h);
-        if let Some(file) = best {
-            self.resume(&file);
-            out.push(Action::Report(Report::NextStarted { file }));
-        }
+            .map(|(h, _)| *h)
     }
 
     pub fn resume(&mut self, hash: &Md4Hash) -> bool {

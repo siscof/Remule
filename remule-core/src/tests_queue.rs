@@ -403,6 +403,40 @@ fn a_completed_download_starts_the_next_paused_one() {
     }
 }
 
+/// `StartNextFileSameCat`: the next paused download is taken from the
+/// finished one's category when it has one, else from any.
+#[test]
+fn the_next_download_comes_from_the_same_category_first() {
+    use ed2k_formats::part_met::priority;
+    let dir = TempDir::new("q-next-cat");
+    let paused = |name: &str, n: u8, prio: u32, cat: u32| {
+        let mut f = PartFile::create(&dir.temp(), name, Md4Hash([n; 16]), 100).unwrap();
+        f.set_down_priority(prio, false);
+        f.set_category(cat);
+        f.set_paused(true);
+        f
+    };
+    let next = |same_cat: bool, cat: u32| {
+        let mut q = DownloadQueue::new(config(&dir));
+        q.add_file(paused("a.bin", 1, priority::HIGH, 0));
+        q.add_file(paused("b.bin", 2, priority::LOW, 1));
+        q.add_file(paused("c.bin", 3, priority::NORMAL, 1));
+        let mut t = tuning();
+        t.start_next_file = true;
+        t.start_next_same_cat = same_cat;
+        q.set_tuning(&t);
+        let mut out = Vec::new();
+        q.start_next_file(cat, &mut out);
+        match out.as_slice() {
+            [Action::Report(Report::NextStarted { file })] => file.0[0],
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(next(true, 1), 3);
+    assert_eq!(next(true, 2), 1, "none in it: any category");
+    assert_eq!(next(false, 1), 1);
+}
+
 /// `GetCatPath`: a download in a category completes into that category's
 /// folder, made if missing.
 #[test]

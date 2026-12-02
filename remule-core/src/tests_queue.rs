@@ -2140,3 +2140,17 @@ fn downloads_pause_without_disk_space_and_resume_with_it() {
     assert!(insufficient(&q).is_empty());
     assert!(q.file(&c).unwrap().is_paused(), "the user's pause kept");
 }
+
+#[test]
+fn a_sources_server_is_reported_from_its_hello() {
+    let (_dir, d, h, q) = setup("q-peer-server");
+    let mut w = World::new(q);
+    let mut s = seeder_at(1, &d, &h, PartStatus::Complete);
+    let server = SocketAddrV4::new(Ipv4Addr::new(45, 1, 2, 3), 4661);
+    s.hello.server = Some(server);
+    let ep = s.endpoint();
+    w.add_seeder(s);
+    w.add_source(h.ed2k, ep);
+    w.tick_until(10, World::completed);
+    assert!(w.reports.contains(&Report::PeerServer(server)));
+}

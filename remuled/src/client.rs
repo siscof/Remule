@@ -133,6 +133,8 @@ pub struct ClientConfig {
     /// `AddServerListFromServer`: ask the server we log into for its
     /// server list, and add the servers it names.
     pub add_servers_from_server: bool,
+    /// `AddServerListFromClient`: the servers peers' hellos name are added.
+    pub add_servers_from_client: bool,
     /// `AutoConnectStaticOnly`: only static servers are tried.
     pub static_only: bool,
     /// `DeadServerRetry` when `RemoveDeadServer` is on: servers whose status
@@ -262,6 +264,7 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
     let line = match r {
         Report::VerifyDue(_)
         | Report::PeerMet { .. }
+        | Report::PeerServer(_)
         | Report::SourceAdded { .. }
         | Report::SourceDropped { .. }
         | Report::Queued { rank: None, .. }
@@ -1458,6 +1461,14 @@ pub async fn run(
                     paused.remove(file);
                     download_changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
+                // `AddServersFromClient`: the server a peer is on.
+                if let Report::PeerServer(a) = &r {
+                    if c.add_servers_from_client
+                        && crate::ec_servers::add_told_server(&mut server_list, &mut connector, *a, c.ip_filter.as_deref(), !c.allow_lan)
+                    {
+                        debug!("server {a} added, from a client");
+                    }
+                }
                 if let Report::OutOfDiskSpace { file } = &r {
                     paused.insert(*file);
                     download_changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1933,6 +1944,7 @@ pub async fn run(
                     Some(Control::Switches(s)) => {
                         c.new_files_paused = s.new_files_paused;
                         c.add_servers_from_server = s.add_servers_from_server;
+                        c.add_servers_from_client = s.add_servers_from_client;
                         c.reconnect = s.reconnect;
                         c.static_only = s.static_only;
                         c.dead_server_retries = s.dead_server_retries;

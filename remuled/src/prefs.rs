@@ -1250,6 +1250,8 @@ pub struct Switches {
     pub new_files_paused: bool,
     /// `/eMule/AddServerListFromServer`
     pub add_servers_from_server: bool,
+    /// `/eMule/AddServerListFromClient`
+    pub add_servers_from_client: bool,
     /// `/eMule/Reconnect`
     pub reconnect: bool,
     /// `/eMule/AutoConnectStaticOnly`
@@ -1597,6 +1599,7 @@ impl PrefStore {
         Switches {
             new_files_paused: self.int(EC_TAG_FILES_NEW_PAUSED) != 0,
             add_servers_from_server: self.int(EC_TAG_SERVERS_ADD_FROM_SERVER) != 0,
+            add_servers_from_client: self.int(EC_TAG_SERVERS_ADD_FROM_CLIENT) != 0,
             reconnect: self.int(EC_TAG_CONN_RECONNECT) != 0,
             static_only: self.int(EC_TAG_SERVERS_AUTOCONN_STATIC_ONLY) != 0,
             score: self.int(EC_TAG_SERVERS_USE_SCORE_SYSTEM) != 0,

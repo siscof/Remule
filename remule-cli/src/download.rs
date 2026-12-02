@@ -147,6 +147,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         static_only: false,
         score: true,
         add_servers_from_server: false,
+        add_servers_from_client: false,
         new_files_paused: false,
         new_auto_down: true,
         alloc_full: false,

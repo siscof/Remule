@@ -301,6 +301,9 @@ pub enum Report {
         meta: crate::credits::MetaUpdate,
         count_session: bool,
     },
+    /// The server a source's hello says it is connected to, for the
+    /// server list (`AddServersFromClient`).
+    PeerServer(SocketAddrV4),
     /// A shared file is due to be checked again (`MaybeScheduleVerification`,
     /// `SharedFileReverifyDays`): the application runs "Verify Local Data".
     VerifyDue(Md4Hash),
@@ -2278,6 +2281,9 @@ impl DownloadQueue {
                         ),
                         count_session: !s.meta_counted,
                     }));
+                    if let Some(server) = h.server {
+                        out.push(Action::Report(Report::PeerServer(server)));
+                    }
                     s.meta_counted = true;
                     note_udp(s, &h, self.config.request_obfuscation);
                 }

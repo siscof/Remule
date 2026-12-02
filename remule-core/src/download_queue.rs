@@ -711,6 +711,7 @@ impl DownloadQueue {
     pub fn set_tuning(&mut self, t: &crate::downloader::Tuning) {
         self.config.max_sources_per_file = t.max_sources_per_file;
         self.config.max_connections = t.max_connections;
+        self.config.reask = t.reask;
     }
 
     /// Our nick, in the hellos from now on.

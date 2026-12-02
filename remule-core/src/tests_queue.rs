@@ -509,8 +509,8 @@ fn bad_and_duplicate_sources_are_refused() {
         .is_empty());
 }
 
-/// `MaxSourcesPerFile` changed while running: the sources taken from then
-/// on follow it.
+/// `MaxSourcesPerFile` and `SourceReaskMinutes` changed while running:
+/// the queue follows them from then on.
 #[test]
 fn the_source_limit_follows_a_change() {
     let (_dir, _d, h, mut q) = setup("q-max-sources");
@@ -527,6 +527,10 @@ fn the_source_limit_follows_a_change() {
     q.set_tuning(&t);
     q.add_source(h.ed2k, ep(3), Origin::Kad, now);
     assert_eq!(q.source_count(&h.ed2k), 3);
+    // `SourceReaskMinutes` too: the reasks from then on wait that long.
+    t.reask = Duration::from_secs(40 * 60);
+    q.set_tuning(&t);
+    assert_eq!(q.config().reask, Duration::from_secs(40 * 60));
 }
 
 /// The settings a running queue starts from.

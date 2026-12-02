@@ -1553,6 +1553,9 @@ impl PrefStore {
                 .clamp(1, u32::MAX.into()) as u32,
             max_sources_per_file: usize::from(self.int(EC_TAG_CONN_MAX_FILE_SOURCES) as u16),
             max_connections: usize::from(self.int(EC_TAG_CONN_MAX_CONN) as u16),
+            reask: std::time::Duration::from_secs(
+                60 * (self.int(EC_TAG_CORETW_SOURCE_REASK_MS) / 60000).clamp(15, 60),
+            ),
             // `SetQueueSize`: hundreds, kept in a byte.
             queue_size: usize::from((self.int(EC_TAG_CORETW_UL_QUEUE) / 100) as u8) * 100,
         }
@@ -1692,6 +1695,14 @@ impl PrefStore {
                         Val::I(DEFAULT_TCP_PORT.into())
                     }
                     (EC_TAG_CONN_SLOT_ALLOCATION, Val::I(n)) => Val::I(n.max(1)),
+                    // `SetSourceReaskTime`, `SetKadSourceReaskTime`: whole
+                    // minutes within their ranges.
+                    (EC_TAG_CORETW_SOURCE_REASK_MS, Val::I(ms)) => {
+                        Val::I((ms / 60000).clamp(15, 60) * 60000)
+                    }
+                    (EC_TAG_CORETW_KAD_REASK_MS, Val::I(ms)) => {
+                        Val::I((ms / 60000).clamp(30, 60) * 60000)
+                    }
                     (EC_TAG_DIRECTORIES_INCOMING | EC_TAG_DIRECTORIES_TEMP, Val::S(dir)) => {
                         let current = self.text(r.tag);
                         if same_dir(&dir, &current) {

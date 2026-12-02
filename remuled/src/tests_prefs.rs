@@ -587,6 +587,16 @@ async fn changed_tuning_reaches_the_client() {
     change(CONN, EC_TAG_CONN_MAX_FILE_SOURCES, 40, expect);
     expect.max_connections = 120;
     change(CONN, EC_TAG_CONN_MAX_CONN, 120, expect);
+    // `SetSourceReaskTime`: whole minutes, 15 to 60.
+    expect.reask = std::time::Duration::from_secs(20 * 60);
+    change(
+        TWEAKS,
+        EC_TAG_CORETW_SOURCE_REASK_MS,
+        20 * 60000 + 59999,
+        expect,
+    );
+    expect.reask = std::time::Duration::from_secs(15 * 60);
+    change(TWEAKS, EC_TAG_CORETW_SOURCE_REASK_MS, 60000, expect);
     for (req, expect) in changes {
         ec::answer(&req, &s, false, &tx, &mut cv).await;
         match rx.try_recv() {

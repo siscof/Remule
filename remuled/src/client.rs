@@ -1796,6 +1796,7 @@ pub async fn run(
                         c.queue_size = t.queue_size;
                         c.max_sources_per_file = t.max_sources_per_file;
                         c.max_connections = t.max_connections;
+                        c.reask = t.reask;
                         let _ = cmd.send(Command::SetTuning(t));
                     }
                     Some(Control::Nick(nick)) => {

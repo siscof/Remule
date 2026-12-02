@@ -110,7 +110,8 @@ fn an_amule_directory_loads() {
         dir.join("amule.conf"),
         "[eMule]\nNick=tester\nPort=4999\nUDPPort=4998\nMaxUpload=40\nMaxDownload=0\n\
          MaxConnections=77\nTempDir=tmp\nFilterLanIPs=0\nConnectToKad=1\nConnectToED2K=1\n\
-         SlotAllocation=0\nQueueSizePref=7\nMaxSourcesPerFile=80\n",
+         SlotAllocation=0\nQueueSizePref=7\nMaxSourcesPerFile=80\nShareHiddenFiles=1\n\
+         ServerKeepAliveTimeout=3\nKadSourceReaskMinutes=40\n",
     )
     .unwrap();
     std::fs::write(
@@ -144,6 +145,9 @@ fn an_amule_directory_loads() {
     assert_eq!(c.slot_allocation, 1);
     assert_eq!(c.queue_size, 700);
     assert_eq!(c.max_sources_per_file, 80);
+    assert!(c.share_hidden);
+    assert_eq!(c.server_keepalive, Duration::from_secs(180), "in minutes");
+    assert_eq!(c.kad_reask, Duration::from_secs(40 * 60));
     assert_eq!(
         c.servers,
         [
@@ -187,6 +191,8 @@ fn an_amule_directory_loads() {
     assert_eq!(l.client.slot_allocation, 10);
     assert_eq!(l.client.queue_size, 5000);
     assert_eq!(l.client.max_sources_per_file, 300);
+    assert!(!l.client.share_hidden);
+    assert!(l.client.server_keepalive.is_zero());
     assert!(config::load(&e.0.join("missing")).is_err());
 }
 
@@ -278,6 +284,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         static_only: false,
         add_servers_from_server: false,
         new_files_paused: false,
+        new_auto_down: true,
         dead_server_retries: None,
         kad: None,
         tcp_port: free_port(),
@@ -291,6 +298,11 @@ async fn the_daemon_shares_from_an_amule_directory() {
         max_sources_per_file: 300,
         upload: false,
         share: Vec::new(),
+        share_hidden: false,
+        server_keepalive: Duration::ZERO,
+        kad_reask: Duration::from_secs(30 * 60),
+        kad_max_searches: 30,
+        new_auto_up: true,
         reachable: false,
         allow_lan: true,
         reask: Duration::from_secs(900),
@@ -635,4 +647,43 @@ async fn the_daemon_keeps_away_from_filtered_addresses() {
 
     stop_tx.send(()).unwrap();
     daemon.await.unwrap().unwrap();
+}
+
+/// A new download as `AddDownload` and `CPartFile`'s constructor start it:
+/// `DAPPref` on, automatic priority starting high; off, normal; paused when
+/// `AddNewFilesPaused` says so.
+#[test]
+fn new_downloads_start_as_the_preferences_say() {
+    use ed2k_formats::part_met::priority;
+    let d = TempDir::new("new-download-prefs");
+    let mut f = remule_core::PartFile::create(&d.0, "a.bin", Md4Hash([1; 16]), 100).unwrap();
+    client::new_download_settings(&mut f, false, true);
+    assert_eq!(
+        (f.info().down_priority, f.info().auto_down_priority),
+        (priority::HIGH, true)
+    );
+    assert!(!f.is_paused());
+    let mut f = remule_core::PartFile::create(&d.0, "b.bin", Md4Hash([2; 16]), 100).unwrap();
+    client::new_download_settings(&mut f, true, false);
+    assert_eq!(
+        (f.info().down_priority, f.info().auto_down_priority),
+        (priority::NORMAL, false)
+    );
+    assert!(f.is_paused());
+}
+
+/// `KadSourceReaskMinutes` as `SetKadSourceReaskTime` keeps it: 30 to 60.
+#[test]
+fn kad_source_searches_are_repeated_within_amules_range() {
+    assert_eq!(client::kad_reask(0), Duration::from_secs(30 * 60));
+    assert_eq!(client::kad_reask(45), Duration::from_secs(45 * 60));
+    assert_eq!(client::kad_reask(600), Duration::from_secs(60 * 60));
+}
+
+/// `KadMaxSourceSearches` as `SetKadMaxSourceSearches` keeps it: 5 to 50.
+#[test]
+fn kad_source_searches_at_once_within_amules_range() {
+    assert_eq!(client::kad_max_searches(0), 5);
+    assert_eq!(client::kad_max_searches(30), 30);
+    assert_eq!(client::kad_max_searches(1000), 50);
 }

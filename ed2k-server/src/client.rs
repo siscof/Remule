@@ -84,6 +84,8 @@ pub struct ServerClient {
     pending: VecDeque<Event>,
     id: u32,
     reader: tokio::task::JoinHandle<()>,
+    /// When a packet last went out (`GetLastTransmission`).
+    last_sent: Arc<Mutex<std::time::Instant>>,
 }
 
 impl Drop for ServerClient {
@@ -101,7 +103,7 @@ pub struct Login {
     pub public_ip: Option<std::net::Ipv4Addr>,
 }
 
-fn lock(s: &Mutex<Session>) -> std::sync::MutexGuard<'_, Session> {
+fn lock<T>(s: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     s.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -137,12 +139,15 @@ impl ServerClient {
         let (out_tx, mut out_rx) = mpsc::channel::<Packet>(64);
         let (ev_tx, ev_rx) = mpsc::channel::<Event>(256);
 
+        let last_sent = Arc::new(Mutex::new(std::time::Instant::now()));
         // Writer: everything queued, in order.
+        let sent = last_sent.clone();
         tokio::spawn(async move {
             while let Some(p) = out_rx.recv().await {
                 if writer.send(&p, Priority::Control).await.is_err() {
                     break;
                 }
+                *lock(&sent) = std::time::Instant::now();
             }
             let _ = writer.shutdown().await;
         });
@@ -197,6 +202,7 @@ impl ServerClient {
             pending: VecDeque::new(),
             id: 0,
             reader,
+            last_sent,
         };
         let login = client.wait_login().await?;
         client.id = login.id;
@@ -272,6 +278,17 @@ impl ServerClient {
             .send(p)
             .await
             .map_err(|_| ClientError::Closed(vec![]))
+    }
+
+    /// How long since a packet last went out to the server.
+    pub fn idle_for(&self) -> std::time::Duration {
+        lock(&self.last_sent).elapsed()
+    }
+
+    /// `KeepConnectionAlive`: an `OP_OFFERFILES` with no files, which
+    /// servers take as a ping.
+    pub async fn keep_alive(&self) -> Result<(), ClientError> {
+        self.send(packets::offer_no_files()).await
     }
 
     /// Run a search and wait for its answer (other events are kept for

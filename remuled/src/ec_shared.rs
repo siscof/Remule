@@ -568,6 +568,8 @@ pub struct ReloadDirs {
     /// The download categories' folders (`GetCatPath` 1 and on), walked
     /// after the others.
     pub categories: Vec<PathBuf>,
+    /// `ShareHiddenFiles`: files whose names start with a dot are shared.
+    pub hidden: bool,
 }
 
 impl ReloadDirs {
@@ -1038,7 +1040,7 @@ pub fn reload_now(shares: &Mutex<SharedFiles>, dirs: &ReloadDirs) {
     let opts = ScanOptions {
         dirs: dirs.dirs.clone(),
         reserved: dirs.reserved.clone(),
-        hidden: false,
+        hidden: dirs.hidden,
     };
     let (before, to_hash) = {
         let mut s = shares.lock().unwrap_or_else(|e| e.into_inner());

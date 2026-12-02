@@ -542,6 +542,12 @@ async fn changed_settings_reach_the_client() {
             assert!(sw.reconnect, "unchanged, on by default");
             assert!(!sw.add_servers_from_server && !sw.static_only);
             assert_eq!(sw.dead_server_retries, Some(3), "on by default, 3 tries");
+            assert!(!sw.share_hidden, "off by default");
+            assert!(sw.new_auto_up, "on by default");
+            assert!(sw.new_auto_down, "on by default");
+            assert!(sw.server_keepalive.is_zero(), "off by default");
+            assert_eq!(sw.kad_reask, std::time::Duration::from_secs(30 * 60));
+            assert_eq!(sw.kad_max_searches, 30);
         }
         other => panic!("{other:?}"),
     }
@@ -606,6 +612,7 @@ async fn changed_tuning_reaches_the_client() {
     let s = ec::Status::default();
     const CONN: u16 = EC_TAG_PREFS_CONNECTIONS;
     const TWEAKS: u16 = EC_TAG_PREFS_CORETWEAKS;
+    const FILES: u16 = EC_TAG_PREFS_FILES;
     let mut expect = Tuning::default();
     assert_eq!(prefs.lock().unwrap().tuning(), expect, "aMule's defaults");
     // Each change: its page, its tag and value, and the settings after it.
@@ -623,6 +630,14 @@ async fn changed_tuning_reaches_the_client() {
     change(CONN, EC_TAG_CONN_MAX_FILE_SOURCES, 40, expect);
     expect.max_connections = 120;
     change(CONN, EC_TAG_CONN_MAX_CONN, 120, expect);
+    expect.start_next_file = true;
+    change(FILES, EC_TAG_FILES_START_NEXT_PAUSED, 1, expect);
+    expect.start_next_same_cat = true;
+    change(FILES, EC_TAG_FILES_RESUME_SAME_CAT, 1, expect);
+    expect.start_next_alpha = true;
+    change(FILES, EC_TAG_FILES_START_NEXT_ALPHA, 1, expect);
+    expect.paranoid = false;
+    change(EC_TAG_PREFS_SECURITY, EC_TAG_IPFILTER_PARANOID, 0, expect);
     // `SetSourceReaskTime`: whole minutes, 15 to 60.
     expect.reask = std::time::Duration::from_secs(20 * 60);
     change(
@@ -689,4 +704,27 @@ async fn a_changed_incoming_folder_reaches_the_client() {
     }
     ec::answer(&set(&inside.display().to_string()), &s, false, &tx, &mut cv).await;
     assert!(rx.try_recv().is_err());
+}
+
+/// `SetKadMaxSourceSearches`: kept within 5 to 50 when changed.
+#[test]
+fn kad_source_searches_at_once_are_kept_in_range() {
+    let d = TempDir::new("kad-max");
+    let mut s = store(&d.0, "");
+    let max = |s: &PrefStore| {
+        get(s, EC_PREFS_CORETWEAKS)
+            .tag(EC_TAG_PREFS_CORETWEAKS)
+            .unwrap()
+            .child_int(EC_TAG_CORETW_KAD_MAX_SEARCHES)
+    };
+    assert_eq!(max(&s), 30);
+    for (asked, kept) in [(1000, 50), (1, 5), (12, 12)] {
+        set(
+            &mut s,
+            Tag::empty(EC_TAG_PREFS_CORETWEAKS)
+                .with(Tag::int(EC_TAG_CORETW_KAD_MAX_SEARCHES, asked)),
+        );
+        assert_eq!(max(&s), kept);
+        assert_eq!(s.switches().kad_max_searches, kept as usize);
+    }
 }

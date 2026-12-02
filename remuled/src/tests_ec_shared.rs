@@ -201,6 +201,7 @@ fn ecids_are_one_counter_and_last_while_shared() {
         reserved: Vec::new(),
         incoming: None,
         categories: Vec::new(),
+        hidden: false,
     };
     ec_shared::reload_now(&shares, &dirs);
     let mut st = SharedState::default();
@@ -247,6 +248,7 @@ fn a_file_tells_its_upload_activity() {
         reserved: Vec::new(),
         incoming: None,
         categories: Vec::new(),
+        hidden: false,
     };
     ec_shared::reload_now(&shares, &dirs);
     let mut st = SharedState::default();
@@ -305,6 +307,7 @@ async fn priorities_are_set_as_amule_sets_them() {
         reserved: Vec::new(),
         incoming: None,
         categories: Vec::new(),
+        hidden: false,
     };
     ec_shared::reload_now(&shares, &dirs);
     let hash = shares.lock().unwrap().files()[0].0.hash;
@@ -594,6 +597,7 @@ fn comments_are_read_from_amule_conf() {
         reserved: Vec::new(),
         incoming: None,
         categories: Vec::new(),
+        hidden: false,
     };
     ec_shared::reload_now(&shares, &dirs);
     let hash = shares.lock().unwrap().files()[0].0.hash;
@@ -664,6 +668,7 @@ fn a_reload_shares_the_category_folders() {
         reserved: Vec::new(),
         incoming: None,
         categories: Vec::new(),
+        hidden: false,
     };
     ec_shared::reload_now(&shares, &dirs.now());
     let mut st = SharedState::default();
@@ -678,4 +683,35 @@ fn a_reload_shares_the_category_folders() {
         .map(|f| f.name)
         .collect();
     assert_eq!(names, ["a.bin", "film.bin"]);
+}
+
+/// `ShareHiddenFiles`: a reload shares the files whose names start with a
+/// dot only when it is on.
+#[test]
+fn hidden_files_are_shared_only_when_asked() {
+    let d = TempDir::new("hidden");
+    let share = d.0.join("share");
+    std::fs::create_dir_all(&share).unwrap();
+    std::fs::write(share.join("seen.bin"), b"seen").unwrap();
+    std::fs::write(share.join(".hidden.bin"), b"hidden").unwrap();
+    let shares = Mutex::new(SharedFiles::load(&d.0).unwrap());
+    let mut dirs = ReloadDirs {
+        dirs: vec![share.clone()],
+        reserved: Vec::new(),
+        incoming: None,
+        categories: Vec::new(),
+        hidden: false,
+    };
+    let mut st = SharedState::default();
+    let names = |st: &mut SharedState| -> Vec<String> {
+        st.list(&shares.lock().unwrap())
+            .into_iter()
+            .map(|f| f.name)
+            .collect()
+    };
+    ec_shared::reload_now(&shares, &dirs);
+    assert_eq!(names(&mut st), ["seen.bin"]);
+    dirs.hidden = true;
+    ec_shared::reload_now(&shares, &dirs);
+    assert_eq!(names(&mut st), [".hidden.bin", "seen.bin"]);
 }

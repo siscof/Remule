@@ -187,6 +187,15 @@ pub struct Tuning {
     pub max_sources_per_file: usize,
     /// `MaxConnections`: connections at once.
     pub max_connections: usize,
+    /// `StartNextFile`: a completed or cancelled download resumes a paused
+    /// one.
+    pub start_next_file: bool,
+    /// `StartNextFileSameCat`: one in the same category first.
+    pub start_next_same_cat: bool,
+    /// `StartNextFileAlpha`: the first by name rather than by priority.
+    pub start_next_alpha: bool,
+    /// `ParanoidFiltering`: hellos claiming another HighID are refused.
+    pub paranoid: bool,
     /// `SourceReaskMinutes`: before asking a source again.
     pub reask: Duration,
     /// `FilterLanIPs`: LAN and loopback addresses are not taken as sources.
@@ -200,6 +209,10 @@ impl Default for Tuning {
             queue_size: 5000,
             max_sources_per_file: 300,
             max_connections: 500,
+            start_next_file: false,
+            start_next_same_cat: false,
+            start_next_alpha: false,
+            paranoid: true,
             reask: Duration::from_secs(15 * 60),
             filter_lan: true,
         }
@@ -528,6 +541,16 @@ pub async fn run_with(
                         Vec::new()
                     }
                     NetEvent::Packet(c, p) if udp_checks.owns(c) => udp_checks.packet(c, p, now),
+                    // `ParanoidFiltering`: a peer connecting to us whose
+                    // hello claims a HighID other than its address.
+                    NetEvent::Packet(c, p)
+                        if queue.config().paranoid
+                            && queue.is_unmatched_incoming(c)
+                            && paranoid_mismatch(&p, peer_addrs.get(&c)) =>
+                    {
+                        queue.forget(c);
+                        vec![Action::Close { conn: c }]
+                    }
                     // A Kad buddy link; callbacks through it are answered by
                     // the upload side.
                     NetEvent::Packet(c, p) if buddies.owns(c) => {
@@ -824,10 +847,24 @@ pub async fn run_with(
                                 Some(false) => Err("Unable to rename file.".into()),
                                 None => Err("File not found.".into()),
                             },
-                            FileOp::Delete => match queue.remove(&file, now, &mut out) {
-                                Some(f) => f.delete().map_err(|e| e.to_string()),
-                                None => missing(),
-                            },
+                            FileOp::Delete => {
+                                // `EC_OP_PARTFILE_DELETE`: one not paused
+                                // makes room for the next (`StartNextFile`).
+                                let next = queue
+                                    .files()
+                                    .find(|f| f.hash() == file)
+                                    .filter(|f| !f.is_paused())
+                                    .map(|f| f.info().category);
+                                match queue.remove(&file, now, &mut out) {
+                                    Some(f) => {
+                                        if let Some(cat) = next {
+                                            queue.start_next_file(cat, &mut out);
+                                        }
+                                        f.delete().map_err(|e| e.to_string())
+                                    }
+                                    None => missing(),
+                                }
+                            }
                         };
                         let _ = reply.send(r);
                         out
@@ -936,6 +973,20 @@ fn is_expected_buddy(
     };
     match PeerPacket::parse(p.clone(), Default::default()) {
         Ok(PeerPacket::Hello(h)) => buddies.wants_incoming(&h, *a.ip(), now),
+        _ => false,
+    }
+}
+
+/// `ParanoidHelloMismatch`: a hello whose HighID is not the IPv4 address
+/// it came from.
+pub fn paranoid_mismatch(p: &Packet, from: Option<&SocketAddr>) -> bool {
+    let Some(SocketAddr::V4(a)) = from else {
+        return false;
+    };
+    match PeerPacket::parse(p.clone(), Default::default()) {
+        Ok(PeerPacket::Hello(h)) => {
+            h.id >= 0x0100_0000 && Ipv4Addr::from(h.id.to_le_bytes()) != *a.ip()
+        }
         _ => false,
     }
 }

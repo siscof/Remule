@@ -469,6 +469,19 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
             * 100,
         upload: true,
         share: shared_dirs(dir),
+        new_auto_down: conf_int(&conf, "/eMule/DAPPref").is_none_or(|v| v != 0),
+        kad_max_searches: crate::client::kad_max_searches(
+            conf_int(&conf, "/eMule/KadMaxSourceSearches").map_or(30, |n| n.max(0) as u64),
+        ),
+        kad_reask: crate::client::kad_reask(
+            conf_int(&conf, "/eMule/KadSourceReaskMinutes").map_or(30, |m| m.max(0) as u64),
+        ),
+        // In minutes.
+        server_keepalive: Duration::from_secs(
+            60 * conf_int(&conf, "/eMule/ServerKeepAliveTimeout").map_or(0, |m| m.max(0) as u64),
+        ),
+        share_hidden: conf_int(&conf, "/eMule/ShareHiddenFiles").is_some_and(|v| v != 0),
+        new_auto_up: conf_int(&conf, "/eMule/UAPPref").is_none_or(|v| v != 0),
         // Not assumed: a HighID login or Kad's firewall check tell as it runs.
         reachable: false,
         allow_lan: !filter_lan,

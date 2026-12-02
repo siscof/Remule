@@ -58,8 +58,17 @@ use remule_core::download_queue::UdpOut;
 use remule_core::publish::SourceRoute;
 use remule_core::udp_check::CheckRequest;
 
-/// Kad source searches are repeated this often (`GetKadSourceReaskTime`).
-const KAD_REASK: Duration = Duration::from_secs(30 * 60);
+/// How often Kad source searches are repeated (`GetKadSourceReaskTime`):
+/// `KadSourceReaskMinutes` within `KAD_SOURCE_REASK_MINUTES` (30 to 60).
+pub(crate) fn kad_reask(minutes: u64) -> Duration {
+    Duration::from_secs(60 * minutes.clamp(30, 60))
+}
+/// `KadMaxSourceSearches` within `KAD_MAX_SOURCE_SEARCHES` (5 to 50): Kad
+/// source searches running at once.
+pub(crate) fn kad_max_searches(n: u64) -> usize {
+    n.clamp(5, 50) as usize
+}
+
 /// Seconds after Kad connects before searching, so the table fills.
 pub const KAD_WARMUP: u64 = 20;
 /// Shared files are offered to the server this often (new ones as they come).
@@ -106,6 +115,9 @@ pub struct ClientConfig {
     pub reconnect: bool,
     /// `AddNewFilesPaused`: new downloads start paused.
     pub new_files_paused: bool,
+    /// `DAPPref`: new downloads start at automatic priority (high), else
+    /// at normal.
+    pub new_auto_down: bool,
     /// `AddServerListFromServer`: ask the server we log into for its
     /// server list, and add the servers it names.
     pub add_servers_from_server: bool,
@@ -133,6 +145,18 @@ pub struct ClientConfig {
     pub upload: bool,
     /// More directories to share.
     pub share: Vec<PathBuf>,
+    /// `KadSourceReaskMinutes`: Kad is asked for the downloads' sources
+    /// again this often.
+    pub kad_reask: Duration,
+    /// `KadMaxSourceSearches`: Kad source searches running at once.
+    pub kad_max_searches: usize,
+    /// `ServerKeepAliveTimeout`: the server is pinged after this long
+    /// without sending it anything (zero: never).
+    pub server_keepalive: Duration,
+    /// `ShareHiddenFiles`: share files whose names start with a dot.
+    pub share_hidden: bool,
+    /// `UAPPref`: files shared from now on start at automatic priority.
+    pub new_auto_up: bool,
     /// Assume others can connect to our TCP port (publish sources on Kad)
     /// before anything says so: a HighID login or Kad's firewall check
     /// tell while running.
@@ -259,6 +283,7 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         Report::Completed { file, path } => {
             format!("{}: COMPLETE -> {}", name(file), path.display())
         }
+        Report::NextStarted { file } => format!("{}: resumed, the next download", name(file)),
         Report::CompletionFailed { file, corrupt } => {
             format!(
                 "{}: final check failed, parts {corrupt:?} again",
@@ -509,6 +534,8 @@ struct Starting<'a> {
     paused: &'a mut HashSet<Md4Hash>,
     wanted: &'a mut Vec<(Md4Hash, u64)>,
     kad_searches: &'a mut HashMap<u32, Md4Hash>,
+    /// `KadMaxSourceSearches`.
+    kad_max: usize,
     cmd: &'a mpsc::UnboundedSender<Command>,
     server: Option<&'a ServerClient>,
     /// Kad, when connected.
@@ -541,7 +568,8 @@ async fn take_download(add: Added, s: Starting<'_>) {
     if let Some(server) = s.server {
         let _ = server.get_sources(hash, size).await;
     }
-    if let Some(k) = s.kad {
+    // `GetTotalFile() < GetKadMaxSourceSearches()`.
+    if let Some(k) = s.kad.filter(|_| s.kad_searches.len() < s.kad_max) {
         match k.search_sources(hash, size).await {
             Ok(id) => {
                 s.kad_searches.insert(id, hash);
@@ -638,6 +666,21 @@ struct NewDownload<'a> {
     sources_if_downloading: bool,
 }
 
+/// What a new download starts with: paused (`AddDownload(file,
+/// AddNewFilesPaused())`), and its priority as `CPartFile`'s constructor
+/// sets it from `GetNewAutoDown` (automatic, starting high; else normal).
+pub(crate) fn new_download_settings(f: &mut PartFile, paused: bool, auto_down: bool) {
+    use ed2k_formats::part_met::priority;
+    if auto_down {
+        f.set_down_priority(priority::HIGH, true);
+    } else {
+        f.set_down_priority(priority::NORMAL, false);
+    }
+    if paused {
+        f.set_paused(true);
+    }
+}
+
 /// `IsFileExisting`, then a new download in the temp directory. `None`
 /// (logged as aMule logs it) when nothing is to be done.
 fn new_download(
@@ -680,10 +723,7 @@ fn new_download(
     if let Some(root) = d.aich {
         f.set_aich_root(root);
     }
-    // AddDownload(file, AddNewFilesPaused()).
-    if c.new_files_paused {
-        f.set_paused(true);
-    }
+    new_download_settings(&mut f, c.new_files_paused, c.new_auto_down);
     info!(
         "new download {} ({}, {})",
         d.name,
@@ -738,6 +778,7 @@ fn category_folders(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
 /// not know, as aMule does at start-up.
 fn share_files(c: &ClientConfig) -> Result<Arc<Mutex<SharedFiles>>, String> {
     let mut s = SharedFiles::load(&c.config).map_err(|e| format!("{}: {e}", c.config.display()))?;
+    s.set_new_auto_up(c.new_auto_up);
     let mut dirs = c.share.clone();
     dirs.push(c.incoming.clone());
     for d in category_folders(
@@ -753,7 +794,7 @@ fn share_files(c: &ClientConfig) -> Result<Arc<Mutex<SharedFiles>>, String> {
         &ScanOptions {
             dirs,
             reserved: vec![c.temp.clone(), c.config.clone()],
-            hidden: false,
+            hidden: c.share_hidden,
         },
         unix_now(),
     );
@@ -1048,6 +1089,9 @@ pub async fn run(
     if let Some(e) = &c.ec {
         // `GetCatPath`: each category's folder for its finished downloads.
         let _ = cmd.send(Command::SetCategoryDirs(e.prefs.category_dirs()));
+        // The queues' settings as `amule.conf` gives them, those only the
+        // preferences read (`StartNextFile`) among them.
+        let _ = cmd.send(Command::SetTuning(e.prefs.tuning()));
         if let Some(l) = ec::listen(e).await {
             let (tx, rx) = watch::channel(Status::default());
             let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
@@ -1093,6 +1137,7 @@ pub async fn run(
                 .map(|e| e.prefs.category_dirs())
                 .unwrap_or_default(),
         ),
+        hidden: c.share_hidden,
     };
 
     let start = Instant::now();
@@ -1342,6 +1387,11 @@ pub async fn run(
                 }
                 if matches!(r, Report::Completed { .. }) {
                     done += 1;
+                }
+                // `StartNextFile` resumed it: asked for sources again.
+                if let Report::NextStarted { file } = &r {
+                    paused.remove(file);
+                    download_changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
                 // The UDP firewall test's TCP half: its end, and others'
                 // requests, are Kad's to act on.
@@ -1593,7 +1643,7 @@ pub async fn run(
                             Some(LinkAction::Download(add)) => {
                                 take_download(*add, Starting {
                                     names: &mut names, paused: &mut paused, wanted: &mut wanted,
-                                    kad_searches: &mut kad_searches, cmd: &cmd, server: server.as_ref(),
+                                    kad_searches: &mut kad_searches, kad_max: c.kad_max_searches, cmd: &cmd, server: server.as_ref(),
                                     kad: kad_node.as_ref().filter(|_| kad_connected.is_some()).map(|k| &k.handle),
                                 }).await;
                                 true
@@ -1683,7 +1733,7 @@ pub async fn run(
                             if let Some(add) = add {
                                 take_download(add, Starting {
                                     names: &mut names, paused: &mut paused, wanted: &mut wanted,
-                                    kad_searches: &mut kad_searches, cmd: &cmd, server: server.as_ref(),
+                                    kad_searches: &mut kad_searches, kad_max: c.kad_max_searches, cmd: &cmd, server: server.as_ref(),
                                     kad: kad_node.as_ref().filter(|_| kad_connected.is_some()).map(|k| &k.handle),
                                 }).await;
                             }
@@ -1814,6 +1864,21 @@ pub async fn run(
                         c.reconnect = s.reconnect;
                         c.static_only = s.static_only;
                         c.dead_server_retries = s.dead_server_retries;
+                        // `ShareHiddenFiles`: the next reload follows it.
+                        c.share_hidden = s.share_hidden;
+                        reload_dirs.hidden = s.share_hidden;
+                        c.new_auto_up = s.new_auto_up;
+                        c.new_auto_down = s.new_auto_down;
+                        c.server_keepalive = s.server_keepalive;
+                        c.kad_max_searches = s.kad_max_searches;
+                        // A shorter interval: the next search no later.
+                        if s.kad_reask != c.kad_reask {
+                            c.kad_reask = s.kad_reask;
+                            next_kad_ask = next_kad_ask.map(|at| at.min(Instant::now() + s.kad_reask));
+                        }
+                        if let Some(sh) = &shares {
+                            sh.lock().unwrap_or_else(|e| e.into_inner()).set_new_auto_up(s.new_auto_up);
+                        }
                         connector.set_reconnect(s.reconnect);
                         connector.set_static_only(s.static_only);
                     }
@@ -2206,6 +2271,11 @@ pub async fn run(
                     }
                 }
                 if let Some(s) = &server {
+                    // `KeepConnectionAlive`.
+                    if !c.server_keepalive.is_zero() && s.idle_for() >= c.server_keepalive {
+                        debug!("Refreshing server connection");
+                        let _ = s.keep_alive().await;
+                    }
                     if now >= next_server_ask {
                         next_server_ask = now + SERVERREASKTIME;
                         for (h, size) in wanted.iter().filter(|(h, _)| !paused.contains(h)) {
@@ -2227,8 +2297,11 @@ pub async fn run(
                 }
                 if let (Some(k), Some(at)) = (&kad_node, next_kad_ask) {
                     if now >= at && kad_connected.is_some() {
-                        next_kad_ask = Some(now + KAD_REASK);
+                        next_kad_ask = Some(now + c.kad_reask);
                         for (h, size) in wanted.iter().filter(|(h, _)| !paused.contains(h)) {
+                            if kad_searches.len() >= c.kad_max_searches {
+                                break;
+                            }
                             match k.handle.search_sources(*h, *size).await {
                                 Ok(id) => { kad_searches.insert(id, *h); }
                                 Err(e) => warn!("Kad source search: {e}"),

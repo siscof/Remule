@@ -1243,6 +1243,8 @@ pub struct Switches {
     pub reconnect: bool,
     /// `/eMule/AutoConnectStaticOnly`
     pub static_only: bool,
+    /// `/eMule/DeadServerRetry` when `/eMule/RemoveDeadServer` is on.
+    pub dead_server_retries: Option<u32>,
 }
 
 impl PrefStore {
@@ -1542,6 +1544,10 @@ impl PrefStore {
             add_servers_from_server: self.int(EC_TAG_SERVERS_ADD_FROM_SERVER) != 0,
             reconnect: self.int(EC_TAG_CONN_RECONNECT) != 0,
             static_only: self.int(EC_TAG_SERVERS_AUTOCONN_STATIC_ONLY) != 0,
+            dead_server_retries: (self.int(EC_TAG_SERVERS_REMOVE_DEAD) != 0).then(|| {
+                self.int(EC_TAG_SERVERS_DEAD_SERVER_RETRIES)
+                    .min(u32::MAX.into()) as u32
+            }),
         }
     }
 

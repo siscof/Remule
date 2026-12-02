@@ -1788,6 +1788,7 @@ pub async fn run(
                         c.add_servers_from_server = s.add_servers_from_server;
                         c.reconnect = s.reconnect;
                         c.static_only = s.static_only;
+                        c.dead_server_retries = s.dead_server_retries;
                         connector.set_reconnect(s.reconnect);
                         connector.set_static_only(s.static_only);
                     }

@@ -541,11 +541,47 @@ async fn changed_settings_reach_the_client() {
             assert!(sw.new_files_paused);
             assert!(sw.reconnect, "unchanged, on by default");
             assert!(!sw.add_servers_from_server && !sw.static_only);
+            assert_eq!(sw.dead_server_retries, Some(3), "on by default, 3 tries");
         }
         other => panic!("{other:?}"),
     }
     ec::answer(&paused(true), &s, false, &tx, &mut cv).await;
     assert!(rx.try_recv().is_err());
+    // `RemoveDeadServer` and `DeadServerRetry`.
+    let servers = |tags: Vec<Tag>| {
+        let mut page = Tag::empty(EC_TAG_PREFS_SERVERS);
+        for t in tags {
+            page = page.with(t);
+        }
+        Packet::new(EC_OP_SET_PREFERENCES).with(page)
+    };
+    ec::answer(
+        &servers(vec![
+            Tag::int(EC_TAG_SERVERS_REMOVE_DEAD, 1),
+            Tag::int(EC_TAG_SERVERS_DEAD_SERVER_RETRIES, 5),
+        ]),
+        &s,
+        false,
+        &tx,
+        &mut cv,
+    )
+    .await;
+    match rx.try_recv() {
+        Ok(Control::Switches(sw)) => assert_eq!(sw.dead_server_retries, Some(5)),
+        other => panic!("{other:?}"),
+    }
+    ec::answer(
+        &servers(vec![Tag::int(EC_TAG_SERVERS_REMOVE_DEAD, 0)]),
+        &s,
+        false,
+        &tx,
+        &mut cv,
+    )
+    .await;
+    match rx.try_recv() {
+        Ok(Control::Switches(sw)) => assert_eq!(sw.dead_server_retries, None),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// A changed queue setting reaches the client at once

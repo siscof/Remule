@@ -470,6 +470,9 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         upload: true,
         share: shared_dirs(dir),
         new_auto_down: conf_int(&conf, "/eMule/DAPPref").is_none_or(|v| v != 0),
+        kad_max_searches: crate::client::kad_max_searches(
+            conf_int(&conf, "/eMule/KadMaxSourceSearches").map_or(30, |n| n.max(0) as u64),
+        ),
         kad_reask: crate::client::kad_reask(
             conf_int(&conf, "/eMule/KadSourceReaskMinutes").map_or(30, |m| m.max(0) as u64),
         ),

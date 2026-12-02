@@ -301,6 +301,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         share_hidden: false,
         server_keepalive: Duration::ZERO,
         kad_reask: Duration::from_secs(30 * 60),
+        kad_max_searches: 30,
         new_auto_up: true,
         reachable: false,
         allow_lan: true,
@@ -677,4 +678,12 @@ fn kad_source_searches_are_repeated_within_amules_range() {
     assert_eq!(client::kad_reask(0), Duration::from_secs(30 * 60));
     assert_eq!(client::kad_reask(45), Duration::from_secs(45 * 60));
     assert_eq!(client::kad_reask(600), Duration::from_secs(60 * 60));
+}
+
+/// `KadMaxSourceSearches` as `SetKadMaxSourceSearches` keeps it: 5 to 50.
+#[test]
+fn kad_source_searches_at_once_within_amules_range() {
+    assert_eq!(client::kad_max_searches(0), 5);
+    assert_eq!(client::kad_max_searches(30), 30);
+    assert_eq!(client::kad_max_searches(1000), 50);
 }

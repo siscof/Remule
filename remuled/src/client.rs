@@ -63,6 +63,12 @@ use remule_core::udp_check::CheckRequest;
 pub(crate) fn kad_reask(minutes: u64) -> Duration {
     Duration::from_secs(60 * minutes.clamp(30, 60))
 }
+/// `KadMaxSourceSearches` within `KAD_MAX_SOURCE_SEARCHES` (5 to 50): Kad
+/// source searches running at once.
+pub(crate) fn kad_max_searches(n: u64) -> usize {
+    n.clamp(5, 50) as usize
+}
+
 /// Seconds after Kad connects before searching, so the table fills.
 pub const KAD_WARMUP: u64 = 20;
 /// Shared files are offered to the server this often (new ones as they come).
@@ -142,6 +148,8 @@ pub struct ClientConfig {
     /// `KadSourceReaskMinutes`: Kad is asked for the downloads' sources
     /// again this often.
     pub kad_reask: Duration,
+    /// `KadMaxSourceSearches`: Kad source searches running at once.
+    pub kad_max_searches: usize,
     /// `ServerKeepAliveTimeout`: the server is pinged after this long
     /// without sending it anything (zero: never).
     pub server_keepalive: Duration,
@@ -526,6 +534,8 @@ struct Starting<'a> {
     paused: &'a mut HashSet<Md4Hash>,
     wanted: &'a mut Vec<(Md4Hash, u64)>,
     kad_searches: &'a mut HashMap<u32, Md4Hash>,
+    /// `KadMaxSourceSearches`.
+    kad_max: usize,
     cmd: &'a mpsc::UnboundedSender<Command>,
     server: Option<&'a ServerClient>,
     /// Kad, when connected.
@@ -558,7 +568,8 @@ async fn take_download(add: Added, s: Starting<'_>) {
     if let Some(server) = s.server {
         let _ = server.get_sources(hash, size).await;
     }
-    if let Some(k) = s.kad {
+    // `GetTotalFile() < GetKadMaxSourceSearches()`.
+    if let Some(k) = s.kad.filter(|_| s.kad_searches.len() < s.kad_max) {
         match k.search_sources(hash, size).await {
             Ok(id) => {
                 s.kad_searches.insert(id, hash);
@@ -1632,7 +1643,7 @@ pub async fn run(
                             Some(LinkAction::Download(add)) => {
                                 take_download(*add, Starting {
                                     names: &mut names, paused: &mut paused, wanted: &mut wanted,
-                                    kad_searches: &mut kad_searches, cmd: &cmd, server: server.as_ref(),
+                                    kad_searches: &mut kad_searches, kad_max: c.kad_max_searches, cmd: &cmd, server: server.as_ref(),
                                     kad: kad_node.as_ref().filter(|_| kad_connected.is_some()).map(|k| &k.handle),
                                 }).await;
                                 true
@@ -1722,7 +1733,7 @@ pub async fn run(
                             if let Some(add) = add {
                                 take_download(add, Starting {
                                     names: &mut names, paused: &mut paused, wanted: &mut wanted,
-                                    kad_searches: &mut kad_searches, cmd: &cmd, server: server.as_ref(),
+                                    kad_searches: &mut kad_searches, kad_max: c.kad_max_searches, cmd: &cmd, server: server.as_ref(),
                                     kad: kad_node.as_ref().filter(|_| kad_connected.is_some()).map(|k| &k.handle),
                                 }).await;
                             }
@@ -1859,6 +1870,7 @@ pub async fn run(
                         c.new_auto_up = s.new_auto_up;
                         c.new_auto_down = s.new_auto_down;
                         c.server_keepalive = s.server_keepalive;
+                        c.kad_max_searches = s.kad_max_searches;
                         // A shorter interval: the next search no later.
                         if s.kad_reask != c.kad_reask {
                             c.kad_reask = s.kad_reask;
@@ -2287,6 +2299,9 @@ pub async fn run(
                     if now >= at && kad_connected.is_some() {
                         next_kad_ask = Some(now + c.kad_reask);
                         for (h, size) in wanted.iter().filter(|(h, _)| !paused.contains(h)) {
+                            if kad_searches.len() >= c.kad_max_searches {
+                                break;
+                            }
                             match k.handle.search_sources(*h, *size).await {
                                 Ok(id) => { kad_searches.insert(id, *h); }
                                 Err(e) => warn!("Kad source search: {e}"),

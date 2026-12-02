@@ -547,6 +547,7 @@ async fn changed_settings_reach_the_client() {
             assert!(sw.new_auto_down, "on by default");
             assert!(sw.server_keepalive.is_zero(), "off by default");
             assert_eq!(sw.kad_reask, std::time::Duration::from_secs(30 * 60));
+            assert_eq!(sw.kad_max_searches, 30);
         }
         other => panic!("{other:?}"),
     }
@@ -701,4 +702,27 @@ async fn a_changed_incoming_folder_reaches_the_client() {
     }
     ec::answer(&set(&inside.display().to_string()), &s, false, &tx, &mut cv).await;
     assert!(rx.try_recv().is_err());
+}
+
+/// `SetKadMaxSourceSearches`: kept within 5 to 50 when changed.
+#[test]
+fn kad_source_searches_at_once_are_kept_in_range() {
+    let d = TempDir::new("kad-max");
+    let mut s = store(&d.0, "");
+    let max = |s: &PrefStore| {
+        get(s, EC_PREFS_CORETWEAKS)
+            .tag(EC_TAG_PREFS_CORETWEAKS)
+            .unwrap()
+            .child_int(EC_TAG_CORETW_KAD_MAX_SEARCHES)
+    };
+    assert_eq!(max(&s), 30);
+    for (asked, kept) in [(1000, 50), (1, 5), (12, 12)] {
+        set(
+            &mut s,
+            Tag::empty(EC_TAG_PREFS_CORETWEAKS)
+                .with(Tag::int(EC_TAG_CORETW_KAD_MAX_SEARCHES, asked)),
+        );
+        assert_eq!(max(&s), kept);
+        assert_eq!(s.switches().kad_max_searches, kept as usize);
+    }
 }

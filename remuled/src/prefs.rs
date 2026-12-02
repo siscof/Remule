@@ -1255,6 +1255,8 @@ pub struct Switches {
     pub server_keepalive: std::time::Duration,
     /// `/eMule/KadSourceReaskMinutes`
     pub kad_reask: std::time::Duration,
+    /// `/eMule/KadMaxSourceSearches`
+    pub kad_max_searches: usize,
 }
 
 impl PrefStore {
@@ -1575,6 +1577,9 @@ impl PrefStore {
             share_hidden: self.int(EC_TAG_DIRECTORIES_SHARE_HIDDEN) != 0,
             new_auto_up: self.int(EC_TAG_FILES_NEW_AUTO_UL_PRIO) != 0,
             new_auto_down: self.int(EC_TAG_FILES_NEW_AUTO_DL_PRIO) != 0,
+            kad_max_searches: crate::client::kad_max_searches(
+                self.int(EC_TAG_CORETW_KAD_MAX_SEARCHES),
+            ),
             kad_reask: crate::client::kad_reask(self.int(EC_TAG_CORETW_KAD_REASK_MS) / 60000),
             server_keepalive: std::time::Duration::from_millis(
                 self.int(EC_TAG_CORETW_SRV_KEEPALIVE_TIMEOUT),
@@ -1741,6 +1746,8 @@ impl PrefStore {
                     (EC_TAG_CORETW_SOURCE_REASK_MS, Val::I(ms)) => {
                         Val::I((ms / 60000).clamp(15, 60) * 60000)
                     }
+                    // `SetKadMaxSourceSearches`: 5 to 50.
+                    (EC_TAG_CORETW_KAD_MAX_SEARCHES, Val::I(n)) => Val::I(n.clamp(5, 50)),
                     (EC_TAG_CORETW_KAD_REASK_MS, Val::I(ms)) => {
                         Val::I((ms / 60000).clamp(30, 60) * 60000)
                     }

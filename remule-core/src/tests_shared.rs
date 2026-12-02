@@ -248,3 +248,28 @@ fn a_shared_file_is_renamed_in_its_folder() {
     let mut again = SharedFiles::load(&dir.0).unwrap();
     assert!(again.scan(&opts(&dir), 2).to_hash.is_empty());
 }
+
+/// `UAPPref` (`GetNewAutoUp`): a file shared for the first time starts at
+/// automatic upload priority when it is on, at normal when it is off; one
+/// already known keeps its own.
+#[test]
+fn new_files_start_at_automatic_priority_only_when_asked() {
+    let dir = TempDir::new("shared-uap");
+    let inc = dir.incoming();
+    fs::write(inc.join("auto.bin"), b"automatic").unwrap();
+    let mut s = SharedFiles::load(&dir.0.join("config")).unwrap();
+    let r = s.scan(&opts(&dir), NOW);
+    hash_all(&mut s, &r.to_hash);
+    let auto = SharedFiles::hash(&inc.join("auto.bin")).unwrap().ed2k;
+    assert!(s.get(&auto).unwrap().0.auto_priority);
+
+    s.set_new_auto_up(false);
+    fs::write(inc.join("normal.bin"), b"normal one").unwrap();
+    let r = s.scan(&opts(&dir), NOW);
+    hash_all(&mut s, &r.to_hash);
+    let normal = SharedFiles::hash(&inc.join("normal.bin")).unwrap().ed2k;
+    let (f, _) = s.get(&normal).unwrap();
+    assert!(!f.auto_priority);
+    assert_eq!(f.up_priority, ed2k_formats::known_met::priority::NORMAL);
+    assert!(s.get(&auto).unwrap().0.auto_priority, "already known: kept");
+}

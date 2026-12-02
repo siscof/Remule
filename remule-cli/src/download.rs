@@ -166,6 +166,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         upload: sharing,
         share: a.share.clone(),
         share_hidden: false,
+        new_auto_up: true,
         reachable: a.reachable,
         allow_lan: a.allow_lan,
         reask: Duration::from_secs(a.reask.max(1)),

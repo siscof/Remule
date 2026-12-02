@@ -77,6 +77,8 @@ pub struct SharedFiles {
     dirty: bool,
     /// Each file's upload statistics this session (`CStatisticFile`).
     session: HashMap<Md4Hash, FileStats>,
+    /// `UAPPref`: files shared from now on start at automatic priority.
+    new_auto_up: bool,
 }
 
 /// A file's upload statistics for a session (`CStatisticFile`): peers
@@ -144,6 +146,7 @@ impl SharedFiles {
             shared: HashMap::new(),
             dirty: false,
             session: HashMap::new(),
+            new_auto_up: true,
         };
         match fs::read(dir.join(KNOWN_MET)) {
             Ok(b) => {
@@ -251,6 +254,12 @@ impl SharedFiles {
         result
     }
 
+    /// `UAPPref` (`GetNewAutoUp`): whether the files shared from now on
+    /// start at automatic upload priority, or at normal.
+    pub fn set_new_auto_up(&mut self, on: bool) {
+        self.new_auto_up = on;
+    }
+
     /// Hash a file (`CHashingTask`). Blocking.
     pub fn hash(path: &Path) -> io::Result<FileHashes> {
         let f = fs::File::open(path)?;
@@ -286,7 +295,7 @@ impl SharedFiles {
                 name,
                 size: hashes.size,
                 up_priority: priority::NORMAL,
-                auto_priority: true,
+                auto_priority: self.new_auto_up,
                 aich_hash: aich,
                 last_seen: now,
                 shared_since: now,

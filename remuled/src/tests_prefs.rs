@@ -543,6 +543,7 @@ async fn changed_settings_reach_the_client() {
             assert!(!sw.add_servers_from_server && !sw.static_only);
             assert_eq!(sw.dead_server_retries, Some(3), "on by default, 3 tries");
             assert!(!sw.share_hidden, "off by default");
+            assert!(sw.new_auto_up, "on by default");
         }
         other => panic!("{other:?}"),
     }

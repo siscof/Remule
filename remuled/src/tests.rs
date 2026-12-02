@@ -294,6 +294,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         upload: false,
         share: Vec::new(),
         share_hidden: false,
+        new_auto_up: true,
         reachable: false,
         allow_lan: true,
         reask: Duration::from_secs(900),

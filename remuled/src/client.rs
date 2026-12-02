@@ -135,6 +135,8 @@ pub struct ClientConfig {
     pub share: Vec<PathBuf>,
     /// `ShareHiddenFiles`: share files whose names start with a dot.
     pub share_hidden: bool,
+    /// `UAPPref`: files shared from now on start at automatic priority.
+    pub new_auto_up: bool,
     /// Assume others can connect to our TCP port (publish sources on Kad)
     /// before anything says so: a HighID login or Kad's firewall check
     /// tell while running.
@@ -740,6 +742,7 @@ fn category_folders(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
 /// not know, as aMule does at start-up.
 fn share_files(c: &ClientConfig) -> Result<Arc<Mutex<SharedFiles>>, String> {
     let mut s = SharedFiles::load(&c.config).map_err(|e| format!("{}: {e}", c.config.display()))?;
+    s.set_new_auto_up(c.new_auto_up);
     let mut dirs = c.share.clone();
     dirs.push(c.incoming.clone());
     for d in category_folders(
@@ -1820,6 +1823,10 @@ pub async fn run(
                         // `ShareHiddenFiles`: the next reload follows it.
                         c.share_hidden = s.share_hidden;
                         reload_dirs.hidden = s.share_hidden;
+                        c.new_auto_up = s.new_auto_up;
+                        if let Some(sh) = &shares {
+                            sh.lock().unwrap_or_else(|e| e.into_inner()).set_new_auto_up(s.new_auto_up);
+                        }
                         connector.set_reconnect(s.reconnect);
                         connector.set_static_only(s.static_only);
                     }

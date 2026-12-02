@@ -198,6 +198,8 @@ pub struct Tuning {
     pub paranoid: bool,
     /// `PreviewPrio`: archives' and videos' first and last parts first.
     pub preview_prio: bool,
+    /// `FileBufferSizePref` in bytes: buffered before a download writes.
+    pub file_buffer: u64,
     /// `SourceReaskMinutes`: before asking a source again.
     pub reask: Duration,
     /// `FilterLanIPs`: LAN and loopback addresses are not taken as sources.
@@ -216,6 +218,8 @@ impl Default for Tuning {
             start_next_alpha: false,
             paranoid: true,
             preview_prio: false,
+            // aMule's default, 16 steps of 15000 bytes.
+            file_buffer: 16 * 15000,
             reask: Duration::from_secs(15 * 60),
             filter_lan: true,
         }

@@ -771,6 +771,11 @@ impl PartFile {
         self.buffer_limit = bytes;
     }
 
+    /// Bytes buffered before they are written.
+    pub fn buffer_limit(&self) -> u64 {
+        self.buffer_limit
+    }
+
     /// Reseed the chunk choice among equals.
     pub fn set_seed(&mut self, seed: u64) {
         self.rng = seed | 1;

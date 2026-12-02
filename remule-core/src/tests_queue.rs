@@ -2003,3 +2003,17 @@ fn preview_parts_first_for_archives_and_videos_when_asked() {
     q.set_tuning(&tuning());
     assert!(!preview(&q, 1));
 }
+
+#[test]
+fn downloads_buffer_as_much_as_the_preferences_say() {
+    let (_dir, _d, h, mut q) = setup("q-buffer");
+    assert_eq!(
+        q.file(&h.ed2k).unwrap().buffer_limit(),
+        crate::part_file::DEFAULT_BUFFER_LIMIT
+    );
+    q.set_tuning(&crate::downloader::Tuning {
+        file_buffer: 5 * 15000,
+        ..tuning()
+    });
+    assert_eq!(q.file(&h.ed2k).unwrap().buffer_limit(), 5 * 15000);
+}

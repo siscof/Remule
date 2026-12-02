@@ -196,6 +196,9 @@ pub struct QueueConfig {
     /// `PreviewPrio`: an archive's or a video's first and last parts are
     /// downloaded first.
     pub preview_prio: bool,
+    /// `FileBufferSizePref` in bytes: each download writes to disk once
+    /// this much is buffered.
+    pub file_buffer: u64,
     /// Before asking a source again (`GetSourceReaskTime`, 15 minutes);
     /// twice that for one with nothing we need.
     pub reask: Duration,
@@ -233,6 +236,7 @@ impl QueueConfig {
             start_next_alpha: false,
             paranoid: true,
             preview_prio: false,
+            file_buffer: crate::part_file::DEFAULT_BUFFER_LIMIT,
             reask: Duration::from_secs(15 * 60),
             dead_delay: Duration::from_secs(45 * 60),
             flush_every: Duration::from_secs(60),
@@ -746,6 +750,7 @@ impl DownloadQueue {
         self.config.start_next_alpha = t.start_next_alpha;
         self.config.paranoid = t.paranoid;
         self.config.preview_prio = t.preview_prio;
+        self.config.file_buffer = t.file_buffer;
         let files: Vec<Md4Hash> = self.files.keys().copied().collect();
         for h in files {
             self.apply_file_settings(&h);
@@ -835,6 +840,7 @@ impl DownloadQueue {
     fn apply_file_settings(&mut self, hash: &Md4Hash) {
         let c = &self.config;
         let preview_prio = c.preview_prio;
+        let file_buffer = c.file_buffer;
         let Some(e) = self.files.get_mut(hash) else {
             return;
         };
@@ -844,6 +850,8 @@ impl DownloadQueue {
             Some(ed2k_types::tags::FileType::Archive | ed2k_types::tags::FileType::Video)
         );
         e.file.set_preview_priority(preview_prio && previewable);
+        // `GetFileBufferSize`.
+        e.file.set_buffer_limit(file_buffer);
     }
 
     /// A source of a file its peer is not being asked for (A4AF).

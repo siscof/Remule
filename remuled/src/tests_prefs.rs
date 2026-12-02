@@ -638,6 +638,8 @@ async fn changed_tuning_reaches_the_client() {
     change(FILES, EC_TAG_FILES_START_NEXT_ALPHA, 1, expect);
     expect.paranoid = false;
     change(EC_TAG_PREFS_SECURITY, EC_TAG_IPFILTER_PARANOID, 0, expect);
+    expect.preview_prio = true;
+    change(FILES, EC_TAG_FILES_PREVIEW_PRIO, 1, expect);
     // `SetSourceReaskTime`: whole minutes, 15 to 60.
     expect.reask = std::time::Duration::from_secs(20 * 60);
     change(

@@ -193,6 +193,9 @@ pub struct QueueConfig {
     /// `ParanoidFiltering`: a peer connecting to us whose hello claims a
     /// HighID other than the address it comes from is hung up on.
     pub paranoid: bool,
+    /// `PreviewPrio`: an archive's or a video's first and last parts are
+    /// downloaded first.
+    pub preview_prio: bool,
     /// Before asking a source again (`GetSourceReaskTime`, 15 minutes);
     /// twice that for one with nothing we need.
     pub reask: Duration,
@@ -229,6 +232,7 @@ impl QueueConfig {
             start_next_same_cat: false,
             start_next_alpha: false,
             paranoid: true,
+            preview_prio: false,
             reask: Duration::from_secs(15 * 60),
             dead_delay: Duration::from_secs(45 * 60),
             flush_every: Duration::from_secs(60),
@@ -741,6 +745,11 @@ impl DownloadQueue {
         self.config.start_next_same_cat = t.start_next_same_cat;
         self.config.start_next_alpha = t.start_next_alpha;
         self.config.paranoid = t.paranoid;
+        self.config.preview_prio = t.preview_prio;
+        let files: Vec<Md4Hash> = self.files.keys().copied().collect();
+        for h in files {
+            self.apply_file_settings(&h);
+        }
         self.config.filter_lan = t.filter_lan;
     }
 
@@ -817,7 +826,24 @@ impl DownloadQueue {
         );
         let e = self.files.get_mut(&hash).unwrap();
         e.stopped = e.file.is_paused();
+        self.apply_file_settings(&hash);
         true
+    }
+
+    /// The preferences each download follows, applied when it is added
+    /// and when they change.
+    fn apply_file_settings(&mut self, hash: &Md4Hash) {
+        let c = &self.config;
+        let preview_prio = c.preview_prio;
+        let Some(e) = self.files.get_mut(hash) else {
+            return;
+        };
+        // `GetPreviewPrio`, for an archive or a video only.
+        let previewable = matches!(
+            ed2k_types::tags::FileType::of_name(e.file.name()),
+            Some(ed2k_types::tags::FileType::Archive | ed2k_types::tags::FileType::Video)
+        );
+        e.file.set_preview_priority(preview_prio && previewable);
     }
 
     /// A source of a file its peer is not being asked for (A4AF).
@@ -1066,6 +1092,7 @@ impl DownloadQueue {
         }
         e.file.set_name(name);
         let _ = e.file.save();
+        self.apply_file_settings(hash);
         Some(true)
     }
 

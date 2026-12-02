@@ -762,6 +762,11 @@ impl PartFile {
         self.preview_priority = on;
     }
 
+    /// Whether the first and last parts rank higher.
+    pub fn preview_priority(&self) -> bool {
+        self.preview_priority
+    }
+
     pub fn set_buffer_limit(&mut self, bytes: u64) {
         self.buffer_limit = bytes;
     }

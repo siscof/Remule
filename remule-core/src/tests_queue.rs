@@ -1976,3 +1976,30 @@ fn paranoid_filtering_spots_a_hello_from_another_address() {
         Some(&from(Ipv4Addr::new(10, 99, 0, 2)))
     ));
 }
+
+#[test]
+fn preview_parts_first_for_archives_and_videos_when_asked() {
+    let dir = TempDir::new("q-preview");
+    let mut q = DownloadQueue::new(config(&dir));
+    let video = PartFile::create(&dir.temp(), "film.avi", Md4Hash([1; 16]), SIZE).unwrap();
+    let text = PartFile::create(&dir.temp(), "notes.txt", Md4Hash([2; 16]), SIZE).unwrap();
+    q.add_file(video);
+    q.add_file(text);
+    let preview = |q: &DownloadQueue, b| q.file(&Md4Hash([b; 16])).unwrap().preview_priority();
+    assert!(!preview(&q, 1));
+    q.set_tuning(&crate::downloader::Tuning {
+        preview_prio: true,
+        ..tuning()
+    });
+    assert!(preview(&q, 1));
+    assert!(!preview(&q, 2), "not for a document");
+    // Renamed to an archive, it now qualifies.
+    q.rename(&Md4Hash([2; 16]), "notes.zip");
+    assert!(preview(&q, 2));
+    // A download added afterwards follows it too.
+    let iso = PartFile::create(&dir.temp(), "clip.mkv", Md4Hash([3; 16]), SIZE).unwrap();
+    q.add_file(iso);
+    assert!(preview(&q, 3));
+    q.set_tuning(&tuning());
+    assert!(!preview(&q, 1));
+}

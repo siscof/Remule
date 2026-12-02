@@ -86,6 +86,8 @@ pub enum Command {
     },
     /// `SharedFileReverifyDays` changed (0: off).
     SetReverifyDays(u32),
+    /// Settings changed while running ([`Tuning`]): they apply now.
+    SetTuning(Tuning),
     /// Pause, stop, resume or cancel a download; the reply is false when
     /// it is not in the queue (or could not be deleted).
     File {
@@ -165,6 +167,22 @@ pub enum FileOp {
     /// `RenameFile`: the download's name, saved in its met. Refused while
     /// it completes.
     Rename(String),
+}
+
+/// The queues' settings a client can change while they run, as aMule
+/// reads each from its preferences when it needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tuning {
+    /// `SlotAllocation`: KiB/s each upload slot should get (at least 1).
+    pub slot_allocation_kbps: u32,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Tuning {
+            slot_allocation_kbps: 10,
+        }
+    }
 }
 
 /// Settings for [`run`].
@@ -640,6 +658,12 @@ pub async fn run_with(
                         config.bandwidth.set_limits(up_kbps, down_kbps);
                         if let Some(up) = uploader.as_mut() {
                             up.queue_mut().set_max_upload(up_kbps);
+                        }
+                        Vec::new()
+                    }
+                    Some(Command::SetTuning(t)) => {
+                        if let Some(up) = uploader.as_mut() {
+                            up.queue_mut().set_tuning(&t);
                         }
                         Vec::new()
                     }

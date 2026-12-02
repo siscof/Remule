@@ -109,7 +109,8 @@ fn an_amule_directory_loads() {
     std::fs::write(
         dir.join("amule.conf"),
         "[eMule]\nNick=tester\nPort=4999\nUDPPort=4998\nMaxUpload=40\nMaxDownload=0\n\
-         MaxConnections=77\nTempDir=tmp\nFilterLanIPs=0\nConnectToKad=1\nConnectToED2K=1\n",
+         MaxConnections=77\nTempDir=tmp\nFilterLanIPs=0\nConnectToKad=1\nConnectToED2K=1\n\
+         SlotAllocation=0\n",
     )
     .unwrap();
     std::fs::write(
@@ -139,6 +140,8 @@ fn an_amule_directory_loads() {
     assert_eq!(c.incoming, dir.join("Incoming"));
     assert_eq!(c.config, *dir);
     assert!(c.allow_lan && c.upload && !c.stop_when_done);
+    // `SetSlotAllocation`: at least 1.
+    assert_eq!(c.slot_allocation, 1);
     assert_eq!(
         c.servers,
         [
@@ -179,6 +182,7 @@ fn an_amule_directory_loads() {
     );
     assert!(!l.client.allow_lan);
     assert_eq!(l.client.max_connections, config::DEFAULT_MAX_CONNECTIONS);
+    assert_eq!(l.client.slot_allocation, 10);
     assert!(config::load(&e.0.join("missing")).is_err());
 }
 
@@ -278,6 +282,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         max_connections: 10,
         max_download: 0,
         max_upload: 0,
+        slot_allocation: 10,
         upload: false,
         share: Vec::new(),
         reachable: false,

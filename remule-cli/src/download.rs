@@ -160,6 +160,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         max_connections: a.max_connections,
         max_download: a.max_download,
         max_upload: a.max_upload,
+        slot_allocation: 10,
         upload: sharing,
         share: a.share.clone(),
         reachable: a.reachable,

@@ -1545,6 +1545,15 @@ impl PrefStore {
         }
     }
 
+    /// The queues' settings a change applies to while running.
+    pub fn tuning(&self) -> remule_core::downloader::Tuning {
+        remule_core::downloader::Tuning {
+            slot_allocation_kbps: self
+                .int(EC_TAG_CONN_SLOT_ALLOCATION)
+                .clamp(1, u32::MAX.into()) as u32,
+        }
+    }
+
     /// `/eMule/SharedFileReverifyDays` (0: off).
     pub fn reverify_days(&self) -> u32 {
         self.int(EC_TAG_FILES_SHARED_REVERIFY_DAYS)

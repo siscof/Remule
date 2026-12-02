@@ -122,6 +122,8 @@ pub struct ClientConfig {
     /// KiB/s, 0 for no limit.
     pub max_download: u32,
     pub max_upload: u32,
+    /// `SlotAllocation`: KiB/s each upload slot should get.
+    pub slot_allocation: u32,
     /// Share the incoming directory and [`ClientConfig::share`], and upload
     /// to those who ask.
     pub upload: bool,
@@ -942,6 +944,7 @@ pub async fn run(
                 s.clone(),
                 UploadQueue::new(UploadConfig {
                     max_upload_kbps: c.max_upload,
+                    slot_allocation_kbps: c.slot_allocation.max(1),
                     ..Default::default()
                 }),
                 Some(credits),
@@ -1781,6 +1784,10 @@ pub async fn run(
                         c.static_only = s.static_only;
                         connector.set_reconnect(s.reconnect);
                         connector.set_static_only(s.static_only);
+                    }
+                    Some(Control::Tuning(t)) => {
+                        c.slot_allocation = t.slot_allocation_kbps;
+                        let _ = cmd.send(Command::SetTuning(t));
                     }
                     Some(Control::Nick(nick)) => {
                         c.nick = nick.clone();

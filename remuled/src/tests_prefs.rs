@@ -547,3 +547,48 @@ async fn changed_settings_reach_the_client() {
     ec::answer(&paused(true), &s, false, &tx, &mut cv).await;
     assert!(rx.try_recv().is_err());
 }
+
+/// A changed queue setting reaches the client at once
+/// (`Control::Tuning`), once per change.
+#[tokio::test]
+async fn changed_tuning_reaches_the_client() {
+    use crate::ec::{self, Control};
+    use remule_core::downloader::Tuning;
+    let d = TempDir::new("tuning-live");
+    let prefs = std::sync::Mutex::new(store(&d.0, ""));
+    let history = std::sync::Mutex::new(crate::graphs::History::new());
+    let mut cv = ec::ConnView {
+        log: crate::applog::global().cursor(),
+        partial: false,
+        search: Default::default(),
+        update: Default::default(),
+        prefs: &prefs,
+        history: &history,
+        version: "remuled test",
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let s = ec::Status::default();
+    let ask =
+        |page: u16, tag: Tag| Packet::new(EC_OP_SET_PREFERENCES).with(Tag::empty(page).with(tag));
+    let mut expect = Tuning::default();
+    assert_eq!(prefs.lock().unwrap().tuning(), expect, "aMule's defaults");
+    let mut changes: Vec<(Packet, Tuning)> = Vec::new();
+    expect.slot_allocation_kbps = 25;
+    changes.push((
+        ask(
+            EC_TAG_PREFS_CONNECTIONS,
+            Tag::int(EC_TAG_CONN_SLOT_ALLOCATION, 25),
+        ),
+        expect,
+    ));
+    for (req, expect) in changes {
+        ec::answer(&req, &s, false, &tx, &mut cv).await;
+        match rx.try_recv() {
+            Ok(Control::Tuning(t)) => assert_eq!(t, expect),
+            other => panic!("{other:?}"),
+        }
+        // The same again: nothing to apply.
+        ec::answer(&req, &s, false, &tx, &mut cv).await;
+        assert!(rx.try_recv().is_err());
+    }
+}

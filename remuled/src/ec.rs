@@ -742,6 +742,8 @@ pub enum Control {
     Nick(String),
     /// Switches aMule reads when it needs them changed: they apply now.
     Switches(crate::prefs::Switches),
+    /// The queues' settings changed: they apply now.
+    Tuning(remule_core::downloader::Tuning),
     /// `CDownloadQueue::AddLink`, one link: true when it was taken.
     AddLink {
         link: String,
@@ -1513,7 +1515,9 @@ pub async fn answer(
             let days_before = prefs.reverify_days();
             let nick_before = prefs.nick();
             let switches_before = prefs.switches();
+            let tuning_before = prefs.tuning();
             let reply = prefs.apply(req);
+            let tuning = prefs.tuning();
             let nick = prefs.nick();
             let switches = prefs.switches();
             let (up, down) = prefs.limits();
@@ -1527,6 +1531,9 @@ pub async fn answer(
             }
             if switches != switches_before {
                 let _ = control.send(Control::Switches(switches));
+            }
+            if tuning != tuning_before {
+                let _ = control.send(Control::Tuning(tuning));
             }
             if (up, down) != before {
                 let _ = control.send(Control::Limits {

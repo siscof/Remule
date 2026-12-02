@@ -61,6 +61,25 @@ fn slot_counts_follow_the_limit() {
     assert_eq!(limited(5), 2);
 }
 
+/// A `SlotAllocation` changed while running: the slot count follows it
+/// (at least 1 KiB/s each).
+#[test]
+fn slot_counts_follow_a_changed_allocation() {
+    let mut q = UploadQueue::new(UploadConfig {
+        max_upload_kbps: 100,
+        ..Default::default()
+    });
+    assert_eq!(q.max_slots(0), 10);
+    let alloc = |kbps| crate::downloader::Tuning {
+        slot_allocation_kbps: kbps,
+    };
+    q.set_tuning(&alloc(25));
+    assert_eq!(q.max_slots(0), 4);
+    q.set_tuning(&alloc(0));
+    assert_eq!(q.config().slot_allocation_kbps, 1);
+    assert_eq!(q.max_slots(0), 100);
+}
+
 #[test]
 fn the_first_gets_a_slot_the_others_wait_their_turn() {
     let mut q = two_slots();

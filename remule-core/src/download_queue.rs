@@ -712,6 +712,7 @@ impl DownloadQueue {
         self.config.max_sources_per_file = t.max_sources_per_file;
         self.config.max_connections = t.max_connections;
         self.config.reask = t.reask;
+        self.config.filter_lan = t.filter_lan;
     }
 
     /// Our nick, in the hellos from now on.

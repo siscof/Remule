@@ -597,6 +597,8 @@ async fn changed_tuning_reaches_the_client() {
     );
     expect.reask = std::time::Duration::from_secs(15 * 60);
     change(TWEAKS, EC_TAG_CORETW_SOURCE_REASK_MS, 60000, expect);
+    expect.filter_lan = false;
+    change(EC_TAG_PREFS_SECURITY, EC_TAG_IPFILTER_FILTER_LAN, 0, expect);
     for (req, expect) in changes {
         ec::answer(&req, &s, false, &tx, &mut cv).await;
         match rx.try_recv() {

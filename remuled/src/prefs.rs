@@ -1553,6 +1553,7 @@ impl PrefStore {
                 .clamp(1, u32::MAX.into()) as u32,
             max_sources_per_file: usize::from(self.int(EC_TAG_CONN_MAX_FILE_SOURCES) as u16),
             max_connections: usize::from(self.int(EC_TAG_CONN_MAX_CONN) as u16),
+            filter_lan: self.int(EC_TAG_IPFILTER_FILTER_LAN) != 0,
             reask: std::time::Duration::from_secs(
                 60 * (self.int(EC_TAG_CORETW_SOURCE_REASK_MS) / 60000).clamp(15, 60),
             ),

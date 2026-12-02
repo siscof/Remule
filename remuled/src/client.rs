@@ -1797,6 +1797,10 @@ pub async fn run(
                         c.max_sources_per_file = t.max_sources_per_file;
                         c.max_connections = t.max_connections;
                         c.reask = t.reask;
+                        c.allow_lan = !t.filter_lan;
+                        if let Some(k) = &kad_node {
+                            k.handle.set_filter_lan(t.filter_lan).await;
+                        }
                         let _ = cmd.send(Command::SetTuning(t));
                     }
                     Some(Control::Nick(nick)) => {

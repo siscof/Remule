@@ -183,6 +183,8 @@ pub struct Tuning {
     pub max_connections: usize,
     /// `SourceReaskMinutes`: before asking a source again.
     pub reask: Duration,
+    /// `FilterLanIPs`: LAN and loopback addresses are not taken as sources.
+    pub filter_lan: bool,
 }
 
 impl Default for Tuning {
@@ -193,6 +195,7 @@ impl Default for Tuning {
             max_sources_per_file: 300,
             max_connections: 500,
             reask: Duration::from_secs(15 * 60),
+            filter_lan: true,
         }
     }
 }

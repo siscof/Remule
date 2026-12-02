@@ -507,6 +507,18 @@ fn bad_and_duplicate_sources_are_refused() {
     assert!(q
         .add_source(Md4Hash([5; 16]), ep([127, 0, 0, 1], 4662), Origin::Kad, now)
         .is_empty());
+    // `FilterLanIPs` turned off while running: taken from then on.
+    q.set_tuning(&crate::downloader::Tuning {
+        filter_lan: false,
+        ..Default::default()
+    });
+    q.add_source(
+        Md4Hash([5; 16]),
+        ep([192, 168, 1, 2], 4662),
+        Origin::Kad,
+        now,
+    );
+    assert_eq!(q.source_count(&Md4Hash([5; 16])), 1);
 }
 
 /// `MaxSourcesPerFile` and `SourceReaskMinutes` changed while running:

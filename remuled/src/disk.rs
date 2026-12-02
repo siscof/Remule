@@ -52,7 +52,7 @@ pub fn free_space(_: &Path) -> Option<u64> {
 /// download.
 pub fn allocate(path: &Path, size: u64) -> std::io::Result<()> {
     let f = std::fs::OpenOptions::new().write(true).open(path)?;
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         use std::os::unix::io::AsRawFd;
         let len = libc::off_t::try_from(size)

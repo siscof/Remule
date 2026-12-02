@@ -95,29 +95,50 @@ pub fn user_hash(dir: &Path) -> Result<Md4Hash, String> {
 }
 
 /// Every folder at and below `root`, in a stable order. Unreadable ones
-/// are left out.
-fn expand_recursive(root: &Path, out: &mut Vec<PathBuf>) {
+/// are left out. Links to folders are followed when `follow` says
+/// (`FollowSymlinksInShares`), each folder walked once however reached.
+fn expand_recursive(
+    root: &Path,
+    follow: bool,
+    seen: &mut std::collections::HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) {
+    if follow {
+        let real = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        if !seen.insert(real) {
+            return;
+        }
+    }
     out.push(root.to_path_buf());
     let Ok(rd) = std::fs::read_dir(root) else {
         return;
     };
     let mut subs: Vec<PathBuf> = rd
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| {
+            if follow {
+                std::fs::metadata(e.path()).is_ok_and(|m| m.is_dir())
+            } else {
+                // Not followed: a link is not a folder here.
+                e.file_type().is_ok_and(|t| t.is_dir())
+            }
+        })
         .map(|e| e.path())
         .collect();
     subs.sort();
     for s in subs {
-        expand_recursive(&s, out);
+        expand_recursive(&s, follow, seen, out);
     }
 }
 
-/// The shared folders of a config directory, recursive ones expanded.
-pub fn shared_dirs(dir: &Path) -> Vec<PathBuf> {
+/// The shared folders of a config directory, recursive ones expanded
+/// (links to folders followed when `follow` says).
+pub fn shared_dirs(dir: &Path, follow: bool) -> Vec<PathBuf> {
     let d = shared_dir_intents(dir);
     let mut out: Vec<PathBuf> = d.explicit.iter().map(PathBuf::from).collect();
+    let mut seen = std::collections::HashSet::new();
     for r in &d.recursive {
-        expand_recursive(Path::new(r), &mut out);
+        expand_recursive(Path::new(r), follow, &mut seen, &mut out);
     }
     let mut seen = std::collections::HashSet::new();
     out.retain(|p| seen.insert(p.clone()));
@@ -301,6 +322,11 @@ pub fn ip_filter(
         flag("/ExternalConnect/IpFilterClients"),
         flag("/ExternalConnect/IpFilterServers"),
     ))
+}
+
+/// `FollowSymlinksInShares`, on unless set off.
+fn follow_symlinks(conf: &ConfFile) -> bool {
+    conf_int(conf, "/eMule/FollowSymlinksInShares").is_none_or(|v| v != 0)
 }
 
 /// `GetMinFreeDiskSpace`: the megabytes to keep free, in bytes, when
@@ -494,7 +520,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         queue_size: usize::from(conf_int(&conf, "/eMule/QueueSizePref").map_or(50, |n| n as u8))
             * 100,
         upload: true,
-        share: shared_dirs(dir),
+        share: shared_dirs(dir, follow_symlinks(&conf)),
         new_auto_down: conf_int(&conf, "/eMule/DAPPref").is_none_or(|v| v != 0),
         alloc_full: conf_int(&conf, "/eMule/AllocateFullFile").is_some_and(|v| v != 0),
         online_sig: conf_int(&conf, "/eMule/OnlineSignature").is_some_and(|v| v != 0),
@@ -520,6 +546,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
             60 * conf_int(&conf, "/eMule/ServerKeepAliveTimeout").map_or(0, |m| m.max(0) as u64),
         ),
         share_hidden: conf_int(&conf, "/eMule/ShareHiddenFiles").is_some_and(|v| v != 0),
+        follow_symlinks: follow_symlinks(&conf),
         ipfilter_auto_update: ipfilter_auto_update(&conf),
         new_auto_up: conf_int(&conf, "/eMule/UAPPref").is_none_or(|v| v != 0),
         // Not assumed: a HighID login or Kad's firewall check tell as it runs.

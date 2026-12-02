@@ -26,6 +26,7 @@ fn opts(dir: &TempDir) -> ScanOptions {
         dirs: vec![dir.incoming()],
         reserved: vec![dir.temp()],
         hidden: false,
+        no_follow_symlinks: false,
     }
 }
 

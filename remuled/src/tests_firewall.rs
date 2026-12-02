@@ -283,6 +283,7 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         upload: true,
         share: Vec::new(),
         share_hidden: false,
+        follow_symlinks: true,
         ipfilter_auto_update: None,
         server_keepalive: Duration::ZERO,
         kad_reask: Duration::from_secs(30 * 60),

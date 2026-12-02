@@ -49,6 +49,9 @@ pub struct ScanOptions {
     pub reserved: Vec<PathBuf>,
     /// Share files whose names start with a dot (`ShareHiddenFiles`).
     pub hidden: bool,
+    /// `FollowSymlinksInShares` off (`wxDIR_NO_FOLLOW`): links in the
+    /// shared folders are left out.
+    pub no_follow_symlinks: bool,
 }
 
 /// What a scan found.
@@ -227,6 +230,11 @@ impl SharedFiles {
                     continue;
                 };
                 if !opts.hidden && name.starts_with('.') {
+                    continue;
+                }
+                if opts.no_follow_symlinks
+                    && fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
+                {
                     continue;
                 }
                 // Follows links, as a stat does; a broken link fails here.

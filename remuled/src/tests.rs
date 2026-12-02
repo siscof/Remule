@@ -304,6 +304,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         upload: false,
         share: Vec::new(),
         share_hidden: false,
+        follow_symlinks: true,
         ipfilter_auto_update: None,
         server_keepalive: Duration::ZERO,
         kad_reask: Duration::from_secs(30 * 60),
@@ -773,6 +774,62 @@ OSDirectory={}
     assert_eq!(emule.lines().collect::<Vec<_>>(), ["0", "0.0|0.0|0"]);
     let amule_sig = std::fs::read_to_string(sig.join("amulesig.dat")).unwrap();
     assert_eq!(amule_sig.lines().nth(10), Some("signer"));
+}
+
+/// `FollowSymlinksInShares`: on, a link below a recursive root is walked
+/// as a folder (a loop walked once) and a linked file is shared; off
+/// (`wxDIR_NO_FOLLOW`), links are left out.
+#[cfg(unix)]
+#[test]
+fn links_in_the_shares_are_followed_only_when_asked() {
+    use remule_core::shared::{ScanOptions, SharedFiles};
+    use std::os::unix::fs::symlink;
+    let d = TempDir::new("follow-links");
+    let config = d.0.join("config");
+    let root = d.0.join("root");
+    let elsewhere = d.0.join("elsewhere");
+    for p in [&config, &root, &elsewhere] {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    symlink(&elsewhere, root.join("linked")).unwrap();
+    // A loop back to the root.
+    symlink(&root, root.join("sub").join("up")).unwrap();
+    std::fs::write(
+        config.join("shareddir-recursive.dat"),
+        format!(
+            "{}
+",
+            root.display()
+        ),
+    )
+    .unwrap();
+    let followed = config::shared_dirs(&config, true);
+    assert_eq!(
+        followed,
+        [root.clone(), root.join("linked"), root.join("sub")]
+    );
+    let not = config::shared_dirs(&config, false);
+    assert_eq!(not, [root.clone(), root.join("sub")]);
+    assert!(config::load(&config).unwrap().client.follow_symlinks);
+
+    // A linked file.
+    std::fs::write(elsewhere.join("real.bin"), b"data").unwrap();
+    symlink(elsewhere.join("real.bin"), root.join("link.bin")).unwrap();
+    let scan = |no_follow_symlinks| {
+        let mut s = SharedFiles::load(&d.0).unwrap();
+        s.scan(
+            &ScanOptions {
+                dirs: vec![root.clone()],
+                no_follow_symlinks,
+                ..Default::default()
+            },
+            1,
+        )
+        .to_hash
+    };
+    assert_eq!(scan(false), [root.join("link.bin")]);
+    assert!(scan(true).is_empty());
 }
 
 /// `CheckDiskspace` and `MinFreeDiskSpace` (megabytes) as

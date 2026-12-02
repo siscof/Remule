@@ -165,6 +165,9 @@ pub struct ClientConfig {
     pub server_keepalive: Duration,
     /// `ShareHiddenFiles`: share files whose names start with a dot.
     pub share_hidden: bool,
+    /// `FollowSymlinksInShares`: links in the shared folders are followed,
+    /// to files and, below recursive roots, to folders.
+    pub follow_symlinks: bool,
     /// `IPFilterAutoLoad` with `IPFilterURL`: the IP filter is updated
     /// from this URL once loaded at start.
     pub ipfilter_auto_update: Option<String>,
@@ -839,6 +842,7 @@ fn share_files(c: &ClientConfig) -> Result<Arc<Mutex<SharedFiles>>, String> {
             dirs,
             reserved: vec![c.temp.clone(), c.config.clone()],
             hidden: c.share_hidden,
+            no_follow_symlinks: !c.follow_symlinks,
         },
         unix_now(),
     );
@@ -1190,6 +1194,7 @@ pub async fn run(
                 .unwrap_or_default(),
         ),
         hidden: c.share_hidden,
+        follow_symlinks: c.follow_symlinks,
     };
 
     let start = Instant::now();

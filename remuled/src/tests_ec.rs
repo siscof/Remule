@@ -373,6 +373,7 @@ async fn ask(req: Packet, s: &Status, shutting_down: bool) -> (Packet, bool, Vec
                 Control::CategoryDirs(d) => seen.push(format!("category dirs {d:?}")),
                 Control::Switches(s) => seen.push(format!("switches {s:?}")),
                 Control::Tuning(t) => seen.push(format!("tuning {t:?}")),
+                Control::IpFilterSettings(f) => seen.push(format!("ipfilter settings {f:?}")),
                 Control::Limits { up_kbps, down_kbps } => {
                     seen.push(format!("limits {up_kbps}/{down_kbps}"))
                 }

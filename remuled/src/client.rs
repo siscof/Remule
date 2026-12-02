@@ -1604,9 +1604,12 @@ pub async fn run(
                     k.handle.firewalled_ack(to).await;
                 }
             }
-            // `FilterServers` after the IP filter changed.
+            // `FilterQueues` and `FilterServers` after the IP filter changed.
             Some(()) = filter_done_rx.recv() => {
                 if let Some(f) = c.ip_filter.clone() {
+                    if f.filters_clients() {
+                        let _ = cmd.send(Command::FilterClients);
+                    }
                     let t = start.elapsed();
                     for e in crate::ec_servers::filter_servers(&mut server_list, &mut connector, &f, Instant::now()) {
                         match e {
@@ -1921,6 +1924,18 @@ pub async fn run(
                     }
                     Some(Control::ReverifyDays(days)) => {
                         let _ = cmd.send(Command::SetReverifyDays(days));
+                    }
+                    Some(Control::IpFilterSettings(s)) => {
+                        if let Some(f) = &c.ip_filter {
+                            // `SetFilteringClients`: turned on, the peers
+                            // it blocks are dropped (`FilterQueues`).
+                            if s.clients != f.filters_clients() {
+                                f.set_clients(s.clients);
+                                if s.clients {
+                                    let _ = cmd.send(Command::FilterClients);
+                                }
+                            }
+                        }
                     }
                     Some(Control::IpFilterReload) => {
                         if let Some(f) = c.ip_filter.clone() {

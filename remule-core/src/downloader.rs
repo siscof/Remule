@@ -45,6 +45,9 @@ use ed2k_types::ed2k::client_udp::Opcode as UdpOpcode;
 /// What the application can tell a running downloader.
 #[derive(Debug)]
 pub enum Command {
+    /// `CClientList::FilterQueues`: every peer the IP filter now blocks is
+    /// hung up on and forgotten, sources and the upload queue's alike.
+    FilterClients,
     AddFile(Box<PartFile>),
     AddSources {
         file: Md4Hash,
@@ -714,6 +717,28 @@ pub async fn run_with(
                             up.queue_mut().set_max_upload(up_kbps);
                         }
                         Vec::new()
+                    }
+                    Some(Command::FilterClients) => {
+                        let mut out = Vec::new();
+                        queue.filter_clients(now, &mut out);
+                        if let Some(up) = uploader.as_mut() {
+                            let waiting: Vec<Md4Hash> = up
+                                .queue()
+                                .waiting(now)
+                                .into_iter()
+                                .filter(|w| matches!(w.ip, std::net::IpAddr::V4(ip) if queue.blocks(ip)))
+                                .map(|w| w.user_hash)
+                                .collect();
+                            for h in waiting {
+                                up.queue_mut().remove(&h);
+                            }
+                        }
+                        for (conn, a) in &peer_addrs {
+                            if matches!(a, SocketAddr::V4(v4) if queue.blocks(*v4.ip())) {
+                                out.push(Action::Close { conn: *conn });
+                            }
+                        }
+                        out
                     }
                     Some(Command::SetTuning(t)) => {
                         queue.set_tuning(&t);

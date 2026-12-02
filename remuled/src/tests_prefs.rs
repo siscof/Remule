@@ -734,3 +734,67 @@ fn kad_source_searches_at_once_are_kept_in_range() {
         assert_eq!(s.switches().kad_max_searches, kept as usize);
     }
 }
+
+#[tokio::test]
+async fn changed_ip_filter_settings_reach_the_client() {
+    use crate::ec::{self, Control};
+    let d = TempDir::new("ipfilter-live");
+    let prefs = std::sync::Mutex::new(store(&d.0, ""));
+    let history = std::sync::Mutex::new(crate::graphs::History::new());
+    let mut cv = ec::ConnView {
+        log: crate::applog::global().cursor(),
+        partial: false,
+        search: Default::default(),
+        update: Default::default(),
+        prefs: &prefs,
+        history: &history,
+        version: "remuled test",
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let s = ec::Status::default();
+    let security = |tags: Vec<Tag>| {
+        let mut page = Tag::empty(EC_TAG_PREFS_SECURITY);
+        for t in tags {
+            page = page.with(t);
+        }
+        Packet::new(EC_OP_SET_PREFERENCES).with(page)
+    };
+    let mut expect = crate::prefs::FilterSettings { clients: true };
+    assert_eq!(prefs.lock().unwrap().ip_filter_settings(), expect);
+    // `IpFilterClients` off, then on again.
+    expect.clients = false;
+    ec::answer(
+        &security(vec![Tag::int(EC_TAG_IPFILTER_CLIENTS, 0)]),
+        &s,
+        false,
+        &tx,
+        &mut cv,
+    )
+    .await;
+    match rx.try_recv() {
+        Ok(Control::IpFilterSettings(f)) => assert_eq!(f, expect),
+        other => panic!("{other:?}"),
+    }
+    ec::answer(
+        &security(vec![Tag::int(EC_TAG_IPFILTER_CLIENTS, 0)]),
+        &s,
+        false,
+        &tx,
+        &mut cv,
+    )
+    .await;
+    assert!(rx.try_recv().is_err(), "unchanged");
+    expect.clients = true;
+    ec::answer(
+        &security(vec![Tag::int(EC_TAG_IPFILTER_CLIENTS, 1)]),
+        &s,
+        false,
+        &tx,
+        &mut cv,
+    )
+    .await;
+    match rx.try_recv() {
+        Ok(Control::IpFilterSettings(f)) => assert_eq!(f, expect),
+        other => panic!("{other:?}"),
+    }
+}

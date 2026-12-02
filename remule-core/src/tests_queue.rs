@@ -2022,3 +2022,39 @@ fn downloads_buffer_as_much_as_the_preferences_say() {
     });
     assert_eq!(q.file(&h.ed2k).unwrap().buffer_limit(), 5 * 15000);
 }
+
+#[test]
+fn filtering_peers_again_drops_the_sources_now_blocked() {
+    use crate::ip_filter::AddressFilter;
+    use ed2k_formats::ipfilter::{IpFilter, IpFilterFile};
+
+    let dir = TempDir::new("q-filter-queues");
+    let now = Instant::now();
+    let ep = |a: [u8; 4]| Endpoint::new(SocketAddrV4::new(Ipv4Addr::from(a), 4662));
+    let list = IpFilterFile::parse(b"1.2.3.0 - 1.2.3.255 , 100 , blocked\n");
+    let filter = Arc::new(AddressFilter::new(
+        IpFilter::build(&[&list]),
+        127,
+        false,
+        true,
+    ));
+    let mut c = config(&dir);
+    c.ip_filter = Some(filter.clone());
+    let mut q = DownloadQueue::new(c);
+    let file = Md4Hash([5; 16]);
+    q.add_file(PartFile::create(&dir.temp(), "x", file, 100).unwrap());
+    // Taken while peers were not filtered.
+    q.add_source(file, ep([1, 2, 3, 4]), Origin::Server, now);
+    q.add_source(file, ep([5, 6, 7, 8]), Origin::Server, now);
+    assert_eq!(q.source_count(&file), 2);
+    // `IpFilterClients` on: `FilterQueues` drops the blocked one.
+    filter.set_clients(true);
+    let mut out = Vec::new();
+    q.filter_clients(now, &mut out);
+    assert_eq!(q.source_count(&file), 1);
+    assert!(out.iter().any(|a| matches!(
+        a,
+        Action::Report(Report::SourceDropped { addr, why, .. })
+            if *addr.ip() == Ipv4Addr::new(1, 2, 3, 4) && why == "Filtered by IPFilter"
+    )));
+}

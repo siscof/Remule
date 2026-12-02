@@ -1557,6 +1557,23 @@ impl DownloadQueue {
         true
     }
 
+    /// `CClientList::FilterQueues`, as far as the downloads go: the
+    /// sources the IP filter now blocks are dropped and hung up on.
+    pub fn filter_clients(&mut self, now: Instant, out: &mut Vec<Action>) {
+        let blocked: Vec<u64> = self
+            .sources
+            .iter()
+            .filter(|(_, s)| self.blocks(*s.endpoint.addr.ip()))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in blocked {
+            if let Some(conn) = self.sources.get(&id).and_then(|s| s.conn) {
+                out.push(Action::Close { conn });
+            }
+            self.drop_source(id, "Filtered by IPFilter", now, out);
+        }
+    }
+
     fn drop_source(&mut self, id: u64, why: &str, now: Instant, out: &mut Vec<Action>) {
         let Some(s) = self.sources.remove(&id) else {
             return;

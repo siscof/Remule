@@ -795,6 +795,8 @@ pub enum Control {
     CategoryRemoved(u32, oneshot::Sender<()>),
     /// `NotifyAlways_IPFilter_Reload`: the IP filter read again.
     IpFilterReload,
+    /// How the IP filter is applied changed (`SetFilteringClients`).
+    IpFilterSettings(crate::prefs::FilterSettings),
     /// `CIPFilter::Update`: `ipfilter.dat` fetched from this URL, then
     /// the filter read again.
     IpFilterUpdate(String),
@@ -1523,7 +1525,9 @@ pub async fn answer(
             let incoming_before = prefs.incoming();
             let switches_before = prefs.switches();
             let tuning_before = prefs.tuning();
+            let filter_before = prefs.ip_filter_settings();
             let reply = prefs.apply(req);
+            let filter = prefs.ip_filter_settings();
             let tuning = prefs.tuning();
             let nick = prefs.nick();
             let incoming = prefs.incoming();
@@ -1545,6 +1549,9 @@ pub async fn answer(
             }
             if tuning != tuning_before {
                 let _ = control.send(Control::Tuning(tuning));
+            }
+            if filter != filter_before {
+                let _ = control.send(Control::IpFilterSettings(filter));
             }
             if (up, down) != before {
                 let _ = control.send(Control::Limits {

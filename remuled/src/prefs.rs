@@ -1232,6 +1232,13 @@ fn lines(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// How the IP filter is applied ([`PrefStore::ip_filter_settings`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilterSettings {
+    /// `IpFilterClients`: peers are filtered.
+    pub clients: bool,
+}
+
 /// The switches that apply while running ([`PrefStore::switches`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Switches {
@@ -1564,6 +1571,12 @@ impl PrefStore {
 
     /// The switches aMule reads each time it needs them, so a change
     /// applies at once.
+    pub fn ip_filter_settings(&self) -> FilterSettings {
+        FilterSettings {
+            clients: self.int(EC_TAG_IPFILTER_CLIENTS) != 0,
+        }
+    }
+
     pub fn switches(&self) -> Switches {
         Switches {
             new_files_paused: self.int(EC_TAG_FILES_NEW_PAUSED) != 0,

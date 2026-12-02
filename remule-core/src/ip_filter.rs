@@ -71,6 +71,19 @@ impl AddressFilter {
         *self.inner.write().unwrap_or_else(|e| e.into_inner()) = new;
     }
 
+    /// `SetFilteringClients`: whether peers are filtered.
+    pub fn set_clients(&self, on: bool) {
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clients = on;
+    }
+
+    /// Whether peers are filtered (`IpFilterClients`).
+    pub fn filters_clients(&self) -> bool {
+        self.read().clients
+    }
+
     /// `IsFiltered(ip, false)`: a peer, as a source or connecting to us.
     pub fn blocks_client(&self, ip: Ipv4Addr) -> bool {
         let f = self.read();

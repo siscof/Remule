@@ -1614,6 +1614,7 @@ impl PrefStore {
                 .clamp(1, u32::MAX.into()) as u32,
             max_sources_per_file: usize::from(self.int(EC_TAG_CONN_MAX_FILE_SOURCES) as u16),
             max_connections: usize::from(self.int(EC_TAG_CONN_MAX_CONN) as u16),
+            max_conn_per_five: usize::from(self.int(EC_TAG_CORETW_MAX_CONN_PER_FIVE) as u16),
             start_next_file: self.int(EC_TAG_FILES_START_NEXT_PAUSED) != 0,
             start_next_same_cat: self.int(EC_TAG_FILES_RESUME_SAME_CAT) != 0,
             start_next_alpha: self.int(EC_TAG_FILES_START_NEXT_ALPHA) != 0,

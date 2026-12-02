@@ -2058,3 +2058,31 @@ fn filtering_peers_again_drops_the_sources_now_blocked() {
             if *addr.ip() == Ipv4Addr::new(1, 2, 3, 4) && why == "Filtered by IPFilter"
     )));
 }
+
+#[test]
+fn connections_opened_in_five_seconds_are_bounded() {
+    let (dir, _d, h, _) = setup("q-per-five");
+    let mut c = config(&dir);
+    c.max_new_per_tick = 100;
+    let mut q = DownloadQueue::new(c);
+    q.add_file(PartFile::create(&dir.temp(), "y", h.ed2k, SIZE).unwrap());
+    q.set_tuning(&crate::downloader::Tuning {
+        max_conn_per_five: 3,
+        ..tuning()
+    });
+    let now = Instant::now();
+    for i in 1..=20u8 {
+        let ep = Endpoint::new(SocketAddrV4::new(Ipv4Addr::new(20, 0, 0, i), 4662));
+        q.add_source(h.ed2k, ep, Origin::Kad, now);
+    }
+    let connects = |a: &[Action]| {
+        a.iter()
+            .filter(|a| matches!(a, Action::Connect { .. }))
+            .count()
+    };
+    // `TooManySockets` once more than 3 were opened: 4 in all.
+    assert_eq!(connects(&q.tick(now)), 4);
+    assert_eq!(connects(&q.tick(now + Duration::from_secs(2))), 0);
+    // Five seconds on, the count starts again.
+    assert_eq!(connects(&q.tick(now + Duration::from_secs(5))), 4);
+}

@@ -181,6 +181,9 @@ pub struct QueueConfig {
     pub max_connections: usize,
     /// New connections per tick (aMule: `MAXCONPER5SEC` in five seconds).
     pub max_new_per_tick: usize,
+    /// `MaxConnectionsPerFiveSeconds`: connections opened in each five
+    /// seconds, past which no more are until the next.
+    pub max_conn_per_five: usize,
     /// Sources kept per file (`GetMaxSourcePerFile`).
     pub max_sources_per_file: usize,
     /// `StartNextFile`: a download completed, or cancelled while not
@@ -233,6 +236,7 @@ impl QueueConfig {
             category_dirs: Vec::new(),
             max_connections: 50,
             max_new_per_tick: 10,
+            max_conn_per_five: 50,
             max_sources_per_file: 300,
             start_next_file: false,
             start_next_same_cat: false,
@@ -627,6 +631,10 @@ pub struct DownloadQueue {
     dead: HashMap<(Md4Hash, SocketAddrV4), Instant>,
     next_id: u64,
     last_flush: Option<Instant>,
+    /// Connections opened since `interval_start` (`m_OpenSocketsInterval`,
+    /// cleared every five seconds by `CListenSocket::Process`).
+    opened_in_interval: usize,
+    interval_start: Option<Instant>,
     /// Where the downloads' active time was last counted up to
     /// (`SetActive`); `None` while not connected.
     active_since: Option<Instant>,
@@ -661,6 +669,8 @@ impl DownloadQueue {
             dead: HashMap::new(),
             next_id: 1,
             last_flush: None,
+            opened_in_interval: 0,
+            interval_start: None,
             active_since: None,
             rng: seed,
             received: 0,
@@ -748,6 +758,7 @@ impl DownloadQueue {
     pub fn set_tuning(&mut self, t: &crate::downloader::Tuning) {
         self.config.max_sources_per_file = t.max_sources_per_file;
         self.config.max_connections = t.max_connections;
+        self.config.max_conn_per_five = t.max_conn_per_five;
         self.config.reask = t.reask;
         self.config.start_next_file = t.start_next_file;
         self.config.start_next_same_cat = t.start_next_same_cat;
@@ -1765,6 +1776,13 @@ impl DownloadQueue {
         self.udp_reasks(now, &mut out);
 
         self.a4af_auto_swaps(now);
+        if self
+            .interval_start
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(5))
+        {
+            self.interval_start = Some(now);
+            self.opened_in_interval = 0;
+        }
         // Connect to the sources that are due, the longest waiting first.
         let room = self.config.max_connections.saturating_sub(self.conns.len());
         // Equally due, a peer's source of the file it is to be asked for
@@ -1805,6 +1823,11 @@ impl DownloadQueue {
             let addr = self.sources[&id].endpoint.addr;
             if busy.contains(&addr) {
                 continue;
+            }
+            // `TooManySockets`: more opened in these five seconds than
+            // `MaxConnectionsPerFiveSeconds` allows.
+            if self.opened_in_interval > self.config.max_conn_per_five {
+                break;
             }
             // Banned since it was taken (`TryToConnect`): the source goes.
             if self.config.bans.is_banned(*addr.ip(), now) {
@@ -1896,6 +1919,7 @@ impl DownloadQueue {
                 addr: SocketAddr::V4(ep.addr),
                 obfuscate_for,
             });
+            self.opened_in_interval += 1;
         }
         out
     }

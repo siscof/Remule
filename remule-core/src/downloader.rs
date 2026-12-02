@@ -190,6 +190,8 @@ pub struct Tuning {
     pub max_sources_per_file: usize,
     /// `MaxConnections`: connections at once.
     pub max_connections: usize,
+    /// `MaxConnectionsPerFiveSeconds`: connections opened in five seconds.
+    pub max_conn_per_five: usize,
     /// `StartNextFile`: a completed or cancelled download resumes a paused
     /// one.
     pub start_next_file: bool,
@@ -218,6 +220,7 @@ impl Default for Tuning {
             queue_size: 5000,
             max_sources_per_file: 300,
             max_connections: 500,
+            max_conn_per_five: 50,
             start_next_file: false,
             start_next_same_cat: false,
             start_next_alpha: false,

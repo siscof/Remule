@@ -644,6 +644,8 @@ async fn changed_tuning_reaches_the_client() {
     change(TWEAKS, EC_TAG_CORETW_FILEBUFFER, 3 * 15000, expect);
     expect.aich_trust_every_hash = true;
     change(FILES, EC_TAG_FILES_AICH_TRUST, 1, expect);
+    expect.max_conn_per_five = 20;
+    change(TWEAKS, EC_TAG_CORETW_MAX_CONN_PER_FIVE, 20, expect);
     // `SetSourceReaskTime`: whole minutes, 15 to 60.
     expect.reask = std::time::Duration::from_secs(20 * 60);
     change(

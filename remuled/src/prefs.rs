@@ -1523,6 +1523,11 @@ impl PrefStore {
         }
     }
 
+    /// `/eMule/IncomingDir`, as configured (empty: the default).
+    pub fn incoming(&self) -> String {
+        self.text(EC_TAG_DIRECTORIES_INCOMING)
+    }
+
     pub fn nick(&self) -> String {
         self.text(EC_TAG_USER_NICK)
     }

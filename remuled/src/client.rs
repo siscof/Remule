@@ -1064,7 +1064,7 @@ pub async fn run(
     let mut client_ids = crate::ec_clients::ClientIds::default();
     // What the statistics tree shows that is not kept elsewhere.
     let mut tree_track = crate::ec_stats::TreeTrack::default();
-    let reload_dirs = crate::ec_shared::ReloadDirs {
+    let mut reload_dirs = crate::ec_shared::ReloadDirs {
         dirs: c.share.iter().chain([&c.incoming]).cloned().collect(),
         reserved: vec![c.temp.clone(), c.config.clone()],
         incoming: Some((c.config.clone(), c.incoming.clone())),
@@ -1803,6 +1803,22 @@ pub async fn run(
                             k.handle.set_filter_lan(t.filter_lan).await;
                         }
                         let _ = cmd.send(Command::SetTuning(t));
+                    }
+                    // `GetIncomingDir` is read at each completion and each
+                    // reload of the shared files.
+                    Some(Control::Incoming(dir)) => {
+                        if let Err(e) = std::fs::create_dir_all(&dir) {
+                            warn!("{}: {e}", dir.display());
+                        }
+                        info!("[{:>5}s] incoming folder now {}", start.elapsed().as_secs(), dir.display());
+                        if let Some(d) = reload_dirs.dirs.iter_mut().find(|d| **d == c.incoming) {
+                            *d = dir.clone();
+                        }
+                        if let Some((_, i)) = reload_dirs.incoming.as_mut() {
+                            *i = dir.clone();
+                        }
+                        c.incoming = dir.clone();
+                        let _ = cmd.send(Command::SetIncoming(dir));
                     }
                     Some(Control::Nick(nick)) => {
                         c.nick = nick.clone();

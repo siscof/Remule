@@ -88,6 +88,9 @@ pub enum Command {
     SetReverifyDays(u32),
     /// Settings changed while running ([`Tuning`]): they apply now.
     SetTuning(Tuning),
+    /// `/eMule/IncomingDir` changed: the downloads completed from now on
+    /// go there.
+    SetIncoming(std::path::PathBuf),
     /// Pause, stop, resume or cancel a download; the reply is false when
     /// it is not in the queue (or could not be deleted).
     File {
@@ -681,6 +684,10 @@ pub async fn run_with(
                         if let Some(up) = uploader.as_mut() {
                             up.queue_mut().set_tuning(&t);
                         }
+                        Vec::new()
+                    }
+                    Some(Command::SetIncoming(dir)) => {
+                        queue.set_incoming(dir);
                         Vec::new()
                     }
                     Some(Command::SetReverifyDays(days)) => {

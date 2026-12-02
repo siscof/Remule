@@ -715,6 +715,12 @@ impl DownloadQueue {
         self.config.filter_lan = t.filter_lan;
     }
 
+    /// Where the downloads completed from now on go (`GetIncomingDir`,
+    /// read at each completion).
+    pub fn set_incoming(&mut self, dir: PathBuf) {
+        self.config.incoming = dir;
+    }
+
     /// Our nick, in the hellos from now on.
     pub fn set_nick(&mut self, nick: &str) {
         self.config.ours.name = Some(nick.to_string());

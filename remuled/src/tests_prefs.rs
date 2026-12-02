@@ -646,3 +646,47 @@ async fn changed_tuning_reaches_the_client() {
         assert!(rx.try_recv().is_err());
     }
 }
+
+/// A new incoming folder inside the allowed roots reaches the client at
+/// once (`Control::Incoming`), as its canonical path; a refused one does
+/// not.
+#[tokio::test]
+async fn a_changed_incoming_folder_reaches_the_client() {
+    use crate::ec::{self, Control};
+    let d = TempDir::new("incoming-live");
+    let inside = d.0.join("root").join("done");
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::write(
+        d.0.join("allowed-remote-dirs.dat"),
+        format!("{}\n", d.0.join("root").display()),
+    )
+    .unwrap();
+    let prefs = std::sync::Mutex::new(store(&d.0, ""));
+    let history = std::sync::Mutex::new(crate::graphs::History::new());
+    let mut cv = ec::ConnView {
+        log: crate::applog::global().cursor(),
+        partial: false,
+        search: Default::default(),
+        update: Default::default(),
+        prefs: &prefs,
+        history: &history,
+        version: "remuled test",
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let s = ec::Status::default();
+    let set = |dir: &str| {
+        Packet::new(EC_OP_SET_PREFERENCES).with(
+            Tag::empty(EC_TAG_PREFS_DIRECTORIES)
+                .with(Tag::string(EC_TAG_DIRECTORIES_INCOMING, dir)),
+        )
+    };
+    ec::answer(&set("/outside"), &s, false, &tx, &mut cv).await;
+    assert!(rx.try_recv().is_err(), "refused: nothing to apply");
+    ec::answer(&set(&inside.display().to_string()), &s, false, &tx, &mut cv).await;
+    match rx.try_recv() {
+        Ok(Control::Incoming(dir)) => assert_eq!(dir, crate::prefs::canonical(&inside)),
+        other => panic!("{other:?}"),
+    }
+    ec::answer(&set(&inside.display().to_string()), &s, false, &tx, &mut cv).await;
+    assert!(rx.try_recv().is_err());
+}

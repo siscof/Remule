@@ -333,6 +333,28 @@ fn a_file_downloads_from_one_seeder() {
     assert_eq!(w.q.stats().connections, 0);
 }
 
+/// The incoming folder changed while running: a download completed after
+/// that goes to the new one (`GetIncomingDir` read at completion).
+#[test]
+fn a_download_completes_into_a_changed_incoming_folder() {
+    let (dir, d, h, mut q) = setup("q-new-incoming");
+    let moved = dir.incoming().join("moved");
+    std::fs::create_dir_all(&moved).unwrap();
+    q.set_incoming(moved.clone());
+    let mut w = World::new(q);
+    let s = seeder_at(1, &d, &h, PartStatus::Complete);
+    let ep = s.endpoint();
+    w.add_seeder(s);
+    w.add_source(h.ed2k, ep);
+    w.tick_until(10, World::completed);
+    let path = moved.join("test file.bin");
+    assert!(w.reports.contains(&Report::Completed {
+        file: h.ed2k,
+        path: path.clone()
+    }));
+    assert_eq!(std::fs::read(path).unwrap(), *d);
+}
+
 /// `CSharedFileList::RenameFile` for a download: the name is saved in its
 /// met at once and the file completes under it; a finished one is left
 /// alone, an unknown one is not found.

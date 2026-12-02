@@ -742,6 +742,9 @@ pub enum Control {
     Nick(String),
     /// Switches aMule reads when it needs them changed: they apply now.
     Switches(crate::prefs::Switches),
+    /// `/eMule/IncomingDir` changed: the downloads completed from now on
+    /// go there, and the shared files' reloads walk it.
+    Incoming(std::path::PathBuf),
     /// The queues' settings changed: they apply now.
     Tuning(remule_core::downloader::Tuning),
     /// `CDownloadQueue::AddLink`, one link: true when it was taken.
@@ -1514,17 +1517,22 @@ pub async fn answer(
             let before = prefs.limits();
             let days_before = prefs.reverify_days();
             let nick_before = prefs.nick();
+            let incoming_before = prefs.incoming();
             let switches_before = prefs.switches();
             let tuning_before = prefs.tuning();
             let reply = prefs.apply(req);
             let tuning = prefs.tuning();
             let nick = prefs.nick();
+            let incoming = prefs.incoming();
             let switches = prefs.switches();
             let (up, down) = prefs.limits();
             let days = prefs.reverify_days();
             drop(prefs);
             if days != days_before {
                 let _ = control.send(Control::ReverifyDays(days));
+            }
+            if incoming != incoming_before && !incoming.is_empty() {
+                let _ = control.send(Control::Incoming(incoming.into()));
             }
             if nick != nick_before {
                 let _ = control.send(Control::Nick(nick));

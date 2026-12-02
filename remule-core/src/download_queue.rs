@@ -351,6 +351,14 @@ pub enum Report {
     NextStarted {
         file: Md4Hash,
     },
+    /// `PauseFile(true)`: paused for want of disk space.
+    OutOfDiskSpace {
+        file: Md4Hash,
+    },
+    /// Resumed once there was disk space for it again.
+    DiskSpaceAgain {
+        file: Md4Hash,
+    },
     /// The file failed its final check; the named parts are missing again.
     CompletionFailed {
         file: Md4Hash,
@@ -497,6 +505,9 @@ struct FileEntry {
     last_a4af_check: Option<Instant>,
     /// Its place in the queue (`m_filelist`'s order): earlier, smaller.
     order: u64,
+    /// `m_insufficient`: paused for want of disk space, resumed once
+    /// there is room again.
+    insufficient: bool,
 }
 
 /// One file's progress.
@@ -517,6 +528,8 @@ pub struct FileProgress {
     pub paused: bool,
     /// `IsStopped`.
     pub stopped: bool,
+    /// `GetInsufficient`: paused for want of disk space.
+    pub insufficient: bool,
     pub status: crate::part_file::Status,
     /// Bytes received for it, counting those thrown away (`GetTransferred`).
     pub transferred: u64,
@@ -841,6 +854,7 @@ impl DownloadQueue {
                 done: false,
                 stopped: false,
                 a4af_auto: false,
+                insufficient: false,
                 last_a4af_check: None,
                 order,
             },
@@ -1084,9 +1098,66 @@ impl DownloadQueue {
             return true;
         }
         e.file.set_paused(true);
+        e.insufficient = false;
         let _ = e.file.save();
         self.close_file_conns(*hash, now, out);
         true
+    }
+
+    /// `CDownloadQueue::CheckDiskspace`: with less than `min_free` (at
+    /// least a part) free in the temp folder, every running download is
+    /// paused as insufficient (`PauseFile(true)`); with enough again, those
+    /// are resumed in turn while the space the running ones still need
+    /// leaves room for theirs (`CDiskSpaceResumeBudget`).
+    pub fn check_disk_space(
+        &mut self,
+        free: u64,
+        min_free: u64,
+        now: Instant,
+        out: &mut Vec<Action>,
+    ) {
+        use crate::part_file::Status as S;
+        let min = min_free.max(ed2k_types::ed2k::PARTSIZE);
+        let mut hashes: Vec<(u64, Md4Hash)> =
+            self.files.iter().map(|(h, e)| (e.order, *h)).collect();
+        hashes.sort();
+        let settled = |e: &FileEntry| {
+            e.done || matches!(e.file.status(), S::Error | S::Completing | S::Complete)
+        };
+        let needed = |e: &FileEntry| {
+            let on_disk = std::fs::metadata(e.file.part_path()).map_or(0, |m| m.len());
+            e.file.size().saturating_sub(on_disk)
+        };
+        if free < min {
+            for (_, h) in hashes {
+                let e = &self.files[&h];
+                if settled(e) || e.file.is_paused() {
+                    continue;
+                }
+                self.pause(&h, now, out);
+                self.files.get_mut(&h).unwrap().insufficient = true;
+                out.push(Action::Report(Report::OutOfDiskSpace { file: h }));
+            }
+            return;
+        }
+        let mut budget = free - min;
+        for e in self.files.values() {
+            if !settled(e) && !e.file.is_paused() && !e.insufficient {
+                budget = budget.saturating_sub(needed(e));
+            }
+        }
+        for (_, h) in hashes {
+            let e = &self.files[&h];
+            if settled(e) || !e.insufficient {
+                continue;
+            }
+            let n = needed(e);
+            if n <= budget {
+                budget -= n;
+                self.resume(&h);
+                out.push(Action::Report(Report::DiskSpaceAgain { file: h }));
+            }
+        }
     }
 
     /// `StopFile`: paused, and every source dropped.
@@ -1214,6 +1285,7 @@ impl DownloadQueue {
         }
         e.file.set_paused(false);
         e.stopped = false;
+        e.insufficient = false;
         e.last_sources_asked = None;
         let _ = e.file.save();
         true
@@ -1328,6 +1400,7 @@ impl DownloadQueue {
                     done: e.done,
                     paused: e.file.is_paused(),
                     stopped: e.stopped,
+                    insufficient: e.insufficient,
                     status: e.file.status(),
                     transferred: e.file.transferred(),
                     part_met_name: e

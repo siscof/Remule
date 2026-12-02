@@ -120,6 +120,9 @@ pub struct ClientConfig {
     pub new_auto_down: bool,
     /// `AllocateFullFile`: a new download's space reserved at once.
     pub alloc_full: bool,
+    /// `CheckDiskspace` with `MinFreeDiskSpace`, in bytes: the space kept
+    /// free in the temp folder (0: unchecked, a part kept all the same).
+    pub min_free_space: u64,
     /// `AddServerListFromServer`: ask the server we log into for its
     /// server list, and add the servers it names.
     pub add_servers_from_server: bool,
@@ -289,6 +292,12 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
             format!("{}: COMPLETE -> {}", name(file), path.display())
         }
         Report::NextStarted { file } => format!("{}: resumed, the next download", name(file)),
+        Report::OutOfDiskSpace { file } => {
+            format!("{}: paused, not enough free disk space", name(file))
+        }
+        Report::DiskSpaceAgain { file } => {
+            format!("{}: resumed, there is disk space again", name(file))
+        }
         Report::CompletionFailed { file, corrupt } => {
             format!(
                 "{}: final check failed, parts {corrupt:?} again",
@@ -1186,6 +1195,8 @@ pub async fn run(
     }
     let mut statistics = Statistics::new(before, start);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    // `DISKSPACERECHECKTIME`: the temp folder's free space, once a minute.
+    let mut last_disk_check: Option<Instant> = None;
     let mut next_status = Duration::ZERO;
     let mut next_server_ask = Instant::now();
     let mut kad_connected: Option<Instant> = None;
@@ -1427,8 +1438,12 @@ pub async fn run(
                     done += 1;
                 }
                 // `StartNextFile` resumed it: asked for sources again.
-                if let Report::NextStarted { file } = &r {
+                if let Report::NextStarted { file } | Report::DiskSpaceAgain { file } = &r {
                     paused.remove(file);
+                    download_changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                if let Report::OutOfDiskSpace { file } = &r {
+                    paused.insert(*file);
                     download_changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
                 // The UDP firewall test's TCP half: its end, and others'
@@ -1911,6 +1926,11 @@ pub async fn run(
                         c.new_auto_up = s.new_auto_up;
                         c.new_auto_down = s.new_auto_down;
                         c.alloc_full = s.alloc_full;
+                        if c.min_free_space != s.min_free_space {
+                            c.min_free_space = s.min_free_space;
+                            // Checked again at the next tick.
+                            last_disk_check = None;
+                        }
                         c.server_keepalive = s.server_keepalive;
                         c.kad_max_searches = s.kad_max_searches;
                         // A shorter interval: the next search no later.
@@ -2121,6 +2141,12 @@ pub async fn run(
             _ = tick.tick() => {
                 let now = Instant::now();
                 let t = start.elapsed();
+                if last_disk_check.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(60)) {
+                    last_disk_check = Some(now);
+                    if let Some(free) = crate::disk::free_space(&c.temp) {
+                        let _ = cmd.send(Command::CheckDiskSpace { free, min_free: c.min_free_space });
+                    }
+                }
                 // The session's bytes into the statistics, saved once a minute.
                 let (tx, rx) = oneshot::channel();
                 if cmd.send(Command::Traffic(tx)).is_ok() {

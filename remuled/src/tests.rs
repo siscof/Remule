@@ -286,6 +286,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         new_files_paused: false,
         new_auto_down: true,
         alloc_full: false,
+        min_free_space: 0,
         dead_server_retries: None,
         kad: None,
         tcp_port: free_port(),
@@ -721,6 +722,32 @@ IPFilterURL={url}
     }
     stop_tx.send(()).unwrap();
     daemon.await.unwrap().unwrap();
+}
+
+/// `CheckDiskspace` and `MinFreeDiskSpace` (megabytes) as
+/// `GetMinFreeDiskSpace` reads them, at start.
+#[test]
+fn the_free_disk_space_kept_is_read_at_start() {
+    assert_eq!(config::min_free_space(true, 500), 500 << 20);
+    assert_eq!(config::min_free_space(false, 500), 0);
+    let d = TempDir::new("min-free-space");
+    std::fs::write(
+        d.0.join("amule.conf"),
+        "[eMule]
+CheckDiskspace=1
+MinFreeDiskSpace=7
+",
+    )
+    .unwrap();
+    assert_eq!(config::load(&d.0).unwrap().client.min_free_space, 7 << 20);
+    std::fs::write(
+        d.0.join("amule.conf"),
+        "[eMule]
+CheckDiskspace=0
+",
+    )
+    .unwrap();
+    assert_eq!(config::load(&d.0).unwrap().client.min_free_space, 0);
 }
 
 /// A new download as `AddDownload` and `CPartFile`'s constructor start it:

@@ -149,6 +149,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         new_files_paused: false,
         new_auto_down: true,
         alloc_full: false,
+        min_free_space: 0,
         dead_server_retries: None,
         kad: a.kad.clone().map(|dir| KadSettings {
             dir,

@@ -303,6 +303,16 @@ pub fn ip_filter(
     ))
 }
 
+/// `GetMinFreeDiskSpace`: the megabytes to keep free, in bytes, when
+/// `IsCheckDiskspaceEnabled`; else none.
+pub fn min_free_space(check: bool, mb: u64) -> u64 {
+    if check {
+        mb.saturating_mul(1 << 20)
+    } else {
+        0
+    }
+}
+
 /// aMule's `IPFilterURL` default.
 pub const DEFAULT_IPFILTER_URL: &str = "https://upd.emule-security.org/ipfilter.zip";
 
@@ -487,6 +497,10 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         share: shared_dirs(dir),
         new_auto_down: conf_int(&conf, "/eMule/DAPPref").is_none_or(|v| v != 0),
         alloc_full: conf_int(&conf, "/eMule/AllocateFullFile").is_some_and(|v| v != 0),
+        min_free_space: min_free_space(
+            conf_int(&conf, "/eMule/CheckDiskspace").is_none_or(|v| v != 0),
+            conf_int(&conf, "/eMule/MinFreeDiskSpace").map_or(500, |m| m.max(0) as u64),
+        ),
         kad_max_searches: crate::client::kad_max_searches(
             conf_int(&conf, "/eMule/KadMaxSourceSearches").map_or(30, |n| n.max(0) as u64),
         ),

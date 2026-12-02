@@ -2086,3 +2086,57 @@ fn connections_opened_in_five_seconds_are_bounded() {
     // Five seconds on, the count starts again.
     assert_eq!(connects(&q.tick(now + Duration::from_secs(5))), 4);
 }
+
+#[test]
+fn downloads_pause_without_disk_space_and_resume_with_it() {
+    use ed2k_types::ed2k::PARTSIZE;
+    let dir = TempDir::new("q-disk-space");
+    let mut q = DownloadQueue::new(config(&dir));
+    let now = Instant::now();
+    let a = Md4Hash([1; 16]);
+    let b = Md4Hash([2; 16]);
+    let c = Md4Hash([3; 16]);
+    q.add_file(PartFile::create(&dir.temp(), "a", a, 1000).unwrap());
+    q.add_file(PartFile::create(&dir.temp(), "b", b, 2000).unwrap());
+    q.add_file(PartFile::create(&dir.temp(), "c", c, 1000).unwrap());
+    let mut out = Vec::new();
+    q.pause(&c, now, &mut out);
+    let insufficient = |q: &DownloadQueue| {
+        let mut v: Vec<Md4Hash> = q
+            .progress()
+            .into_iter()
+            .filter(|f| f.insufficient)
+            .map(|f| f.hash)
+            .collect();
+        v.sort();
+        v
+    };
+    // Plenty of space: nothing happens.
+    let mut out = Vec::new();
+    q.check_disk_space(10 * PARTSIZE, 0, now, &mut out);
+    assert!(out.is_empty() && insufficient(&q).is_empty());
+    // Less than the minimum, at least a part: the running ones pause, the
+    // one paused by the user stays as it was.
+    q.check_disk_space(PARTSIZE - 1, 0, now, &mut out);
+    assert_eq!(insufficient(&q), vec![a, b]);
+    assert!(q.file(&a).unwrap().is_paused());
+    assert_eq!(
+        out.iter()
+            .filter(|a| matches!(a, Action::Report(Report::OutOfDiskSpace { .. })))
+            .count(),
+        2
+    );
+    // Space for the first only (1000 bytes past the minimum): it resumes,
+    // the second waits.
+    let mut out = Vec::new();
+    q.check_disk_space(PARTSIZE + 1500, 100, now, &mut out);
+    assert_eq!(insufficient(&q), vec![b]);
+    assert!(!q.file(&a).unwrap().is_paused());
+    assert!(out
+        .iter()
+        .any(|x| matches!(x, Action::Report(Report::DiskSpaceAgain { file }) if *file == a)));
+    // Room for both now, the first still needing its 1000.
+    q.check_disk_space(PARTSIZE + 3000, 0, now, &mut out);
+    assert!(insufficient(&q).is_empty());
+    assert!(q.file(&c).unwrap().is_paused(), "the user's pause kept");
+}

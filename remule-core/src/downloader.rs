@@ -45,6 +45,12 @@ use ed2k_types::ed2k::client_udp::Opcode as UdpOpcode;
 /// What the application can tell a running downloader.
 #[derive(Debug)]
 pub enum Command {
+    /// `CDownloadQueue::CheckDiskspace`: `free` bytes free in the temp
+    /// folder, `min_free` to be kept (`CheckDiskspace`, `MinFreeDiskSpace`).
+    CheckDiskSpace {
+        free: u64,
+        min_free: u64,
+    },
     /// `CClientList::FilterQueues`: every peer the IP filter now blocks is
     /// hung up on and forgotten, sources and the upload queue's alike.
     FilterClients,
@@ -720,6 +726,11 @@ pub async fn run_with(
                             up.queue_mut().set_max_upload(up_kbps);
                         }
                         Vec::new()
+                    }
+                    Some(Command::CheckDiskSpace { free, min_free }) => {
+                        let mut out = Vec::new();
+                        queue.check_disk_space(free, min_free, now, &mut out);
+                        out
                     }
                     Some(Command::FilterClients) => {
                         let mut out = Vec::new();

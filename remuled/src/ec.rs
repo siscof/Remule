@@ -265,6 +265,7 @@ pub mod ps {
     pub const READY: u8 = 0;
     pub const EMPTY: u8 = 1;
     pub const ERROR: u8 = 4;
+    pub const INSUFFICIENT: u8 = 5;
     pub const PAUSED: u8 = 7;
     pub const COMPLETING: u8 = 8;
     pub const COMPLETE: u8 = 9;
@@ -663,6 +664,7 @@ impl DownloadIds {
                     S::Error => ps::ERROR,
                     S::Completing => ps::COMPLETING,
                     S::Complete => ps::COMPLETE,
+                    _ if f.insufficient => ps::INSUFFICIENT,
                     _ if f.paused => ps::PAUSED,
                     S::Ready => ps::READY,
                     S::Empty => ps::EMPTY,

@@ -1264,6 +1264,9 @@ pub struct Switches {
     pub new_auto_down: bool,
     /// `/eMule/AllocateFullFile`
     pub alloc_full: bool,
+    /// `/eMule/CheckDiskspace` with `/eMule/MinFreeDiskSpace`, in bytes
+    /// (0 when not checked).
+    pub min_free_space: u64,
     /// `/eMule/ServerKeepAliveTimeout` (zero: off).
     pub server_keepalive: std::time::Duration,
     /// `/eMule/KadSourceReaskMinutes`
@@ -1599,6 +1602,10 @@ impl PrefStore {
             new_auto_up: self.int(EC_TAG_FILES_NEW_AUTO_UL_PRIO) != 0,
             new_auto_down: self.int(EC_TAG_FILES_NEW_AUTO_DL_PRIO) != 0,
             alloc_full: self.int(EC_TAG_FILES_ALLOC_FULL_SIZE) != 0,
+            min_free_space: crate::config::min_free_space(
+                self.int(EC_TAG_FILES_CHECK_FREE_SPACE) != 0,
+                self.int(EC_TAG_FILES_MIN_FREE_SPACE),
+            ),
             kad_max_searches: crate::client::kad_max_searches(
                 self.int(EC_TAG_CORETW_KAD_MAX_SEARCHES),
             ),

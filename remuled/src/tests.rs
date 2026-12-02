@@ -280,6 +280,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         static_only: false,
         add_servers_from_server: false,
         new_files_paused: false,
+        new_auto_down: true,
         dead_server_retries: None,
         kad: None,
         tcp_port: free_port(),
@@ -639,4 +640,27 @@ async fn the_daemon_keeps_away_from_filtered_addresses() {
 
     stop_tx.send(()).unwrap();
     daemon.await.unwrap().unwrap();
+}
+
+/// A new download as `AddDownload` and `CPartFile`'s constructor start it:
+/// `DAPPref` on, automatic priority starting high; off, normal; paused when
+/// `AddNewFilesPaused` says so.
+#[test]
+fn new_downloads_start_as_the_preferences_say() {
+    use ed2k_formats::part_met::priority;
+    let d = TempDir::new("new-download-prefs");
+    let mut f = remule_core::PartFile::create(&d.0, "a.bin", Md4Hash([1; 16]), 100).unwrap();
+    client::new_download_settings(&mut f, false, true);
+    assert_eq!(
+        (f.info().down_priority, f.info().auto_down_priority),
+        (priority::HIGH, true)
+    );
+    assert!(!f.is_paused());
+    let mut f = remule_core::PartFile::create(&d.0, "b.bin", Md4Hash([2; 16]), 100).unwrap();
+    client::new_download_settings(&mut f, true, false);
+    assert_eq!(
+        (f.info().down_priority, f.info().auto_down_priority),
+        (priority::NORMAL, false)
+    );
+    assert!(f.is_paused());
 }

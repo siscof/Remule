@@ -1249,6 +1249,8 @@ pub struct Switches {
     pub share_hidden: bool,
     /// `/eMule/UAPPref`
     pub new_auto_up: bool,
+    /// `/eMule/DAPPref`
+    pub new_auto_down: bool,
 }
 
 impl PrefStore {
@@ -1568,6 +1570,7 @@ impl PrefStore {
             }),
             share_hidden: self.int(EC_TAG_DIRECTORIES_SHARE_HIDDEN) != 0,
             new_auto_up: self.int(EC_TAG_FILES_NEW_AUTO_UL_PRIO) != 0,
+            new_auto_down: self.int(EC_TAG_FILES_NEW_AUTO_DL_PRIO) != 0,
         }
     }
 

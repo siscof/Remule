@@ -106,6 +106,9 @@ pub struct ClientConfig {
     pub reconnect: bool,
     /// `AddNewFilesPaused`: new downloads start paused.
     pub new_files_paused: bool,
+    /// `DAPPref`: new downloads start at automatic priority (high), else
+    /// at normal.
+    pub new_auto_down: bool,
     /// `AddServerListFromServer`: ask the server we log into for its
     /// server list, and add the servers it names.
     pub add_servers_from_server: bool,
@@ -642,6 +645,21 @@ struct NewDownload<'a> {
     sources_if_downloading: bool,
 }
 
+/// What a new download starts with: paused (`AddDownload(file,
+/// AddNewFilesPaused())`), and its priority as `CPartFile`'s constructor
+/// sets it from `GetNewAutoDown` (automatic, starting high; else normal).
+pub(crate) fn new_download_settings(f: &mut PartFile, paused: bool, auto_down: bool) {
+    use ed2k_formats::part_met::priority;
+    if auto_down {
+        f.set_down_priority(priority::HIGH, true);
+    } else {
+        f.set_down_priority(priority::NORMAL, false);
+    }
+    if paused {
+        f.set_paused(true);
+    }
+}
+
 /// `IsFileExisting`, then a new download in the temp directory. `None`
 /// (logged as aMule logs it) when nothing is to be done.
 fn new_download(
@@ -684,10 +702,7 @@ fn new_download(
     if let Some(root) = d.aich {
         f.set_aich_root(root);
     }
-    // AddDownload(file, AddNewFilesPaused()).
-    if c.new_files_paused {
-        f.set_paused(true);
-    }
+    new_download_settings(&mut f, c.new_files_paused, c.new_auto_down);
     info!(
         "new download {} ({}, {})",
         d.name,
@@ -1824,6 +1839,7 @@ pub async fn run(
                         c.share_hidden = s.share_hidden;
                         reload_dirs.hidden = s.share_hidden;
                         c.new_auto_up = s.new_auto_up;
+                        c.new_auto_down = s.new_auto_down;
                         if let Some(sh) = &shares {
                             sh.lock().unwrap_or_else(|e| e.into_inner()).set_new_auto_up(s.new_auto_up);
                         }

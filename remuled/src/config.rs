@@ -469,6 +469,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
             * 100,
         upload: true,
         share: shared_dirs(dir),
+        new_auto_down: conf_int(&conf, "/eMule/DAPPref").is_none_or(|v| v != 0),
         share_hidden: conf_int(&conf, "/eMule/ShareHiddenFiles").is_some_and(|v| v != 0),
         new_auto_up: conf_int(&conf, "/eMule/UAPPref").is_none_or(|v| v != 0),
         // Not assumed: a HighID login or Kad's firewall check tell as it runs.

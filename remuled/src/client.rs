@@ -1935,6 +1935,13 @@ pub async fn run(
                                     let _ = cmd.send(Command::FilterClients);
                                 }
                             }
+                            // `SetIPFilterLevel`: the filter applied anew,
+                            // then peers and servers filtered again.
+                            if s.level != f.level() {
+                                f.set_level(s.level);
+                                info!("[{:>5}s] IP filter level now {}", start.elapsed().as_secs(), s.level);
+                                let _ = filter_done_tx.send(());
+                            }
                             // `SetFilteringServers`: turned on, the servers
                             // it blocks are removed (`FilterServers`).
                             if s.servers != f.filters_servers() {

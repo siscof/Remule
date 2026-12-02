@@ -1239,6 +1239,8 @@ pub struct FilterSettings {
     pub clients: bool,
     /// `IpFilterServers`: servers are filtered.
     pub servers: bool,
+    /// `FilterLevel`: ranges below it are blocked.
+    pub level: u32,
 }
 
 /// The switches that apply while running ([`PrefStore::switches`]).
@@ -1577,6 +1579,7 @@ impl PrefStore {
         FilterSettings {
             clients: self.int(EC_TAG_IPFILTER_CLIENTS) != 0,
             servers: self.int(EC_TAG_IPFILTER_SERVERS) != 0,
+            level: self.int(EC_TAG_IPFILTER_LEVEL).min(255) as u32,
         }
     }
 

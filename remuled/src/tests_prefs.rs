@@ -762,6 +762,7 @@ async fn changed_ip_filter_settings_reach_the_client() {
     let mut expect = crate::prefs::FilterSettings {
         clients: true,
         servers: true,
+        level: 127,
     };
     assert_eq!(prefs.lock().unwrap().ip_filter_settings(), expect);
     // `IpFilterClients` off, then on again.
@@ -804,6 +805,20 @@ async fn changed_ip_filter_settings_reach_the_client() {
     expect.servers = false;
     ec::answer(
         &security(vec![Tag::int(EC_TAG_IPFILTER_SERVERS, 0)]),
+        &s,
+        false,
+        &tx,
+        &mut cv,
+    )
+    .await;
+    match rx.try_recv() {
+        Ok(Control::IpFilterSettings(f)) => assert_eq!(f, expect),
+        other => panic!("{other:?}"),
+    }
+    // A new `FilterLevel`.
+    expect.level = 200;
+    ec::answer(
+        &security(vec![Tag::int(EC_TAG_IPFILTER_LEVEL, 200)]),
         &s,
         false,
         &tx,

@@ -631,6 +631,8 @@ async fn changed_tuning_reaches_the_client() {
     change(FILES, EC_TAG_FILES_START_NEXT_PAUSED, 1, expect);
     expect.start_next_same_cat = true;
     change(FILES, EC_TAG_FILES_RESUME_SAME_CAT, 1, expect);
+    expect.start_next_alpha = true;
+    change(FILES, EC_TAG_FILES_START_NEXT_ALPHA, 1, expect);
     // `SetSourceReaskTime`: whole minutes, 15 to 60.
     expect.reask = std::time::Duration::from_secs(20 * 60);
     change(

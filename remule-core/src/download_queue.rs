@@ -188,6 +188,8 @@ pub struct QueueConfig {
     pub start_next_file: bool,
     /// `StartNextFileSameCat`: one in the same category first.
     pub start_next_same_cat: bool,
+    /// `StartNextFileAlpha`: the first by name rather than by priority.
+    pub start_next_alpha: bool,
     /// Before asking a source again (`GetSourceReaskTime`, 15 minutes);
     /// twice that for one with nothing we need.
     pub reask: Duration,
@@ -222,6 +224,7 @@ impl QueueConfig {
             max_sources_per_file: 300,
             start_next_file: false,
             start_next_same_cat: false,
+            start_next_alpha: false,
             reask: Duration::from_secs(15 * 60),
             dead_delay: Duration::from_secs(45 * 60),
             flush_every: Duration::from_secs(60),
@@ -732,6 +735,7 @@ impl DownloadQueue {
         self.config.reask = t.reask;
         self.config.start_next_file = t.start_next_file;
         self.config.start_next_same_cat = t.start_next_same_cat;
+        self.config.start_next_alpha = t.start_next_alpha;
         self.config.filter_lan = t.filter_lan;
     }
 
@@ -1115,7 +1119,9 @@ impl DownloadQueue {
     }
 
     /// `SFindBestPF`: the paused download to resume, in category `cat`
-    /// when given.
+    /// when given. The highest priority wins, the first in the queue among
+    /// equals; with `StartNextFileAlpha`, the first by name, case ignored
+    /// (`CmpNoCase`), before that.
     fn next_paused(&self, cat: Option<u32>) -> Option<Md4Hash> {
         self.files
             .iter()
@@ -1128,7 +1134,15 @@ impl DownloadQueue {
                         crate::part_file::Status::Completing | crate::part_file::Status::Complete
                     )
             })
-            .min_by_key(|(_, e)| (std::cmp::Reverse(e.file.info().down_priority), e.order))
+            .min_by_key(|(_, e)| {
+                (
+                    self.config
+                        .start_next_alpha
+                        .then(|| e.file.name().to_lowercase()),
+                    std::cmp::Reverse(e.file.info().down_priority),
+                    e.order,
+                )
+            })
             .map(|(h, _)| *h)
     }
 

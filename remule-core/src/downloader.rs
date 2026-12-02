@@ -192,6 +192,8 @@ pub struct Tuning {
     pub start_next_file: bool,
     /// `StartNextFileSameCat`: one in the same category first.
     pub start_next_same_cat: bool,
+    /// `StartNextFileAlpha`: the first by name rather than by priority.
+    pub start_next_alpha: bool,
     /// `SourceReaskMinutes`: before asking a source again.
     pub reask: Duration,
     /// `FilterLanIPs`: LAN and loopback addresses are not taken as sources.
@@ -207,6 +209,7 @@ impl Default for Tuning {
             max_connections: 500,
             start_next_file: false,
             start_next_same_cat: false,
+            start_next_alpha: false,
             reask: Duration::from_secs(15 * 60),
             filter_lan: true,
         }

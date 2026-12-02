@@ -437,6 +437,44 @@ fn the_next_download_comes_from_the_same_category_first() {
     assert_eq!(next(false, 1), 1);
 }
 
+/// `StartNextFileAlpha`: the first paused download by name, case ignored,
+/// whatever the priorities; the higher priority among the same names.
+#[test]
+fn the_next_download_by_name() {
+    use ed2k_formats::part_met::priority;
+    let dir = TempDir::new("q-next-alpha");
+    let mut q = DownloadQueue::new(config(&dir));
+    for (name, n, prio) in [
+        ("Zebra.bin", 1, priority::HIGH),
+        ("apple.bin", 2, priority::LOW),
+        ("Apple.bin", 3, priority::NORMAL),
+    ] {
+        let mut f = PartFile::create(&dir.temp(), name, Md4Hash([n; 16]), 100).unwrap();
+        f.set_down_priority(prio, false);
+        f.set_paused(true);
+        q.add_file(f);
+    }
+    let mut t = tuning();
+    t.start_next_file = true;
+    t.start_next_alpha = true;
+    q.set_tuning(&t);
+    let mut out = Vec::new();
+    q.start_next_file(0, &mut out);
+    assert!(matches!(
+        out.as_slice(),
+        [Action::Report(Report::NextStarted { file })] if file.0[0] == 3
+    ));
+    // By priority without it.
+    t.start_next_alpha = false;
+    q.set_tuning(&t);
+    out.clear();
+    q.start_next_file(0, &mut out);
+    assert!(matches!(
+        out.as_slice(),
+        [Action::Report(Report::NextStarted { file })] if file.0[0] == 1
+    ));
+}
+
 /// `GetCatPath`: a download in a category completes into that category's
 /// folder, made if missing.
 #[test]

@@ -113,6 +113,8 @@ pub struct ClientConfig {
     /// Log in again when the server connection is lost, and try the list
     /// again 30 s after every server failed (aMule's `Reconnect`).
     pub reconnect: bool,
+    /// `Scoresystem`: the servers tried by priority, high first.
+    pub score: bool,
     /// `AddNewFilesPaused`: new downloads start paused.
     pub new_files_paused: bool,
     /// `DAPPref`: new downloads start at automatic priority (high), else
@@ -1962,6 +1964,17 @@ pub async fn run(
                         }
                         connector.set_reconnect(s.reconnect);
                         connector.set_static_only(s.static_only);
+                        // `Scoresystem` turned on: the next sweep goes by
+                        // priority (`CServerList::Sort`).
+                        if s.score && !c.score {
+                            let rank: HashMap<SocketAddr, u8> = server_list
+                                .entries()
+                                .iter()
+                                .filter_map(|e| Some((SocketAddr::from((e.ip?, e.port)), crate::config::priority_rank(e.preference))))
+                                .collect();
+                            connector.sort_by_rank(|a| rank.get(a).copied().unwrap_or(1));
+                        }
+                        c.score = s.score;
                     }
                     Some(Control::Tuning(t)) => {
                         c.slot_allocation = t.slot_allocation_kbps;

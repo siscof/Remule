@@ -158,21 +158,29 @@ pub fn shared_dir_intents(dir: &Path) -> shareddir_dat::SharedDirs {
 /// The servers of a `server.met`, high priority first, then normal, then
 /// low, each in file order. Servers known only by name are left out.
 pub fn servers(met: &ServerMet) -> Vec<std::net::SocketAddr> {
-    with_statics(met, &[])
+    with_statics(met, &[], true)
 }
 
-/// [`servers`], with `staticservers.dat`'s added after the others and
-/// their priority taking the place of the list's (`LoadStaticServers`).
-pub fn with_statics(
-    met: &ServerMet,
-    statics: &[crate::ec_servers::StaticServer],
-) -> Vec<std::net::SocketAddr> {
-    let rank = |p: u32| match p {
+/// `ServerPriorityComparator`: high first, then normal, then low.
+pub fn priority_rank(preference: u32) -> u8 {
+    match preference {
         PRIORITY_HIGH => 0,
         PRIORITY_NORMAL => 1,
         PRIORITY_LOW => 2,
         _ => 1,
-    };
+    }
+}
+
+/// [`servers`], with `staticservers.dat`'s added after the others and
+/// their priority taking the place of the list's (`LoadStaticServers`).
+/// With `score` (`Scoresystem`) they are tried by priority, high first
+/// (`CServerList::Sort`); else in the list's order.
+pub fn with_statics(
+    met: &ServerMet,
+    statics: &[crate::ec_servers::StaticServer],
+    score: bool,
+) -> Vec<std::net::SocketAddr> {
+    let rank = |p: u32| if score { priority_rank(p) } else { 0 };
     let mut infos: Vec<ServerInfo> = met.servers.iter().map(ServerInfo::from_record).collect();
     // Those known by host name join once resolved.
     for (st, addr) in statics.iter().filter_map(|st| Some((st, st.addr()?))) {
@@ -189,7 +197,7 @@ pub fn with_statics(
             }),
         }
     }
-    let mut v: Vec<(u32, std::net::SocketAddr)> = infos
+    let mut v: Vec<(u8, std::net::SocketAddr)> = infos
         .into_iter()
         .filter_map(|s| {
             let ip = s.ip.filter(|ip| !ip.is_unspecified())?;
@@ -411,6 +419,11 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         .and_then(ed2k_formats::amule_conf::parse_long)
         .is_some_and(|v| v != 0);
 
+    // `Scoresystem`, on unless set off.
+    let score = conf
+        .get("/eMule/Scoresystem")
+        .and_then(ed2k_formats::amule_conf::parse_long)
+        .is_none_or(|v| v != 0);
     let servers = if prefs.connect_to_ed2k {
         crate::bootstrap::unpack_local_server_met(dir, &mut notes);
         let statics = crate::ec_servers::read_static_servers(dir);
@@ -421,7 +434,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         };
         match read_opt(&dir.join("server.met")) {
             Some(b) => match ServerMet::read(&b) {
-                Ok(m) => with_statics(&m, &statics),
+                Ok(m) => with_statics(&m, &statics, score),
                 Err(e) => {
                     notes.push(format!("server.met: {e}"));
                     with_statics(
@@ -430,10 +443,11 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
                             ..empty
                         },
                         &statics,
+                        score,
                     )
                 }
             },
-            None => with_statics(&empty, &statics),
+            None => with_statics(&empty, &statics, score),
         }
     } else {
         Vec::new()
@@ -477,6 +491,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         obfuscate_server: false,
         autoconnect: prefs.autoconnect,
         reconnect: prefs.reconnect,
+        score,
         new_files_paused: conf
             .get("/eMule/AddNewFilesPaused")
             .and_then(ed2k_formats::amule_conf::parse_long)

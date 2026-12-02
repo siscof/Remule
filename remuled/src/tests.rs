@@ -282,6 +282,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         autoconnect: true,
         reconnect: true,
         static_only: false,
+        score: true,
         add_servers_from_server: false,
         new_files_paused: false,
         new_auto_down: true,

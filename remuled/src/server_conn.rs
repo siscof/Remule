@@ -118,6 +118,14 @@ impl Connector {
         &self.servers
     }
 
+    /// `CServerList::Sort`: the servers reordered by `rank`, lowest first
+    /// (equals keeping their order), the sweep starting over from the
+    /// first (`ResetServerPos`).
+    pub fn sort_by_rank(&mut self, rank: impl Fn(&SocketAddr) -> u8) {
+        self.servers.sort_by_key(|a| rank(a));
+        self.pos = 0;
+    }
+
     /// A server added at the end of the list (`CServerList::AddServer`).
     pub fn add(&mut self, addr: SocketAddr) {
         if !self.servers.contains(&addr) {

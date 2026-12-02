@@ -546,6 +546,7 @@ async fn changed_settings_reach_the_client() {
             assert!(sw.new_auto_up, "on by default");
             assert!(sw.new_auto_down, "on by default");
             assert!(!sw.alloc_full, "off by default");
+            assert!(sw.score, "on by default");
             assert!(!sw.online_sig, "off by default");
             assert_eq!(sw.online_sig_every, std::time::Duration::from_secs(5));
             assert_eq!(sw.min_free_space, 500 << 20, "checked, 500 MB");

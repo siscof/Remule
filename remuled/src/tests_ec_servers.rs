@@ -1036,7 +1036,14 @@ fn static_servers_are_read_as_amule_reads_them() {
     assert_eq!(got[3].addr(), None);
     // In the order to try: high priority first, statics after the others
     // of theirs.
-    let order = config::with_statics(&met(&[info(9)]), &got);
+    let order = config::with_statics(&met(&[info(9)]), &got, true);
+    let want: Vec<SocketAddr> = [v4(9, 4661), v4(1, 4661), v4(2, 4662), v4(3, 4663)]
+        .into_iter()
+        .map(SocketAddr::V4)
+        .collect();
+    assert_eq!(order, want);
+    // `Scoresystem` off: the list's order, statics after the others.
+    let order = config::with_statics(&met(&[info(9)]), &got, false);
     let want: Vec<SocketAddr> = [v4(9, 4661), v4(1, 4661), v4(2, 4662), v4(3, 4663)]
         .into_iter()
         .map(SocketAddr::V4)

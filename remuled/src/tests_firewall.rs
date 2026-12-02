@@ -256,6 +256,7 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         autoconnect: false,
         reconnect: false,
         static_only: false,
+        score: true,
         add_servers_from_server: false,
         new_files_paused: false,
         new_auto_down: true,

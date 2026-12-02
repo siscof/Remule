@@ -155,6 +155,9 @@ pub struct ClientConfig {
     pub server_keepalive: Duration,
     /// `ShareHiddenFiles`: share files whose names start with a dot.
     pub share_hidden: bool,
+    /// `IPFilterAutoLoad` with `IPFilterURL`: the IP filter is updated
+    /// from this URL once loaded at start.
+    pub ipfilter_auto_update: Option<String>,
     /// `UAPPref`: files shared from now on start at automatic priority.
     pub new_auto_up: bool,
     /// Assume others can connect to our TCP port (publish sources on Kad)
@@ -958,6 +961,14 @@ pub async fn run(
     let (nodes_tx, mut nodes_rx) = mpsc::unbounded_channel::<Result<Vec<u8>, String>>();
     // An IP filter reload or update is done: the servers it blocks go.
     let (filter_done_tx, mut filter_done_rx) = mpsc::unbounded_channel::<()>();
+    // `m_updateAfterLoading`: the filter loaded, then updated from its URL.
+    if let (Some(url), Some(f)) = (c.ipfilter_auto_update.clone(), c.ip_filter.clone()) {
+        let (dir, done) = (c.config.clone(), filter_done_tx.clone());
+        tokio::spawn(async move {
+            update_ip_filter(dir, url, f).await;
+            let _ = done.send(());
+        });
+    }
     // The servers' status pings.
     let mut server_stats = crate::server_stats::ServerStats::default();
     // Sources asked of the other servers over UDP, and the downloads seen

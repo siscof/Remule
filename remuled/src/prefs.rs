@@ -881,7 +881,7 @@ const ROWS: &[Row] = &[
         EC_TAG_IPFILTER_UPDATE_URL,
         Str,
         "/eMule/IPFilterURL",
-        S("https://upd.emule-security.org/ipfilter.zip"),
+        S(crate::config::DEFAULT_IPFILTER_URL),
         Rw,
     ),
     row(

@@ -167,6 +167,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         upload: sharing,
         share: a.share.clone(),
         share_hidden: false,
+        ipfilter_auto_update: None,
         server_keepalive: Duration::ZERO,
         kad_reask: Duration::from_secs(30 * 60),
         kad_max_searches: 30,

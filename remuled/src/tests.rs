@@ -299,6 +299,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         upload: false,
         share: Vec::new(),
         share_hidden: false,
+        ipfilter_auto_update: None,
         server_keepalive: Duration::ZERO,
         kad_reask: Duration::from_secs(30 * 60),
         kad_max_searches: 30,
@@ -645,6 +646,78 @@ async fn the_daemon_keeps_away_from_filtered_addresses() {
         "the daemon connected to a filtered server"
     );
 
+    stop_tx.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
+}
+
+/// `IPFilterAutoLoad`: the filter loaded at start is then updated from
+/// `IPFilterURL` (`m_updateAfterLoading`); off, or with no URL, it is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_ip_filter_is_updated_at_start_when_asked() {
+    use ed2k_formats::amule_conf::ConfFile;
+    let off = ConfFile::parse(
+        "[eMule]
+IPFilterAutoLoad=0
+",
+    );
+    assert_eq!(config::ipfilter_auto_update(&off), None);
+    let empty = ConfFile::parse(
+        "[eMule]
+IPFilterAutoLoad=1
+IPFilterURL=
+",
+    );
+    assert_eq!(config::ipfilter_auto_update(&empty), None);
+    let default = ConfFile::parse(
+        "[eMule]
+IPFilterAutoLoad=1
+",
+    );
+    assert_eq!(
+        config::ipfilter_auto_update(&default).as_deref(),
+        Some(config::DEFAULT_IPFILTER_URL)
+    );
+
+    let d = TempDir::new("ipfilter-autoload");
+    let amule = d.0.join("amule");
+    std::fs::create_dir_all(&amule).unwrap();
+    let (url, mut seen) = crate::http::tests::conditional_web(
+        b"1.0.0.0 - 1.0.0.255 , 0 , fetched
+",
+    )
+    .await;
+    std::fs::write(
+        amule.join("amule.conf"),
+        format!(
+            "[eMule]
+Nick=daemon
+Port={}
+ConnectToKad=0
+ConnectToED2K=0
+             IPFilterAutoLoad=1
+IPFilterURL={url}
+",
+            free_port()
+        ),
+    )
+    .unwrap();
+    let loaded = config::load(&amule).unwrap();
+    let filter = loaded.client.ip_filter.clone().unwrap();
+    assert!(!filter.blocks_client(Ipv4Addr::new(1, 0, 0, 5)));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let daemon = tokio::spawn(client::run(loaded.client, Vec::new(), Vec::new(), async {
+        let _ = stop_rx.await;
+    }));
+    tokio::time::timeout(Duration::from_secs(10), seen.recv())
+        .await
+        .expect("the filter was never asked for")
+        .unwrap();
+    let mut tries = 0;
+    while !filter.blocks_client(Ipv4Addr::new(1, 0, 0, 5)) {
+        tries += 1;
+        assert!(tries < 100, "the fetched filter was never applied");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     stop_tx.send(()).unwrap();
     daemon.await.unwrap().unwrap();
 }

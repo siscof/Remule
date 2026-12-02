@@ -303,6 +303,22 @@ pub fn ip_filter(
     ))
 }
 
+/// aMule's `IPFilterURL` default.
+pub const DEFAULT_IPFILTER_URL: &str = "https://upd.emule-security.org/ipfilter.zip";
+
+/// `CIPFilter::CIPFilter`: with `IPFilterAutoLoad` on and a URL, the
+/// filter is updated from it once loaded.
+pub fn ipfilter_auto_update(conf: &ConfFile) -> Option<String> {
+    let on = conf
+        .get("/eMule/IPFilterAutoLoad")
+        .and_then(ed2k_formats::amule_conf::parse_long)
+        .is_some_and(|v| v != 0);
+    let url = conf
+        .get("/eMule/IPFilterURL")
+        .unwrap_or(DEFAULT_IPFILTER_URL);
+    (on && !url.is_empty()).then(|| url.to_owned())
+}
+
 /// The system-wide IP filter (`IPFilterSystem`): `ipfilter.dat` in the
 /// shared data folder, `/usr/share/amule` (next to the program on Windows).
 pub fn system_ip_filter() -> PathBuf {
@@ -481,6 +497,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
             60 * conf_int(&conf, "/eMule/ServerKeepAliveTimeout").map_or(0, |m| m.max(0) as u64),
         ),
         share_hidden: conf_int(&conf, "/eMule/ShareHiddenFiles").is_some_and(|v| v != 0),
+        ipfilter_auto_update: ipfilter_auto_update(&conf),
         new_auto_up: conf_int(&conf, "/eMule/UAPPref").is_none_or(|v| v != 0),
         // Not assumed: a HighID login or Kad's firewall check tell as it runs.
         reachable: false,

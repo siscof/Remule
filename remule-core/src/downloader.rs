@@ -179,6 +179,8 @@ pub struct Tuning {
     pub queue_size: usize,
     /// `MaxSourcesPerFile`: sources kept per download.
     pub max_sources_per_file: usize,
+    /// `MaxConnections`: connections at once.
+    pub max_connections: usize,
 }
 
 impl Default for Tuning {
@@ -187,6 +189,7 @@ impl Default for Tuning {
             slot_allocation_kbps: 10,
             queue_size: 5000,
             max_sources_per_file: 300,
+            max_connections: 500,
         }
     }
 }

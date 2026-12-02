@@ -1795,6 +1795,7 @@ pub async fn run(
                         c.slot_allocation = t.slot_allocation_kbps;
                         c.queue_size = t.queue_size;
                         c.max_sources_per_file = t.max_sources_per_file;
+                        c.max_connections = t.max_connections;
                         let _ = cmd.send(Command::SetTuning(t));
                     }
                     Some(Control::Nick(nick)) => {

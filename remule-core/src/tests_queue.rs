@@ -616,6 +616,12 @@ fn connections_respect_the_limits() {
     assert_eq!(connects(&q.tick(now + Duration::from_secs(1))).len(), 1);
     assert!(connects(&q.tick(now + Duration::from_secs(2))).is_empty());
     assert_eq!(q.stats().connections, 4);
+    // `MaxConnections` raised while running: room for two more.
+    let mut t = tuning();
+    t.max_connections = 6;
+    q.set_tuning(&t);
+    assert_eq!(connects(&q.tick(now + Duration::from_secs(3))).len(), 2);
+    assert!(connects(&q.tick(now + Duration::from_secs(4))).is_empty());
 }
 
 #[test]

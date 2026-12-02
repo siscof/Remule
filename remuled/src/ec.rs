@@ -745,6 +745,9 @@ pub enum Control {
     /// `/eMule/IncomingDir` changed: the downloads completed from now on
     /// go there, and the shared files' reloads walk it.
     Incoming(std::path::PathBuf),
+    /// The categories' folders, by index, after a category was created,
+    /// changed or deleted.
+    CategoryDirs(Vec<std::path::PathBuf>),
     /// The queues' settings changed: they apply now.
     Tuning(remule_core::downloader::Tuning),
     /// `CDownloadQueue::AddLink`, one link: true when it was taken.
@@ -1733,11 +1736,17 @@ pub async fn answer(
                 return (Packet::new(EC_OP_NOOP), false);
             }
             let mut p = lock(conn.prefs);
+            let before = p.category_dirs();
             let r = if req.opcode == EC_OP_CREATE_CATEGORY {
                 p.create_category(&req.tags[0])
             } else {
                 p.update_category_from(&req.tags[0])
             };
+            let dirs = p.category_dirs();
+            drop(p);
+            if dirs != before {
+                let _ = control.send(Control::CategoryDirs(dirs));
+            }
             (category_reply(r), false)
         }
         EC_OP_DELETE_CATEGORY => {
@@ -1754,6 +1763,8 @@ pub async fn answer(
                 {
                     let _ = applied.await;
                 }
+                let dirs = lock(conn.prefs).category_dirs();
+                let _ = control.send(Control::CategoryDirs(dirs));
             }
             (category_reply(r), false)
         }

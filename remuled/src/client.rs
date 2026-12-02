@@ -1028,6 +1028,8 @@ pub async fn run(
     let download_changes = Arc::new(ec::DownloadChanges::new(0));
     let mut ec_control: Option<mpsc::UnboundedReceiver<Control>> = None;
     if let Some(e) = &c.ec {
+        // `GetCatPath`: each category's folder for its finished downloads.
+        let _ = cmd.send(Command::SetCategoryDirs(e.prefs.category_dirs()));
         if let Some(l) = ec::listen(e).await {
             let (tx, rx) = watch::channel(Status::default());
             let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
@@ -1806,6 +1808,9 @@ pub async fn run(
                     }
                     // `GetIncomingDir` is read at each completion and each
                     // reload of the shared files.
+                    Some(Control::CategoryDirs(dirs)) => {
+                        let _ = cmd.send(Command::SetCategoryDirs(dirs));
+                    }
                     Some(Control::Incoming(dir)) => {
                         if let Err(e) = std::fs::create_dir_all(&dir) {
                             warn!("{}: {e}", dir.display());

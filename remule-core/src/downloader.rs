@@ -91,6 +91,9 @@ pub enum Command {
     /// `/eMule/IncomingDir` changed: the downloads completed from now on
     /// go there.
     SetIncoming(std::path::PathBuf),
+    /// Each download category's folder, by index (empty: the incoming
+    /// folder): a download completed from now on goes to its category's.
+    SetCategoryDirs(Vec<std::path::PathBuf>),
     /// Pause, stop, resume or cancel a download; the reply is false when
     /// it is not in the queue (or could not be deleted).
     File {
@@ -684,6 +687,10 @@ pub async fn run_with(
                         if let Some(up) = uploader.as_mut() {
                             up.queue_mut().set_tuning(&t);
                         }
+                        Vec::new()
+                    }
+                    Some(Command::SetCategoryDirs(dirs)) => {
+                        queue.set_category_dirs(dirs);
                         Vec::new()
                     }
                     Some(Command::SetIncoming(dir)) => {

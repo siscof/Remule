@@ -197,6 +197,16 @@ fn categories_are_created_updated_deleted_and_saved() {
         }
     ));
     assert_eq!(s.category_count(), 3);
+    // `GetCatPath`: where each one's downloads go (the default's empty:
+    // the incoming folder).
+    assert_eq!(
+        s.category_dirs(),
+        [
+            PathBuf::new(),
+            crate::prefs::canonical(&music),
+            d.0.join("in")
+        ]
+    );
     let p = page(&s);
     let cats = p.tag(EC_TAG_PREFS_CATEGORIES).unwrap();
     assert_eq!(cats.children.len(), 3);
@@ -240,6 +250,7 @@ fn categories_are_created_updated_deleted_and_saved() {
         CategoryResult::Refused { index: Some(0), .. }
     ));
     assert_eq!(s.delete_category(1), CategoryResult::Done);
+    assert_eq!(s.category_dirs(), [PathBuf::new(), d.0.join("in")]);
     assert!(matches!(
         s.delete_category(5),
         CategoryResult::Refused { .. }

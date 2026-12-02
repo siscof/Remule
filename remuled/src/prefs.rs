@@ -1333,6 +1333,15 @@ impl PrefStore {
     }
 
     /// How many categories there are, the default one included.
+    /// Each category's folder, by index (the default one's empty: the
+    /// incoming folder), for the downloads completed in it.
+    pub fn category_dirs(&self) -> Vec<std::path::PathBuf> {
+        self.categories
+            .iter()
+            .map(|c| c.path.clone().into())
+            .collect()
+    }
+
     pub fn category_count(&self) -> u32 {
         self.categories.len() as u32
     }

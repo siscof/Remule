@@ -355,6 +355,33 @@ fn a_download_completes_into_a_changed_incoming_folder() {
     assert_eq!(std::fs::read(path).unwrap(), *d);
 }
 
+/// `GetCatPath`: a download in a category completes into that category's
+/// folder, made if missing.
+#[test]
+fn a_download_completes_into_its_category_folder() {
+    let dir = TempDir::new("q-category-dir");
+    let d = Arc::new(data(SIZE, 21));
+    let h = Arc::new(hashes(&d));
+    let mut q = DownloadQueue::new(config(&dir));
+    let mut pf = PartFile::create(&dir.temp(), "test file.bin", h.ed2k, SIZE).unwrap();
+    pf.set_category(1);
+    assert!(q.add_file(pf));
+    let films = dir.incoming().join("films");
+    q.set_category_dirs(vec![std::path::PathBuf::new(), films.clone()]);
+    let mut w = World::new(q);
+    let s = seeder_at(1, &d, &h, PartStatus::Complete);
+    let ep = s.endpoint();
+    w.add_seeder(s);
+    w.add_source(h.ed2k, ep);
+    w.tick_until(10, World::completed);
+    let path = films.join("test file.bin");
+    assert!(w.reports.contains(&Report::Completed {
+        file: h.ed2k,
+        path: path.clone()
+    }));
+    assert_eq!(std::fs::read(path).unwrap(), *d);
+}
+
 /// `CSharedFileList::RenameFile` for a download: the name is saved in its
 /// met at once and the file completes under it; a finished one is left
 /// alone, an unknown one is not found.

@@ -118,6 +118,8 @@ pub struct ClientConfig {
     /// `DAPPref`: new downloads start at automatic priority (high), else
     /// at normal.
     pub new_auto_down: bool,
+    /// `AllocateFullFile`: a new download's space reserved at once.
+    pub alloc_full: bool,
     /// `AddServerListFromServer`: ask the server we log into for its
     /// server list, and add the servers it names.
     pub add_servers_from_server: bool,
@@ -684,6 +686,28 @@ pub(crate) fn new_download_settings(f: &mut PartFile, paused: bool, auto_down: b
     }
 }
 
+/// `CAllocateFileTask`: a new download's space reserved beside it, if the
+/// temp folder has room for it.
+fn allocate_in_background(path: PathBuf, size: u64) {
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    rt.spawn_blocking(move || {
+        let dir = path.parent().unwrap_or(&path);
+        if crate::disk::free_space(dir).is_some_and(|free| free < size) {
+            warn!(
+                "{}: not enough free space to allocate {}",
+                path.display(),
+                human(size)
+            );
+            return;
+        }
+        if let Err(e) = crate::disk::allocate(&path, size) {
+            warn!("{}: allocating: {e}", path.display());
+        }
+    });
+}
+
 /// `IsFileExisting`, then a new download in the temp directory. `None`
 /// (logged as aMule logs it) when nothing is to be done.
 fn new_download(
@@ -727,6 +751,9 @@ fn new_download(
         f.set_aich_root(root);
     }
     new_download_settings(&mut f, c.new_files_paused, c.new_auto_down);
+    if c.alloc_full {
+        allocate_in_background(f.part_path().to_owned(), d.size);
+    }
     info!(
         "new download {} ({}, {})",
         d.name,
@@ -1883,6 +1910,7 @@ pub async fn run(
                         reload_dirs.hidden = s.share_hidden;
                         c.new_auto_up = s.new_auto_up;
                         c.new_auto_down = s.new_auto_down;
+                        c.alloc_full = s.alloc_full;
                         c.server_keepalive = s.server_keepalive;
                         c.kad_max_searches = s.kad_max_searches;
                         // A shorter interval: the next search no later.

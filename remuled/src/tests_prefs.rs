@@ -545,6 +545,7 @@ async fn changed_settings_reach_the_client() {
             assert!(!sw.share_hidden, "off by default");
             assert!(sw.new_auto_up, "on by default");
             assert!(sw.new_auto_down, "on by default");
+            assert!(!sw.alloc_full, "off by default");
             assert!(sw.server_keepalive.is_zero(), "off by default");
             assert_eq!(sw.kad_reask, std::time::Duration::from_secs(30 * 60));
             assert_eq!(sw.kad_max_searches, 30);

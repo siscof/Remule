@@ -46,6 +46,33 @@ pub fn free_space(_: &Path) -> Option<u64> {
     None
 }
 
+/// `CAllocateFileTask`: the space of a `size`-byte file reserved at once
+/// (`fallocate`; on Windows, the non-sparse file's length set). What was
+/// written to it already is left as it is, so it may run beside the
+/// download.
+pub fn allocate(path: &Path, size: u64) -> std::io::Result<()> {
+    let f = std::fs::OpenOptions::new().write(true).open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let len = libc::off_t::try_from(size)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        // SAFETY: a valid open descriptor; posix_fallocate only reserves.
+        let r = unsafe { libc::posix_fallocate(f.as_raw_fd(), 0, len) };
+        if r == 0 {
+            return Ok(());
+        }
+        // Not supported by the file system: its length at least.
+        if r != libc::EINVAL && r != libc::EOPNOTSUPP {
+            return Err(std::io::Error::from_raw_os_error(r));
+        }
+    }
+    if f.metadata()?.len() < size {
+        f.set_len(size)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -56,5 +83,17 @@ mod tests {
             super::free_space(&tmp.join("remuled-no-such-folder-at-all")),
             None
         );
+    }
+
+    #[test]
+    fn a_file_is_allocated_to_its_size_keeping_its_data() {
+        let p = std::env::temp_dir().join(format!("remuled-allocate-{}.part", std::process::id()));
+        std::fs::write(&p, b"data").unwrap();
+        super::allocate(&p, 1 << 20).unwrap();
+        let bytes = std::fs::read(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(bytes.len(), 1 << 20);
+        assert_eq!(&bytes[..4], b"data");
+        assert!(bytes[4..].iter().all(|b| *b == 0));
     }
 }

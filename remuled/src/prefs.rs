@@ -1262,6 +1262,8 @@ pub struct Switches {
     pub new_auto_up: bool,
     /// `/eMule/DAPPref`
     pub new_auto_down: bool,
+    /// `/eMule/AllocateFullFile`
+    pub alloc_full: bool,
     /// `/eMule/ServerKeepAliveTimeout` (zero: off).
     pub server_keepalive: std::time::Duration,
     /// `/eMule/KadSourceReaskMinutes`
@@ -1596,6 +1598,7 @@ impl PrefStore {
             share_hidden: self.int(EC_TAG_DIRECTORIES_SHARE_HIDDEN) != 0,
             new_auto_up: self.int(EC_TAG_FILES_NEW_AUTO_UL_PRIO) != 0,
             new_auto_down: self.int(EC_TAG_FILES_NEW_AUTO_DL_PRIO) != 0,
+            alloc_full: self.int(EC_TAG_FILES_ALLOC_FULL_SIZE) != 0,
             kad_max_searches: crate::client::kad_max_searches(
                 self.int(EC_TAG_CORETW_KAD_MAX_SEARCHES),
             ),

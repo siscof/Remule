@@ -1251,6 +1251,8 @@ pub struct Switches {
     pub new_auto_up: bool,
     /// `/eMule/DAPPref`
     pub new_auto_down: bool,
+    /// `/eMule/ServerKeepAliveTimeout` (zero: off).
+    pub server_keepalive: std::time::Duration,
 }
 
 impl PrefStore {
@@ -1571,6 +1573,9 @@ impl PrefStore {
             share_hidden: self.int(EC_TAG_DIRECTORIES_SHARE_HIDDEN) != 0,
             new_auto_up: self.int(EC_TAG_FILES_NEW_AUTO_UL_PRIO) != 0,
             new_auto_down: self.int(EC_TAG_FILES_NEW_AUTO_DL_PRIO) != 0,
+            server_keepalive: std::time::Duration::from_millis(
+                self.int(EC_TAG_CORETW_SRV_KEEPALIVE_TIMEOUT),
+            ),
         }
     }
 

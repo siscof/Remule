@@ -136,6 +136,9 @@ pub struct ClientConfig {
     pub upload: bool,
     /// More directories to share.
     pub share: Vec<PathBuf>,
+    /// `ServerKeepAliveTimeout`: the server is pinged after this long
+    /// without sending it anything (zero: never).
+    pub server_keepalive: Duration,
     /// `ShareHiddenFiles`: share files whose names start with a dot.
     pub share_hidden: bool,
     /// `UAPPref`: files shared from now on start at automatic priority.
@@ -1849,6 +1852,7 @@ pub async fn run(
                         reload_dirs.hidden = s.share_hidden;
                         c.new_auto_up = s.new_auto_up;
                         c.new_auto_down = s.new_auto_down;
+                        c.server_keepalive = s.server_keepalive;
                         if let Some(sh) = &shares {
                             sh.lock().unwrap_or_else(|e| e.into_inner()).set_new_auto_up(s.new_auto_up);
                         }
@@ -2244,6 +2248,11 @@ pub async fn run(
                     }
                 }
                 if let Some(s) = &server {
+                    // `KeepConnectionAlive`.
+                    if !c.server_keepalive.is_zero() && s.idle_for() >= c.server_keepalive {
+                        debug!("Refreshing server connection");
+                        let _ = s.keep_alive().await;
+                    }
                     if now >= next_server_ask {
                         next_server_ask = now + SERVERREASKTIME;
                         for (h, size) in wanted.iter().filter(|(h, _)| !paused.contains(h)) {

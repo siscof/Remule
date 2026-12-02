@@ -545,6 +545,7 @@ async fn changed_settings_reach_the_client() {
             assert!(!sw.share_hidden, "off by default");
             assert!(sw.new_auto_up, "on by default");
             assert!(sw.new_auto_down, "on by default");
+            assert!(sw.server_keepalive.is_zero(), "off by default");
         }
         other => panic!("{other:?}"),
     }

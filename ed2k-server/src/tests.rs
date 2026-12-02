@@ -555,6 +555,48 @@ async fn refused_login_reports_the_reason() {
     srv.await.unwrap();
 }
 
+/// `KeepConnectionAlive`: the time since the client last sent anything,
+/// and the ping, an `OP_OFFERFILES` with no files, which resets it.
+#[tokio::test]
+async fn keep_alive_offers_no_files() {
+    use remule_net::{establish, Bandwidth, ConnConfig, Handshake, Priority};
+    let (l, addr) = listen().await;
+    let srv = tokio::spawn(async move {
+        let (stream, _) = l.accept().await.unwrap();
+        let (mut r, mut w) = establish(
+            stream,
+            Handshake::Plain,
+            ConnConfig::new(std::sync::Arc::new(Bandwidth::unlimited())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.recv().await.unwrap().unwrap().opcode, 0x01);
+        let mut c = Writer::new();
+        c.u32(0x0A00_0001).u32(0);
+        w.send(&server(Opcode::IdChange, c.into_bytes()), Priority::Control)
+            .await
+            .unwrap();
+        // Whatever comes first after the login, then the ping.
+        loop {
+            let p = r.recv().await.unwrap().unwrap();
+            if p.opcode == 0x15 {
+                return p.payload;
+            }
+        }
+    });
+    let opts = crate::ConnectOptions::new(LoginInfo::new(Md4Hash([2; 16]), 4662, "remule"));
+    let (c, _) = crate::ServerClient::connect(addr, opts).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(c.idle_for() >= Duration::from_millis(250));
+    c.keep_alive().await.unwrap();
+    let payload = tokio::time::timeout(Duration::from_secs(5), srv)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(payload, [0, 0, 0, 0]);
+    assert!(c.idle_for() < Duration::from_millis(250));
+}
+
 // ---------------------------------------------------------------- Kad keywords
 
 #[test]

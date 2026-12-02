@@ -565,15 +565,23 @@ pub struct ReloadDirs {
     /// directory at each reload (`FindSharedFiles` rereads the intent
     /// files), then this incoming folder. `None`: `dirs` as given.
     pub incoming: Option<(PathBuf, PathBuf)>,
+    /// The download categories' folders (`GetCatPath` 1 and on), walked
+    /// after the others.
+    pub categories: Vec<PathBuf>,
 }
 
 impl ReloadDirs {
     /// The folders a reload walks now.
-    fn now(&self) -> ReloadDirs {
+    pub(crate) fn now(&self) -> ReloadDirs {
         let mut r = self.clone();
         if let Some((config, incoming)) = &self.incoming {
             r.dirs = crate::config::shared_dirs(config);
             r.dirs.push(incoming.clone());
+        }
+        for c in &self.categories {
+            if !r.dirs.contains(c) {
+                r.dirs.push(c.clone());
+            }
         }
         r
     }

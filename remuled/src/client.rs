@@ -725,12 +725,30 @@ fn unix_now() -> u32 {
         .map_or(0, |d| d.as_secs() as u32)
 }
 
+/// `FindSharedFiles`: the categories' folders are shared too (the default
+/// one's being the incoming folder).
+fn category_folders(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    dirs.into_iter()
+        .skip(1)
+        .filter(|d| !d.as_os_str().is_empty())
+        .collect()
+}
+
 /// Scan the shared directories (and incoming), hashing what known.met does
 /// not know, as aMule does at start-up.
 fn share_files(c: &ClientConfig) -> Result<Arc<Mutex<SharedFiles>>, String> {
     let mut s = SharedFiles::load(&c.config).map_err(|e| format!("{}: {e}", c.config.display()))?;
     let mut dirs = c.share.clone();
     dirs.push(c.incoming.clone());
+    for d in category_folders(
+        c.ec.as_ref()
+            .map(|e| e.prefs.category_dirs())
+            .unwrap_or_default(),
+    ) {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
     let r = s.scan(
         &ScanOptions {
             dirs,
@@ -1070,6 +1088,11 @@ pub async fn run(
         dirs: c.share.iter().chain([&c.incoming]).cloned().collect(),
         reserved: vec![c.temp.clone(), c.config.clone()],
         incoming: Some((c.config.clone(), c.incoming.clone())),
+        categories: category_folders(
+            c.ec.as_ref()
+                .map(|e| e.prefs.category_dirs())
+                .unwrap_or_default(),
+        ),
     };
 
     let start = Instant::now();
@@ -1809,6 +1832,8 @@ pub async fn run(
                     // `GetIncomingDir` is read at each completion and each
                     // reload of the shared files.
                     Some(Control::CategoryDirs(dirs)) => {
+                        // Walked by the shared files' reloads from now on.
+                        reload_dirs.categories = category_folders(dirs.clone());
                         let _ = cmd.send(Command::SetCategoryDirs(dirs));
                     }
                     Some(Control::Incoming(dir)) => {

@@ -200,6 +200,7 @@ fn ecids_are_one_counter_and_last_while_shared() {
         dirs: vec![share.clone()],
         reserved: Vec::new(),
         incoming: None,
+        categories: Vec::new(),
     };
     ec_shared::reload_now(&shares, &dirs);
     let mut st = SharedState::default();
@@ -245,6 +246,7 @@ fn a_file_tells_its_upload_activity() {
         dirs: vec![share.clone()],
         reserved: Vec::new(),
         incoming: None,
+        categories: Vec::new(),
     };
     ec_shared::reload_now(&shares, &dirs);
     let mut st = SharedState::default();
@@ -302,6 +304,7 @@ async fn priorities_are_set_as_amule_sets_them() {
         dirs: vec![share.clone()],
         reserved: Vec::new(),
         incoming: None,
+        categories: Vec::new(),
     };
     ec_shared::reload_now(&shares, &dirs);
     let hash = shares.lock().unwrap().files()[0].0.hash;
@@ -590,6 +593,7 @@ fn comments_are_read_from_amule_conf() {
         dirs: vec![share.clone()],
         reserved: Vec::new(),
         incoming: None,
+        categories: Vec::new(),
     };
     ec_shared::reload_now(&shares, &dirs);
     let hash = shares.lock().unwrap().files()[0].0.hash;
@@ -641,4 +645,37 @@ fn complete_sources_are_guessed_as_amule_guesses_them() {
     let silent: Vec<(&[bool], u16)> = (0..24).map(|_| (&half[..], 30)).collect();
     // Nobody has part 1: 0 seen, they all say 30.
     assert_eq!(complete_sources(&silent), (30, 0, 30));
+}
+
+/// `FindSharedFiles`: a reload walks the download categories' folders
+/// after the others, once each.
+#[test]
+fn a_reload_shares_the_category_folders() {
+    let d = TempDir::new("cat-folders");
+    let share = d.0.join("share");
+    let films = d.0.join("films");
+    for (dir, name) in [(&share, "a.bin"), (&films, "film.bin")] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(name), name.as_bytes()).unwrap();
+    }
+    let shares = Mutex::new(SharedFiles::load(&d.0).unwrap());
+    let mut dirs = ReloadDirs {
+        dirs: vec![share.clone()],
+        reserved: Vec::new(),
+        incoming: None,
+        categories: Vec::new(),
+    };
+    ec_shared::reload_now(&shares, &dirs.now());
+    let mut st = SharedState::default();
+    assert_eq!(st.list(&shares.lock().unwrap()).len(), 1);
+    // A category's folder, and one that is already shared.
+    dirs.categories = vec![films.clone(), share.clone()];
+    assert_eq!(dirs.now().dirs, [share.clone(), films.clone()]);
+    ec_shared::reload_now(&shares, &dirs.now());
+    let names: Vec<_> = st
+        .list(&shares.lock().unwrap())
+        .into_iter()
+        .map(|f| f.name)
+        .collect();
+    assert_eq!(names, ["a.bin", "film.bin"]);
 }

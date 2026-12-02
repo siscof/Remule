@@ -509,6 +509,31 @@ fn bad_and_duplicate_sources_are_refused() {
         .is_empty());
 }
 
+/// `MaxSourcesPerFile` changed while running: the sources taken from then
+/// on follow it.
+#[test]
+fn the_source_limit_follows_a_change() {
+    let (_dir, _d, h, mut q) = setup("q-max-sources");
+    let now = Instant::now();
+    let ep = |i: u8| Endpoint::new(SocketAddrV4::new(Ipv4Addr::new(30, 0, 0, i), 4662));
+    let mut t = tuning();
+    t.max_sources_per_file = 2;
+    q.set_tuning(&t);
+    for i in 1..=3 {
+        q.add_source(h.ed2k, ep(i), Origin::Kad, now);
+    }
+    assert_eq!(q.source_count(&h.ed2k), 2);
+    t.max_sources_per_file = 3;
+    q.set_tuning(&t);
+    q.add_source(h.ed2k, ep(3), Origin::Kad, now);
+    assert_eq!(q.source_count(&h.ed2k), 3);
+}
+
+/// The settings a running queue starts from.
+fn tuning() -> crate::downloader::Tuning {
+    crate::downloader::Tuning::default()
+}
+
 #[test]
 fn sources_the_ip_filter_blocks_are_refused() {
     use crate::ip_filter::AddressFilter;

@@ -162,6 +162,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         max_upload: a.max_upload,
         slot_allocation: 10,
         queue_size: 5000,
+        max_sources_per_file: 300,
         upload: sharing,
         share: a.share.clone(),
         reachable: a.reachable,

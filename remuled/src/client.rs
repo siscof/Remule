@@ -126,6 +126,8 @@ pub struct ClientConfig {
     pub slot_allocation: u32,
     /// `QueueSizePref` × 100: peers kept waiting for an upload slot.
     pub queue_size: usize,
+    /// `MaxSourcesPerFile`: sources kept per download.
+    pub max_sources_per_file: usize,
     /// Share the incoming directory and [`ClientConfig::share`], and upload
     /// to those who ask.
     pub upload: bool,
@@ -922,6 +924,7 @@ pub async fn run(
     ));
     let mut qc = QueueConfig::new(ours, c.incoming.clone());
     qc.max_connections = c.max_connections;
+    qc.max_sources_per_file = c.max_sources_per_file;
     qc.identity = Some(c.identity.clone());
     qc.filter_lan = !c.allow_lan;
     qc.reask = c.reask;
@@ -1791,6 +1794,7 @@ pub async fn run(
                     Some(Control::Tuning(t)) => {
                         c.slot_allocation = t.slot_allocation_kbps;
                         c.queue_size = t.queue_size;
+                        c.max_sources_per_file = t.max_sources_per_file;
                         let _ = cmd.send(Command::SetTuning(t));
                     }
                     Some(Control::Nick(nick)) => {
@@ -2067,7 +2071,7 @@ pub async fn run(
                         let (tx, rx) = oneshot::channel();
                         if cmd.send(Command::Progress(tx)).is_ok() {
                             if let Ok((files, _)) = rx.await {
-                                let max_udp = crate::global_sources::max_sources_udp(300);
+                                let max_udp = crate::global_sources::max_sources_udp(c.max_sources_per_file.min(u32::MAX as usize) as u32);
                                 let downloads: Vec<crate::global_sources::Wanted> = files.iter()
                                     .filter(|f| matches!(f.status, remule_core::part_file::Status::Ready | remule_core::part_file::Status::Empty)
                                         && !f.paused && !f.stopped && !f.done

@@ -461,6 +461,10 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         slot_allocation: conf_int(&conf, "/eMule/SlotAllocation")
             .map_or(10, |n| n.clamp(1, i64::from(u32::MAX)) as u32),
         // aMule keeps it in a byte (`s_iQueueSize`), in hundreds.
+        // `GetMaxSourcePerFile`, kept in 16 bits.
+        max_sources_per_file: usize::from(
+            conf_int(&conf, "/eMule/MaxSourcesPerFile").map_or(300, |n| n as u16),
+        ),
         queue_size: usize::from(conf_int(&conf, "/eMule/QueueSizePref").map_or(50, |n| n as u8))
             * 100,
         upload: true,

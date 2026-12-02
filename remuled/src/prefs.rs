@@ -1551,6 +1551,7 @@ impl PrefStore {
             slot_allocation_kbps: self
                 .int(EC_TAG_CONN_SLOT_ALLOCATION)
                 .clamp(1, u32::MAX.into()) as u32,
+            max_sources_per_file: usize::from(self.int(EC_TAG_CONN_MAX_FILE_SOURCES) as u16),
             // `SetQueueSize`: hundreds, kept in a byte.
             queue_size: usize::from((self.int(EC_TAG_CORETW_UL_QUEUE) / 100) as u8) * 100,
         }

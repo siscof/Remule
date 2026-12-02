@@ -177,6 +177,8 @@ pub struct Tuning {
     pub slot_allocation_kbps: u32,
     /// `QueueSizePref` × 100: peers kept waiting for an upload slot.
     pub queue_size: usize,
+    /// `MaxSourcesPerFile`: sources kept per download.
+    pub max_sources_per_file: usize,
 }
 
 impl Default for Tuning {
@@ -184,6 +186,7 @@ impl Default for Tuning {
         Tuning {
             slot_allocation_kbps: 10,
             queue_size: 5000,
+            max_sources_per_file: 300,
         }
     }
 }
@@ -665,6 +668,7 @@ pub async fn run_with(
                         Vec::new()
                     }
                     Some(Command::SetTuning(t)) => {
+                        queue.set_tuning(&t);
                         if let Some(up) = uploader.as_mut() {
                             up.queue_mut().set_tuning(&t);
                         }

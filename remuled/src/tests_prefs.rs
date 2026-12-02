@@ -583,6 +583,8 @@ async fn changed_tuning_reaches_the_client() {
     // `SetQueueSize`: in hundreds.
     expect.queue_size = 1200;
     change(TWEAKS, EC_TAG_CORETW_UL_QUEUE, 1250, expect);
+    expect.max_sources_per_file = 40;
+    change(CONN, EC_TAG_CONN_MAX_FILE_SOURCES, 40, expect);
     for (req, expect) in changes {
         ec::answer(&req, &s, false, &tx, &mut cv).await;
         match rx.try_recv() {

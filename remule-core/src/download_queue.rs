@@ -706,6 +706,12 @@ impl DownloadQueue {
         self.config.ours.kad_port = port;
     }
 
+    /// The settings changed while running: the sources taken and the
+    /// connections made from now on follow them.
+    pub fn set_tuning(&mut self, t: &crate::downloader::Tuning) {
+        self.config.max_sources_per_file = t.max_sources_per_file;
+    }
+
     /// Our nick, in the hellos from now on.
     pub fn set_nick(&mut self, nick: &str) {
         self.config.ours.name = Some(nick.to_string());

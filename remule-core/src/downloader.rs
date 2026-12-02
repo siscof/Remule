@@ -45,6 +45,15 @@ use ed2k_types::ed2k::client_udp::Opcode as UdpOpcode;
 /// What the application can tell a running downloader.
 #[derive(Debug)]
 pub enum Command {
+    /// `CDownloadQueue::CheckDiskspace`: `free` bytes free in the temp
+    /// folder, `min_free` to be kept (`CheckDiskspace`, `MinFreeDiskSpace`).
+    CheckDiskSpace {
+        free: u64,
+        min_free: u64,
+    },
+    /// `CClientList::FilterQueues`: every peer the IP filter now blocks is
+    /// hung up on and forgotten, sources and the upload queue's alike.
+    FilterClients,
     AddFile(Box<PartFile>),
     AddSources {
         file: Md4Hash,
@@ -187,6 +196,8 @@ pub struct Tuning {
     pub max_sources_per_file: usize,
     /// `MaxConnections`: connections at once.
     pub max_connections: usize,
+    /// `MaxConnectionsPerFiveSeconds`: connections opened in five seconds.
+    pub max_conn_per_five: usize,
     /// `StartNextFile`: a completed or cancelled download resumes a paused
     /// one.
     pub start_next_file: bool,
@@ -196,6 +207,12 @@ pub struct Tuning {
     pub start_next_alpha: bool,
     /// `ParanoidFiltering`: hellos claiming another HighID are refused.
     pub paranoid: bool,
+    /// `PreviewPrio`: archives' and videos' first and last parts first.
+    pub preview_prio: bool,
+    /// `FileBufferSizePref` in bytes: buffered before a download writes.
+    pub file_buffer: u64,
+    /// `AICHTrust`: the AICH root reported most is trusted.
+    pub aich_trust_every_hash: bool,
     /// `SourceReaskMinutes`: before asking a source again.
     pub reask: Duration,
     /// `FilterLanIPs`: LAN and loopback addresses are not taken as sources.
@@ -209,10 +226,15 @@ impl Default for Tuning {
             queue_size: 5000,
             max_sources_per_file: 300,
             max_connections: 500,
+            max_conn_per_five: 50,
             start_next_file: false,
             start_next_same_cat: false,
             start_next_alpha: false,
             paranoid: true,
+            preview_prio: false,
+            // aMule's default, 16 steps of 15000 bytes.
+            file_buffer: 16 * 15000,
+            aich_trust_every_hash: false,
             reask: Duration::from_secs(15 * 60),
             filter_lan: true,
         }
@@ -704,6 +726,33 @@ pub async fn run_with(
                             up.queue_mut().set_max_upload(up_kbps);
                         }
                         Vec::new()
+                    }
+                    Some(Command::CheckDiskSpace { free, min_free }) => {
+                        let mut out = Vec::new();
+                        queue.check_disk_space(free, min_free, now, &mut out);
+                        out
+                    }
+                    Some(Command::FilterClients) => {
+                        let mut out = Vec::new();
+                        queue.filter_clients(now, &mut out);
+                        if let Some(up) = uploader.as_mut() {
+                            let waiting: Vec<Md4Hash> = up
+                                .queue()
+                                .waiting(now)
+                                .into_iter()
+                                .filter(|w| matches!(w.ip, std::net::IpAddr::V4(ip) if queue.blocks(ip)))
+                                .map(|w| w.user_hash)
+                                .collect();
+                            for h in waiting {
+                                up.queue_mut().remove(&h);
+                            }
+                        }
+                        for (conn, a) in &peer_addrs {
+                            if matches!(a, SocketAddr::V4(v4) if queue.blocks(*v4.ip())) {
+                                out.push(Action::Close { conn: *conn });
+                            }
+                        }
+                        out
                     }
                     Some(Command::SetTuning(t)) => {
                         queue.set_tuning(&t);

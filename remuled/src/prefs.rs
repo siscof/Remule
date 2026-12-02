@@ -881,7 +881,7 @@ const ROWS: &[Row] = &[
         EC_TAG_IPFILTER_UPDATE_URL,
         Str,
         "/eMule/IPFilterURL",
-        S("https://upd.emule-security.org/ipfilter.zip"),
+        S(crate::config::DEFAULT_IPFILTER_URL),
         Rw,
     ),
     row(
@@ -1232,6 +1232,17 @@ fn lines(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// How the IP filter is applied ([`PrefStore::ip_filter_settings`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilterSettings {
+    /// `IpFilterClients`: peers are filtered.
+    pub clients: bool,
+    /// `IpFilterServers`: servers are filtered.
+    pub servers: bool,
+    /// `FilterLevel`: ranges below it are blocked.
+    pub level: u32,
+}
+
 /// The switches that apply while running ([`PrefStore::switches`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Switches {
@@ -1239,10 +1250,14 @@ pub struct Switches {
     pub new_files_paused: bool,
     /// `/eMule/AddServerListFromServer`
     pub add_servers_from_server: bool,
+    /// `/eMule/AddServerListFromClient`
+    pub add_servers_from_client: bool,
     /// `/eMule/Reconnect`
     pub reconnect: bool,
     /// `/eMule/AutoConnectStaticOnly`
     pub static_only: bool,
+    /// `/eMule/Scoresystem`
+    pub score: bool,
     /// `/eMule/DeadServerRetry` when `/eMule/RemoveDeadServer` is on.
     pub dead_server_retries: Option<u32>,
     /// `/eMule/ShareHiddenFiles`
@@ -1251,6 +1266,14 @@ pub struct Switches {
     pub new_auto_up: bool,
     /// `/eMule/DAPPref`
     pub new_auto_down: bool,
+    /// `/eMule/AllocateFullFile`
+    pub alloc_full: bool,
+    /// `/eMule/OnlineSignature`, and `OnlineSignatureUpdate` (seconds).
+    pub online_sig: bool,
+    pub online_sig_every: std::time::Duration,
+    /// `/eMule/CheckDiskspace` with `/eMule/MinFreeDiskSpace`, in bytes
+    /// (0 when not checked).
+    pub min_free_space: u64,
     /// `/eMule/ServerKeepAliveTimeout` (zero: off).
     pub server_keepalive: std::time::Duration,
     /// `/eMule/KadSourceReaskMinutes`
@@ -1564,12 +1587,22 @@ impl PrefStore {
 
     /// The switches aMule reads each time it needs them, so a change
     /// applies at once.
+    pub fn ip_filter_settings(&self) -> FilterSettings {
+        FilterSettings {
+            clients: self.int(EC_TAG_IPFILTER_CLIENTS) != 0,
+            servers: self.int(EC_TAG_IPFILTER_SERVERS) != 0,
+            level: self.int(EC_TAG_IPFILTER_LEVEL).min(255) as u32,
+        }
+    }
+
     pub fn switches(&self) -> Switches {
         Switches {
             new_files_paused: self.int(EC_TAG_FILES_NEW_PAUSED) != 0,
             add_servers_from_server: self.int(EC_TAG_SERVERS_ADD_FROM_SERVER) != 0,
+            add_servers_from_client: self.int(EC_TAG_SERVERS_ADD_FROM_CLIENT) != 0,
             reconnect: self.int(EC_TAG_CONN_RECONNECT) != 0,
             static_only: self.int(EC_TAG_SERVERS_AUTOCONN_STATIC_ONLY) != 0,
+            score: self.int(EC_TAG_SERVERS_USE_SCORE_SYSTEM) != 0,
             dead_server_retries: (self.int(EC_TAG_SERVERS_REMOVE_DEAD) != 0).then(|| {
                 self.int(EC_TAG_SERVERS_DEAD_SERVER_RETRIES)
                     .min(u32::MAX.into()) as u32
@@ -1577,6 +1610,13 @@ impl PrefStore {
             share_hidden: self.int(EC_TAG_DIRECTORIES_SHARE_HIDDEN) != 0,
             new_auto_up: self.int(EC_TAG_FILES_NEW_AUTO_UL_PRIO) != 0,
             new_auto_down: self.int(EC_TAG_FILES_NEW_AUTO_DL_PRIO) != 0,
+            alloc_full: self.int(EC_TAG_FILES_ALLOC_FULL_SIZE) != 0,
+            online_sig: self.int(EC_TAG_ONLINESIG_ENABLED) != 0,
+            online_sig_every: std::time::Duration::from_secs(self.int(EC_TAG_ONLINESIG_UPDATE)),
+            min_free_space: crate::config::min_free_space(
+                self.int(EC_TAG_FILES_CHECK_FREE_SPACE) != 0,
+                self.int(EC_TAG_FILES_MIN_FREE_SPACE),
+            ),
             kad_max_searches: crate::client::kad_max_searches(
                 self.int(EC_TAG_CORETW_KAD_MAX_SEARCHES),
             ),
@@ -1595,10 +1635,14 @@ impl PrefStore {
                 .clamp(1, u32::MAX.into()) as u32,
             max_sources_per_file: usize::from(self.int(EC_TAG_CONN_MAX_FILE_SOURCES) as u16),
             max_connections: usize::from(self.int(EC_TAG_CONN_MAX_CONN) as u16),
+            max_conn_per_five: usize::from(self.int(EC_TAG_CORETW_MAX_CONN_PER_FIVE) as u16),
             start_next_file: self.int(EC_TAG_FILES_START_NEXT_PAUSED) != 0,
             start_next_same_cat: self.int(EC_TAG_FILES_RESUME_SAME_CAT) != 0,
             start_next_alpha: self.int(EC_TAG_FILES_START_NEXT_ALPHA) != 0,
             paranoid: self.int(EC_TAG_IPFILTER_PARANOID) != 0,
+            preview_prio: self.int(EC_TAG_FILES_PREVIEW_PRIO) != 0,
+            file_buffer: self.int(EC_TAG_CORETW_FILEBUFFER),
+            aich_trust_every_hash: self.int(EC_TAG_FILES_AICH_TRUST) != 0,
             filter_lan: self.int(EC_TAG_IPFILTER_FILTER_LAN) != 0,
             reask: std::time::Duration::from_secs(
                 60 * (self.int(EC_TAG_CORETW_SOURCE_REASK_MS) / 60000).clamp(15, 60),

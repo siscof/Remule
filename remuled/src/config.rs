@@ -95,29 +95,50 @@ pub fn user_hash(dir: &Path) -> Result<Md4Hash, String> {
 }
 
 /// Every folder at and below `root`, in a stable order. Unreadable ones
-/// are left out.
-fn expand_recursive(root: &Path, out: &mut Vec<PathBuf>) {
+/// are left out. Links to folders are followed when `follow` says
+/// (`FollowSymlinksInShares`), each folder walked once however reached.
+fn expand_recursive(
+    root: &Path,
+    follow: bool,
+    seen: &mut std::collections::HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) {
+    if follow {
+        let real = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        if !seen.insert(real) {
+            return;
+        }
+    }
     out.push(root.to_path_buf());
     let Ok(rd) = std::fs::read_dir(root) else {
         return;
     };
     let mut subs: Vec<PathBuf> = rd
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| {
+            if follow {
+                std::fs::metadata(e.path()).is_ok_and(|m| m.is_dir())
+            } else {
+                // Not followed: a link is not a folder here.
+                e.file_type().is_ok_and(|t| t.is_dir())
+            }
+        })
         .map(|e| e.path())
         .collect();
     subs.sort();
     for s in subs {
-        expand_recursive(&s, out);
+        expand_recursive(&s, follow, seen, out);
     }
 }
 
-/// The shared folders of a config directory, recursive ones expanded.
-pub fn shared_dirs(dir: &Path) -> Vec<PathBuf> {
+/// The shared folders of a config directory, recursive ones expanded
+/// (links to folders followed when `follow` says).
+pub fn shared_dirs(dir: &Path, follow: bool) -> Vec<PathBuf> {
     let d = shared_dir_intents(dir);
     let mut out: Vec<PathBuf> = d.explicit.iter().map(PathBuf::from).collect();
+    let mut seen = std::collections::HashSet::new();
     for r in &d.recursive {
-        expand_recursive(Path::new(r), &mut out);
+        expand_recursive(Path::new(r), follow, &mut seen, &mut out);
     }
     let mut seen = std::collections::HashSet::new();
     out.retain(|p| seen.insert(p.clone()));
@@ -137,21 +158,29 @@ pub fn shared_dir_intents(dir: &Path) -> shareddir_dat::SharedDirs {
 /// The servers of a `server.met`, high priority first, then normal, then
 /// low, each in file order. Servers known only by name are left out.
 pub fn servers(met: &ServerMet) -> Vec<std::net::SocketAddr> {
-    with_statics(met, &[])
+    with_statics(met, &[], true)
 }
 
-/// [`servers`], with `staticservers.dat`'s added after the others and
-/// their priority taking the place of the list's (`LoadStaticServers`).
-pub fn with_statics(
-    met: &ServerMet,
-    statics: &[crate::ec_servers::StaticServer],
-) -> Vec<std::net::SocketAddr> {
-    let rank = |p: u32| match p {
+/// `ServerPriorityComparator`: high first, then normal, then low.
+pub fn priority_rank(preference: u32) -> u8 {
+    match preference {
         PRIORITY_HIGH => 0,
         PRIORITY_NORMAL => 1,
         PRIORITY_LOW => 2,
         _ => 1,
-    };
+    }
+}
+
+/// [`servers`], with `staticservers.dat`'s added after the others and
+/// their priority taking the place of the list's (`LoadStaticServers`).
+/// With `score` (`Scoresystem`) they are tried by priority, high first
+/// (`CServerList::Sort`); else in the list's order.
+pub fn with_statics(
+    met: &ServerMet,
+    statics: &[crate::ec_servers::StaticServer],
+    score: bool,
+) -> Vec<std::net::SocketAddr> {
+    let rank = |p: u32| if score { priority_rank(p) } else { 0 };
     let mut infos: Vec<ServerInfo> = met.servers.iter().map(ServerInfo::from_record).collect();
     // Those known by host name join once resolved.
     for (st, addr) in statics.iter().filter_map(|st| Some((st, st.addr()?))) {
@@ -168,7 +197,7 @@ pub fn with_statics(
             }),
         }
     }
-    let mut v: Vec<(u32, std::net::SocketAddr)> = infos
+    let mut v: Vec<(u8, std::net::SocketAddr)> = infos
         .into_iter()
         .filter_map(|s| {
             let ip = s.ip.filter(|ip| !ip.is_unspecified())?;
@@ -303,6 +332,37 @@ pub fn ip_filter(
     ))
 }
 
+/// `FollowSymlinksInShares`, on unless set off.
+fn follow_symlinks(conf: &ConfFile) -> bool {
+    conf_int(conf, "/eMule/FollowSymlinksInShares").is_none_or(|v| v != 0)
+}
+
+/// `GetMinFreeDiskSpace`: the megabytes to keep free, in bytes, when
+/// `IsCheckDiskspaceEnabled`; else none.
+pub fn min_free_space(check: bool, mb: u64) -> u64 {
+    if check {
+        mb.saturating_mul(1 << 20)
+    } else {
+        0
+    }
+}
+
+/// aMule's `IPFilterURL` default.
+pub const DEFAULT_IPFILTER_URL: &str = "https://upd.emule-security.org/ipfilter.zip";
+
+/// `CIPFilter::CIPFilter`: with `IPFilterAutoLoad` on and a URL, the
+/// filter is updated from it once loaded.
+pub fn ipfilter_auto_update(conf: &ConfFile) -> Option<String> {
+    let on = conf
+        .get("/eMule/IPFilterAutoLoad")
+        .and_then(ed2k_formats::amule_conf::parse_long)
+        .is_some_and(|v| v != 0);
+    let url = conf
+        .get("/eMule/IPFilterURL")
+        .unwrap_or(DEFAULT_IPFILTER_URL);
+    (on && !url.is_empty()).then(|| url.to_owned())
+}
+
 /// The system-wide IP filter (`IPFilterSystem`): `ipfilter.dat` in the
 /// shared data folder, `/usr/share/amule` (next to the program on Windows).
 pub fn system_ip_filter() -> PathBuf {
@@ -359,6 +419,11 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         .and_then(ed2k_formats::amule_conf::parse_long)
         .is_some_and(|v| v != 0);
 
+    // `Scoresystem`, on unless set off.
+    let score = conf
+        .get("/eMule/Scoresystem")
+        .and_then(ed2k_formats::amule_conf::parse_long)
+        .is_none_or(|v| v != 0);
     let servers = if prefs.connect_to_ed2k {
         crate::bootstrap::unpack_local_server_met(dir, &mut notes);
         let statics = crate::ec_servers::read_static_servers(dir);
@@ -369,7 +434,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         };
         match read_opt(&dir.join("server.met")) {
             Some(b) => match ServerMet::read(&b) {
-                Ok(m) => with_statics(&m, &statics),
+                Ok(m) => with_statics(&m, &statics, score),
                 Err(e) => {
                     notes.push(format!("server.met: {e}"));
                     with_statics(
@@ -378,10 +443,11 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
                             ..empty
                         },
                         &statics,
+                        score,
                     )
                 }
             },
-            None => with_statics(&empty, &statics),
+            None => with_statics(&empty, &statics, score),
         }
     } else {
         Vec::new()
@@ -421,13 +487,18 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
             .unwrap_or(0),
         user_hash: user_hash(dir)?,
         identity: load_identity(&dir.join("cryptkey.dat"))?,
+        // `InitalizeCrypting`: at start only.
+        sec_ident: conf_int(&conf, "/ExternalConnect/UseSecIdent").is_none_or(|v| v != 0),
         servers,
         obfuscate_server: false,
         autoconnect: prefs.autoconnect,
         reconnect: prefs.reconnect,
+        score,
         new_files_paused: conf
             .get("/eMule/AddNewFilesPaused")
             .and_then(ed2k_formats::amule_conf::parse_long)
+            .is_some_and(|v| v != 0),
+        add_servers_from_client: conf_int(&conf, "/eMule/AddServerListFromClient")
             .is_some_and(|v| v != 0),
         add_servers_from_server: conf
             .get("/eMule/AddServerListFromServer")
@@ -468,8 +539,21 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         queue_size: usize::from(conf_int(&conf, "/eMule/QueueSizePref").map_or(50, |n| n as u8))
             * 100,
         upload: true,
-        share: shared_dirs(dir),
+        share: shared_dirs(dir, follow_symlinks(&conf)),
         new_auto_down: conf_int(&conf, "/eMule/DAPPref").is_none_or(|v| v != 0),
+        alloc_full: conf_int(&conf, "/eMule/AllocateFullFile").is_some_and(|v| v != 0),
+        online_sig: conf_int(&conf, "/eMule/OnlineSignature").is_some_and(|v| v != 0),
+        online_sig_dir: conf
+            .get("/eMule/OSDirectory")
+            .filter(|d| !d.is_empty())
+            .map_or_else(|| dir.to_owned(), PathBuf::from),
+        online_sig_every: Duration::from_secs(
+            conf_int(&conf, "/eMule/OnlineSignatureUpdate").map_or(5, |s| s.max(0) as u64),
+        ),
+        min_free_space: min_free_space(
+            conf_int(&conf, "/eMule/CheckDiskspace").is_none_or(|v| v != 0),
+            conf_int(&conf, "/eMule/MinFreeDiskSpace").map_or(500, |m| m.max(0) as u64),
+        ),
         kad_max_searches: crate::client::kad_max_searches(
             conf_int(&conf, "/eMule/KadMaxSourceSearches").map_or(30, |n| n.max(0) as u64),
         ),
@@ -481,6 +565,8 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
             60 * conf_int(&conf, "/eMule/ServerKeepAliveTimeout").map_or(0, |m| m.max(0) as u64),
         ),
         share_hidden: conf_int(&conf, "/eMule/ShareHiddenFiles").is_some_and(|v| v != 0),
+        follow_symlinks: follow_symlinks(&conf),
+        ipfilter_auto_update: ipfilter_auto_update(&conf),
         new_auto_up: conf_int(&conf, "/eMule/UAPPref").is_none_or(|v| v != 0),
         // Not assumed: a HighID login or Kad's firewall check tell as it runs.
         reachable: false,

@@ -373,6 +373,7 @@ async fn ask(req: Packet, s: &Status, shutting_down: bool) -> (Packet, bool, Vec
                 Control::CategoryDirs(d) => seen.push(format!("category dirs {d:?}")),
                 Control::Switches(s) => seen.push(format!("switches {s:?}")),
                 Control::Tuning(t) => seen.push(format!("tuning {t:?}")),
+                Control::IpFilterSettings(f) => seen.push(format!("ipfilter settings {f:?}")),
                 Control::Limits { up_kbps, down_kbps } => {
                     seen.push(format!("limits {up_kbps}/{down_kbps}"))
                 }
@@ -601,6 +602,7 @@ fn download_ids_and_speeds_last_while_the_download_does() {
         done,
         paused,
         stopped: paused,
+        insufficient: false,
         status,
         transferred,
         part_met_name: "012.part".into(),
@@ -651,6 +653,13 @@ fn download_ids_and_speeds_last_while_the_download_does() {
         (v[0].ecid, v[0].speed, v[0].status),
         (one, 3000, ec::ps::READY)
     );
+    // Paused for want of disk space: `PS_INSUFFICIENT`.
+    let short = FileProgress {
+        insufficient: true,
+        ..p(2, 50, S::Ready, true, false)
+    };
+    let v = ids.view(&[short], temp);
+    assert_eq!(v[0].status, ec::ps::INSUFFICIENT);
     // Gone, and back: a new ID. Finished: complete.
     let v = ids.view(&[p(2, 50, S::Complete, false, true)], temp);
     assert_eq!((v[0].ecid, v[0].status), (two, ec::ps::COMPLETE));

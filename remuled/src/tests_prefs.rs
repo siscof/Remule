@@ -541,10 +541,16 @@ async fn changed_settings_reach_the_client() {
             assert!(sw.new_files_paused);
             assert!(sw.reconnect, "unchanged, on by default");
             assert!(!sw.add_servers_from_server && !sw.static_only);
+            assert!(!sw.add_servers_from_client, "off by default");
             assert_eq!(sw.dead_server_retries, Some(3), "on by default, 3 tries");
             assert!(!sw.share_hidden, "off by default");
             assert!(sw.new_auto_up, "on by default");
             assert!(sw.new_auto_down, "on by default");
+            assert!(!sw.alloc_full, "off by default");
+            assert!(sw.score, "on by default");
+            assert!(!sw.online_sig, "off by default");
+            assert_eq!(sw.online_sig_every, std::time::Duration::from_secs(5));
+            assert_eq!(sw.min_free_space, 500 << 20, "checked, 500 MB");
             assert!(sw.server_keepalive.is_zero(), "off by default");
             assert_eq!(sw.kad_reask, std::time::Duration::from_secs(30 * 60));
             assert_eq!(sw.kad_max_searches, 30);
@@ -638,6 +644,14 @@ async fn changed_tuning_reaches_the_client() {
     change(FILES, EC_TAG_FILES_START_NEXT_ALPHA, 1, expect);
     expect.paranoid = false;
     change(EC_TAG_PREFS_SECURITY, EC_TAG_IPFILTER_PARANOID, 0, expect);
+    expect.preview_prio = true;
+    change(FILES, EC_TAG_FILES_PREVIEW_PRIO, 1, expect);
+    expect.file_buffer = 3 * 15000;
+    change(TWEAKS, EC_TAG_CORETW_FILEBUFFER, 3 * 15000, expect);
+    expect.aich_trust_every_hash = true;
+    change(FILES, EC_TAG_FILES_AICH_TRUST, 1, expect);
+    expect.max_conn_per_five = 20;
+    change(TWEAKS, EC_TAG_CORETW_MAX_CONN_PER_FIVE, 20, expect);
     // `SetSourceReaskTime`: whole minutes, 15 to 60.
     expect.reask = std::time::Duration::from_secs(20 * 60);
     change(
@@ -726,5 +740,101 @@ fn kad_source_searches_at_once_are_kept_in_range() {
         );
         assert_eq!(max(&s), kept);
         assert_eq!(s.switches().kad_max_searches, kept as usize);
+    }
+}
+
+#[tokio::test]
+async fn changed_ip_filter_settings_reach_the_client() {
+    use crate::ec::{self, Control};
+    let d = TempDir::new("ipfilter-live");
+    let prefs = std::sync::Mutex::new(store(&d.0, ""));
+    let history = std::sync::Mutex::new(crate::graphs::History::new());
+    let mut cv = ec::ConnView {
+        log: crate::applog::global().cursor(),
+        partial: false,
+        search: Default::default(),
+        update: Default::default(),
+        prefs: &prefs,
+        history: &history,
+        version: "remuled test",
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let s = ec::Status::default();
+    let security = |tags: Vec<Tag>| {
+        let mut page = Tag::empty(EC_TAG_PREFS_SECURITY);
+        for t in tags {
+            page = page.with(t);
+        }
+        Packet::new(EC_OP_SET_PREFERENCES).with(page)
+    };
+    let mut expect = crate::prefs::FilterSettings {
+        clients: true,
+        servers: true,
+        level: 127,
+    };
+    assert_eq!(prefs.lock().unwrap().ip_filter_settings(), expect);
+    // `IpFilterClients` off, then on again.
+    expect.clients = false;
+    ec::answer(
+        &security(vec![Tag::int(EC_TAG_IPFILTER_CLIENTS, 0)]),
+        &s,
+        false,
+        &tx,
+        &mut cv,
+    )
+    .await;
+    match rx.try_recv() {
+        Ok(Control::IpFilterSettings(f)) => assert_eq!(f, expect),
+        other => panic!("{other:?}"),
+    }
+    ec::answer(
+        &security(vec![Tag::int(EC_TAG_IPFILTER_CLIENTS, 0)]),
+        &s,
+        false,
+        &tx,
+        &mut cv,
+    )
+    .await;
+    assert!(rx.try_recv().is_err(), "unchanged");
+    expect.clients = true;
+    ec::answer(
+        &security(vec![Tag::int(EC_TAG_IPFILTER_CLIENTS, 1)]),
+        &s,
+        false,
+        &tx,
+        &mut cv,
+    )
+    .await;
+    match rx.try_recv() {
+        Ok(Control::IpFilterSettings(f)) => assert_eq!(f, expect),
+        other => panic!("{other:?}"),
+    }
+    // `IpFilterServers` off.
+    expect.servers = false;
+    ec::answer(
+        &security(vec![Tag::int(EC_TAG_IPFILTER_SERVERS, 0)]),
+        &s,
+        false,
+        &tx,
+        &mut cv,
+    )
+    .await;
+    match rx.try_recv() {
+        Ok(Control::IpFilterSettings(f)) => assert_eq!(f, expect),
+        other => panic!("{other:?}"),
+    }
+    // A new `FilterLevel`.
+    expect.level = 200;
+    ec::answer(
+        &security(vec![Tag::int(EC_TAG_IPFILTER_LEVEL, 200)]),
+        &s,
+        false,
+        &tx,
+        &mut cv,
+    )
+    .await;
+    match rx.try_recv() {
+        Ok(Control::IpFilterSettings(f)) => assert_eq!(f, expect),
+        other => panic!("{other:?}"),
     }
 }

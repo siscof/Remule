@@ -570,6 +570,8 @@ pub struct ReloadDirs {
     pub categories: Vec<PathBuf>,
     /// `ShareHiddenFiles`: files whose names start with a dot are shared.
     pub hidden: bool,
+    /// `FollowSymlinksInShares`.
+    pub follow_symlinks: bool,
 }
 
 impl ReloadDirs {
@@ -577,7 +579,7 @@ impl ReloadDirs {
     pub(crate) fn now(&self) -> ReloadDirs {
         let mut r = self.clone();
         if let Some((config, incoming)) = &self.incoming {
-            r.dirs = crate::config::shared_dirs(config);
+            r.dirs = crate::config::shared_dirs(config, self.follow_symlinks);
             r.dirs.push(incoming.clone());
         }
         for c in &self.categories {
@@ -1041,6 +1043,7 @@ pub fn reload_now(shares: &Mutex<SharedFiles>, dirs: &ReloadDirs) {
         dirs: dirs.dirs.clone(),
         reserved: dirs.reserved.clone(),
         hidden: dirs.hidden,
+        no_follow_symlinks: !dirs.follow_symlinks,
     };
     let (before, to_hash) = {
         let mut s = shares.lock().unwrap_or_else(|e| e.into_inner());

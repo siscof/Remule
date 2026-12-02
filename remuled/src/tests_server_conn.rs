@@ -147,3 +147,21 @@ fn the_user_disconnects_stops_and_changes_the_list() {
     assert_eq!(c.servers(), [addr(2), addr(3), addr(4)]);
     assert_eq!(c.failed(t), connect(4, false));
 }
+
+/// `Scoresystem` turned on: `CServerList::Sort` by priority, equals keeping
+/// their order, the sweep starting from the first.
+#[test]
+fn a_sort_by_priority_starts_the_sweep_over() {
+    let mut c = Connector::new(vec![addr(1), addr(2), addr(3)], false, true);
+    let now = Instant::now();
+    assert_eq!(c.start(now), connect(1, false));
+    c.stop();
+    // 3 high, 1 low, 2 normal.
+    c.sort_by_rank(|a| match *a {
+        a if a == addr(3) => 0,
+        a if a == addr(1) => 2,
+        _ => 1,
+    });
+    assert_eq!(c.servers(), [addr(3), addr(2), addr(1)]);
+    assert_eq!(c.start(now), connect(3, false));
+}

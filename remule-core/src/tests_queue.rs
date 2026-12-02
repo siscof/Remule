@@ -817,7 +817,12 @@ fn connections_respect_the_limits() {
 #[test]
 fn a_corrupt_part_is_recovered_through_aich() {
     let (_dir, d, h, mut q) = setup("q-aich");
-    q.file_mut(&h.ed2k).unwrap().set_trust_every_aich_hash(true);
+    // `AICHTrust`, as the preferences hand it over.
+    q.set_tuning(&crate::downloader::Tuning {
+        aich_trust_every_hash: true,
+        ..tuning()
+    });
+    assert!(q.file(&h.ed2k).unwrap().trusts_every_aich_hash());
     let mut w = World::new(q);
     // The first seeder has parts 0 and 1 and spoils one byte of part 0.
     let first = seeder_at(1, &d, &h, parts(3, &[0, 1]));
@@ -1975,4 +1980,177 @@ fn paranoid_filtering_spots_a_hello_from_another_address() {
         &low,
         Some(&from(Ipv4Addr::new(10, 99, 0, 2)))
     ));
+}
+
+#[test]
+fn preview_parts_first_for_archives_and_videos_when_asked() {
+    let dir = TempDir::new("q-preview");
+    let mut q = DownloadQueue::new(config(&dir));
+    let video = PartFile::create(&dir.temp(), "film.avi", Md4Hash([1; 16]), SIZE).unwrap();
+    let text = PartFile::create(&dir.temp(), "notes.txt", Md4Hash([2; 16]), SIZE).unwrap();
+    q.add_file(video);
+    q.add_file(text);
+    let preview = |q: &DownloadQueue, b| q.file(&Md4Hash([b; 16])).unwrap().preview_priority();
+    assert!(!preview(&q, 1));
+    q.set_tuning(&crate::downloader::Tuning {
+        preview_prio: true,
+        ..tuning()
+    });
+    assert!(preview(&q, 1));
+    assert!(!preview(&q, 2), "not for a document");
+    // Renamed to an archive, it now qualifies.
+    q.rename(&Md4Hash([2; 16]), "notes.zip");
+    assert!(preview(&q, 2));
+    // A download added afterwards follows it too.
+    let iso = PartFile::create(&dir.temp(), "clip.mkv", Md4Hash([3; 16]), SIZE).unwrap();
+    q.add_file(iso);
+    assert!(preview(&q, 3));
+    q.set_tuning(&tuning());
+    assert!(!preview(&q, 1));
+}
+
+#[test]
+fn downloads_buffer_as_much_as_the_preferences_say() {
+    let (_dir, _d, h, mut q) = setup("q-buffer");
+    assert_eq!(
+        q.file(&h.ed2k).unwrap().buffer_limit(),
+        crate::part_file::DEFAULT_BUFFER_LIMIT
+    );
+    q.set_tuning(&crate::downloader::Tuning {
+        file_buffer: 5 * 15000,
+        ..tuning()
+    });
+    assert_eq!(q.file(&h.ed2k).unwrap().buffer_limit(), 5 * 15000);
+}
+
+#[test]
+fn filtering_peers_again_drops_the_sources_now_blocked() {
+    use crate::ip_filter::AddressFilter;
+    use ed2k_formats::ipfilter::{IpFilter, IpFilterFile};
+
+    let dir = TempDir::new("q-filter-queues");
+    let now = Instant::now();
+    let ep = |a: [u8; 4]| Endpoint::new(SocketAddrV4::new(Ipv4Addr::from(a), 4662));
+    let list = IpFilterFile::parse(b"1.2.3.0 - 1.2.3.255 , 100 , blocked\n");
+    let filter = Arc::new(AddressFilter::new(
+        IpFilter::build(&[&list]),
+        127,
+        false,
+        true,
+    ));
+    let mut c = config(&dir);
+    c.ip_filter = Some(filter.clone());
+    let mut q = DownloadQueue::new(c);
+    let file = Md4Hash([5; 16]);
+    q.add_file(PartFile::create(&dir.temp(), "x", file, 100).unwrap());
+    // Taken while peers were not filtered.
+    q.add_source(file, ep([1, 2, 3, 4]), Origin::Server, now);
+    q.add_source(file, ep([5, 6, 7, 8]), Origin::Server, now);
+    assert_eq!(q.source_count(&file), 2);
+    // `IpFilterClients` on: `FilterQueues` drops the blocked one.
+    filter.set_clients(true);
+    let mut out = Vec::new();
+    q.filter_clients(now, &mut out);
+    assert_eq!(q.source_count(&file), 1);
+    assert!(out.iter().any(|a| matches!(
+        a,
+        Action::Report(Report::SourceDropped { addr, why, .. })
+            if *addr.ip() == Ipv4Addr::new(1, 2, 3, 4) && why == "Filtered by IPFilter"
+    )));
+}
+
+#[test]
+fn connections_opened_in_five_seconds_are_bounded() {
+    let (dir, _d, h, _) = setup("q-per-five");
+    let mut c = config(&dir);
+    c.max_new_per_tick = 100;
+    let mut q = DownloadQueue::new(c);
+    q.add_file(PartFile::create(&dir.temp(), "y", h.ed2k, SIZE).unwrap());
+    q.set_tuning(&crate::downloader::Tuning {
+        max_conn_per_five: 3,
+        ..tuning()
+    });
+    let now = Instant::now();
+    for i in 1..=20u8 {
+        let ep = Endpoint::new(SocketAddrV4::new(Ipv4Addr::new(20, 0, 0, i), 4662));
+        q.add_source(h.ed2k, ep, Origin::Kad, now);
+    }
+    let connects = |a: &[Action]| {
+        a.iter()
+            .filter(|a| matches!(a, Action::Connect { .. }))
+            .count()
+    };
+    // `TooManySockets` once more than 3 were opened: 4 in all.
+    assert_eq!(connects(&q.tick(now)), 4);
+    assert_eq!(connects(&q.tick(now + Duration::from_secs(2))), 0);
+    // Five seconds on, the count starts again.
+    assert_eq!(connects(&q.tick(now + Duration::from_secs(5))), 4);
+}
+
+#[test]
+fn downloads_pause_without_disk_space_and_resume_with_it() {
+    use ed2k_types::ed2k::PARTSIZE;
+    let dir = TempDir::new("q-disk-space");
+    let mut q = DownloadQueue::new(config(&dir));
+    let now = Instant::now();
+    let a = Md4Hash([1; 16]);
+    let b = Md4Hash([2; 16]);
+    let c = Md4Hash([3; 16]);
+    q.add_file(PartFile::create(&dir.temp(), "a", a, 1000).unwrap());
+    q.add_file(PartFile::create(&dir.temp(), "b", b, 2000).unwrap());
+    q.add_file(PartFile::create(&dir.temp(), "c", c, 1000).unwrap());
+    let mut out = Vec::new();
+    q.pause(&c, now, &mut out);
+    let insufficient = |q: &DownloadQueue| {
+        let mut v: Vec<Md4Hash> = q
+            .progress()
+            .into_iter()
+            .filter(|f| f.insufficient)
+            .map(|f| f.hash)
+            .collect();
+        v.sort();
+        v
+    };
+    // Plenty of space: nothing happens.
+    let mut out = Vec::new();
+    q.check_disk_space(10 * PARTSIZE, 0, now, &mut out);
+    assert!(out.is_empty() && insufficient(&q).is_empty());
+    // Less than the minimum, at least a part: the running ones pause, the
+    // one paused by the user stays as it was.
+    q.check_disk_space(PARTSIZE - 1, 0, now, &mut out);
+    assert_eq!(insufficient(&q), vec![a, b]);
+    assert!(q.file(&a).unwrap().is_paused());
+    assert_eq!(
+        out.iter()
+            .filter(|a| matches!(a, Action::Report(Report::OutOfDiskSpace { .. })))
+            .count(),
+        2
+    );
+    // Space for the first only (1000 bytes past the minimum): it resumes,
+    // the second waits.
+    let mut out = Vec::new();
+    q.check_disk_space(PARTSIZE + 1500, 100, now, &mut out);
+    assert_eq!(insufficient(&q), vec![b]);
+    assert!(!q.file(&a).unwrap().is_paused());
+    assert!(out
+        .iter()
+        .any(|x| matches!(x, Action::Report(Report::DiskSpaceAgain { file }) if *file == a)));
+    // Room for both now, the first still needing its 1000.
+    q.check_disk_space(PARTSIZE + 3000, 0, now, &mut out);
+    assert!(insufficient(&q).is_empty());
+    assert!(q.file(&c).unwrap().is_paused(), "the user's pause kept");
+}
+
+#[test]
+fn a_sources_server_is_reported_from_its_hello() {
+    let (_dir, d, h, q) = setup("q-peer-server");
+    let mut w = World::new(q);
+    let mut s = seeder_at(1, &d, &h, PartStatus::Complete);
+    let server = SocketAddrV4::new(Ipv4Addr::new(45, 1, 2, 3), 4661);
+    s.hello.server = Some(server);
+    let ep = s.endpoint();
+    w.add_seeder(s);
+    w.add_source(h.ed2k, ep);
+    w.tick_until(10, World::completed);
+    assert!(w.reports.contains(&Report::PeerServer(server)));
 }

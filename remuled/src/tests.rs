@@ -277,14 +277,22 @@ async fn the_daemon_shares_from_an_amule_directory() {
         reverify_days: 0,
         user_hash: Md4Hash([0x33; 16]),
         identity: client::load_identity(&getter.join("cryptkey.dat")).unwrap(),
+        sec_ident: true,
         servers: Vec::new(),
         obfuscate_server: false,
         autoconnect: true,
         reconnect: true,
         static_only: false,
+        score: true,
         add_servers_from_server: false,
+        add_servers_from_client: false,
         new_files_paused: false,
         new_auto_down: true,
+        alloc_full: false,
+        min_free_space: 0,
+        online_sig: false,
+        online_sig_dir: PathBuf::new(),
+        online_sig_every: Duration::from_secs(5),
         dead_server_retries: None,
         kad: None,
         tcp_port: free_port(),
@@ -299,6 +307,8 @@ async fn the_daemon_shares_from_an_amule_directory() {
         upload: false,
         share: Vec::new(),
         share_hidden: false,
+        follow_symlinks: true,
+        ipfilter_auto_update: None,
         server_keepalive: Duration::ZERO,
         kad_reask: Duration::from_secs(30 * 60),
         kad_max_searches: 30,
@@ -647,6 +657,232 @@ async fn the_daemon_keeps_away_from_filtered_addresses() {
 
     stop_tx.send(()).unwrap();
     daemon.await.unwrap().unwrap();
+}
+
+/// `IPFilterAutoLoad`: the filter loaded at start is then updated from
+/// `IPFilterURL` (`m_updateAfterLoading`); off, or with no URL, it is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_ip_filter_is_updated_at_start_when_asked() {
+    use ed2k_formats::amule_conf::ConfFile;
+    let off = ConfFile::parse(
+        "[eMule]
+IPFilterAutoLoad=0
+",
+    );
+    assert_eq!(config::ipfilter_auto_update(&off), None);
+    let empty = ConfFile::parse(
+        "[eMule]
+IPFilterAutoLoad=1
+IPFilterURL=
+",
+    );
+    assert_eq!(config::ipfilter_auto_update(&empty), None);
+    let default = ConfFile::parse(
+        "[eMule]
+IPFilterAutoLoad=1
+",
+    );
+    assert_eq!(
+        config::ipfilter_auto_update(&default).as_deref(),
+        Some(config::DEFAULT_IPFILTER_URL)
+    );
+
+    let d = TempDir::new("ipfilter-autoload");
+    let amule = d.0.join("amule");
+    std::fs::create_dir_all(&amule).unwrap();
+    let (url, mut seen) = crate::http::tests::conditional_web(
+        b"1.0.0.0 - 1.0.0.255 , 0 , fetched
+",
+    )
+    .await;
+    std::fs::write(
+        amule.join("amule.conf"),
+        format!(
+            "[eMule]
+Nick=daemon
+Port={}
+ConnectToKad=0
+ConnectToED2K=0
+             IPFilterAutoLoad=1
+IPFilterURL={url}
+",
+            free_port()
+        ),
+    )
+    .unwrap();
+    let loaded = config::load(&amule).unwrap();
+    let filter = loaded.client.ip_filter.clone().unwrap();
+    assert!(!filter.blocks_client(Ipv4Addr::new(1, 0, 0, 5)));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let daemon = tokio::spawn(client::run(loaded.client, Vec::new(), Vec::new(), async {
+        let _ = stop_rx.await;
+    }));
+    tokio::time::timeout(Duration::from_secs(10), seen.recv())
+        .await
+        .expect("the filter was never asked for")
+        .unwrap();
+    let mut tries = 0;
+    while !filter.blocks_client(Ipv4Addr::new(1, 0, 0, 5)) {
+        tries += 1;
+        assert!(tries < 100, "the fetched filter was never applied");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop_tx.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
+}
+
+/// `OnlineSignature`: the daemon writes `onlinesig.dat` and `amulesig.dat`
+/// in `OSDirectory` while running, and zeroes them on the way out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_online_signature_is_written_and_zeroed() {
+    let d = TempDir::new("onlinesig");
+    let amule = d.0.join("amule");
+    let sig = d.0.join("sig");
+    std::fs::create_dir_all(&amule).unwrap();
+    std::fs::create_dir_all(&sig).unwrap();
+    std::fs::write(
+        amule.join("amule.conf"),
+        format!(
+            "[eMule]
+Nick=signer
+Port={}
+ConnectToKad=0
+ConnectToED2K=0
+             OnlineSignature=1
+OnlineSignatureUpdate=1
+OSDirectory={}
+",
+            free_port(),
+            // Backslashes are escapes in amule.conf.
+            sig.display().to_string().replace('\\', "\\\\")
+        ),
+    )
+    .unwrap();
+    let loaded = config::load(&amule).unwrap();
+    assert!(loaded.client.online_sig);
+    assert_eq!(loaded.client.online_sig_dir, sig);
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let daemon = tokio::spawn(client::run(loaded.client, Vec::new(), Vec::new(), async {
+        let _ = stop_rx.await;
+    }));
+    let mut tries = 0;
+    while !sig.join("amulesig.dat").exists() {
+        tries += 1;
+        assert!(tries < 100, "no signature written");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop_tx.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
+    let emule = std::fs::read_to_string(sig.join("onlinesig.dat")).unwrap();
+    assert_eq!(emule.lines().collect::<Vec<_>>(), ["0", "0.0|0.0|0"]);
+    let amule_sig = std::fs::read_to_string(sig.join("amulesig.dat")).unwrap();
+    assert_eq!(amule_sig.lines().nth(10), Some("signer"));
+}
+
+/// `FollowSymlinksInShares`: on, a link below a recursive root is walked
+/// as a folder (a loop walked once) and a linked file is shared; off
+/// (`wxDIR_NO_FOLLOW`), links are left out.
+#[cfg(unix)]
+#[test]
+fn links_in_the_shares_are_followed_only_when_asked() {
+    use remule_core::shared::{ScanOptions, SharedFiles};
+    use std::os::unix::fs::symlink;
+    let d = TempDir::new("follow-links");
+    let config = d.0.join("config");
+    let root = d.0.join("root");
+    let elsewhere = d.0.join("elsewhere");
+    for p in [&config, &root, &elsewhere] {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    symlink(&elsewhere, root.join("linked")).unwrap();
+    // A loop back to the root.
+    symlink(&root, root.join("sub").join("up")).unwrap();
+    std::fs::write(
+        config.join("shareddir-recursive.dat"),
+        format!(
+            "{}
+",
+            root.display()
+        ),
+    )
+    .unwrap();
+    let followed = config::shared_dirs(&config, true);
+    assert_eq!(
+        followed,
+        [root.clone(), root.join("linked"), root.join("sub")]
+    );
+    let not = config::shared_dirs(&config, false);
+    assert_eq!(not, [root.clone(), root.join("sub")]);
+    assert!(config::load(&config).unwrap().client.follow_symlinks);
+
+    // A linked file.
+    std::fs::write(elsewhere.join("real.bin"), b"data").unwrap();
+    symlink(elsewhere.join("real.bin"), root.join("link.bin")).unwrap();
+    let scan = |no_follow_symlinks| {
+        let mut s = SharedFiles::load(&d.0).unwrap();
+        s.scan(
+            &ScanOptions {
+                dirs: vec![root.clone()],
+                no_follow_symlinks,
+                ..Default::default()
+            },
+            1,
+        )
+        .to_hash
+    };
+    assert_eq!(scan(false), [root.join("link.bin")]);
+    assert!(scan(true).is_empty());
+}
+
+/// `UseSecIdent`: read at start; off, our hellos offer no secure
+/// identification (`CryptoAvailable` false).
+#[test]
+fn secure_identification_is_offered_only_when_asked() {
+    let d = TempDir::new("sec-ident");
+    assert!(
+        config::load(&d.0).unwrap().client.sec_ident,
+        "on by default"
+    );
+    std::fs::write(
+        d.0.join("amule.conf"),
+        "[ExternalConnect]
+UseSecIdent=0
+",
+    )
+    .unwrap();
+    assert!(!config::load(&d.0).unwrap().client.sec_ident);
+    let mut ours = ed2k_peer::Hello::amule(Md4Hash([1; 16]), 0, 4662, "me");
+    client::sec_ident_offered(&mut ours, true);
+    assert_eq!(ours.misc1.unwrap().secure_ident, 3);
+    client::sec_ident_offered(&mut ours, false);
+    assert_eq!(ours.misc1.unwrap().secure_ident, 0);
+}
+
+/// `CheckDiskspace` and `MinFreeDiskSpace` (megabytes) as
+/// `GetMinFreeDiskSpace` reads them, at start.
+#[test]
+fn the_free_disk_space_kept_is_read_at_start() {
+    assert_eq!(config::min_free_space(true, 500), 500 << 20);
+    assert_eq!(config::min_free_space(false, 500), 0);
+    let d = TempDir::new("min-free-space");
+    std::fs::write(
+        d.0.join("amule.conf"),
+        "[eMule]
+CheckDiskspace=1
+MinFreeDiskSpace=7
+",
+    )
+    .unwrap();
+    assert_eq!(config::load(&d.0).unwrap().client.min_free_space, 7 << 20);
+    std::fs::write(
+        d.0.join("amule.conf"),
+        "[eMule]
+CheckDiskspace=0
+",
+    )
+    .unwrap();
+    assert_eq!(config::load(&d.0).unwrap().client.min_free_space, 0);
 }
 
 /// A new download as `AddDownload` and `CPartFile`'s constructor start it:

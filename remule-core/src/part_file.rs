@@ -641,6 +641,11 @@ impl PartFile {
         self.aich_votes.trust_every_hash = on;
     }
 
+    /// Whether the root reported most is trusted (`IsTrustingEveryHash`).
+    pub fn trusts_every_aich_hash(&self) -> bool {
+        self.aich_votes.trust_every_hash
+    }
+
     /// `RequestAICHRecovery`, as far as the file goes: with a trusted root,
     /// a part bigger than one block, and no request out for it.
     fn want_aich_recovery(&mut self, part: u16) {
@@ -762,8 +767,18 @@ impl PartFile {
         self.preview_priority = on;
     }
 
+    /// Whether the first and last parts rank higher.
+    pub fn preview_priority(&self) -> bool {
+        self.preview_priority
+    }
+
     pub fn set_buffer_limit(&mut self, bytes: u64) {
         self.buffer_limit = bytes;
+    }
+
+    /// Bytes buffered before they are written.
+    pub fn buffer_limit(&self) -> u64 {
+        self.buffer_limit
     }
 
     /// Reseed the chunk choice among equals.

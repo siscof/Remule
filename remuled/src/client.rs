@@ -98,6 +98,8 @@ pub struct ClientConfig {
     pub config: PathBuf,
     pub user_hash: Md4Hash,
     pub identity: Arc<Identity>,
+    /// `UseSecIdent`: secure identification offered and done with it.
+    pub sec_ident: bool,
     /// What the protocols cost: every link counts its packets here.
     pub overhead: Arc<Overhead>,
     /// The banned peers (`CClientList`'s ban list).
@@ -113,14 +115,28 @@ pub struct ClientConfig {
     /// Log in again when the server connection is lost, and try the list
     /// again 30 s after every server failed (aMule's `Reconnect`).
     pub reconnect: bool,
+    /// `Scoresystem`: the servers tried by priority, high first.
+    pub score: bool,
     /// `AddNewFilesPaused`: new downloads start paused.
     pub new_files_paused: bool,
     /// `DAPPref`: new downloads start at automatic priority (high), else
     /// at normal.
     pub new_auto_down: bool,
+    /// `AllocateFullFile`: a new download's space reserved at once.
+    pub alloc_full: bool,
+    /// `OnlineSignature`: `onlinesig.dat` and `amulesig.dat` written in
+    /// `online_sig_dir` (`OSDirectory`) every `online_sig_every`.
+    pub online_sig: bool,
+    pub online_sig_dir: PathBuf,
+    pub online_sig_every: Duration,
+    /// `CheckDiskspace` with `MinFreeDiskSpace`, in bytes: the space kept
+    /// free in the temp folder (0: unchecked, a part kept all the same).
+    pub min_free_space: u64,
     /// `AddServerListFromServer`: ask the server we log into for its
     /// server list, and add the servers it names.
     pub add_servers_from_server: bool,
+    /// `AddServerListFromClient`: the servers peers' hellos name are added.
+    pub add_servers_from_client: bool,
     /// `AutoConnectStaticOnly`: only static servers are tried.
     pub static_only: bool,
     /// `DeadServerRetry` when `RemoveDeadServer` is on: servers whose status
@@ -155,6 +171,12 @@ pub struct ClientConfig {
     pub server_keepalive: Duration,
     /// `ShareHiddenFiles`: share files whose names start with a dot.
     pub share_hidden: bool,
+    /// `FollowSymlinksInShares`: links in the shared folders are followed,
+    /// to files and, below recursive roots, to folders.
+    pub follow_symlinks: bool,
+    /// `IPFilterAutoLoad` with `IPFilterURL`: the IP filter is updated
+    /// from this URL once loaded at start.
+    pub ipfilter_auto_update: Option<String>,
     /// `UAPPref`: files shared from now on start at automatic priority.
     pub new_auto_up: bool,
     /// Assume others can connect to our TCP port (publish sources on Kad)
@@ -244,6 +266,7 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
     let line = match r {
         Report::VerifyDue(_)
         | Report::PeerMet { .. }
+        | Report::PeerServer(_)
         | Report::SourceAdded { .. }
         | Report::SourceDropped { .. }
         | Report::Queued { rank: None, .. }
@@ -284,6 +307,12 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
             format!("{}: COMPLETE -> {}", name(file), path.display())
         }
         Report::NextStarted { file } => format!("{}: resumed, the next download", name(file)),
+        Report::OutOfDiskSpace { file } => {
+            format!("{}: paused, not enough free disk space", name(file))
+        }
+        Report::DiskSpaceAgain { file } => {
+            format!("{}: resumed, there is disk space again", name(file))
+        }
         Report::CompletionFailed { file, corrupt } => {
             format!(
                 "{}: final check failed, parts {corrupt:?} again",
@@ -681,6 +710,39 @@ pub(crate) fn new_download_settings(f: &mut PartFile, paused: bool, auto_down: b
     }
 }
 
+/// `CryptoAvailable`: with `UseSecIdent` off our hellos offer no secure
+/// identification (`SecIdent::SupportedVersions` 0), so no peer asks for
+/// it, and none is asked of them.
+pub(crate) fn sec_ident_offered(ours: &mut Hello, on: bool) {
+    if !on {
+        if let Some(m) = ours.misc1.as_mut() {
+            m.secure_ident = 0;
+        }
+    }
+}
+
+/// `CAllocateFileTask`: a new download's space reserved beside it, if the
+/// temp folder has room for it.
+fn allocate_in_background(path: PathBuf, size: u64) {
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    rt.spawn_blocking(move || {
+        let dir = path.parent().unwrap_or(&path);
+        if crate::disk::free_space(dir).is_some_and(|free| free < size) {
+            warn!(
+                "{}: not enough free space to allocate {}",
+                path.display(),
+                human(size)
+            );
+            return;
+        }
+        if let Err(e) = crate::disk::allocate(&path, size) {
+            warn!("{}: allocating: {e}", path.display());
+        }
+    });
+}
+
 /// `IsFileExisting`, then a new download in the temp directory. `None`
 /// (logged as aMule logs it) when nothing is to be done.
 fn new_download(
@@ -724,6 +786,9 @@ fn new_download(
         f.set_aich_root(root);
     }
     new_download_settings(&mut f, c.new_files_paused, c.new_auto_down);
+    if c.alloc_full {
+        allocate_in_background(f.part_path().to_owned(), d.size);
+    }
     info!(
         "new download {} ({}, {})",
         d.name,
@@ -795,6 +860,7 @@ fn share_files(c: &ClientConfig) -> Result<Arc<Mutex<SharedFiles>>, String> {
             dirs,
             reserved: vec![c.temp.clone(), c.config.clone()],
             hidden: c.share_hidden,
+            no_follow_symlinks: !c.follow_symlinks,
         },
         unix_now(),
     );
@@ -958,6 +1024,14 @@ pub async fn run(
     let (nodes_tx, mut nodes_rx) = mpsc::unbounded_channel::<Result<Vec<u8>, String>>();
     // An IP filter reload or update is done: the servers it blocks go.
     let (filter_done_tx, mut filter_done_rx) = mpsc::unbounded_channel::<()>();
+    // `m_updateAfterLoading`: the filter loaded, then updated from its URL.
+    if let (Some(url), Some(f)) = (c.ipfilter_auto_update.clone(), c.ip_filter.clone()) {
+        let (dir, done) = (c.config.clone(), filter_done_tx.clone());
+        tokio::spawn(async move {
+            update_ip_filter(dir, url, f).await;
+            let _ = done.send(());
+        });
+    }
     // The servers' status pings.
     let mut server_stats = crate::server_stats::ServerStats::default();
     // Sources asked of the other servers over UDP, and the downloads seen
@@ -971,6 +1045,7 @@ pub async fn run(
     let mut public_ip: Option<std::net::Ipv4Addr> = None;
 
     let mut ours = Hello::amule(c.user_hash, our_id, c.tcp_port, c.nick.clone());
+    sec_ident_offered(&mut ours, c.sec_ident);
     ours.udp_port = udp_port.as_ref().map_or(0, |p| p.port);
     // `GetAdvertisedKadVersion`: advertised whether Kad runs or not.
     ours.misc2 = Some(MiscOptions2::amule(
@@ -984,7 +1059,7 @@ pub async fn run(
     let mut qc = QueueConfig::new(ours, c.incoming.clone());
     qc.max_connections = c.max_connections;
     qc.max_sources_per_file = c.max_sources_per_file;
-    qc.identity = Some(c.identity.clone());
+    qc.identity = c.sec_ident.then(|| c.identity.clone());
     qc.filter_lan = !c.allow_lan;
     qc.reask = c.reask;
     qc.ip_filter = c.ip_filter.clone();
@@ -1004,7 +1079,7 @@ pub async fn run(
                 .map_err(|e| format!("{}: {e}", c.config.display()))?;
             Some(Uploader::new(
                 ours_for_upload,
-                Some(c.identity.clone()),
+                c.sec_ident.then(|| c.identity.clone()),
                 s.clone(),
                 UploadQueue::new(UploadConfig {
                     max_upload_kbps: c.max_upload,
@@ -1138,6 +1213,7 @@ pub async fn run(
                 .unwrap_or_default(),
         ),
         hidden: c.share_hidden,
+        follow_symlinks: c.follow_symlinks,
     };
 
     let start = Instant::now();
@@ -1148,6 +1224,10 @@ pub async fn run(
     }
     let mut statistics = Statistics::new(before, start);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    // When the online signature was last written (`msPrevOS`).
+    let mut last_sig: Option<Instant> = None;
+    // `DISKSPACERECHECKTIME`: the temp folder's free space, once a minute.
+    let mut last_disk_check: Option<Instant> = None;
     let mut next_status = Duration::ZERO;
     let mut next_server_ask = Instant::now();
     let mut kad_connected: Option<Instant> = None;
@@ -1188,6 +1268,8 @@ pub async fn run(
                         our_id = li.id;
                         tree_track.logins += 1;
                         server_since = connector.connected().map(|a| (a.addr, unix_now()));
+                        // `OnlineSig` at each login.
+                        last_sig = None;
                         // `GetPublicIP`: a HighID is our IP.
                         let before = public_ip;
                         public_ip = li.public_ip.or_else(|| {
@@ -1389,8 +1471,20 @@ pub async fn run(
                     done += 1;
                 }
                 // `StartNextFile` resumed it: asked for sources again.
-                if let Report::NextStarted { file } = &r {
+                if let Report::NextStarted { file } | Report::DiskSpaceAgain { file } = &r {
                     paused.remove(file);
+                    download_changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                // `AddServersFromClient`: the server a peer is on.
+                if let Report::PeerServer(a) = &r {
+                    if c.add_servers_from_client
+                        && crate::ec_servers::add_told_server(&mut server_list, &mut connector, *a, c.ip_filter.as_deref(), !c.allow_lan)
+                    {
+                        debug!("server {a} added, from a client");
+                    }
+                }
+                if let Report::OutOfDiskSpace { file } = &r {
+                    paused.insert(*file);
                     download_changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
                 // The UDP firewall test's TCP half: its end, and others'
@@ -1604,9 +1698,12 @@ pub async fn run(
                     k.handle.firewalled_ack(to).await;
                 }
             }
-            // `FilterServers` after the IP filter changed.
+            // `FilterQueues` and `FilterServers` after the IP filter changed.
             Some(()) = filter_done_rx.recv() => {
                 if let Some(f) = c.ip_filter.clone() {
+                    if f.filters_clients() {
+                        let _ = cmd.send(Command::FilterClients);
+                    }
                     let t = start.elapsed();
                     for e in crate::ec_servers::filter_servers(&mut server_list, &mut connector, &f, Instant::now()) {
                         match e {
@@ -1861,6 +1958,7 @@ pub async fn run(
                     Some(Control::Switches(s)) => {
                         c.new_files_paused = s.new_files_paused;
                         c.add_servers_from_server = s.add_servers_from_server;
+                        c.add_servers_from_client = s.add_servers_from_client;
                         c.reconnect = s.reconnect;
                         c.static_only = s.static_only;
                         c.dead_server_retries = s.dead_server_retries;
@@ -1869,6 +1967,17 @@ pub async fn run(
                         reload_dirs.hidden = s.share_hidden;
                         c.new_auto_up = s.new_auto_up;
                         c.new_auto_down = s.new_auto_down;
+                        c.alloc_full = s.alloc_full;
+                        if (c.online_sig, c.online_sig_every) != (s.online_sig, s.online_sig_every) {
+                            c.online_sig = s.online_sig;
+                            c.online_sig_every = s.online_sig_every;
+                            last_sig = None;
+                        }
+                        if c.min_free_space != s.min_free_space {
+                            c.min_free_space = s.min_free_space;
+                            // Checked again at the next tick.
+                            last_disk_check = None;
+                        }
                         c.server_keepalive = s.server_keepalive;
                         c.kad_max_searches = s.kad_max_searches;
                         // A shorter interval: the next search no later.
@@ -1881,6 +1990,17 @@ pub async fn run(
                         }
                         connector.set_reconnect(s.reconnect);
                         connector.set_static_only(s.static_only);
+                        // `Scoresystem` turned on: the next sweep goes by
+                        // priority (`CServerList::Sort`).
+                        if s.score && !c.score {
+                            let rank: HashMap<SocketAddr, u8> = server_list
+                                .entries()
+                                .iter()
+                                .filter_map(|e| Some((SocketAddr::from((e.ip?, e.port)), crate::config::priority_rank(e.preference))))
+                                .collect();
+                            connector.sort_by_rank(|a| rank.get(a).copied().unwrap_or(1));
+                        }
+                        c.score = s.score;
                     }
                     Some(Control::Tuning(t)) => {
                         c.slot_allocation = t.slot_allocation_kbps;
@@ -1921,6 +2041,33 @@ pub async fn run(
                     }
                     Some(Control::ReverifyDays(days)) => {
                         let _ = cmd.send(Command::SetReverifyDays(days));
+                    }
+                    Some(Control::IpFilterSettings(s)) => {
+                        if let Some(f) = &c.ip_filter {
+                            // `SetFilteringClients`: turned on, the peers
+                            // it blocks are dropped (`FilterQueues`).
+                            if s.clients != f.filters_clients() {
+                                f.set_clients(s.clients);
+                                if s.clients {
+                                    let _ = cmd.send(Command::FilterClients);
+                                }
+                            }
+                            // `SetIPFilterLevel`: the filter applied anew,
+                            // then peers and servers filtered again.
+                            if s.level != f.level() {
+                                f.set_level(s.level);
+                                info!("[{:>5}s] IP filter level now {}", start.elapsed().as_secs(), s.level);
+                                let _ = filter_done_tx.send(());
+                            }
+                            // `SetFilteringServers`: turned on, the servers
+                            // it blocks are removed (`FilterServers`).
+                            if s.servers != f.filters_servers() {
+                                f.set_servers(s.servers);
+                                if s.servers {
+                                    let _ = filter_done_tx.send(());
+                                }
+                            }
+                        }
                     }
                     Some(Control::IpFilterReload) => {
                         if let Some(f) = c.ip_filter.clone() {
@@ -2052,12 +2199,20 @@ pub async fn run(
             _ = tick.tick() => {
                 let now = Instant::now();
                 let t = start.elapsed();
+                if last_disk_check.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(60)) {
+                    last_disk_check = Some(now);
+                    if let Some(free) = crate::disk::free_space(&c.temp) {
+                        let _ = cmd.send(Command::CheckDiskSpace { free, min_free: c.min_free_space });
+                    }
+                }
                 // The session's bytes into the statistics, saved once a minute.
                 let (tx, rx) = oneshot::channel();
                 if cmd.send(Command::Traffic(tx)).is_ok() {
                     if let Ok(traffic) = rx.await {
                         statistics.update(traffic, now);
-                        if let Some(view) = &ec_view {
+                        let sig_due = c.online_sig
+                            && last_sig.is_none_or(|at| now.saturating_duration_since(at) >= c.online_sig_every);
+                        if ec_view.is_some() || sig_due {
                             let rates = Totals {
                                 sent: traffic.sent.saturating_sub(last_traffic.sent),
                                 received: traffic.received.saturating_sub(last_traffic.received),
@@ -2155,7 +2310,16 @@ pub async fn run(
                             // Taken after every change handled so far: this
                             // loop handles changes and ticks in turn.
                             status.applied = download_changes.load(std::sync::atomic::Ordering::SeqCst);
-                            view.send_replace(status);
+                            // `OnlineSig`, every `OnlineSignatureUpdate`.
+                            if sig_due {
+                                last_sig = Some(now);
+                                if let Some(sig) = crate::onlinesig::configured(true, &c.online_sig_dir, 0) {
+                                    crate::onlinesig::write(&sig, Some(&status), &c.nick, env!("CARGO_PKG_VERSION"));
+                                }
+                            }
+                            if let Some(view) = &ec_view {
+                                view.send_replace(status);
+                            }
                         }
                         last_traffic = traffic;
                     }
@@ -2398,6 +2562,12 @@ pub async fn run(
         crate::stats::save_logged(&c.config, &mut statistics, &totals);
     }
     summary.totals = statistics.totals();
+    // `OnlineSig(true)`: zeroed on the way out.
+    if c.online_sig {
+        if let Some(sig) = crate::onlinesig::configured(true, &c.online_sig_dir, 0) {
+            crate::onlinesig::write(&sig, None, &c.nick, env!("CARGO_PKG_VERSION"));
+        }
+    }
     info!("{}", crate::stats::summary(&statistics, now));
     Ok(summary)
 }

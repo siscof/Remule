@@ -34,6 +34,7 @@ pub fn run(a: ShareArgs) -> Result<(), String> {
             dirs: a.dirs.clone(),
             reserved,
             hidden: a.hidden,
+            no_follow_symlinks: false,
         },
         now,
     );

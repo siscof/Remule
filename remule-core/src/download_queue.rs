@@ -190,6 +190,9 @@ pub struct QueueConfig {
     pub start_next_same_cat: bool,
     /// `StartNextFileAlpha`: the first by name rather than by priority.
     pub start_next_alpha: bool,
+    /// `ParanoidFiltering`: a peer connecting to us whose hello claims a
+    /// HighID other than the address it comes from is hung up on.
+    pub paranoid: bool,
     /// Before asking a source again (`GetSourceReaskTime`, 15 minutes);
     /// twice that for one with nothing we need.
     pub reask: Duration,
@@ -225,6 +228,7 @@ impl QueueConfig {
             start_next_file: false,
             start_next_same_cat: false,
             start_next_alpha: false,
+            paranoid: true,
             reask: Duration::from_secs(15 * 60),
             dead_delay: Duration::from_secs(45 * 60),
             flush_every: Duration::from_secs(60),
@@ -736,6 +740,7 @@ impl DownloadQueue {
         self.config.start_next_file = t.start_next_file;
         self.config.start_next_same_cat = t.start_next_same_cat;
         self.config.start_next_alpha = t.start_next_alpha;
+        self.config.paranoid = t.paranoid;
         self.config.filter_lan = t.filter_lan;
     }
 

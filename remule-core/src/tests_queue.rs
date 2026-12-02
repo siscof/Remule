@@ -1040,6 +1040,8 @@ async fn one_remule_downloads_from_another() {
     );
     let mut a_cfg = QueueConfig::new(a_hello, dir.0.join("incoming-a"));
     a_cfg.filter_lan = false;
+    // The downloader claims 10.99.0.1 but comes from loopback.
+    a_cfg.paranoid = false;
     let mut a_dl = DownloaderConfig::new(Arc::new(remule_net::Bandwidth::unlimited()));
     a_dl.tick = Duration::from_millis(50);
     let (a_cmd, a_cmd_rx) = mpsc::unbounded_channel();
@@ -1951,4 +1953,26 @@ fn downloads_count_their_active_time() {
     q.pause(&h, t0 + Duration::from_secs(13), &mut out);
     q.tick(t0 + Duration::from_secs(20));
     assert_eq!(active(&q), 3);
+}
+
+#[test]
+fn paranoid_filtering_spots_a_hello_from_another_address() {
+    use crate::downloader::paranoid_mismatch;
+    let ip = Ipv4Addr::new(10, 99, 0, 1);
+    let hello = ours().to_hello().unwrap();
+    let from = |a: Ipv4Addr| SocketAddr::V4(SocketAddrV4::new(a, 4662));
+    assert!(!paranoid_mismatch(&hello, Some(&from(ip))));
+    assert!(paranoid_mismatch(
+        &hello,
+        Some(&from(Ipv4Addr::new(10, 99, 0, 2)))
+    ));
+    assert!(!paranoid_mismatch(&hello, None));
+    // A LowID says nothing of its address.
+    let mut low = ours();
+    low.id = 42;
+    let low = low.to_hello().unwrap();
+    assert!(!paranoid_mismatch(
+        &low,
+        Some(&from(Ipv4Addr::new(10, 99, 0, 2)))
+    ));
 }

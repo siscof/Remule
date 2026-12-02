@@ -194,6 +194,8 @@ pub struct Tuning {
     pub start_next_same_cat: bool,
     /// `StartNextFileAlpha`: the first by name rather than by priority.
     pub start_next_alpha: bool,
+    /// `ParanoidFiltering`: hellos claiming another HighID are refused.
+    pub paranoid: bool,
     /// `SourceReaskMinutes`: before asking a source again.
     pub reask: Duration,
     /// `FilterLanIPs`: LAN and loopback addresses are not taken as sources.
@@ -210,6 +212,7 @@ impl Default for Tuning {
             start_next_file: false,
             start_next_same_cat: false,
             start_next_alpha: false,
+            paranoid: true,
             reask: Duration::from_secs(15 * 60),
             filter_lan: true,
         }
@@ -538,6 +541,16 @@ pub async fn run_with(
                         Vec::new()
                     }
                     NetEvent::Packet(c, p) if udp_checks.owns(c) => udp_checks.packet(c, p, now),
+                    // `ParanoidFiltering`: a peer connecting to us whose
+                    // hello claims a HighID other than its address.
+                    NetEvent::Packet(c, p)
+                        if queue.config().paranoid
+                            && queue.is_unmatched_incoming(c)
+                            && paranoid_mismatch(&p, peer_addrs.get(&c)) =>
+                    {
+                        queue.forget(c);
+                        vec![Action::Close { conn: c }]
+                    }
                     // A Kad buddy link; callbacks through it are answered by
                     // the upload side.
                     NetEvent::Packet(c, p) if buddies.owns(c) => {
@@ -960,6 +973,20 @@ fn is_expected_buddy(
     };
     match PeerPacket::parse(p.clone(), Default::default()) {
         Ok(PeerPacket::Hello(h)) => buddies.wants_incoming(&h, *a.ip(), now),
+        _ => false,
+    }
+}
+
+/// `ParanoidHelloMismatch`: a hello whose HighID is not the IPv4 address
+/// it came from.
+pub fn paranoid_mismatch(p: &Packet, from: Option<&SocketAddr>) -> bool {
+    let Some(SocketAddr::V4(a)) = from else {
+        return false;
+    };
+    match PeerPacket::parse(p.clone(), Default::default()) {
+        Ok(PeerPacket::Hello(h)) => {
+            h.id >= 0x0100_0000 && Ipv4Addr::from(h.id.to_le_bytes()) != *a.ip()
+        }
         _ => false,
     }
 }

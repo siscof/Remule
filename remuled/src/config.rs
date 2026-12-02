@@ -469,6 +469,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
             * 100,
         upload: true,
         share: shared_dirs(dir),
+        share_hidden: conf_int(&conf, "/eMule/ShareHiddenFiles").is_some_and(|v| v != 0),
         // Not assumed: a HighID login or Kad's firewall check tell as it runs.
         reachable: false,
         allow_lan: !filter_lan,

@@ -1245,6 +1245,8 @@ pub struct Switches {
     pub static_only: bool,
     /// `/eMule/DeadServerRetry` when `/eMule/RemoveDeadServer` is on.
     pub dead_server_retries: Option<u32>,
+    /// `/eMule/ShareHiddenFiles`
+    pub share_hidden: bool,
 }
 
 impl PrefStore {
@@ -1562,6 +1564,7 @@ impl PrefStore {
                 self.int(EC_TAG_SERVERS_DEAD_SERVER_RETRIES)
                     .min(u32::MAX.into()) as u32
             }),
+            share_hidden: self.int(EC_TAG_DIRECTORIES_SHARE_HIDDEN) != 0,
         }
     }
 

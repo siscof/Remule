@@ -276,6 +276,7 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         max_sources_per_file: 300,
         upload: true,
         share: Vec::new(),
+        share_hidden: false,
         reachable: false,
         allow_lan: true,
         reask: Duration::from_secs(900),

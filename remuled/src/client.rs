@@ -133,6 +133,8 @@ pub struct ClientConfig {
     pub upload: bool,
     /// More directories to share.
     pub share: Vec<PathBuf>,
+    /// `ShareHiddenFiles`: share files whose names start with a dot.
+    pub share_hidden: bool,
     /// Assume others can connect to our TCP port (publish sources on Kad)
     /// before anything says so: a HighID login or Kad's firewall check
     /// tell while running.
@@ -753,7 +755,7 @@ fn share_files(c: &ClientConfig) -> Result<Arc<Mutex<SharedFiles>>, String> {
         &ScanOptions {
             dirs,
             reserved: vec![c.temp.clone(), c.config.clone()],
-            hidden: false,
+            hidden: c.share_hidden,
         },
         unix_now(),
     );
@@ -1093,6 +1095,7 @@ pub async fn run(
                 .map(|e| e.prefs.category_dirs())
                 .unwrap_or_default(),
         ),
+        hidden: c.share_hidden,
     };
 
     let start = Instant::now();
@@ -1814,6 +1817,9 @@ pub async fn run(
                         c.reconnect = s.reconnect;
                         c.static_only = s.static_only;
                         c.dead_server_retries = s.dead_server_retries;
+                        // `ShareHiddenFiles`: the next reload follows it.
+                        c.share_hidden = s.share_hidden;
+                        reload_dirs.hidden = s.share_hidden;
                         connector.set_reconnect(s.reconnect);
                         connector.set_static_only(s.static_only);
                     }

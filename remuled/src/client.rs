@@ -58,8 +58,11 @@ use remule_core::download_queue::UdpOut;
 use remule_core::publish::SourceRoute;
 use remule_core::udp_check::CheckRequest;
 
-/// Kad source searches are repeated this often (`GetKadSourceReaskTime`).
-const KAD_REASK: Duration = Duration::from_secs(30 * 60);
+/// How often Kad source searches are repeated (`GetKadSourceReaskTime`):
+/// `KadSourceReaskMinutes` within `KAD_SOURCE_REASK_MINUTES` (30 to 60).
+pub(crate) fn kad_reask(minutes: u64) -> Duration {
+    Duration::from_secs(60 * minutes.clamp(30, 60))
+}
 /// Seconds after Kad connects before searching, so the table fills.
 pub const KAD_WARMUP: u64 = 20;
 /// Shared files are offered to the server this often (new ones as they come).
@@ -136,6 +139,9 @@ pub struct ClientConfig {
     pub upload: bool,
     /// More directories to share.
     pub share: Vec<PathBuf>,
+    /// `KadSourceReaskMinutes`: Kad is asked for the downloads' sources
+    /// again this often.
+    pub kad_reask: Duration,
     /// `ServerKeepAliveTimeout`: the server is pinged after this long
     /// without sending it anything (zero: never).
     pub server_keepalive: Duration,
@@ -1853,6 +1859,11 @@ pub async fn run(
                         c.new_auto_up = s.new_auto_up;
                         c.new_auto_down = s.new_auto_down;
                         c.server_keepalive = s.server_keepalive;
+                        // A shorter interval: the next search no later.
+                        if s.kad_reask != c.kad_reask {
+                            c.kad_reask = s.kad_reask;
+                            next_kad_ask = next_kad_ask.map(|at| at.min(Instant::now() + s.kad_reask));
+                        }
                         if let Some(sh) = &shares {
                             sh.lock().unwrap_or_else(|e| e.into_inner()).set_new_auto_up(s.new_auto_up);
                         }
@@ -2274,7 +2285,7 @@ pub async fn run(
                 }
                 if let (Some(k), Some(at)) = (&kad_node, next_kad_ask) {
                     if now >= at && kad_connected.is_some() {
-                        next_kad_ask = Some(now + KAD_REASK);
+                        next_kad_ask = Some(now + c.kad_reask);
                         for (h, size) in wanted.iter().filter(|(h, _)| !paused.contains(h)) {
                             match k.handle.search_sources(*h, *size).await {
                                 Ok(id) => { kad_searches.insert(id, *h); }

@@ -111,7 +111,7 @@ fn an_amule_directory_loads() {
         "[eMule]\nNick=tester\nPort=4999\nUDPPort=4998\nMaxUpload=40\nMaxDownload=0\n\
          MaxConnections=77\nTempDir=tmp\nFilterLanIPs=0\nConnectToKad=1\nConnectToED2K=1\n\
          SlotAllocation=0\nQueueSizePref=7\nMaxSourcesPerFile=80\nShareHiddenFiles=1\n\
-         ServerKeepAliveTimeout=3\n",
+         ServerKeepAliveTimeout=3\nKadSourceReaskMinutes=40\n",
     )
     .unwrap();
     std::fs::write(
@@ -147,6 +147,7 @@ fn an_amule_directory_loads() {
     assert_eq!(c.max_sources_per_file, 80);
     assert!(c.share_hidden);
     assert_eq!(c.server_keepalive, Duration::from_secs(180), "in minutes");
+    assert_eq!(c.kad_reask, Duration::from_secs(40 * 60));
     assert_eq!(
         c.servers,
         [
@@ -299,6 +300,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         share: Vec::new(),
         share_hidden: false,
         server_keepalive: Duration::ZERO,
+        kad_reask: Duration::from_secs(30 * 60),
         new_auto_up: true,
         reachable: false,
         allow_lan: true,
@@ -667,4 +669,12 @@ fn new_downloads_start_as_the_preferences_say() {
         (priority::NORMAL, false)
     );
     assert!(f.is_paused());
+}
+
+/// `KadSourceReaskMinutes` as `SetKadSourceReaskTime` keeps it: 30 to 60.
+#[test]
+fn kad_source_searches_are_repeated_within_amules_range() {
+    assert_eq!(client::kad_reask(0), Duration::from_secs(30 * 60));
+    assert_eq!(client::kad_reask(45), Duration::from_secs(45 * 60));
+    assert_eq!(client::kad_reask(600), Duration::from_secs(60 * 60));
 }

@@ -470,6 +470,9 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         upload: true,
         share: shared_dirs(dir),
         new_auto_down: conf_int(&conf, "/eMule/DAPPref").is_none_or(|v| v != 0),
+        kad_reask: crate::client::kad_reask(
+            conf_int(&conf, "/eMule/KadSourceReaskMinutes").map_or(30, |m| m.max(0) as u64),
+        ),
         // In minutes.
         server_keepalive: Duration::from_secs(
             60 * conf_int(&conf, "/eMule/ServerKeepAliveTimeout").map_or(0, |m| m.max(0) as u64),

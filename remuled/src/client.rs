@@ -1042,6 +1042,24 @@ pub async fn run(
     // Firewall checks answered; each ends with where a UDP ack goes, if one.
     let mut connect_backs: JoinSet<Option<SocketAddrV4>> = JoinSet::new();
 
+    // `TestSocketBindInterface`: say whether the interface binds (VPN-leak
+    // prevention), loudly when it does not.
+    if let Some(name) = &c.egress.interface {
+        match c.egress.check_interface() {
+            Ok(()) if cfg!(any(target_os = "linux", target_os = "macos")) => {
+                info!("Binding remuled's peer-to-peer and HTTP traffic to interface: {name}")
+            }
+            Ok(()) => info!(
+                "Binding remuled's peer-to-peer traffic to interface: {name} (HTTP \
+                 downloads follow the default route)"
+            ),
+            Err(e) => warn!(
+                "WARNING: could not bind to network interface '{name}' ({e}) - traffic \
+                 may leave via the default route."
+            ),
+        }
+    }
+    crate::http::set_interface(c.egress.interface.clone());
     let listener = match c.egress.listen(c.tcp_port).await {
         Ok(l) => Some(l),
         Err(e) => {

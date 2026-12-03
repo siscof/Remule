@@ -41,6 +41,9 @@ pub struct ChatPrefs {
     pub valid_sources_only: bool,
     /// `ShowMessagesInLog`: a message's text in its log line.
     pub show_in_log: bool,
+    /// `AdvancedSpamFilter`: a peer sending a URL, or more than three
+    /// messages we did not answer, is a spammer.
+    pub advanced_spam: bool,
 }
 
 impl Default for ChatPrefs {
@@ -54,6 +57,7 @@ impl Default for ChatPrefs {
             friends_only: false,
             valid_sources_only: true,
             show_in_log: true,
+            advanced_spam: true,
         }
     }
 }
@@ -77,6 +81,18 @@ pub fn contains_any_keyword(text: &str, keywords: &str) -> bool {
         .map(str::trim)
         .filter(|k| !k.is_empty())
         .any(|k| haystack.contains(&k.to_lowercase()))
+}
+
+/// The advanced spam filter's first criterion: a client that sends a URL
+/// in a message before we answer is most likely advertising (aMule's
+/// list, matched as it is, case and all).
+fn looks_like_spam(message: &str) -> bool {
+    const URL_INDICATORS: [&str; 25] = [
+        "http:", "www.", ".de ", ".net ", ".com ", ".org ", ".to ", ".tk ", ".cc ", ".fr ", "ftp:",
+        "ed2k:", "https:", "ftp.", ".info", ".biz", ".uk", ".eu", ".es", ".tv", ".cn", ".tw",
+        ".ws", ".nu", ".jp",
+    ];
+    URL_INDICATORS.iter().any(|u| message.contains(u))
 }
 
 /// Who sent a message, as its hello told.
@@ -189,6 +205,18 @@ impl Chat {
             out.ban = true;
             return out;
         }
+        // The advanced spam filter (friends are never spammers, and we have
+        // none). We never answer, so every message counts as one sent
+        // before we responded (`GetMessagesSent() == 0`).
+        if self.prefs.advanced_spam {
+            let p = self.peer(from.user_hash);
+            let spam = p.spammer || looks_like_spam(&message) || p.received > 3;
+            if spam {
+                p.spammer = true;
+                out.ban = true;
+                return out;
+            }
+        }
         let mut line = format!("New message from '{}' (IP:{})", from.name(), from.ip);
         if self.prefs.show_in_log {
             line = format!("{line}: {message}");
@@ -224,6 +252,15 @@ mod tests {
         Packet::new(Protocol::Edonkey, Standard::Message, b)
     }
 
+    /// Without the advanced spam filter, which would mark a peer filtered
+    /// once as a spammer for good.
+    fn plain() -> ChatPrefs {
+        ChatPrefs {
+            advanced_spam: false,
+            ..ChatPrefs::default()
+        }
+    }
+
     fn peer(name: &str) -> ChatPeer<'_> {
         ChatPeer {
             user_hash: Md4Hash([7; 16]),
@@ -250,7 +287,7 @@ mod tests {
 
     #[test]
     fn a_message_is_logged_unless_every_one_is_filtered() {
-        let mut c = Chat::default();
+        let mut c = Chat::new(plain());
         let o = c.message(peer("bob"), "hello".into());
         assert_eq!(o.log, ["New message from 'bob' (IP:10.0.0.1): hello"]);
         assert!(!o.ban);
@@ -261,7 +298,7 @@ mod tests {
 
         c.set_prefs(ChatPrefs {
             filter_all: true,
-            ..ChatPrefs::default()
+            ..plain()
         });
         let o = c.message(peer("bob"), "hello".into());
         assert_eq!(o.log, ["Message filtered from 'bob' (IP:10.0.0.1)"]);
@@ -271,7 +308,7 @@ mod tests {
         c.set_prefs(ChatPrefs {
             filter: false,
             filter_all: true,
-            ..ChatPrefs::default()
+            ..plain()
         });
         assert!(!c.message(peer("bob"), "hello".into()).ban);
     }
@@ -284,7 +321,7 @@ mod tests {
         let words = |w: &str, on: bool| ChatPrefs {
             filter_words: on,
             words: w.into(),
-            ..ChatPrefs::default()
+            ..plain()
         };
         let mut c = Chat::new(words("spam, cheap", true));
         assert!(c.message(peer("a"), "no SPAM here".into()).ban);
@@ -304,7 +341,7 @@ mod tests {
     fn only_friends_may_message_us_and_we_have_none() {
         let mut c = Chat::new(ChatPrefs {
             friends_only: true,
-            ..ChatPrefs::default()
+            ..plain()
         });
         let o = c.message(peer("bob"), "hello".into());
         assert_eq!(o.log, ["Message filtered from 'bob' (IP:10.0.0.1)"]);
@@ -312,14 +349,14 @@ mod tests {
         c.set_prefs(ChatPrefs {
             filter: false,
             friends_only: true,
-            ..ChatPrefs::default()
+            ..plain()
         });
         assert!(!c.message(peer("bob"), "hello".into()).ban);
     }
 
     #[test]
     fn messages_from_peers_without_a_nick_are_filtered() {
-        let mut c = Chat::default();
+        let mut c = Chat::new(plain());
         let mut anon = peer("");
         let o = c.message(anon, "hello".into());
         assert_eq!(o.log, ["Message filtered from '' (IP:10.0.0.1)"]);
@@ -328,7 +365,7 @@ mod tests {
         assert!(c.message(anon, "hello".into()).ban, "no name at all");
         c.set_prefs(ChatPrefs {
             valid_sources_only: false,
-            ..ChatPrefs::default()
+            ..plain()
         });
         assert!(!c.message(anon, "hello".into()).ban);
     }
@@ -337,9 +374,38 @@ mod tests {
     fn the_text_is_logged_only_when_asked() {
         let mut c = Chat::new(ChatPrefs {
             show_in_log: false,
-            ..ChatPrefs::default()
+            ..plain()
         });
         let o = c.message(peer("bob"), "secret".into());
         assert_eq!(o.log, ["New message from 'bob' (IP:10.0.0.1)"]);
+    }
+
+    #[test]
+    fn advertisers_and_chatterboxes_are_spammers() {
+        let mut c = Chat::default();
+        let o = c.message(peer("ad"), "visit www.example.org".into());
+        assert_eq!(o.log, Vec::<String>::new(), "dropped quietly");
+        assert!(o.ban);
+        assert!(c.message(peer("ad"), "hello".into()).ban, "once a spammer");
+
+        let mut c = Chat::default();
+        for i in 0..4 {
+            assert!(!c.message(peer("bob"), format!("hi {i}")).ban);
+        }
+        assert!(c.message(peer("bob"), "hi again".into()).ban, "the fifth");
+
+        let mut c = Chat::new(ChatPrefs {
+            advanced_spam: false,
+            ..ChatPrefs::default()
+        });
+        for _ in 0..6 {
+            assert!(!c.message(peer("ad"), "http://x".into()).ban);
+        }
+        // `FilterMessages` does not switch it off.
+        let mut c = Chat::new(ChatPrefs {
+            filter: false,
+            ..ChatPrefs::default()
+        });
+        assert!(c.message(peer("ad"), "http://x".into()).ban);
     }
 }

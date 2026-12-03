@@ -189,7 +189,7 @@ pub enum FileOp {
 
 /// The queues' settings a client can change while they run, as aMule
 /// reads each from its preferences when it needs it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tuning {
     /// `SlotAllocation`: KiB/s each upload slot should get (at least 1).
     pub slot_allocation_kbps: u32,
@@ -227,6 +227,8 @@ pub struct Tuning {
     pub reask: Duration,
     /// `FilterLanIPs`: LAN and loopback addresses are not taken as sources.
     pub filter_lan: bool,
+    /// The message filter.
+    pub chat: crate::chat::ChatPrefs,
 }
 
 impl Default for Tuning {
@@ -250,6 +252,7 @@ impl Default for Tuning {
             see_shares: crate::uploader::SEE_SHARES_NOBODY,
             reask: Duration::from_secs(15 * 60),
             filter_lan: true,
+            chat: Default::default(),
         }
     }
 }
@@ -274,6 +277,8 @@ pub struct DownloaderConfig {
     pub test_ips: crate::obfuscation::TestIps,
     /// Where our connections leave from (`/eMule/Address`).
     pub egress: remule_net::Egress,
+    /// The message filter, at start.
+    pub chat: crate::chat::ChatPrefs,
 }
 
 impl DownloaderConfig {
@@ -287,6 +292,7 @@ impl DownloaderConfig {
             overhead: None,
             test_ips: Default::default(),
             egress: Default::default(),
+            chat: Default::default(),
         }
     }
 }
@@ -496,6 +502,7 @@ pub async fn run_with(
     let own_hash = queue.config().ours.user_hash;
     let mut buddies = Buddies::new(queue.config().ours.clone());
     let mut udp_checks = UdpChecks::new(queue.config().ours.clone());
+    let mut chat = crate::chat::Chat::new(config.chat.clone());
     // `AddTrackCallbackRequests`: direct callback requests by IP.
     let mut direct_callbacks: HashMap<Ipv4Addr, Instant> = HashMap::new();
     let mut ticker = tokio::time::interval(config.tick);
@@ -591,6 +598,43 @@ pub async fn run_with(
                         Vec::new()
                     }
                     NetEvent::Packet(c, p) if udp_checks.owns(c) => udp_checks.packet(c, p, now),
+                    // `OP_MESSAGE`: chat, on any connection with a peer.
+                    NetEvent::Packet(c, p) if crate::chat::is_message(&p) => {
+                        let hello = uploader
+                            .as_ref()
+                            .and_then(|u| u.peer_hello(c))
+                            .or_else(|| queue.peer_hello(c));
+                        let ip = match peer_addrs.get(&c) {
+                            Some(SocketAddr::V4(a)) => *a.ip(),
+                            _ => Ipv4Addr::UNSPECIFIED,
+                        };
+                        let unicode = hello.and_then(|h| h.misc1).is_some_and(|m| m.unicode);
+                        match (crate::chat::read_message(&p, unicode), hello) {
+                            (Some(text), Some(h)) => {
+                                let from = crate::chat::ChatPeer {
+                                    user_hash: h.user_hash,
+                                    name: h.name.as_deref(),
+                                    ip,
+                                };
+                                let o = chat.message(from, text);
+                                for line in o.log {
+                                    let _ = reports.send(Report::Chat(line));
+                                }
+                                if o.ban {
+                                    queue.config().bans.ban(ip, now);
+                                }
+                                if o.send.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    vec![Action::Send { conn: c, packets: o.send }]
+                                }
+                            }
+                            // Malformed: aMule drops the connection.
+                            (None, _) => vec![Action::Close { conn: c }],
+                            // No hello yet: no valid hash to chat with.
+                            (Some(_), None) => Vec::new(),
+                        }
+                    }
                     // `ParanoidFiltering`: a peer connecting to us whose
                     // hello claims a HighID other than its address.
                     NetEvent::Packet(c, p)
@@ -795,6 +839,7 @@ pub async fn run_with(
                             up.queue_mut().set_tuning(&t);
                             up.set_see_shares(t.see_shares);
                         }
+                        chat.set_prefs(t.chat.clone());
                         buddies.set_ours(queue.config().ours.clone());
                         udp_checks.set_ours(queue.config().ours.clone());
                         Vec::new()

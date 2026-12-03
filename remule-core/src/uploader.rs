@@ -388,6 +388,11 @@ impl Uploader {
         self.peers.contains_key(&conn)
     }
 
+    /// The hello of the peer on `conn`, once it said it.
+    pub fn peer_hello(&self, conn: ConnId) -> Option<&Hello> {
+        self.peers.get(&conn)?.session.peer()
+    }
+
     /// A peer connected to us and said hello, and it is not a source of
     /// ours calling back: answer it and serve it.
     pub fn accept(&mut self, conn: ConnId, hello: Hello, ip: IpAddr, now: Instant) -> Vec<Action> {

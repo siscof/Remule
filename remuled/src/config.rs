@@ -591,6 +591,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         src_seeds: conf_int(&conf, "/ExternalConnect/UseSrcSeeds").is_some_and(|v| v != 0),
         endgame: conf_int(&conf, "/eMule/Endgame").is_none_or(|v| v != 0),
         see_shares: conf_int(&conf, "/eMule/SeeShare").map_or(2, |v| v.clamp(0, 2) as u8),
+        verbose: conf_int(&conf, "/eMule/VerboseDebug").is_some_and(|v| v != 0),
         test_ips: Default::default(),
         egress: {
             let (e, warning) =

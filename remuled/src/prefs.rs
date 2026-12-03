@@ -1274,6 +1274,8 @@ pub struct Switches {
     pub alloc_full: bool,
     /// `/eMule/CreateSparseFiles` (EC carries its opposite).
     pub sparse: bool,
+    /// `/eMule/VerboseDebug`
+    pub verbose: bool,
     /// `/Obfuscation/IsClientCryptLayerSupported` and the rest.
     pub obfuscation: remule_core::obfuscation::Obfuscation,
     /// `/eMule/OnlineSignature`, and `OnlineSignatureUpdate` (seconds).
@@ -1627,6 +1629,7 @@ impl PrefStore {
             new_auto_down: self.int(EC_TAG_FILES_NEW_AUTO_DL_PRIO) != 0,
             alloc_full: self.int(EC_TAG_FILES_ALLOC_FULL_SIZE) != 0,
             sparse: self.int(EC_TAG_FILES_CREATE_NORMAL) == 0,
+            verbose: self.int(EC_TAG_CORETW_VERBOSE) != 0,
             obfuscation: remule_core::obfuscation::Obfuscation {
                 supported: self.int(EC_TAG_SECURITY_OBFUSCATION_SUPPORTED) != 0,
                 requested: self.int(EC_TAG_SECURITY_OBFUSCATION_REQUESTED) != 0,

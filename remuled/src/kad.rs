@@ -89,6 +89,8 @@ pub struct KadStart {
     pub trace_wire: bool,
     /// `KadStrictAichPublishers`: see `Kad::strict_aich_publishers`.
     pub strict_aich_publishers: bool,
+    /// Our connect options (`GetMyConnectOptions`).
+    pub connect_options: u8,
     /// The IP filter: contacts it blocks stay out of the routing table
     /// (`CRoutingZone::Add`) and lookups. Reloads are seen through the `Arc`.
     pub ip_filter: Option<std::sync::Arc<remule_core::ip_filter::AddressFilter>>,
@@ -162,6 +164,7 @@ fn load(a: &KadStart) -> Result<(Kad, KadPrefs), String> {
     }
     kad.trace_wire = a.trace_wire;
     kad.strict_aich_publishers = a.strict_aich_publishers;
+    kad.connect_options = a.connect_options;
     for (i, name) in INDEX_FILES.iter().enumerate() {
         let Ok(b) = std::fs::read(a.dir.join(name)) else {
             continue;

@@ -33,6 +33,7 @@ pub mod downloader;
 pub mod gap_list;
 pub mod ip_filter;
 pub mod link;
+pub mod obfuscation;
 pub mod part_file;
 pub mod publish;
 pub mod share_exclude;

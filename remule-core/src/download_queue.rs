@@ -223,8 +223,9 @@ pub struct QueueConfig {
     pub dead_delay: Duration,
     /// Write buffered data and check parts at least this often.
     pub flush_every: Duration,
-    /// Connect obfuscated whenever a source supports it.
-    pub request_obfuscation: bool,
+    /// The obfuscation preferences: when to obfuscate what we send a
+    /// source, and which sources cannot be talked to.
+    pub obfuscation: crate::obfuscation::Obfuscation,
     /// Drop LAN and loopback addresses (`FilterLanIPs`).
     pub filter_lan: bool,
     /// Sources and incoming peers the IP filter blocks are dropped.
@@ -261,7 +262,7 @@ impl QueueConfig {
             reask: Duration::from_secs(15 * 60),
             dead_delay: Duration::from_secs(45 * 60),
             flush_every: Duration::from_secs(60),
-            request_obfuscation: true,
+            obfuscation: Default::default(),
             filter_lan: true,
             ip_filter: None,
             bans: Arc::default(),
@@ -823,6 +824,13 @@ impl DownloadQueue {
             Some(d) if !d.as_os_str().is_empty() => d.clone(),
             _ => self.config.incoming.clone(),
         }
+    }
+
+    /// The obfuscation preferences changed: our hellos and what we
+    /// connect to follow them from now on.
+    pub fn set_obfuscation(&mut self, o: crate::obfuscation::Obfuscation) {
+        self.config.obfuscation = o;
+        o.apply(&mut self.config.ours);
     }
 
     /// Our nick, in the hellos from now on.
@@ -1596,6 +1604,14 @@ impl DownloadQueue {
         if self.refuses(*ep.addr.ip(), now) {
             return false;
         }
+        // "encryption settings do not match"
+        if self
+            .config
+            .obfuscation
+            .refuses_source(ep.crypt, ep.user_hash.is_some())
+        {
+            return false;
+        }
         let our_ip = Ipv4Addr::from(self.config.ours.id.to_le_bytes());
         if (*ep.addr.ip() == our_ip && ep.addr.port() == self.config.ours.port)
             || ep.user_hash == Some(self.config.ours.user_hash)
@@ -1938,16 +1954,15 @@ impl DownloadQueue {
                     tcp_port: ours.port,
                     user_hash: ours.user_hash,
                     // GetMyConnectOptions(true, false)
-                    connect_options: 0x03,
+                    connect_options: self.config.obfuscation.connect_options(),
                 };
                 let s = self.sources.get_mut(&id).unwrap();
                 s.last_asked = Some(now);
                 if ok {
                     let ep = s.endpoint;
-                    let obfuscate_for = ep.user_hash.filter(|_| {
-                        ep.crypt & crypt::SUPPORTED != 0
-                            && (self.config.request_obfuscation || ep.crypt & crypt::REQUESTED != 0)
-                    });
+                    let obfuscate_for = ep
+                        .user_hash
+                        .filter(|_| self.config.obfuscation.obfuscate_to(ep.crypt));
                     out.push(Action::SendUdp(UdpOut {
                         to: SocketAddrV4::new(*ep.addr.ip(), udp),
                         payload: req.to_datagram(0),
@@ -1995,10 +2010,9 @@ impl DownloadQueue {
             s.last_asked = Some(now);
             s.udp_pending = false;
             let ep = s.endpoint;
-            let obfuscate_for = ep.user_hash.filter(|_| {
-                ep.crypt & crypt::SUPPORTED != 0
-                    && (self.config.request_obfuscation || ep.crypt & crypt::REQUIRED != 0)
-            });
+            let obfuscate_for = ep
+                .user_hash
+                .filter(|_| self.config.obfuscation.obfuscate_to(ep.crypt));
             self.conns.insert(
                 conn,
                 Conn {
@@ -2282,7 +2296,7 @@ impl DownloadQueue {
         s.last_asked = Some(now);
         s.callback_unanswered = false;
         s.endpoint.user_hash.get_or_insert(hello.user_hash);
-        note_udp(s, &hello, self.config.request_obfuscation);
+        note_udp(s, &hello, &self.config.obfuscation);
         let e = self.files.get_mut(&s.file).unwrap();
         let view = SourceView {
             file: &mut e.file,
@@ -2389,7 +2403,7 @@ impl DownloadQueue {
                         out.push(Action::Report(Report::PeerServer(server)));
                     }
                     s.meta_counted = true;
-                    note_udp(s, &h, self.config.request_obfuscation);
+                    note_udp(s, &h, &self.config.obfuscation);
                 }
                 Event::PeerParts(p) => {
                     if let Some(old) = s.parts.take() {
@@ -2748,12 +2762,11 @@ fn near_completion(f: &PartFile) -> bool {
     f.size().div_ceil(part) > 4 && left > 0 && left <= 4 * part
 }
 
-fn note_udp(s: &mut Source, h: &Hello, request_obfuscation: bool) {
+fn note_udp(s: &mut Source, h: &Hello, obfuscation: &crate::obfuscation::Obfuscation) {
     let udp_version = h.misc1.map_or(0, |m| m.udp_version);
     s.udp = (h.udp_port != 0 && udp_version != 0).then_some((h.udp_port, udp_version));
     let theirs = h.misc2.unwrap_or_default();
-    s.crypt_udp = theirs.supports_crypt
-        && (theirs.requires_crypt || theirs.requests_crypt || request_obfuscation);
+    s.crypt_udp = obfuscation.obfuscate_to_peer(theirs.supports_crypt, theirs.requests_crypt);
 }
 
 /// Whether to ask a source for more sources (the file's half of

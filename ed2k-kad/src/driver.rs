@@ -85,6 +85,7 @@ enum Command {
     ServingBuddy(bool),
     FilterLan(bool),
     StrictAichPublishers(bool),
+    ConnectOptions(u8),
     DirectCallback(oneshot::Sender<Option<Option<u16>>>),
     UdpCheckRequest(Ipv4Addr, oneshot::Sender<(u16, u16, u32)>),
     UdpCheckEnded(Ipv4Addr, bool),
@@ -288,6 +289,11 @@ impl KadHandle {
         let _ = self.cmd.send(Command::StrictAichPublishers(on)).await;
     }
 
+    /// Our obfuscation preferences changed: see [`Kad::connect_options`].
+    pub async fn set_connect_options(&self, options: u8) {
+        let _ = self.cmd.send(Command::ConnectOptions(options)).await;
+    }
+
     /// [`Kad::buddy_search`]: look for a buddy when it is time and we need
     /// one. The search's ID when one started.
     pub async fn buddy_search(&self, have_buddy: bool) -> Option<u32> {
@@ -446,6 +452,7 @@ async fn run(
                     Command::ServingBuddy(serving) => kad.serving_buddy = serving,
                     Command::FilterLan(on) => kad.routing.filter_lan = on,
                     Command::StrictAichPublishers(on) => kad.strict_aich_publishers = on,
+                    Command::ConnectOptions(o) => kad.connect_options = o,
                     Command::DirectCallback(tx) => {
                         let _ = tx.send(kad.direct_callback(t));
                     }

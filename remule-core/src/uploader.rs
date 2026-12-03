@@ -331,9 +331,10 @@ impl Uploader {
 
     /// `OP_ASKSHAREDFILES`, `OP_ASKSHAREDDIRS`, `OP_ASKSHAREDFILESDIR`
     /// (`CClientTCPSocket::ProcessPacket`): a banned peer gets nothing; one
-    /// that may see our shares gets the list of every shared file; any
-    /// other `OP_ASKSHAREDDENIEDANS` (remule has no friends list, so
-    /// "friends" lets no one in). `None` for anything else.
+    /// that may see our shares gets the list of every shared file, of the
+    /// shared folders by their public names, or of the files in one of
+    /// them; any other `OP_ASKSHAREDDENIEDANS` (remule has no friends
+    /// list, so "friends" lets no one in). `None` for anything else.
     fn browse_answer(&self, conn: ConnId, packet: &Packet) -> Option<Option<Packet>> {
         use ed2k_types::ed2k::client_tcp::Standard;
         if packet.protocol != ed2k_types::Protocol::Edonkey as u8 {
@@ -355,14 +356,15 @@ impl Uploader {
         if self.see_shares != SEE_SHARES_EVERYBODY {
             return Some(Some(packets::ask_shared_denied()));
         }
-        if op != Standard::AskSharedFiles {
-            // The folder views are not ported: no answer, as before.
-            return Some(None);
-        }
         let hello = p.session.peer()?;
-        let files: Vec<packets::BrowsedFile> = {
-            let s = self.shares.lock().unwrap_or_else(|e| e.into_inner());
-            s.files()
+        let unicode = hello.misc1.is_some_and(|m| m.unicode);
+        let large = hello.misc2.unwrap_or_default().large_files;
+        // `new_ed2k`: every client speaking the eMule protocol now.
+        let new_tags = hello.misc1.is_some();
+        // Our address only with a HighID (`IsConnected() && !IsFirewalled()`).
+        let ours = (self.ours.id >= 0x0100_0000).then_some((self.ours.id, self.ours.port));
+        let browsed = |files: Vec<(&ed2k_formats::known_met::KnownFile, &std::path::Path)>| {
+            files
                 .into_iter()
                 .map(|(f, _)| packets::BrowsedFile {
                     hash: f.hash,
@@ -370,19 +372,36 @@ impl Uploader {
                     size: f.size,
                     file_type: ed2k_types::tags::FileType::of_name(&f.name),
                 })
-                .collect()
+                .collect::<Vec<_>>()
         };
-        // Our address only with a HighID (`IsConnected() && !IsFirewalled()`).
-        let ours = (self.ours.id >= 0x0100_0000).then_some((self.ours.id, self.ours.port));
-        let misc2 = hello.misc2.unwrap_or_default();
-        Some(Some(packets::ask_shared_files_answer(
-            &files,
-            ours,
-            misc2.large_files,
-            hello.misc1.is_some_and(|m| m.unicode),
-            // `new_ed2k`: every client speaking the eMule protocol now.
-            hello.misc1.is_some(),
-        )))
+        let s = self.shares.lock().unwrap_or_else(|e| e.into_inner());
+        Some(Some(match op {
+            Standard::AskSharedFiles => packets::ask_shared_files_answer(
+                &browsed(s.files()),
+                ours,
+                large,
+                unicode,
+                new_tags,
+            ),
+            // `SendSharedDirectories`
+            Standard::AskSharedDirs => {
+                let names: Vec<String> = s.public_dirs().into_iter().map(|(n, _)| n).collect();
+                packets::ask_shared_dirs_answer(&names, unicode)
+            }
+            // `SendSharedFilesOfDirectory`: the files directly in the folder
+            // of that public name; none for an unknown name, and none for
+            // the incomplete files, remule not sharing its downloads.
+            _ => {
+                let dir = packets::parse_ask_shared_files_dir(&packet.payload, unicode)?;
+                let files = match s.public_dirs().into_iter().find(|(n, _)| *n == dir) {
+                    Some((_, path)) if dir != packets::INCOMPLETE_SHARED_FILES => {
+                        browsed(s.files_in(&path))
+                    }
+                    _ => Vec::new(),
+                };
+                packets::ask_shared_files_dir_answer(&dir, &files, ours, large, unicode, new_tags)
+            }
+        }))
     }
 
     /// Bytes uploaded since start.

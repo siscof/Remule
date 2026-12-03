@@ -502,6 +502,7 @@ fn download(ecid: u32, hash: u8, status: u8) -> Download {
         last_seen_complete: 0,
         lost_to_corruption: 0,
         saved_by_ich: 0,
+        comments: Vec::new(),
         gained_by_compression: 0,
         last_received: 1_700_000_500,
         dl_active_time: 3_600,
@@ -562,6 +563,25 @@ fn downloads_are_told_as_cec_partfile_tag_tells_them() {
     };
     let upd = ec::partfile_tag(&busy, EC_DETAIL_UPDATE);
     assert_eq!(upd.child_int(EC_TAG_PARTFILE_SPEED), 4096);
+    // The sources' comments, four children each, even in an update; ICH's
+    // count of parts saved.
+    let rated = Download {
+        comments: vec![remule_core::download_queue::FileRating {
+            user_name: "bob".into(),
+            file_name: "f.iso".into(),
+            rating: 4,
+            comment: "great".into(),
+        }],
+        saved_by_ich: 2,
+        ..d.clone()
+    };
+    let upd = ec::partfile_tag(&rated, EC_DETAIL_UPDATE);
+    let c = upd.child(EC_TAG_PARTFILE_COMMENTS).unwrap();
+    assert_eq!(c.children.len(), 4);
+    assert_eq!(c.children[0].as_str(), "bob");
+    assert_eq!(c.children[2].as_int(), 4);
+    assert_eq!(c.children[3].as_str(), "great");
+    assert_eq!(upd.child_int(EC_TAG_PARTFILE_SAVED_ICH), 2);
     // What compressed blocks saved (`GetGainDueToCompression`).
     let full = ec::partfile_tag(&busy, EC_DETAIL_FULL);
     assert_eq!(full.child_int(EC_TAG_PARTFILE_GAINED_COMPRESSION), 7_777);
@@ -622,6 +642,7 @@ fn download_ids_and_speeds_last_while_the_download_does() {
         last_seen_complete: 0,
         lost_to_corruption: 0,
         saved_by_ich: 0,
+        comments: Vec::new(),
         gained_by_compression: 0,
         last_changed: 0,
         dl_active_time: 0,

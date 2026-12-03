@@ -52,6 +52,8 @@ struct Seeder {
     stall: bool,
     /// Send the blocks of only this many requests, then stall.
     requests_left: Option<Arc<Mutex<usize>>>,
+    /// Its rating and comment, sent with the file name (`OP_FILEDESC`).
+    comment: Option<(u8, String)>,
 }
 
 impl Seeder {
@@ -82,6 +84,7 @@ impl Seeder {
             corrupt: Arc::default(),
             stall: false,
             requests_left: None,
+            comment: None,
         }
     }
 
@@ -135,6 +138,19 @@ impl Seeder {
                     }
                 }
                 let mut v = vec![packets::multi_packet_answer(hash, &answers, true)];
+                if let Some((rating, text)) = &self.comment {
+                    let mut w = ed2k_codec::Writer::new();
+                    w.u8(*rating).string(
+                        text,
+                        ed2k_codec::StrEncoding::Utf8,
+                        ed2k_codec::LenField::U32,
+                    );
+                    v.push(Packet::new(
+                        ed2k_types::Protocol::Emule,
+                        ed2k_types::ed2k::client_tcp::Extended::FileDesc,
+                        w.into_bytes(),
+                    ));
+                }
                 v.extend(out);
                 v
             }
@@ -2531,4 +2547,53 @@ fn a_write_without_room_pauses_the_download() {
     assert!(!w.reports.contains(&Report::OutOfDiskSpace { file }));
     let p = w.q.progress().into_iter().find(|f| f.hash == file).unwrap();
     assert!(!p.insufficient);
+}
+
+/// `OP_FILEDESC`: a source's rating and comment of the file are listed
+/// with the download (a rating above 5 taken as none, the comment cut to
+/// 50 characters); with `FilterComments`, those holding a `CommentFilter`
+/// keyword are left out.
+#[test]
+fn sources_comments_are_listed_and_filtered() {
+    use crate::download_queue::FileRating;
+    let (_dir, d, h, q) = setup("q-comments");
+    let mut w = World::new(q);
+    let long = "x".repeat(60);
+    for (n, rating, text) in [
+        (1u8, 4u8, "great file"),
+        (2, 9, "BUY NOW cheap"),
+        (3, 0, long.as_str()),
+    ] {
+        let mut s = seeder_at(n, &d, &h, PartStatus::Parts(vec![false, true, false]));
+        s.queue_first = true;
+        s.comment = Some((rating, text.to_owned()));
+        let ep = s.endpoint();
+        w.add_seeder(s);
+        w.add_source(h.ed2k, ep);
+    }
+    w.tick();
+    let comments = |w: &World| -> Vec<FileRating> {
+        let mut c = w.q.progress().remove(0).comments;
+        c.sort_by_key(|r| r.comment.clone());
+        c
+    };
+    let c = comments(&w);
+    assert_eq!(c.len(), 3, "{c:?}");
+    assert_eq!(
+        (c[0].rating, c[0].comment.as_str()),
+        (0, "BUY NOW cheap"),
+        "rating 9 is none"
+    );
+    assert_eq!((c[1].rating, c[1].comment.as_str()), (4, "great file"));
+    assert_eq!(c[1].user_name, "seeder");
+    assert_eq!(c[1].file_name, "test file.bin");
+    assert_eq!(c[2].comment.chars().count(), 50, "cut");
+
+    w.q.set_tuning(&crate::downloader::Tuning {
+        comment_filter: Some(" spam, cheap ".into()),
+        ..tuning()
+    });
+    let c = comments(&w);
+    assert_eq!(c.len(), 2);
+    assert!(c.iter().all(|r| !r.comment.contains("cheap")));
 }

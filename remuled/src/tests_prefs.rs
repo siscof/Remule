@@ -817,11 +817,26 @@ async fn changed_tuning_reaches_the_client() {
         0,
         expect.clone(),
     );
+    expect.comment_filter = Some(String::new());
+    change(
+        EC_TAG_PREFS_MESSAGEFILTER,
+        EC_TAG_MSGFILTER_FILTER_COMMENTS,
+        1,
+        expect.clone(),
+    );
     expect.chat.words = "spam".into();
     changes.push((
         Packet::new(EC_OP_SET_PREFERENCES).with(
             Tag::empty(EC_TAG_PREFS_MESSAGEFILTER)
                 .with(Tag::string(EC_TAG_MSGFILTER_KEYWORDS, "spam")),
+        ),
+        expect.clone(),
+    ));
+    expect.comment_filter = Some("spam".into());
+    changes.push((
+        Packet::new(EC_OP_SET_PREFERENCES).with(
+            Tag::empty(EC_TAG_PREFS_MESSAGEFILTER)
+                .with(Tag::string(EC_TAG_MSGFILTER_COMMENT_KEYWORDS, "spam")),
         ),
         expect.clone(),
     ));

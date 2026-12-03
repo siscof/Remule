@@ -86,6 +86,9 @@ pub struct SharedFiles {
     new_auto_up: bool,
     /// `ExcludeSharePatterns`, for the files shared outside a scan.
     exclude: crate::share_exclude::ShareExclude,
+    /// The folders the last scan shared (`shareddir_list` and the
+    /// incoming and category folders), for peers browsing them.
+    dirs: Vec<PathBuf>,
 }
 
 /// A file's upload statistics for a session (`CStatisticFile`): peers
@@ -140,6 +143,44 @@ fn write_safe(path: &Path, data: &[u8]) -> io::Result<()> {
     fs::rename(&tmp, path)
 }
 
+/// `GetPublicSharedDirName`: a folder's name for peers is its last
+/// component, with those of the shared folders it lies in before it
+/// (`share/sub` for `/home/u/share/sub` when `/home/u/share` is shared
+/// too); a name taken already gets `_2`, `_3`, ... (at most 200).
+pub fn public_dir_names(dirs: &[PathBuf]) -> Vec<(String, PathBuf)> {
+    let shared = |p: &Path| dirs.iter().any(|d| same_dir(d, p));
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    for dir in dirs {
+        let mut rest = dir.to_string_lossy().into_owned();
+        while rest.len() > 1 && rest.ends_with(std::path::MAIN_SEPARATOR) {
+            rest.pop();
+        }
+        let mut name = String::new();
+        while let Some(i) = rest.rfind(std::path::MAIN_SEPARATOR) {
+            name = format!("{}{name}", &rest[i..]);
+            rest.truncate(i);
+            if !shared(Path::new(&rest)) {
+                break;
+            }
+        }
+        let name = match name.strip_prefix(std::path::MAIN_SEPARATOR) {
+            Some(n) => n.to_owned(),
+            // A root folder (`C:` on Windows).
+            None => rest,
+        };
+        let taken = |n: &str| out.iter().any(|(t, _)| t == n);
+        let unique = if !taken(&name) {
+            Some(name)
+        } else {
+            (2..=200).map(|i| format!("{name}_{i}")).find(|n| !taken(n))
+        };
+        if let Some(n) = unique {
+            out.push((n, dir.clone()));
+        }
+    }
+    out
+}
+
 impl SharedFiles {
     /// Load `known.met` and `known2_64.met` from the config directory
     /// `dir`. Missing files are empty; from a damaged file, what could be
@@ -155,6 +196,7 @@ impl SharedFiles {
             session: HashMap::new(),
             new_auto_up: true,
             exclude: Default::default(),
+            dirs: Vec::new(),
         };
         match fs::read(dir.join(KNOWN_MET)) {
             Ok(b) => {
@@ -214,6 +256,11 @@ impl SharedFiles {
         let mut dirs = opts.dirs.clone();
         dirs.sort();
         dirs.dedup();
+        self.dirs = dirs
+            .iter()
+            .filter(|d| !opts.reserved.iter().any(|r| same_dir(r, d)))
+            .cloned()
+            .collect();
         for dir in dirs {
             if opts.reserved.iter().any(|r| same_dir(r, &dir)) {
                 result.skipped.push((dir, "reserved directory".into()));
@@ -462,6 +509,25 @@ impl SharedFiles {
         let mut v: Vec<_> = self.shared.keys().filter_map(|h| self.get(h)).collect();
         v.sort_by(|a, b| a.0.name.cmp(&b.0.name).then(a.1.cmp(b.1)));
         v
+    }
+
+    /// `GetPublicSharedDirName` for every shared folder: the names peers
+    /// browsing our folders see, each paired with its folder.
+    pub fn public_dirs(&self) -> Vec<(String, PathBuf)> {
+        public_dir_names(&self.dirs)
+    }
+
+    /// The shared files directly in `dir`.
+    pub fn files_in(&self, dir: &Path) -> Vec<(&KnownFile, &Path)> {
+        self.files()
+            .into_iter()
+            .filter(|(_, p)| p.parent().is_some_and(|d| same_dir(d, dir)))
+            .collect()
+    }
+
+    /// The folders the last scan shared, sorted.
+    pub fn dirs(&self) -> &[PathBuf] {
+        &self.dirs
     }
 
     pub fn shared_count(&self) -> usize {

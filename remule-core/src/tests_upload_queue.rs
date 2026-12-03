@@ -1157,7 +1157,67 @@ fn shares_are_browsed_as_see_share_says() {
     assert_eq!(r.u16().unwrap(), 4662);
     let tags = r.u32().unwrap();
     assert!(tags >= 2, "name and size at least");
-    // The folder views are not ported: no answer.
+    // The folders, by their public names, then the downloads' pseudo-folder.
     let dirs = Packet::new(Protocol::Edonkey, Standard::AskSharedDirs, Vec::new());
-    assert!(up.packet(1, dirs, now).is_empty());
+    let dirs = answer(up.packet(1, dirs, now));
+    assert_eq!(dirs.opcode, u8::from(Standard::AskSharedDirsAns));
+    let mut r = Reader::new(&dirs.payload);
+    assert_eq!(r.u32().unwrap(), 2);
+    let read = |r: &mut Reader| r.string(true, ed2k_codec::LenField::U16, false).unwrap();
+    assert_eq!(read(&mut r), "share");
+    assert_eq!(read(&mut r), ed2k_peer::packets::INCOMPLETE_SHARED_FILES);
+    // One folder's files.
+    let in_dir = |name: &str| {
+        let mut w = ed2k_codec::Writer::new();
+        w.string(
+            name,
+            ed2k_codec::StrEncoding::Utf8,
+            ed2k_codec::LenField::U16,
+        );
+        Packet::new(
+            Protocol::Edonkey,
+            Standard::AskSharedFilesDir,
+            w.into_bytes(),
+        )
+    };
+    let files = answer(up.packet(1, in_dir("share"), now));
+    assert_eq!(files.opcode, u8::from(Standard::AskSharedFilesDirAns));
+    let mut r = Reader::new(&files.payload);
+    assert_eq!(read(&mut r), "share");
+    assert_eq!(r.u32().unwrap(), 1, "book.txt");
+    for unknown in ["nowhere", ed2k_peer::packets::INCOMPLETE_SHARED_FILES] {
+        let none = answer(up.packet(1, in_dir(unknown), now));
+        let mut r = Reader::new(&none.payload);
+        assert_eq!(read(&mut r), unknown);
+        assert_eq!(r.u32().unwrap(), 0);
+    }
+    // Closed again: the folder views are denied too.
+    up.set_see_shares(SEE_SHARES_NOBODY);
+    let denied = answer(up.packet(1, in_dir("share"), now));
+    assert_eq!(denied.opcode, u8::from(Standard::AskSharedDeniedAns));
+}
+
+/// `GetPublicSharedDirName`: the last component, with those of shared
+/// folders above it; a name taken already numbered.
+#[test]
+fn shared_folders_get_amules_public_names() {
+    use crate::shared::public_dir_names;
+    use std::path::{PathBuf, MAIN_SEPARATOR as SEP};
+    // A root of this system's kind, and its separator, as aMule uses them.
+    let root = if cfg!(windows) { "C:\\" } else { "/" };
+    let p = |parts: &[&str]| parts.iter().fold(PathBuf::from(root), |d, c| d.join(c));
+    let mut trailing = p(&["other", "music"]).into_os_string();
+    trailing.push(SEP.to_string());
+    let names: Vec<String> = public_dir_names(&[
+        p(&["home", "u", "share"]),
+        p(&["home", "u", "share", "sub"]),
+        p(&["media", "disk", "music"]),
+        PathBuf::from(trailing),
+        p(&["top"]),
+    ])
+    .into_iter()
+    .map(|(n, _)| n)
+    .collect();
+    let sub = format!("share{SEP}sub");
+    assert_eq!(names, ["share", sub.as_str(), "music", "music_2", "top"]);
 }

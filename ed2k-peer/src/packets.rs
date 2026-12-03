@@ -683,23 +683,86 @@ pub fn ask_shared_files_answer(
     unicode: bool,
     new_tags: bool,
 ) -> Packet {
-    use ed2k_codec::{Tag, TagName, TagValue};
-    use ed2k_types::tags::FileTag;
-    let id = |t: FileTag| TagName::Id(t.value());
-    let enc = if unicode {
+    let mut w = Writer::new();
+    offered_files(&mut w, files, ours, large_files, unicode, new_tags);
+    edonkey(Standard::AskSharedFilesAnswer, w.into_bytes())
+}
+
+/// The folder name standing for the files being downloaded
+/// (`OP_INCOMPLETE_SHARED_FILES`, from the eDonkey hybrids).
+pub const INCOMPLETE_SHARED_FILES: &str = "!Incomplete Files";
+
+fn str_enc(unicode: bool) -> StrEncoding {
+    if unicode {
         StrEncoding::Utf8
     } else {
         StrEncoding::Latin1
-    };
-    let (our_id, our_port) = ours.unwrap_or((0, 0));
+    }
+}
+
+/// `OP_ASKSHAREDDIRSANS` (`SendSharedDirectories`): the shared folders by
+/// their public names, then [`INCOMPLETE_SHARED_FILES`].
+pub fn ask_shared_dirs_answer(names: &[String], unicode: bool) -> Packet {
     let mut w = Writer::new();
-    w.u32(0);
-    let mut count = 0u32;
-    for f in files {
+    w.u32(names.len() as u32 + 1);
+    for n in names
+        .iter()
+        .map(String::as_str)
+        .chain([INCOMPLETE_SHARED_FILES])
+    {
+        w.string(n, str_enc(unicode), LenField::U16);
+    }
+    edonkey(Standard::AskSharedDirsAns, w.into_bytes())
+}
+
+/// The folder an `OP_ASKSHAREDFILESDIR` asks for: its public name, in
+/// UTF-8 from a peer that speaks it. Bytes after it are ignored, as eMule
+/// mods append tags.
+pub fn parse_ask_shared_files_dir(payload: &[u8], unicode: bool) -> Option<String> {
+    Reader::new(payload)
+        .string(unicode, LenField::U16, false)
+        .ok()
+}
+
+/// `OP_ASKSHAREDFILESDIRANS` (`SendSharedFilesOfDirectory`): the folder
+/// asked for, then its files as [`ask_shared_files_answer`] gives them.
+pub fn ask_shared_files_dir_answer(
+    dir: &str,
+    files: &[BrowsedFile],
+    ours: Option<(u32, u16)>,
+    large_files: bool,
+    unicode: bool,
+    new_tags: bool,
+) -> Packet {
+    let mut w = Writer::new();
+    w.string(dir, str_enc(unicode), LenField::U16);
+    offered_files(&mut w, files, ours, large_files, unicode, new_tags);
+    edonkey(Standard::AskSharedFilesDirAns, w.into_bytes())
+}
+
+/// A count, then each file as `CreateOfferedFilePacket` writes it for a
+/// client. A file over 4 GB is left out for a peer without large files
+/// (and not counted, where aMule's folder answer counts it).
+fn offered_files(
+    w: &mut Writer,
+    files: &[BrowsedFile],
+    ours: Option<(u32, u16)>,
+    large_files: bool,
+    unicode: bool,
+    new_tags: bool,
+) {
+    use ed2k_codec::{Tag, TagName, TagValue};
+    use ed2k_types::tags::FileTag;
+    let id = |t: FileTag| TagName::Id(t.value());
+    let enc = str_enc(unicode);
+    let (our_id, our_port) = ours.unwrap_or((0, 0));
+    let sent: Vec<&BrowsedFile> = files
+        .iter()
+        .filter(|f| large_files || f.size <= u64::from(u32::MAX))
+        .collect();
+    w.u32(sent.len() as u32);
+    for f in sent {
         let large = f.size > u64::from(u32::MAX);
-        if large && !large_files {
-            continue;
-        }
         w.hash(f.hash).u32(our_id).u16(our_port);
         let mut tags = vec![Tag::new(
             id(FileTag::Filename),
@@ -722,19 +785,14 @@ pub fn ask_shared_files_answer(
         w.u32(tags.len() as u32);
         for t in &tags {
             let ok = if new_tags {
-                t.write_ed2k(&mut w, enc)
+                t.write_ed2k(w, enc)
             } else {
-                t.write_kad(&mut w)
+                t.write_kad(w)
             };
             ok.expect("shared file tags are writable");
         }
-        count += 1;
     }
-    let mut bytes = w.into_bytes();
-    bytes[..4].copy_from_slice(&count.to_le_bytes());
-    edonkey(Standard::AskSharedFilesAnswer, bytes)
 }
-
 /// `OP_AICHFILEHASHREQ`
 pub fn aich_file_hash_req(hash: Md4Hash) -> Packet {
     emule(Extended::AichFileHashReq, hash.0.to_vec())

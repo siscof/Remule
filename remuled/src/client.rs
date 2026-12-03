@@ -178,6 +178,9 @@ pub struct ClientConfig {
     /// `Endgame`: near a download's end, a source out of blocks takes
     /// them from one less than half as fast.
     pub endgame: bool,
+    /// `SeeShare`: who may see our shared files (0 everybody, 1 friends,
+    /// 2 nobody).
+    pub see_shares: u8,
     /// `/Obfuscation/IsClientCryptLayerSupported` and the rest.
     pub obfuscation: remule_core::obfuscation::Obfuscation,
     /// Who may connect plain while obfuscation is required: the servers
@@ -1118,6 +1121,7 @@ pub async fn run(
         ed2k_kad::node::VERSION,
         c.obfuscation.hello(),
     ));
+    remule_core::uploader::see_shares_hello(&mut ours, c.see_shares);
     let mut qc = QueueConfig::new(ours, c.incoming.clone());
     qc.max_connections = c.max_connections;
     qc.max_sources_per_file = c.max_sources_per_file;
@@ -1143,7 +1147,7 @@ pub async fn run(
         Some(s) => {
             let credits = Credits::load(&c.config, unix_now())
                 .map_err(|e| format!("{}: {e}", c.config.display()))?;
-            Some(Uploader::new(
+            let mut up = Uploader::new(
                 ours_for_upload,
                 c.sec_ident.then(|| c.identity.clone()),
                 s.clone(),
@@ -1154,7 +1158,9 @@ pub async fn run(
                     ..Default::default()
                 }),
                 Some(credits),
-            ))
+            );
+            up.set_see_shares(c.see_shares);
+            Some(up)
         }
         None => None,
     };

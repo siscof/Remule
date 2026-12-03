@@ -1105,3 +1105,59 @@ fn peers_met_are_in_the_history() {
     let m = back[0].1.clone().expect("its metadata");
     assert_eq!((m.name.as_str(), m.sessions), ("peer a", 2));
 }
+
+/// `SeeShare`: by default nobody browses our shares (the hello says so
+/// and the ask is denied); open to everybody, the list comes back.
+#[test]
+fn shares_are_browsed_as_see_share_says() {
+    use crate::download_queue::Action;
+    use crate::uploader::{SEE_SHARES_EVERYBODY, SEE_SHARES_NOBODY};
+    use ed2k_codec::{Packet, Reader};
+    use ed2k_types::ed2k::client_tcp::Standard;
+    use ed2k_types::Protocol;
+
+    let dir = TempDir::new("upload-browse");
+    let (mut up, _, _, now) = callback_setup(&dir);
+    up.set_see_shares(SEE_SHARES_NOBODY);
+    let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9));
+    let hello_out = up.accept(1, downloader_hello(), ip, now);
+    let our_hello = hello_out
+        .iter()
+        .find_map(|a| match a {
+            Action::Send { packets, .. } => Some(packets[0].clone()),
+            _ => None,
+        })
+        .unwrap();
+    let parsed = ed2k_peer::PeerPacket::parse(
+        Packet::parse_tcp(&our_hello.to_tcp_bytes().unwrap()).unwrap(),
+        Default::default(),
+    )
+    .unwrap();
+    let ed2k_peer::PeerPacket::HelloAnswer(h) = parsed else {
+        panic!("{parsed:?}")
+    };
+    assert!(h.misc1.unwrap().no_view_shared_files);
+
+    let ask = || Packet::new(Protocol::Edonkey, Standard::AskSharedFiles, Vec::new());
+    let answer = |a: Vec<Action>| match &a[..] {
+        [Action::Send { packets, .. }] => packets[0].clone(),
+        other => panic!("{other:?}"),
+    };
+    let denied = answer(up.packet(1, ask(), now));
+    assert_eq!(denied.opcode, u8::from(Standard::AskSharedDeniedAns));
+
+    up.set_see_shares(SEE_SHARES_EVERYBODY);
+    let list = answer(up.packet(1, ask(), now));
+    assert_eq!(list.opcode, u8::from(Standard::AskSharedFilesAnswer));
+    let mut r = Reader::new(&list.payload);
+    assert_eq!(r.u32().unwrap(), 1, "the one shared file");
+    r.hash().unwrap();
+    // Our HighID and port.
+    assert_eq!(r.u32().unwrap(), 0x0200_000A);
+    assert_eq!(r.u16().unwrap(), 4662);
+    let tags = r.u32().unwrap();
+    assert!(tags >= 2, "name and size at least");
+    // The folder views are not ported: no answer.
+    let dirs = Packet::new(Protocol::Edonkey, Standard::AskSharedDirs, Vec::new());
+    assert!(up.packet(1, dirs, now).is_empty());
+}

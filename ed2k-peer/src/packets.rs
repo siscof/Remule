@@ -656,6 +656,85 @@ pub fn aich_answer_failed(hash: Md4Hash) -> Packet {
     emule(Extended::AichAnswer, hash.0.to_vec())
 }
 
+/// A file of ours, as a peer browsing our shares sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowsedFile {
+    pub hash: Md4Hash,
+    pub name: String,
+    pub size: u64,
+    /// By extension (`GetED2KFileTypeID`).
+    pub file_type: Option<ed2k_types::tags::FileType>,
+}
+
+/// `OP_ASKSHAREDDENIEDANS`: our shares are not to be seen.
+pub fn ask_shared_denied() -> Packet {
+    edonkey(Standard::AskSharedDeniedAns, Vec::new())
+}
+
+/// `OP_ASKSHAREDFILESANSWER` (`CreateOfferedFilePacket` for a client):
+/// each file with our ID and port when others can reach us (`ours`), its
+/// name, size (a 64-bit one for a file over 4 GB, left out for a peer
+/// without large files) and file type. `new_tags`: the peer takes the
+/// compact tag form (`new_ed2k`); `unicode`: its strings in UTF-8.
+pub fn ask_shared_files_answer(
+    files: &[BrowsedFile],
+    ours: Option<(u32, u16)>,
+    large_files: bool,
+    unicode: bool,
+    new_tags: bool,
+) -> Packet {
+    use ed2k_codec::{Tag, TagName, TagValue};
+    use ed2k_types::tags::FileTag;
+    let id = |t: FileTag| TagName::Id(t.value());
+    let enc = if unicode {
+        StrEncoding::Utf8
+    } else {
+        StrEncoding::Latin1
+    };
+    let (our_id, our_port) = ours.unwrap_or((0, 0));
+    let mut w = Writer::new();
+    w.u32(0);
+    let mut count = 0u32;
+    for f in files {
+        let large = f.size > u64::from(u32::MAX);
+        if large && !large_files {
+            continue;
+        }
+        w.hash(f.hash).u32(our_id).u16(our_port);
+        let mut tags = vec![Tag::new(
+            id(FileTag::Filename),
+            TagValue::String(f.name.clone()),
+        )];
+        tags.push(Tag::new(
+            id(FileTag::Filesize),
+            if large {
+                TagValue::U64(f.size)
+            } else {
+                TagValue::U32(f.size as u32)
+            },
+        ));
+        if let Some(t) = f.file_type.map(|t| t.published()) {
+            tags.push(Tag::new(
+                id(FileTag::Filetype),
+                TagValue::String(t.as_str().into()),
+            ));
+        }
+        w.u32(tags.len() as u32);
+        for t in &tags {
+            let ok = if new_tags {
+                t.write_ed2k(&mut w, enc)
+            } else {
+                t.write_kad(&mut w)
+            };
+            ok.expect("shared file tags are writable");
+        }
+        count += 1;
+    }
+    let mut bytes = w.into_bytes();
+    bytes[..4].copy_from_slice(&count.to_le_bytes());
+    edonkey(Standard::AskSharedFilesAnswer, bytes)
+}
+
 /// `OP_AICHFILEHASHREQ`
 pub fn aich_file_hash_req(hash: Md4Hash) -> Packet {
     emule(Extended::AichFileHashReq, hash.0.to_vec())

@@ -272,6 +272,8 @@ pub struct DownloaderConfig {
     pub overhead: Option<Arc<remule_net::Overhead>>,
     /// Who may connect plain while obfuscation is required.
     pub test_ips: crate::obfuscation::TestIps,
+    /// Where our connections leave from (`/eMule/Address`).
+    pub egress: remule_net::Egress,
 }
 
 impl DownloaderConfig {
@@ -284,6 +286,7 @@ impl DownloaderConfig {
             udp: None,
             overhead: None,
             test_ips: Default::default(),
+            egress: Default::default(),
         }
     }
 }
@@ -340,6 +343,7 @@ async fn conn_task(
     cfg: ConnConfig,
     sent: Arc<std::sync::atomic::AtomicU64>,
     obfuscated: Arc<std::sync::atomic::AtomicBool>,
+    egress: remule_net::Egress,
 ) {
     let how_addr = match &how {
         How::Outgoing(a, _) => Some(*a),
@@ -347,7 +351,7 @@ async fn conn_task(
     };
     let (stream, handshake, outgoing) = match how {
         How::Outgoing(addr, hs) => {
-            match tokio::time::timeout(CONNECTION_TIMEOUT, TcpStream::connect(addr)).await {
+            match tokio::time::timeout(CONNECTION_TIMEOUT, egress.connect(addr)).await {
                 Ok(Ok(s)) => (s, hs, true),
                 _ => {
                     let _ = events.send(NetEvent::Closed(conn));
@@ -517,6 +521,7 @@ pub async fn run_with(
             conn_cfg.clone(),
             sent.clone(),
             obfuscated.clone(),
+            config.egress.clone(),
         ));
         conns.insert(
             conn,

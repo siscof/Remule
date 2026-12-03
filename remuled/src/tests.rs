@@ -108,7 +108,7 @@ fn an_amule_directory_loads() {
     std::fs::create_dir_all(shared.join("c")).unwrap();
     std::fs::write(
         dir.join("amule.conf"),
-        "[eMule]\nNick=tester\nPort=4999\nUDPPort=4998\nMaxUpload=40\nMaxDownload=0\n\
+        "[eMule]\nNick=tester\nPort=4999\nAddress=127.0.0.1\nUDPPort=4998\nMaxUpload=40\nMaxDownload=0\n\
          MaxConnections=77\nTempDir=tmp\nFilterLanIPs=0\nConnectToKad=1\nConnectToED2K=1\n\
          SlotAllocation=0\nQueueSizePref=7\nMaxSourcesPerFile=80\nShareHiddenFiles=1\n\
          ServerKeepAliveTimeout=3\nKadSourceReaskMinutes=40\nKadStrictAichPublishers=1\n\
@@ -150,6 +150,7 @@ fn an_amule_directory_loads() {
     assert!(c.share_hidden);
     assert!(c.kad_strict_aich);
     assert!(c.src_seeds);
+    assert_eq!(c.egress.address, Some(std::net::Ipv4Addr::LOCALHOST));
     assert!(!c.obfuscation.supported());
     assert!(!c.obfuscation.requested(), "not without support");
     assert!(c.obfuscation.required && !c.obfuscation.required());
@@ -203,6 +204,11 @@ fn an_amule_directory_loads() {
     assert!(!l.client.src_seeds, "off by default");
     assert!(l.client.endgame, "on by default");
     assert_eq!(l.client.see_shares, 2, "nobody by default");
+    assert_eq!(
+        l.client.egress,
+        remule_net::Egress::default(),
+        "every address"
+    );
     assert!(l.client.sparse, "on by default");
     assert_eq!(
         l.client.obfuscation,
@@ -332,6 +338,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         endgame: true,
         see_shares: 2,
         test_ips: Default::default(),
+        egress: Default::default(),
         obfuscation: Default::default(),
         safe_connect: false,
         smart_id: Default::default(),

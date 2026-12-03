@@ -592,6 +592,14 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         endgame: conf_int(&conf, "/eMule/Endgame").is_none_or(|v| v != 0),
         see_shares: conf_int(&conf, "/eMule/SeeShare").map_or(2, |v| v.clamp(0, 2) as u8),
         test_ips: Default::default(),
+        egress: {
+            let (e, warning) =
+                remule_net::Egress::from_conf(conf.get("/eMule/Address").unwrap_or_default());
+            if let Some(w) = warning {
+                tracing::warn!("{w}");
+            }
+            e
+        },
         obfuscation: remule_core::obfuscation::Obfuscation {
             supported: conf_int(&conf, "/Obfuscation/IsClientCryptLayerSupported")
                 .is_none_or(|v| v != 0),

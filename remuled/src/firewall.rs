@@ -21,7 +21,6 @@ use ed2k_types::ed2k::client_tcp::{Extended, Standard};
 use ed2k_types::ed2k::CONNECTION_TIMEOUT;
 use ed2k_types::{Md4Hash, Protocol};
 use remule_net::{establish, Bandwidth, ConnConfig, Handshake, Priority};
-use tokio::net::TcpStream;
 
 /// Connect-backs for others' checks running at a time (ours; aMule relies
 /// on Kad's flood protection alone).
@@ -77,6 +76,7 @@ pub enum Ack {
 /// `ours` as our hello, and once its answer comes, ack: over this
 /// connection for Kad version 7 and up, else over UDP ([`Ack::Udp`]).
 pub async fn connect_back(
+    egress: &remule_net::Egress,
     to: SocketAddrV4,
     user_hash: Md4Hash,
     connect_options: u8,
@@ -85,7 +85,7 @@ pub async fn connect_back(
 ) -> Result<Ack, String> {
     let within =
         |what: &'static str| move |_| format!("{to}: no {what} within {CONNECTION_TIMEOUT:?}");
-    let stream = tokio::time::timeout(CONNECTION_TIMEOUT, TcpStream::connect(to))
+    let stream = tokio::time::timeout(CONNECTION_TIMEOUT, egress.connect(to.into()))
         .await
         .map_err(within("connection"))?
         .map_err(|e| format!("{to}: {e}"))?;

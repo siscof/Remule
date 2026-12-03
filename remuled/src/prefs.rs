@@ -1629,6 +1629,7 @@ impl PrefStore {
             sparse: self.int(EC_TAG_FILES_CREATE_NORMAL) == 0,
             obfuscation: remule_core::obfuscation::Obfuscation {
                 supported: self.int(EC_TAG_SECURITY_OBFUSCATION_SUPPORTED) != 0,
+                requested: self.int(EC_TAG_SECURITY_OBFUSCATION_REQUESTED) != 0,
                 ..Default::default()
             },
             online_sig: self.int(EC_TAG_ONLINESIG_ENABLED) != 0,

@@ -7,10 +7,12 @@
 //!
 //! `/eMule/NetworkInterface` (`SetSocketBindInterface`, VPN-leak
 //! prevention): every socket is also bound to that interface, on Linux
-//! with `SO_BINDTODEVICE` and on macOS with `IP_BOUND_IF`, an interface
-//! given by name or by index (`ResolveBindInterfaceIndex`). A socket that
-//! cannot be bound is used anyway, with a warning the first time
-//! (`SetBoundInterface`); elsewhere it is not supported.
+//! with `SO_BINDTODEVICE`, on macOS with `IP_BOUND_IF` and on Windows with
+//! `IP_UNICAST_IF`, an interface given by name (on Windows, the adapter's
+//! friendly name, such as "Ethernet") or by index
+//! (`ResolveBindInterfaceIndex`). A socket that cannot be bound is used
+//! anyway, with a warning the first time (`SetBoundInterface`); elsewhere
+//! it is not supported.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -137,9 +139,13 @@ impl Egress {
 pub trait AsSocket: std::os::unix::io::AsRawFd {}
 #[cfg(unix)]
 impl<T: std::os::unix::io::AsRawFd> AsSocket for T {}
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub trait AsSocket: std::os::windows::io::AsRawSocket {}
+#[cfg(windows)]
+impl<T: std::os::windows::io::AsRawSocket> AsSocket for T {}
+#[cfg(not(any(unix, windows)))]
 pub trait AsSocket {}
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl<T> AsSocket for T {}
 
 /// `ResolveBindInterfaceIndex`: an interface by name, or by its index.
@@ -209,7 +215,58 @@ fn bind_to_interface<S: AsSocket>(socket: &S, name: &str) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// `ResolveWindowsInterfaceIndex`: an adapter by its friendly name (its
+/// alias), else by its index.
+#[cfg(windows)]
+fn interface_index(name: &str) -> io::Result<u32> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceAliasToLuid, ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToIndex,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+    let not_found = || io::Error::new(io::ErrorKind::NotFound, "no such interface");
+    let alias: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut luid = NET_LUID_LH { Value: 0 };
+    let mut idx = 0u32;
+    // SAFETY: a NUL-terminated wide string and out-pointers to locals.
+    let by_alias = unsafe {
+        ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut luid) == 0
+            && ConvertInterfaceLuidToIndex(&luid, &mut idx) == 0
+    };
+    if by_alias && idx != 0 {
+        return Ok(idx);
+    }
+    let idx: u32 = name.parse().map_err(|_| not_found())?;
+    let mut luid = NET_LUID_LH { Value: 0 };
+    // SAFETY: an out-pointer to a local.
+    if idx == 0 || unsafe { ConvertInterfaceIndexToLuid(idx, &mut luid) } != 0 {
+        return Err(not_found());
+    }
+    Ok(idx)
+}
+
+/// `ApplyBindToInterface` on Windows: `IP_UNICAST_IF`, the index in
+/// network byte order as IPv4 wants it.
+#[cfg(windows)]
+fn bind_to_interface<S: AsSocket>(socket: &S, name: &str) -> io::Result<()> {
+    use windows_sys::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, IP_UNICAST_IF, SOCKET};
+    let idx = interface_index(name)?.to_be();
+    // SAFETY: a valid socket; the option value is a 4-byte integer.
+    let r = unsafe {
+        setsockopt(
+            socket.as_raw_socket() as SOCKET,
+            IPPROTO_IP,
+            IP_UNICAST_IF,
+            (&idx as *const u32).cast(),
+            std::mem::size_of::<u32>() as i32,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn bind_to_interface<S: AsSocket>(_: &S, _: &str) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -258,6 +315,24 @@ mod tests {
         let e = none.check_interface().unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
         assert_eq!(Egress::default().with_interface("").interface, None);
+    }
+
+    /// On Windows every socket can be bound to the loopback adapter, by
+    /// its index; one that does not exist is reported.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn sockets_bind_to_the_interface_on_windows() {
+        let lo = Egress::default().with_interface("1");
+        lo.check_interface().unwrap();
+        let l = lo.listen(0).await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        lo.connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            .await
+            .unwrap();
+        lo.udp(0).await.unwrap();
+        let none = Egress::default().with_interface("remule-no-if0");
+        let e = none.check_interface().unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
     }
 
     #[tokio::test]

@@ -132,10 +132,12 @@ fn external_connect_is_read_as_amule_reads_it() {
         .contains(&"External connections disabled due to empty password!".to_string()));
     let l = load(&format!(
         "[ExternalConnect]\nAcceptExternalConnections=1\nECAddress=\nECPort=4999\n\
-         ECPassword={SECRET}\nAuthFailureThreshold=3\nAuthLockoutSeconds=60\n"
+         ECPassword={SECRET}\nAuthFailureThreshold=3\nAuthLockoutSeconds=60\n\
+         ECNetworkInterface= lo \n"
     ));
     let ec = l.client.ec.unwrap();
     assert_eq!(ec.addr, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 4999));
+    assert_eq!(ec.interface.as_deref(), Some("lo"));
     assert_eq!(
         (
             ec.limits.window_seconds,
@@ -152,6 +154,11 @@ fn external_connect_is_read_as_amule_reads_it() {
         v.encode()
     ));
     assert_eq!(l.client.ec.as_ref().unwrap().credentials.password, Some(v));
+    assert_eq!(
+        l.client.ec.as_ref().unwrap().interface,
+        None,
+        "any by default"
+    );
     assert_eq!(
         l.client.ec.unwrap().addr,
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4712)
@@ -1496,4 +1503,27 @@ async fn a_download_is_not_verified() {
     ec::answer(&req, &s, false, &tx, &mut cv).await;
     let got = rx.try_recv();
     assert!(matches!(got, Ok(ec::Control::Shared(_))), "{got:?}");
+}
+
+/// `ECNetworkInterface`: the EC listener is bound to the interface (here
+/// the loopback one, on Linux) and still takes connections on it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_ec_listener_binds_to_its_interface() {
+    let d = TempDir::new("ec-iface");
+    std::fs::write(
+        d.0.join("amule.conf"),
+        format!(
+            "[eMule]\nConnectToKad=0\nConnectToED2K=0\n[ExternalConnect]\n\
+             AcceptExternalConnections=1\nECAddress=127.0.0.1\nECPort=0\n\
+             ECPassword={SECRET}\nECNetworkInterface=lo\n"
+        ),
+    )
+    .unwrap();
+    let ec = config::load(&d.0).unwrap().client.ec.unwrap();
+    let l = crate::ec::listen(&ec).await.unwrap();
+    let at = l.local_addr().unwrap();
+    assert_eq!(at.ip(), std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let _c = tokio::net::TcpStream::connect(at).await.unwrap();
+    l.accept().await.unwrap();
 }

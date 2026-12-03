@@ -565,6 +565,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         share_exclude: share_exclude.clone(),
         new_auto_down: conf_int(&conf, "/eMule/DAPPref").is_none_or(|v| v != 0),
         alloc_full: conf_int(&conf, "/eMule/AllocateFullFile").is_some_and(|v| v != 0),
+        sparse: conf_int(&conf, "/eMule/CreateSparseFiles").is_none_or(|v| v != 0),
         online_sig: conf_int(&conf, "/eMule/OnlineSignature").is_some_and(|v| v != 0),
         online_sig_dir: conf
             .get("/eMule/OSDirectory")

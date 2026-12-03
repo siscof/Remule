@@ -263,6 +263,7 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         new_files_paused: false,
         new_auto_down: true,
         alloc_full: false,
+        sparse: true,
         min_free_space: 0,
         online_sig: false,
         online_sig_dir: PathBuf::new(),

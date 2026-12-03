@@ -152,6 +152,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         new_files_paused: false,
         new_auto_down: true,
         alloc_full: false,
+        sparse: true,
         min_free_space: 0,
         online_sig: false,
         online_sig_dir: PathBuf::new(),

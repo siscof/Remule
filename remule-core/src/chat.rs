@@ -39,6 +39,8 @@ pub struct ChatPrefs {
     /// `MessageFromValidSourcesOnly` (`MsgOnlySecure`): messages from a
     /// peer that gave no nick are filtered.
     pub valid_sources_only: bool,
+    /// `ShowMessagesInLog`: a message's text in its log line.
+    pub show_in_log: bool,
 }
 
 impl Default for ChatPrefs {
@@ -51,6 +53,7 @@ impl Default for ChatPrefs {
             words: String::new(),
             friends_only: false,
             valid_sources_only: true,
+            show_in_log: true,
         }
     }
 }
@@ -186,11 +189,11 @@ impl Chat {
             out.ban = true;
             return out;
         }
-        out.log.push(format!(
-            "New message from '{}' (IP:{}): {message}",
-            from.name(),
-            from.ip
-        ));
+        let mut line = format!("New message from '{}' (IP:{})", from.name(), from.ip);
+        if self.prefs.show_in_log {
+            line = format!("{line}: {message}");
+        }
+        out.log.push(line);
         self.peer(from.user_hash).received += 1;
         out
     }
@@ -328,5 +331,15 @@ mod tests {
             ..ChatPrefs::default()
         });
         assert!(!c.message(anon, "hello".into()).ban);
+    }
+
+    #[test]
+    fn the_text_is_logged_only_when_asked() {
+        let mut c = Chat::new(ChatPrefs {
+            show_in_log: false,
+            ..ChatPrefs::default()
+        });
+        let o = c.message(peer("bob"), "secret".into());
+        assert_eq!(o.log, ["New message from 'bob' (IP:10.0.0.1)"]);
     }
 }

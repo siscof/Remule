@@ -1669,6 +1669,11 @@ impl PrefStore {
             paranoid: self.int(EC_TAG_IPFILTER_PARANOID) != 0,
             preview_prio: self.int(EC_TAG_FILES_PREVIEW_PRIO) != 0,
             file_buffer: self.int(EC_TAG_CORETW_FILEBUFFER),
+            // `SetWriteBufferLimitMiB`: 1 to 1024 MiB.
+            write_buffer_limit: self
+                .int(EC_TAG_CORETW_WRITE_BUFFER_LIMIT_MIB)
+                .clamp(1, 1024)
+                << 20,
             aich_trust_every_hash: self.int(EC_TAG_FILES_AICH_TRUST) != 0,
             src_seeds: self.int(EC_TAG_FILES_SAVE_SOURCES) != 0,
             endgame: self.int(EC_TAG_FILES_ENDGAME) != 0,
@@ -1839,6 +1844,8 @@ impl PrefStore {
                     }
                     // `SetKadMaxSourceSearches`: 5 to 50.
                     (EC_TAG_CORETW_KAD_MAX_SEARCHES, Val::I(n)) => Val::I(n.clamp(5, 50)),
+                    // `SetWriteBufferLimitMiB`
+                    (EC_TAG_CORETW_WRITE_BUFFER_LIMIT_MIB, Val::I(n)) => Val::I(n.clamp(1, 1024)),
                     (EC_TAG_CORETW_KAD_REASK_MS, Val::I(ms)) => {
                         Val::I((ms / 60000).clamp(30, 60) * 60000)
                     }

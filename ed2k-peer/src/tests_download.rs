@@ -42,6 +42,7 @@ struct MockFile {
     released: Vec<Range<u64>>,
     written: Vec<(u64, Vec<u8>)>,
     wants_sources: bool,
+    held: bool,
 }
 
 impl MockFile {
@@ -64,6 +65,7 @@ impl MockFile {
             released: Vec::new(),
             written: Vec::new(),
             wants_sources: false,
+            held: false,
         }
     }
 
@@ -126,6 +128,9 @@ impl PartFile for MockFile {
     }
     fn wants_sources(&self) -> bool {
         self.wants_sources
+    }
+    fn write_held(&self) -> bool {
+        self.held
     }
 }
 
@@ -891,4 +896,24 @@ mod sx_ident_aich {
         assert!(!r.s.peer_supports_aich());
         assert!(r.s.request_aich(0, AichHash([4; 20])).is_none());
     }
+}
+
+/// `writeLimited`: with writes held no blocks are asked for and the
+/// transfer is not cancelled; the next tick after they are let go asks.
+#[test]
+fn held_writes_wait_then_ask_again() {
+    let mut f = three_parts([false, true, true]);
+    f.held = true;
+    let mut r = Rig::connect(f);
+    r.queue_up(PartStatus::Complete);
+    r.deliver(packets::accept_upload_req());
+    assert_eq!(r.s.state(), State::Downloading);
+    assert!(r.sent().is_empty(), "nothing asked for, nothing cancelled");
+    assert!(!r.events().contains(&Event::NoNeededParts));
+    r.tick(Duration::from_secs(1));
+    assert!(r.sent().is_empty(), "still held");
+    r.f.held = false;
+    r.tick(Duration::from_secs(1));
+    assert!(!r.requested().is_empty(), "asked once let go");
+    assert_eq!(r.s.state(), State::Downloading);
 }

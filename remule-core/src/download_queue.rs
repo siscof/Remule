@@ -171,6 +171,12 @@ impl Endpoint {
     }
 }
 
+/// `WriteBufferLimits::defaultMiB`: 128 MiB.
+pub const DEFAULT_WRITE_BUFFER_LIMIT: u64 = 128 << 20;
+
+/// `WriteToBuffer`'s early flush waits for this much of a file's data.
+const EARLY_FLUSH_MIN: u64 = 10240;
+
 /// Settings.
 #[derive(Debug, Clone)]
 pub struct QueueConfig {
@@ -206,6 +212,10 @@ pub struct QueueConfig {
     /// `FileBufferSizePref` in bytes: each download writes to disk once
     /// this much is buffered.
     pub file_buffer: u64,
+    /// `WriteBufferLimitMiB` in bytes: what all downloads together keep
+    /// buffered before they flush early (an eighth of it) and stop asking
+    /// for blocks (all of it, until half is left; `WriteBufferBudget`).
+    pub write_buffer_limit: u64,
     /// `AICHTrust`: the AICH root reported most is trusted, however few
     /// peers report it.
     pub aich_trust_every_hash: bool,
@@ -256,6 +266,7 @@ impl QueueConfig {
             paranoid: true,
             preview_prio: false,
             file_buffer: crate::part_file::DEFAULT_BUFFER_LIMIT,
+            write_buffer_limit: DEFAULT_WRITE_BUFFER_LIMIT,
             aich_trust_every_hash: false,
             src_seeds: false,
             endgame: true,
@@ -664,6 +675,8 @@ pub struct DownloadQueue {
     dead: HashMap<(Md4Hash, SocketAddrV4), Instant>,
     next_id: u64,
     last_flush: Option<Instant>,
+    /// The write budget is spent (`WriteBufferBudget::IsPressured`).
+    write_pressured: bool,
     /// Connections opened since `interval_start` (`m_OpenSocketsInterval`,
     /// cleared every five seconds by `CListenSocket::Process`).
     opened_in_interval: usize,
@@ -702,6 +715,7 @@ impl DownloadQueue {
             dead: HashMap::new(),
             next_id: 1,
             last_flush: None,
+            write_pressured: false,
             opened_in_interval: 0,
             interval_start: None,
             active_since: None,
@@ -799,6 +813,7 @@ impl DownloadQueue {
         self.config.paranoid = t.paranoid;
         self.config.preview_prio = t.preview_prio;
         self.config.file_buffer = t.file_buffer;
+        self.config.write_buffer_limit = t.write_buffer_limit;
         self.config.aich_trust_every_hash = t.aich_trust_every_hash;
         let files: Vec<Md4Hash> = self.files.keys().copied().collect();
         for h in files {
@@ -1877,9 +1892,12 @@ impl DownloadQueue {
             self.with_session(conn, now, &mut out, |s, view, now| s.tick(view, now));
         }
 
+        // `Process`: with an eighth of the write budget spent, every file
+        // with data buffered writes it.
         let flush_due = self
             .last_flush
-            .is_none_or(|t| now.saturating_duration_since(t) >= self.config.flush_every);
+            .is_none_or(|t| now.saturating_duration_since(t) >= self.config.flush_every)
+            || (self.buffered_bytes() > 0 && self.should_flush());
         if flush_due {
             self.last_flush = Some(now);
             let hashes: Vec<Md4Hash> = self.files.keys().copied().collect();
@@ -2351,6 +2369,7 @@ impl DownloadQueue {
         let Some(file) = self.sources.get(&source).map(|s| s.file) else {
             return;
         };
+        self.update_write_hold();
         let count = self.source_count(&file);
         let Some(c) = self.conns.get_mut(&conn) else {
             return;
@@ -2371,6 +2390,43 @@ impl DownloadQueue {
         };
         let output = f(session, &mut view, now);
         self.handle_output(conn, output, now, out);
+        // `WriteToBuffer`: with the budget an eighth spent, a file that
+        // buffered enough writes now rather than at its own limit.
+        let buffered = self.files.get(&file).map_or(0, |e| e.file.buffered_bytes());
+        if buffered >= EARLY_FLUSH_MIN && self.should_flush() {
+            if let Some(e) = self.files.get_mut(&file) {
+                let _ = e.file.flush();
+            }
+            self.file_events(file, now, out);
+        }
+    }
+
+    /// The data buffered by every download, not yet written.
+    pub fn buffered_bytes(&self) -> u64 {
+        self.files.values().map(|e| e.file.buffered_bytes()).sum()
+    }
+
+    /// `WriteBufferBudget::ShouldFlush`: an eighth of the budget spent.
+    fn should_flush(&self) -> bool {
+        self.buffered_bytes() >= self.config.write_buffer_limit / 8
+    }
+
+    /// `WriteBufferBudget::IsPressured`: block requests stop once the
+    /// budget is spent and go on once half of it is left.
+    fn update_write_hold(&mut self) {
+        let used = self.buffered_bytes();
+        let limit = self.config.write_buffer_limit;
+        let was = self.write_pressured;
+        if used >= limit {
+            self.write_pressured = true;
+        } else if used <= limit / 2 {
+            self.write_pressured = false;
+        }
+        if was != self.write_pressured || self.write_pressured {
+            for e in self.files.values_mut() {
+                e.file.set_write_held(self.write_pressured);
+            }
+        }
     }
 
     /// Act on what a session produced.

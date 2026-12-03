@@ -713,6 +713,20 @@ async fn changed_tuning_reaches_the_client() {
     change(FILES, EC_TAG_FILES_PREVIEW_PRIO, 1, expect.clone());
     expect.file_buffer = 3 * 15000;
     change(TWEAKS, EC_TAG_CORETW_FILEBUFFER, 3 * 15000, expect.clone());
+    expect.write_buffer_limit = 64 << 20;
+    change(
+        TWEAKS,
+        EC_TAG_CORETW_WRITE_BUFFER_LIMIT_MIB,
+        64,
+        expect.clone(),
+    );
+    expect.write_buffer_limit = 1024 << 20;
+    change(
+        TWEAKS,
+        EC_TAG_CORETW_WRITE_BUFFER_LIMIT_MIB,
+        5000,
+        expect.clone(),
+    );
     expect.aich_trust_every_hash = true;
     change(FILES, EC_TAG_FILES_AICH_TRUST, 1, expect.clone());
     expect.max_conn_per_five = 20;

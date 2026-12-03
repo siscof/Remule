@@ -1687,6 +1687,7 @@ impl PrefStore {
             filter_all: self.int(EC_TAG_MSGFILTER_ALL) != 0,
             filter_words: self.int(EC_TAG_MSGFILTER_BY_KEYWORD) != 0,
             words: self.text(EC_TAG_MSGFILTER_KEYWORDS),
+            friends_only: self.int(EC_TAG_MSGFILTER_FRIENDS) != 0,
         }
     }
 

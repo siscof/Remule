@@ -366,6 +366,7 @@ pub fn chat_prefs(conf: &ConfFile) -> remule_core::chat::ChatPrefs {
             .get("/eMule/MessageFilter")
             .unwrap_or_default()
             .to_owned(),
+        friends_only: flag("/eMule/MessagesFromFriendsOnly", d.friends_only),
     }
 }
 

@@ -150,7 +150,7 @@ fn an_amule_directory_loads() {
          FilterMessages=0\nFilterAllMessages=1\nFilterWordMessages=1\nMessageFilter=spam, ads\n\
          MessagesFromFriendsOnly=1\nMessageFromValidSourcesOnly=0\nShowMessagesInLog=0\nAdvancedSpamFilter=0\nMessageUseCaptchas=0\n\
          [ExternalConnect]\nUseSrcSeeds=1\n[Obfuscation]\nIsClientCryptLayerSupported=0\nIsCryptLayerRequested=1\n\
-         IsClientCryptLayerRequired=1\n",
+         IsClientCryptLayerRequired=1\n[Debug]\nCat_Servers=1\nCat_HTTP=0\n",
     )
     .unwrap();
     std::fs::write(
@@ -192,6 +192,7 @@ fn an_amule_directory_loads() {
     assert_eq!(c.egress.address, Some(std::net::Ipv4Addr::LOCALHOST));
     assert_eq!(c.egress.interface.as_deref(), Some("lo"));
     assert!(c.verbose);
+    assert_eq!(c.debug_categories, ["Servers"]);
     assert!(!c.chat.filter && c.chat.filter_all);
     assert!(c.chat.filter_words);
     assert_eq!(c.chat.words, "spam, ads");
@@ -396,6 +397,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         see_shares: 2,
         chat: Default::default(),
         verbose: false,
+        debug_categories: Vec::new(),
         test_ips: Default::default(),
         egress: Default::default(),
         obfuscation: Default::default(),

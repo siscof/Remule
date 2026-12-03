@@ -189,6 +189,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         see_shares: 2,
         chat: Default::default(),
         verbose: false,
+        debug_categories: Vec::new(),
         test_ips: Default::default(),
         egress: Default::default(),
         obfuscation: Default::default(),

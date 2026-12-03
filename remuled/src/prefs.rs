@@ -1738,6 +1738,21 @@ impl PrefStore {
             // What aMule adds after a row.
             match r.tag {
                 EC_TAG_USER_NICK => t.children.push(Tag::hash(EC_TAG_USER_HASH, self.user_hash)),
+                // `AddDebugSettingsTags`: no separate log file here (0), the
+                // debug categories and those enabled.
+                EC_TAG_CORETW_VERBOSE => {
+                    t.children.push(Tag::int(EC_TAG_CORETW_VERBOSE_LOGFILE, 0));
+                    let all: Vec<String> = crate::applog::CATEGORIES
+                        .iter()
+                        .map(|c| c.to_string())
+                        .collect();
+                    t.children
+                        .push(counted(EC_TAG_CORETW_DEBUG_CATEGORIES, &all));
+                    t.children.push(counted(
+                        EC_TAG_CORETW_DEBUG_CATEGORIES_ENABLED,
+                        &crate::applog::enabled_categories(),
+                    ));
+                }
                 EC_TAG_DIRECTORIES_TEMP => {
                     // As shared now: the folder lists may have changed.
                     let shared = if self.config.as_os_str().is_empty() {
@@ -1810,6 +1825,28 @@ impl PrefStore {
         for page in &req.tags {
             if !PAGES.iter().any(|&(_, p)| p == page.name) {
                 continue;
+            }
+            // `ApplyDebugSettingsTags`: the categories listed on, the rest
+            // off, and kept in `amule.conf` (`/Debug/Cat_<name>`).
+            if let Some(list) = page.child(EC_TAG_CORETW_DEBUG_CATEGORIES_ENABLED) {
+                let on: Vec<String> = list
+                    .children
+                    .iter()
+                    .filter(|t| t.name == EC_TAG_STRING)
+                    .map(Tag::as_str)
+                    .collect();
+                crate::applog::set_enabled_categories(&on);
+                if !self.config.as_os_str().is_empty() {
+                    let on = crate::applog::enabled_categories();
+                    if let Err(e) = crate::config::update_conf(&self.config, |conf| {
+                        for c in crate::applog::CATEGORIES {
+                            let v = if on.iter().any(|o| o == c) { "1" } else { "0" };
+                            conf.set(&format!("/Debug/Cat_{c}"), v);
+                        }
+                    }) {
+                        warn!("{e}");
+                    }
+                }
             }
             if page.name == SERVERS {
                 if let Some(list) = page.child(EC_TAG_SERVERS_URL_LIST) {

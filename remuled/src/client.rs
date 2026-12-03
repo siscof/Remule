@@ -192,6 +192,8 @@ pub struct ClientConfig {
     pub chat: remule_core::chat::ChatPrefs,
     /// `VerboseDebug`: our debug lines logged too.
     pub verbose: bool,
+    /// The debug categories enabled (`/Debug/Cat_<name>`).
+    pub debug_categories: Vec<String>,
     /// `/Obfuscation/IsClientCryptLayerSupported` and the rest.
     pub obfuscation: remule_core::obfuscation::Obfuscation,
     /// Who may connect plain while obfuscation is required: the servers
@@ -1150,6 +1152,7 @@ pub async fn run(
     }
     crate::http::set_interface(c.egress.interface.clone());
     crate::applog::set_verbose(c.verbose);
+    crate::applog::set_enabled_categories(&c.debug_categories);
     let listener = match c.egress.listen(c.tcp_port).await {
         Ok(l) => Some(l),
         Err(e) => {

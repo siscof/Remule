@@ -134,8 +134,8 @@ fn the_pages_are_the_ones_asked_for_with_amule_conf_s_values() {
     assert_eq!(tw.child_int(EC_TAG_CORETW_SOURCE_REASK_MS), 15 * 60000);
     assert!(tw.has(EC_TAG_CORETW_WRITE_BUFFER_LIMIT_MIB));
     assert!(
-        !tw.has(EC_TAG_CORETW_DEBUG_CATEGORIES),
-        "no debug categories"
+        tw.has(EC_TAG_CORETW_DEBUG_CATEGORIES),
+        "aMule's debug categories"
     );
     assert_eq!(
         r.tag(EC_TAG_PREFS_IP2COUNTRY)
@@ -1014,4 +1014,40 @@ async fn changed_ip_filter_settings_reach_the_client() {
         Ok(Control::IpFilterSettings(f)) => assert_eq!(f, expect),
         other => panic!("{other:?}"),
     }
+}
+
+/// The debug categories (`AddDebugSettingsTags`, `ApplyDebugSettingsTags`):
+/// all of aMule's but GUI listed, the enabled ones listed too; a change
+/// turns them on and off and is kept in `amule.conf`.
+#[test]
+fn debug_categories_are_listed_and_changed() {
+    let d = TempDir::new("debug-cats");
+    let mut s = store(&d.0, "");
+    crate::applog::set_enabled_categories(&["Servers"]);
+    let t = get(&s, EC_PREFS_CORETWEAKS);
+    let page = t.tag(EC_TAG_PREFS_CORETWEAKS).unwrap();
+    let all = page.child(EC_TAG_CORETW_DEBUG_CATEGORIES).unwrap();
+    assert_eq!(all.as_int(), crate::applog::CATEGORIES.len() as u64);
+    let on = page.child(EC_TAG_CORETW_DEBUG_CATEGORIES_ENABLED).unwrap();
+    assert_eq!(on.children.len(), 1);
+    assert_eq!(on.children[0].as_str(), "Servers");
+    assert_eq!(page.child_int(EC_TAG_CORETW_VERBOSE_LOGFILE), 0);
+
+    let mut list = Tag::int(EC_TAG_CORETW_DEBUG_CATEGORIES_ENABLED, 2);
+    for c in ["ED2k Client", "HTTP"] {
+        list.children.push(Tag::string(EC_TAG_STRING, c));
+    }
+    set(&mut s, Tag::empty(EC_TAG_PREFS_CORETWEAKS).with(list));
+    assert_eq!(crate::applog::enabled_categories(), ["ED2k Client", "HTTP"]);
+    let conf = ed2k_formats::amule_conf::ConfFile::parse(
+        &std::fs::read_to_string(d.0.join("amule.conf")).unwrap(),
+    );
+    assert_eq!(conf.get("/Debug/Cat_HTTP"), Some("1"));
+    assert_eq!(
+        conf.get("/Debug/Cat_ED2k Client"),
+        Some("1"),
+        "read back as written"
+    );
+    assert_eq!(conf.get("/Debug/Cat_Servers"), Some("0"));
+    crate::applog::set_enabled_categories::<&str>(&[]);
 }

@@ -2238,7 +2238,9 @@ fn only_rare_downloads_are_seeded() {
     }
     q.save_seeds(1_800_000_000);
     let b = std::fs::read(dir.temp().join("001.part.met.seeds")).unwrap();
-    let back = crate::source_seeds::read(&b, 1_800_000_000).unwrap().unwrap();
+    let back = crate::source_seeds::read(&b, 1_800_000_000)
+        .unwrap()
+        .unwrap();
     assert_eq!(back.len(), 10);
     // None connected: the newest first.
     assert_eq!(back[0].id, u32::from_le_bytes([10, 15, 0, 2]));

@@ -199,7 +199,10 @@ fn smart_id_refuses_lowids_after_a_highid() {
     s.no_id();
     assert_eq!(s.state, 0, "not counted from 0");
 
-    let mut off = SmartId { on: false, state: 2 };
+    let mut off = SmartId {
+        on: false,
+        state: 2,
+    };
     assert!(off.login(true));
     assert!(off.login(false));
     assert_eq!(off.state, 2);

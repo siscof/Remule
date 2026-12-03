@@ -292,7 +292,13 @@ mod tests {
 
     #[test]
     fn equal_when_configured_alike() {
-        assert_eq!(ShareExclude::new("*.a", false), ShareExclude::new("*.a", false));
-        assert_ne!(ShareExclude::new("*.a", false), ShareExclude::new("*.a", true));
+        assert_eq!(
+            ShareExclude::new("*.a", false),
+            ShareExclude::new("*.a", false)
+        );
+        assert_ne!(
+            ShareExclude::new("*.a", false),
+            ShareExclude::new("*.a", true)
+        );
     }
 }

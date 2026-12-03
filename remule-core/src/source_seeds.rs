@@ -136,7 +136,10 @@ mod tests {
 
     #[test]
     fn they_read_back_while_fresh() {
-        let seeds = [seed([1, 2, 3, 4], 4662, 1, 0), seed([5, 6, 7, 8], 5000, 2, 7)];
+        let seeds = [
+            seed([1, 2, 3, 4], 4662, 1, 0),
+            seed([5, 6, 7, 8], 5000, 2, 7),
+        ];
         let b = write(&seeds, NOW);
         assert_eq!(read(&b, NOW).unwrap().unwrap(), seeds);
         assert_eq!(read(&b, NOW + MAX_AGE_SECS).unwrap().unwrap(), seeds);

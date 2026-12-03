@@ -354,8 +354,7 @@ type Attempting =
 
 /// The attempts under way, each ending with its server; dropping the set
 /// drops them all.
-type Attempts =
-    tokio::task::JoinSet<(Attempt, Result<(ServerClient, Login), (String, bool)>)>;
+type Attempts = tokio::task::JoinSet<(Attempt, Result<(ServerClient, Login), (String, bool)>)>;
 
 /// Connect to and log into `a.addr`, within [`ATTEMPT_TIMEOUT`].
 fn attempt(a: Attempt, c: &ClientConfig) -> Attempting {

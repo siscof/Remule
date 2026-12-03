@@ -955,7 +955,10 @@ fn share_exclusion_is_read_and_prunes_recursive_folders() {
     // Nothing in amule.conf: the default patterns, as globs.
     let l = config::load(dir).unwrap();
     let c = &l.client;
-    assert_eq!(c.share_exclude, remule_core::share_exclude::ShareExclude::amule_default());
+    assert_eq!(
+        c.share_exclude,
+        remule_core::share_exclude::ShareExclude::amule_default()
+    );
     assert_eq!(
         c.share,
         [
@@ -1037,7 +1040,10 @@ async fn a_lowid_after_a_highid_is_refused_once_more() {
     std::fs::write(amule.join("Incoming").join("shared.bin"), vec![7u8; 5000]).unwrap();
     let a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (port_a, port_b) = (a.local_addr().unwrap().port(), b.local_addr().unwrap().port());
+    let (port_a, port_b) = (
+        a.local_addr().unwrap().port(),
+        b.local_addr().unwrap().port(),
+    );
     std::fs::write(
         amule.join("amule.conf"),
         format!(
@@ -1081,7 +1087,10 @@ async fn a_lowid_after_a_highid_is_refused_once_more() {
     .await
     .unwrap_or_else(|_| panic!("got only {got:x?}"));
     let refused = usize::from(first.port() != port_a);
-    assert_eq!(got, [(refused, 0x01), (1 - refused, 0x01), (1 - refused, 0x15)]);
+    assert_eq!(
+        got,
+        [(refused, 0x01), (1 - refused, 0x01), (1 - refused, 0x15)]
+    );
     let conf = std::fs::read_to_string(amule.join("amule.conf")).unwrap();
     assert!(conf.contains("SmartIdState=0"), "{conf}");
 
@@ -1100,7 +1109,10 @@ async fn a_second_server_is_tried_while_the_first_is_silent() {
     std::fs::write(amule.join("Incoming").join("shared.bin"), vec![7u8; 5000]).unwrap();
     let a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (port_a, port_b) = (a.local_addr().unwrap().port(), b.local_addr().unwrap().port());
+    let (port_a, port_b) = (
+        a.local_addr().unwrap().port(),
+        b.local_addr().unwrap().port(),
+    );
     std::fs::write(
         amule.join("amule.conf"),
         format!(

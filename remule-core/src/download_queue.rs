@@ -2135,8 +2135,11 @@ impl DownloadQueue {
     /// [`source_seeds::MAX_SAVED`] HighID ones, those connected first,
     /// then the newest.
     fn seeds_of(&self, file: &Md4Hash) -> Vec<source_seeds::Seed> {
-        let mut of_file: Vec<(&u64, &Source)> =
-            self.sources.iter().filter(|(_, s)| s.file == *file).collect();
+        let mut of_file: Vec<(&u64, &Source)> = self
+            .sources
+            .iter()
+            .filter(|(_, s)| s.file == *file)
+            .collect();
         if of_file.len() > source_seeds::RARE_UP_TO {
             return Vec::new();
         }

@@ -683,7 +683,9 @@ fn strict_aich_publishers_refuse_old_nodes_hashes() {
                 TagValue::Bsob(vec![7; aich::HASH_SIZE]),
             )),
         ];
-        assert!(node.publish_keys(key, vec![(file, tags)], ip, port, now).is_some());
+        assert!(node
+            .publish_keys(key, vec![(file, tags)], ip, port, now)
+            .is_some());
         node.index.aich_counts(key, file)
     };
 

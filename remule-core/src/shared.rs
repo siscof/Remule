@@ -295,7 +295,10 @@ impl SharedFiles {
         now: u32,
     ) -> bool {
         let hash = self.add_hashed(path, hashes, date, now);
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
         if self.exclude.matches(name) {
             self.unshare(&hash);
             return false;

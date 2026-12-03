@@ -131,7 +131,10 @@ fn expand_recursive(
         .collect();
     subs.sort();
     for s in subs {
-        if s.file_name().and_then(|n| n.to_str()).is_some_and(|n| exclude.matches(n)) {
+        if s.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| exclude.matches(n))
+        {
             continue;
         }
         expand_recursive(&s, follow, exclude, seen, out);
@@ -157,7 +160,8 @@ pub fn shared_dirs(dir: &Path, follow: bool, exclude: &ShareExclude) -> Vec<Path
 /// `amule.conf`: aMule's default patterns when it says nothing.
 pub fn share_exclude(conf: &ConfFile) -> ShareExclude {
     ShareExclude::new(
-        conf.get("/eMule/ExcludeSharePatterns").unwrap_or(DEFAULT_PATTERNS),
+        conf.get("/eMule/ExcludeSharePatterns")
+            .unwrap_or(DEFAULT_PATTERNS),
         conf_int(conf, "/eMule/ExcludeSharePatternsUseRegex").is_some_and(|v| v != 0),
     )
 }

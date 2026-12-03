@@ -202,6 +202,9 @@ pub struct ClientConfig {
     /// `KadStrictAichPublishers`: AICH hashes from keyword publishers known
     /// at a Kad version before 0x09 are refused.
     pub kad_strict_aich: bool,
+    /// `KadProtocol10`: Kad version 0x0a and AICH hashes on keyword
+    /// storage (on by default).
+    pub kad_protocol10: bool,
     /// `ShareHiddenFiles`: share files whose names start with a dot.
     pub share_hidden: bool,
     /// `FollowSymlinksInShares`: links in the shared folders are followed,
@@ -1150,7 +1153,7 @@ pub async fn run(
     ours.udp_port = udp_port.as_ref().map_or(0, |p| p.port);
     // `GetAdvertisedKadVersion`: advertised whether Kad runs or not.
     ours.misc2 = Some(MiscOptions2::amule(
-        ed2k_kad::node::VERSION,
+        ed2k_kad::node::advertised_version(c.kad_protocol10),
         c.obfuscation.hello(),
     ));
     remule_core::uploader::see_shares_hello(&mut ours, c.see_shares);
@@ -1244,6 +1247,7 @@ pub async fn run(
                     allow_lan: c.allow_lan,
                     trace_wire: kad::trace_from_env(),
                     strict_aich_publishers: c.kad_strict_aich,
+                    protocol10: c.kad_protocol10,
                     connect_options: c.obfuscation.connect_options(),
                     test_ips: c.test_ips.clone(),
                     egress: c.egress.clone(),
@@ -2133,6 +2137,15 @@ pub async fn run(
                                 k.handle.set_connect_options(s.obfuscation.connect_options()).await;
                             }
                         }
+                        if s.kad_protocol10 != c.kad_protocol10 {
+                            c.kad_protocol10 = s.kad_protocol10;
+                            let _ = cmd.send(Command::SetKadVersion(
+                                ed2k_kad::node::advertised_version(s.kad_protocol10),
+                            ));
+                            if let Some(k) = &kad_node {
+                                k.handle.set_protocol10(s.kad_protocol10).await;
+                            }
+                        }
                         if s.kad_strict_aich != c.kad_strict_aich {
                             c.kad_strict_aich = s.kad_strict_aich;
                             if let Some(k) = &kad_node {
@@ -2841,6 +2854,7 @@ async fn restart_kad(
                 allow_lan: c.allow_lan,
                 trace_wire: kad::trace_from_env(),
                 strict_aich_publishers: c.kad_strict_aich,
+                protocol10: c.kad_protocol10,
                 connect_options: c.obfuscation.connect_options(),
                 test_ips: c.test_ips.clone(),
                 egress: c.egress.clone(),

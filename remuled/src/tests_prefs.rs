@@ -545,6 +545,7 @@ async fn changed_settings_reach_the_client() {
             assert_eq!(sw.dead_server_retries, Some(3), "on by default, 3 tries");
             assert!(!sw.share_hidden, "off by default");
             assert!(!sw.kad_strict_aich, "off by default");
+            assert!(sw.kad_protocol10, "on by default");
             assert!(sw.smart_id_check, "on by default");
             assert!(!sw.safe_connect, "off by default: two attempts at a time");
             assert_eq!(
@@ -581,6 +582,14 @@ async fn changed_settings_reach_the_client() {
     ec::answer(&strict, &s, false, &tx, &mut cv).await;
     match rx.try_recv() {
         Ok(Control::Switches(sw)) => assert!(sw.kad_strict_aich),
+        other => panic!("{other:?}"),
+    }
+    // `KadProtocol10`.
+    let legacy = Packet::new(EC_OP_SET_PREFERENCES)
+        .with(Tag::empty(EC_TAG_PREFS_KADEMLIA).with(Tag::int(EC_TAG_KADEMLIA_PROTOCOL10, 0)));
+    ec::answer(&legacy, &s, false, &tx, &mut cv).await;
+    match rx.try_recv() {
+        Ok(Control::Switches(sw)) => assert!(!sw.kad_protocol10),
         other => panic!("{other:?}"),
     }
     // `IsCryptLayerRequested`.

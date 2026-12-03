@@ -181,6 +181,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         ipfilter_auto_update: None,
         share_exclude: Default::default(),
         kad_strict_aich: false,
+        kad_protocol10: true,
         src_seeds: false,
         endgame: true,
         see_shares: 2,

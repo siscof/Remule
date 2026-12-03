@@ -697,3 +697,62 @@ fn strict_aich_publishers_refuse_old_nodes_hashes() {
     assert_eq!(publish(node, 4, stranger), [1], "not known");
     assert_eq!(node.index.stats().keywords, 4);
 }
+
+/// `KadProtocol10`: on (the default) we say Kad 0x0a, keep a keyword
+/// publisher's AICH hash, give it in answers and write `key_index.dat` as
+/// version 4; off, 0x08 as upstream aMule, the hash kept as any tag,
+/// none in answers, and version 3, which is read back.
+#[test]
+fn kad_protocol10_gates_aich_keyword_storage() {
+    let mut rng = StdRng::seed_from_u64(6);
+    let ids: Vec<UInt128> = (0..1).map(|_| UInt128::new(rng.gen())).collect();
+    let mut net = Net::new(&ids, &mut rng);
+    let now = net.now;
+    let node = &mut net.nodes[0];
+    node.routing.filter_lan = false;
+    let from = (u32::from(Ipv4Addr::new(192, 168, 1, 8)), 4672);
+    let key = keyword_target("remule");
+    let aich_tag = || {
+        Tag::new(
+            TagName::Str(tag::KADAICHHASHPUB.to_vec()),
+            TagValue::Bsob(vec![7; aich::HASH_SIZE]),
+        )
+    };
+    let publish = |node: &mut crate::Kad, file: u8| {
+        let file = UInt128::from_be_bytes([file; 16]);
+        let tags = vec![
+            SizedTag::new(s(tag::FILENAME, "remule.tar.gz")),
+            SizedTag::new(i(tag::FILESIZE, 1000)),
+            SizedTag::new(aich_tag()),
+        ];
+        assert!(node
+            .publish_keys(key, vec![(file, tags)], from.0, from.1, now)
+            .is_some());
+        node.index.aich_counts(key, file)
+    };
+    let has_result_hash = |node: &mut crate::Kad| {
+        node.index
+            .keyword_results(key, None, 0, now)
+            .iter()
+            .any(|a| a.tags.iter().any(|t| t.name.is(tag::KADAICHHASHRESULT)))
+    };
+
+    assert!(node.protocol10());
+    assert_eq!(node.my_details_for_test(now).version, 0x0a);
+    assert_eq!(publish(node, 1), [1]);
+    assert!(has_result_hash(node));
+    assert_eq!(
+        &node.index.write_keyword_file(now)[..4],
+        &4u32.to_le_bytes()
+    );
+
+    node.set_protocol10(false);
+    assert_eq!(node.my_details_for_test(now).version, 0x08);
+    assert_eq!(publish(node, 2), [0], "not kept as a hash");
+    assert!(!has_result_hash(node), "none given");
+    let file = node.index.write_keyword_file(now);
+    assert_eq!(&file[..4], &3u32.to_le_bytes());
+    let mut back = crate::index::Index::new(node.cfg.kad_id);
+    back.read_keyword_file(&file, now + 1).unwrap();
+    assert_eq!(back.stats().keywords, 2, "version 3 read back");
+}

@@ -304,6 +304,13 @@ impl Uploader {
         o.apply(&mut self.ours);
     }
 
+    /// The Kad version our hellos give (`GetAdvertisedKadVersion`).
+    pub fn set_kad_version(&mut self, version: u8) {
+        if let Some(m) = self.ours.misc2.as_mut() {
+            m.kad_version = version;
+        }
+    }
+
     /// Our nick, in the hellos from now on.
     pub fn set_nick(&mut self, nick: &str) {
         self.ours.name = Some(nick.to_string());

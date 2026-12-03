@@ -292,6 +292,7 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         ipfilter_auto_update: None,
         share_exclude: Default::default(),
         kad_strict_aich: false,
+        kad_protocol10: true,
         src_seeds: false,
         endgame: true,
         see_shares: 2,
@@ -395,7 +396,8 @@ async fn the_daemon_runs_the_kad_firewall_check() {
     // being connected, its Kad port (`CT_EMULE_UDPPORTS`).
     assert_eq!(
         h.misc2.map(|m| m.kad_version),
-        Some(ed2k_kad::node::VERSION)
+        Some(ed2k_types::kad::version::PROTOCOL10),
+        "KadProtocol10 on"
     );
     assert_eq!((h.kad_port, h.udp_port), (udp_port, udp_port));
     // Kad version 9 in its hello answer: the ack comes over TCP.

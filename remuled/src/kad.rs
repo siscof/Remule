@@ -89,6 +89,8 @@ pub struct KadStart {
     pub trace_wire: bool,
     /// `KadStrictAichPublishers`: see `Kad::strict_aich_publishers`.
     pub strict_aich_publishers: bool,
+    /// `KadProtocol10`: see `Kad::set_protocol10`.
+    pub protocol10: bool,
     /// Our connect options (`GetMyConnectOptions`).
     pub connect_options: u8,
     /// See `Kad::test_ips`.
@@ -170,6 +172,7 @@ fn load(a: &KadStart) -> Result<(Kad, KadPrefs), String> {
     }
     kad.trace_wire = a.trace_wire;
     kad.strict_aich_publishers = a.strict_aich_publishers;
+    kad.set_protocol10(a.protocol10);
     kad.connect_options = a.connect_options;
     kad.test_ips = Some(a.test_ips.clone());
     for (i, name) in INDEX_FILES.iter().enumerate() {

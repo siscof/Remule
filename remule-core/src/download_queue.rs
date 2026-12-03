@@ -837,6 +837,13 @@ impl DownloadQueue {
         o.apply(&mut self.config.ours);
     }
 
+    /// The Kad version our hellos give (`GetAdvertisedKadVersion`).
+    pub fn set_kad_version(&mut self, version: u8) {
+        if let Some(m) = self.config.ours.misc2.as_mut() {
+            m.kad_version = version;
+        }
+    }
+
     /// Our nick, in the hellos from now on.
     pub fn set_nick(&mut self, nick: &str) {
         self.config.ours.name = Some(nick.to_string());

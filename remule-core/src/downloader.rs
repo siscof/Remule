@@ -90,6 +90,8 @@ pub enum Command {
     /// The obfuscation preferences changed: the hellos and connections
     /// from now on follow them.
     SetObfuscation(crate::obfuscation::Obfuscation),
+    /// `KadProtocol10` changed: the Kad version our hellos give.
+    SetKadVersion(u8),
     /// New speed limits, KiB/s, 0 for none: the bandwidth buckets and the
     /// upload slots follow them.
     SetLimits {
@@ -864,6 +866,15 @@ pub async fn run_with(
                         queue.set_kad_port(port);
                         if let Some(up) = uploader.as_mut() {
                             up.set_kad_port(port);
+                        }
+                        buddies.set_ours(queue.config().ours.clone());
+                        udp_checks.set_ours(queue.config().ours.clone());
+                        Vec::new()
+                    }
+                    Some(Command::SetKadVersion(v)) => {
+                        queue.set_kad_version(v);
+                        if let Some(up) = uploader.as_mut() {
+                            up.set_kad_version(v);
                         }
                         buddies.set_ours(queue.config().ours.clone());
                         udp_checks.set_ours(queue.config().ours.clone());

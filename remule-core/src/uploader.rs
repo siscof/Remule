@@ -432,6 +432,10 @@ impl Uploader {
         if let Some(peer) = session.peer().cloned() {
             self.remember_callback(&peer, ip);
             self.record_meta(&peer, ip);
+            // `AddServersFromClient`: the server it says it is on.
+            if let Some(server) = peer.server {
+                out.push(Action::Report(Report::PeerServer(server)));
+            }
         }
         if let Some(cfg) = self.ident_config(&user_hash, ip) {
             send.extend(
@@ -842,6 +846,9 @@ impl Uploader {
                         self.remember_callback(&h, ip);
                     }
                     self.record_meta(&h, ip);
+                    if let Some(server) = h.server {
+                        out.push(Action::Report(Report::PeerServer(server)));
+                    }
                 }
                 // `ProcessExtendedInfo`: what it has of the file.
                 Event::FileRequested {

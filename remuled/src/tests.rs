@@ -353,6 +353,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         sec_ident: true,
         servers: Vec::new(),
         obfuscate_server: false,
+        obfuscate_given_ports: false,
         autoconnect: true,
         reconnect: true,
         static_only: false,

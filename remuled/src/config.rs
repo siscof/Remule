@@ -537,7 +537,11 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         // `InitalizeCrypting`: at start only.
         sec_ident: conf_int(&conf, "/ExternalConnect/UseSecIdent").is_none_or(|v| v != 0),
         servers,
-        obfuscate_server: false,
+        // `IsServerCryptLayerTCPRequested`: requested, and supported.
+        obfuscate_server: conf_int(&conf, "/Obfuscation/IsClientCryptLayerSupported")
+            .is_none_or(|v| v != 0)
+            && conf_int(&conf, "/Obfuscation/IsCryptLayerRequested").is_none_or(|v| v != 0),
+        obfuscate_given_ports: false,
         autoconnect: prefs.autoconnect,
         reconnect: prefs.reconnect,
         score,

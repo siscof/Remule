@@ -254,6 +254,7 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         sec_ident: true,
         servers: Vec::new(),
         obfuscate_server: false,
+        obfuscate_given_ports: false,
         autoconnect: false,
         reconnect: false,
         static_only: false,

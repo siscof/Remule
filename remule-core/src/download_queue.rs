@@ -803,6 +803,7 @@ impl DownloadQueue {
         }
         self.config.src_seeds = t.src_seeds;
         self.config.endgame = t.endgame;
+        crate::uploader::see_shares_hello(&mut self.config.ours, t.see_shares);
         self.config.filter_lan = t.filter_lan;
     }
 

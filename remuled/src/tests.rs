@@ -202,6 +202,7 @@ fn an_amule_directory_loads() {
     assert!(!l.client.kad_strict_aich, "off by default");
     assert!(!l.client.src_seeds, "off by default");
     assert!(l.client.endgame, "on by default");
+    assert_eq!(l.client.see_shares, 2, "nobody by default");
     assert!(l.client.sparse, "on by default");
     assert_eq!(
         l.client.obfuscation,
@@ -329,6 +330,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         kad_strict_aich: false,
         src_seeds: false,
         endgame: true,
+        see_shares: 2,
         test_ips: Default::default(),
         obfuscation: Default::default(),
         safe_connect: false,

@@ -706,6 +706,13 @@ async fn changed_tuning_reaches_the_client() {
     change(FILES, EC_TAG_FILES_SAVE_SOURCES, 1, expect);
     expect.endgame = false;
     change(FILES, EC_TAG_FILES_ENDGAME, 0, expect);
+    expect.see_shares = 0;
+    change(
+        EC_TAG_PREFS_SECURITY,
+        EC_TAG_SECURITY_CAN_SEE_SHARES,
+        0,
+        expect,
+    );
     // `SetSourceReaskTime`: whole minutes, 15 to 60.
     expect.reask = std::time::Duration::from_secs(20 * 60);
     change(

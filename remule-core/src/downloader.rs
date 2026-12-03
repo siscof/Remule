@@ -220,6 +220,9 @@ pub struct Tuning {
     pub src_seeds: bool,
     /// `Endgame`: near the end, blocks taken from a slower source.
     pub endgame: bool,
+    /// `SeeShare`: who may see our shared files (0 everybody, 1 friends,
+    /// 2 nobody).
+    pub see_shares: u8,
     /// `SourceReaskMinutes`: before asking a source again.
     pub reask: Duration,
     /// `FilterLanIPs`: LAN and loopback addresses are not taken as sources.
@@ -244,6 +247,7 @@ impl Default for Tuning {
             aich_trust_every_hash: false,
             src_seeds: false,
             endgame: true,
+            see_shares: crate::uploader::SEE_SHARES_NOBODY,
             reask: Duration::from_secs(15 * 60),
             filter_lan: true,
         }
@@ -785,7 +789,10 @@ pub async fn run_with(
                         queue.set_tuning(&t);
                         if let Some(up) = uploader.as_mut() {
                             up.queue_mut().set_tuning(&t);
+                            up.set_see_shares(t.see_shares);
                         }
+                        buddies.set_ours(queue.config().ours.clone());
+                        udp_checks.set_ours(queue.config().ours.clone());
                         Vec::new()
                     }
                     Some(Command::SetCategoryDirs(dirs)) => {

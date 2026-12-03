@@ -2377,3 +2377,26 @@ fn without_requesting_obfuscation_only_sources_that_ask_get_it() {
     assert!(!connects(1, crypt::SUPPORTED), "plain: neither asks");
     assert!(connects(2, crypt::SUPPORTED | crypt::REQUESTED), "it asks");
 }
+
+/// `IsClientCryptLayerRequired`: a source that cannot obfuscate, or whose
+/// user hash is not known, is not taken; our hello requires it.
+#[test]
+fn with_obfuscation_required_plain_sources_are_refused() {
+    let (_dir, d, h, mut q) = setup("q-crypt-required");
+    q.set_obfuscation(crate::obfuscation::Obfuscation {
+        required: true,
+        ..Default::default()
+    });
+    assert!(q.config().ours.misc2.unwrap().requires_crypt);
+    let now = Instant::now();
+    let mut ep = seeder_at(1, &d, &h, PartStatus::Complete).endpoint();
+    ep.crypt = 0;
+    q.add_source(h.ed2k, ep, Origin::Manual, now);
+    ep.crypt = crypt::SUPPORTED;
+    ep.user_hash = None;
+    q.add_source(h.ed2k, ep, Origin::Manual, now);
+    assert_eq!(q.source_count(&h.ed2k), 0);
+    ep.user_hash = Some(Md4Hash([9; 16]));
+    q.add_source(h.ed2k, ep, Origin::Manual, now);
+    assert_eq!(q.source_count(&h.ed2k), 1);
+}

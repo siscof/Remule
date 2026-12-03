@@ -1630,7 +1630,7 @@ impl PrefStore {
             obfuscation: remule_core::obfuscation::Obfuscation {
                 supported: self.int(EC_TAG_SECURITY_OBFUSCATION_SUPPORTED) != 0,
                 requested: self.int(EC_TAG_SECURITY_OBFUSCATION_REQUESTED) != 0,
-                ..Default::default()
+                required: self.int(EC_TAG_SECURITY_OBFUSCATION_REQUIRED) != 0,
             },
             online_sig: self.int(EC_TAG_ONLINESIG_ENABLED) != 0,
             online_sig_every: std::time::Duration::from_secs(self.int(EC_TAG_ONLINESIG_UPDATE)),

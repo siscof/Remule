@@ -293,6 +293,7 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         kad_strict_aich: false,
         src_seeds: false,
         endgame: true,
+        test_ips: Default::default(),
         obfuscation: Default::default(),
         safe_connect: false,
         smart_id: Default::default(),

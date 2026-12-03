@@ -266,6 +266,8 @@ pub struct DownloaderConfig {
     pub udp: Option<mpsc::UnboundedSender<UdpOut>>,
     /// Where the peer packets each way are counted.
     pub overhead: Option<Arc<remule_net::Overhead>>,
+    /// Who may connect plain while obfuscation is required.
+    pub test_ips: crate::obfuscation::TestIps,
 }
 
 impl DownloaderConfig {
@@ -277,6 +279,7 @@ impl DownloaderConfig {
             max_padding: remule_net::conn::DEFAULT_MAX_PADDING,
             udp: None,
             overhead: None,
+            test_ips: Default::default(),
         }
     }
 }
@@ -664,18 +667,18 @@ pub async fn run_with(
                     if let Ok(a) = stream.peer_addr() {
                         peer_addrs.insert(conn, a);
                     }
-                    // Not supported: an obfuscated one is not even
-                    // recognised (`ECS_NONE`).
-                    let obfuscation = queue.config().obfuscation;
-                    let hs = if obfuscation.supported() {
-                        Handshake::Incoming {
-                            own_hash,
-                            max_padding: config.max_padding,
-                            require: obfuscation.required(),
-                        }
-                    } else {
-                        Handshake::Plain
+                    let test = match stream.peer_addr() {
+                        Ok(std::net::SocketAddr::V4(a)) => crate::obfuscation::is_test_ip(
+                            &config.test_ips,
+                            *a.ip(),
+                            crate::download_queue::unix_secs().into(),
+                        ),
+                        _ => false,
                     };
+                    let hs = queue
+                        .config()
+                        .obfuscation
+                        .incoming(own_hash, config.max_padding, test);
                     spawn(conn, How::Incoming(stream, hs), &mut conns);
                     Vec::new()
                 }

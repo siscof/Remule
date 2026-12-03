@@ -181,6 +181,8 @@ pub struct ClientConfig {
     /// `SeeShare`: who may see our shared files (0 everybody, 1 friends,
     /// 2 nobody).
     pub see_shares: u8,
+    /// The message filter (`FilterMessages` and the rest).
+    pub chat: remule_core::chat::ChatPrefs,
     /// `VerboseDebug`: our debug lines logged too.
     pub verbose: bool,
     /// `/Obfuscation/IsClientCryptLayerSupported` and the rest.
@@ -355,6 +357,7 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         Report::UploadStarted { user, file } => {
             format!("uploading {} to {user}", name(file))
         }
+        Report::Chat(line) => line.clone(),
     };
     info!("[{:>5}s] {line}", t.as_secs());
 }
@@ -1169,6 +1172,7 @@ pub async fn run(
     dc.overhead = Some(c.overhead.clone());
     dc.test_ips = c.test_ips.clone();
     dc.egress = c.egress.clone();
+    dc.chat = c.chat.clone();
     let (cmd, cmd_rx) = mpsc::unbounded_channel();
     let (rep_tx, mut reports) = mpsc::unbounded_channel();
     let uploader = match &shares {

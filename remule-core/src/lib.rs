@@ -17,6 +17,7 @@
 //! * [`credits`]: upload and download credits, `clients.met`.
 //! * [`ip_filter`]: the IP filter as peers and servers are checked against it.
 //! * [`bans`]: banned peers, and the aggressive ones that get banned.
+//! * [`chat`]: peers' chat messages and the message filter.
 //! * [`link`]: ed2k file links (`CED2KFileLink`).
 //! * [`publish`]: what to offer to the server and publish on Kad, and when.
 //! * [`statistics`]: the bytes sent and received, this session and in all,
@@ -27,6 +28,7 @@
 pub mod bans;
 pub mod blocks;
 pub mod buddy;
+pub mod chat;
 pub mod credits;
 pub mod download_queue;
 pub mod downloader;
@@ -52,6 +54,8 @@ pub use part_file::{AichStatus, Completion, FileEvent, OpenError, PartFile, Sour
 mod tests;
 #[cfg(test)]
 mod tests_buddy;
+#[cfg(test)]
+mod tests_chat;
 #[cfg(test)]
 mod tests_part_file;
 #[cfg(test)]

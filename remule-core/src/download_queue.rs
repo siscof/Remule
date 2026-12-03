@@ -395,6 +395,9 @@ pub enum Report {
     KadFirewallAck {
         ip: Ipv4Addr,
     },
+    /// A peer's chat message, or that it was filtered: a line for the log
+    /// ([`crate::chat`]).
+    Chat(String),
     /// A Kad buddy link is up ([`crate::buddy`]): ours (we are firewalled),
     /// or one we serve.
     BuddyLinked {
@@ -2254,6 +2257,11 @@ impl DownloadQueue {
     /// `GetDownloadState` not `NONE`, as far as the queue goes).
     pub fn is_source_conn(&self, conn: ConnId) -> bool {
         self.source_of(conn).is_some()
+    }
+
+    /// The hello of the peer on `conn`, once it said it.
+    pub fn peer_hello(&self, conn: ConnId) -> Option<&Hello> {
+        self.conns.get(&conn)?.session.as_ref()?.peer()
     }
 
     /// Hand an unmatched incoming connection over to someone else (the

@@ -183,6 +183,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         src_seeds: false,
         endgame: true,
         see_shares: 2,
+        chat: Default::default(),
         verbose: false,
         test_ips: Default::default(),
         egress: Default::default(),

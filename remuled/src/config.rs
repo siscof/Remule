@@ -353,6 +353,17 @@ pub fn ip_filter(
     ))
 }
 
+/// The message filter (`FilterMessages` and the rest), aMule's defaults
+/// for what `amule.conf` does not say.
+pub fn chat_prefs(conf: &ConfFile) -> remule_core::chat::ChatPrefs {
+    let d = remule_core::chat::ChatPrefs::default();
+    let flag = |key: &str, default: bool| conf_int(conf, key).map_or(default, |v| v != 0);
+    remule_core::chat::ChatPrefs {
+        filter: flag("/eMule/FilterMessages", d.filter),
+        filter_all: flag("/eMule/FilterAllMessages", d.filter_all),
+    }
+}
+
 /// `FollowSymlinksInShares`, on unless set off.
 fn follow_symlinks(conf: &ConfFile) -> bool {
     conf_int(conf, "/eMule/FollowSymlinksInShares").is_none_or(|v| v != 0)
@@ -591,6 +602,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         src_seeds: conf_int(&conf, "/ExternalConnect/UseSrcSeeds").is_some_and(|v| v != 0),
         endgame: conf_int(&conf, "/eMule/Endgame").is_none_or(|v| v != 0),
         see_shares: conf_int(&conf, "/eMule/SeeShare").map_or(2, |v| v.clamp(0, 2) as u8),
+        chat: chat_prefs(&conf),
         verbose: conf_int(&conf, "/eMule/VerboseDebug").is_some_and(|v| v != 0),
         test_ips: Default::default(),
         egress: {

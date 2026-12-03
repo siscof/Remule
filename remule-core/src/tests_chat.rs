@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Chat messages reaching a running client ([`crate::chat`]).
+
+use std::net::Ipv4Addr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ed2k_codec::Packet;
+use ed2k_peer::Hello;
+use ed2k_types::ed2k::client_tcp::Standard;
+use ed2k_types::{Md4Hash, Protocol};
+use remule_net::{establish, Bandwidth, ConnConfig, Handshake, Priority};
+use tokio::sync::mpsc;
+
+use crate::chat::ChatPrefs;
+use crate::download_queue::{DownloadQueue, QueueConfig, Report};
+use crate::downloader::{run_with, Command, DownloaderConfig, Tuning};
+use crate::shared::SharedFiles;
+use crate::tests_part_file::TempDir;
+use crate::upload_queue::{UploadConfig, UploadQueue};
+use crate::uploader::Uploader;
+
+pub(crate) struct Client {
+    pub cmd: mpsc::UnboundedSender<Command>,
+    pub reports: mpsc::UnboundedReceiver<Report>,
+    pub port: u16,
+    pub bans: Arc<crate::bans::BanList>,
+    _dir: TempDir,
+}
+
+/// A client uploading to whoever connects, with this message filter.
+pub(crate) async fn client(name: &str, chat: ChatPrefs) -> Client {
+    let dir = TempDir::new(name);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hello = Hello::amule(Md4Hash([0xA1; 16]), 5, port, "us");
+    let shares = SharedFiles::load(&dir.0.join("config")).unwrap();
+    let uploader = Uploader::new(
+        hello.clone(),
+        None,
+        Arc::new(Mutex::new(shares)),
+        UploadQueue::new(UploadConfig::default()),
+        None,
+    );
+    let mut qc = QueueConfig::new(hello, dir.0.join("incoming"));
+    qc.filter_lan = false;
+    let bans = qc.bans.clone();
+    let mut dc = DownloaderConfig::new(Arc::new(Bandwidth::unlimited()));
+    dc.tick = Duration::from_millis(50);
+    dc.chat = chat;
+    let (cmd, cmd_rx) = mpsc::unbounded_channel();
+    let (rep, reports) = mpsc::unbounded_channel();
+    tokio::spawn(run_with(
+        DownloadQueue::new(qc),
+        Some(uploader),
+        dc,
+        Some(listener),
+        cmd_rx,
+        rep,
+    ));
+    Client {
+        cmd,
+        reports,
+        port,
+        bans,
+        _dir: dir,
+    }
+}
+
+/// An `OP_MESSAGE` carrying `text`.
+pub(crate) fn message(text: &str) -> Packet {
+    let mut b = (text.len() as u16).to_le_bytes().to_vec();
+    b.extend_from_slice(text.as_bytes());
+    Packet::new(Protocol::Edonkey, Standard::Message, b)
+}
+
+/// A peer that connects, says hello as `hello`, sends `packets`, and
+/// returns what it got back within a moment.
+pub(crate) async fn chat_with(port: u16, hello: &Hello, packets: &[Packet]) -> Vec<Packet> {
+    let stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    let cfg = ConnConfig::new(Arc::new(Bandwidth::unlimited()));
+    let (mut r, mut w) = establish(stream, Handshake::Plain, cfg).await.unwrap();
+    w.send(&hello.to_hello().unwrap(), Priority::Standard)
+        .await
+        .unwrap();
+    for p in packets {
+        w.send(p, Priority::Standard).await.unwrap();
+    }
+    let mut got = Vec::new();
+    while let Ok(Ok(Some(p))) = tokio::time::timeout(Duration::from_millis(500), r.recv()).await {
+        got.push(p);
+    }
+    got
+}
+
+/// The next chat line reported, if one comes soon.
+pub(crate) async fn next_chat(reports: &mut mpsc::UnboundedReceiver<Report>) -> Option<String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match tokio::time::timeout_at(deadline, reports.recv()).await {
+            Ok(Some(Report::Chat(line))) => return Some(line),
+            Ok(Some(_)) => {}
+            _ => return None,
+        }
+    }
+}
+
+pub(crate) fn peer(name: &str) -> Hello {
+    Hello::amule(Md4Hash([0x42; 16]), 7, 4662, name)
+}
+
+/// A message is logged; with every message filtered it is logged as
+/// filtered and its sender banned, from the change on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn messages_reach_the_log_or_get_their_sender_banned() {
+    let mut c = client("chat-log", ChatPrefs::default()).await;
+    chat_with(c.port, &peer("bob"), &[message("hello there")]).await;
+    assert_eq!(
+        next_chat(&mut c.reports).await.as_deref(),
+        Some("New message from 'bob' (IP:127.0.0.1): hello there")
+    );
+    assert!(!c
+        .bans
+        .is_banned(Ipv4Addr::LOCALHOST, std::time::Instant::now()));
+
+    c.cmd
+        .send(Command::SetTuning(Tuning {
+            chat: ChatPrefs {
+                filter_all: true,
+                ..ChatPrefs::default()
+            },
+            ..Tuning::default()
+        }))
+        .unwrap();
+    chat_with(c.port, &peer("bob"), &[message("again")]).await;
+    assert_eq!(
+        next_chat(&mut c.reports).await.as_deref(),
+        Some("Message filtered from 'bob' (IP:127.0.0.1)")
+    );
+    assert!(c
+        .bans
+        .is_banned(Ipv4Addr::LOCALHOST, std::time::Instant::now()));
+}

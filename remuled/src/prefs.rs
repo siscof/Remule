@@ -1671,11 +1671,20 @@ impl PrefStore {
             endgame: self.int(EC_TAG_FILES_ENDGAME) != 0,
             see_shares: self.int(EC_TAG_SECURITY_CAN_SEE_SHARES).min(2) as u8,
             filter_lan: self.int(EC_TAG_IPFILTER_FILTER_LAN) != 0,
+            chat: self.chat(),
             reask: std::time::Duration::from_secs(
                 60 * (self.int(EC_TAG_CORETW_SOURCE_REASK_MS) / 60000).clamp(15, 60),
             ),
             // `SetQueueSize`: hundreds, kept in a byte.
             queue_size: usize::from((self.int(EC_TAG_CORETW_UL_QUEUE) / 100) as u8) * 100,
+        }
+    }
+
+    /// The message filter.
+    pub fn chat(&self) -> remule_core::chat::ChatPrefs {
+        remule_core::chat::ChatPrefs {
+            filter: self.int(EC_TAG_MSGFILTER_ENABLED) != 0,
+            filter_all: self.int(EC_TAG_MSGFILTER_ALL) != 0,
         }
     }
 

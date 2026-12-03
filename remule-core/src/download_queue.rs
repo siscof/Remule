@@ -680,6 +680,11 @@ pub struct DownloadQueue {
     /// Connections opened since `interval_start` (`m_OpenSocketsInterval`,
     /// cleared every five seconds by `CListenSocket::Process`).
     opened_in_interval: usize,
+    /// `averageconnections`: the connections open, averaged once a tick
+    /// over the session (`UpdateConnectionsStatus`).
+    average_conns: f32,
+    /// `totalconnectionchecks`
+    conn_checks: u64,
     interval_start: Option<Instant>,
     /// Where the downloads' active time was last counted up to
     /// (`SetActive`); `None` while not connected.
@@ -717,6 +722,8 @@ impl DownloadQueue {
             last_flush: None,
             write_pressured: false,
             opened_in_interval: 0,
+            average_conns: 0.0,
+            conn_checks: 0,
             interval_start: None,
             active_since: None,
             rng: seed,
@@ -1913,6 +1920,7 @@ impl DownloadQueue {
         self.udp_reasks(now, &mut out);
 
         self.a4af_auto_swaps(now);
+        self.update_average_conns();
         if self
             .interval_start
             .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(5))
@@ -1963,7 +1971,10 @@ impl DownloadQueue {
             }
             // `TooManySockets`: more opened in these five seconds than
             // `MaxConnectionsPerFiveSeconds` allows.
-            if self.opened_in_interval > self.config.max_conn_per_five {
+            // Fewer while the connections open spike above their average
+            // (`GetMaxConperFiveModifier`).
+            let allowed = self.config.max_conn_per_five as f32 * self.conn_per_five_modifier();
+            if self.opened_in_interval as f32 > allowed {
                 break;
             }
             // Banned since it was taken (`TryToConnect`): the source goes.
@@ -2399,6 +2410,30 @@ impl DownloadQueue {
             }
             self.file_events(file, now, out);
         }
+    }
+
+    /// `UpdateConnectionsStatus`: the open connections into their running
+    /// average, the newest weighing 1/n, at least 1%.
+    fn update_average_conns(&mut self) {
+        self.conn_checks += 1;
+        let percent = ((self.conn_checks - 1) as f32 / self.conn_checks as f32).min(0.99);
+        self.average_conns =
+            self.average_conns * percent + self.conns.len() as f32 * (1.0 - percent);
+    }
+
+    /// `GetMaxConperFiveModifier`: 1 while the connections open are not
+    /// above their average; less the more they are, down to 0 at a spike
+    /// of 2.5 times `MaxConnectionsPerFiveSeconds`.
+    pub fn conn_per_five_modifier(&self) -> f32 {
+        let spike = self.conns.len() as f32 - self.average_conns;
+        if spike < 1.0 {
+            return 1.0;
+        }
+        let tolerance = 2.5 * self.config.max_conn_per_five as f32;
+        if spike > tolerance {
+            return 0.0;
+        }
+        1.0 - spike / tolerance
     }
 
     /// The data buffered by every download, not yet written.

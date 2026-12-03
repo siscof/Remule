@@ -2097,11 +2097,18 @@ fn connections_opened_in_five_seconds_are_bounded() {
             .filter(|a| matches!(a, Action::Connect { .. }))
             .count()
     };
-    // `TooManySockets` once more than 3 were opened: 4 in all.
-    assert_eq!(connects(&q.tick(now)), 4);
+    // Nothing open, nothing averaged: the whole allowance at first.
+    assert_eq!(q.conn_per_five_modifier(), 1.0);
+    // `TooManySockets` once more than 3 were opened, less as the
+    // connections being opened spike above their average of none
+    // (`GetMaxConperFiveModifier`: 1 - spike / (2.5 × 3)): the third leaves
+    // room for 1.8, so 3 in all.
+    assert_eq!(connects(&q.tick(now)), 3);
     assert_eq!(connects(&q.tick(now + Duration::from_secs(2))), 0);
-    // Five seconds on, the count starts again.
-    assert_eq!(connects(&q.tick(now + Duration::from_secs(5))), 4);
+    // Five seconds on, the count starts again, the 3 still open now a spike
+    // over their average: 2 more, then the spike is 0.6 of the allowance.
+    assert_eq!(connects(&q.tick(now + Duration::from_secs(5))), 2);
+    assert!((q.conn_per_five_modifier() - 0.6).abs() < 1e-4);
 }
 
 #[test]

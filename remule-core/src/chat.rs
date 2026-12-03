@@ -33,6 +33,9 @@ pub struct ChatPrefs {
     pub filter_words: bool,
     /// `MessageFilter`: comma-separated keywords, `*` for any message.
     pub words: String,
+    /// `MessagesFromFriendsOnly` (`MsgOnlyFriends`): remuled keeps no
+    /// friends list, so with it on every message is filtered.
+    pub friends_only: bool,
 }
 
 impl Default for ChatPrefs {
@@ -43,6 +46,7 @@ impl Default for ChatPrefs {
             filter_all: false,
             filter_words: false,
             words: String::new(),
+            friends_only: false,
         }
     }
 }
@@ -191,7 +195,8 @@ impl Chat {
     /// a spammer.
     fn filtered(&mut self, from: ChatPeer<'_>, message: &str) -> bool {
         let p = &self.prefs;
-        let filtered = p.filter && p.message_filtered(message);
+        // `IsFriend()` is never true: remuled has no friends.
+        let filtered = p.filter && (p.friends_only || p.message_filtered(message));
         if filtered {
             self.peer(from.user_hash).spammer = true;
         }
@@ -283,5 +288,22 @@ mod tests {
             ..words("spam", true)
         });
         assert!(!c.message(peer("a"), "spam".into()).ban, "not filtering");
+    }
+
+    #[test]
+    fn only_friends_may_message_us_and_we_have_none() {
+        let mut c = Chat::new(ChatPrefs {
+            friends_only: true,
+            ..ChatPrefs::default()
+        });
+        let o = c.message(peer("bob"), "hello".into());
+        assert_eq!(o.log, ["Message filtered from 'bob' (IP:10.0.0.1)"]);
+        assert!(o.ban);
+        c.set_prefs(ChatPrefs {
+            filter: false,
+            friends_only: true,
+            ..ChatPrefs::default()
+        });
+        assert!(!c.message(peer("bob"), "hello".into()).ban);
     }
 }

@@ -2345,3 +2345,35 @@ fn c_obf(supported: bool) -> crate::obfuscation::Obfuscation {
         ..Default::default()
     }
 }
+
+/// `IsCryptLayerRequested` off: only a source that asks for obfuscation
+/// gets it, and our hello no longer asks.
+#[test]
+fn without_requesting_obfuscation_only_sources_that_ask_get_it() {
+    let (_dir, d, h, mut q) = setup("q-no-crypt-request");
+    q.set_obfuscation(crate::obfuscation::Obfuscation {
+        requested: false,
+        ..Default::default()
+    });
+    let misc2 = q.config().ours.misc2.unwrap();
+    assert!(misc2.supports_crypt && !misc2.requests_crypt);
+    let now = Instant::now();
+    let mut connects = |last: u8, theirs: u8| {
+        let mut ep = seeder_at(last, &d, &h, PartStatus::Complete).endpoint();
+        ep.crypt = theirs;
+        let mut out = q.add_source(h.ed2k, ep, Origin::Manual, now);
+        out.extend(q.tick(now));
+        out.into_iter()
+            .find_map(|a| match a {
+                Action::Connect {
+                    addr,
+                    obfuscate_for,
+                    ..
+                } if addr == SocketAddr::V4(ep.addr) => Some(obfuscate_for.is_some()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(!connects(1, crypt::SUPPORTED), "plain: neither asks");
+    assert!(connects(2, crypt::SUPPORTED | crypt::REQUESTED), "it asks");
+}

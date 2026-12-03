@@ -582,6 +582,17 @@ async fn changed_settings_reach_the_client() {
         Ok(Control::Switches(sw)) => assert!(sw.kad_strict_aich),
         other => panic!("{other:?}"),
     }
+    // `IsCryptLayerRequested`.
+    let shy = Packet::new(EC_OP_SET_PREFERENCES).with(
+        Tag::empty(EC_TAG_PREFS_SECURITY).with(Tag::int(EC_TAG_SECURITY_OBFUSCATION_REQUESTED, 0)),
+    );
+    ec::answer(&shy, &s, false, &tx, &mut cv).await;
+    match rx.try_recv() {
+        Ok(Control::Switches(sw)) => {
+            assert!(sw.obfuscation.supported() && !sw.obfuscation.requested());
+        }
+        other => panic!("{other:?}"),
+    }
     // `ExcludeSharePatterns`, with its regex switch.
     let exclude = |p: &str, re: bool| {
         Packet::new(EC_OP_SET_PREFERENCES).with(

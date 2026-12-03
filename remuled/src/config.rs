@@ -593,6 +593,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         obfuscation: remule_core::obfuscation::Obfuscation {
             supported: conf_int(&conf, "/Obfuscation/IsClientCryptLayerSupported")
                 .is_none_or(|v| v != 0),
+            requested: conf_int(&conf, "/Obfuscation/IsCryptLayerRequested").is_none_or(|v| v != 0),
             ..Default::default()
         },
         safe_connect: conf_int(&conf, "/eMule/SafeServerConnect").is_some_and(|v| v != 0),

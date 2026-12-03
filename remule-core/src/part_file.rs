@@ -91,6 +91,43 @@ pub enum FileEvent {
     AichRecoveryWanted { part: u16, root: AichHash },
     /// A disk error; the file is now [`Status::Error`].
     Error(String),
+    /// Not enough free space to write what is buffered (`PauseForSpace`):
+    /// the data stays buffered; pause the file as insufficient.
+    OutOfSpace,
+}
+
+/// How much space is free where a path lies (`GetFreeSpaceAt`); `None`
+/// when that cannot be told.
+#[derive(Clone)]
+pub struct FreeSpaceProbe(pub std::sync::Arc<FreeSpaceFn>);
+
+/// What a [`FreeSpaceProbe`] calls.
+pub type FreeSpaceFn = dyn Fn(&Path) -> Option<u64> + Send + Sync;
+
+impl std::fmt::Debug for FreeSpaceProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FreeSpaceProbe")
+    }
+}
+
+/// The check a download makes before it writes (`CheckFreeDiskSpace`).
+#[derive(Debug, Clone)]
+pub struct SpaceCheck {
+    pub probe: FreeSpaceProbe,
+    /// `MinFreeDiskSpace` in bytes when `CheckDiskspace` is on, else 0.
+    pub min_free: u64,
+}
+
+/// `FreeSpaceAllows`: never below a part free (a write could fail on a
+/// full disk whatever the preferences say); with the check on, `needed`
+/// must fit above the minimum kept. Unknown free space allows nothing.
+pub fn free_space_allows(free: Option<u64>, needed: u64, min_free: u64) -> bool {
+    match free {
+        Some(free) if free >= PARTSIZE => {
+            min_free == 0 || (free >= min_free && needed <= free - min_free)
+        }
+        _ => false,
+    }
 }
 
 /// `EAICHStatus`, as far as a download goes.
@@ -167,6 +204,8 @@ pub struct PartFile {
     buffer_limit: u64,
     /// No blocks asked for while the write budget is spent.
     write_held: bool,
+    /// Checked before each write of the buffer.
+    space_check: Option<SpaceCheck>,
     /// Parts written since their last hash check (`m_aChangedPart`).
     changed: Vec<bool>,
     hash_set_needed: bool,
@@ -328,6 +367,7 @@ impl PartFile {
             buffered_writes: 0,
             buffer_limit: DEFAULT_BUFFER_LIMIT,
             write_held: false,
+            space_check: None,
             changed: vec![false; parts],
             hash_set_needed: false,
             awaiting_hash_set: false,
@@ -781,6 +821,11 @@ impl PartFile {
     }
 
     /// Hold block requests (the write budget is spent) or let them go.
+    /// The free-space check made before each write from now on.
+    pub fn set_space_check(&mut self, check: Option<SpaceCheck>) {
+        self.space_check = check;
+    }
+
     pub fn set_write_held(&mut self, held: bool) {
         self.write_held = held;
     }
@@ -1066,6 +1111,9 @@ impl PartFile {
         if matches!(self.status, Status::Complete | Status::Error) {
             return Ok(());
         }
+        if self.space_refused() {
+            return Ok(());
+        }
         let r = self.flush_inner();
         if let Err(e) = &r {
             self.fail(e);
@@ -1250,8 +1298,30 @@ impl PartFile {
 
     /// `SavePartFile`: write the met now, buffered data first.
     pub fn save(&mut self) -> io::Result<()> {
-        self.write_buffers()?;
+        if !self.space_refused() {
+            self.write_buffers()?;
+        }
         self.save_met()
+    }
+
+    /// `CheckFreeDiskSpace`: whether what is buffered does not fit, in
+    /// which case it stays buffered and the file is to be paused
+    /// ([`FileEvent::OutOfSpace`], `PauseForSpace`).
+    fn space_refused(&mut self) -> bool {
+        let Some(c) = &self.space_check else {
+            return false;
+        };
+        if self.buffered.is_empty() {
+            return false;
+        }
+        let dir = self.part_path.parent().unwrap_or(Path::new("."));
+        if free_space_allows((c.probe.0)(dir), self.buffered_bytes, c.min_free) {
+            return false;
+        }
+        if !self.events.contains(&FileEvent::OutOfSpace) {
+            self.events.push(FileEvent::OutOfSpace);
+        }
+        true
     }
 
     fn save_met(&mut self) -> io::Result<()> {

@@ -1230,6 +1230,11 @@ pub async fn run(
     ));
     remule_core::uploader::see_shares_hello(&mut ours, c.see_shares);
     let mut qc = QueueConfig::new(ours, c.incoming.clone());
+    // `CheckFreeDiskSpace` before each write of a download's buffer.
+    qc.free_space = Some(remule_core::part_file::FreeSpaceProbe(Arc::new(|p| {
+        crate::disk::free_space(p)
+    })));
+    qc.min_free = c.min_free_space;
     qc.max_connections = c.max_connections;
     qc.max_sources_per_file = c.max_sources_per_file;
     qc.identity = c.sec_ident.then(|| c.identity.clone());

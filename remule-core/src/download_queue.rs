@@ -2803,7 +2803,7 @@ fn seeds_path(met: &std::path::Path) -> std::path::PathBuf {
     p.into()
 }
 
-fn unix_secs() -> u32 {
+pub(crate) fn unix_secs() -> u32 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as u32)

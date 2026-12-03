@@ -112,7 +112,8 @@ fn an_amule_directory_loads() {
          MaxConnections=77\nTempDir=tmp\nFilterLanIPs=0\nConnectToKad=1\nConnectToED2K=1\n\
          SlotAllocation=0\nQueueSizePref=7\nMaxSourcesPerFile=80\nShareHiddenFiles=1\n\
          ServerKeepAliveTimeout=3\nKadSourceReaskMinutes=40\nKadStrictAichPublishers=1\n\
-         [ExternalConnect]\nUseSrcSeeds=1\n[Obfuscation]\nIsClientCryptLayerSupported=0\nIsCryptLayerRequested=1\n",
+         [ExternalConnect]\nUseSrcSeeds=1\n[Obfuscation]\nIsClientCryptLayerSupported=0\nIsCryptLayerRequested=1\n\
+         IsClientCryptLayerRequired=1\n",
     )
     .unwrap();
     std::fs::write(
@@ -151,6 +152,7 @@ fn an_amule_directory_loads() {
     assert!(c.src_seeds);
     assert!(!c.obfuscation.supported());
     assert!(!c.obfuscation.requested(), "not without support");
+    assert!(c.obfuscation.required && !c.obfuscation.required());
     assert_eq!(c.server_keepalive, Duration::from_secs(180), "in minutes");
     assert_eq!(c.kad_reask, Duration::from_secs(40 * 60));
     assert_eq!(
@@ -327,6 +329,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         kad_strict_aich: false,
         src_seeds: false,
         endgame: true,
+        test_ips: Default::default(),
         obfuscation: Default::default(),
         safe_connect: false,
         smart_id: Default::default(),

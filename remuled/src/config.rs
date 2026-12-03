@@ -590,11 +590,13 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         ),
         src_seeds: conf_int(&conf, "/ExternalConnect/UseSrcSeeds").is_some_and(|v| v != 0),
         endgame: conf_int(&conf, "/eMule/Endgame").is_none_or(|v| v != 0),
+        test_ips: Default::default(),
         obfuscation: remule_core::obfuscation::Obfuscation {
             supported: conf_int(&conf, "/Obfuscation/IsClientCryptLayerSupported")
                 .is_none_or(|v| v != 0),
             requested: conf_int(&conf, "/Obfuscation/IsCryptLayerRequested").is_none_or(|v| v != 0),
-            ..Default::default()
+            required: conf_int(&conf, "/Obfuscation/IsClientCryptLayerRequired")
+                .is_some_and(|v| v != 0),
         },
         safe_connect: conf_int(&conf, "/eMule/SafeServerConnect").is_some_and(|v| v != 0),
         smart_id: crate::server_conn::SmartId {

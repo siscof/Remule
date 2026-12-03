@@ -383,6 +383,11 @@ pub struct Kad {
     /// Our connect options (`GetMyConnectOptions(true, false)`): bit 0
     /// obfuscation supported, 1 requested, 2 required.
     pub connect_options: u8,
+    /// Shared with the TCP listener: the nodes asked to check our port,
+    /// with when their request lapses (Unix seconds), so that they may
+    /// connect plain when obfuscation is required.
+    pub test_ips:
+        Option<std::sync::Arc<std::sync::Mutex<std::collections::HashMap<Ipv4Addr, u64>>>>,
     wire: Vec<Wire>,
     /// Legacy challenges out (`CPacketTracking::listChallengeRequests`):
     /// IP, when, the contact, the challenge.
@@ -444,6 +449,7 @@ impl Kad {
             trace_wire: false,
             strict_aich_publishers: false,
             connect_options: 0x03,
+            test_ips: None,
             wire: Vec::new(),
             challenges: Vec::new(),
             serving_buddy: false,
@@ -789,6 +795,11 @@ impl Kad {
         let d = self.packet(&p, to, version, None, key, now);
         out.send.push(d);
         self.fw_requests.add(ip_of(&to), now);
+        if let Some(ips) = &self.test_ips {
+            let mut ips = ips.lock().unwrap_or_else(|e| e.into_inner());
+            let until = ips.entry(*to.ip()).or_insert(0);
+            *until = (*until).max(now + crate::firewall::REQUEST_LIFETIME);
+        }
     }
 
     /// Our verify key for `ip` (`GetUDPVerifyKey`).

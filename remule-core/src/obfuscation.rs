@@ -7,8 +7,32 @@
 //! supported, and a requirement only when it is requested
 //! (`thePrefs::IsClientCryptLayerRequested`, `…Required`).
 
+use std::collections::HashMap;
+use std::net::Ipv4Addr;
+use std::sync::{Arc, Mutex};
+
 use ed2k_peer::hello::{CryptSettings, MiscOptions2};
 use ed2k_peer::Hello;
+
+/// Where a plain connection is let in even when obfuscation is required
+/// (`MustRefusePlainConnection` with `isTestConnection`): the server we
+/// are logging into (`AwaitingTestFromIP`) and the Kad nodes asked to
+/// check our port (`IsKadFirewallCheckIP`), each until a Unix time.
+pub type TestIps = Arc<Mutex<HashMap<Ipv4Addr, u64>>>;
+
+/// Whether `ip` may connect to test us at `now` (Unix seconds).
+pub fn is_test_ip(ips: &TestIps, ip: Ipv4Addr, now: u64) -> bool {
+    let mut ips = ips.lock().unwrap_or_else(|e| e.into_inner());
+    ips.retain(|_, until| *until > now);
+    ips.contains_key(&ip)
+}
+
+/// `ip` may test us until `until` (Unix seconds).
+pub fn add_test_ip(ips: &TestIps, ip: Ipv4Addr, until: u64) {
+    let mut ips = ips.lock().unwrap_or_else(|e| e.into_inner());
+    let e = ips.entry(ip).or_insert(until);
+    *e = (*e).max(until);
+}
 
 /// Connect options as servers, Kad and source exchange carry them
 /// (`SetConnectOptions`, `GetMyConnectOptions`).
@@ -96,6 +120,25 @@ impl Obfuscation {
         self.supported() && supports && (requests || self.requested())
     }
 
+    /// How a connection to us starts: not supported, an obfuscated one is
+    /// not even recognised (`ECS_NONE`); required, a plain one is refused
+    /// unless it may be a `test` (`MustRefusePlainConnection`).
+    pub fn incoming(
+        &self,
+        own_hash: ed2k_types::Md4Hash,
+        max_padding: u8,
+        test: bool,
+    ) -> remule_net::conn::Handshake {
+        if !self.supported() {
+            return remule_net::conn::Handshake::Plain;
+        }
+        remule_net::conn::Handshake::Incoming {
+            own_hash,
+            max_padding,
+            require: self.required() && !test,
+        }
+    }
+
     /// `CheckContactPreconditions`, `IsRedialAllowed`: a peer we cannot
     /// talk to, it requiring obfuscation we do not support or we requiring
     /// it and it not supporting it.
@@ -148,6 +191,28 @@ mod tests {
         assert!(!o(false, true, false).obfuscate_to(0x07));
         assert!(shy.obfuscate_to_peer(true, true));
         assert!(!shy.obfuscate_to_peer(true, false));
+    }
+
+    #[test]
+    fn plain_connections_are_refused_when_required_but_from_testers() {
+        use remule_net::conn::Handshake;
+        let us = ed2k_types::Md4Hash([1; 16]);
+        let require = |o: Obfuscation, test| match o.incoming(us, 8, test) {
+            Handshake::Incoming { require, .. } => Some(require),
+            _ => None,
+        };
+        assert_eq!(require(Obfuscation::default(), false), Some(false));
+        assert_eq!(require(o(true, true, true), false), Some(true));
+        assert_eq!(require(o(true, true, true), true), Some(false), "a test");
+        assert_eq!(require(o(false, true, true), false), None, "plain only");
+
+        let ips = TestIps::default();
+        let server = Ipv4Addr::new(1, 2, 3, 4);
+        add_test_ip(&ips, server, 100);
+        assert!(is_test_ip(&ips, server, 99));
+        assert!(!is_test_ip(&ips, Ipv4Addr::new(1, 2, 3, 5), 99));
+        assert!(!is_test_ip(&ips, server, 100), "lapsed");
+        assert!(ips.lock().unwrap().is_empty(), "and forgotten");
     }
 
     #[test]

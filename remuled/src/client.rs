@@ -180,6 +180,9 @@ pub struct ClientConfig {
     pub endgame: bool,
     /// `/Obfuscation/IsClientCryptLayerSupported` and the rest.
     pub obfuscation: remule_core::obfuscation::Obfuscation,
+    /// Who may connect plain while obfuscation is required: the servers
+    /// we log into, the Kad nodes checking our port.
+    pub test_ips: remule_core::obfuscation::TestIps,
     /// `SafeServerConnect`: one login attempt at a time, rather than two.
     pub safe_connect: bool,
     /// `SmartIdCheck` and `SmartIdState`: LowIDs refused after a HighID.
@@ -414,6 +417,11 @@ fn follow(next: Next, c: &ClientConfig, attempting: &mut Attempts, t: Duration) 
                 a.addr,
                 if a.obfuscated { " (obfuscated)" } else { "" }
             );
+            // `AwaitingTestFromIP`: its HighID check may come plain.
+            if let std::net::SocketAddr::V4(v4) = a.addr {
+                let until = u64::from(unix_now()) + ATTEMPT_TIMEOUT.as_secs();
+                remule_core::obfuscation::add_test_ip(&c.test_ips, *v4.ip(), until);
+            }
             let f = attempt(a, c);
             attempting.spawn(async move { (a, f.await) });
         }
@@ -1128,6 +1136,7 @@ pub async fn run(
     dc.stop_when_done = c.stop_when_done;
     dc.udp = udp_port.as_ref().map(|_| udp_out_tx);
     dc.overhead = Some(c.overhead.clone());
+    dc.test_ips = c.test_ips.clone();
     let (cmd, cmd_rx) = mpsc::unbounded_channel();
     let (rep_tx, mut reports) = mpsc::unbounded_channel();
     let uploader = match &shares {
@@ -1196,6 +1205,7 @@ pub async fn run(
                     trace_wire: kad::trace_from_env(),
                     strict_aich_publishers: c.kad_strict_aich,
                     connect_options: c.obfuscation.connect_options(),
+                    test_ips: c.test_ips.clone(),
                     ip_filter: c.ip_filter.clone(),
                 },
             )
@@ -2564,8 +2574,11 @@ pub async fn run(
                     told_reachable = Some(reach.reachable());
                     let _ = cmd.send(Command::SetReachable(reach.reachable()));
                 }
-                // Firewalled with no buddy: look for one when it is time.
-                if let (Some(k), Some(_)) = (&kad_node, kad_connected) {
+                // Firewalled with no buddy: look for one when it is time;
+                // not with obfuscation required, as a callback request could
+                // not be answered (`!IsClientCryptLayerRequired`).
+                let may_find_buddy = !c.obfuscation.required();
+                if let (Some(k), Some(_), true) = (&kad_node, kad_connected, may_find_buddy) {
                     if k.handle.buddy_search(own_buddy.is_some()).await.is_some() {
                         info!("[{:>5}s] Kad: looking for a buddy", t.as_secs());
                     }
@@ -2775,6 +2788,7 @@ async fn restart_kad(
                 trace_wire: kad::trace_from_env(),
                 strict_aich_publishers: c.kad_strict_aich,
                 connect_options: c.obfuscation.connect_options(),
+                test_ips: c.test_ips.clone(),
                 ip_filter: c.ip_filter.clone(),
             },
         )

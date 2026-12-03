@@ -73,6 +73,47 @@ pub fn allocate(path: &Path, size: u64) -> std::io::Result<()> {
     Ok(())
 }
 
+/// `CreateSparseFile`: on Windows, a new download's file marked sparse
+/// (`FSCTL_SET_SPARSE`) and given its whole length, which then takes no
+/// room until written. Elsewhere a file is sparse as it is: nothing to do,
+/// as in aMule.
+#[cfg(windows)]
+pub fn make_sparse(path: &Path, size: u64) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let mut returned: u32 = 0;
+    // SAFETY: a valid open handle; FSCTL_SET_SPARSE takes no buffers.
+    let ok = unsafe {
+        DeviceIoControl(
+            f.as_raw_handle(),
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if f.metadata()?.len() < size {
+        f.set_len(size)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn make_sparse(_: &Path, _: u64) -> std::io::Result<()> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

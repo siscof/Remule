@@ -124,6 +124,9 @@ pub struct ClientConfig {
     pub new_auto_down: bool,
     /// `AllocateFullFile`: a new download's space reserved at once.
     pub alloc_full: bool,
+    /// `CreateSparseFiles`: otherwise, a new download's file is made
+    /// sparse where that takes doing (Windows).
+    pub sparse: bool,
     /// `OnlineSignature`: `onlinesig.dat` and `amulesig.dat` written in
     /// `online_sig_dir` (`OSDirectory`) every `online_sig_every`.
     pub online_sig: bool,
@@ -830,6 +833,11 @@ fn new_download(
     new_download_settings(&mut f, c.new_files_paused, c.new_auto_down);
     if c.alloc_full {
         allocate_in_background(f.part_path().to_owned(), d.size);
+    } else if c.sparse {
+        if let Err(e) = crate::disk::make_sparse(f.part_path(), d.size) {
+            // aMule only notes it: the file stays as it is.
+            warn!("{}: could not make it sparse: {e}", d.name);
+        }
     }
     info!(
         "new download {} ({}, {})",
@@ -2046,6 +2054,7 @@ pub async fn run(
                         c.new_auto_up = s.new_auto_up;
                         c.new_auto_down = s.new_auto_down;
                         c.alloc_full = s.alloc_full;
+                        c.sparse = s.sparse;
                         if (c.online_sig, c.online_sig_every) != (s.online_sig, s.online_sig_every) {
                             c.online_sig = s.online_sig;
                             c.online_sig_every = s.online_sig_every;

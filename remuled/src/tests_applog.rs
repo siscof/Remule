@@ -86,3 +86,30 @@ fn server_messages_are_kept_and_logged() {
     assert_eq!(log.server_text(true), "welcome\nbe nice\n");
     assert_eq!(log.server_text(false), "");
 }
+
+/// `VerboseDebug`: our debug lines reach the log only when on, other
+/// crates' never.
+#[test]
+fn debug_lines_are_logged_only_when_verbose() {
+    use tracing_subscriber::layer::SubscriberExt;
+    let sub = tracing_subscriber::registry().with(crate::applog::EcLogLayer);
+    tracing::subscriber::with_default(sub, || {
+        tracing::debug!(target: "remuled::test", "quiet-debug-7d1f");
+        crate::applog::set_verbose(true);
+        tracing::debug!(target: "remuled::test", "verbose-debug-7d1f");
+        tracing::debug!(target: "hyper::client", "library-debug-7d1f");
+        tracing::trace!(target: "remuled::test", "trace-7d1f");
+        crate::applog::set_verbose(false);
+        tracing::debug!(target: "remule_core::x", "quiet-again-7d1f");
+    });
+    let log = crate::applog::global().text();
+    assert!(log.contains("verbose-debug-7d1f"), "{log}");
+    for absent in [
+        "quiet-debug-7d1f",
+        "library-debug-7d1f",
+        "trace-7d1f",
+        "quiet-again-7d1f",
+    ] {
+        assert!(!log.contains(absent), "{absent}");
+    }
+}

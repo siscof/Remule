@@ -377,7 +377,7 @@ impl KeyEntry {
 
     /// `WriteTagListWithPublishInfo`: the tags, `TAG_PUBLISHINFO` (names
     /// << 24 | publishers << 16 | trust × 100) and the AICH votes.
-    fn result_tags(&mut self, map: &Tracking, now: u64) -> Vec<Tag> {
+    fn result_tags(&mut self, map: &Tracking, now: u64, with_aich: bool) -> Vec<Tag> {
         let Some(n_pub) = self
             .publishers
             .as_ref()
@@ -386,7 +386,11 @@ impl KeyEntry {
         else {
             return self.entry.tag_list(0);
         };
-        let aich = self.aich.encode_result_tag();
+        let aich = if with_aich {
+            self.aich.encode_result_tag()
+        } else {
+            Vec::new()
+        };
         let mut tags = self.entry.tag_list(if aich.is_empty() { 1 } else { 2 });
         // (uint16_t)(trust * 100): truncated as the C++ conversion does.
         let trust = (self.trust(map, now) * 100.0) as u32 as u16 as u32;
@@ -439,6 +443,9 @@ pub struct Index {
     total_loads: u32,
     extra_tag_bytes: u32,
     next_clean: u64,
+    /// `KadProtocol10` off: no AICH hashes in keyword answers, and
+    /// `key_index.dat` written as version 3, as upstream aMule writes it.
+    pub legacy: bool,
 }
 
 impl Index {
@@ -692,6 +699,7 @@ impl Index {
     ) -> Vec<SearchAnswer> {
         let mut out = Vec::new();
         let tracking = &self.tracking;
+        let legacy = self.legacy;
         if let Some(by_source) = self.keywords.get_mut(&key) {
             let mut count = -(start as i64);
             let mut budget = SEARCH_BUDGET;
@@ -716,7 +724,7 @@ impl Index {
                             count += 1;
                             out.push(SearchAnswer {
                                 answer: e.entry.source_id,
-                                tags: e.result_tags(tracking, now),
+                                tags: e.result_tags(tracking, now, !legacy),
                             });
                         } else {
                             break 'passes;
@@ -780,10 +788,12 @@ impl Index {
         w.into_bytes()
     }
 
-    /// `key_index.dat`, version 4 (with AICH votes), valid for 24 hours.
+    /// `key_index.dat`, version 4 (with AICH votes), or 3 without them when
+    /// [`Index::legacy`]; valid for 24 hours.
     pub fn write_keyword_file(&self, now: u64) -> Vec<u8> {
+        let with_aich = !self.legacy;
         let mut w = Writer::new();
-        w.u32(4)
+        w.u32(if with_aich { 4 } else { 3 })
             .u32((now + secs(KADEMLIAREPUBLISHTIMEK)) as u32)
             .uint128(self.kad_id)
             .u32(self.keywords.len() as u32);
@@ -793,7 +803,7 @@ impl Index {
                 w.uint128(*src).u32(list.len() as u32);
                 for e in list {
                     w.u32(e.entry.lifetime as u32);
-                    write_tracking(&mut w, e);
+                    write_tracking(&mut w, e, with_aich);
                     let _ = write_kad_list(&mut w, &e.entry.tag_list(0));
                 }
             }
@@ -923,11 +933,13 @@ fn address_tag(e: &mut Entry, t: &Tag) {
     }
 }
 
-fn write_tracking(w: &mut Writer, e: &KeyEntry) {
+fn write_tracking(w: &mut Writer, e: &KeyEntry, with_aich: bool) {
     let map = e.aich.compaction_map();
-    w.u16(e.aich.referenced_count());
-    for (h, _) in e.aich.referenced() {
-        w.bytes(h);
+    if with_aich {
+        w.u16(e.aich.referenced_count());
+        for (h, _) in e.aich.referenced() {
+            w.bytes(h);
+        }
     }
     w.u32(e.entry.names.len() as u32);
     for n in &e.entry.names {
@@ -937,8 +949,10 @@ fn write_tracking(w: &mut Writer, e: &KeyEntry) {
     let pubs = e.publishers.as_ref();
     w.u32(pubs.map_or(0, VecDeque::len) as u32);
     for p in pubs.into_iter().flatten() {
-        let idx = map.get(p.aich as usize).copied().unwrap_or(INVALID_INDEX);
-        w.u32(p.ip).u32(p.last_publish as u32).u16(idx);
+        w.u32(p.ip).u32(p.last_publish as u32);
+        if with_aich {
+            w.u16(map.get(p.aich as usize).copied().unwrap_or(INVALID_INDEX));
+        }
     }
 }
 

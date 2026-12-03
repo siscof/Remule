@@ -147,6 +147,11 @@ impl Session {
         &self.state
     }
 
+    /// What we logged in with.
+    pub fn login(&self) -> &LoginInfo {
+        &self.login
+    }
+
     pub fn info(&self) -> &ServerInfo {
         &self.info
     }

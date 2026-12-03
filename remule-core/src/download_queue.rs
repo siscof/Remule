@@ -171,6 +171,12 @@ impl Endpoint {
     }
 }
 
+/// `WriteBufferLimits::defaultMiB`: 128 MiB.
+pub const DEFAULT_WRITE_BUFFER_LIMIT: u64 = 128 << 20;
+
+/// `WriteToBuffer`'s early flush waits for this much of a file's data.
+const EARLY_FLUSH_MIN: u64 = 10240;
+
 /// Settings.
 #[derive(Debug, Clone)]
 pub struct QueueConfig {
@@ -206,6 +212,10 @@ pub struct QueueConfig {
     /// `FileBufferSizePref` in bytes: each download writes to disk once
     /// this much is buffered.
     pub file_buffer: u64,
+    /// `WriteBufferLimitMiB` in bytes: what all downloads together keep
+    /// buffered before they flush early (an eighth of it) and stop asking
+    /// for blocks (all of it, until half is left; `WriteBufferBudget`).
+    pub write_buffer_limit: u64,
     /// `AICHTrust`: the AICH root reported most is trusted, however few
     /// peers report it.
     pub aich_trust_every_hash: bool,
@@ -213,6 +223,9 @@ pub struct QueueConfig {
     /// ([`DownloadQueue::shutdown`]) and taken again at the next start
     /// ([`DownloadQueue::load_seeds`]).
     pub src_seeds: bool,
+    /// `Endgame`: near the end of a file, a source out of blocks takes
+    /// them from one less than half as fast.
+    pub endgame: bool,
     /// Before asking a source again (`GetSourceReaskTime`, 15 minutes);
     /// twice that for one with nothing we need.
     pub reask: Duration,
@@ -220,8 +233,9 @@ pub struct QueueConfig {
     pub dead_delay: Duration,
     /// Write buffered data and check parts at least this often.
     pub flush_every: Duration,
-    /// Connect obfuscated whenever a source supports it.
-    pub request_obfuscation: bool,
+    /// The obfuscation preferences: when to obfuscate what we send a
+    /// source, and which sources cannot be talked to.
+    pub obfuscation: crate::obfuscation::Obfuscation,
     /// Drop LAN and loopback addresses (`FilterLanIPs`).
     pub filter_lan: bool,
     /// Sources and incoming peers the IP filter blocks are dropped.
@@ -252,12 +266,14 @@ impl QueueConfig {
             paranoid: true,
             preview_prio: false,
             file_buffer: crate::part_file::DEFAULT_BUFFER_LIMIT,
+            write_buffer_limit: DEFAULT_WRITE_BUFFER_LIMIT,
             aich_trust_every_hash: false,
             src_seeds: false,
+            endgame: true,
             reask: Duration::from_secs(15 * 60),
             dead_delay: Duration::from_secs(45 * 60),
             flush_every: Duration::from_secs(60),
-            request_obfuscation: true,
+            obfuscation: Default::default(),
             filter_lan: true,
             ip_filter: None,
             bans: Arc::default(),
@@ -390,6 +406,9 @@ pub enum Report {
     KadFirewallAck {
         ip: Ipv4Addr,
     },
+    /// A peer's chat message, or that it was filtered: a line for the log
+    /// ([`crate::chat`]).
+    Chat(String),
     /// A Kad buddy link is up ([`crate::buddy`]): ours (we are firewalled),
     /// or one we serve.
     BuddyLinked {
@@ -656,6 +675,8 @@ pub struct DownloadQueue {
     dead: HashMap<(Md4Hash, SocketAddrV4), Instant>,
     next_id: u64,
     last_flush: Option<Instant>,
+    /// The write budget is spent (`WriteBufferBudget::IsPressured`).
+    write_pressured: bool,
     /// Connections opened since `interval_start` (`m_OpenSocketsInterval`,
     /// cleared every five seconds by `CListenSocket::Process`).
     opened_in_interval: usize,
@@ -694,6 +715,7 @@ impl DownloadQueue {
             dead: HashMap::new(),
             next_id: 1,
             last_flush: None,
+            write_pressured: false,
             opened_in_interval: 0,
             interval_start: None,
             active_since: None,
@@ -791,12 +813,15 @@ impl DownloadQueue {
         self.config.paranoid = t.paranoid;
         self.config.preview_prio = t.preview_prio;
         self.config.file_buffer = t.file_buffer;
+        self.config.write_buffer_limit = t.write_buffer_limit;
         self.config.aich_trust_every_hash = t.aich_trust_every_hash;
         let files: Vec<Md4Hash> = self.files.keys().copied().collect();
         for h in files {
             self.apply_file_settings(&h);
         }
         self.config.src_seeds = t.src_seeds;
+        self.config.endgame = t.endgame;
+        crate::uploader::see_shares_hello(&mut self.config.ours, t.see_shares);
         self.config.filter_lan = t.filter_lan;
     }
 
@@ -817,6 +842,20 @@ impl DownloadQueue {
         match self.config.category_dirs.get(cat as usize) {
             Some(d) if !d.as_os_str().is_empty() => d.clone(),
             _ => self.config.incoming.clone(),
+        }
+    }
+
+    /// The obfuscation preferences changed: our hellos and what we
+    /// connect to follow them from now on.
+    pub fn set_obfuscation(&mut self, o: crate::obfuscation::Obfuscation) {
+        self.config.obfuscation = o;
+        o.apply(&mut self.config.ours);
+    }
+
+    /// The Kad version our hellos give (`GetAdvertisedKadVersion`).
+    pub fn set_kad_version(&mut self, version: u8) {
+        if let Some(m) = self.config.ours.misc2.as_mut() {
+            m.kad_version = version;
         }
     }
 
@@ -1591,6 +1630,14 @@ impl DownloadQueue {
         if self.refuses(*ep.addr.ip(), now) {
             return false;
         }
+        // "encryption settings do not match"
+        if self
+            .config
+            .obfuscation
+            .refuses_source(ep.crypt, ep.user_hash.is_some())
+        {
+            return false;
+        }
         let our_ip = Ipv4Addr::from(self.config.ours.id.to_le_bytes());
         if (*ep.addr.ip() == our_ip && ep.addr.port() == self.config.ours.port)
             || ep.user_hash == Some(self.config.ours.user_hash)
@@ -1845,9 +1892,12 @@ impl DownloadQueue {
             self.with_session(conn, now, &mut out, |s, view, now| s.tick(view, now));
         }
 
+        // `Process`: with an eighth of the write budget spent, every file
+        // with data buffered writes it.
         let flush_due = self
             .last_flush
-            .is_none_or(|t| now.saturating_duration_since(t) >= self.config.flush_every);
+            .is_none_or(|t| now.saturating_duration_since(t) >= self.config.flush_every)
+            || (self.buffered_bytes() > 0 && self.should_flush());
         if flush_due {
             self.last_flush = Some(now);
             let hashes: Vec<Md4Hash> = self.files.keys().copied().collect();
@@ -1933,16 +1983,15 @@ impl DownloadQueue {
                     tcp_port: ours.port,
                     user_hash: ours.user_hash,
                     // GetMyConnectOptions(true, false)
-                    connect_options: 0x03,
+                    connect_options: self.config.obfuscation.connect_options(),
                 };
                 let s = self.sources.get_mut(&id).unwrap();
                 s.last_asked = Some(now);
                 if ok {
                     let ep = s.endpoint;
-                    let obfuscate_for = ep.user_hash.filter(|_| {
-                        ep.crypt & crypt::SUPPORTED != 0
-                            && (self.config.request_obfuscation || ep.crypt & crypt::REQUESTED != 0)
-                    });
+                    let obfuscate_for = ep
+                        .user_hash
+                        .filter(|_| self.config.obfuscation.obfuscate_to(ep.crypt));
                     out.push(Action::SendUdp(UdpOut {
                         to: SocketAddrV4::new(*ep.addr.ip(), udp),
                         payload: req.to_datagram(0),
@@ -1990,10 +2039,9 @@ impl DownloadQueue {
             s.last_asked = Some(now);
             s.udp_pending = false;
             let ep = s.endpoint;
-            let obfuscate_for = ep.user_hash.filter(|_| {
-                ep.crypt & crypt::SUPPORTED != 0
-                    && (self.config.request_obfuscation || ep.crypt & crypt::REQUIRED != 0)
-            });
+            let obfuscate_for = ep
+                .user_hash
+                .filter(|_| self.config.obfuscation.obfuscate_to(ep.crypt));
             self.conns.insert(
                 conn,
                 Conn {
@@ -2236,6 +2284,11 @@ impl DownloadQueue {
         self.source_of(conn).is_some()
     }
 
+    /// The hello of the peer on `conn`, once it said it.
+    pub fn peer_hello(&self, conn: ConnId) -> Option<&Hello> {
+        self.conns.get(&conn)?.session.as_ref()?.peer()
+    }
+
     /// Hand an unmatched incoming connection over to someone else (the
     /// uploader): the queue forgets it.
     pub fn forget(&mut self, conn: ConnId) {
@@ -2277,7 +2330,7 @@ impl DownloadQueue {
         s.last_asked = Some(now);
         s.callback_unanswered = false;
         s.endpoint.user_hash.get_or_insert(hello.user_hash);
-        note_udp(s, &hello, self.config.request_obfuscation);
+        note_udp(s, &hello, &self.config.obfuscation);
         let e = self.files.get_mut(&s.file).unwrap();
         let view = SourceView {
             file: &mut e.file,
@@ -2316,6 +2369,7 @@ impl DownloadQueue {
         let Some(file) = self.sources.get(&source).map(|s| s.file) else {
             return;
         };
+        self.update_write_hold();
         let count = self.source_count(&file);
         let Some(c) = self.conns.get_mut(&conn) else {
             return;
@@ -2328,6 +2382,7 @@ impl DownloadQueue {
             return;
         };
         let wants = wants_sources(&self.config, e, s, count, now);
+        session.set_endgame(self.config.endgame && near_completion(&e.file));
         let mut view = SourceView {
             file: &mut e.file,
             last_part: &mut s.last_part,
@@ -2335,6 +2390,43 @@ impl DownloadQueue {
         };
         let output = f(session, &mut view, now);
         self.handle_output(conn, output, now, out);
+        // `WriteToBuffer`: with the budget an eighth spent, a file that
+        // buffered enough writes now rather than at its own limit.
+        let buffered = self.files.get(&file).map_or(0, |e| e.file.buffered_bytes());
+        if buffered >= EARLY_FLUSH_MIN && self.should_flush() {
+            if let Some(e) = self.files.get_mut(&file) {
+                let _ = e.file.flush();
+            }
+            self.file_events(file, now, out);
+        }
+    }
+
+    /// The data buffered by every download, not yet written.
+    pub fn buffered_bytes(&self) -> u64 {
+        self.files.values().map(|e| e.file.buffered_bytes()).sum()
+    }
+
+    /// `WriteBufferBudget::ShouldFlush`: an eighth of the budget spent.
+    fn should_flush(&self) -> bool {
+        self.buffered_bytes() >= self.config.write_buffer_limit / 8
+    }
+
+    /// `WriteBufferBudget::IsPressured`: block requests stop once the
+    /// budget is spent and go on once half of it is left.
+    fn update_write_hold(&mut self) {
+        let used = self.buffered_bytes();
+        let limit = self.config.write_buffer_limit;
+        let was = self.write_pressured;
+        if used >= limit {
+            self.write_pressured = true;
+        } else if used <= limit / 2 {
+            self.write_pressured = false;
+        }
+        if was != self.write_pressured || self.write_pressured {
+            for e in self.files.values_mut() {
+                e.file.set_write_held(self.write_pressured);
+            }
+        }
     }
 
     /// Act on what a session produced.
@@ -2356,6 +2448,7 @@ impl DownloadQueue {
         let mut told_name = None;
         let mut nothing_needed = false;
         let mut aich_answered = false;
+        let mut starved = None;
         let mut exchanged = Vec::new();
         for ev in output.events {
             let Some(s) = self.sources.get_mut(&sid) else {
@@ -2382,7 +2475,7 @@ impl DownloadQueue {
                         out.push(Action::Report(Report::PeerServer(server)));
                     }
                     s.meta_counted = true;
-                    note_udp(s, &h, self.config.request_obfuscation);
+                    note_udp(s, &h, &self.config.obfuscation);
                 }
                 Event::PeerParts(p) => {
                     if let Some(old) = s.parts.take() {
@@ -2412,6 +2505,7 @@ impl DownloadQueue {
                     s.state = SourceState::NoNeededParts;
                     nothing_needed = true;
                 }
+                Event::Starved { speed } => starved = Some(speed),
                 Event::DownloadStarted => {
                     s.state = SourceState::Connected;
                     out.push(Action::Report(Report::DownloadStarted { file, addr }));
@@ -2481,6 +2575,10 @@ impl DownloadQueue {
         if start_ident {
             self.start_ident(conn, addr, now, out);
         }
+        if let Some(speed) = starved {
+            self.endgame(conn, file, speed, now, out);
+            return;
+        }
         if nothing_needed {
             // Check what this source sent before hanging up: a corrupt part
             // can still ask it for AICH recovery data.
@@ -2499,6 +2597,41 @@ impl DownloadQueue {
                 self.close_conn(conn, now, out);
             }
         }
+    }
+
+    /// `SendBlockRequests` out of blocks near the end with `Endgame` on: a
+    /// source downloading the same file at less than half the speed of
+    /// this one's last block, with a block in a part this one has, cancels
+    /// and gives its blocks back (`GetSlowerDownloadingClient`,
+    /// `DROP_FACTOR`); this one then asks for what there is, or ends.
+    fn endgame(
+        &mut self,
+        conn: ConnId,
+        file: Md4Hash,
+        speed: u64,
+        now: Instant,
+        out: &mut Vec<Action>,
+    ) {
+        let parts = self
+            .source_of(conn)
+            .and_then(|sid| self.sources.get(&sid))
+            .and_then(|s| s.parts.clone());
+        let slower = parts.and_then(|parts| {
+            self.conns.iter().find_map(|(&c, x)| {
+                let session = x.session.as_ref()?;
+                let source = self.sources.get(&x.source?)?;
+                let slower = c != conn
+                    && source.file == file
+                    && session.state() == State::Downloading
+                    && session.has_useful_blocks_for(&parts)
+                    && session.speed().saturating_mul(ENDGAME_DROP_FACTOR) < speed;
+                slower.then_some(c)
+            })
+        });
+        if let Some(c) = slower {
+            self.with_session(c, now, out, |s, view, _| s.give_way(view));
+        }
+        self.with_session(conn, now, out, |s, view, _| s.endgame_done(view));
     }
 
     fn start_ident(
@@ -2690,12 +2823,22 @@ impl DownloadQueue {
 
 /// What a source's hello says of reaching it over UDP: its port and UDP
 /// version, and whether to obfuscate (`ShouldReceiveCryptUDPPackets`).
-fn note_udp(s: &mut Source, h: &Hello, request_obfuscation: bool) {
+/// `DROP_FACTOR`: a source is slower when twice its speed is still less.
+const ENDGAME_DROP_FACTOR: u64 = 2;
+
+/// Fewer than four parts' worth left of a file of more than four parts
+/// (`nearCompletion` in `SendBlockRequests`).
+fn near_completion(f: &PartFile) -> bool {
+    let part = ed2k_types::ed2k::PARTSIZE;
+    let left = f.size().saturating_sub(f.completed());
+    f.size().div_ceil(part) > 4 && left > 0 && left <= 4 * part
+}
+
+fn note_udp(s: &mut Source, h: &Hello, obfuscation: &crate::obfuscation::Obfuscation) {
     let udp_version = h.misc1.map_or(0, |m| m.udp_version);
     s.udp = (h.udp_port != 0 && udp_version != 0).then_some((h.udp_port, udp_version));
     let theirs = h.misc2.unwrap_or_default();
-    s.crypt_udp = theirs.supports_crypt
-        && (theirs.requires_crypt || theirs.requests_crypt || request_obfuscation);
+    s.crypt_udp = obfuscation.obfuscate_to_peer(theirs.supports_crypt, theirs.requests_crypt);
 }
 
 /// Whether to ask a source for more sources (the file's half of
@@ -2732,7 +2875,7 @@ fn seeds_path(met: &std::path::Path) -> std::path::PathBuf {
     p.into()
 }
 
-fn unix_secs() -> u32 {
+pub(crate) fn unix_secs() -> u32 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as u32)

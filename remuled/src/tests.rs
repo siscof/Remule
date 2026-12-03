@@ -99,6 +99,41 @@ fn servers_go_high_priority_first() {
     );
 }
 
+/// `UDPEnable` off: no client UDP port, and Kad is not started, with
+/// aMule's words; on (the default), the port is used.
+#[test]
+fn udp_enable_off_leaves_no_udp_port_and_no_kad() {
+    let d = TempDir::new("udp-off");
+    let dir = &d.0;
+    std::fs::write(dir.join("nodes.dat"), [0u8; 4]).unwrap();
+    std::fs::write(
+        dir.join("amule.conf"),
+        "[eMule]\nUDPPort=4998\nUDPEnable=0\nConnectToKad=1\n",
+    )
+    .unwrap();
+    let l = config::load(dir).unwrap();
+    assert_eq!(l.client.udp_port, 0);
+    assert!(l.client.udp_disabled);
+    assert!(l.client.kad.is_none());
+    assert!(
+        l.notes
+            .iter()
+            .any(|n| n.contains("Kad network cannot be used if UDP port is disabled")),
+        "{:?}",
+        l.notes
+    );
+    assert!(l.info.iter().any(|i| i.contains("disabled on preferences")));
+    // The key aMule never writes changes nothing.
+    std::fs::write(
+        dir.join("amule.conf"),
+        "[eMule]\nUDPPort=4998\nUDPDisable=1\n",
+    )
+    .unwrap();
+    let l = config::load(dir).unwrap();
+    assert_eq!(l.client.udp_port, 4998);
+    assert!(l.client.kad.is_some());
+}
+
 #[test]
 fn an_amule_directory_loads() {
     let d = TempDir::new("load");
@@ -108,11 +143,14 @@ fn an_amule_directory_loads() {
     std::fs::create_dir_all(shared.join("c")).unwrap();
     std::fs::write(
         dir.join("amule.conf"),
-        "[eMule]\nNick=tester\nPort=4999\nUDPPort=4998\nMaxUpload=40\nMaxDownload=0\n\
+        "[eMule]\nNick=tester\nPort=4999\nAddress=127.0.0.1\nNetworkInterface=lo\nVerboseDebug=1\nUDPPort=4998\nMaxUpload=40\nMaxDownload=0\n\
          MaxConnections=77\nTempDir=tmp\nFilterLanIPs=0\nConnectToKad=1\nConnectToED2K=1\n\
          SlotAllocation=0\nQueueSizePref=7\nMaxSourcesPerFile=80\nShareHiddenFiles=1\n\
-         ServerKeepAliveTimeout=3\nKadSourceReaskMinutes=40\nKadStrictAichPublishers=1\n\
-         [ExternalConnect]\nUseSrcSeeds=1\n",
+         ServerKeepAliveTimeout=3\nKadSourceReaskMinutes=40\nKadStrictAichPublishers=1\nKadProtocol10=0\n\
+         FilterMessages=0\nFilterAllMessages=1\nFilterWordMessages=1\nMessageFilter=spam, ads\n\
+         MessagesFromFriendsOnly=1\nMessageFromValidSourcesOnly=0\nShowMessagesInLog=0\nAdvancedSpamFilter=0\nMessageUseCaptchas=0\n\
+         [ExternalConnect]\nUseSrcSeeds=1\n[Obfuscation]\nIsClientCryptLayerSupported=0\nIsCryptLayerRequested=1\n\
+         IsClientCryptLayerRequired=1\n",
     )
     .unwrap();
     std::fs::write(
@@ -148,7 +186,22 @@ fn an_amule_directory_loads() {
     assert_eq!(c.max_sources_per_file, 80);
     assert!(c.share_hidden);
     assert!(c.kad_strict_aich);
+    assert!(!c.kad_protocol10);
     assert!(c.src_seeds);
+    assert_eq!(c.egress.address, Some(std::net::Ipv4Addr::LOCALHOST));
+    assert_eq!(c.egress.interface.as_deref(), Some("lo"));
+    assert!(c.verbose);
+    assert!(!c.chat.filter && c.chat.filter_all);
+    assert!(c.chat.filter_words);
+    assert_eq!(c.chat.words, "spam, ads");
+    assert!(c.chat.friends_only);
+    assert!(!c.chat.valid_sources_only);
+    assert!(!c.chat.show_in_log);
+    assert!(!c.chat.advanced_spam);
+    assert!(!c.chat.captchas);
+    assert!(!c.obfuscation.supported());
+    assert!(!c.obfuscation.requested(), "not without support");
+    assert!(c.obfuscation.required && !c.obfuscation.required());
     assert_eq!(c.server_keepalive, Duration::from_secs(180), "in minutes");
     assert_eq!(c.kad_reask, Duration::from_secs(40 * 60));
     assert_eq!(
@@ -196,7 +249,22 @@ fn an_amule_directory_loads() {
     assert_eq!(l.client.max_sources_per_file, 300);
     assert!(!l.client.share_hidden);
     assert!(!l.client.kad_strict_aich, "off by default");
+    assert!(l.client.kad_protocol10, "on by default");
     assert!(!l.client.src_seeds, "off by default");
+    assert!(l.client.endgame, "on by default");
+    assert_eq!(l.client.see_shares, 2, "nobody by default");
+    assert!(!l.client.verbose, "off by default");
+    assert_eq!(l.client.chat, remule_core::chat::ChatPrefs::default());
+    assert_eq!(
+        l.client.egress,
+        remule_net::Egress::default(),
+        "every address"
+    );
+    assert!(l.client.sparse, "on by default");
+    assert_eq!(
+        l.client.obfuscation,
+        remule_core::obfuscation::Obfuscation::default()
+    );
     assert!(l.client.server_keepalive.is_zero());
     assert!(config::load(&e.0.join("missing")).is_err());
 }
@@ -294,6 +362,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         new_files_paused: false,
         new_auto_down: true,
         alloc_full: false,
+        sparse: true,
         min_free_space: 0,
         online_sig: false,
         online_sig_dir: PathBuf::new(),
@@ -302,6 +371,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         kad: None,
         tcp_port: free_port(),
         udp_port: 0,
+        udp_disabled: false,
         nick: "getter".into(),
         max_connections: 10,
         max_download: 0,
@@ -316,7 +386,15 @@ async fn the_daemon_shares_from_an_amule_directory() {
         ipfilter_auto_update: None,
         share_exclude: Default::default(),
         kad_strict_aich: false,
+        kad_protocol10: true,
         src_seeds: false,
+        endgame: true,
+        see_shares: 2,
+        chat: Default::default(),
+        verbose: false,
+        test_ips: Default::default(),
+        egress: Default::default(),
+        obfuscation: Default::default(),
         safe_connect: false,
         smart_id: Default::default(),
         server_keepalive: Duration::ZERO,

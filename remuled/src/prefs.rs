@@ -1260,6 +1260,8 @@ pub struct Switches {
     pub share_hidden: bool,
     /// `/eMule/KadStrictAichPublishers`
     pub kad_strict_aich: bool,
+    /// `/eMule/KadProtocol10`
+    pub kad_protocol10: bool,
     /// `/eMule/SmartIdCheck`
     pub smart_id_check: bool,
     /// `/eMule/SafeServerConnect`
@@ -1272,6 +1274,12 @@ pub struct Switches {
     pub new_auto_down: bool,
     /// `/eMule/AllocateFullFile`
     pub alloc_full: bool,
+    /// `/eMule/CreateSparseFiles` (EC carries its opposite).
+    pub sparse: bool,
+    /// `/eMule/VerboseDebug`
+    pub verbose: bool,
+    /// `/Obfuscation/IsClientCryptLayerSupported` and the rest.
+    pub obfuscation: remule_core::obfuscation::Obfuscation,
     /// `/eMule/OnlineSignature`, and `OnlineSignatureUpdate` (seconds).
     pub online_sig: bool,
     pub online_sig_every: std::time::Duration,
@@ -1613,6 +1621,7 @@ impl PrefStore {
             }),
             share_hidden: self.int(EC_TAG_DIRECTORIES_SHARE_HIDDEN) != 0,
             kad_strict_aich: self.int(EC_TAG_KADEMLIA_STRICT_AICH_PUBLISHERS) != 0,
+            kad_protocol10: self.int(EC_TAG_KADEMLIA_PROTOCOL10) != 0,
             smart_id_check: self.int(EC_TAG_SERVERS_SMART_ID_CHECK) != 0,
             safe_connect: self.int(EC_TAG_SERVERS_SAFE_SERVER_CONNECT) != 0,
             share_exclude: remule_core::share_exclude::ShareExclude::new(
@@ -1622,6 +1631,13 @@ impl PrefStore {
             new_auto_up: self.int(EC_TAG_FILES_NEW_AUTO_UL_PRIO) != 0,
             new_auto_down: self.int(EC_TAG_FILES_NEW_AUTO_DL_PRIO) != 0,
             alloc_full: self.int(EC_TAG_FILES_ALLOC_FULL_SIZE) != 0,
+            sparse: self.int(EC_TAG_FILES_CREATE_NORMAL) == 0,
+            verbose: self.int(EC_TAG_CORETW_VERBOSE) != 0,
+            obfuscation: remule_core::obfuscation::Obfuscation {
+                supported: self.int(EC_TAG_SECURITY_OBFUSCATION_SUPPORTED) != 0,
+                requested: self.int(EC_TAG_SECURITY_OBFUSCATION_REQUESTED) != 0,
+                required: self.int(EC_TAG_SECURITY_OBFUSCATION_REQUIRED) != 0,
+            },
             online_sig: self.int(EC_TAG_ONLINESIG_ENABLED) != 0,
             online_sig_every: std::time::Duration::from_secs(self.int(EC_TAG_ONLINESIG_UPDATE)),
             min_free_space: crate::config::min_free_space(
@@ -1653,14 +1669,37 @@ impl PrefStore {
             paranoid: self.int(EC_TAG_IPFILTER_PARANOID) != 0,
             preview_prio: self.int(EC_TAG_FILES_PREVIEW_PRIO) != 0,
             file_buffer: self.int(EC_TAG_CORETW_FILEBUFFER),
+            // `SetWriteBufferLimitMiB`: 1 to 1024 MiB.
+            write_buffer_limit: self
+                .int(EC_TAG_CORETW_WRITE_BUFFER_LIMIT_MIB)
+                .clamp(1, 1024)
+                << 20,
             aich_trust_every_hash: self.int(EC_TAG_FILES_AICH_TRUST) != 0,
             src_seeds: self.int(EC_TAG_FILES_SAVE_SOURCES) != 0,
+            endgame: self.int(EC_TAG_FILES_ENDGAME) != 0,
+            see_shares: self.int(EC_TAG_SECURITY_CAN_SEE_SHARES).min(2) as u8,
             filter_lan: self.int(EC_TAG_IPFILTER_FILTER_LAN) != 0,
+            chat: self.chat(),
             reask: std::time::Duration::from_secs(
                 60 * (self.int(EC_TAG_CORETW_SOURCE_REASK_MS) / 60000).clamp(15, 60),
             ),
             // `SetQueueSize`: hundreds, kept in a byte.
             queue_size: usize::from((self.int(EC_TAG_CORETW_UL_QUEUE) / 100) as u8) * 100,
+        }
+    }
+
+    /// The message filter.
+    pub fn chat(&self) -> remule_core::chat::ChatPrefs {
+        remule_core::chat::ChatPrefs {
+            filter: self.int(EC_TAG_MSGFILTER_ENABLED) != 0,
+            filter_all: self.int(EC_TAG_MSGFILTER_ALL) != 0,
+            filter_words: self.int(EC_TAG_MSGFILTER_BY_KEYWORD) != 0,
+            words: self.text(EC_TAG_MSGFILTER_KEYWORDS),
+            friends_only: self.int(EC_TAG_MSGFILTER_FRIENDS) != 0,
+            valid_sources_only: self.int(EC_TAG_MSGFILTER_SECURE) != 0,
+            show_in_log: self.int(EC_TAG_MSGFILTER_SHOW_IN_LOG) != 0,
+            advanced_spam: self.int(EC_TAG_MSGFILTER_ADVANCED) != 0,
+            captchas: self.int(EC_TAG_MSGFILTER_CAPTCHA) != 0,
         }
     }
 
@@ -1805,6 +1844,8 @@ impl PrefStore {
                     }
                     // `SetKadMaxSourceSearches`: 5 to 50.
                     (EC_TAG_CORETW_KAD_MAX_SEARCHES, Val::I(n)) => Val::I(n.clamp(5, 50)),
+                    // `SetWriteBufferLimitMiB`
+                    (EC_TAG_CORETW_WRITE_BUFFER_LIMIT_MIB, Val::I(n)) => Val::I(n.clamp(1, 1024)),
                     (EC_TAG_CORETW_KAD_REASK_MS, Val::I(ms)) => {
                         Val::I((ms / 60000).clamp(30, 60) * 60000)
                     }

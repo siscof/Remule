@@ -134,6 +134,21 @@ pub struct Uploader {
     verifying: Arc<std::sync::atomic::AtomicBool>,
     schedules: HashMap<Md4Hash, crate::verify::VerifySchedule>,
     started: Instant,
+    /// `SeeShare`: who may see our shared files.
+    see_shares: u8,
+}
+
+/// `vsfaEverybody`
+pub const SEE_SHARES_EVERYBODY: u8 = 0;
+/// `vsfaNobody`, aMule's default.
+pub const SEE_SHARES_NOBODY: u8 = 2;
+
+/// Our hello's `uNoViewSharedFiles` bit (`CT_EMULE_MISCOPTIONS1`): set
+/// when nobody may see our shares.
+pub fn see_shares_hello(ours: &mut Hello, who: u8) {
+    if let Some(m) = ours.misc1.as_mut() {
+        m.no_view_shared_files = who == SEE_SHARES_NOBODY;
+    }
 }
 
 impl std::fmt::Debug for Uploader {
@@ -174,6 +189,7 @@ impl Uploader {
             verifying: Arc::default(),
             schedules: HashMap::new(),
             started: Instant::now(),
+            see_shares: SEE_SHARES_NOBODY,
         }
     }
 
@@ -283,14 +299,90 @@ impl Uploader {
         self.ours.buddy = buddy;
     }
 
-    /// Our Kad UDP port in our hellos (0: Kad not connected).
+    /// Our hellos' obfuscation bits, from now on.
+    pub fn set_obfuscation(&mut self, o: crate::obfuscation::Obfuscation) {
+        o.apply(&mut self.ours);
+    }
+
+    /// The Kad version our hellos give (`GetAdvertisedKadVersion`).
+    pub fn set_kad_version(&mut self, version: u8) {
+        if let Some(m) = self.ours.misc2.as_mut() {
+            m.kad_version = version;
+        }
+    }
+
     /// Our nick, in the hellos from now on.
     pub fn set_nick(&mut self, nick: &str) {
         self.ours.name = Some(nick.to_string());
     }
 
+    /// Our Kad UDP port in our hellos (0: Kad not connected).
     pub fn set_kad_port(&mut self, port: u16) {
         self.ours.kad_port = port;
+    }
+
+    /// `SeeShare`: who may see our shared files ([`SEE_SHARES_EVERYBODY`],
+    /// friends, [`SEE_SHARES_NOBODY`]), and our hellos' "no view shared
+    /// files" bit from now on.
+    pub fn set_see_shares(&mut self, who: u8) {
+        self.see_shares = who;
+        see_shares_hello(&mut self.ours, who);
+    }
+
+    /// `OP_ASKSHAREDFILES`, `OP_ASKSHAREDDIRS`, `OP_ASKSHAREDFILESDIR`
+    /// (`CClientTCPSocket::ProcessPacket`): a banned peer gets nothing; one
+    /// that may see our shares gets the list of every shared file; any
+    /// other `OP_ASKSHAREDDENIEDANS` (remule has no friends list, so
+    /// "friends" lets no one in). `None` for anything else.
+    fn browse_answer(&self, conn: ConnId, packet: &Packet) -> Option<Option<Packet>> {
+        use ed2k_types::ed2k::client_tcp::Standard;
+        if packet.protocol != ed2k_types::Protocol::Edonkey as u8 {
+            return None;
+        }
+        let op = Standard::try_from(packet.opcode).ok()?;
+        if !matches!(
+            op,
+            Standard::AskSharedFiles | Standard::AskSharedDirs | Standard::AskSharedFilesDir
+        ) {
+            return None;
+        }
+        let p = self.peers.get(&conn)?;
+        if let IpAddr::V4(v4) = p.ip {
+            if self.bans.is_banned(v4, Instant::now()) {
+                return Some(None);
+            }
+        }
+        if self.see_shares != SEE_SHARES_EVERYBODY {
+            return Some(Some(packets::ask_shared_denied()));
+        }
+        if op != Standard::AskSharedFiles {
+            // The folder views are not ported: no answer, as before.
+            return Some(None);
+        }
+        let hello = p.session.peer()?;
+        let files: Vec<packets::BrowsedFile> = {
+            let s = self.shares.lock().unwrap_or_else(|e| e.into_inner());
+            s.files()
+                .into_iter()
+                .map(|(f, _)| packets::BrowsedFile {
+                    hash: f.hash,
+                    name: f.name.clone(),
+                    size: f.size,
+                    file_type: ed2k_types::tags::FileType::of_name(&f.name),
+                })
+                .collect()
+        };
+        // Our address only with a HighID (`IsConnected() && !IsFirewalled()`).
+        let ours = (self.ours.id >= 0x0100_0000).then_some((self.ours.id, self.ours.port));
+        let misc2 = hello.misc2.unwrap_or_default();
+        Some(Some(packets::ask_shared_files_answer(
+            &files,
+            ours,
+            misc2.large_files,
+            hello.misc1.is_some_and(|m| m.unicode),
+            // `new_ed2k`: every client speaking the eMule protocol now.
+            hello.misc1.is_some(),
+        )))
     }
 
     /// Bytes uploaded since start.
@@ -301,6 +393,11 @@ impl Uploader {
     /// Whether `conn` is one of ours.
     pub fn owns(&self, conn: ConnId) -> bool {
         self.peers.contains_key(&conn)
+    }
+
+    /// The hello of the peer on `conn`, once it said it.
+    pub fn peer_hello(&self, conn: ConnId) -> Option<&Hello> {
+        self.peers.get(&conn)?.session.peer()
     }
 
     /// A peer connected to us and said hello, and it is not a source of
@@ -464,8 +561,9 @@ impl Uploader {
     fn obfuscate_for(&self, hello: &Hello) -> bool {
         let theirs = hello.misc2.unwrap_or_default();
         let ours = self.ours.misc2.unwrap_or_default();
-        theirs.supports_crypt
-            && (theirs.requires_crypt || theirs.requests_crypt || ours.requests_crypt)
+        ours.supports_crypt
+            && theirs.supports_crypt
+            && (theirs.requests_crypt || ours.requests_crypt)
     }
 
     /// A callback connection of ours is up: say hello.
@@ -739,7 +837,14 @@ impl Uploader {
                         p.up_complete_sources = n;
                     }
                 }
-                Event::SourcesRequested { .. } | Event::Unhandled(_) => {}
+                Event::Unhandled(packet) => {
+                    if let ed2k_peer::PeerPacket::Other(pk) = *packet {
+                        if let Some(answer) = self.browse_answer(conn, &pk) {
+                            send.extend(answer);
+                        }
+                    }
+                }
+                Event::SourcesRequested { .. } => {}
             }
         }
         if !send.is_empty() {

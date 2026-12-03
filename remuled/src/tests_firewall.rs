@@ -263,6 +263,7 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         new_files_paused: false,
         new_auto_down: true,
         alloc_full: false,
+        sparse: true,
         min_free_space: 0,
         online_sig: false,
         online_sig_dir: PathBuf::new(),
@@ -276,6 +277,7 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         }),
         tcp_port,
         udp_port,
+        udp_disabled: false,
         nick: "daemon".into(),
         max_connections: 50,
         max_download: 0,
@@ -290,7 +292,15 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         ipfilter_auto_update: None,
         share_exclude: Default::default(),
         kad_strict_aich: false,
+        kad_protocol10: true,
         src_seeds: false,
+        endgame: true,
+        see_shares: 2,
+        chat: Default::default(),
+        verbose: false,
+        test_ips: Default::default(),
+        egress: Default::default(),
+        obfuscation: Default::default(),
         safe_connect: false,
         smart_id: Default::default(),
         server_keepalive: Duration::ZERO,
@@ -386,7 +396,8 @@ async fn the_daemon_runs_the_kad_firewall_check() {
     // being connected, its Kad port (`CT_EMULE_UDPPORTS`).
     assert_eq!(
         h.misc2.map(|m| m.kad_version),
-        Some(ed2k_kad::node::VERSION)
+        Some(ed2k_types::kad::version::PROTOCOL10),
+        "KadProtocol10 on"
     );
     assert_eq!((h.kad_port, h.udp_port), (udp_port, udp_port));
     // Kad version 9 in its hello answer: the ack comes over TCP.

@@ -48,6 +48,16 @@ use ed2k_types::tags::kad as tag;
 
 /// `KADEMLIA_VERSION_DEFAULT` (0.49b).
 pub const VERSION: u8 = ed2k_types::kad::version::DEFAULT;
+
+/// `GetAdvertisedKadVersion`: the Kad version we say we speak, with
+/// `KadProtocol10` on (aMule's default) or off.
+pub fn advertised_version(protocol10: bool) -> u8 {
+    if protocol10 {
+        ed2k_types::kad::version::PROTOCOL10
+    } else {
+        VERSION
+    }
+}
 /// Tracked requests are answerable this long (`PacketTracking`).
 pub const TRACK_TIME: u64 = 180;
 /// `KADEMLIADISCONNECTDELAY`: no packet for this long and we are offline.
@@ -344,7 +354,7 @@ impl ReceiverKeyHandler {
 /// The node.
 #[derive(Debug)]
 pub struct Kad {
-    cfg: Config,
+    pub(crate) cfg: Config,
     pub routing: RoutingTable,
     searches: BTreeMap<u32, Search>,
     by_target: HashMap<UInt128, u32>,
@@ -380,6 +390,16 @@ pub struct Kad {
     /// sends when the routing table knows it at a Kad version before
     /// 0x09, which cannot have meant it.
     pub strict_aich_publishers: bool,
+    /// `KadProtocol10`: see [`Kad::set_protocol10`].
+    protocol10: bool,
+    /// Our connect options (`GetMyConnectOptions(true, false)`): bit 0
+    /// obfuscation supported, 1 requested, 2 required.
+    pub connect_options: u8,
+    /// Shared with the TCP listener: the nodes asked to check our port,
+    /// with when their request lapses (Unix seconds), so that they may
+    /// connect plain when obfuscation is required.
+    pub test_ips:
+        Option<std::sync::Arc<std::sync::Mutex<std::collections::HashMap<Ipv4Addr, u64>>>>,
     wire: Vec<Wire>,
     /// Legacy challenges out (`CPacketTracking::listChallengeRequests`):
     /// IP, when, the contact, the challenge.
@@ -440,6 +460,9 @@ impl Kad {
             shown_firewalled: true,
             trace_wire: false,
             strict_aich_publishers: false,
+            protocol10: true,
+            connect_options: 0x03,
+            test_ips: None,
             wire: Vec::new(),
             challenges: Vec::new(),
             serving_buddy: false,
@@ -775,8 +798,7 @@ impl Kad {
             KadPacket::Firewalled2Req {
                 tcp_port: self.cfg.tcp_port,
                 user_hash: UInt128::from_be_bytes(self.cfg.user_hash.0),
-                // GetMyConnectOptions(true, false): crypt supported and requested.
-                connect_options: 0x03,
+                connect_options: self.connect_options,
             }
         } else {
             KadPacket::FirewalledReq {
@@ -786,6 +808,11 @@ impl Kad {
         let d = self.packet(&p, to, version, None, key, now);
         out.send.push(d);
         self.fw_requests.add(ip_of(&to), now);
+        if let Some(ips) = &self.test_ips {
+            let mut ips = ips.lock().unwrap_or_else(|e| e.into_inner());
+            let until = ips.entry(*to.ip()).or_insert(0);
+            *until = (*until).max(now + crate::firewall::REQUEST_LIFETIME);
+        }
     }
 
     /// Our verify key for `ip` (`GetUDPVerifyKey`).
@@ -977,6 +1004,11 @@ impl Kad {
     }
 
     /// `SendMyDetails`
+    #[cfg(test)]
+    pub(crate) fn my_details_for_test(&self, now: u64) -> Hello {
+        self.my_details(8, false, now)
+    }
+
     fn my_details(&self, target_version: u8, request_ack: bool, now: u64) -> Hello {
         let mut misc = 0;
         let tcp_firewalled = self.is_firewalled(now);
@@ -988,7 +1020,7 @@ impl Kad {
         Hello {
             id: self.cfg.kad_id,
             tcp_port: self.cfg.tcp_port,
-            version: VERSION,
+            version: advertised_version(self.protocol10),
             udp_port: None,
             misc_options: misc,
         }
@@ -1466,7 +1498,7 @@ impl Kad {
                 let res = KadPacket::BootstrapRes {
                     id: self.cfg.kad_id,
                     tcp_port: self.cfg.tcp_port,
-                    version: VERSION,
+                    version: advertised_version(self.protocol10),
                     contacts,
                 };
                 let d = self.packet(&res, from, 0, None, sender_key, now);
@@ -2087,6 +2119,20 @@ impl Kad {
             && ((self.cfg.kad_id ^ target).chunk(0) <= SEARCH_TOLERANCE || is_lan_ip(ip))
     }
 
+    /// `KadProtocol10` (on by default): we advertise Kad version 0x0a, keep
+    /// the AICH hash keyword publishers send and answer keyword searches
+    /// with the hashes kept, and `key_index.dat` is version 4. Off, version
+    /// 0x08 as upstream aMule: the hash is kept as any other tag, none is
+    /// given in answers, and the index is written as version 3.
+    pub fn set_protocol10(&mut self, on: bool) {
+        self.protocol10 = on;
+        self.index.legacy = !on;
+    }
+
+    pub fn protocol10(&self) -> bool {
+        self.protocol10
+    }
+
     /// Whether the AICH hash a keyword publisher at `ip`:`port` sends is
     /// taken: always, unless `KadStrictAichPublishers` is on and the
     /// routing table knows the publisher at a version that predates AICH
@@ -2135,7 +2181,7 @@ impl Kad {
                     if e.entry.size == 0 {
                         e.entry.size = size_of(&t);
                     }
-                } else if t.name.is(tag::KADAICHHASHPUB) {
+                } else if self.protocol10 && t.name.is(tag::KADAICHHASHPUB) {
                     if let TagValue::Bsob(b) = &t.value {
                         if let Ok(h) = <[u8; crate::aich::HASH_SIZE]>::try_from(&b[..]) {
                             if e.aich_count() == 0 && self.takes_aich_from(ip, port) {

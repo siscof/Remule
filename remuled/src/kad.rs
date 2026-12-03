@@ -89,6 +89,14 @@ pub struct KadStart {
     pub trace_wire: bool,
     /// `KadStrictAichPublishers`: see `Kad::strict_aich_publishers`.
     pub strict_aich_publishers: bool,
+    /// `KadProtocol10`: see `Kad::set_protocol10`.
+    pub protocol10: bool,
+    /// Our connect options (`GetMyConnectOptions`).
+    pub connect_options: u8,
+    /// See `Kad::test_ips`.
+    pub test_ips: remule_core::obfuscation::TestIps,
+    /// Where its UDP port binds (`/eMule/Address`).
+    pub egress: remule_net::Egress,
     /// The IP filter: contacts it blocks stay out of the routing table
     /// (`CRoutingZone::Add`) and lookups. Reloads are seen through the `Arc`.
     pub ip_filter: Option<std::sync::Arc<remule_core::ip_filter::AddressFilter>>,
@@ -97,7 +105,9 @@ pub struct KadStart {
 /// Load the state, bind the UDP port and start the node.
 pub async fn start(a: &KadStart) -> Result<KadNode, String> {
     let (kad, prefs) = load(a)?;
-    let socket = tokio::net::UdpSocket::bind(("0.0.0.0", a.udp_port))
+    let socket = a
+        .egress
+        .udp(a.udp_port)
         .await
         .map_err(|e| format!("UDP port {}: {e}", a.udp_port))?;
     finish(a, prefs, driver::spawn(kad, socket)).await
@@ -162,6 +172,9 @@ fn load(a: &KadStart) -> Result<(Kad, KadPrefs), String> {
     }
     kad.trace_wire = a.trace_wire;
     kad.strict_aich_publishers = a.strict_aich_publishers;
+    kad.set_protocol10(a.protocol10);
+    kad.connect_options = a.connect_options;
+    kad.test_ips = Some(a.test_ips.clone());
     for (i, name) in INDEX_FILES.iter().enumerate() {
         let Ok(b) = std::fs::read(a.dir.join(name)) else {
             continue;

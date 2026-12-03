@@ -48,6 +48,10 @@ struct Seeder {
     no_file: bool,
     /// Flip a byte at these offsets, once each.
     corrupt: Arc<Mutex<HashSet<u64>>>,
+    /// Never send the blocks asked for.
+    stall: bool,
+    /// Send the blocks of only this many requests, then stall.
+    requests_left: Option<Arc<Mutex<usize>>>,
 }
 
 impl Seeder {
@@ -76,6 +80,8 @@ impl Seeder {
             queue_first: false,
             no_file: false,
             corrupt: Arc::default(),
+            stall: false,
+            requests_left: None,
         }
     }
 
@@ -141,6 +147,17 @@ impl Seeder {
                 } else {
                     vec![packets::accept_upload_req()]
                 }
+            }
+            PeerPacket::RequestParts { .. } if self.stall => Vec::new(),
+            PeerPacket::RequestParts { .. }
+                if self.requests_left.as_ref().is_some_and(|n| {
+                    let mut n = n.lock().unwrap();
+                    let stop = *n == 0;
+                    *n = n.saturating_sub(1);
+                    stop
+                }) =>
+            {
+                Vec::new()
             }
             PeerPacket::RequestParts { hash, ranges } => ranges
                 .into_iter()
@@ -2244,4 +2261,211 @@ fn only_rare_downloads_are_seeded() {
     assert_eq!(back.len(), 10);
     // None connected: the newest first.
     assert_eq!(back[0].id, u32::from_le_bytes([10, 15, 0, 2]));
+}
+
+/// Five parts, so that the last four are the endgame.
+const ENDGAME_SIZE: u64 = 4 * PARTSIZE + 12_345;
+
+/// A seeder that never sends what it was asked for, then a fast one: with
+/// `Endgame`, the fast one takes the stalled blocks at the end and the
+/// file completes; without, it stops and the file waits on the slow one.
+fn endgame_run(on: bool) -> (TempDir, World, Md4Hash, SocketAddrV4) {
+    let dir = TempDir::new(if on { "q-endgame" } else { "q-no-endgame" });
+    let d = Arc::new(data(ENDGAME_SIZE, 23));
+    let h = Arc::new(hashes(&d));
+    let mut c = config(&dir);
+    c.endgame = on;
+    let mut q = DownloadQueue::new(c);
+    let pf = PartFile::create(&dir.temp(), "test file.bin", h.ed2k, ENDGAME_SIZE).unwrap();
+    assert!(q.add_file(pf));
+    let mut w = World::new(q);
+    let mut slow = seeder_at(1, &d, &h, PartStatus::Complete);
+    slow.stall = true;
+    let slow_ep = slow.endpoint();
+    w.add_seeder(slow);
+    w.add_source(h.ed2k, slow_ep);
+    let fast = seeder_at(2, &d, &h, PartStatus::Complete);
+    let fast_ep = fast.endpoint();
+    w.add_seeder(fast);
+    // The slow one's speed, worked out at a tick: nothing.
+    w.tick();
+    w.add_source(h.ed2k, fast_ep);
+    (dir, w, h.ed2k, slow_ep.addr)
+}
+
+#[test]
+fn the_endgame_takes_a_slow_sources_blocks() {
+    let (_dir, mut w, file, slow) = endgame_run(true);
+    w.tick_until(5, World::completed);
+    assert_eq!(w.q.stats().received, ENDGAME_SIZE);
+    let slow_state = w.q.sources_of(&file).into_iter().find(|s| s.0 == slow);
+    assert!(
+        slow_state.is_none_or(|s| s.2 == SourceState::NoNeededParts),
+        "{slow_state:?}"
+    );
+}
+
+#[test]
+fn without_the_endgame_a_slow_source_keeps_its_blocks() {
+    let (_dir, mut w, _, _) = endgame_run(false);
+    for _ in 0..30 {
+        w.tick();
+    }
+    assert!(!w.completed());
+    assert!(w.q.stats().received < ENDGAME_SIZE);
+}
+
+/// `IsClientCryptLayerSupported` off: a source that requires obfuscation
+/// is not taken, the others are connected to plain, and our hello says
+/// none of it.
+#[test]
+fn without_obfuscation_support_sources_that_require_it_are_refused() {
+    let (dir, d, h, _) = setup("q-no-crypt");
+    let mut q = DownloadQueue::new(config(&dir));
+    q.set_obfuscation(c_obf(false));
+    let pf = PartFile::create(&dir.temp(), "test file.bin", h.ed2k, SIZE).unwrap();
+    assert!(q.add_file(pf));
+    let misc2 = q.config().ours.misc2.unwrap();
+    assert!(!misc2.supports_crypt && !misc2.requests_crypt && !misc2.requires_crypt);
+    let s = seeder_at(1, &d, &h, PartStatus::Complete);
+    let mut needs = s.endpoint();
+    needs.crypt = crypt::SUPPORTED | crypt::REQUESTED | crypt::REQUIRED;
+    let now = Instant::now();
+    assert!(q.add_source(h.ed2k, needs, Origin::Manual, now).is_empty());
+    assert_eq!(q.source_count(&h.ed2k), 0);
+    let mut asks = s.endpoint();
+    asks.crypt = crypt::SUPPORTED | crypt::REQUESTED;
+    let mut out = q.add_source(h.ed2k, asks, Origin::Manual, now);
+    out.extend(q.tick(now));
+    assert!(
+        out.iter().any(|a| matches!(
+            a,
+            Action::Connect {
+                obfuscate_for: None,
+                ..
+            }
+        )),
+        "{out:?}"
+    );
+    // Supported again: obfuscated, as the source asks.
+    q.set_obfuscation(c_obf(true));
+    assert!(q.config().ours.misc2.unwrap().supports_crypt);
+}
+
+fn c_obf(supported: bool) -> crate::obfuscation::Obfuscation {
+    crate::obfuscation::Obfuscation {
+        supported,
+        ..Default::default()
+    }
+}
+
+/// `IsCryptLayerRequested` off: only a source that asks for obfuscation
+/// gets it, and our hello no longer asks.
+#[test]
+fn without_requesting_obfuscation_only_sources_that_ask_get_it() {
+    let (_dir, d, h, mut q) = setup("q-no-crypt-request");
+    q.set_obfuscation(crate::obfuscation::Obfuscation {
+        requested: false,
+        ..Default::default()
+    });
+    let misc2 = q.config().ours.misc2.unwrap();
+    assert!(misc2.supports_crypt && !misc2.requests_crypt);
+    let now = Instant::now();
+    let mut connects = |last: u8, theirs: u8| {
+        let mut ep = seeder_at(last, &d, &h, PartStatus::Complete).endpoint();
+        ep.crypt = theirs;
+        let mut out = q.add_source(h.ed2k, ep, Origin::Manual, now);
+        out.extend(q.tick(now));
+        out.into_iter()
+            .find_map(|a| match a {
+                Action::Connect {
+                    addr,
+                    obfuscate_for,
+                    ..
+                } if addr == SocketAddr::V4(ep.addr) => Some(obfuscate_for.is_some()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(!connects(1, crypt::SUPPORTED), "plain: neither asks");
+    assert!(connects(2, crypt::SUPPORTED | crypt::REQUESTED), "it asks");
+}
+
+/// `IsClientCryptLayerRequired`: a source that cannot obfuscate, or whose
+/// user hash is not known, is not taken; our hello requires it.
+#[test]
+fn with_obfuscation_required_plain_sources_are_refused() {
+    let (_dir, d, h, mut q) = setup("q-crypt-required");
+    q.set_obfuscation(crate::obfuscation::Obfuscation {
+        required: true,
+        ..Default::default()
+    });
+    assert!(q.config().ours.misc2.unwrap().requires_crypt);
+    let now = Instant::now();
+    let mut ep = seeder_at(1, &d, &h, PartStatus::Complete).endpoint();
+    ep.crypt = 0;
+    q.add_source(h.ed2k, ep, Origin::Manual, now);
+    ep.crypt = crypt::SUPPORTED;
+    ep.user_hash = None;
+    q.add_source(h.ed2k, ep, Origin::Manual, now);
+    assert_eq!(q.source_count(&h.ed2k), 0);
+    ep.user_hash = Some(Md4Hash([9; 16]));
+    q.add_source(h.ed2k, ep, Origin::Manual, now);
+    assert_eq!(q.source_count(&h.ed2k), 1);
+}
+
+/// `WriteBufferLimitMiB`: what every download keeps buffered is bounded
+/// by the shared budget, flushed early from an eighth of it; with a
+/// budget far below a part the download still goes on to the end, block
+/// requests held while it is spent and resumed as it drains.
+#[test]
+fn the_write_budget_bounds_what_waits_to_be_written() {
+    let part1 = || PartStatus::Parts(vec![false, true, false]);
+    let run = |name: &str, budget: u64| {
+        let dir = TempDir::new(name);
+        let d = Arc::new(data(SIZE, 21));
+        let h = Arc::new(hashes(&d));
+        let mut c = config(&dir);
+        c.file_buffer = 1 << 30;
+        c.write_buffer_limit = budget;
+        let mut q = DownloadQueue::new(c);
+        let pf = PartFile::create(&dir.temp(), "test file.bin", h.ed2k, SIZE).unwrap();
+        assert!(q.add_file(pf));
+        let mut w = World::new(q);
+        let mut s = seeder_at(1, &d, &h, part1());
+        // Half a part or so: it stays buffered.
+        s.requests_left = Some(Arc::new(Mutex::new(5)));
+        let ep = s.endpoint();
+        w.add_seeder(s);
+        w.add_source(h.ed2k, ep);
+        // The data comes at the second tick, before the stalled source
+        // is given up.
+        w.tick();
+        w.tick();
+        assert!(w.q.stats().received > 1 << 20);
+        (dir, w)
+    };
+    let (_d1, w) = run(
+        "q-budget-big",
+        crate::download_queue::DEFAULT_WRITE_BUFFER_LIMIT,
+    );
+    assert!(w.q.buffered_bytes() > 1 << 20, "{}", w.q.buffered_bytes());
+    let (_d2, w) = run("q-budget-small", 64 << 10);
+    assert!(w.q.buffered_bytes() < 64 << 10, "{}", w.q.buffered_bytes());
+
+    // The whole file with a small budget.
+    let (dir, d, h, _) = setup("q-budget-whole");
+    let mut c = config(&dir);
+    c.file_buffer = 1 << 30;
+    c.write_buffer_limit = 64 << 10;
+    let mut q = DownloadQueue::new(c);
+    let pf = PartFile::create(&dir.temp(), "whole.bin", h.ed2k, SIZE).unwrap();
+    assert!(q.add_file(pf));
+    let mut w = World::new(q);
+    let s = seeder_at(2, &d, &h, PartStatus::Complete);
+    let ep = s.endpoint();
+    w.add_seeder(s);
+    w.add_source(h.ed2k, ep);
+    w.tick_until(30, World::completed);
+    assert_eq!(std::fs::read(dir.incoming().join("whole.bin")).unwrap(), *d);
 }

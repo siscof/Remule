@@ -51,8 +51,9 @@ use crate::GapList;
 /// threshold, which bounds the bookkeeping for tiny packets).
 const FLUSH_WRITES: usize = 4096;
 
-/// Flush once this much data is buffered. aMule shares one budget among
-/// all downloads (`WriteBufferBudget`); here each file has its own.
+/// Flush once this much of a file's data is buffered (`FileBufferSizePref`);
+/// the download queue also keeps one budget for all of them
+/// (`WriteBufferLimitMiB`).
 pub const DEFAULT_BUFFER_LIMIT: u64 = 1 << 20;
 
 /// The other files a `.part.met` may have beside it, removed on completion.
@@ -164,6 +165,8 @@ pub struct PartFile {
     buffered_bytes: u64,
     buffered_writes: usize,
     buffer_limit: u64,
+    /// No blocks asked for while the write budget is spent.
+    write_held: bool,
     /// Parts written since their last hash check (`m_aChangedPart`).
     changed: Vec<bool>,
     hash_set_needed: bool,
@@ -324,6 +327,7 @@ impl PartFile {
             buffered_bytes: 0,
             buffered_writes: 0,
             buffer_limit: DEFAULT_BUFFER_LIMIT,
+            write_held: false,
             changed: vec![false; parts],
             hash_set_needed: false,
             awaiting_hash_set: false,
@@ -774,6 +778,15 @@ impl PartFile {
 
     pub fn set_buffer_limit(&mut self, bytes: u64) {
         self.buffer_limit = bytes;
+    }
+
+    /// Hold block requests (the write budget is spent) or let them go.
+    pub fn set_write_held(&mut self, held: bool) {
+        self.write_held = held;
+    }
+
+    pub fn write_held(&self) -> bool {
+        self.write_held
     }
 
     /// Bytes buffered before they are written.
@@ -1376,6 +1389,10 @@ pub struct SourceView<'a> {
 }
 
 impl ed2k_peer::download::PartFile for SourceView<'_> {
+    fn write_held(&self) -> bool {
+        self.file.write_held()
+    }
+
     fn hash(&self) -> Md4Hash {
         self.file.hash()
     }

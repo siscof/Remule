@@ -87,6 +87,11 @@ pub enum Command {
     /// Our nick changed (`/eMule/Nick`): the hellos from now on carry it
     /// (`CT_NAME`, `GetUserNick` read for each hello).
     SetNick(String),
+    /// The obfuscation preferences changed: the hellos and connections
+    /// from now on follow them.
+    SetObfuscation(crate::obfuscation::Obfuscation),
+    /// `KadProtocol10` changed: the Kad version our hellos give.
+    SetKadVersion(u8),
     /// New speed limits, KiB/s, 0 for none: the bandwidth buckets and the
     /// upload slots follow them.
     SetLimits {
@@ -186,7 +191,7 @@ pub enum FileOp {
 
 /// The queues' settings a client can change while they run, as aMule
 /// reads each from its preferences when it needs it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tuning {
     /// `SlotAllocation`: KiB/s each upload slot should get (at least 1).
     pub slot_allocation_kbps: u32,
@@ -211,14 +216,23 @@ pub struct Tuning {
     pub preview_prio: bool,
     /// `FileBufferSizePref` in bytes: buffered before a download writes.
     pub file_buffer: u64,
+    /// `WriteBufferLimitMiB` in bytes: the downloads' shared write budget.
+    pub write_buffer_limit: u64,
     /// `AICHTrust`: the AICH root reported most is trusted.
     pub aich_trust_every_hash: bool,
     /// `UseSrcSeeds`: rare downloads' sources saved at shutdown.
     pub src_seeds: bool,
+    /// `Endgame`: near the end, blocks taken from a slower source.
+    pub endgame: bool,
+    /// `SeeShare`: who may see our shared files (0 everybody, 1 friends,
+    /// 2 nobody).
+    pub see_shares: u8,
     /// `SourceReaskMinutes`: before asking a source again.
     pub reask: Duration,
     /// `FilterLanIPs`: LAN and loopback addresses are not taken as sources.
     pub filter_lan: bool,
+    /// The message filter.
+    pub chat: crate::chat::ChatPrefs,
 }
 
 impl Default for Tuning {
@@ -236,10 +250,14 @@ impl Default for Tuning {
             preview_prio: false,
             // aMule's default, 16 steps of 15000 bytes.
             file_buffer: 16 * 15000,
+            write_buffer_limit: crate::download_queue::DEFAULT_WRITE_BUFFER_LIMIT,
             aich_trust_every_hash: false,
             src_seeds: false,
+            endgame: true,
+            see_shares: crate::uploader::SEE_SHARES_NOBODY,
             reask: Duration::from_secs(15 * 60),
             filter_lan: true,
+            chat: Default::default(),
         }
     }
 }
@@ -260,6 +278,12 @@ pub struct DownloaderConfig {
     pub udp: Option<mpsc::UnboundedSender<UdpOut>>,
     /// Where the peer packets each way are counted.
     pub overhead: Option<Arc<remule_net::Overhead>>,
+    /// Who may connect plain while obfuscation is required.
+    pub test_ips: crate::obfuscation::TestIps,
+    /// Where our connections leave from (`/eMule/Address`).
+    pub egress: remule_net::Egress,
+    /// The message filter, at start.
+    pub chat: crate::chat::ChatPrefs,
 }
 
 impl DownloaderConfig {
@@ -271,6 +295,9 @@ impl DownloaderConfig {
             max_padding: remule_net::conn::DEFAULT_MAX_PADDING,
             udp: None,
             overhead: None,
+            test_ips: Default::default(),
+            egress: Default::default(),
+            chat: Default::default(),
         }
     }
 }
@@ -315,7 +342,8 @@ fn part_data_len(p: &Packet) -> u64 {
 }
 
 enum How {
-    Outgoing(SocketAddr, Handshake),
+    /// To this address, leaving as the egress says.
+    Outgoing(SocketAddr, Handshake, remule_net::Egress),
     Incoming(TcpStream, Handshake),
 }
 
@@ -329,12 +357,12 @@ async fn conn_task(
     obfuscated: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let how_addr = match &how {
-        How::Outgoing(a, _) => Some(*a),
+        How::Outgoing(a, ..) => Some(*a),
         How::Incoming(s, _) => s.peer_addr().ok(),
     };
     let (stream, handshake, outgoing) = match how {
-        How::Outgoing(addr, hs) => {
-            match tokio::time::timeout(CONNECTION_TIMEOUT, TcpStream::connect(addr)).await {
+        How::Outgoing(addr, hs, egress) => {
+            match tokio::time::timeout(CONNECTION_TIMEOUT, egress.connect(addr)).await {
                 Ok(Ok(s)) => (s, hs, true),
                 _ => {
                     let _ = events.send(NetEvent::Closed(conn));
@@ -479,6 +507,7 @@ pub async fn run_with(
     let own_hash = queue.config().ours.user_hash;
     let mut buddies = Buddies::new(queue.config().ours.clone());
     let mut udp_checks = UdpChecks::new(queue.config().ours.clone());
+    let mut chat = crate::chat::Chat::new(config.chat.clone());
     // `AddTrackCallbackRequests`: direct callback requests by IP.
     let mut direct_callbacks: HashMap<Ipv4Addr, Instant> = HashMap::new();
     let mut ticker = tokio::time::interval(config.tick);
@@ -574,6 +603,45 @@ pub async fn run_with(
                         Vec::new()
                     }
                     NetEvent::Packet(c, p) if udp_checks.owns(c) => udp_checks.packet(c, p, now),
+                    // `OP_MESSAGE`: chat, on any connection with a peer.
+                    NetEvent::Packet(c, p) if crate::chat::is_message(&p) => {
+                        let hello = uploader
+                            .as_ref()
+                            .and_then(|u| u.peer_hello(c))
+                            .or_else(|| queue.peer_hello(c));
+                        let ip = match peer_addrs.get(&c) {
+                            Some(SocketAddr::V4(a)) => *a.ip(),
+                            _ => Ipv4Addr::UNSPECIFIED,
+                        };
+                        let unicode = hello.and_then(|h| h.misc1).is_some_and(|m| m.unicode);
+                        match (crate::chat::read_message(&p, unicode), hello) {
+                            (Some(text), Some(h)) => {
+                                let from = crate::chat::ChatPeer {
+                                    user_hash: h.user_hash,
+                                    name: h.name.as_deref(),
+                                    ip,
+                                    captcha: h.misc2.is_some_and(|m| m.captcha),
+                                    unicode,
+                                };
+                                let o = chat.message(from, text);
+                                for line in o.log {
+                                    let _ = reports.send(Report::Chat(line));
+                                }
+                                if o.ban {
+                                    queue.config().bans.ban(ip, now);
+                                }
+                                if o.send.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    vec![Action::Send { conn: c, packets: o.send }]
+                                }
+                            }
+                            // Malformed: aMule drops the connection.
+                            (None, _) => vec![Action::Close { conn: c }],
+                            // No hello yet: no valid hash to chat with.
+                            (Some(_), None) => Vec::new(),
+                        }
+                    }
                     // `ParanoidFiltering`: a peer connecting to us whose
                     // hello claims a HighID other than its address.
                     NetEvent::Packet(c, p)
@@ -658,11 +726,18 @@ pub async fn run_with(
                     if let Ok(a) = stream.peer_addr() {
                         peer_addrs.insert(conn, a);
                     }
-                    let hs = Handshake::Incoming {
-                        own_hash,
-                        max_padding: config.max_padding,
-                        require: false,
+                    let test = match stream.peer_addr() {
+                        Ok(std::net::SocketAddr::V4(a)) => crate::obfuscation::is_test_ip(
+                            &config.test_ips,
+                            *a.ip(),
+                            crate::download_queue::unix_secs().into(),
+                        ),
+                        _ => false,
                     };
+                    let hs = queue
+                        .config()
+                        .obfuscation
+                        .incoming(own_hash, config.max_padding, test);
                     spawn(conn, How::Incoming(stream, hs), &mut conns);
                     Vec::new()
                 }
@@ -769,7 +844,11 @@ pub async fn run_with(
                         queue.set_tuning(&t);
                         if let Some(up) = uploader.as_mut() {
                             up.queue_mut().set_tuning(&t);
+                            up.set_see_shares(t.see_shares);
                         }
+                        chat.set_prefs(t.chat.clone());
+                        buddies.set_ours(queue.config().ours.clone());
+                        udp_checks.set_ours(queue.config().ours.clone());
                         Vec::new()
                     }
                     Some(Command::SetCategoryDirs(dirs)) => {
@@ -790,6 +869,24 @@ pub async fn run_with(
                         queue.set_kad_port(port);
                         if let Some(up) = uploader.as_mut() {
                             up.set_kad_port(port);
+                        }
+                        buddies.set_ours(queue.config().ours.clone());
+                        udp_checks.set_ours(queue.config().ours.clone());
+                        Vec::new()
+                    }
+                    Some(Command::SetKadVersion(v)) => {
+                        queue.set_kad_version(v);
+                        if let Some(up) = uploader.as_mut() {
+                            up.set_kad_version(v);
+                        }
+                        buddies.set_ours(queue.config().ours.clone());
+                        udp_checks.set_ours(queue.config().ours.clone());
+                        Vec::new()
+                    }
+                    Some(Command::SetObfuscation(o)) => {
+                        queue.set_obfuscation(o);
+                        if let Some(up) = uploader.as_mut() {
+                            up.set_obfuscation(o);
                         }
                         buddies.set_ours(queue.config().ours.clone());
                         udp_checks.set_ours(queue.config().ours.clone());
@@ -948,7 +1045,11 @@ pub async fn run_with(
                         None => Handshake::Plain,
                     };
                     peer_addrs.insert(conn, addr);
-                    spawn(conn, How::Outgoing(addr, hs), &mut conns);
+                    spawn(
+                        conn,
+                        How::Outgoing(addr, hs, config.egress.clone()),
+                        &mut conns,
+                    );
                 }
                 Action::Send { conn, packets } => {
                     if let Some(h) = conns.get(&conn) {

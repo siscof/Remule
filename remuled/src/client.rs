@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use ed2k_formats::cryptkey_dat::CryptKey;
 use ed2k_kad::node::Event as KadEvent;
 use ed2k_kad::search::Found;
-use ed2k_peer::hello::{CryptSettings, MiscOptions2};
+use ed2k_peer::hello::MiscOptions2;
 use ed2k_peer::secident::Identity;
 use ed2k_peer::Hello;
 use ed2k_server::session::Event as ServerEvent;
@@ -124,6 +124,9 @@ pub struct ClientConfig {
     pub new_auto_down: bool,
     /// `AllocateFullFile`: a new download's space reserved at once.
     pub alloc_full: bool,
+    /// `CreateSparseFiles`: otherwise, a new download's file is made
+    /// sparse where that takes doing (Windows).
+    pub sparse: bool,
     /// `OnlineSignature`: `onlinesig.dat` and `amulesig.dat` written in
     /// `online_sig_dir` (`OSDirectory`) every `online_sig_every`.
     pub online_sig: bool,
@@ -145,6 +148,8 @@ pub struct ClientConfig {
     pub kad: Option<KadSettings>,
     pub tcp_port: u16,
     pub udp_port: u16,
+    /// `UDPEnable` off: no client UDP port, and Kad is never started.
+    pub udp_disabled: bool,
     pub nick: String,
     pub max_connections: usize,
     /// KiB/s, 0 for no limit.
@@ -172,6 +177,24 @@ pub struct ClientConfig {
     /// `UseSrcSeeds`: rare downloads' sources saved at shutdown and taken
     /// again at the next start.
     pub src_seeds: bool,
+    /// `Endgame`: near a download's end, a source out of blocks takes
+    /// them from one less than half as fast.
+    pub endgame: bool,
+    /// `SeeShare`: who may see our shared files (0 everybody, 1 friends,
+    /// 2 nobody).
+    pub see_shares: u8,
+    /// The message filter (`FilterMessages` and the rest).
+    pub chat: remule_core::chat::ChatPrefs,
+    /// `VerboseDebug`: our debug lines logged too.
+    pub verbose: bool,
+    /// `/Obfuscation/IsClientCryptLayerSupported` and the rest.
+    pub obfuscation: remule_core::obfuscation::Obfuscation,
+    /// Who may connect plain while obfuscation is required: the servers
+    /// we log into, the Kad nodes checking our port.
+    pub test_ips: remule_core::obfuscation::TestIps,
+    /// `/eMule/Address`: where our P2P sockets bind and our connections
+    /// leave from.
+    pub egress: remule_net::Egress,
     /// `SafeServerConnect`: one login attempt at a time, rather than two.
     pub safe_connect: bool,
     /// `SmartIdCheck` and `SmartIdState`: LowIDs refused after a HighID.
@@ -179,6 +202,9 @@ pub struct ClientConfig {
     /// `KadStrictAichPublishers`: AICH hashes from keyword publishers known
     /// at a Kad version before 0x09 are refused.
     pub kad_strict_aich: bool,
+    /// `KadProtocol10`: Kad version 0x0a and AICH hashes on keyword
+    /// storage (on by default).
+    pub kad_protocol10: bool,
     /// `ShareHiddenFiles`: share files whose names start with a dot.
     pub share_hidden: bool,
     /// `FollowSymlinksInShares`: links in the shared folders are followed,
@@ -336,6 +362,7 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         Report::UploadStarted { user, file } => {
             format!("uploading {} to {user}", name(file))
         }
+        Report::Chat(line) => line.clone(),
     };
     info!("[{:>5}s] {line}", t.as_secs());
 }
@@ -359,10 +386,14 @@ type Attempts = tokio::task::JoinSet<(Attempt, Result<(ServerClient, Login), (St
 /// Connect to and log into `a.addr`, within [`ATTEMPT_TIMEOUT`].
 fn attempt(a: Attempt, c: &ClientConfig) -> Attempting {
     let mut login = LoginInfo::new(c.user_hash, c.tcp_port, c.nick.clone());
-    login.crypt_requested = a.obfuscated;
+    // `SRVCAP_SUPPORTCRYPT` and the rest, as the preferences say.
+    login.crypt_supported = c.obfuscation.supported();
+    login.crypt_requested = c.obfuscation.requested();
+    login.crypt_required = c.obfuscation.required();
     let mut opts = ConnectOptions::new(login);
     opts.obfuscate = a.obfuscated;
     opts.overhead = Some(c.overhead.clone());
+    opts.egress = c.egress.clone();
     // OP_GETSERVERLIST after the login, with AddServerListFromServer.
     opts.session.ask_server_list = c.add_servers_from_server;
     Box::pin(async move {
@@ -403,6 +434,11 @@ fn follow(next: Next, c: &ClientConfig, attempting: &mut Attempts, t: Duration) 
                 a.addr,
                 if a.obfuscated { " (obfuscated)" } else { "" }
             );
+            // `AwaitingTestFromIP`: its HighID check may come plain.
+            if let std::net::SocketAddr::V4(v4) = a.addr {
+                let until = u64::from(unix_now()) + ATTEMPT_TIMEOUT.as_secs();
+                remule_core::obfuscation::add_test_ip(&c.test_ips, *v4.ip(), until);
+            }
             let f = attempt(a, c);
             attempting.spawn(async move { (a, f.await) });
         }
@@ -827,6 +863,11 @@ fn new_download(
     new_download_settings(&mut f, c.new_files_paused, c.new_auto_down);
     if c.alloc_full {
         allocate_in_background(f.part_path().to_owned(), d.size);
+    } else if c.sparse {
+        if let Err(e) = crate::disk::make_sparse(f.part_path(), d.size) {
+            // aMule only notes it: the file stays as it is.
+            warn!("{}: could not make it sparse: {e}", d.name);
+        }
     }
     info!(
         "new download {} ({}, {})",
@@ -1011,7 +1052,26 @@ pub async fn run(
     // Firewall checks answered; each ends with where a UDP ack goes, if one.
     let mut connect_backs: JoinSet<Option<SocketAddrV4>> = JoinSet::new();
 
-    let listener = match tokio::net::TcpListener::bind(("0.0.0.0", c.tcp_port)).await {
+    // `TestSocketBindInterface`: say whether the interface binds (VPN-leak
+    // prevention), loudly when it does not.
+    if let Some(name) = &c.egress.interface {
+        match c.egress.check_interface() {
+            Ok(()) if cfg!(any(target_os = "linux", target_os = "macos")) => {
+                info!("Binding remuled's peer-to-peer and HTTP traffic to interface: {name}")
+            }
+            Ok(()) => info!(
+                "Binding remuled's peer-to-peer traffic to interface: {name} (HTTP \
+                 downloads follow the default route)"
+            ),
+            Err(e) => warn!(
+                "WARNING: could not bind to network interface '{name}' ({e}) - traffic \
+                 may leave via the default route."
+            ),
+        }
+    }
+    crate::http::set_interface(c.egress.interface.clone());
+    crate::applog::set_verbose(c.verbose);
+    let listener = match c.egress.listen(c.tcp_port).await {
         Ok(l) => Some(l),
         Err(e) => {
             warn!("TCP port {}: {e} (no callbacks)", c.tcp_port);
@@ -1027,6 +1087,7 @@ pub async fn run(
         None
     } else {
         match UdpPort::bind(
+            &c.egress,
             c.udp_port,
             c.user_hash,
             ed2k_udp_tx,
@@ -1046,6 +1107,7 @@ pub async fn run(
     // The server UDP port (TCP + 3): global searches over the other servers.
     let (server_udp_tx, mut server_udp_rx) = mpsc::unbounded_channel();
     let server_udp = match crate::server_udp::ServerUdp::bind(
+        &c.egress,
         c.tcp_port.saturating_add(3),
         server_udp_tx,
         c.overhead.clone(),
@@ -1091,13 +1153,10 @@ pub async fn run(
     ours.udp_port = udp_port.as_ref().map_or(0, |p| p.port);
     // `GetAdvertisedKadVersion`: advertised whether Kad runs or not.
     ours.misc2 = Some(MiscOptions2::amule(
-        ed2k_kad::node::VERSION,
-        CryptSettings {
-            supported: true,
-            requested: true,
-            required: false,
-        },
+        ed2k_kad::node::advertised_version(c.kad_protocol10),
+        c.obfuscation.hello(),
     ));
+    remule_core::uploader::see_shares_hello(&mut ours, c.see_shares);
     let mut qc = QueueConfig::new(ours, c.incoming.clone());
     qc.max_connections = c.max_connections;
     qc.max_sources_per_file = c.max_sources_per_file;
@@ -1107,6 +1166,8 @@ pub async fn run(
     qc.ip_filter = c.ip_filter.clone();
     qc.bans = c.bans.clone();
     qc.src_seeds = c.src_seeds;
+    qc.endgame = c.endgame;
+    qc.obfuscation = c.obfuscation;
     let ours_for_upload = qc.ours.clone();
     let ours_for_checks = qc.ours.clone();
     let queue = DownloadQueue::new(qc);
@@ -1114,13 +1175,16 @@ pub async fn run(
     dc.stop_when_done = c.stop_when_done;
     dc.udp = udp_port.as_ref().map(|_| udp_out_tx);
     dc.overhead = Some(c.overhead.clone());
+    dc.test_ips = c.test_ips.clone();
+    dc.egress = c.egress.clone();
+    dc.chat = c.chat.clone();
     let (cmd, cmd_rx) = mpsc::unbounded_channel();
     let (rep_tx, mut reports) = mpsc::unbounded_channel();
     let uploader = match &shares {
         Some(s) => {
             let credits = Credits::load(&c.config, unix_now())
                 .map_err(|e| format!("{}: {e}", c.config.display()))?;
-            Some(Uploader::new(
+            let mut up = Uploader::new(
                 ours_for_upload,
                 c.sec_ident.then(|| c.identity.clone()),
                 s.clone(),
@@ -1131,7 +1195,9 @@ pub async fn run(
                     ..Default::default()
                 }),
                 Some(credits),
-            ))
+            );
+            up.set_see_shares(c.see_shares);
+            Some(up)
         }
         None => None,
     };
@@ -1181,6 +1247,10 @@ pub async fn run(
                     allow_lan: c.allow_lan,
                     trace_wire: kad::trace_from_env(),
                     strict_aich_publishers: c.kad_strict_aich,
+                    protocol10: c.kad_protocol10,
+                    connect_options: c.obfuscation.connect_options(),
+                    test_ips: c.test_ips.clone(),
+                    egress: c.egress.clone(),
                     ip_filter: c.ip_filter.clone(),
                 },
             )
@@ -1705,8 +1775,9 @@ pub async fn run(
                                 _ => 0,
                             };
                             let overhead = c.overhead.clone();
+                            let egress = c.egress.clone();
                             connect_backs.spawn(async move {
-                                match firewall::connect_back(tcp, user_hash, connect_options, hello, overhead).await {
+                                match firewall::connect_back(&egress, tcp, user_hash, connect_options, hello, overhead).await {
                                     Ok(firewall::Ack::Tcp) => None,
                                     Ok(firewall::Ack::Udp) => Some(udp),
                                     Err(e) => {
@@ -2042,6 +2113,11 @@ pub async fn run(
                         c.new_auto_up = s.new_auto_up;
                         c.new_auto_down = s.new_auto_down;
                         c.alloc_full = s.alloc_full;
+                        c.sparse = s.sparse;
+                        if c.verbose != s.verbose {
+                            c.verbose = s.verbose;
+                            crate::applog::set_verbose(s.verbose);
+                        }
                         if (c.online_sig, c.online_sig_every) != (s.online_sig, s.online_sig_every) {
                             c.online_sig = s.online_sig;
                             c.online_sig_every = s.online_sig_every;
@@ -2054,6 +2130,22 @@ pub async fn run(
                         }
                         c.server_keepalive = s.server_keepalive;
                         c.smart_id.on = s.smart_id_check;
+                        if s.obfuscation != c.obfuscation {
+                            c.obfuscation = s.obfuscation;
+                            let _ = cmd.send(Command::SetObfuscation(s.obfuscation));
+                            if let Some(k) = &kad_node {
+                                k.handle.set_connect_options(s.obfuscation.connect_options()).await;
+                            }
+                        }
+                        if s.kad_protocol10 != c.kad_protocol10 {
+                            c.kad_protocol10 = s.kad_protocol10;
+                            let _ = cmd.send(Command::SetKadVersion(
+                                ed2k_kad::node::advertised_version(s.kad_protocol10),
+                            ));
+                            if let Some(k) = &kad_node {
+                                k.handle.set_protocol10(s.kad_protocol10).await;
+                            }
+                        }
                         if s.kad_strict_aich != c.kad_strict_aich {
                             c.kad_strict_aich = s.kad_strict_aich;
                             if let Some(k) = &kad_node {
@@ -2505,7 +2597,7 @@ pub async fn run(
                             running,
                             route,
                             c.tcp_port,
-                            0x03,
+                            c.obfuscation.connect_options(),
                             unix_now().into(),
                         )
                     };
@@ -2541,8 +2633,11 @@ pub async fn run(
                     told_reachable = Some(reach.reachable());
                     let _ = cmd.send(Command::SetReachable(reach.reachable()));
                 }
-                // Firewalled with no buddy: look for one when it is time.
-                if let (Some(k), Some(_)) = (&kad_node, kad_connected) {
+                // Firewalled with no buddy: look for one when it is time;
+                // not with obfuscation required, as a callback request could
+                // not be answered (`!IsClientCryptLayerRequired`).
+                let may_find_buddy = !c.obfuscation.required();
+                if let (Some(k), Some(_), true) = (&kad_node, kad_connected, may_find_buddy) {
                     if k.handle.buddy_search(own_buddy.is_some()).await.is_some() {
                         info!("[{:>5}s] Kad: looking for a buddy", t.as_secs());
                     }
@@ -2723,12 +2818,20 @@ fn ip_filter_since(dir: &Path, url: &str) -> Option<std::time::SystemTime> {
 /// Kad started (again) as the configuration says, bootstrapping from
 /// `bootstrap` as well; a stopped node's socket may still be closing, so it
 /// is tried a few times.
+/// What aMule says when Kad is asked for with the UDP port disabled.
+pub const KAD_NEEDS_UDP: &str =
+    "Kad network cannot be used if UDP port is disabled on preferences, not starting.";
+
 async fn restart_kad(
     c: &ClientConfig,
     port: Option<&UdpPort>,
     listening: bool,
     bootstrap: Vec<SocketAddrV4>,
 ) -> Result<kad::KadNode, String> {
+    // `StartKad`: "Kad makes no sense without the Client-UDP socket".
+    if c.udp_disabled {
+        return Err(KAD_NEEDS_UDP.to_owned());
+    }
     let k = c.kad.clone().unwrap_or_else(|| KadSettings {
         dir: c.config.clone(),
         nodes: None,
@@ -2751,6 +2854,10 @@ async fn restart_kad(
                 allow_lan: c.allow_lan,
                 trace_wire: kad::trace_from_env(),
                 strict_aich_publishers: c.kad_strict_aich,
+                protocol10: c.kad_protocol10,
+                connect_options: c.obfuscation.connect_options(),
+                test_ips: c.test_ips.clone(),
+                egress: c.egress.clone(),
                 ip_filter: c.ip_filter.clone(),
             },
         )

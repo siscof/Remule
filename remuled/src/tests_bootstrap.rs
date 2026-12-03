@@ -122,6 +122,9 @@ fn the_plan_follows_amuleds_rules() {
     std::fs::remove_file(dir.join("nodes.dat")).unwrap();
     let conf = ConfFile::parse("[eMule]\nServerlist=1\nConnectToED2K=0\nConnectToKad=0\n");
     assert_eq!(bootstrap::plan(dir, &conf, &mut notes), Plan::default());
+    // No client UDP port, no Kad: no nodes.dat either.
+    let conf = ConfFile::parse("[eMule]\nUDPEnable=0\n");
+    assert_eq!(bootstrap::plan(dir, &conf, &mut notes).nodes_dat, None);
     // KadNodesUrl, and the legacy Ed2kServersUrl for a new addresses.dat.
     let e = TempDir::new("plan-legacy");
     let conf = ConfFile::parse(

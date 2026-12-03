@@ -545,6 +545,7 @@ async fn changed_settings_reach_the_client() {
             assert_eq!(sw.dead_server_retries, Some(3), "on by default, 3 tries");
             assert!(!sw.share_hidden, "off by default");
             assert!(!sw.kad_strict_aich, "off by default");
+            assert!(sw.kad_protocol10, "on by default");
             assert!(sw.smart_id_check, "on by default");
             assert!(!sw.safe_connect, "off by default: two attempts at a time");
             assert_eq!(
@@ -555,6 +556,13 @@ async fn changed_settings_reach_the_client() {
             assert!(sw.new_auto_up, "on by default");
             assert!(sw.new_auto_down, "on by default");
             assert!(!sw.alloc_full, "off by default");
+            assert!(sw.sparse, "on by default");
+            assert!(!sw.verbose, "off by default");
+            assert_eq!(
+                sw.obfuscation,
+                remule_core::obfuscation::Obfuscation::default(),
+                "supported and requested by default"
+            );
             assert!(sw.score, "on by default");
             assert!(!sw.online_sig, "off by default");
             assert_eq!(sw.online_sig_every, std::time::Duration::from_secs(5));
@@ -574,6 +582,25 @@ async fn changed_settings_reach_the_client() {
     ec::answer(&strict, &s, false, &tx, &mut cv).await;
     match rx.try_recv() {
         Ok(Control::Switches(sw)) => assert!(sw.kad_strict_aich),
+        other => panic!("{other:?}"),
+    }
+    // `KadProtocol10`.
+    let legacy = Packet::new(EC_OP_SET_PREFERENCES)
+        .with(Tag::empty(EC_TAG_PREFS_KADEMLIA).with(Tag::int(EC_TAG_KADEMLIA_PROTOCOL10, 0)));
+    ec::answer(&legacy, &s, false, &tx, &mut cv).await;
+    match rx.try_recv() {
+        Ok(Control::Switches(sw)) => assert!(!sw.kad_protocol10),
+        other => panic!("{other:?}"),
+    }
+    // `IsCryptLayerRequested`.
+    let shy = Packet::new(EC_OP_SET_PREFERENCES).with(
+        Tag::empty(EC_TAG_PREFS_SECURITY).with(Tag::int(EC_TAG_SECURITY_OBFUSCATION_REQUESTED, 0)),
+    );
+    ec::answer(&shy, &s, false, &tx, &mut cv).await;
+    match rx.try_recv() {
+        Ok(Control::Switches(sw)) => {
+            assert!(sw.obfuscation.supported() && !sw.obfuscation.requested());
+        }
         other => panic!("{other:?}"),
     }
     // `ExcludeSharePatterns`, with its regex switch.
@@ -661,44 +688,141 @@ async fn changed_tuning_reaches_the_client() {
         changes.push((req, expect));
     };
     expect.slot_allocation_kbps = 25;
-    change(CONN, EC_TAG_CONN_SLOT_ALLOCATION, 25, expect);
+    change(CONN, EC_TAG_CONN_SLOT_ALLOCATION, 25, expect.clone());
     // `SetQueueSize`: in hundreds.
     expect.queue_size = 1200;
-    change(TWEAKS, EC_TAG_CORETW_UL_QUEUE, 1250, expect);
+    change(TWEAKS, EC_TAG_CORETW_UL_QUEUE, 1250, expect.clone());
     expect.max_sources_per_file = 40;
-    change(CONN, EC_TAG_CONN_MAX_FILE_SOURCES, 40, expect);
+    change(CONN, EC_TAG_CONN_MAX_FILE_SOURCES, 40, expect.clone());
     expect.max_connections = 120;
-    change(CONN, EC_TAG_CONN_MAX_CONN, 120, expect);
+    change(CONN, EC_TAG_CONN_MAX_CONN, 120, expect.clone());
     expect.start_next_file = true;
-    change(FILES, EC_TAG_FILES_START_NEXT_PAUSED, 1, expect);
+    change(FILES, EC_TAG_FILES_START_NEXT_PAUSED, 1, expect.clone());
     expect.start_next_same_cat = true;
-    change(FILES, EC_TAG_FILES_RESUME_SAME_CAT, 1, expect);
+    change(FILES, EC_TAG_FILES_RESUME_SAME_CAT, 1, expect.clone());
     expect.start_next_alpha = true;
-    change(FILES, EC_TAG_FILES_START_NEXT_ALPHA, 1, expect);
+    change(FILES, EC_TAG_FILES_START_NEXT_ALPHA, 1, expect.clone());
     expect.paranoid = false;
-    change(EC_TAG_PREFS_SECURITY, EC_TAG_IPFILTER_PARANOID, 0, expect);
+    change(
+        EC_TAG_PREFS_SECURITY,
+        EC_TAG_IPFILTER_PARANOID,
+        0,
+        expect.clone(),
+    );
     expect.preview_prio = true;
-    change(FILES, EC_TAG_FILES_PREVIEW_PRIO, 1, expect);
+    change(FILES, EC_TAG_FILES_PREVIEW_PRIO, 1, expect.clone());
     expect.file_buffer = 3 * 15000;
-    change(TWEAKS, EC_TAG_CORETW_FILEBUFFER, 3 * 15000, expect);
+    change(TWEAKS, EC_TAG_CORETW_FILEBUFFER, 3 * 15000, expect.clone());
+    expect.write_buffer_limit = 64 << 20;
+    change(
+        TWEAKS,
+        EC_TAG_CORETW_WRITE_BUFFER_LIMIT_MIB,
+        64,
+        expect.clone(),
+    );
+    expect.write_buffer_limit = 1024 << 20;
+    change(
+        TWEAKS,
+        EC_TAG_CORETW_WRITE_BUFFER_LIMIT_MIB,
+        5000,
+        expect.clone(),
+    );
     expect.aich_trust_every_hash = true;
-    change(FILES, EC_TAG_FILES_AICH_TRUST, 1, expect);
+    change(FILES, EC_TAG_FILES_AICH_TRUST, 1, expect.clone());
     expect.max_conn_per_five = 20;
-    change(TWEAKS, EC_TAG_CORETW_MAX_CONN_PER_FIVE, 20, expect);
+    change(TWEAKS, EC_TAG_CORETW_MAX_CONN_PER_FIVE, 20, expect.clone());
     expect.src_seeds = true;
-    change(FILES, EC_TAG_FILES_SAVE_SOURCES, 1, expect);
+    change(FILES, EC_TAG_FILES_SAVE_SOURCES, 1, expect.clone());
+    expect.endgame = false;
+    change(FILES, EC_TAG_FILES_ENDGAME, 0, expect.clone());
+    expect.see_shares = 0;
+    change(
+        EC_TAG_PREFS_SECURITY,
+        EC_TAG_SECURITY_CAN_SEE_SHARES,
+        0,
+        expect.clone(),
+    );
     // `SetSourceReaskTime`: whole minutes, 15 to 60.
     expect.reask = std::time::Duration::from_secs(20 * 60);
     change(
         TWEAKS,
         EC_TAG_CORETW_SOURCE_REASK_MS,
         20 * 60000 + 59999,
-        expect,
+        expect.clone(),
     );
     expect.reask = std::time::Duration::from_secs(15 * 60);
-    change(TWEAKS, EC_TAG_CORETW_SOURCE_REASK_MS, 60000, expect);
+    change(TWEAKS, EC_TAG_CORETW_SOURCE_REASK_MS, 60000, expect.clone());
     expect.filter_lan = false;
-    change(EC_TAG_PREFS_SECURITY, EC_TAG_IPFILTER_FILTER_LAN, 0, expect);
+    change(
+        EC_TAG_PREFS_SECURITY,
+        EC_TAG_IPFILTER_FILTER_LAN,
+        0,
+        expect.clone(),
+    );
+    expect.chat.filter_all = true;
+    change(
+        EC_TAG_PREFS_MESSAGEFILTER,
+        EC_TAG_MSGFILTER_ALL,
+        1,
+        expect.clone(),
+    );
+    expect.chat.filter = false;
+    change(
+        EC_TAG_PREFS_MESSAGEFILTER,
+        EC_TAG_MSGFILTER_ENABLED,
+        0,
+        expect.clone(),
+    );
+    expect.chat.filter_words = true;
+    change(
+        EC_TAG_PREFS_MESSAGEFILTER,
+        EC_TAG_MSGFILTER_BY_KEYWORD,
+        1,
+        expect.clone(),
+    );
+    expect.chat.friends_only = true;
+    change(
+        EC_TAG_PREFS_MESSAGEFILTER,
+        EC_TAG_MSGFILTER_FRIENDS,
+        1,
+        expect.clone(),
+    );
+    expect.chat.valid_sources_only = false;
+    change(
+        EC_TAG_PREFS_MESSAGEFILTER,
+        EC_TAG_MSGFILTER_SECURE,
+        0,
+        expect.clone(),
+    );
+    expect.chat.show_in_log = false;
+    change(
+        EC_TAG_PREFS_MESSAGEFILTER,
+        EC_TAG_MSGFILTER_SHOW_IN_LOG,
+        0,
+        expect.clone(),
+    );
+    expect.chat.advanced_spam = false;
+    change(
+        EC_TAG_PREFS_MESSAGEFILTER,
+        EC_TAG_MSGFILTER_ADVANCED,
+        0,
+        expect.clone(),
+    );
+    expect.chat.captchas = false;
+    change(
+        EC_TAG_PREFS_MESSAGEFILTER,
+        EC_TAG_MSGFILTER_CAPTCHA,
+        0,
+        expect.clone(),
+    );
+    expect.chat.words = "spam".into();
+    changes.push((
+        Packet::new(EC_OP_SET_PREFERENCES).with(
+            Tag::empty(EC_TAG_PREFS_MESSAGEFILTER)
+                .with(Tag::string(EC_TAG_MSGFILTER_KEYWORDS, "spam")),
+        ),
+        expect.clone(),
+    ));
     for (req, expect) in changes {
         ec::answer(&req, &s, false, &tx, &mut cv).await;
         match rx.try_recv() {

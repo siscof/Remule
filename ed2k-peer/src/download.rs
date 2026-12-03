@@ -76,6 +76,11 @@ pub trait PartFile {
     fn wants_sources(&self) -> bool {
         false
     }
+    /// `WriteBufferBudget::IsPressured`: too much received data waits to
+    /// be written; ask for no more blocks for now (`writeLimited`).
+    fn write_held(&self) -> bool {
+        false
+    }
 }
 
 /// `DS_*`, those a connected download goes through.
@@ -123,6 +128,13 @@ pub enum Event {
         rank: Option<u32>,
     },
     NoNeededParts,
+    /// Out of blocks to ask for while downloading, with the endgame on
+    /// ([`Session::set_endgame`]): the application may take blocks from a
+    /// slower source, then calls [`Session::endgame_done`]. `speed` is how
+    /// fast the last block came, in bytes a second (`m_lastaverage`).
+    Starved {
+        speed: u64,
+    },
     /// We have a slot.
     DownloadStarted,
     /// Data stored in the file.
@@ -221,6 +233,20 @@ pub struct Session {
     /// ours (`m_OSInfo_sent`).
     peer_os: Option<String>,
     os_sent: bool,
+    /// Near the end of the file with `Endgame` on: running out of blocks
+    /// asks the application first ([`Event::Starved`]).
+    endgame: bool,
+    /// Blocks were not asked for while writes were held: ask again.
+    held: bool,
+    /// When the block being received began (`m_last_block_start`), and
+    /// how fast the last whole one came (`m_lastaverage`, bytes a second).
+    block_start: Instant,
+    last_average: u64,
+    /// The download speed (`kBpsDown`, here in bytes a second), averaged
+    /// over ten seconds from what came since it was last worked out.
+    speed: f64,
+    received_cycle: u64,
+    received_prev: Instant,
 }
 
 /// `IsLowID`
@@ -253,6 +279,13 @@ impl Session {
             aich_request: None,
             peer_os: None,
             os_sent: false,
+            endgame: false,
+            held: false,
+            block_start: now,
+            last_average: 0,
+            speed: 0.0,
+            received_cycle: 0,
+            received_prev: now,
         }
     }
 
@@ -485,6 +518,11 @@ impl Session {
             .clone()
             .unwrap_or(PartStatus::Parts(Vec::new()));
         let want = PIPELINE.saturating_sub(self.pending.len());
+        // Writes held: wait, still downloading, and ask again later.
+        self.held = want > 0 && file.write_held();
+        if self.held {
+            return;
+        }
         let mut new = if want > 0 {
             file.reserve_blocks(&parts, want)
         } else {
@@ -500,6 +538,12 @@ impl Session {
         }
         if new.is_empty() {
             if self.pending.is_empty() {
+                if self.endgame && self.state == State::Downloading {
+                    out.events.push(Event::Starved {
+                        speed: self.last_average,
+                    });
+                    return;
+                }
                 self.send_cancel(out);
                 self.state = State::NoNeededParts;
                 out.events.push(Event::NoNeededParts);
@@ -794,9 +838,27 @@ impl Session {
             .position(|p| p.block.start <= start && start < p.block.end)
     }
 
+    /// Data for a pending block came: a block starting now is timed.
+    fn receiving(&mut self, i: usize, start: u64, len: u64, now: Instant) {
+        if self.pending[i].block.start == start {
+            self.block_start = now;
+        }
+        self.received_cycle += len;
+    }
+
     /// The pending block `i` was written up to `end`: done if that is its end.
-    fn written(&mut self, i: usize, end: u64, file: &mut dyn PartFile, out: &mut Output) {
+    fn written(
+        &mut self,
+        i: usize,
+        end: u64,
+        file: &mut dyn PartFile,
+        now: Instant,
+        out: &mut Output,
+    ) {
         if end >= self.pending[i].block.end {
+            let ms = now.saturating_duration_since(self.block_start).as_millis();
+            let len = self.pending[i].block.end - self.pending[i].block.start;
+            self.last_average = (u128::from(len) * 1000 / ms.max(1)) as u64;
             let p = self.pending.remove(i);
             file.release_block(p.block);
             self.request_blocks(file, out);
@@ -830,9 +892,10 @@ impl Session {
         // Never write past what was reserved.
         let end = b.range().end.min(block.end);
         let data = &b.data[..(end - b.start) as usize];
+        self.receiving(i, b.start, b.data.len() as u64, now);
         file.write(b.start, data);
         out.events.push(Event::Received(b.start..end));
-        self.written(i, end, file, out);
+        self.written(i, end, file, now, out);
     }
 
     /// `ProcessBlockPacket`, packed: inflate the piece into the block.
@@ -850,10 +913,16 @@ impl Session {
         let Some(i) = self.pending_at(b.hash, b.start) else {
             return;
         };
-        let p = &mut self.pending[i];
+        let p = &self.pending[i];
         if p.failed || p.block.start != b.start {
             return;
         }
+        // A packed block's pieces all carry its start: the first is when
+        // nothing was inflated yet.
+        let first = p.zstream.is_none();
+        let ours = if first { b.start } else { u64::MAX };
+        self.receiving(i, ours, b.data.len() as u64, now);
+        let p = &mut self.pending[i];
         let z = p.zstream.get_or_insert_with(|| Decompress::new(true));
         let len = (p.block.end - p.block.start) as usize;
         let before = z.total_out() as usize;
@@ -884,7 +953,7 @@ impl Session {
             out.events
                 .push(Event::CompressionGain((buf.len() - b.data.len()) as u64));
         }
-        self.written(i, end, file, out);
+        self.written(i, end, file, now, out);
     }
 
     // ---------------------------------------------------------- timers ---
@@ -893,6 +962,7 @@ impl Session {
     /// [`DOWNLOADTIMEOUT`] (`CPartFile::Process`).
     pub fn tick(&mut self, file: &mut dyn PartFile, now: Instant) -> Output {
         let mut out = Output::default();
+        self.update_speed(now);
         let since = |t: Instant| now.saturating_duration_since(t);
         match self.state {
             State::Handshake if since(self.started) > CONNECTION_TIMEOUT => {
@@ -903,6 +973,74 @@ impl Session {
                 self.stop_downloading(file, State::OnQueue, &mut out);
             }
             _ => {}
+        }
+        if self.held && self.state == State::Downloading {
+            self.request_blocks(file, &mut out);
+        }
+        out
+    }
+
+    /// `CalculateKBpsDown`: what came since the last time, averaged into
+    /// the speed over ten seconds.
+    fn update_speed(&mut self, now: Instant) {
+        const AVERAGE: f64 = 10.0;
+        if self.received_cycle == 0 {
+            return;
+        }
+        let dt = now
+            .saturating_duration_since(self.received_prev)
+            .as_secs_f64()
+            .max(0.01);
+        let current = self.received_cycle as f64 / dt;
+        self.speed = if dt >= AVERAGE {
+            current
+        } else {
+            (self.speed * (AVERAGE - dt) + current * dt) / AVERAGE
+        };
+        self.received_cycle = 0;
+        self.received_prev = now;
+    }
+
+    /// How fast the peer sends, in bytes a second (`GetKBpsDown`), as of
+    /// the last [`Session::tick`].
+    pub fn speed(&self) -> u64 {
+        self.speed as u64
+    }
+
+    /// `Endgame` near the end of the file: when out of blocks while
+    /// downloading, say [`Event::Starved`] rather than end the transfer.
+    pub fn set_endgame(&mut self, on: bool) {
+        self.endgame = on;
+    }
+
+    /// `HasUsefulBlocksFor`: a block we asked for is in a part `parts`
+    /// has.
+    pub fn has_useful_blocks_for(&self, parts: &PartStatus) -> bool {
+        self.pending
+            .iter()
+            .any(|p| parts.has((p.block.start / ed2k_types::ed2k::PARTSIZE) as usize))
+    }
+
+    /// A faster source takes our blocks (`GetSlowerDownloadingClient`):
+    /// cancel the transfer and give them back, with nothing needed.
+    pub fn give_way(&mut self, file: &mut dyn PartFile) -> Output {
+        let mut out = Output::default();
+        if self.state == State::Downloading {
+            self.send_cancel(&mut out);
+            self.stop_downloading(file, State::NoNeededParts, &mut out);
+            out.events.push(Event::NoNeededParts);
+        }
+        out
+    }
+
+    /// After [`Event::Starved`]: ask for what there is now (blocks a
+    /// slower source gave back), or end the transfer.
+    pub fn endgame_done(&mut self, file: &mut dyn PartFile) -> Output {
+        let mut out = Output::default();
+        if self.state == State::Downloading {
+            let on = std::mem::replace(&mut self.endgame, false);
+            self.request_blocks(file, &mut out);
+            self.endgame = on;
         }
         out
     }

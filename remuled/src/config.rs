@@ -3,7 +3,7 @@
 //! reads at start-up, turned into a [`ClientConfig`].
 //!
 //! * `amule.conf`: nick, ports, limits, the temp and incoming directories,
-//!   whether to connect to eD2k and Kad, `FilterLanIPs`, `UDPDisable`.
+//!   whether to connect to eD2k and Kad, `FilterLanIPs`, `UDPEnable`.
 //! * `preferences.dat`: the user hash; made (and written) when missing or
 //!   bad, as aMule does.
 //! * `cryptkey.dat`: the secure-ident key; made when missing.
@@ -353,6 +353,27 @@ pub fn ip_filter(
     ))
 }
 
+/// The message filter (`FilterMessages` and the rest), aMule's defaults
+/// for what `amule.conf` does not say.
+pub fn chat_prefs(conf: &ConfFile) -> remule_core::chat::ChatPrefs {
+    let d = remule_core::chat::ChatPrefs::default();
+    let flag = |key: &str, default: bool| conf_int(conf, key).map_or(default, |v| v != 0);
+    remule_core::chat::ChatPrefs {
+        filter: flag("/eMule/FilterMessages", d.filter),
+        filter_all: flag("/eMule/FilterAllMessages", d.filter_all),
+        filter_words: flag("/eMule/FilterWordMessages", d.filter_words),
+        words: conf
+            .get("/eMule/MessageFilter")
+            .unwrap_or_default()
+            .to_owned(),
+        friends_only: flag("/eMule/MessagesFromFriendsOnly", d.friends_only),
+        valid_sources_only: flag("/eMule/MessageFromValidSourcesOnly", d.valid_sources_only),
+        show_in_log: flag("/eMule/ShowMessagesInLog", d.show_in_log),
+        advanced_spam: flag("/eMule/AdvancedSpamFilter", d.advanced_spam),
+        captchas: flag("/eMule/MessageUseCaptchas", d.captchas),
+    }
+}
+
 /// `FollowSymlinksInShares`, on unless set off.
 fn follow_symlinks(conf: &ConfFile) -> bool {
     conf_int(conf, "/eMule/FollowSymlinksInShares").is_none_or(|v| v != 0)
@@ -433,12 +454,10 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         .get("/eMule/FilterLanIPs")
         .and_then(ed2k_formats::amule_conf::parse_long)
         .is_none_or(|v| v != 0);
-    // `UDPDisable`: no client UDP port, so no UDP reasks and no Kad ("Kad
-    // makes no sense without the Client-UDP socket", `StartKad`).
-    let udp_disabled = conf
-        .get("/eMule/UDPDisable")
-        .and_then(ed2k_formats::amule_conf::parse_long)
-        .is_some_and(|v| v != 0);
+    // `UDPEnable` off (`IsUDPDisabled`): no client UDP port, so no UDP
+    // reasks and no Kad ("Kad makes no sense without the Client-UDP
+    // socket", `StartKad`).
+    let udp_disabled = !prefs.udp_enabled;
 
     // `Scoresystem`, on unless set off.
     let score = conf
@@ -477,9 +496,15 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         notes.push("no servers in server.met: eD2k off".to_owned());
     }
     let mut info = Vec::new();
+    if udp_disabled {
+        info.push("Client UDP socket (extended eMule) disabled on preferences".to_owned());
+    }
     let mut conf = conf;
     let ec = ec_settings(dir, &mut conf, &prefs, &mut notes, &mut info);
     let ip_filter = ip_filter(dir, &conf, &mut notes, &mut info);
+    if prefs.connect_to_kad && udp_disabled {
+        notes.push(crate::client::KAD_NEEDS_UDP.to_owned());
+    }
     let kad = if prefs.connect_to_kad && !udp_disabled {
         if dir.join("nodes.dat").is_file() {
             Some(KadSettings {
@@ -544,6 +569,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         kad,
         tcp_port: prefs.tcp_port,
         udp_port: if udp_disabled { 0 } else { prefs.udp_port },
+        udp_disabled,
         nick: prefs.nick.clone(),
         max_connections: prefs
             .max_connections
@@ -565,6 +591,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         share_exclude: share_exclude.clone(),
         new_auto_down: conf_int(&conf, "/eMule/DAPPref").is_none_or(|v| v != 0),
         alloc_full: conf_int(&conf, "/eMule/AllocateFullFile").is_some_and(|v| v != 0),
+        sparse: conf_int(&conf, "/eMule/CreateSparseFiles").is_none_or(|v| v != 0),
         online_sig: conf_int(&conf, "/eMule/OnlineSignature").is_some_and(|v| v != 0),
         online_sig_dir: conf
             .get("/eMule/OSDirectory")
@@ -588,12 +615,33 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
             60 * conf_int(&conf, "/eMule/ServerKeepAliveTimeout").map_or(0, |m| m.max(0) as u64),
         ),
         src_seeds: conf_int(&conf, "/ExternalConnect/UseSrcSeeds").is_some_and(|v| v != 0),
+        endgame: conf_int(&conf, "/eMule/Endgame").is_none_or(|v| v != 0),
+        see_shares: conf_int(&conf, "/eMule/SeeShare").map_or(2, |v| v.clamp(0, 2) as u8),
+        chat: chat_prefs(&conf),
+        verbose: conf_int(&conf, "/eMule/VerboseDebug").is_some_and(|v| v != 0),
+        test_ips: Default::default(),
+        egress: {
+            let (e, warning) =
+                remule_net::Egress::from_conf(conf.get("/eMule/Address").unwrap_or_default());
+            if let Some(w) = warning {
+                tracing::warn!("{w}");
+            }
+            e.with_interface(conf.get("/eMule/NetworkInterface").unwrap_or_default())
+        },
+        obfuscation: remule_core::obfuscation::Obfuscation {
+            supported: conf_int(&conf, "/Obfuscation/IsClientCryptLayerSupported")
+                .is_none_or(|v| v != 0),
+            requested: conf_int(&conf, "/Obfuscation/IsCryptLayerRequested").is_none_or(|v| v != 0),
+            required: conf_int(&conf, "/Obfuscation/IsClientCryptLayerRequired")
+                .is_some_and(|v| v != 0),
+        },
         safe_connect: conf_int(&conf, "/eMule/SafeServerConnect").is_some_and(|v| v != 0),
         smart_id: crate::server_conn::SmartId {
             on: conf_int(&conf, "/eMule/SmartIdCheck").is_none_or(|v| v != 0),
             state: conf_int(&conf, "/eMule/SmartIdState").map_or(0, |v| v.clamp(0, 3) as u8),
         },
         kad_strict_aich: conf_int(&conf, "/eMule/KadStrictAichPublishers").is_some_and(|v| v != 0),
+        kad_protocol10: conf_int(&conf, "/eMule/KadProtocol10").is_none_or(|v| v != 0),
         share_hidden: conf_int(&conf, "/eMule/ShareHiddenFiles").is_some_and(|v| v != 0),
         follow_symlinks: follow_symlinks(&conf),
         ipfilter_auto_update: ipfilter_auto_update(&conf),
@@ -800,6 +848,11 @@ fn ec_settings(
     };
     Some(EcSettings {
         addr: SocketAddrV4::new(ip, prefs.ec_port as u16),
+        interface: conf
+            .get("/ExternalConnect/ECNetworkInterface")
+            .map(str::trim)
+            .filter(|i| !i.is_empty())
+            .map(str::to_owned),
         credentials: Credentials::new(Some(verifier)),
         limits: Limits {
             window_seconds: limit("/ExternalConnect/AuthFailureWindowSeconds", 60),

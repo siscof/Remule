@@ -1202,17 +1202,22 @@ fn shares_are_browsed_as_see_share_says() {
 #[test]
 fn shared_folders_get_amules_public_names() {
     use crate::shared::public_dir_names;
-    use std::path::PathBuf;
-    let p = |s: &str| PathBuf::from(s);
+    use std::path::{PathBuf, MAIN_SEPARATOR as SEP};
+    // A root of this system's kind, and its separator, as aMule uses them.
+    let root = if cfg!(windows) { "C:\\" } else { "/" };
+    let p = |parts: &[&str]| parts.iter().fold(PathBuf::from(root), |d, c| d.join(c));
+    let mut trailing = p(&["other", "music"]).into_os_string();
+    trailing.push(SEP.to_string());
     let names: Vec<String> = public_dir_names(&[
-        p("/home/u/share"),
-        p("/home/u/share/sub"),
-        p("/media/disk/music"),
-        p("/other/music/"),
-        p("/top"),
+        p(&["home", "u", "share"]),
+        p(&["home", "u", "share", "sub"]),
+        p(&["media", "disk", "music"]),
+        PathBuf::from(trailing),
+        p(&["top"]),
     ])
     .into_iter()
     .map(|(n, _)| n)
     .collect();
-    assert_eq!(names, ["share", "share/sub", "music", "music_2", "top"]);
+    let sub = format!("share{SEP}sub");
+    assert_eq!(names, ["share", sub.as_str(), "music", "music_2", "top"]);
 }

@@ -195,6 +195,15 @@ impl Visit for Message {
 /// `VerboseDebug` (`CLogger::SetVerbose`): our debug lines shown too.
 static VERBOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// `VerboseDebugLogfile` (`CLogger::SetVerboseLogfile`): debug lines go
+/// to remuled's own output (its log file) only, not to the log External
+/// Connections read.
+static VERBOSE_LOGFILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_verbose_logfile(on: bool) {
+    VERBOSE_LOGFILE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Show our debug lines from now on, or stop.
 pub fn set_verbose(on: bool) {
     VERBOSE.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -327,6 +336,9 @@ impl<S: Subscriber> Layer<S> for EcLogLayer {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
         let level = *event.metadata().level();
         if !shown(event.metadata()) {
+            return;
+        }
+        if level == Level::DEBUG && VERBOSE_LOGFILE.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         let mut m = Message(String::new());

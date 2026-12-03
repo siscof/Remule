@@ -965,6 +965,14 @@ const ROWS: &[Row] = &[
         I(0),
         Rw,
     ),
+    row(
+        TWEAKS,
+        EC_TAG_CORETW_VERBOSE_LOGFILE,
+        Int,
+        "/eMule/VerboseDebugLogfile",
+        I(0),
+        Rw,
+    ),
     conv(
         row(
             TWEAKS,
@@ -1280,6 +1288,8 @@ pub struct Switches {
     pub sparse: bool,
     /// `/eMule/VerboseDebug`
     pub verbose: bool,
+    /// `/eMule/VerboseDebugLogfile`
+    pub verbose_logfile: bool,
     /// `/Obfuscation/IsClientCryptLayerSupported` and the rest.
     pub obfuscation: remule_core::obfuscation::Obfuscation,
     /// `/eMule/OnlineSignature`, and `OnlineSignatureUpdate` (seconds).
@@ -1636,6 +1646,7 @@ impl PrefStore {
             alloc_full: self.int(EC_TAG_FILES_ALLOC_FULL_SIZE) != 0,
             sparse: self.int(EC_TAG_FILES_CREATE_NORMAL) == 0,
             verbose: self.int(EC_TAG_CORETW_VERBOSE) != 0,
+            verbose_logfile: self.int(EC_TAG_CORETW_VERBOSE_LOGFILE) != 0,
             obfuscation: remule_core::obfuscation::Obfuscation {
                 supported: self.int(EC_TAG_SECURITY_OBFUSCATION_SUPPORTED) != 0,
                 requested: self.int(EC_TAG_SECURITY_OBFUSCATION_REQUESTED) != 0,
@@ -1738,10 +1749,9 @@ impl PrefStore {
             // What aMule adds after a row.
             match r.tag {
                 EC_TAG_USER_NICK => t.children.push(Tag::hash(EC_TAG_USER_HASH, self.user_hash)),
-                // `AddDebugSettingsTags`: no separate log file here (0), the
-                // debug categories and those enabled.
-                EC_TAG_CORETW_VERBOSE => {
-                    t.children.push(Tag::int(EC_TAG_CORETW_VERBOSE_LOGFILE, 0));
+                // `AddDebugSettingsTags`: the debug categories and those
+                // enabled.
+                EC_TAG_CORETW_VERBOSE_LOGFILE => {
                     let all: Vec<String> = crate::applog::CATEGORIES
                         .iter()
                         .map(|c| c.to_string())

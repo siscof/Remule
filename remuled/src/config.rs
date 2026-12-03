@@ -623,6 +623,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         see_shares: conf_int(&conf, "/eMule/SeeShare").map_or(2, |v| v.clamp(0, 2) as u8),
         chat: chat_prefs(&conf),
         verbose: conf_int(&conf, "/eMule/VerboseDebug").is_some_and(|v| v != 0),
+        verbose_logfile: conf_int(&conf, "/eMule/VerboseDebugLogfile").is_some_and(|v| v != 0),
         // `/Debug/Cat_<name>`, each off unless set on.
         debug_categories: crate::applog::CATEGORIES
             .iter()

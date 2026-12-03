@@ -1032,6 +1032,14 @@ fn debug_categories_are_listed_and_changed() {
     assert_eq!(on.children.len(), 1);
     assert_eq!(on.children[0].as_str(), "Servers");
     assert_eq!(page.child_int(EC_TAG_CORETW_VERBOSE_LOGFILE), 0);
+    // `VerboseDebugLogfile` is kept as set (amuleapi writes it).
+    set(
+        &mut s,
+        Tag::empty(EC_TAG_PREFS_CORETWEAKS).with(Tag::int(EC_TAG_CORETW_VERBOSE_LOGFILE, 1)),
+    );
+    let t = get(&s, EC_PREFS_CORETWEAKS);
+    let page = t.tag(EC_TAG_PREFS_CORETWEAKS).unwrap();
+    assert_eq!(page.child_int(EC_TAG_CORETW_VERBOSE_LOGFILE), 1);
 
     let mut list = Tag::int(EC_TAG_CORETW_DEBUG_CATEGORIES_ENABLED, 2);
     for c in ["ED2k Client", "HTTP"] {

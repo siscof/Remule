@@ -134,3 +134,24 @@ fn modules_have_amules_categories() {
     assert_eq!(CATEGORIES.len(), 44, "aMule's 45 but GUI");
     assert!(!CATEGORIES.contains(&"GUI"));
 }
+
+/// `VerboseDebugLogfile`: debug lines kept out of the log External
+/// Connections read.
+#[test]
+fn debug_lines_can_stay_out_of_the_ec_log() {
+    use tracing_subscriber::layer::SubscriberExt;
+    let sub = tracing_subscriber::registry().with(crate::applog::EcLogLayer);
+    tracing::subscriber::with_default(sub, || {
+        crate::applog::set_enabled_categories(&["Searching"]);
+        crate::applog::set_verbose(true);
+        crate::applog::set_verbose_logfile(true);
+        tracing::debug!(target: "remuled::ec_search", "logfile-only-9c2e");
+        crate::applog::set_verbose_logfile(false);
+        tracing::debug!(target: "remuled::ec_search", "both-9c2e");
+        crate::applog::set_verbose(false);
+        crate::applog::set_enabled_categories::<&str>(&[]);
+    });
+    let log = crate::applog::global().text();
+    assert!(!log.contains("logfile-only-9c2e"), "{log}");
+    assert!(log.contains("both-9c2e"), "{log}");
+}

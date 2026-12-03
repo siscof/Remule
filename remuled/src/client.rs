@@ -192,6 +192,8 @@ pub struct ClientConfig {
     pub chat: remule_core::chat::ChatPrefs,
     /// `VerboseDebug`: our debug lines logged too.
     pub verbose: bool,
+    /// `VerboseDebugLogfile`: debug lines kept out of the EC log.
+    pub verbose_logfile: bool,
     /// The debug categories enabled (`/Debug/Cat_<name>`).
     pub debug_categories: Vec<String>,
     /// `/Obfuscation/IsClientCryptLayerSupported` and the rest.
@@ -1153,6 +1155,7 @@ pub async fn run(
     crate::http::set_interface(c.egress.interface.clone());
     crate::applog::set_verbose(c.verbose);
     crate::applog::set_enabled_categories(&c.debug_categories);
+    crate::applog::set_verbose_logfile(c.verbose_logfile);
     let listener = match c.egress.listen(c.tcp_port).await {
         Ok(l) => Some(l),
         Err(e) => {
@@ -2212,6 +2215,7 @@ pub async fn run(
                         c.new_auto_down = s.new_auto_down;
                         c.alloc_full = s.alloc_full;
                         c.sparse = s.sparse;
+                        crate::applog::set_verbose_logfile(s.verbose_logfile);
                         if c.verbose != s.verbose {
                             c.verbose = s.verbose;
                             crate::applog::set_verbose(s.verbose);

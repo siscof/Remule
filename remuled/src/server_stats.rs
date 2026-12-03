@@ -95,6 +95,9 @@ pub struct ServerStats {
     pos: usize,
     state: HashMap<SocketAddrV4, Pinging>,
     next: Option<Instant>,
+    /// `IsServerCryptLayerUDPEnabled` off (obfuscation not supported): no
+    /// obfuscated pings, and nothing from a server decrypted.
+    no_crypt: bool,
 }
 
 fn addr_of(s: &ServerInfo) -> Option<SocketAddrV4> {
@@ -107,6 +110,11 @@ fn amule_ip(ip: Option<Ipv4Addr>) -> u32 {
 }
 
 impl ServerStats {
+    /// `IsServerCryptLayerUDPEnabled`: `IsClientCryptLayerSupported`.
+    pub fn set_udp_crypt(&mut self, on: bool) {
+        self.no_crypt = !on;
+    }
+
     /// `GetNextStatServer`.
     fn next_index(&mut self, n: usize) -> usize {
         if self.pos >= n {
@@ -165,7 +173,7 @@ impl ServerStats {
         let st = self.state.entry(addr).or_default();
         st.sent = Some(now);
         st.real_pinged = unix;
-        if !st.crypt_pending && public_ip.is_some() {
+        if !st.crypt_pending && public_ip.is_some() && !self.no_crypt {
             // Obfuscated first; no answer within 20 s is no failure, the
             // plain ping follows.
             st.crypt_pending = true;
@@ -229,6 +237,9 @@ impl ServerStats {
     /// The key a datagram from this server is read with: the challenge of
     /// an obfuscated ping waiting for its answer, else the server's own.
     fn key(&self, s: &ServerInfo, public_ip: Option<Ipv4Addr>) -> u32 {
+        if self.no_crypt {
+            return 0;
+        }
         let st = addr_of(s).and_then(|a| self.state.get(&a));
         match st {
             Some(st) if st.crypt_pending && st.challenge != 0 => st.challenge,
@@ -618,6 +629,32 @@ mod tests {
             s.tick(t, UNIX + 1, &mut l, None, Some(3), &mut rng),
             Some(Out::Packet { server, .. }) if server.ip == Some(*b.ip())
         ));
+    }
+
+    /// `IsServerCryptLayerUDPEnabled` off (obfuscation not supported): the
+    /// status ping goes plain though our IP is known, and an answer is not
+    /// decrypted, the server's own key unused.
+    #[test]
+    fn plain_pings_without_obfuscation_support() {
+        let mut rng = rand::thread_rng();
+        let (mut l, a, _) = list();
+        let mut s = ServerStats::default();
+        s.set_udp_crypt(false);
+        let Some(Out::Packet { server, .. }) =
+            s.tick(Instant::now(), UNIX, &mut l, Some(OURS), Some(3), &mut rng)
+        else {
+            panic!("a plain ping")
+        };
+        assert_eq!(server.ip, Some(*a.ip()));
+        let e = &mut l.entries_mut()[0];
+        e.udp_key = 0xABCD;
+        e.udp_key_ip = u32::from_le_bytes(OURS.octets());
+        e.udp_flags = flags::UDPOBFUSCATION;
+        e.obfuscation_port_udp = 4669;
+        let e = e.clone();
+        assert_eq!(s.key(&e, Some(OURS)), 0, "its key unused");
+        s.set_udp_crypt(true);
+        assert_eq!(s.key(&e, Some(OURS)), 0xABCD);
     }
 
     /// Our public IP changes: servers holding a key for another IP are

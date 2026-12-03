@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 
 use ed2k_codec::Packet;
-use ed2k_types::ed2k::client_tcp::Standard;
+use ed2k_types::ed2k::client_tcp::{Extended, Standard};
 use ed2k_types::{Md4Hash, Protocol};
 
 /// `MAX_CLIENT_MSG_LEN`: longer messages are cut to this.
@@ -44,6 +44,9 @@ pub struct ChatPrefs {
     /// `AdvancedSpamFilter`: a peer sending a URL, or more than three
     /// messages we did not answer, is a spammer.
     pub advanced_spam: bool,
+    /// `MessageUseCaptchas` (with the advanced spam filter): a peer's
+    /// first message is held until it solves a captcha.
+    pub captchas: bool,
 }
 
 impl Default for ChatPrefs {
@@ -58,6 +61,7 @@ impl Default for ChatPrefs {
             valid_sources_only: true,
             show_in_log: true,
             advanced_spam: true,
+            captchas: true,
         }
     }
 }
@@ -101,6 +105,10 @@ pub struct ChatPeer<'a> {
     pub user_hash: Md4Hash,
     pub name: Option<&'a str>,
     pub ip: Ipv4Addr,
+    /// Its hello says it takes captchas (`m_fSupportsCaptcha`).
+    pub captcha: bool,
+    /// Its strings are UTF-8 (`GetUnicodeSupport`).
+    pub unicode: bool,
 }
 
 impl ChatPeer<'_> {
@@ -127,6 +135,47 @@ struct PeerChat {
     received: u32,
     /// `m_fIsSpammer`
     spammer: bool,
+    /// `m_nChatCaptchaState`
+    captcha: CaptchaState,
+    /// `m_cCaptchasSent`
+    captchas_sent: u8,
+    /// `m_strCaptchaChallenge`
+    challenge: String,
+    /// `m_strCaptchaPendingMsg`: the message held until it is solved.
+    pending: String,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum CaptchaState {
+    #[default]
+    None,
+    ChallengeSent,
+    Solved,
+}
+
+/// What a peer that cannot do captchas is told, once (always in English).
+pub const NO_CAPTCHA_NOTICE: &str = "In order to avoid spam messages, this user requires you to \
+solve a captcha before you can send a message to him. However your client does not supports \
+captchas, so you will not be able to chat with this user.";
+
+/// `OP_MESSAGE` carrying `text`, UTF-8 for a peer that takes it, else one
+/// byte a character.
+pub fn message_packet(text: &str, unicode: bool) -> Packet {
+    let bytes: Vec<u8> = if unicode {
+        text.as_bytes().to_vec()
+    } else {
+        text.chars()
+            .map(|c| u8::try_from(c).unwrap_or(b'?'))
+            .collect()
+    };
+    let mut b = (bytes.len() as u16).to_le_bytes().to_vec();
+    b.extend_from_slice(&bytes);
+    Packet::new(Protocol::Edonkey, Standard::Message, b)
+}
+
+/// `OP_CHATCAPTCHARES`: 0 solved, 1 wrong, 2 wrong and no more tries.
+fn captcha_result(status: u8) -> Packet {
+    Packet::new(Protocol::Emule, Extended::ChatCaptchaRes, vec![status])
 }
 
 /// The chat side of the client.
@@ -190,7 +239,7 @@ impl Chat {
     }
 
     /// `ProcessChatMessage`: a message from `from`.
-    pub fn message(&mut self, from: ChatPeer<'_>, message: String) -> Outcome {
+    pub fn message(&mut self, from: ChatPeer<'_>, mut message: String) -> Outcome {
         let mut out = Outcome::default();
         // `HasValidHash`
         if from.user_hash == Md4Hash([0; 16]) {
@@ -204,6 +253,54 @@ impl Chat {
             ));
             out.ban = true;
             return out;
+        }
+        // The captcha outranks the other checks: once solved the peer is
+        // taken not to be a spammer. A first message (we never send any)
+        // from a peer that has not solved one.
+        if self.prefs.advanced_spam && self.prefs.captchas {
+            let p = self.peer(from.user_hash);
+            if p.received == 0 && p.captcha != CaptchaState::Solved {
+                if p.captcha != CaptchaState::ChallengeSent {
+                    if from.captcha {
+                        // Hold the message and send a captcha, three at most.
+                        if p.captchas_sent < 3 {
+                            let c = crate::captcha::Captcha::generate(4, &mut rand::thread_rng());
+                            p.pending = message;
+                            p.challenge = c.text;
+                            p.captcha = CaptchaState::ChallengeSent;
+                            p.captchas_sent += 1;
+                            let mut b = vec![0]; // no tags
+                            b.extend_from_slice(&c.image);
+                            out.send.push(Packet::new(
+                                Protocol::Emule,
+                                Extended::ChatCaptchaReq,
+                                b,
+                            ));
+                        }
+                    } else if p.captchas_sent < 1 {
+                        // Tell it, once, that it is not going to work out.
+                        p.captchas_sent += 1;
+                        out.send
+                            .push(message_packet(NO_CAPTCHA_NOTICE, from.unicode));
+                    }
+                    return out;
+                }
+                // The answer to our captcha.
+                if crate::captcha::matches_answer(&p.challenge, &message) {
+                    p.captcha = CaptchaState::Solved;
+                    message = std::mem::take(&mut p.pending);
+                    p.captchas_sent = 0;
+                    p.challenge.clear();
+                    out.send.push(captcha_result(0));
+                } else {
+                    p.captcha = CaptchaState::None;
+                    p.challenge.clear();
+                    p.pending.clear();
+                    out.send
+                        .push(captcha_result(if p.captchas_sent < 3 { 1 } else { 2 }));
+                    return out;
+                }
+            }
         }
         // The advanced spam filter (friends are never spammers, and we have
         // none). We never answer, so every message counts as one sent
@@ -266,6 +363,8 @@ mod tests {
             user_hash: Md4Hash([7; 16]),
             name: Some(name),
             ip: Ipv4Addr::new(10, 0, 0, 1),
+            captcha: false,
+            unicode: true,
         }
     }
 
@@ -382,13 +481,17 @@ mod tests {
 
     #[test]
     fn advertisers_and_chatterboxes_are_spammers() {
-        let mut c = Chat::default();
+        let no_captchas = || ChatPrefs {
+            captchas: false,
+            ..ChatPrefs::default()
+        };
+        let mut c = Chat::new(no_captchas());
         let o = c.message(peer("ad"), "visit www.example.org".into());
         assert_eq!(o.log, Vec::<String>::new(), "dropped quietly");
         assert!(o.ban);
         assert!(c.message(peer("ad"), "hello".into()).ban, "once a spammer");
 
-        let mut c = Chat::default();
+        let mut c = Chat::new(no_captchas());
         for i in 0..4 {
             assert!(!c.message(peer("bob"), format!("hi {i}")).ban);
         }
@@ -404,8 +507,75 @@ mod tests {
         // `FilterMessages` does not switch it off.
         let mut c = Chat::new(ChatPrefs {
             filter: false,
-            ..ChatPrefs::default()
+            ..no_captchas()
         });
         assert!(c.message(peer("ad"), "http://x".into()).ban);
+    }
+
+    #[test]
+    fn a_first_message_waits_for_a_solved_captcha() {
+        let mut c = Chat::default();
+        let mut bob = peer("bob");
+        bob.captcha = true;
+        let o = c.message(bob, "the real message".into());
+        assert!(o.log.is_empty() && !o.ban, "held");
+        assert_eq!(o.send.len(), 1);
+        let req = &o.send[0];
+        assert_eq!(req.opcode, u8::from(Extended::ChatCaptchaReq));
+        assert_eq!(&req.payload[..3], b"\0BM");
+        let challenge = c.peers[&bob.user_hash].challenge.clone();
+        assert_eq!(challenge.len(), 4);
+
+        // A wrong answer: told so, and another captcha for the next one.
+        let o = c.message(bob, "nope".into());
+        assert_eq!(o.send, [captcha_result(1)]);
+        assert!(o.log.is_empty());
+        let o = c.message(bob, "the real message".into());
+        assert_eq!(o.send[0].opcode, u8::from(Extended::ChatCaptchaReq));
+        let challenge = c.peers[&bob.user_hash].challenge.clone();
+        let o = c.message(bob, format!("it says {}", challenge.to_lowercase()));
+        assert_eq!(o.send, [captcha_result(0)]);
+        assert_eq!(
+            o.log,
+            ["New message from 'bob' (IP:10.0.0.1): the real message"],
+            "the held message, shown"
+        );
+        // Solved: no more captchas.
+        let o = c.message(bob, "more".into());
+        assert!(o.send.is_empty() && o.log.len() == 1);
+
+        // Three wrong answers: no more tries.
+        let mut c = Chat::default();
+        for n in 1..=3u8 {
+            assert_eq!(c.message(bob, "hi".into()).send.len(), 1);
+            let o = c.message(bob, "wrong".into());
+            assert_eq!(o.send, [captcha_result(if n < 3 { 1 } else { 2 })]);
+        }
+        let o = c.message(bob, "hi".into());
+        assert!(o.send.is_empty() && o.log.is_empty(), "ignored");
+    }
+
+    #[test]
+    fn a_peer_without_captchas_is_told_once_and_not_heard() {
+        let mut c = Chat::default();
+        let o = c.message(peer("old"), "hello".into());
+        assert_eq!(o.send, [message_packet(NO_CAPTCHA_NOTICE, true)]);
+        assert!(o.log.is_empty() && !o.ban);
+        let o = c.message(peer("old"), "hello?".into());
+        assert_eq!(o, Outcome::default(), "only once");
+        // Off, or without the advanced filter, it is heard.
+        for prefs in [
+            ChatPrefs {
+                captchas: false,
+                ..ChatPrefs::default()
+            },
+            ChatPrefs {
+                advanced_spam: false,
+                ..ChatPrefs::default()
+            },
+        ] {
+            let mut c = Chat::new(prefs);
+            assert_eq!(c.message(peer("old"), "hello".into()).log.len(), 1);
+        }
     }
 }

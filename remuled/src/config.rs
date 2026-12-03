@@ -370,6 +370,7 @@ pub fn chat_prefs(conf: &ConfFile) -> remule_core::chat::ChatPrefs {
         valid_sources_only: flag("/eMule/MessageFromValidSourcesOnly", d.valid_sources_only),
         show_in_log: flag("/eMule/ShowMessagesInLog", d.show_in_log),
         advanced_spam: flag("/eMule/AdvancedSpamFilter", d.advanced_spam),
+        captchas: flag("/eMule/MessageUseCaptchas", d.captchas),
     }
 }
 

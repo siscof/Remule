@@ -115,7 +115,14 @@ pub(crate) fn peer(name: &str) -> Hello {
 /// filtered and its sender banned, from the change on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn messages_reach_the_log_or_get_their_sender_banned() {
-    let mut c = client("chat-log", ChatPrefs::default()).await;
+    let mut c = client(
+        "chat-log",
+        ChatPrefs {
+            captchas: false,
+            ..ChatPrefs::default()
+        },
+    )
+    .await;
     chat_with(c.port, &peer("bob"), &[message("hello there")]).await;
     assert_eq!(
         next_chat(&mut c.reports).await.as_deref(),
@@ -129,6 +136,7 @@ async fn messages_reach_the_log_or_get_their_sender_banned() {
         .send(Command::SetTuning(Tuning {
             chat: ChatPrefs {
                 filter_all: true,
+                captchas: false,
                 ..ChatPrefs::default()
             },
             ..Tuning::default()
@@ -142,4 +150,39 @@ async fn messages_reach_the_log_or_get_their_sender_banned() {
     assert!(c
         .bans
         .is_banned(Ipv4Addr::LOCALHOST, std::time::Instant::now()));
+}
+
+/// `MessageUseCaptchas`: a peer that takes captchas is sent one for its
+/// first message, which is not logged yet; one that does not is told it
+/// cannot chat with us.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_message_gets_a_captcha_back() {
+    use ed2k_types::ed2k::client_tcp::Extended;
+    let mut c = client("chat-captcha", ChatPrefs::default()).await;
+    let got = chat_with(c.port, &peer("bob"), &[message("hello")]).await;
+    let req = got
+        .iter()
+        .find(|p| p.opcode == u8::from(Extended::ChatCaptchaReq))
+        .expect("a captcha");
+    assert_eq!(&req.payload[..3], b"\0BM");
+
+    let mut old = Hello::amule(Md4Hash([0x43; 16]), 8, 4662, "old");
+    old.misc2.as_mut().unwrap().captcha = false;
+    let got = chat_with(c.port, &old, &[message("hello")]).await;
+    let notice = got
+        .iter()
+        .find(|p| crate::chat::is_message(p))
+        .expect("told");
+    assert_eq!(
+        crate::chat::read_message(notice, true).as_deref(),
+        Some(crate::chat::NO_CAPTCHA_NOTICE)
+    );
+    // Neither was logged.
+    assert_eq!(
+        tokio::time::timeout(Duration::from_millis(300), next_chat(&mut c.reports))
+            .await
+            .ok()
+            .flatten(),
+        None
+    );
 }

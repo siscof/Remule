@@ -28,6 +28,7 @@
 pub mod bans;
 pub mod blocks;
 pub mod buddy;
+pub mod captcha;
 pub mod chat;
 pub mod credits;
 pub mod download_queue;

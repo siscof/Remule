@@ -785,6 +785,13 @@ async fn changed_tuning_reaches_the_client() {
         0,
         expect.clone(),
     );
+    expect.chat.captchas = false;
+    change(
+        EC_TAG_PREFS_MESSAGEFILTER,
+        EC_TAG_MSGFILTER_CAPTCHA,
+        0,
+        expect.clone(),
+    );
     expect.chat.words = "spam".into();
     changes.push((
         Packet::new(EC_OP_SET_PREFERENCES).with(

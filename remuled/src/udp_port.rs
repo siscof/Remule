@@ -117,13 +117,14 @@ pub fn encode(d: &UdpOut, public_ip: Option<Ipv4Addr>) -> (Vec<u8>, bool) {
 impl UdpPort {
     /// Bind `port` on every address; eD2k datagrams go to `ed2k`.
     pub async fn bind(
+        egress: &remule_net::Egress,
         port: u16,
         user_hash: Md4Hash,
         ed2k: mpsc::UnboundedSender<Ed2kDatagram>,
         overhead: Arc<Overhead>,
         bans: Arc<BanList>,
     ) -> std::io::Result<UdpPort> {
-        let socket = Arc::new(UdpSocket::bind(("0.0.0.0", port)).await?);
+        let socket = Arc::new(egress.udp(port).await?);
         let port = socket.local_addr()?.port();
         let kad_in: KadIn = Arc::default();
         let trace = crate::kad::trace_from_env();
@@ -297,9 +298,16 @@ mod tests {
     async fn banned_addresses_are_dropped() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let bans = Arc::new(BanList::default());
-        let port = UdpPort::bind(0, Md4Hash([0x42; 16]), tx, Arc::default(), bans.clone())
-            .await
-            .unwrap();
+        let port = UdpPort::bind(
+            &Default::default(),
+            0,
+            Md4Hash([0x42; 16]),
+            tx,
+            Arc::default(),
+            bans.clone(),
+        )
+        .await
+        .unwrap();
         let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port.port);
         let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let ping = [0xC5, 0x90, 1, 2, 3];

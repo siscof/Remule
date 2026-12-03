@@ -12,7 +12,6 @@ use ed2k_codec::Packet;
 use ed2k_types::Md4Hash;
 use remule_net::overhead::Link;
 use remule_net::{establish, Bandwidth, ConnConfig, Handshake, NetError, Overhead, Priority};
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
@@ -60,6 +59,8 @@ pub struct ConnectOptions {
     pub connect_timeout: Duration,
     /// Where the packets each way are counted.
     pub overhead: Option<Arc<Overhead>>,
+    /// Where the connection leaves from (`/eMule/Address`).
+    pub egress: remule_net::Egress,
 }
 
 impl ConnectOptions {
@@ -71,6 +72,7 @@ impl ConnectOptions {
             bandwidth: Arc::new(Bandwidth::unlimited()),
             connect_timeout: Duration::from_secs(10),
             overhead: None,
+            egress: Default::default(),
         }
     }
 }
@@ -113,7 +115,7 @@ impl ServerClient {
         addr: SocketAddr,
         options: ConnectOptions,
     ) -> Result<(ServerClient, Login), ClientError> {
-        let stream = timeout(options.connect_timeout, TcpStream::connect(addr))
+        let stream = timeout(options.connect_timeout, options.egress.connect(addr))
             .await
             .map_err(|_| ClientError::Timeout("connecting"))??;
         let _ = stream.set_nodelay(true);

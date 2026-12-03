@@ -104,15 +104,16 @@ impl ServerUdp {
     /// Bind `port` (the TCP port + 3); when it is taken, any port, so
     /// answers still come back.
     pub async fn bind(
+        egress: &remule_net::Egress,
         port: u16,
         incoming: mpsc::UnboundedSender<(SocketAddrV4, Vec<u8>)>,
         overhead: Arc<Overhead>,
     ) -> std::io::Result<ServerUdp> {
-        let socket = match UdpSocket::bind(("0.0.0.0", port)).await {
+        let socket = match egress.udp(port).await {
             Ok(s) => s,
             Err(e) => {
                 warn!("Server UDP port {port}: {e}; using another");
-                UdpSocket::bind(("0.0.0.0", 0)).await?
+                egress.udp(0).await?
             }
         };
         let socket = Arc::new(socket);

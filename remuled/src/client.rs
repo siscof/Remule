@@ -186,6 +186,9 @@ pub struct ClientConfig {
     /// Who may connect plain while obfuscation is required: the servers
     /// we log into, the Kad nodes checking our port.
     pub test_ips: remule_core::obfuscation::TestIps,
+    /// `/eMule/Address`: where our P2P sockets bind and our connections
+    /// leave from.
+    pub egress: remule_net::Egress,
     /// `SafeServerConnect`: one login attempt at a time, rather than two.
     pub safe_connect: bool,
     /// `SmartIdCheck` and `SmartIdState`: LowIDs refused after a HighID.
@@ -380,6 +383,7 @@ fn attempt(a: Attempt, c: &ClientConfig) -> Attempting {
     let mut opts = ConnectOptions::new(login);
     opts.obfuscate = a.obfuscated;
     opts.overhead = Some(c.overhead.clone());
+    opts.egress = c.egress.clone();
     // OP_GETSERVERLIST after the login, with AddServerListFromServer.
     opts.session.ask_server_list = c.add_servers_from_server;
     Box::pin(async move {
@@ -1038,7 +1042,7 @@ pub async fn run(
     // Firewall checks answered; each ends with where a UDP ack goes, if one.
     let mut connect_backs: JoinSet<Option<SocketAddrV4>> = JoinSet::new();
 
-    let listener = match tokio::net::TcpListener::bind(("0.0.0.0", c.tcp_port)).await {
+    let listener = match c.egress.listen(c.tcp_port).await {
         Ok(l) => Some(l),
         Err(e) => {
             warn!("TCP port {}: {e} (no callbacks)", c.tcp_port);
@@ -1054,6 +1058,7 @@ pub async fn run(
         None
     } else {
         match UdpPort::bind(
+            &c.egress,
             c.udp_port,
             c.user_hash,
             ed2k_udp_tx,
@@ -1073,6 +1078,7 @@ pub async fn run(
     // The server UDP port (TCP + 3): global searches over the other servers.
     let (server_udp_tx, mut server_udp_rx) = mpsc::unbounded_channel();
     let server_udp = match crate::server_udp::ServerUdp::bind(
+        &c.egress,
         c.tcp_port.saturating_add(3),
         server_udp_tx,
         c.overhead.clone(),
@@ -1141,6 +1147,7 @@ pub async fn run(
     dc.udp = udp_port.as_ref().map(|_| udp_out_tx);
     dc.overhead = Some(c.overhead.clone());
     dc.test_ips = c.test_ips.clone();
+    dc.egress = c.egress.clone();
     let (cmd, cmd_rx) = mpsc::unbounded_channel();
     let (rep_tx, mut reports) = mpsc::unbounded_channel();
     let uploader = match &shares {
@@ -1212,6 +1219,7 @@ pub async fn run(
                     strict_aich_publishers: c.kad_strict_aich,
                     connect_options: c.obfuscation.connect_options(),
                     test_ips: c.test_ips.clone(),
+                    egress: c.egress.clone(),
                     ip_filter: c.ip_filter.clone(),
                 },
             )
@@ -1736,8 +1744,9 @@ pub async fn run(
                                 _ => 0,
                             };
                             let overhead = c.overhead.clone();
+                            let egress = c.egress.clone();
                             connect_backs.spawn(async move {
-                                match firewall::connect_back(tcp, user_hash, connect_options, hello, overhead).await {
+                                match firewall::connect_back(&egress, tcp, user_hash, connect_options, hello, overhead).await {
                                     Ok(firewall::Ack::Tcp) => None,
                                     Ok(firewall::Ack::Udp) => Some(udp),
                                     Err(e) => {
@@ -2795,6 +2804,7 @@ async fn restart_kad(
                 strict_aich_publishers: c.kad_strict_aich,
                 connect_options: c.obfuscation.connect_options(),
                 test_ips: c.test_ips.clone(),
+                egress: c.egress.clone(),
                 ip_filter: c.ip_filter.clone(),
             },
         )

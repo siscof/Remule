@@ -4,6 +4,7 @@
 //! * [`codec`]: eD2k TCP framing for `tokio_util::codec`.
 //! * [`conn`]: a connection: obfuscation handshake, then a packet reader and
 //!   writer that run apart, both throttled.
+//! * [`egress`]: where our sockets bind and our connections leave from.
 //! * [`throttle`]: the global upload and download buckets.
 //! * [`limits`]: connection limits and a listener that honours them.
 //! * [`udp`]: a throttled UDP socket.
@@ -11,6 +12,7 @@
 
 pub mod codec;
 pub mod conn;
+pub mod egress;
 pub mod limits;
 pub mod overhead;
 pub mod throttle;
@@ -18,6 +20,7 @@ pub mod udp;
 
 pub use codec::{CodecError, PacketCodec};
 pub use conn::{establish, ConnConfig, Handshake, NetError, PacketReader, PacketWriter};
+pub use egress::Egress;
 pub use limits::{ConnectionLimiter, ConnectionLimits, Listener, Permit};
 pub use overhead::Overhead;
 pub use throttle::{Bandwidth, Priority, RateLimiter};

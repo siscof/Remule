@@ -184,6 +184,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         endgame: true,
         see_shares: 2,
         test_ips: Default::default(),
+        egress: Default::default(),
         obfuscation: Default::default(),
         safe_connect: false,
         smart_id: Default::default(),

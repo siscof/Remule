@@ -295,6 +295,7 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         endgame: true,
         see_shares: 2,
         test_ips: Default::default(),
+        egress: Default::default(),
         obfuscation: Default::default(),
         safe_connect: false,
         smart_id: Default::default(),

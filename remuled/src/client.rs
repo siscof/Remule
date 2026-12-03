@@ -884,6 +884,16 @@ fn new_download(
     })
 }
 
+/// `IsServerCryptLayerUDPEnabled` (`IsClientCryptLayerSupported`): our
+/// public IP as the server UDP port's obfuscation goes by it, none when
+/// obfuscation is off, so no server's key is used.
+fn server_crypt_ip(
+    c: &ClientConfig,
+    public_ip: Option<std::net::Ipv4Addr>,
+) -> Option<std::net::Ipv4Addr> {
+    public_ip.filter(|_| c.obfuscation.supported())
+}
+
 /// What the status pings want done: sent, or a dead server dropped.
 async fn stats_out(
     u: &crate::server_udp::ServerUdp,
@@ -1138,6 +1148,7 @@ pub async fn run(
     }
     // The servers' status pings.
     let mut server_stats = crate::server_stats::ServerStats::default();
+    server_stats.set_udp_crypt(c.obfuscation.supported());
     // Sources asked of the other servers over UDP, and the downloads seen
     // wanting sources (the new ones go first).
     let mut global_sources = crate::global_sources::GlobalSources::default();
@@ -1539,7 +1550,7 @@ pub async fn run(
                 };
                 if let Some(ask) = searches.sweep(Instant::now(), server_list.entries(), connected) {
                     if let Some(u) = &server_udp {
-                        u.send(&ask.packet, &ask.server, public_ip).await;
+                        u.send(&ask.packet, &ask.server, server_crypt_ip(&c, public_ip)).await;
                     }
                 }
             }
@@ -1548,7 +1559,7 @@ pub async fn run(
             d = server_udp_rx.recv() => {
                 if let Some((from, datagram)) = d {
                     if let Some(u) = &server_udp {
-                        let plain = crate::server_udp::decode(&datagram, from, server_list.entries(), public_ip);
+                        let plain = crate::server_udp::decode(&datagram, from, server_list.entries(), server_crypt_ip(&c, public_ip));
                         u.count_received(&datagram, &plain);
                         if u.trace() {
                             eprintln!(
@@ -1582,7 +1593,7 @@ pub async fn run(
                     }
                     if let Some(u) = &server_udp {
                         for o in inc.out {
-                            stats_out(u, o, &mut server_list, &mut connector, public_ip).await;
+                            stats_out(u, o, &mut server_list, &mut connector, server_crypt_ip(&c, public_ip)).await;
                         }
                     }
                 }
@@ -2132,6 +2143,7 @@ pub async fn run(
                         c.smart_id.on = s.smart_id_check;
                         if s.obfuscation != c.obfuscation {
                             c.obfuscation = s.obfuscation;
+                            server_stats.set_udp_crypt(s.obfuscation.supported());
                             let _ = cmd.send(Command::SetObfuscation(s.obfuscation));
                             if let Some(k) = &kad_node {
                                 k.handle.set_connect_options(s.obfuscation.connect_options()).await;
@@ -2536,7 +2548,7 @@ pub async fn run(
                                     .map(|f| crate::global_sources::Wanted { hash: f.hash, size: f.size })
                                     .collect();
                                 if let Some(ask) = global_sources.send(now, &downloads, server_list.entries(), connected_addr) {
-                                    u.send(&ask.packet, &ask.server, public_ip).await;
+                                    u.send(&ask.packet, &ask.server, server_crypt_ip(&c, public_ip)).await;
                                 }
                             }
                         }
@@ -2549,7 +2561,7 @@ pub async fn run(
                         &mut rand::thread_rng(),
                     );
                     if let Some(o) = o {
-                        stats_out(u, o, &mut server_list, &mut connector, public_ip).await;
+                        stats_out(u, o, &mut server_list, &mut connector, server_crypt_ip(&c, public_ip)).await;
                     }
                 }
                 if let Some(next) = connector.poll(now) {

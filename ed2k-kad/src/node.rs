@@ -380,6 +380,9 @@ pub struct Kad {
     /// sends when the routing table knows it at a Kad version before
     /// 0x09, which cannot have meant it.
     pub strict_aich_publishers: bool,
+    /// Our connect options (`GetMyConnectOptions(true, false)`): bit 0
+    /// obfuscation supported, 1 requested, 2 required.
+    pub connect_options: u8,
     wire: Vec<Wire>,
     /// Legacy challenges out (`CPacketTracking::listChallengeRequests`):
     /// IP, when, the contact, the challenge.
@@ -440,6 +443,7 @@ impl Kad {
             shown_firewalled: true,
             trace_wire: false,
             strict_aich_publishers: false,
+            connect_options: 0x03,
             wire: Vec::new(),
             challenges: Vec::new(),
             serving_buddy: false,
@@ -775,8 +779,7 @@ impl Kad {
             KadPacket::Firewalled2Req {
                 tcp_port: self.cfg.tcp_port,
                 user_hash: UInt128::from_be_bytes(self.cfg.user_hash.0),
-                // GetMyConnectOptions(true, false): crypt supported and requested.
-                connect_options: 0x03,
+                connect_options: self.connect_options,
             }
         } else {
             KadPacket::FirewalledReq {

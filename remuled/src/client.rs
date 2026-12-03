@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use ed2k_formats::cryptkey_dat::CryptKey;
 use ed2k_kad::node::Event as KadEvent;
 use ed2k_kad::search::Found;
-use ed2k_peer::hello::{CryptSettings, MiscOptions2};
+use ed2k_peer::hello::MiscOptions2;
 use ed2k_peer::secident::Identity;
 use ed2k_peer::Hello;
 use ed2k_server::session::Event as ServerEvent;
@@ -178,6 +178,8 @@ pub struct ClientConfig {
     /// `Endgame`: near a download's end, a source out of blocks takes
     /// them from one less than half as fast.
     pub endgame: bool,
+    /// `/Obfuscation/IsClientCryptLayerSupported` and the rest.
+    pub obfuscation: remule_core::obfuscation::Obfuscation,
     /// `SafeServerConnect`: one login attempt at a time, rather than two.
     pub safe_connect: bool,
     /// `SmartIdCheck` and `SmartIdState`: LowIDs refused after a HighID.
@@ -365,7 +367,10 @@ type Attempts = tokio::task::JoinSet<(Attempt, Result<(ServerClient, Login), (St
 /// Connect to and log into `a.addr`, within [`ATTEMPT_TIMEOUT`].
 fn attempt(a: Attempt, c: &ClientConfig) -> Attempting {
     let mut login = LoginInfo::new(c.user_hash, c.tcp_port, c.nick.clone());
-    login.crypt_requested = a.obfuscated;
+    // `SRVCAP_SUPPORTCRYPT` and the rest, as the preferences say.
+    login.crypt_supported = c.obfuscation.supported();
+    login.crypt_requested = c.obfuscation.requested();
+    login.crypt_required = c.obfuscation.required();
     let mut opts = ConnectOptions::new(login);
     opts.obfuscate = a.obfuscated;
     opts.overhead = Some(c.overhead.clone());
@@ -1103,11 +1108,7 @@ pub async fn run(
     // `GetAdvertisedKadVersion`: advertised whether Kad runs or not.
     ours.misc2 = Some(MiscOptions2::amule(
         ed2k_kad::node::VERSION,
-        CryptSettings {
-            supported: true,
-            requested: true,
-            required: false,
-        },
+        c.obfuscation.hello(),
     ));
     let mut qc = QueueConfig::new(ours, c.incoming.clone());
     qc.max_connections = c.max_connections;
@@ -1119,6 +1120,7 @@ pub async fn run(
     qc.bans = c.bans.clone();
     qc.src_seeds = c.src_seeds;
     qc.endgame = c.endgame;
+    qc.obfuscation = c.obfuscation;
     let ours_for_upload = qc.ours.clone();
     let ours_for_checks = qc.ours.clone();
     let queue = DownloadQueue::new(qc);
@@ -1193,6 +1195,7 @@ pub async fn run(
                     allow_lan: c.allow_lan,
                     trace_wire: kad::trace_from_env(),
                     strict_aich_publishers: c.kad_strict_aich,
+                    connect_options: c.obfuscation.connect_options(),
                     ip_filter: c.ip_filter.clone(),
                 },
             )
@@ -2067,6 +2070,13 @@ pub async fn run(
                         }
                         c.server_keepalive = s.server_keepalive;
                         c.smart_id.on = s.smart_id_check;
+                        if s.obfuscation != c.obfuscation {
+                            c.obfuscation = s.obfuscation;
+                            let _ = cmd.send(Command::SetObfuscation(s.obfuscation));
+                            if let Some(k) = &kad_node {
+                                k.handle.set_connect_options(s.obfuscation.connect_options()).await;
+                            }
+                        }
                         if s.kad_strict_aich != c.kad_strict_aich {
                             c.kad_strict_aich = s.kad_strict_aich;
                             if let Some(k) = &kad_node {
@@ -2518,7 +2528,7 @@ pub async fn run(
                             running,
                             route,
                             c.tcp_port,
-                            0x03,
+                            c.obfuscation.connect_options(),
                             unix_now().into(),
                         )
                     };
@@ -2764,6 +2774,7 @@ async fn restart_kad(
                 allow_lan: c.allow_lan,
                 trace_wire: kad::trace_from_env(),
                 strict_aich_publishers: c.kad_strict_aich,
+                connect_options: c.obfuscation.connect_options(),
                 ip_filter: c.ip_filter.clone(),
             },
         )

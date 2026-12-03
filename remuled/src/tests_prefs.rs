@@ -556,6 +556,11 @@ async fn changed_settings_reach_the_client() {
             assert!(sw.new_auto_down, "on by default");
             assert!(!sw.alloc_full, "off by default");
             assert!(sw.sparse, "on by default");
+            assert_eq!(
+                sw.obfuscation,
+                remule_core::obfuscation::Obfuscation::default(),
+                "supported and requested by default"
+            );
             assert!(sw.score, "on by default");
             assert!(!sw.online_sig, "off by default");
             assert_eq!(sw.online_sig_every, std::time::Duration::from_secs(5));

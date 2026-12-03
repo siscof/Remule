@@ -346,11 +346,16 @@ impl ServerClient {
             .await
     }
 
-    /// Ask for sources of a file (the answer is an [`Event::FoundSources`]).
+    /// Ask for sources of a file (the answer is an [`Event::FoundSources`]):
+    /// with their obfuscation settings when we support obfuscation and the
+    /// server can tell them (`OP_GETSOURCES_OBFU`).
     pub async fn get_sources(&self, hash: Md4Hash, size: u64) -> Result<(), ClientError> {
-        let obfu = lock(&self.session).info().tcp_flags
-            & ed2k_types::ed2k::server_tcp::flags::TCPOBFUSCATION
-            != 0;
+        let obfu = {
+            let session = lock(&self.session);
+            session.login().crypt_supported
+                && session.info().tcp_flags & ed2k_types::ed2k::server_tcp::flags::TCPOBFUSCATION
+                    != 0
+        };
         self.send(packets::get_sources(hash, size, obfu)).await
     }
 }

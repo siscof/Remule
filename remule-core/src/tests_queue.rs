@@ -2301,3 +2301,47 @@ fn without_the_endgame_a_slow_source_keeps_its_blocks() {
     assert!(!w.completed());
     assert!(w.q.stats().received < ENDGAME_SIZE);
 }
+
+/// `IsClientCryptLayerSupported` off: a source that requires obfuscation
+/// is not taken, the others are connected to plain, and our hello says
+/// none of it.
+#[test]
+fn without_obfuscation_support_sources_that_require_it_are_refused() {
+    let (dir, d, h, _) = setup("q-no-crypt");
+    let mut q = DownloadQueue::new(config(&dir));
+    q.set_obfuscation(c_obf(false));
+    let pf = PartFile::create(&dir.temp(), "test file.bin", h.ed2k, SIZE).unwrap();
+    assert!(q.add_file(pf));
+    let misc2 = q.config().ours.misc2.unwrap();
+    assert!(!misc2.supports_crypt && !misc2.requests_crypt && !misc2.requires_crypt);
+    let s = seeder_at(1, &d, &h, PartStatus::Complete);
+    let mut needs = s.endpoint();
+    needs.crypt = crypt::SUPPORTED | crypt::REQUESTED | crypt::REQUIRED;
+    let now = Instant::now();
+    assert!(q.add_source(h.ed2k, needs, Origin::Manual, now).is_empty());
+    assert_eq!(q.source_count(&h.ed2k), 0);
+    let mut asks = s.endpoint();
+    asks.crypt = crypt::SUPPORTED | crypt::REQUESTED;
+    let mut out = q.add_source(h.ed2k, asks, Origin::Manual, now);
+    out.extend(q.tick(now));
+    assert!(
+        out.iter().any(|a| matches!(
+            a,
+            Action::Connect {
+                obfuscate_for: None,
+                ..
+            }
+        )),
+        "{out:?}"
+    );
+    // Supported again: obfuscated, as the source asks.
+    q.set_obfuscation(c_obf(true));
+    assert!(q.config().ours.misc2.unwrap().supports_crypt);
+}
+
+fn c_obf(supported: bool) -> crate::obfuscation::Obfuscation {
+    crate::obfuscation::Obfuscation {
+        supported,
+        ..Default::default()
+    }
+}

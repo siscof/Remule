@@ -1274,6 +1274,8 @@ pub struct Switches {
     pub alloc_full: bool,
     /// `/eMule/CreateSparseFiles` (EC carries its opposite).
     pub sparse: bool,
+    /// `/Obfuscation/IsClientCryptLayerSupported` and the rest.
+    pub obfuscation: remule_core::obfuscation::Obfuscation,
     /// `/eMule/OnlineSignature`, and `OnlineSignatureUpdate` (seconds).
     pub online_sig: bool,
     pub online_sig_every: std::time::Duration,
@@ -1625,6 +1627,10 @@ impl PrefStore {
             new_auto_down: self.int(EC_TAG_FILES_NEW_AUTO_DL_PRIO) != 0,
             alloc_full: self.int(EC_TAG_FILES_ALLOC_FULL_SIZE) != 0,
             sparse: self.int(EC_TAG_FILES_CREATE_NORMAL) == 0,
+            obfuscation: remule_core::obfuscation::Obfuscation {
+                supported: self.int(EC_TAG_SECURITY_OBFUSCATION_SUPPORTED) != 0,
+                ..Default::default()
+            },
             online_sig: self.int(EC_TAG_ONLINESIG_ENABLED) != 0,
             online_sig_every: std::time::Duration::from_secs(self.int(EC_TAG_ONLINESIG_UPDATE)),
             min_free_space: crate::config::min_free_space(

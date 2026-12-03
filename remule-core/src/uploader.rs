@@ -284,6 +284,11 @@ impl Uploader {
     }
 
     /// Our Kad UDP port in our hellos (0: Kad not connected).
+    /// Our hellos' obfuscation bits, from now on.
+    pub fn set_obfuscation(&mut self, o: crate::obfuscation::Obfuscation) {
+        o.apply(&mut self.ours);
+    }
+
     /// Our nick, in the hellos from now on.
     pub fn set_nick(&mut self, nick: &str) {
         self.ours.name = Some(nick.to_string());
@@ -464,8 +469,9 @@ impl Uploader {
     fn obfuscate_for(&self, hello: &Hello) -> bool {
         let theirs = hello.misc2.unwrap_or_default();
         let ours = self.ours.misc2.unwrap_or_default();
-        theirs.supports_crypt
-            && (theirs.requires_crypt || theirs.requests_crypt || ours.requests_crypt)
+        ours.supports_crypt
+            && theirs.supports_crypt
+            && (theirs.requests_crypt || ours.requests_crypt)
     }
 
     /// A callback connection of ours is up: say hello.

@@ -174,6 +174,7 @@ pub async fn run(a: KadArgs) -> Result<(), String> {
         allow_lan: a.allow_lan,
         trace_wire: remuled::kad::trace_from_env(),
         strict_aich_publishers: false,
+        connect_options: 0x03,
         ip_filter: None,
     })
     .await?;

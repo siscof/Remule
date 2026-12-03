@@ -598,7 +598,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
             if let Some(w) = warning {
                 tracing::warn!("{w}");
             }
-            e
+            e.with_interface(conf.get("/eMule/NetworkInterface").unwrap_or_default())
         },
         obfuscation: remule_core::obfuscation::Obfuscation {
             supported: conf_int(&conf, "/Obfuscation/IsClientCryptLayerSupported")

@@ -108,7 +108,7 @@ fn an_amule_directory_loads() {
     std::fs::create_dir_all(shared.join("c")).unwrap();
     std::fs::write(
         dir.join("amule.conf"),
-        "[eMule]\nNick=tester\nPort=4999\nAddress=127.0.0.1\nUDPPort=4998\nMaxUpload=40\nMaxDownload=0\n\
+        "[eMule]\nNick=tester\nPort=4999\nAddress=127.0.0.1\nNetworkInterface=lo\nUDPPort=4998\nMaxUpload=40\nMaxDownload=0\n\
          MaxConnections=77\nTempDir=tmp\nFilterLanIPs=0\nConnectToKad=1\nConnectToED2K=1\n\
          SlotAllocation=0\nQueueSizePref=7\nMaxSourcesPerFile=80\nShareHiddenFiles=1\n\
          ServerKeepAliveTimeout=3\nKadSourceReaskMinutes=40\nKadStrictAichPublishers=1\n\
@@ -151,6 +151,7 @@ fn an_amule_directory_loads() {
     assert!(c.kad_strict_aich);
     assert!(c.src_seeds);
     assert_eq!(c.egress.address, Some(std::net::Ipv4Addr::LOCALHOST));
+    assert_eq!(c.egress.interface.as_deref(), Some("lo"));
     assert!(!c.obfuscation.supported());
     assert!(!c.obfuscation.requested(), "not without support");
     assert!(c.obfuscation.required && !c.obfuscation.required());

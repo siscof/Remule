@@ -5,6 +5,15 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// `/eMule/NetworkInterface`: HTTP goes out through it too (set once at
+/// start, as aMule's HTTP session takes it at construction).
+static INTERFACE: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+/// The interface HTTP requests are bound to from now on.
+pub fn set_interface(name: Option<String>) {
+    *INTERFACE.write().unwrap_or_else(|e| e.into_inner()) = name;
+}
+
 /// `MAX_HTTP_DOWNLOAD_SIZE`.
 pub const MAX_DOWNLOAD: u64 = 256 * 1024 * 1024;
 /// The whole request, connect to last byte.
@@ -25,12 +34,23 @@ pub async fn fetch_if_newer(
     url: &str,
     since: Option<SystemTime>,
 ) -> Result<Option<Vec<u8>>, String> {
-    let client = reqwest::Client::builder()
+    #[allow(unused_mut)]
+    let mut builder = reqwest::Client::builder()
         .user_agent("aMule")
         .connect_timeout(Duration::from_secs(30))
-        .timeout(TIMEOUT)
-        .build()
-        .map_err(|e| e.to_string())?;
+        .timeout(TIMEOUT);
+    let interface = INTERFACE.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(name) = interface {
+        // Where it can be bound; elsewhere, as where aMule cannot bind its
+        // HTTP, it follows the default route.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            builder = builder.interface(&name);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = name;
+    }
+    let client = builder.build().map_err(|e| e.to_string())?;
     let mut req = client.get(url);
     if let Some(t) = since {
         let date = http_date(t);

@@ -331,7 +331,8 @@ fn part_data_len(p: &Packet) -> u64 {
 }
 
 enum How {
-    Outgoing(SocketAddr, Handshake),
+    /// To this address, leaving as the egress says.
+    Outgoing(SocketAddr, Handshake, remule_net::Egress),
     Incoming(TcpStream, Handshake),
 }
 
@@ -343,14 +344,13 @@ async fn conn_task(
     cfg: ConnConfig,
     sent: Arc<std::sync::atomic::AtomicU64>,
     obfuscated: Arc<std::sync::atomic::AtomicBool>,
-    egress: remule_net::Egress,
 ) {
     let how_addr = match &how {
-        How::Outgoing(a, _) => Some(*a),
+        How::Outgoing(a, ..) => Some(*a),
         How::Incoming(s, _) => s.peer_addr().ok(),
     };
     let (stream, handshake, outgoing) = match how {
-        How::Outgoing(addr, hs) => {
+        How::Outgoing(addr, hs, egress) => {
             match tokio::time::timeout(CONNECTION_TIMEOUT, egress.connect(addr)).await {
                 Ok(Ok(s)) => (s, hs, true),
                 _ => {
@@ -521,7 +521,6 @@ pub async fn run_with(
             conn_cfg.clone(),
             sent.clone(),
             obfuscated.clone(),
-            config.egress.clone(),
         ));
         conns.insert(
             conn,
@@ -985,7 +984,11 @@ pub async fn run_with(
                         None => Handshake::Plain,
                     };
                     peer_addrs.insert(conn, addr);
-                    spawn(conn, How::Outgoing(addr, hs), &mut conns);
+                    spawn(
+                        conn,
+                        How::Outgoing(addr, hs, config.egress.clone()),
+                        &mut conns,
+                    );
                 }
                 Action::Send { conn, packets } => {
                     if let Some(h) = conns.get(&conn) {

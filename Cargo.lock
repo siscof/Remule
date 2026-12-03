@@ -3598,10 +3598,12 @@ dependencies = [
  "ed2k-codec",
  "ed2k-crypto",
  "ed2k-types",
+ "libc",
  "rand 0.8.5",
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]

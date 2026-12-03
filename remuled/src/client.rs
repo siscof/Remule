@@ -181,6 +181,8 @@ pub struct ClientConfig {
     /// `SeeShare`: who may see our shared files (0 everybody, 1 friends,
     /// 2 nobody).
     pub see_shares: u8,
+    /// `VerboseDebug`: our debug lines logged too.
+    pub verbose: bool,
     /// `/Obfuscation/IsClientCryptLayerSupported` and the rest.
     pub obfuscation: remule_core::obfuscation::Obfuscation,
     /// Who may connect plain while obfuscation is required: the servers
@@ -1060,6 +1062,7 @@ pub async fn run(
         }
     }
     crate::http::set_interface(c.egress.interface.clone());
+    crate::applog::set_verbose(c.verbose);
     let listener = match c.egress.listen(c.tcp_port).await {
         Ok(l) => Some(l),
         Err(e) => {
@@ -2101,6 +2104,10 @@ pub async fn run(
                         c.new_auto_down = s.new_auto_down;
                         c.alloc_full = s.alloc_full;
                         c.sparse = s.sparse;
+                        if c.verbose != s.verbose {
+                            c.verbose = s.verbose;
+                            crate::applog::set_verbose(s.verbose);
+                        }
                         if (c.online_sig, c.online_sig_every) != (s.online_sig, s.online_sig_every) {
                             c.online_sig = s.online_sig;
                             c.online_sig_every = s.online_sig_every;

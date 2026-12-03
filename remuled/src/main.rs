@@ -72,7 +72,9 @@ async fn main() -> std::process::ExitCode {
             tracing_subscriber::fmt::layer()
                 .with_target(false)
                 .with_ansi(std::io::stdout().is_terminal())
-                .with_filter(tracing_subscriber::filter::LevelFilter::INFO),
+                .with_filter(tracing_subscriber::filter::filter_fn(
+                    remuled::applog::shown,
+                )),
         )
         .with(remuled::applog::EcLogLayer)
         .init();

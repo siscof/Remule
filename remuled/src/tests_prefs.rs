@@ -556,6 +556,7 @@ async fn changed_settings_reach_the_client() {
             assert!(sw.new_auto_down, "on by default");
             assert!(!sw.alloc_full, "off by default");
             assert!(sw.sparse, "on by default");
+            assert!(!sw.verbose, "off by default");
             assert_eq!(
                 sw.obfuscation,
                 remule_core::obfuscation::Obfuscation::default(),

@@ -192,10 +192,33 @@ impl Visit for Message {
     }
 }
 
+/// `VerboseDebug` (`CLogger::SetVerbose`): our debug lines shown too.
+static VERBOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Show our debug lines from now on, or stop.
+pub fn set_verbose(on: bool) {
+    VERBOSE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a line is logged, to the console and to the log External
+/// Connections read: up to info always, debug ones only when verbose and
+/// only remule's own (aMule's debug lines are its own, not its
+/// libraries').
+pub fn shown(meta: &tracing::Metadata<'_>) -> bool {
+    let level = *meta.level();
+    if level <= Level::INFO {
+        return true;
+    }
+    let ours = |t: &str| t.starts_with("remule") || t.starts_with("ed2k");
+    level == Level::DEBUG
+        && VERBOSE.load(std::sync::atomic::Ordering::Relaxed)
+        && ours(meta.target())
+}
+
 impl<S: Subscriber> Layer<S> for EcLogLayer {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
         let level = *event.metadata().level();
-        if level > Level::INFO {
+        if !shown(event.metadata()) {
             return;
         }
         let mut m = Message(String::new());

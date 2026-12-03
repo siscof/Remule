@@ -1221,3 +1221,30 @@ fn shared_folders_get_amules_public_names() {
     let sub = format!("share{SEP}sub");
     assert_eq!(names, ["share", sub.as_str(), "music", "music_2", "top"]);
 }
+
+/// `AddServersFromClient`: the server a peer downloading from us says it
+/// is on is reported for the server list, as a source's is.
+#[test]
+fn a_downloaders_server_is_reported() {
+    use crate::download_queue::{Action, Report};
+    let dir = TempDir::new("upload-peer-server");
+    let (mut up, _, _, now) = callback_setup(&dir);
+    let mut hello = downloader_hello();
+    let server = std::net::SocketAddrV4::new(Ipv4Addr::new(9, 9, 9, 9), 4242);
+    hello.server = Some(server);
+    let out = up.accept(1, hello, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)), now);
+    assert!(
+        out.iter()
+            .any(|a| matches!(a, Action::Report(Report::PeerServer(s)) if *s == server)),
+        "{out:?}"
+    );
+    let out = up.accept(
+        2,
+        downloader_hello(),
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 8)),
+        now,
+    );
+    assert!(!out
+        .iter()
+        .any(|a| matches!(a, Action::Report(Report::PeerServer(_)))));
+}

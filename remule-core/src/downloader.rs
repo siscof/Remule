@@ -615,6 +615,8 @@ pub async fn run_with(
                                     user_hash: h.user_hash,
                                     name: h.name.as_deref(),
                                     ip,
+                                    captcha: h.misc2.is_some_and(|m| m.captcha),
+                                    unicode,
                                 };
                                 let o = chat.message(from, text);
                                 for line in o.log {

@@ -99,6 +99,41 @@ fn servers_go_high_priority_first() {
     );
 }
 
+/// `UDPEnable` off: no client UDP port, and Kad is not started, with
+/// aMule's words; on (the default), the port is used.
+#[test]
+fn udp_enable_off_leaves_no_udp_port_and_no_kad() {
+    let d = TempDir::new("udp-off");
+    let dir = &d.0;
+    std::fs::write(dir.join("nodes.dat"), [0u8; 4]).unwrap();
+    std::fs::write(
+        dir.join("amule.conf"),
+        "[eMule]\nUDPPort=4998\nUDPEnable=0\nConnectToKad=1\n",
+    )
+    .unwrap();
+    let l = config::load(dir).unwrap();
+    assert_eq!(l.client.udp_port, 0);
+    assert!(l.client.udp_disabled);
+    assert!(l.client.kad.is_none());
+    assert!(
+        l.notes
+            .iter()
+            .any(|n| n.contains("Kad network cannot be used if UDP port is disabled")),
+        "{:?}",
+        l.notes
+    );
+    assert!(l.info.iter().any(|i| i.contains("disabled on preferences")));
+    // The key aMule never writes changes nothing.
+    std::fs::write(
+        dir.join("amule.conf"),
+        "[eMule]\nUDPPort=4998\nUDPDisable=1\n",
+    )
+    .unwrap();
+    let l = config::load(dir).unwrap();
+    assert_eq!(l.client.udp_port, 4998);
+    assert!(l.client.kad.is_some());
+}
+
 #[test]
 fn an_amule_directory_loads() {
     let d = TempDir::new("load");
@@ -334,6 +369,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         kad: None,
         tcp_port: free_port(),
         udp_port: 0,
+        udp_disabled: false,
         nick: "getter".into(),
         max_connections: 10,
         max_download: 0,

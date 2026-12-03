@@ -106,7 +106,11 @@ pub fn plan(dir: &Path, conf: &ConfFile, notes: &mut Vec<String>) -> Plan {
             p.server_met = server_list_urls(dir, conf, notes);
         }
     }
-    if flag("/eMule/ConnectToKad", true) && !dir.join("nodes.dat").exists() {
+    // Kad does not start without the client UDP port (`UDPEnable`).
+    if flag("/eMule/ConnectToKad", true)
+        && flag("/eMule/UDPEnable", true)
+        && !dir.join("nodes.dat").exists()
+    {
         let url = conf
             .get("/eMule/KadNodesUrl")
             .filter(|u| !u.is_empty())

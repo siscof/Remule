@@ -148,6 +148,8 @@ pub struct ClientConfig {
     pub kad: Option<KadSettings>,
     pub tcp_port: u16,
     pub udp_port: u16,
+    /// `UDPEnable` off: no client UDP port, and Kad is never started.
+    pub udp_disabled: bool,
     pub nick: String,
     pub max_connections: usize,
     /// KiB/s, 0 for no limit.
@@ -2803,12 +2805,20 @@ fn ip_filter_since(dir: &Path, url: &str) -> Option<std::time::SystemTime> {
 /// Kad started (again) as the configuration says, bootstrapping from
 /// `bootstrap` as well; a stopped node's socket may still be closing, so it
 /// is tried a few times.
+/// What aMule says when Kad is asked for with the UDP port disabled.
+pub const KAD_NEEDS_UDP: &str =
+    "Kad network cannot be used if UDP port is disabled on preferences, not starting.";
+
 async fn restart_kad(
     c: &ClientConfig,
     port: Option<&UdpPort>,
     listening: bool,
     bootstrap: Vec<SocketAddrV4>,
 ) -> Result<kad::KadNode, String> {
+    // `StartKad`: "Kad makes no sense without the Client-UDP socket".
+    if c.udp_disabled {
+        return Err(KAD_NEEDS_UDP.to_owned());
+    }
     let k = c.kad.clone().unwrap_or_else(|| KadSettings {
         dir: c.config.clone(),
         nodes: None,

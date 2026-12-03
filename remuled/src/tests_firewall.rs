@@ -277,6 +277,7 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         }),
         tcp_port,
         udp_port,
+        udp_disabled: false,
         nick: "daemon".into(),
         max_connections: 50,
         max_download: 0,

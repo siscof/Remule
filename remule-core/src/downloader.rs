@@ -215,6 +215,8 @@ pub struct Tuning {
     pub aich_trust_every_hash: bool,
     /// `UseSrcSeeds`: rare downloads' sources saved at shutdown.
     pub src_seeds: bool,
+    /// `Endgame`: near the end, blocks taken from a slower source.
+    pub endgame: bool,
     /// `SourceReaskMinutes`: before asking a source again.
     pub reask: Duration,
     /// `FilterLanIPs`: LAN and loopback addresses are not taken as sources.
@@ -238,6 +240,7 @@ impl Default for Tuning {
             file_buffer: 16 * 15000,
             aich_trust_every_hash: false,
             src_seeds: false,
+            endgame: true,
             reask: Duration::from_secs(15 * 60),
             filter_lan: true,
         }

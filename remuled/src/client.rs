@@ -172,6 +172,9 @@ pub struct ClientConfig {
     /// `UseSrcSeeds`: rare downloads' sources saved at shutdown and taken
     /// again at the next start.
     pub src_seeds: bool,
+    /// `Endgame`: near a download's end, a source out of blocks takes
+    /// them from one less than half as fast.
+    pub endgame: bool,
     /// `SafeServerConnect`: one login attempt at a time, rather than two.
     pub safe_connect: bool,
     /// `SmartIdCheck` and `SmartIdState`: LowIDs refused after a HighID.
@@ -1107,6 +1110,7 @@ pub async fn run(
     qc.ip_filter = c.ip_filter.clone();
     qc.bans = c.bans.clone();
     qc.src_seeds = c.src_seeds;
+    qc.endgame = c.endgame;
     let ours_for_upload = qc.ours.clone();
     let ours_for_checks = qc.ours.clone();
     let queue = DownloadQueue::new(qc);

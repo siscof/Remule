@@ -48,6 +48,8 @@ struct Seeder {
     no_file: bool,
     /// Flip a byte at these offsets, once each.
     corrupt: Arc<Mutex<HashSet<u64>>>,
+    /// Never send the blocks asked for.
+    stall: bool,
 }
 
 impl Seeder {
@@ -76,6 +78,7 @@ impl Seeder {
             queue_first: false,
             no_file: false,
             corrupt: Arc::default(),
+            stall: false,
         }
     }
 
@@ -142,6 +145,7 @@ impl Seeder {
                     vec![packets::accept_upload_req()]
                 }
             }
+            PeerPacket::RequestParts { .. } if self.stall => Vec::new(),
             PeerPacket::RequestParts { hash, ranges } => ranges
                 .into_iter()
                 .map(|r| {
@@ -2244,4 +2248,56 @@ fn only_rare_downloads_are_seeded() {
     assert_eq!(back.len(), 10);
     // None connected: the newest first.
     assert_eq!(back[0].id, u32::from_le_bytes([10, 15, 0, 2]));
+}
+
+/// Five parts, so that the last four are the endgame.
+const ENDGAME_SIZE: u64 = 4 * PARTSIZE + 12_345;
+
+/// A seeder that never sends what it was asked for, then a fast one: with
+/// `Endgame`, the fast one takes the stalled blocks at the end and the
+/// file completes; without, it stops and the file waits on the slow one.
+fn endgame_run(on: bool) -> (TempDir, World, Md4Hash, SocketAddrV4) {
+    let dir = TempDir::new(if on { "q-endgame" } else { "q-no-endgame" });
+    let d = Arc::new(data(ENDGAME_SIZE, 23));
+    let h = Arc::new(hashes(&d));
+    let mut c = config(&dir);
+    c.endgame = on;
+    let mut q = DownloadQueue::new(c);
+    let pf = PartFile::create(&dir.temp(), "test file.bin", h.ed2k, ENDGAME_SIZE).unwrap();
+    assert!(q.add_file(pf));
+    let mut w = World::new(q);
+    let mut slow = seeder_at(1, &d, &h, PartStatus::Complete);
+    slow.stall = true;
+    let slow_ep = slow.endpoint();
+    w.add_seeder(slow);
+    w.add_source(h.ed2k, slow_ep);
+    let fast = seeder_at(2, &d, &h, PartStatus::Complete);
+    let fast_ep = fast.endpoint();
+    w.add_seeder(fast);
+    // The slow one's speed, worked out at a tick: nothing.
+    w.tick();
+    w.add_source(h.ed2k, fast_ep);
+    (dir, w, h.ed2k, slow_ep.addr)
+}
+
+#[test]
+fn the_endgame_takes_a_slow_sources_blocks() {
+    let (_dir, mut w, file, slow) = endgame_run(true);
+    w.tick_until(5, World::completed);
+    assert_eq!(w.q.stats().received, ENDGAME_SIZE);
+    let slow_state = w.q.sources_of(&file).into_iter().find(|s| s.0 == slow);
+    assert!(
+        slow_state.is_none_or(|s| s.2 == SourceState::NoNeededParts),
+        "{slow_state:?}"
+    );
+}
+
+#[test]
+fn without_the_endgame_a_slow_source_keeps_its_blocks() {
+    let (_dir, mut w, _, _) = endgame_run(false);
+    for _ in 0..30 {
+        w.tick();
+    }
+    assert!(!w.completed());
+    assert!(w.q.stats().received < ENDGAME_SIZE);
 }

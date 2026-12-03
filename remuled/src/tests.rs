@@ -317,6 +317,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         share_exclude: Default::default(),
         kad_strict_aich: false,
         src_seeds: false,
+        endgame: true,
         safe_connect: false,
         smart_id: Default::default(),
         server_keepalive: Duration::ZERO,

@@ -291,6 +291,7 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         share_exclude: Default::default(),
         kad_strict_aich: false,
         src_seeds: false,
+        endgame: true,
         safe_connect: false,
         smart_id: Default::default(),
         server_keepalive: Duration::ZERO,

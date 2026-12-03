@@ -213,6 +213,9 @@ pub struct QueueConfig {
     /// ([`DownloadQueue::shutdown`]) and taken again at the next start
     /// ([`DownloadQueue::load_seeds`]).
     pub src_seeds: bool,
+    /// `Endgame`: near the end of a file, a source out of blocks takes
+    /// them from one less than half as fast.
+    pub endgame: bool,
     /// Before asking a source again (`GetSourceReaskTime`, 15 minutes);
     /// twice that for one with nothing we need.
     pub reask: Duration,
@@ -254,6 +257,7 @@ impl QueueConfig {
             file_buffer: crate::part_file::DEFAULT_BUFFER_LIMIT,
             aich_trust_every_hash: false,
             src_seeds: false,
+            endgame: true,
             reask: Duration::from_secs(15 * 60),
             dead_delay: Duration::from_secs(45 * 60),
             flush_every: Duration::from_secs(60),
@@ -797,6 +801,7 @@ impl DownloadQueue {
             self.apply_file_settings(&h);
         }
         self.config.src_seeds = t.src_seeds;
+        self.config.endgame = t.endgame;
         self.config.filter_lan = t.filter_lan;
     }
 
@@ -2328,6 +2333,7 @@ impl DownloadQueue {
             return;
         };
         let wants = wants_sources(&self.config, e, s, count, now);
+        session.set_endgame(self.config.endgame && near_completion(&e.file));
         let mut view = SourceView {
             file: &mut e.file,
             last_part: &mut s.last_part,
@@ -2356,6 +2362,7 @@ impl DownloadQueue {
         let mut told_name = None;
         let mut nothing_needed = false;
         let mut aich_answered = false;
+        let mut starved = None;
         let mut exchanged = Vec::new();
         for ev in output.events {
             let Some(s) = self.sources.get_mut(&sid) else {
@@ -2412,6 +2419,7 @@ impl DownloadQueue {
                     s.state = SourceState::NoNeededParts;
                     nothing_needed = true;
                 }
+                Event::Starved { speed } => starved = Some(speed),
                 Event::DownloadStarted => {
                     s.state = SourceState::Connected;
                     out.push(Action::Report(Report::DownloadStarted { file, addr }));
@@ -2481,6 +2489,10 @@ impl DownloadQueue {
         if start_ident {
             self.start_ident(conn, addr, now, out);
         }
+        if let Some(speed) = starved {
+            self.endgame(conn, file, speed, now, out);
+            return;
+        }
         if nothing_needed {
             // Check what this source sent before hanging up: a corrupt part
             // can still ask it for AICH recovery data.
@@ -2499,6 +2511,41 @@ impl DownloadQueue {
                 self.close_conn(conn, now, out);
             }
         }
+    }
+
+    /// `SendBlockRequests` out of blocks near the end with `Endgame` on: a
+    /// source downloading the same file at less than half the speed of
+    /// this one's last block, with a block in a part this one has, cancels
+    /// and gives its blocks back (`GetSlowerDownloadingClient`,
+    /// `DROP_FACTOR`); this one then asks for what there is, or ends.
+    fn endgame(
+        &mut self,
+        conn: ConnId,
+        file: Md4Hash,
+        speed: u64,
+        now: Instant,
+        out: &mut Vec<Action>,
+    ) {
+        let parts = self
+            .source_of(conn)
+            .and_then(|sid| self.sources.get(&sid))
+            .and_then(|s| s.parts.clone());
+        let slower = parts.and_then(|parts| {
+            self.conns.iter().find_map(|(&c, x)| {
+                let session = x.session.as_ref()?;
+                let source = self.sources.get(&x.source?)?;
+                let slower = c != conn
+                    && source.file == file
+                    && session.state() == State::Downloading
+                    && session.has_useful_blocks_for(&parts)
+                    && session.speed().saturating_mul(ENDGAME_DROP_FACTOR) < speed;
+                slower.then_some(c)
+            })
+        });
+        if let Some(c) = slower {
+            self.with_session(c, now, out, |s, view, _| s.give_way(view));
+        }
+        self.with_session(conn, now, out, |s, view, _| s.endgame_done(view));
     }
 
     fn start_ident(
@@ -2690,6 +2737,17 @@ impl DownloadQueue {
 
 /// What a source's hello says of reaching it over UDP: its port and UDP
 /// version, and whether to obfuscate (`ShouldReceiveCryptUDPPackets`).
+/// `DROP_FACTOR`: a source is slower when twice its speed is still less.
+const ENDGAME_DROP_FACTOR: u64 = 2;
+
+/// Fewer than four parts' worth left of a file of more than four parts
+/// (`nearCompletion` in `SendBlockRequests`).
+fn near_completion(f: &PartFile) -> bool {
+    let part = ed2k_types::ed2k::PARTSIZE;
+    let left = f.size().saturating_sub(f.completed());
+    f.size().div_ceil(part) > 4 && left > 0 && left <= 4 * part
+}
+
 fn note_udp(s: &mut Source, h: &Hello, request_obfuscation: bool) {
     let udp_version = h.misc1.map_or(0, |m| m.udp_version);
     s.udp = (h.udp_port != 0 && udp_version != 0).then_some((h.udp_port, udp_version));

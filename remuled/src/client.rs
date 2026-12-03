@@ -212,6 +212,9 @@ pub struct ClientConfig {
     pub kad_protocol10: bool,
     /// `ShareHiddenFiles`: share files whose names start with a dot.
     pub share_hidden: bool,
+    /// `AutoRescanSharedDirs`: the shared folders watched, and reloaded
+    /// after changes ([`crate::dir_watch`]).
+    pub auto_rescan: bool,
     /// `FollowSymlinksInShares`: links in the shared folders are followed,
     /// to files and, below recursive roots, to folders.
     pub follow_symlinks: bool,
@@ -1399,6 +1402,7 @@ pub async fn run(
     let mut client_ids = crate::ec_clients::ClientIds::default();
     // What the statistics tree shows that is not kept elsewhere.
     let mut tree_track = crate::ec_stats::TreeTrack::default();
+    let mut dir_watch = crate::dir_watch::DirWatch::default();
     let mut reload_dirs = crate::ec_shared::ReloadDirs {
         dirs: c.share.iter().chain([&c.incoming]).cloned().collect(),
         reserved: vec![c.temp.clone(), c.config.clone()],
@@ -2186,6 +2190,10 @@ pub async fn run(
                         c.dead_server_retries = s.dead_server_retries;
                         // `ShareHiddenFiles`: the next reload follows it.
                         c.share_hidden = s.share_hidden;
+                        if c.auto_rescan != s.auto_rescan {
+                            c.auto_rescan = s.auto_rescan;
+                            dir_watch.reset();
+                        }
                         reload_dirs.hidden = s.share_hidden;
                         // `RecompileShareExcludeFilter`: completed and
                         // renamed files at once, the folders at the next
@@ -2463,6 +2471,22 @@ pub async fn run(
             }
             _ = tick.tick() => {
                 let now = Instant::now();
+                // `CSharedDirWatcher`: changes in the shared folders bring
+                // a reload once quiet.
+                if c.auto_rescan {
+                    if let Some(s) = &shares {
+                        let dirs = s.lock().unwrap_or_else(|e| e.into_inner()).dirs().to_vec();
+                        if dir_watch.poll(&dirs, now) {
+                            info!("Shared folders changed: reloading shared files");
+                            shared_state.handle(
+                                crate::ec_shared::SharedRequest::Reload,
+                                Some(s),
+                                &reload_dirs,
+                                &c.config,
+                            );
+                        }
+                    }
+                }
                 let t = start.elapsed();
                 if last_disk_check.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(60)) {
                     last_disk_check = Some(now);

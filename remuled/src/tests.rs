@@ -146,7 +146,7 @@ fn an_amule_directory_loads() {
         "[eMule]\nNick=tester\nPort=4999\nAddress=127.0.0.1\nNetworkInterface=lo\nVerboseDebug=1\nUDPPort=4998\nMaxUpload=40\nMaxDownload=0\n\
          MaxConnections=77\nTempDir=tmp\nFilterLanIPs=0\nConnectToKad=1\nConnectToED2K=1\n\
          SlotAllocation=0\nQueueSizePref=7\nMaxSourcesPerFile=80\nShareHiddenFiles=1\n\
-         ServerKeepAliveTimeout=3\nKadSourceReaskMinutes=40\nKadStrictAichPublishers=1\nKadProtocol10=0\n\
+         ServerKeepAliveTimeout=3\nKadSourceReaskMinutes=40\nKadStrictAichPublishers=1\nKadProtocol10=0\nAutoRescanSharedDirs=0\n\
          FilterMessages=0\nFilterAllMessages=1\nFilterWordMessages=1\nMessageFilter=spam, ads\n\
          MessagesFromFriendsOnly=1\nMessageFromValidSourcesOnly=0\nShowMessagesInLog=0\nAdvancedSpamFilter=0\nMessageUseCaptchas=0\n\
          [ExternalConnect]\nUseSrcSeeds=1\n[Obfuscation]\nIsClientCryptLayerSupported=0\nIsCryptLayerRequested=1\n\
@@ -187,6 +187,7 @@ fn an_amule_directory_loads() {
     assert!(c.share_hidden);
     assert!(c.kad_strict_aich);
     assert!(!c.kad_protocol10);
+    assert!(!c.auto_rescan);
     assert!(c.src_seeds);
     assert_eq!(c.egress.address, Some(std::net::Ipv4Addr::LOCALHOST));
     assert_eq!(c.egress.interface.as_deref(), Some("lo"));
@@ -250,6 +251,7 @@ fn an_amule_directory_loads() {
     assert!(!l.client.share_hidden);
     assert!(!l.client.kad_strict_aich, "off by default");
     assert!(l.client.kad_protocol10, "on by default");
+    assert!(l.client.auto_rescan, "on by default");
     assert!(!l.client.src_seeds, "off by default");
     assert!(l.client.endgame, "on by default");
     assert_eq!(l.client.see_shares, 2, "nobody by default");
@@ -383,6 +385,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         upload: false,
         share: Vec::new(),
         share_hidden: false,
+        auto_rescan: false,
         follow_symlinks: true,
         ipfilter_auto_update: None,
         share_exclude: Default::default(),

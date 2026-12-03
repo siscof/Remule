@@ -113,7 +113,7 @@ fn an_amule_directory_loads() {
          SlotAllocation=0\nQueueSizePref=7\nMaxSourcesPerFile=80\nShareHiddenFiles=1\n\
          ServerKeepAliveTimeout=3\nKadSourceReaskMinutes=40\nKadStrictAichPublishers=1\n\
          FilterMessages=0\nFilterAllMessages=1\nFilterWordMessages=1\nMessageFilter=spam, ads\n\
-         MessagesFromFriendsOnly=1\nMessageFromValidSourcesOnly=0\nShowMessagesInLog=0\n\
+         MessagesFromFriendsOnly=1\nMessageFromValidSourcesOnly=0\nShowMessagesInLog=0\nAdvancedSpamFilter=0\n\
          [ExternalConnect]\nUseSrcSeeds=1\n[Obfuscation]\nIsClientCryptLayerSupported=0\nIsCryptLayerRequested=1\n\
          IsClientCryptLayerRequired=1\n",
     )
@@ -161,6 +161,7 @@ fn an_amule_directory_loads() {
     assert!(c.chat.friends_only);
     assert!(!c.chat.valid_sources_only);
     assert!(!c.chat.show_in_log);
+    assert!(!c.chat.advanced_spam);
     assert!(!c.obfuscation.supported());
     assert!(!c.obfuscation.requested(), "not without support");
     assert!(c.obfuscation.required && !c.obfuscation.required());

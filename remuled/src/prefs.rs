@@ -1690,6 +1690,7 @@ impl PrefStore {
             friends_only: self.int(EC_TAG_MSGFILTER_FRIENDS) != 0,
             valid_sources_only: self.int(EC_TAG_MSGFILTER_SECURE) != 0,
             show_in_log: self.int(EC_TAG_MSGFILTER_SHOW_IN_LOG) != 0,
+            advanced_spam: self.int(EC_TAG_MSGFILTER_ADVANCED) != 0,
         }
     }
 

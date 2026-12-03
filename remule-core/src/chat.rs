@@ -29,6 +29,10 @@ pub struct ChatPrefs {
     pub filter: bool,
     /// `FilterAllMessages`
     pub filter_all: bool,
+    /// `FilterWordMessages` (`IsFilterByKeywords`)
+    pub filter_words: bool,
+    /// `MessageFilter`: comma-separated keywords, `*` for any message.
+    pub words: String,
 }
 
 impl Default for ChatPrefs {
@@ -37,15 +41,31 @@ impl Default for ChatPrefs {
         ChatPrefs {
             filter: true,
             filter_all: false,
+            filter_words: false,
+            words: String::new(),
         }
     }
 }
 
 impl ChatPrefs {
     /// `CPreferences::IsMessageFiltered`: the message's own rules.
-    fn message_filtered(&self, _message: &str) -> bool {
-        self.filter_all
+    fn message_filtered(&self, message: &str) -> bool {
+        if self.filter_all {
+            return true;
+        }
+        self.filter_words && (self.words == "*" || contains_any_keyword(message, &self.words))
     }
+}
+
+/// `ContainsAnyKeyword`: whether `text` holds any of the comma-separated
+/// `keywords` (each trimmed, empty ones skipped), case ignored.
+pub fn contains_any_keyword(text: &str, keywords: &str) -> bool {
+    let haystack = text.to_lowercase();
+    keywords
+        .split(',')
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .any(|k| haystack.contains(&k.to_lowercase()))
 }
 
 /// Who sent a message, as its hello told.
@@ -236,7 +256,32 @@ mod tests {
         c.set_prefs(ChatPrefs {
             filter: false,
             filter_all: true,
+            ..ChatPrefs::default()
         });
         assert!(!c.message(peer("bob"), "hello".into()).ban);
+    }
+
+    #[test]
+    fn messages_with_a_keyword_are_filtered() {
+        assert!(contains_any_keyword("Buy CHEAP stuff", " spam , cheap"));
+        assert!(!contains_any_keyword("hello", "spam,,cheap"));
+        assert!(!contains_any_keyword("hello", ""));
+        let words = |w: &str, on: bool| ChatPrefs {
+            filter_words: on,
+            words: w.into(),
+            ..ChatPrefs::default()
+        };
+        let mut c = Chat::new(words("spam, cheap", true));
+        assert!(c.message(peer("a"), "no SPAM here".into()).ban);
+        assert!(!c.message(peer("a"), "hello".into()).ban);
+        c.set_prefs(words("*", true));
+        assert!(c.message(peer("a"), "hello".into()).ban, "any message");
+        c.set_prefs(words("spam", false));
+        assert!(!c.message(peer("a"), "spam".into()).ban, "switched off");
+        c.set_prefs(ChatPrefs {
+            filter: false,
+            ..words("spam", true)
+        });
+        assert!(!c.message(peer("a"), "spam".into()).ban, "not filtering");
     }
 }

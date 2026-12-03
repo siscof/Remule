@@ -750,6 +750,21 @@ async fn changed_tuning_reaches_the_client() {
         0,
         expect.clone(),
     );
+    expect.chat.filter_words = true;
+    change(
+        EC_TAG_PREFS_MESSAGEFILTER,
+        EC_TAG_MSGFILTER_BY_KEYWORD,
+        1,
+        expect.clone(),
+    );
+    expect.chat.words = "spam".into();
+    changes.push((
+        Packet::new(EC_OP_SET_PREFERENCES).with(
+            Tag::empty(EC_TAG_PREFS_MESSAGEFILTER)
+                .with(Tag::string(EC_TAG_MSGFILTER_KEYWORDS, "spam")),
+        ),
+        expect.clone(),
+    ));
     for (req, expect) in changes {
         ec::answer(&req, &s, false, &tx, &mut cv).await;
         match rx.try_recv() {

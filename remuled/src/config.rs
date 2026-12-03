@@ -361,6 +361,11 @@ pub fn chat_prefs(conf: &ConfFile) -> remule_core::chat::ChatPrefs {
     remule_core::chat::ChatPrefs {
         filter: flag("/eMule/FilterMessages", d.filter),
         filter_all: flag("/eMule/FilterAllMessages", d.filter_all),
+        filter_words: flag("/eMule/FilterWordMessages", d.filter_words),
+        words: conf
+            .get("/eMule/MessageFilter")
+            .unwrap_or_default()
+            .to_owned(),
     }
 }
 

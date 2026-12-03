@@ -15,6 +15,7 @@ use remule_ec::{Client, ConnectOptions, Packet, Tag};
 
 use crate::config;
 use crate::ec::{self, Control, Download, DownloadIds, KadStatus, ServerStatus, Status};
+use crate::test_ports::free_port;
 
 struct TempDir(PathBuf);
 
@@ -884,14 +885,6 @@ async fn partfile_commands_check_their_targets() {
         r.message().unwrap(),
         "2 of 3 links failed (invalid or already on list)."
     );
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// The daemon, run from an aMule config directory with a legacy EC

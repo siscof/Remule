@@ -17,6 +17,7 @@ use remule_ec::{Client, ConnectOptions, Packet, Tag};
 use crate::ec::{self, Download, ServerStatus, Status};
 use crate::ec_shared::SharedBase;
 use crate::ec_update::{UpdateData, UpdateServer, UpdateState, ValueMap};
+use crate::test_ports::free_port;
 
 fn download(ecid: u32, gaps: Vec<(u64, u64)>) -> Download {
     Download {
@@ -220,14 +221,6 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// What amulegui does once logged in: the preferences, then incremental

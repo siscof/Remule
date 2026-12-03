@@ -17,6 +17,7 @@ use crate::config;
 use crate::ec_shared::{
     self, next_ecid, ReloadDirs, SharedBase, SharedDirs, SharedRequest, SharedState,
 };
+use crate::test_ports::free_port;
 
 struct TempDir(PathBuf);
 
@@ -343,14 +344,6 @@ async fn priorities_are_set_as_amule_sets_them() {
     let met = KnownMet::read(&std::fs::read(d.0.join("known.met")).unwrap()).unwrap();
     let f = KnownFile::from_record(&met.records[0]).unwrap();
     assert_eq!((f.up_priority, f.auto_priority), (priority::HIGH, true));
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// A daemon sharing a folder: an EC client lists the shared files, sets a

@@ -17,6 +17,7 @@ use remule_ec::{Client, ConnectOptions, Packet, Tag};
 use crate::config;
 use crate::ec_servers::{self, Ctx, Effect, ServerList};
 use crate::server_conn::{Attempt, Connector, Next};
+use crate::test_ports::free_port;
 
 struct TempDir(PathBuf);
 
@@ -542,14 +543,6 @@ fn a_changed_list_is_saved_and_an_unchanged_one_left_alone() {
     w.list.save_if_changed(&d.0);
     let saved = ServerMet::read(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(saved.servers.len(), 2);
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// A scripted eD2k server: each login is answered with a HighID; the

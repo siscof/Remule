@@ -18,6 +18,7 @@ use remule_ec::{Client, ConnectOptions, Packet, Tag};
 
 use crate::config;
 use crate::ec_search::{download_status, Kind, Lifecycle, Networks, SearchList, SWEEP_EVERY};
+use crate::test_ports::free_port;
 use ed2k_formats::server_met::ServerInfo;
 use ed2k_types::ed2k::server_udp::{flags, Opcode};
 
@@ -472,14 +473,6 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// One search result as a server sends it.

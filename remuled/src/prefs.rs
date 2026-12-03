@@ -1669,6 +1669,7 @@ impl PrefStore {
             paranoid: self.int(EC_TAG_IPFILTER_PARANOID) != 0,
             preview_prio: self.int(EC_TAG_FILES_PREVIEW_PRIO) != 0,
             file_buffer: self.int(EC_TAG_CORETW_FILEBUFFER),
+            ich: self.int(EC_TAG_FILES_ICH_ENABLED) != 0,
             // `SetWriteBufferLimitMiB`: 1 to 1024 MiB.
             write_buffer_limit: self
                 .int(EC_TAG_CORETW_WRITE_BUFFER_LIMIT_MIB)

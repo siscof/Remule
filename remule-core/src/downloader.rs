@@ -218,6 +218,8 @@ pub struct Tuning {
     pub file_buffer: u64,
     /// `WriteBufferLimitMiB` in bytes: the downloads' shared write budget.
     pub write_buffer_limit: u64,
+    /// `ICH`
+    pub ich: bool,
     /// `AICHTrust`: the AICH root reported most is trusted.
     pub aich_trust_every_hash: bool,
     /// `UseSrcSeeds`: rare downloads' sources saved at shutdown.
@@ -251,6 +253,7 @@ impl Default for Tuning {
             // aMule's default, 16 steps of 15000 bytes.
             file_buffer: 16 * 15000,
             write_buffer_limit: crate::download_queue::DEFAULT_WRITE_BUFFER_LIMIT,
+            ich: true,
             aich_trust_every_hash: false,
             src_seeds: false,
             endgame: true,

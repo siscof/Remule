@@ -306,6 +306,7 @@ pub struct Download {
     pub category: u32,
     pub last_seen_complete: u32,
     pub lost_to_corruption: u64,
+    pub saved_by_ich: u32,
     /// Bytes compressed blocks saved (`GetGainDueToCompression`).
     pub gained_by_compression: u64,
     /// When data last came in (`GetLastChangeDatetime`), the seconds spent
@@ -697,6 +698,7 @@ impl DownloadIds {
                     category: f.category,
                     last_seen_complete: f.last_seen_complete,
                     lost_to_corruption: f.lost_to_corruption,
+                    saved_by_ich: f.saved_by_ich,
                     gained_by_compression: f.gained_by_compression,
                     last_received: f.last_changed,
                     dl_active_time: f.dl_active_time,
@@ -1268,7 +1270,7 @@ pub fn partfile_tag(d: &Download, detail: u8) -> Tag {
         EC_TAG_PARTFILE_GAINED_COMPRESSION,
         d.gained_by_compression,
     ));
-    add(int(EC_TAG_PARTFILE_SAVED_ICH, 0));
+    add(int(EC_TAG_PARTFILE_SAVED_ICH, d.saved_by_ich.into()));
     add(int(EC_TAG_PARTFILE_A4AFAUTO, d.a4af_auto.into()));
     if detail != EC_DETAIL_UPDATE {
         add(int(EC_TAG_PARTFILE_PARTMETID, d.part_met_id.into()));

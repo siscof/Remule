@@ -23,10 +23,13 @@
 //!   the root hash peers report is voted on; once one is trusted, a corrupt
 //!   part asks for recovery data, and the blocks that match it are kept.
 //!
+//! * ICH (`IsICHEnabled`): a corrupt part is hashed again, as it stands
+//!   on disk, after each write to it; once it matches, the rest of it is
+//!   taken as it is rather than downloaded again.
+//!
 //! aMule writes and hashes on worker threads; here it is all synchronous,
-//! and the daemon decides where to run it. Not yet ported: ICH, the
-//! corruption black box, sparse or preallocated files, the free-space
-//! checks.
+//! and the daemon decides where to run it. Not yet ported: the corruption
+//! black box.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -91,6 +94,9 @@ pub enum FileEvent {
     AichRecoveryWanted { part: u16, root: AichHash },
     /// A disk error; the file is now [`Status::Error`].
     Error(String),
+    /// ICH: a corrupt part matched its hash again before it was all
+    /// downloaded again; `saved` bytes were not needed.
+    IchRecovered { part: u16, saved: u64 },
     /// Not enough free space to write what is buffered (`PauseForSpace`):
     /// the data stays buffered; pause the file as insufficient.
     OutOfSpace,
@@ -225,6 +231,10 @@ pub struct PartFile {
     events: Vec<FileEvent>,
     /// Bytes thrown away by failed hash checks (`m_iLostDueToCorruption`).
     lost_to_corruption: u64,
+    /// `IsICHEnabled`: corrupt parts hashed again as they are rewritten.
+    ich: bool,
+    /// `m_iTotalPacketsSavedDueToICH`: parts ICH recovered.
+    saved_by_ich: u32,
     /// `m_iGainDueToCompression`.
     gained_by_compression: u64,
     /// `m_lastDateChanged`: when data last came in (unix time), the
@@ -380,6 +390,8 @@ impl PartFile {
             rng: seed,
             events: Vec::new(),
             lost_to_corruption: 0,
+            ich: true,
+            saved_by_ich: 0,
             gained_by_compression: 0,
             last_changed: 0,
             aich_status: if aich_root.is_some() {
@@ -681,6 +693,16 @@ impl PartFile {
     }
 
     /// Trust whatever root is reported most (`IsTrustingEveryHash`).
+    /// `ICH` (on by default): see the module notes.
+    pub fn set_ich(&mut self, on: bool) {
+        self.ich = on;
+    }
+
+    /// Parts ICH recovered this session (`m_iTotalPacketsSavedDueToICH`).
+    pub fn saved_by_ich(&self) -> u32 {
+        self.saved_by_ich
+    }
+
     pub fn set_trust_every_aich_hash(&mut self, on: bool) {
         self.aich_votes.trust_every_hash = on;
     }
@@ -1139,10 +1161,16 @@ impl PartFile {
                 if !std::mem::take(&mut self.changed[usize::from(p)]) {
                     continue;
                 }
-                // A part with gaps left is checked when its last write lands.
+                // A part with gaps left is checked when its last write lands,
+                // or, a corrupt one with ICH, after each write to it.
                 if self.gaps.is_part_complete(p) {
                     let ok = self.verify_part(p)?;
                     self.on_part_hashed(p, ok);
+                } else if self.ich
+                    && self.info.corrupted_parts.contains(&p)
+                    && self.ich_matches(p)?
+                {
+                    self.ich_recovered(p);
                 }
             }
         }
@@ -1198,7 +1226,41 @@ impl PartFile {
         Ok(self.hash_range(start, len)? == expected)
     }
 
-    /// `OnAsyncHashComplete`, without AICH recovery and ICH.
+    /// ICH: whether a corrupt part with gaps left already hashes right as
+    /// it stands on disk (its old bytes where nothing new has come).
+    fn ich_matches(&mut self, part: u16) -> io::Result<bool> {
+        let Some(&expected) = self
+            .info
+            .part_hashes
+            .get(usize::from(part))
+            .or_else(|| (self.gaps.part_count() == 1).then_some(&self.info.hash))
+        else {
+            return Ok(false);
+        };
+        let (start, end) = self.gaps.part_range(part);
+        if self.handle()?.metadata()?.len() < end + 1 {
+            return Ok(false);
+        }
+        Ok(self.hash_range(start, end - start + 1)? == expected)
+    }
+
+    /// `OnAsyncHashComplete`'s ICH branch: the part is filled as it is,
+    /// its reservations dropped, and it is no longer listed as corrupt.
+    fn ich_recovered(&mut self, part: u16) {
+        let saved = self.gaps.part_gap_size(part);
+        let (start, end) = self.gaps.part_range(part);
+        self.gaps.fill_part(part);
+        self.requested.retain(|&(s, e)| e < start || s > end);
+        self.info.corrupted_parts.retain(|&p| p != part);
+        self.saved_by_ich += 1;
+        self.dirty = true;
+        if !self.hash_set_needed && self.status == Status::Empty {
+            self.status = Status::Ready;
+        }
+        self.events.push(FileEvent::IchRecovered { part, saved });
+    }
+
+    /// `OnAsyncHashComplete`, without AICH recovery.
     fn on_part_hashed(&mut self, part: u16, ok: bool) {
         if !self.gaps.is_part_complete(part) {
             return;

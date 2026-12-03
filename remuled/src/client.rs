@@ -336,6 +336,11 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         Report::BuddyLost { addr, why, .. } => format!("Kad: buddy {addr} lost ({why})"),
         Report::PartVerified { file, part } => format!("{}: part {part} verified", name(file)),
         Report::PartCorrupt { file, part } => format!("{}: part {part} CORRUPT", name(file)),
+        Report::IchRecovered { file, part, bytes } => format!(
+            "ICH: Recovered corrupted part {part} for {} -> Saved bytes: {}",
+            name(file),
+            human(*bytes)
+        ),
         Report::AichRecovered { file, part, bytes } => {
             format!(
                 "{}: AICH recovered {} of part {part}",

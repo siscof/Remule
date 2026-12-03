@@ -275,9 +275,16 @@ impl Publisher {
                         .iter()
                         .filter_map(|h| shared.get(h))
                         .map(|(f, _)| {
+                            // `HasProperAICHHashSet`: its root, when the
+                            // whole hash set is known.
+                            let aich = shared
+                                .aich_set(&f.hash)
+                                .and(f.aich_hash.as_deref())
+                                .and_then(|s| s.parse::<ed2k_types::AichHash>().ok())
+                                .map(|h| h.0);
                             (
                                 UInt128::from_be_bytes(f.hash.0),
-                                keyword_publish_tags(&f.name, f.size, 1),
+                                keyword_publish_tags(&f.name, f.size, 1, aich),
                             )
                         })
                         .collect();

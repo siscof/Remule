@@ -572,7 +572,10 @@ fn store_searches_publish_keywords_and_sources() {
     let (kw_id, out) = net.nodes[5]
         .store_keyword(
             target,
-            vec![(file, keyword_publish_tags("remule-0.1.tar.gz", size, 1))],
+            vec![(
+                file,
+                keyword_publish_tags("remule-0.1.tar.gz", size, 1, None),
+            )],
             now,
         )
         .unwrap();
@@ -755,4 +758,31 @@ fn kad_protocol10_gates_aich_keyword_storage() {
     let mut back = crate::index::Index::new(node.cfg.kad_id);
     back.read_keyword_file(&file, now + 1).unwrap();
     assert_eq!(back.stats().keywords, 2, "version 3 read back");
+}
+
+/// `PreparePacketForTags`: our file's AICH root goes into a keyword
+/// publish, after the sources, but only with `KadProtocol10` on and only
+/// to a node at 0x09 or later.
+#[test]
+fn our_keyword_publishes_carry_the_aich_root_to_nodes_that_store_it() {
+    use crate::node::{keyword_publish_tags, keyword_tags_for};
+    let tags = keyword_publish_tags("remule.iso", 1000, 1, Some([7; aich::HASH_SIZE]));
+    assert!(tags[3].name.is(tag::KADAICHHASHPUB));
+    assert_eq!(tags[3].value, TagValue::Bsob(vec![7; aich::HASH_SIZE]));
+    let has = |t: &[Tag]| t.iter().any(|t| t.name.is(tag::KADAICHHASHPUB));
+    assert!(has(&keyword_tags_for(tags.clone(), true, 0x09)));
+    assert!(has(&keyword_tags_for(tags.clone(), true, 0x0a)));
+    assert!(
+        !has(&keyword_tags_for(tags.clone(), true, 0x08)),
+        "an older node"
+    );
+    assert!(
+        !has(&keyword_tags_for(tags.clone(), false, 0x0a)),
+        "KadProtocol10 off"
+    );
+    assert_eq!(
+        keyword_tags_for(tags.clone(), false, 0x0a).len(),
+        tags.len() - 1
+    );
+    assert!(!has(&keyword_publish_tags("remule.iso", 1000, 1, None)));
 }

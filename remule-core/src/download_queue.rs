@@ -462,6 +462,8 @@ pub enum Report {
     /// A peer's chat message, or that it was filtered: a line for the log
     /// ([`crate::chat`]).
     Chat(String),
+    /// Any other line aMule writes to its log (a peer browsing our shares).
+    Log(String),
     /// A Kad buddy link is up ([`crate::buddy`]): ours (we are firewalled),
     /// or one we serve.
     BuddyLinked {

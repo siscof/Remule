@@ -1139,11 +1139,29 @@ fn shares_are_browsed_as_see_share_says() {
     assert!(h.misc1.unwrap().no_view_shared_files);
 
     let ask = || Packet::new(Protocol::Edonkey, Standard::AskSharedFiles, Vec::new());
-    let answer = |a: Vec<Action>| match &a[..] {
-        [Action::Send { packets, .. }] => packets[0].clone(),
-        other => panic!("{other:?}"),
+    let answer = |a: Vec<Action>| {
+        a.iter()
+            .find_map(|a| match a {
+                Action::Send { packets, .. } => Some(packets[0].clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{a:?}"))
     };
-    let denied = answer(up.packet(1, ask(), now));
+    let logged = |a: &[Action]| -> Vec<String> {
+        a.iter()
+            .filter_map(|a| match a {
+                Action::Report(crate::download_queue::Report::Log(l)) => Some(l.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let out = up.packet(1, ask(), now);
+    // aMule's line: the nick and the HighID as a number (10.0.0.9).
+    assert_eq!(
+        logged(&out),
+        ["User getter (167772169) requested your sharedfiles-list -> Denied"]
+    );
+    let denied = answer(out);
     assert_eq!(denied.opcode, u8::from(Standard::AskSharedDeniedAns));
 
     up.set_see_shares(SEE_SHARES_EVERYBODY);
@@ -1180,7 +1198,12 @@ fn shares_are_browsed_as_see_share_says() {
             w.into_bytes(),
         )
     };
-    let files = answer(up.packet(1, in_dir("share"), now));
+    let out = up.packet(1, in_dir("share"), now);
+    assert_eq!(
+        logged(&out),
+        ["User getter (167772169) requested your sharedfiles-list for directory 'share' -> accepted"]
+    );
+    let files = answer(out);
     assert_eq!(files.opcode, u8::from(Standard::AskSharedFilesDirAns));
     let mut r = Reader::new(&files.payload);
     assert_eq!(read(&mut r), "share");

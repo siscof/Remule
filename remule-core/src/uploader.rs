@@ -138,6 +138,15 @@ pub struct Uploader {
     see_shares: u8,
 }
 
+/// `GetUserIDHybrid`: a HighID peer's address, as a number read most
+/// significant byte first; a LowID peer's ID.
+fn user_id_hybrid(id: u32, ip: IpAddr) -> u32 {
+    match ip {
+        IpAddr::V4(v4) if id >= 0x0100_0000 || id == 0 => u32::from(v4),
+        _ => id,
+    }
+}
+
 /// `vsfaEverybody`
 pub const SEE_SHARES_EVERYBODY: u8 = 0;
 /// `vsfaNobody`, aMule's default.
@@ -335,7 +344,12 @@ impl Uploader {
     /// shared folders by their public names, or of the files in one of
     /// them; any other `OP_ASKSHAREDDENIEDANS` (remule has no friends
     /// list, so "friends" lets no one in). `None` for anything else.
-    fn browse_answer(&self, conn: ConnId, packet: &Packet) -> Option<Option<Packet>> {
+    fn browse_answer(
+        &self,
+        conn: ConnId,
+        packet: &Packet,
+        log: &mut Vec<String>,
+    ) -> Option<Option<Packet>> {
         use ed2k_types::ed2k::client_tcp::Standard;
         if packet.protocol != ed2k_types::Protocol::Edonkey as u8 {
             return None;
@@ -353,11 +367,43 @@ impl Uploader {
                 return Some(None);
             }
         }
-        if self.see_shares != SEE_SHARES_EVERYBODY {
-            return Some(Some(packets::ask_shared_denied()));
-        }
         let hello = p.session.peer()?;
         let unicode = hello.misc1.is_some_and(|m| m.unicode);
+        // What aMule logs of each: who asked (its nick and hybrid ID) and
+        // whether it may.
+        let who = format!(
+            "User {} ({})",
+            hello.name.as_deref().unwrap_or(""),
+            user_id_hybrid(hello.id, p.ip)
+        );
+        let asked_dir = (op == Standard::AskSharedFilesDir)
+            .then(|| packets::parse_ask_shared_files_dir(&packet.payload, unicode))
+            .flatten()
+            .unwrap_or_default();
+        let allowed = self.see_shares == SEE_SHARES_EVERYBODY;
+        log.push(match (op, allowed) {
+            (Standard::AskSharedFiles, true) => {
+                format!("{who} requested your sharedfiles-list -> Accepted")
+            }
+            (Standard::AskSharedFiles, false) => {
+                format!("{who} requested your sharedfiles-list -> Denied")
+            }
+            (Standard::AskSharedDirs, true) => {
+                format!("{who} requested your shareddirectories-list -> Accepted")
+            }
+            (Standard::AskSharedDirs, false) => {
+                format!("{who} requested your shareddirectories-list -> Denied")
+            }
+            (_, true) => format!(
+                "{who} requested your sharedfiles-list for directory '{asked_dir}' -> accepted"
+            ),
+            (_, false) => format!(
+                "{who} requested your sharedfiles-list for directory '{asked_dir}' -> denied"
+            ),
+        });
+        if !allowed {
+            return Some(Some(packets::ask_shared_denied()));
+        }
         let large = hello.misc2.unwrap_or_default().large_files;
         // `new_ed2k`: every client speaking the eMule protocol now.
         let new_tags = hello.misc1.is_some();
@@ -865,9 +911,11 @@ impl Uploader {
                 }
                 Event::Unhandled(packet) => {
                     if let ed2k_peer::PeerPacket::Other(pk) = *packet {
-                        if let Some(answer) = self.browse_answer(conn, &pk) {
+                        let mut log = Vec::new();
+                        if let Some(answer) = self.browse_answer(conn, &pk, &mut log) {
                             send.extend(answer);
                         }
+                        out.extend(log.into_iter().map(|l| Action::Report(Report::Log(l))));
                     }
                 }
                 Event::SourcesRequested { .. } => {}

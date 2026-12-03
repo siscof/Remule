@@ -29,6 +29,9 @@ use tracing::{debug, info, warn};
 #[derive(Clone, Debug)]
 pub struct EcSettings {
     pub addr: SocketAddrV4,
+    /// `/ExternalConnect/ECNetworkInterface`: the listener bound to this
+    /// interface too (`CExternalConnListener`); none for any.
+    pub interface: Option<String>,
     pub credentials: Credentials,
     pub limits: Limits,
     /// `ConnectToED2K` and `ConnectToKad`, which the server and network
@@ -1806,10 +1809,23 @@ pub async fn answer(
     }
 }
 
-/// `ExternalConn`: bind `ECAddress:ECPort`, logging as aMule does.
+/// `ExternalConn`: bind `ECAddress:ECPort`, on `ECNetworkInterface` when
+/// one is set, logging as aMule does.
 pub async fn listen(settings: &EcSettings) -> Option<TcpListener> {
     let a = settings.addr;
-    match TcpListener::bind(a).await {
+    let egress = remule_net::Egress {
+        address: (!a.ip().is_unspecified()).then_some(*a.ip()),
+        interface: settings.interface.clone(),
+    };
+    if let Some(name) = &egress.interface {
+        if let Err(e) = egress.check_interface() {
+            warn!(
+                "WARNING: could not bind external connections to network interface \
+                 '{name}' ({e})."
+            );
+        }
+    }
+    match egress.listen(a.port()).await {
         Ok(l) => {
             info!(
                 "*** TCP socket (ECServer) listening on {}:{}",

@@ -819,6 +819,11 @@ fn ec_settings(
     };
     Some(EcSettings {
         addr: SocketAddrV4::new(ip, prefs.ec_port as u16),
+        interface: conf
+            .get("/ExternalConnect/ECNetworkInterface")
+            .map(str::trim)
+            .filter(|i| !i.is_empty())
+            .map(str::to_owned),
         credentials: Credentials::new(Some(verifier)),
         limits: Limits {
             window_seconds: limit("/ExternalConnect/AuthFailureWindowSeconds", 60),

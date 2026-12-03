@@ -143,6 +143,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         sec_ident: true,
         servers: a.servers.clone(),
         obfuscate_server: a.obfuscate_server,
+        obfuscate_given_ports: a.obfuscate_server,
         autoconnect: true,
         reconnect: true,
         static_only: false,

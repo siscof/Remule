@@ -109,7 +109,12 @@ pub struct ClientConfig {
     pub reverify_days: u32,
     /// Servers to try in turn; the first that logs in is used.
     pub servers: Vec<SocketAddr>,
+    /// `IsServerCryptLayerTCPRequested`: an obfuscated pass first.
     pub obfuscate_server: bool,
+    /// The server addresses given are their obfuscation ports already
+    /// (remule-cli's `--obfuscate`): every server is tried obfuscated
+    /// there, whatever the list knows of it.
+    pub obfuscate_given_ports: bool,
     /// Log into a server at start (aMule's `Autoconnect`).
     pub autoconnect: bool,
     /// Log in again when the server connection is lost, and try the list
@@ -384,20 +389,20 @@ type Attempting =
 type Attempts = tokio::task::JoinSet<(Attempt, Result<(ServerClient, Login), (String, bool)>)>;
 
 /// Connect to and log into `a.addr`, within [`ATTEMPT_TIMEOUT`].
-fn attempt(a: Attempt, c: &ClientConfig) -> Attempting {
+fn attempt(dial: SocketAddr, obfuscate: bool, c: &ClientConfig) -> Attempting {
     let mut login = LoginInfo::new(c.user_hash, c.tcp_port, c.nick.clone());
     // `SRVCAP_SUPPORTCRYPT` and the rest, as the preferences say.
     login.crypt_supported = c.obfuscation.supported();
     login.crypt_requested = c.obfuscation.requested();
     login.crypt_required = c.obfuscation.required();
     let mut opts = ConnectOptions::new(login);
-    opts.obfuscate = a.obfuscated;
+    opts.obfuscate = obfuscate;
     opts.overhead = Some(c.overhead.clone());
     opts.egress = c.egress.clone();
     // OP_GETSERVERLIST after the login, with AddServerListFromServer.
     opts.session.ask_server_list = c.add_servers_from_server;
     Box::pin(async move {
-        match tokio::time::timeout(ATTEMPT_TIMEOUT, ServerClient::connect(a.addr, opts)).await {
+        match tokio::time::timeout(ATTEMPT_TIMEOUT, ServerClient::connect(dial, opts)).await {
             Ok(Ok(r)) => Ok(r),
             Ok(Err(e)) => Err((
                 e.to_string(),
@@ -424,22 +429,72 @@ fn save_smart_id_state(config: &Path, state: u8) {
     }
 }
 
+/// `SupportsObfuscationTCP() || SupportsObfuscationUDP()`: the servers
+/// the obfuscated pass tries, as the list knows them now.
+pub(crate) fn crypt_capable_servers(
+    given_ports: bool,
+    list: &ServerList,
+    servers: &[SocketAddr],
+) -> Vec<SocketAddr> {
+    use ed2k_types::ed2k::server_udp::flags;
+    if given_ports {
+        return servers.to_vec();
+    }
+    list.entries()
+        .iter()
+        .filter(|e| {
+            e.udp_flags & flags::UDPOBFUSCATION != 0
+                || (e.obfuscation_port_tcp != 0 && e.udp_flags & flags::TCPOBFUSCATION != 0)
+        })
+        .filter_map(|e| e.ip.map(|ip| SocketAddr::V4(SocketAddrV4::new(ip, e.port))))
+        .collect()
+}
+
+/// Where an attempt connects and whether obfuscated (`ConnectToServer`):
+/// obfuscated to the server's TCP obfuscation port when it is asked for
+/// and the server supports it there (`SupportsObfuscationTCP`), else
+/// plain to its port.
+pub(crate) fn dial(a: Attempt, given_ports: bool, list: &ServerList) -> (SocketAddr, bool) {
+    use ed2k_types::ed2k::server_udp::flags;
+    if !a.obfuscated {
+        return (a.addr, false);
+    }
+    if given_ports {
+        return (a.addr, true);
+    }
+    let SocketAddr::V4(v4) = a.addr else {
+        return (a.addr, false);
+    };
+    match list.find(v4) {
+        Some(e) if e.obfuscation_port_tcp != 0 && e.udp_flags & flags::TCPOBFUSCATION != 0 => (
+            SocketAddr::V4(SocketAddrV4::new(*v4.ip(), e.obfuscation_port_tcp)),
+            true,
+        ),
+        _ => (a.addr, false),
+    }
+}
+
 /// Start what the connector says to do next.
-fn follow(next: Next, c: &ClientConfig, attempting: &mut Attempts, t: Duration) {
+fn follow(next: Next, c: &ClientConfig, list: &ServerList, attempting: &mut Attempts, t: Duration) {
     match next {
         Next::Connect(a) => {
+            let (to, obfuscated) = dial(a, c.obfuscate_given_ports, list);
             info!(
                 "[{:>5}s] server {}: connecting{}",
                 t.as_secs(),
                 a.addr,
-                if a.obfuscated { " (obfuscated)" } else { "" }
+                if obfuscated {
+                    format!(" (obfuscated, port {})", to.port())
+                } else {
+                    String::new()
+                }
             );
             // `AwaitingTestFromIP`: its HighID check may come plain.
             if let std::net::SocketAddr::V4(v4) = a.addr {
                 let until = u64::from(unix_now()) + ATTEMPT_TIMEOUT.as_secs();
                 remule_core::obfuscation::add_test_ip(&c.test_ips, *v4.ip(), until);
             }
-            let f = attempt(a, c);
+            let f = attempt(to, obfuscated, c);
             attempting.spawn(async move { (a, f.await) });
         }
         Next::RetryAt(_) => info!(
@@ -1045,6 +1100,12 @@ pub async fn run(
         }
     }
     connector.set_static_only(c.static_only);
+    connector.set_obfuscation(c.obfuscate_server, c.obfuscation.required());
+    connector.set_crypt_capable(crypt_capable_servers(
+        c.obfuscate_given_ports,
+        &server_list,
+        connector.servers(),
+    ));
     connector.set_safe_connect(c.safe_connect);
     // Dynamic-IP servers: their names looked up now and every half hour.
     let (dns_tx, mut dns_rx) = mpsc::unbounded_channel();
@@ -1365,8 +1426,11 @@ pub async fn run(
     tokio::pin!(shutdown);
     let mut finished = None;
     if c.autoconnect {
+        let capable =
+            crypt_capable_servers(c.obfuscate_given_ports, &server_list, connector.servers());
+        connector.set_crypt_capable(capable);
         let next = connector.start(Instant::now());
-        follow(next, &c, &mut attempting, Duration::ZERO);
+        follow(next, &c, &server_list, &mut attempting, Duration::ZERO);
     }
 
     loop {
@@ -1437,7 +1501,7 @@ pub async fn run(
                     Err((e, _)) => {
                         warn!("[{:>5}s] server {addr}: {e}", t.as_secs());
                         let next = connector.failed_one(attempt, now);
-                        follow(next, &c, &mut attempting, t);
+                        follow(next, &c, &server_list, &mut attempting, t);
                     }
                 }
             }
@@ -1475,11 +1539,13 @@ pub async fn run(
                     // list loaded, connect, unless connected or connecting.
                     let ed2k = c.ec.as_ref().is_some_and(|e| e.ed2k);
                     if std::mem::take(&mut server_met_loaded) && ed2k && server.is_none() && attempting.is_empty() {
+                        let capable = crypt_capable_servers(c.obfuscate_given_ports, &server_list, connector.servers());
+                        connector.set_crypt_capable(capable);
                         let next = connector.start(Instant::now());
                         if next == crate::server_conn::Next::Idle {
                             warn!("No valid servers to which to connect found in server list");
                         }
-                        follow(next, &c, &mut attempting, start.elapsed());
+                        follow(next, &c, &server_list, &mut attempting, start.elapsed());
                     }
                 }
             },
@@ -1703,7 +1769,7 @@ pub async fn run(
                         reach.high_id = false;
                         log_reach(t, was, reach);
                         let next = connector.lost(Instant::now());
-                        follow(next, &c, &mut attempting, t);
+                        follow(next, &c, &server_list, &mut attempting, t);
                     }
                     _ => {}
                 }
@@ -1864,7 +1930,7 @@ pub async fn run(
                                 reach.high_id = false;
                                 log_reach(t, was, reach);
                             }
-                            Effect::Follow(next) => follow(next, &c, &mut attempting, t),
+                            Effect::Follow(next) => follow(next, &c, &server_list, &mut attempting, t),
                             _ => {}
                         }
                     }
@@ -2019,7 +2085,7 @@ pub async fn run(
                                     reach.high_id = false;
                                     log_reach(t, was, reach);
                                 }
-                                Effect::Follow(next) => follow(next, &c, &mut attempting, t),
+                                Effect::Follow(next) => follow(next, &c, &server_list, &mut attempting, t),
                                 Effect::StopKad => {
                                     if let Some(k) = kad_node.take() {
                                         carry_kad_counts(&k, &mut kad_carried).await;
@@ -2144,6 +2210,8 @@ pub async fn run(
                         if s.obfuscation != c.obfuscation {
                             c.obfuscation = s.obfuscation;
                             server_stats.set_udp_crypt(s.obfuscation.supported());
+                            c.obfuscate_server = s.obfuscation.requested();
+                            connector.set_obfuscation(c.obfuscate_server, s.obfuscation.required());
                             let _ = cmd.send(Command::SetObfuscation(s.obfuscation));
                             if let Some(k) = &kad_node {
                                 k.handle.set_connect_options(s.obfuscation.connect_options()).await;
@@ -2564,13 +2632,15 @@ pub async fn run(
                         stats_out(u, o, &mut server_list, &mut connector, server_crypt_ip(&c, public_ip)).await;
                     }
                 }
+                let capable = crypt_capable_servers(c.obfuscate_given_ports, &server_list, connector.servers());
+                connector.set_crypt_capable(capable);
                 if let Some(next) = connector.poll(now) {
-                    follow(next, &c, &mut attempting, t);
+                    follow(next, &c, &server_list, &mut attempting, t);
                 }
                 // `TryAnotherConnectionrequest` from the core timer: a second
                 // attempt without `SafeServerConnect`.
                 if let Some(a) = connector.more() {
-                    follow(Next::Connect(a), &c, &mut attempting, t);
+                    follow(Next::Connect(a), &c, &server_list, &mut attempting, t);
                 }
                 // Offer what we share (new files as they come).
                 if let (Some(s), Some(sh)) = (&server, &shares) {

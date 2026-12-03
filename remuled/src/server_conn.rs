@@ -8,9 +8,11 @@
 //! aMule's core timer asks `TryAnotherConnectionrequest`, the next while
 //! there is room. The first to log in wins; the others are dropped.
 //!
-//! When obfuscation is asked for, a pass over every server obfuscated,
-//! then one in plain (aMule's "Making another pass without obfuscation"),
-//! once every attempt of the first has ended. Each attempt gets
+//! When obfuscation is asked for (`IsServerCryptLayerTCPRequested`), a
+//! pass over the servers known to support it (`GetNextServer(true)`),
+//! then one over every server in plain (aMule's "Making another pass
+//! without obfuscation"), once every attempt of the first has ended; when
+//! it is required, no plain pass. Each attempt gets
 //! [`ATTEMPT_TIMEOUT`]. When every server has failed, a new sweep
 //! [`RETRY_AFTER`] later. A connection
 //! that was up and is lost starts a new sweep at once. With `Reconnect` off,
@@ -77,6 +79,11 @@ pub struct Connector {
     /// `max_simcons`: attempts at once in a sweep (1 with
     /// `SafeServerConnect`, else 2).
     at_once: usize,
+    /// `IsClientCryptLayerRequired`: no plain pass after the obfuscated one.
+    required: bool,
+    /// The servers known to support obfuscation, TCP or UDP
+    /// (`SupportsObfuscationTCP() || SupportsObfuscationUDP()`).
+    crypt_capable: std::collections::HashSet<SocketAddr>,
 }
 
 impl Connector {
@@ -94,7 +101,26 @@ impl Connector {
             statics: Default::default(),
             static_only: false,
             at_once: 1,
+            required: false,
+            crypt_capable: Default::default(),
         }
+    }
+
+    /// `IsServerCryptLayerTCPRequested` and `...Required`: the obfuscated
+    /// pass first, and whether a plain one may follow; from the next sweep.
+    pub fn set_obfuscation(&mut self, requested: bool, required: bool) {
+        self.obfuscate = requested;
+        self.required = requested && required;
+    }
+
+    /// The servers known to support obfuscation, as the list says now.
+    pub fn set_crypt_capable(&mut self, servers: impl IntoIterator<Item = SocketAddr>) {
+        self.crypt_capable = servers.into_iter().collect();
+    }
+
+    /// Whether this server is known to support obfuscation.
+    pub fn crypt_capable(&self, addr: &SocketAddr) -> bool {
+        self.crypt_capable.contains(addr)
     }
 
     /// `SafeServerConnect`: one attempt at a time when on, two when off.
@@ -186,7 +212,11 @@ impl Connector {
 
     /// The next server of this pass, if any, moving on past it.
     fn take_next(&mut self) -> Option<Attempt> {
-        while self.servers.get(self.pos).is_some_and(|a| !self.may_try(a)) {
+        // `GetNextServer(m_bTryObfuscated)`: the obfuscated pass skips the
+        // servers not known to support it.
+        while self.servers.get(self.pos).is_some_and(|a| {
+            !self.may_try(a) || (self.obfuscated_pass && !self.crypt_capable.contains(a))
+        }) {
             self.pos += 1;
         }
         let addr = *self.servers.get(self.pos)?;
@@ -223,7 +253,7 @@ impl Connector {
             self.push_attempt(a);
             return Next::Connect(a);
         }
-        if self.obfuscated_pass {
+        if self.obfuscated_pass && !self.required {
             // "Failed to connect to all obfuscated servers listed. Making
             // another pass without obfuscation."
             self.obfuscated_pass = false;
@@ -261,8 +291,9 @@ impl Connector {
         list.remove(i);
         let others = !list.is_empty();
         if self.single {
-            // One server picked: plain after obfuscated, then nothing.
-            if a.obfuscated {
+            // One server picked: plain after obfuscated (unless obfuscation
+            // is required), then nothing.
+            if a.obfuscated && !self.required {
                 let a = Attempt {
                     obfuscated: false,
                     ..a
@@ -280,12 +311,13 @@ impl Connector {
         self.try_next(now)
     }
 
-    /// `ConnectToServer`: this server alone, obfuscated first when asked.
+    /// `ConnectToServer`: this server alone, obfuscated first when asked
+    /// and it is known to support it.
     pub fn connect_to(&mut self, addr: SocketAddr) -> Next {
         self.single = true;
         let a = Attempt {
             addr,
-            obfuscated: self.obfuscate,
+            obfuscated: self.obfuscate && self.crypt_capable.contains(&addr),
         };
         self.state = State::Connecting(vec![a]);
         Next::Connect(a)

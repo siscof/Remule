@@ -76,6 +76,11 @@ pub trait PartFile {
     fn wants_sources(&self) -> bool {
         false
     }
+    /// `WriteBufferBudget::IsPressured`: too much received data waits to
+    /// be written; ask for no more blocks for now (`writeLimited`).
+    fn write_held(&self) -> bool {
+        false
+    }
 }
 
 /// `DS_*`, those a connected download goes through.
@@ -231,6 +236,8 @@ pub struct Session {
     /// Near the end of the file with `Endgame` on: running out of blocks
     /// asks the application first ([`Event::Starved`]).
     endgame: bool,
+    /// Blocks were not asked for while writes were held: ask again.
+    held: bool,
     /// When the block being received began (`m_last_block_start`), and
     /// how fast the last whole one came (`m_lastaverage`, bytes a second).
     block_start: Instant,
@@ -273,6 +280,7 @@ impl Session {
             peer_os: None,
             os_sent: false,
             endgame: false,
+            held: false,
             block_start: now,
             last_average: 0,
             speed: 0.0,
@@ -510,6 +518,11 @@ impl Session {
             .clone()
             .unwrap_or(PartStatus::Parts(Vec::new()));
         let want = PIPELINE.saturating_sub(self.pending.len());
+        // Writes held: wait, still downloading, and ask again later.
+        self.held = want > 0 && file.write_held();
+        if self.held {
+            return;
+        }
         let mut new = if want > 0 {
             file.reserve_blocks(&parts, want)
         } else {
@@ -960,6 +973,9 @@ impl Session {
                 self.stop_downloading(file, State::OnQueue, &mut out);
             }
             _ => {}
+        }
+        if self.held && self.state == State::Downloading {
+            self.request_blocks(file, &mut out);
         }
         out
     }

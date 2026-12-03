@@ -50,6 +50,8 @@ struct Seeder {
     corrupt: Arc<Mutex<HashSet<u64>>>,
     /// Never send the blocks asked for.
     stall: bool,
+    /// Send the blocks of only this many requests, then stall.
+    requests_left: Option<Arc<Mutex<usize>>>,
 }
 
 impl Seeder {
@@ -79,6 +81,7 @@ impl Seeder {
             no_file: false,
             corrupt: Arc::default(),
             stall: false,
+            requests_left: None,
         }
     }
 
@@ -146,6 +149,16 @@ impl Seeder {
                 }
             }
             PeerPacket::RequestParts { .. } if self.stall => Vec::new(),
+            PeerPacket::RequestParts { .. }
+                if self.requests_left.as_ref().is_some_and(|n| {
+                    let mut n = n.lock().unwrap();
+                    let stop = *n == 0;
+                    *n = n.saturating_sub(1);
+                    stop
+                }) =>
+            {
+                Vec::new()
+            }
             PeerPacket::RequestParts { hash, ranges } => ranges
                 .into_iter()
                 .map(|r| {
@@ -2399,4 +2412,60 @@ fn with_obfuscation_required_plain_sources_are_refused() {
     ep.user_hash = Some(Md4Hash([9; 16]));
     q.add_source(h.ed2k, ep, Origin::Manual, now);
     assert_eq!(q.source_count(&h.ed2k), 1);
+}
+
+/// `WriteBufferLimitMiB`: what every download keeps buffered is bounded
+/// by the shared budget, flushed early from an eighth of it; with a
+/// budget far below a part the download still goes on to the end, block
+/// requests held while it is spent and resumed as it drains.
+#[test]
+fn the_write_budget_bounds_what_waits_to_be_written() {
+    let part1 = || PartStatus::Parts(vec![false, true, false]);
+    let run = |name: &str, budget: u64| {
+        let dir = TempDir::new(name);
+        let d = Arc::new(data(SIZE, 21));
+        let h = Arc::new(hashes(&d));
+        let mut c = config(&dir);
+        c.file_buffer = 1 << 30;
+        c.write_buffer_limit = budget;
+        let mut q = DownloadQueue::new(c);
+        let pf = PartFile::create(&dir.temp(), "test file.bin", h.ed2k, SIZE).unwrap();
+        assert!(q.add_file(pf));
+        let mut w = World::new(q);
+        let mut s = seeder_at(1, &d, &h, part1());
+        // Half a part or so: it stays buffered.
+        s.requests_left = Some(Arc::new(Mutex::new(5)));
+        let ep = s.endpoint();
+        w.add_seeder(s);
+        w.add_source(h.ed2k, ep);
+        // The data comes at the second tick, before the stalled source
+        // is given up.
+        w.tick();
+        w.tick();
+        assert!(w.q.stats().received > 1 << 20);
+        (dir, w)
+    };
+    let (_d1, w) = run(
+        "q-budget-big",
+        crate::download_queue::DEFAULT_WRITE_BUFFER_LIMIT,
+    );
+    assert!(w.q.buffered_bytes() > 1 << 20, "{}", w.q.buffered_bytes());
+    let (_d2, w) = run("q-budget-small", 64 << 10);
+    assert!(w.q.buffered_bytes() < 64 << 10, "{}", w.q.buffered_bytes());
+
+    // The whole file with a small budget.
+    let (dir, d, h, _) = setup("q-budget-whole");
+    let mut c = config(&dir);
+    c.file_buffer = 1 << 30;
+    c.write_buffer_limit = 64 << 10;
+    let mut q = DownloadQueue::new(c);
+    let pf = PartFile::create(&dir.temp(), "whole.bin", h.ed2k, SIZE).unwrap();
+    assert!(q.add_file(pf));
+    let mut w = World::new(q);
+    let s = seeder_at(2, &d, &h, PartStatus::Complete);
+    let ep = s.endpoint();
+    w.add_seeder(s);
+    w.add_source(h.ed2k, ep);
+    w.tick_until(30, World::completed);
+    assert_eq!(std::fs::read(dir.incoming().join("whole.bin")).unwrap(), *d);
 }

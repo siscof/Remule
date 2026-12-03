@@ -368,6 +368,7 @@ pub fn chat_prefs(conf: &ConfFile) -> remule_core::chat::ChatPrefs {
             .to_owned(),
         friends_only: flag("/eMule/MessagesFromFriendsOnly", d.friends_only),
         valid_sources_only: flag("/eMule/MessageFromValidSourcesOnly", d.valid_sources_only),
+        show_in_log: flag("/eMule/ShowMessagesInLog", d.show_in_log),
     }
 }
 

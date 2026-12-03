@@ -36,6 +36,9 @@ pub struct ChatPrefs {
     /// `MessagesFromFriendsOnly` (`MsgOnlyFriends`): remuled keeps no
     /// friends list, so with it on every message is filtered.
     pub friends_only: bool,
+    /// `MessageFromValidSourcesOnly` (`MsgOnlySecure`): messages from a
+    /// peer that gave no nick are filtered.
+    pub valid_sources_only: bool,
 }
 
 impl Default for ChatPrefs {
@@ -47,6 +50,7 @@ impl Default for ChatPrefs {
             filter_words: false,
             words: String::new(),
             friends_only: false,
+            valid_sources_only: true,
         }
     }
 }
@@ -196,7 +200,10 @@ impl Chat {
     fn filtered(&mut self, from: ChatPeer<'_>, message: &str) -> bool {
         let p = &self.prefs;
         // `IsFriend()` is never true: remuled has no friends.
-        let filtered = p.filter && (p.friends_only || p.message_filtered(message));
+        let filtered = p.filter
+            && (p.friends_only
+                || (p.valid_sources_only && from.name().is_empty())
+                || p.message_filtered(message));
         if filtered {
             self.peer(from.user_hash).spammer = true;
         }
@@ -305,5 +312,21 @@ mod tests {
             ..ChatPrefs::default()
         });
         assert!(!c.message(peer("bob"), "hello".into()).ban);
+    }
+
+    #[test]
+    fn messages_from_peers_without_a_nick_are_filtered() {
+        let mut c = Chat::default();
+        let mut anon = peer("");
+        let o = c.message(anon, "hello".into());
+        assert_eq!(o.log, ["Message filtered from '' (IP:10.0.0.1)"]);
+        assert!(o.ban);
+        anon.name = None;
+        assert!(c.message(anon, "hello".into()).ban, "no name at all");
+        c.set_prefs(ChatPrefs {
+            valid_sources_only: false,
+            ..ChatPrefs::default()
+        });
+        assert!(!c.message(anon, "hello".into()).ban);
     }
 }

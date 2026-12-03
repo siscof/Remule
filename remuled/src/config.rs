@@ -3,7 +3,7 @@
 //! reads at start-up, turned into a [`ClientConfig`].
 //!
 //! * `amule.conf`: nick, ports, limits, the temp and incoming directories,
-//!   whether to connect to eD2k and Kad, `FilterLanIPs`, `UDPDisable`.
+//!   whether to connect to eD2k and Kad, `FilterLanIPs`, `UDPEnable`.
 //! * `preferences.dat`: the user hash; made (and written) when missing or
 //!   bad, as aMule does.
 //! * `cryptkey.dat`: the secure-ident key; made when missing.
@@ -454,12 +454,10 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         .get("/eMule/FilterLanIPs")
         .and_then(ed2k_formats::amule_conf::parse_long)
         .is_none_or(|v| v != 0);
-    // `UDPDisable`: no client UDP port, so no UDP reasks and no Kad ("Kad
-    // makes no sense without the Client-UDP socket", `StartKad`).
-    let udp_disabled = conf
-        .get("/eMule/UDPDisable")
-        .and_then(ed2k_formats::amule_conf::parse_long)
-        .is_some_and(|v| v != 0);
+    // `UDPEnable` off (`IsUDPDisabled`): no client UDP port, so no UDP
+    // reasks and no Kad ("Kad makes no sense without the Client-UDP
+    // socket", `StartKad`).
+    let udp_disabled = !prefs.udp_enabled;
 
     // `Scoresystem`, on unless set off.
     let score = conf
@@ -498,9 +496,15 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         notes.push("no servers in server.met: eD2k off".to_owned());
     }
     let mut info = Vec::new();
+    if udp_disabled {
+        info.push("Client UDP socket (extended eMule) disabled on preferences".to_owned());
+    }
     let mut conf = conf;
     let ec = ec_settings(dir, &mut conf, &prefs, &mut notes, &mut info);
     let ip_filter = ip_filter(dir, &conf, &mut notes, &mut info);
+    if prefs.connect_to_kad && udp_disabled {
+        notes.push(crate::client::KAD_NEEDS_UDP.to_owned());
+    }
     let kad = if prefs.connect_to_kad && !udp_disabled {
         if dir.join("nodes.dat").is_file() {
             Some(KadSettings {
@@ -565,6 +569,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         kad,
         tcp_port: prefs.tcp_port,
         udp_port: if udp_disabled { 0 } else { prefs.udp_port },
+        udp_disabled,
         nick: prefs.nick.clone(),
         max_connections: prefs
             .max_connections

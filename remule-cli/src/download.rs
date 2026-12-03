@@ -166,6 +166,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         }),
         tcp_port: a.tcp_port,
         udp_port: a.udp_port,
+        udp_disabled: false,
         nick: a.nick.clone(),
         max_connections: a.max_connections,
         max_download: a.max_download,

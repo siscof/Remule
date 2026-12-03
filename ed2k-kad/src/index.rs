@@ -460,6 +460,16 @@ impl Index {
         }
     }
 
+    /// How many AICH hashes each stored publication of `source` under
+    /// `key` carries.
+    #[cfg(test)]
+    pub(crate) fn aich_counts(&self, key: UInt128, source: UInt128) -> Vec<u16> {
+        self.keywords
+            .get(&key)
+            .and_then(|m| m.get(&source))
+            .map_or_else(Vec::new, |l| l.iter().map(KeyEntry::aich_count).collect())
+    }
+
     /// `HasRoomForExtraTags`
     pub fn has_room_for_extra_tags(&self, bytes: u32) -> bool {
         self.extra_tag_bytes + bytes <= ed2k_types::kad::KADEMLIAMAXEXTRATAGBYTES as u32

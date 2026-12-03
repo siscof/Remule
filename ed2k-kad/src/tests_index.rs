@@ -639,3 +639,61 @@ fn store_searches_publish_keywords_and_sources() {
     assert_eq!((s.source_type, s.tcp_port, s.crypt_options), (1, 4662, 1));
     assert_eq!(u32::from(s.ip), u32::from(*net.addrs[5].ip()));
 }
+
+/// `KadStrictAichPublishers`: with it on, the AICH hash a keyword
+/// publisher sends is refused when the routing table knows the publisher
+/// at a version before 0x09; publishers it does not know, or knows at
+/// 0x09 and later, are believed. The rest of the publication is stored
+/// either way.
+#[test]
+fn strict_aich_publishers_refuse_old_nodes_hashes() {
+    let mut rng = StdRng::seed_from_u64(5);
+    let ids: Vec<UInt128> = (0..1).map(|_| UInt128::new(rng.gen())).collect();
+    let mut net = Net::new(&ids, &mut rng);
+    let now = net.now;
+    let node = &mut net.nodes[0];
+    // Publishers on a LAN address: taken whatever the distance.
+    let old = (u32::from(Ipv4Addr::new(192, 168, 1, 8)), 4672);
+    let new = (u32::from(Ipv4Addr::new(192, 168, 1, 9)), 4672);
+    let stranger = (u32::from(Ipv4Addr::new(192, 168, 1, 10)), 4672);
+    node.routing.filter_lan = false;
+    for ((ip, port), version, seed) in [(old, 8u8, 1u128), (new, 9, 2)] {
+        let mut v = true;
+        node.routing.add(
+            UInt128::new(seed << 100),
+            ip,
+            port,
+            4662,
+            version,
+            Default::default(),
+            &mut v,
+            false,
+            false,
+            now,
+        );
+    }
+    let key = keyword_target("remule");
+    let publish = |node: &mut crate::Kad, file: u8, (ip, port): (u32, u16)| {
+        let file = UInt128::from_be_bytes([file; 16]);
+        let tags = vec![
+            SizedTag::new(s(tag::FILENAME, "remule.tar.gz")),
+            SizedTag::new(i(tag::FILESIZE, 1000)),
+            SizedTag::new(Tag::new(
+                TagName::Str(tag::KADAICHHASHPUB.to_vec()),
+                TagValue::Bsob(vec![7; aich::HASH_SIZE]),
+            )),
+        ];
+        assert!(node
+            .publish_keys(key, vec![(file, tags)], ip, port, now)
+            .is_some());
+        node.index.aich_counts(key, file)
+    };
+
+    // Off (aMule's default): every publisher's hash.
+    assert_eq!(publish(node, 1, old), [1]);
+    node.strict_aich_publishers = true;
+    assert_eq!(publish(node, 2, old), [0], "known at 0x08");
+    assert_eq!(publish(node, 3, new), [1], "known at 0x09");
+    assert_eq!(publish(node, 4, stranger), [1], "not known");
+    assert_eq!(node.index.stats().keywords, 4);
+}

@@ -544,6 +544,14 @@ async fn changed_settings_reach_the_client() {
             assert!(!sw.add_servers_from_client, "off by default");
             assert_eq!(sw.dead_server_retries, Some(3), "on by default, 3 tries");
             assert!(!sw.share_hidden, "off by default");
+            assert!(!sw.kad_strict_aich, "off by default");
+            assert!(sw.smart_id_check, "on by default");
+            assert!(!sw.safe_connect, "off by default: two attempts at a time");
+            assert_eq!(
+                sw.share_exclude,
+                remule_core::share_exclude::ShareExclude::amule_default(),
+                "aMule's patterns by default"
+            );
             assert!(sw.new_auto_up, "on by default");
             assert!(sw.new_auto_down, "on by default");
             assert!(!sw.alloc_full, "off by default");
@@ -559,6 +567,31 @@ async fn changed_settings_reach_the_client() {
     }
     ec::answer(&paused(true), &s, false, &tx, &mut cv).await;
     assert!(rx.try_recv().is_err());
+    // `KadStrictAichPublishers`.
+    let strict = Packet::new(EC_OP_SET_PREFERENCES).with(
+        Tag::empty(EC_TAG_PREFS_KADEMLIA).with(Tag::int(EC_TAG_KADEMLIA_STRICT_AICH_PUBLISHERS, 1)),
+    );
+    ec::answer(&strict, &s, false, &tx, &mut cv).await;
+    match rx.try_recv() {
+        Ok(Control::Switches(sw)) => assert!(sw.kad_strict_aich),
+        other => panic!("{other:?}"),
+    }
+    // `ExcludeSharePatterns`, with its regex switch.
+    let exclude = |p: &str, re: bool| {
+        Packet::new(EC_OP_SET_PREFERENCES).with(
+            Tag::empty(EC_TAG_PREFS_DIRECTORIES)
+                .with(Tag::string(EC_TAG_DIRECTORIES_EXCLUDE_PATTERNS, p))
+                .with(Tag::int(EC_TAG_DIRECTORIES_EXCLUDE_REGEX, re.into())),
+        )
+    };
+    ec::answer(&exclude(r"\.iso$", true), &s, false, &tx, &mut cv).await;
+    match rx.try_recv() {
+        Ok(Control::Switches(sw)) => {
+            assert!(sw.share_exclude.matches("disc.ISO"));
+            assert!(!sw.share_exclude.matches("disc.iso.txt"));
+        }
+        other => panic!("{other:?}"),
+    }
     // `RemoveDeadServer` and `DeadServerRetry`.
     let servers = |tags: Vec<Tag>| {
         let mut page = Tag::empty(EC_TAG_PREFS_SERVERS);
@@ -652,6 +685,8 @@ async fn changed_tuning_reaches_the_client() {
     change(FILES, EC_TAG_FILES_AICH_TRUST, 1, expect);
     expect.max_conn_per_five = 20;
     change(TWEAKS, EC_TAG_CORETW_MAX_CONN_PER_FIVE, 20, expect);
+    expect.src_seeds = true;
+    change(FILES, EC_TAG_FILES_SAVE_SOURCES, 1, expect);
     // `SetSourceReaskTime`: whole minutes, 15 to 60.
     expect.reask = std::time::Duration::from_secs(20 * 60);
     change(

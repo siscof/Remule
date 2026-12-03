@@ -35,6 +35,7 @@ use ed2k_types::{AichHash, Md4Hash};
 
 use crate::ip_filter::AddressFilter;
 use crate::part_file::{Completion, FileEvent, PartFile, SourceView};
+use crate::source_seeds;
 
 /// A connection, as the queue and the network layer name it.
 pub type ConnId = u64;
@@ -47,6 +48,8 @@ pub enum Origin {
     SourceExchange,
     /// Given by the user or a link.
     Manual,
+    /// Saved at the last shutdown (`SF_SOURCE_SEEDS`, `UseSrcSeeds`).
+    SourceSeeds,
 }
 
 impl Origin {
@@ -58,6 +61,7 @@ impl Origin {
             Origin::Kad => 3,
             Origin::SourceExchange => 4,
             Origin::Manual => 6,
+            Origin::SourceSeeds => 7,
         }
     }
 }
@@ -205,6 +209,10 @@ pub struct QueueConfig {
     /// `AICHTrust`: the AICH root reported most is trusted, however few
     /// peers report it.
     pub aich_trust_every_hash: bool,
+    /// `UseSrcSeeds`: a rare download's sources saved at shutdown
+    /// ([`DownloadQueue::shutdown`]) and taken again at the next start
+    /// ([`DownloadQueue::load_seeds`]).
+    pub src_seeds: bool,
     /// Before asking a source again (`GetSourceReaskTime`, 15 minutes);
     /// twice that for one with nothing we need.
     pub reask: Duration,
@@ -245,6 +253,7 @@ impl QueueConfig {
             preview_prio: false,
             file_buffer: crate::part_file::DEFAULT_BUFFER_LIMIT,
             aich_trust_every_hash: false,
+            src_seeds: false,
             reask: Duration::from_secs(15 * 60),
             dead_delay: Duration::from_secs(45 * 60),
             flush_every: Duration::from_secs(60),
@@ -632,8 +641,8 @@ pub struct QueueStats {
     pub connections: usize,
     pub sources: usize,
     /// The sources by where they were found (`AddSourceOrigin`): server,
-    /// Kad, source exchange, given by hand (a link).
-    pub by_origin: [usize; 4],
+    /// Kad, source exchange, given by hand (a link), source seeds.
+    pub by_origin: [usize; 5],
 }
 
 /// The queue.
@@ -787,6 +796,7 @@ impl DownloadQueue {
         for h in files {
             self.apply_file_settings(&h);
         }
+        self.config.src_seeds = t.src_seeds;
         self.config.filter_lan = t.filter_lan;
     }
 
@@ -1528,13 +1538,14 @@ impl DownloadQueue {
     }
 
     pub fn stats(&self) -> QueueStats {
-        let mut by_origin = [0usize; 4];
+        let mut by_origin = [0usize; 5];
         for s in self.sources.values() {
             by_origin[match s.origin {
                 Origin::Server => 0,
                 Origin::Kad => 1,
                 Origin::SourceExchange => 2,
                 Origin::Manual => 3,
+                Origin::SourceSeeds => 4,
             }] += 1;
         }
         QueueStats {
@@ -2103,6 +2114,10 @@ impl DownloadQueue {
     /// Hang up every connection and save every file.
     pub fn shutdown(&mut self, now: Instant) -> Vec<Action> {
         let mut out = Vec::new();
+        // `SaveSourceSeeds`, while the sources downloading still are.
+        if self.config.src_seeds {
+            self.save_seeds(unix_secs());
+        }
         let ids: Vec<ConnId> = self.conns.keys().copied().collect();
         for conn in ids {
             self.close_conn(conn, now, &mut out);
@@ -2110,6 +2125,88 @@ impl DownloadQueue {
         for e in self.files.values_mut() {
             if !e.done {
                 let _ = e.file.save();
+            }
+        }
+        out
+    }
+
+    /// The seeds of a download (`SaveSourceSeeds`): none when it has more
+    /// than [`source_seeds::RARE_UP_TO`] sources; else up to
+    /// [`source_seeds::MAX_SAVED`] HighID ones, those connected first,
+    /// then the newest.
+    fn seeds_of(&self, file: &Md4Hash) -> Vec<source_seeds::Seed> {
+        let mut of_file: Vec<(&u64, &Source)> = self
+            .sources
+            .iter()
+            .filter(|(_, s)| s.file == *file)
+            .collect();
+        if of_file.len() > source_seeds::RARE_UP_TO {
+            return Vec::new();
+        }
+        of_file.sort_by_key(|(id, s)| (s.state != SourceState::Connected, std::cmp::Reverse(**id)));
+        of_file
+            .into_iter()
+            .map(|(_, s)| &s.endpoint)
+            // A firewalled source is a LowID.
+            .filter(|e| e.buddy.is_none() && e.direct_udp.is_none())
+            .take(source_seeds::MAX_SAVED)
+            .map(|e| source_seeds::Seed {
+                id: u32::from_le_bytes(e.addr.ip().octets()),
+                port: e.addr.port(),
+                user_hash: e.user_hash,
+                crypt_options: Some(e.crypt),
+            })
+            .collect()
+    }
+
+    /// `SaveSourceSeeds` for every download not complete: its seeds
+    /// written to `<n>.part.met.seeds`; one without any is left alone.
+    pub fn save_seeds(&self, now: u32) {
+        for (hash, e) in &self.files {
+            if e.done {
+                continue;
+            }
+            let seeds = self.seeds_of(hash);
+            if seeds.is_empty() {
+                continue;
+            }
+            // aMule logs a failure and goes on.
+            let _ = std::fs::write(
+                seeds_path(e.file.met_path()),
+                source_seeds::write(&seeds, now),
+            );
+        }
+    }
+
+    /// `LoadSourceSeeds`: the seeds saved for each download taken as its
+    /// sources, unless older than two hours; a file that cannot be read is
+    /// deleted.
+    pub fn load_seeds(&mut self, now: Instant) -> Vec<Action> {
+        let mut out = Vec::new();
+        let files: Vec<(Md4Hash, std::path::PathBuf)> = self
+            .files
+            .iter()
+            .filter(|(_, e)| !e.done)
+            .map(|(h, e)| (*h, seeds_path(e.file.met_path())))
+            .collect();
+        for (hash, path) in files {
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let seeds = match source_seeds::read(&bytes, unix_secs()) {
+                Ok(Some(s)) => s,
+                Ok(None) => continue,
+                Err(_) => {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+            };
+            for s in seeds {
+                let ip = Ipv4Addr::from(s.id.to_le_bytes());
+                let mut ep = Endpoint::new(SocketAddrV4::new(ip, s.port));
+                ep.user_hash = s.user_hash;
+                ep.crypt = s.crypt_options.unwrap_or(0);
+                self.add_source_into(hash, ep, Origin::SourceSeeds, now, &mut out);
             }
         }
         out
@@ -2625,4 +2722,18 @@ fn wants_sources(
             .last_sources_asked
             .map_or(Duration::MAX, |t| now.saturating_duration_since(t)),
     })
+}
+
+/// Where a part file's seeds are kept: its `.part.met` name and
+/// [`source_seeds::SUFFIX`].
+fn seeds_path(met: &std::path::Path) -> std::path::PathBuf {
+    let mut p = met.as_os_str().to_owned();
+    p.push(source_seeds::SUFFIX);
+    p.into()
+}
+
+fn unix_secs() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as u32)
 }

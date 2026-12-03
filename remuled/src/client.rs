@@ -169,6 +169,16 @@ pub struct ClientConfig {
     /// `ServerKeepAliveTimeout`: the server is pinged after this long
     /// without sending it anything (zero: never).
     pub server_keepalive: Duration,
+    /// `UseSrcSeeds`: rare downloads' sources saved at shutdown and taken
+    /// again at the next start.
+    pub src_seeds: bool,
+    /// `SafeServerConnect`: one login attempt at a time, rather than two.
+    pub safe_connect: bool,
+    /// `SmartIdCheck` and `SmartIdState`: LowIDs refused after a HighID.
+    pub smart_id: crate::server_conn::SmartId,
+    /// `KadStrictAichPublishers`: AICH hashes from keyword publishers known
+    /// at a Kad version before 0x09 are refused.
+    pub kad_strict_aich: bool,
     /// `ShareHiddenFiles`: share files whose names start with a dot.
     pub share_hidden: bool,
     /// `FollowSymlinksInShares`: links in the shared folders are followed,
@@ -177,6 +187,9 @@ pub struct ClientConfig {
     /// `IPFilterAutoLoad` with `IPFilterURL`: the IP filter is updated
     /// from this URL once loaded at start.
     pub ipfilter_auto_update: Option<String>,
+    /// `ExcludeSharePatterns`: files, and folders below a recursive root,
+    /// left out of the shares by name.
+    pub share_exclude: remule_core::share_exclude::ShareExclude,
     /// `UAPPref`: files shared from now on start at automatic priority.
     pub new_auto_up: bool,
     /// Assume others can connect to our TCP port (publish sources on Kad)
@@ -334,8 +347,14 @@ fn log_reach(t: Duration, was: Reachability, now: Reachability) {
     }
 }
 
-/// A server connection attempt under way: connect and log in.
-type Attempting = Pin<Box<dyn Future<Output = Result<(ServerClient, Login), String>> + Send>>;
+/// A server connection attempt under way: connect and log in. Logged in,
+/// or why not and whether the server refused us outright (no ID).
+type Attempting =
+    Pin<Box<dyn Future<Output = Result<(ServerClient, Login), (String, bool)>> + Send>>;
+
+/// The attempts under way, each ending with its server; dropping the set
+/// drops them all.
+type Attempts = tokio::task::JoinSet<(Attempt, Result<(ServerClient, Login), (String, bool)>)>;
 
 /// Connect to and log into `a.addr`, within [`ATTEMPT_TIMEOUT`].
 fn attempt(a: Attempt, c: &ClientConfig) -> Attempting {
@@ -349,14 +368,33 @@ fn attempt(a: Attempt, c: &ClientConfig) -> Attempting {
     Box::pin(async move {
         match tokio::time::timeout(ATTEMPT_TIMEOUT, ServerClient::connect(a.addr, opts)).await {
             Ok(Ok(r)) => Ok(r),
-            Ok(Err(e)) => Err(e.to_string()),
-            Err(_) => Err(format!("no login within {} s", ATTEMPT_TIMEOUT.as_secs())),
+            Ok(Err(e)) => Err((
+                e.to_string(),
+                matches!(e, ed2k_server::client::ClientError::Refused(_)),
+            )),
+            Err(_) => Err((
+                format!("no login within {} s", ATTEMPT_TIMEOUT.as_secs()),
+                false,
+            )),
         }
     })
 }
 
+/// `SmartIdState` written to `amule.conf` when it changes, as aMule keeps
+/// it there across restarts.
+fn save_smart_id_state(config: &Path, state: u8) {
+    if config.as_os_str().is_empty() {
+        return;
+    }
+    if let Err(e) = crate::config::update_conf(config, |conf| {
+        conf.set("/eMule/SmartIdState", &state.to_string());
+    }) {
+        warn!("{e}");
+    }
+}
+
 /// Start what the connector says to do next.
-fn follow(next: Next, c: &ClientConfig, attempting: &mut Option<Attempting>, t: Duration) {
+fn follow(next: Next, c: &ClientConfig, attempting: &mut Attempts, t: Duration) {
     match next {
         Next::Connect(a) => {
             info!(
@@ -365,7 +403,8 @@ fn follow(next: Next, c: &ClientConfig, attempting: &mut Option<Attempting>, t: 
                 a.addr,
                 if a.obfuscated { " (obfuscated)" } else { "" }
             );
-            *attempting = Some(attempt(a, c));
+            let f = attempt(a, c);
+            attempting.spawn(async move { (a, f.await) });
         }
         Next::RetryAt(_) => info!(
             "[{:>5}s] could not log into any server; trying again in {} s",
@@ -503,8 +542,8 @@ fn ec_status(i: EcInputs<'_>) -> Status {
         connections: q.connections as u32,
         sources: q.sources as u32,
         // GetSourceFrom: a server's sources as the local server's (SF_LOCAL_SERVER),
-        // Kad's, source exchange's, a link's (SF_LINK).
-        source_origins: [1u8, 3, 4, 6]
+        // Kad's, source exchange's, a link's (SF_LINK), the seeds'.
+        source_origins: [1u8, 3, 4, 6, 7]
             .into_iter()
             .zip(q.by_origin)
             .map(|(sf, n)| (sf, n as u64))
@@ -844,6 +883,7 @@ fn category_folders(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
 fn share_files(c: &ClientConfig) -> Result<Arc<Mutex<SharedFiles>>, String> {
     let mut s = SharedFiles::load(&c.config).map_err(|e| format!("{}: {e}", c.config.display()))?;
     s.set_new_auto_up(c.new_auto_up);
+    s.set_exclude(c.share_exclude.clone());
     let mut dirs = c.share.clone();
     dirs.push(c.incoming.clone());
     for d in category_folders(
@@ -861,6 +901,7 @@ fn share_files(c: &ClientConfig) -> Result<Arc<Mutex<SharedFiles>>, String> {
             reserved: vec![c.temp.clone(), c.config.clone()],
             hidden: c.share_hidden,
             no_follow_symlinks: !c.follow_symlinks,
+            exclude: c.share_exclude.clone(),
         },
         unix_now(),
     );
@@ -953,13 +994,14 @@ pub async fn run(
         }
     }
     connector.set_static_only(c.static_only);
+    connector.set_safe_connect(c.safe_connect);
     // Dynamic-IP servers: their names looked up now and every half hour.
     let (dns_tx, mut dns_rx) = mpsc::unbounded_channel();
     for (host, port) in server_list.dyn_servers() {
         resolve_server(host, port, dns_tx.clone());
     }
     let mut next_dns = Instant::now() + DNS_SOLVE_TIME;
-    let mut attempting: Option<Attempting> = None;
+    let mut attempting = Attempts::new();
     // Whether others can connect to us: found out as we run.
     let mut reach = Reachability {
         assumed: c.reachable,
@@ -1064,6 +1106,7 @@ pub async fn run(
     qc.reask = c.reask;
     qc.ip_filter = c.ip_filter.clone();
     qc.bans = c.bans.clone();
+    qc.src_seeds = c.src_seeds;
     let ours_for_upload = qc.ours.clone();
     let ours_for_checks = qc.ours.clone();
     let queue = DownloadQueue::new(qc);
@@ -1137,6 +1180,7 @@ pub async fn run(
                     listening,
                     allow_lan: c.allow_lan,
                     trace_wire: kad::trace_from_env(),
+                    strict_aich_publishers: c.kad_strict_aich,
                     ip_filter: c.ip_filter.clone(),
                 },
             )
@@ -1214,6 +1258,7 @@ pub async fn run(
         ),
         hidden: c.share_hidden,
         follow_symlinks: c.follow_symlinks,
+        exclude: c.share_exclude.clone(),
     };
 
     let start = Instant::now();
@@ -1245,14 +1290,33 @@ pub async fn run(
 
     loop {
         tokio::select! {
-            r = async { match &mut attempting { Some(f) => f.await, None => std::future::pending().await } } => {
-                attempting = None;
+            Some(joined) = attempting.join_next(), if !attempting.is_empty() => {
+                // Aborted with its set: nothing to do.
+                let Ok((attempt, r)) = joined else { continue };
                 let now = Instant::now();
                 let t = start.elapsed();
-                let addr = connector.connecting().map(|a| a.addr.to_string()).unwrap_or_default();
+                let addr = attempt.addr.to_string();
+                // `SmartIdCheck`: a LowID after a HighID may be refused.
+                let smart_before = c.smart_id;
+                let r = match r {
+                    Ok((s, li)) if !c.smart_id.login(li.low_id) => {
+                        drop(s);
+                        Err((format!("LowID {} refused after a HighID (SmartIdCheck)", li.id), false))
+                    }
+                    Err((e, true)) => {
+                        c.smart_id.no_id();
+                        Err((e, true))
+                    }
+                    r => r,
+                };
+                if c.smart_id.state != smart_before.state {
+                    save_smart_id_state(&c.config, c.smart_id.state);
+                }
                 match r {
                     Ok((s, li)) => {
-                        connector.logged_in();
+                        // `ConnectionEstablished`: the other attempts are over.
+                        connector.logged_in_as(attempt);
+                        attempting = Attempts::new();
                         // ConnectionEstablished: its failures are forgotten.
                         if let Some(SocketAddr::V4(a)) = connector.connected().map(|c| c.addr) {
                             if let Some(e) = server_list.entries_mut().iter_mut().find(|e| e.ip == Some(*a.ip()) && e.port == a.port()) {
@@ -1289,9 +1353,9 @@ pub async fn run(
                         next_server_ask = now;
                         server = Some(s);
                     }
-                    Err(e) => {
+                    Err((e, _)) => {
                         warn!("[{:>5}s] server {addr}: {e}", t.as_secs());
-                        let next = connector.failed(now);
+                        let next = connector.failed_one(attempt, now);
                         follow(next, &c, &mut attempting, t);
                     }
                 }
@@ -1329,7 +1393,7 @@ pub async fn run(
                     // HTTP_ServerMet: once the whole update is done and a
                     // list loaded, connect, unless connected or connecting.
                     let ed2k = c.ec.as_ref().is_some_and(|e| e.ed2k);
-                    if std::mem::take(&mut server_met_loaded) && ed2k && server.is_none() && attempting.is_none() {
+                    if std::mem::take(&mut server_met_loaded) && ed2k && server.is_none() && attempting.is_empty() {
                         let next = connector.start(Instant::now());
                         if next == crate::server_conn::Next::Idle {
                             warn!("No valid servers to which to connect found in server list");
@@ -1707,7 +1771,7 @@ pub async fn run(
                     let t = start.elapsed();
                     for e in crate::ec_servers::filter_servers(&mut server_list, &mut connector, &f, Instant::now()) {
                         match e {
-                            Effect::CancelAttempt => attempting = None,
+                            Effect::CancelAttempt => attempting = Attempts::new(),
                             Effect::Disconnect => {
                                 info!("[{:>5}s] disconnected from the server", t.as_secs());
                                 server = None;
@@ -1862,7 +1926,7 @@ pub async fn run(
                         let _ = reply.send(packet);
                         for e in effects {
                             match e {
-                                Effect::CancelAttempt => attempting = None,
+                                Effect::CancelAttempt => attempting = Attempts::new(),
                                 Effect::Disconnect => {
                                     info!("[{:>5}s] disconnected from the server", t.as_secs());
                                     server = None;
@@ -1965,6 +2029,16 @@ pub async fn run(
                         // `ShareHiddenFiles`: the next reload follows it.
                         c.share_hidden = s.share_hidden;
                         reload_dirs.hidden = s.share_hidden;
+                        // `RecompileShareExcludeFilter`: completed and
+                        // renamed files at once, the folders at the next
+                        // reload.
+                        if s.share_exclude != c.share_exclude {
+                            c.share_exclude = s.share_exclude.clone();
+                            reload_dirs.exclude = s.share_exclude.clone();
+                            if let Some(sh) = &shares {
+                                sh.lock().unwrap_or_else(|e| e.into_inner()).set_exclude(s.share_exclude.clone());
+                            }
+                        }
                         c.new_auto_up = s.new_auto_up;
                         c.new_auto_down = s.new_auto_down;
                         c.alloc_full = s.alloc_full;
@@ -1979,6 +2053,13 @@ pub async fn run(
                             last_disk_check = None;
                         }
                         c.server_keepalive = s.server_keepalive;
+                        c.smart_id.on = s.smart_id_check;
+                        if s.kad_strict_aich != c.kad_strict_aich {
+                            c.kad_strict_aich = s.kad_strict_aich;
+                            if let Some(k) = &kad_node {
+                                k.handle.set_strict_aich_publishers(s.kad_strict_aich).await;
+                            }
+                        }
                         c.kad_max_searches = s.kad_max_searches;
                         // A shorter interval: the next search no later.
                         if s.kad_reask != c.kad_reask {
@@ -2001,6 +2082,8 @@ pub async fn run(
                             connector.sort_by_rank(|a| rank.get(a).copied().unwrap_or(1));
                         }
                         c.score = s.score;
+                        c.safe_connect = s.safe_connect;
+                        connector.set_safe_connect(s.safe_connect);
                     }
                     Some(Control::Tuning(t)) => {
                         c.slot_allocation = t.slot_allocation_kbps;
@@ -2220,7 +2303,7 @@ pub async fn run(
                             let mut status = ec_status(EcInputs {
                                 c: &c,
                                 server: server.as_ref().map(|s| (s, server_since)),
-                                connecting: attempting.is_some(),
+                                connecting: !attempting.is_empty(),
                                 our_id,
                                 kad: match &kad_node {
                                     Some(k) => Some((k.handle.snapshot().await, k.prefs.kad_id, kad_since)),
@@ -2379,6 +2462,11 @@ pub async fn run(
                 }
                 if let Some(next) = connector.poll(now) {
                     follow(next, &c, &mut attempting, t);
+                }
+                // `TryAnotherConnectionrequest` from the core timer: a second
+                // attempt without `SafeServerConnect`.
+                if let Some(a) = connector.more() {
+                    follow(Next::Connect(a), &c, &mut attempting, t);
                 }
                 // Offer what we share (new files as they come).
                 if let (Some(s), Some(sh)) = (&server, &shares) {
@@ -2662,6 +2750,7 @@ async fn restart_kad(
                 listening,
                 allow_lan: c.allow_lan,
                 trace_wire: kad::trace_from_env(),
+                strict_aich_publishers: c.kad_strict_aich,
                 ip_filter: c.ip_filter.clone(),
             },
         )

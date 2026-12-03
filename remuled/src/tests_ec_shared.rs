@@ -203,6 +203,7 @@ fn ecids_are_one_counter_and_last_while_shared() {
         categories: Vec::new(),
         hidden: false,
         follow_symlinks: true,
+        exclude: Default::default(),
     };
     ec_shared::reload_now(&shares, &dirs);
     let mut st = SharedState::default();
@@ -251,6 +252,7 @@ fn a_file_tells_its_upload_activity() {
         categories: Vec::new(),
         hidden: false,
         follow_symlinks: true,
+        exclude: Default::default(),
     };
     ec_shared::reload_now(&shares, &dirs);
     let mut st = SharedState::default();
@@ -311,6 +313,7 @@ async fn priorities_are_set_as_amule_sets_them() {
         categories: Vec::new(),
         hidden: false,
         follow_symlinks: true,
+        exclude: Default::default(),
     };
     ec_shared::reload_now(&shares, &dirs);
     let hash = shares.lock().unwrap().files()[0].0.hash;
@@ -602,6 +605,7 @@ fn comments_are_read_from_amule_conf() {
         categories: Vec::new(),
         hidden: false,
         follow_symlinks: true,
+        exclude: Default::default(),
     };
     ec_shared::reload_now(&shares, &dirs);
     let hash = shares.lock().unwrap().files()[0].0.hash;
@@ -674,6 +678,7 @@ fn a_reload_shares_the_category_folders() {
         categories: Vec::new(),
         hidden: false,
         follow_symlinks: true,
+        exclude: Default::default(),
     };
     ec_shared::reload_now(&shares, &dirs.now());
     let mut st = SharedState::default();
@@ -707,6 +712,7 @@ fn hidden_files_are_shared_only_when_asked() {
         categories: Vec::new(),
         hidden: false,
         follow_symlinks: true,
+        exclude: Default::default(),
     };
     let mut st = SharedState::default();
     let names = |st: &mut SharedState| -> Vec<String> {

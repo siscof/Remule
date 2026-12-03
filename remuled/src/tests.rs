@@ -111,7 +111,8 @@ fn an_amule_directory_loads() {
         "[eMule]\nNick=tester\nPort=4999\nUDPPort=4998\nMaxUpload=40\nMaxDownload=0\n\
          MaxConnections=77\nTempDir=tmp\nFilterLanIPs=0\nConnectToKad=1\nConnectToED2K=1\n\
          SlotAllocation=0\nQueueSizePref=7\nMaxSourcesPerFile=80\nShareHiddenFiles=1\n\
-         ServerKeepAliveTimeout=3\nKadSourceReaskMinutes=40\n",
+         ServerKeepAliveTimeout=3\nKadSourceReaskMinutes=40\nKadStrictAichPublishers=1\n\
+         [ExternalConnect]\nUseSrcSeeds=1\n",
     )
     .unwrap();
     std::fs::write(
@@ -146,6 +147,8 @@ fn an_amule_directory_loads() {
     assert_eq!(c.queue_size, 700);
     assert_eq!(c.max_sources_per_file, 80);
     assert!(c.share_hidden);
+    assert!(c.kad_strict_aich);
+    assert!(c.src_seeds);
     assert_eq!(c.server_keepalive, Duration::from_secs(180), "in minutes");
     assert_eq!(c.kad_reask, Duration::from_secs(40 * 60));
     assert_eq!(
@@ -192,6 +195,8 @@ fn an_amule_directory_loads() {
     assert_eq!(l.client.queue_size, 5000);
     assert_eq!(l.client.max_sources_per_file, 300);
     assert!(!l.client.share_hidden);
+    assert!(!l.client.kad_strict_aich, "off by default");
+    assert!(!l.client.src_seeds, "off by default");
     assert!(l.client.server_keepalive.is_zero());
     assert!(config::load(&e.0.join("missing")).is_err());
 }
@@ -309,6 +314,11 @@ async fn the_daemon_shares_from_an_amule_directory() {
         share_hidden: false,
         follow_symlinks: true,
         ipfilter_auto_update: None,
+        share_exclude: Default::default(),
+        kad_strict_aich: false,
+        src_seeds: false,
+        safe_connect: false,
+        smart_id: Default::default(),
         server_keepalive: Duration::ZERO,
         kad_reask: Duration::from_secs(30 * 60),
         kad_max_searches: 30,
@@ -807,12 +817,12 @@ fn links_in_the_shares_are_followed_only_when_asked() {
         ),
     )
     .unwrap();
-    let followed = config::shared_dirs(&config, true);
+    let followed = config::shared_dirs(&config, true, &Default::default());
     assert_eq!(
         followed,
         [root.clone(), root.join("linked"), root.join("sub")]
     );
-    let not = config::shared_dirs(&config, false);
+    let not = config::shared_dirs(&config, false, &Default::default());
     assert_eq!(not, [root.clone(), root.join("sub")]);
     assert!(config::load(&config).unwrap().client.follow_symlinks);
 
@@ -922,4 +932,234 @@ fn kad_source_searches_at_once_within_amules_range() {
     assert_eq!(client::kad_max_searches(0), 5);
     assert_eq!(client::kad_max_searches(30), 30);
     assert_eq!(client::kad_max_searches(1000), 50);
+}
+
+/// `ExcludeSharePatterns` from `amule.conf`: aMule's defaults when it
+/// says nothing; the folders below a recursive root whose names match are
+/// left out with all they hold (`ExpandRecursiveRoot`), the root itself
+/// never.
+#[test]
+fn share_exclusion_is_read_and_prunes_recursive_folders() {
+    let d = TempDir::new("load-exclude");
+    let dir = &d.0;
+    let shared = dir.join(".Trashes");
+    for sub in ["keep/deep", "Backup/old", ".fseventsd"] {
+        std::fs::create_dir_all(shared.join(sub)).unwrap();
+    }
+    std::fs::write(
+        dir.join("shareddir-recursive.dat"),
+        format!("{}\n", shared.display()),
+    )
+    .unwrap();
+
+    // Nothing in amule.conf: the default patterns, as globs.
+    let l = config::load(dir).unwrap();
+    let c = &l.client;
+    assert_eq!(
+        c.share_exclude,
+        remule_core::share_exclude::ShareExclude::amule_default()
+    );
+    assert_eq!(
+        c.share,
+        [
+            shared.clone(),
+            shared.join("Backup"),
+            shared.join("Backup/old"),
+            shared.join("keep"),
+            shared.join("keep/deep"),
+        ]
+    );
+
+    std::fs::write(
+        dir.join("amule.conf"),
+        "[eMule]\nExcludeSharePatterns=^back\nExcludeSharePatternsUseRegex=1\n",
+    )
+    .unwrap();
+    let l = config::load(dir).unwrap();
+    let c = &l.client;
+    assert!(c.share_exclude.matches("BACKUP"));
+    assert_eq!(
+        c.share,
+        [
+            shared.clone(),
+            shared.join(".fseventsd"),
+            shared.join("keep"),
+            shared.join("keep/deep"),
+        ]
+    );
+
+    // Empty: nothing left out.
+    std::fs::write(dir.join("amule.conf"), "[eMule]\nExcludeSharePatterns=\n").unwrap();
+    let l = config::load(dir).unwrap();
+    assert!(!l.client.share_exclude.is_active());
+    assert_eq!(l.client.share.len(), 6);
+}
+
+/// A scripted eD2k server that answers every login with a LowID and
+/// reports what arrives as (`server`, opcode).
+async fn lowid_server(
+    listener: tokio::net::TcpListener,
+    server: usize,
+    seen: tokio::sync::mpsc::UnboundedSender<(usize, u8)>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    while let Ok((mut s, _)) = listener.accept().await {
+        let seen = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let mut head = [0u8; 5];
+                if s.read_exact(&mut head).await.is_err() {
+                    return;
+                }
+                let len = u32::from_le_bytes(head[1..5].try_into().unwrap()) as usize;
+                let mut body = vec![0u8; len];
+                if len == 0 || s.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let _ = seen.send((server, body[0]));
+                // OP_LOGINREQUEST: OP_IDCHANGE with LowID 5.
+                let id_change = [0xE3, 5, 0, 0, 0, 0x40, 5, 0, 0, 0];
+                if body[0] == 0x01 && s.write_all(&id_change).await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+/// `SmartIdCheck` (on by default): with `SmartIdState` at 3, the first
+/// LowID is refused and the next server tried, whose LowID is then taken;
+/// the state is written back to `amule.conf` as it changes.
+/// One attempt at a time (`SafeServerConnect`), so which server is
+/// refused is known.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lowid_after_a_highid_is_refused_once_more() {
+    let d = TempDir::new("smart-id");
+    let amule = d.0.join("amule");
+    std::fs::create_dir_all(amule.join("Incoming")).unwrap();
+    std::fs::write(amule.join("Incoming").join("shared.bin"), vec![7u8; 5000]).unwrap();
+    let a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (port_a, port_b) = (
+        a.local_addr().unwrap().port(),
+        b.local_addr().unwrap().port(),
+    );
+    std::fs::write(
+        amule.join("amule.conf"),
+        format!(
+            "[eMule]\nNick=daemon\nPort={}\nConnectToKad=0\nConnectToED2K=1\nSmartIdState=3\n\
+             SafeServerConnect=1\n",
+            free_port()
+        ),
+    )
+    .unwrap();
+    let met = ServerMet {
+        version: 0x0E,
+        servers: vec![
+            server([127, 0, 0, 1], port_a, None),
+            server([127, 0, 0, 1], port_b, None),
+        ],
+        legacy_counts: false,
+    };
+    std::fs::write(amule.join("server.met"), met.write()).unwrap();
+    let loaded = config::load(&amule).unwrap();
+    assert_eq!(
+        loaded.client.smart_id,
+        crate::server_conn::SmartId { on: true, state: 3 }
+    );
+    let first = *loaded.client.servers.first().unwrap();
+
+    let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(lowid_server(a, 0, seen_tx.clone()));
+    tokio::spawn(lowid_server(b, 1, seen_tx));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let daemon = tokio::spawn(client::run(loaded.client, Vec::new(), Vec::new(), async {
+        let _ = stop_rx.await;
+    }));
+
+    // The files are offered only to the server whose LowID was taken.
+    let mut got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !got.iter().any(|(_, op)| *op == 0x15) {
+            got.push(seen.recv().await.unwrap());
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("got only {got:x?}"));
+    let refused = usize::from(first.port() != port_a);
+    assert_eq!(
+        got,
+        [(refused, 0x01), (1 - refused, 0x01), (1 - refused, 0x15)]
+    );
+    let conf = std::fs::read_to_string(amule.join("amule.conf")).unwrap();
+    assert!(conf.contains("SmartIdState=0"), "{conf}");
+
+    stop_tx.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
+}
+
+/// `SafeServerConnect` off (aMule's default): while the first server sits
+/// on the login, a second attempt starts within a second or so and logs
+/// in, long before the first attempt would time out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_server_is_tried_while_the_first_is_silent() {
+    let d = TempDir::new("two-at-once");
+    let amule = d.0.join("amule");
+    std::fs::create_dir_all(amule.join("Incoming")).unwrap();
+    std::fs::write(amule.join("Incoming").join("shared.bin"), vec![7u8; 5000]).unwrap();
+    let a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (port_a, port_b) = (
+        a.local_addr().unwrap().port(),
+        b.local_addr().unwrap().port(),
+    );
+    std::fs::write(
+        amule.join("amule.conf"),
+        format!(
+            "[eMule]\nNick=daemon\nPort={}\nConnectToKad=0\nConnectToED2K=1\n",
+            free_port()
+        ),
+    )
+    .unwrap();
+    let met = ServerMet {
+        version: 0x0E,
+        servers: vec![
+            server([127, 0, 0, 1], port_a, None),
+            server([127, 0, 0, 1], port_b, None),
+        ],
+        legacy_counts: false,
+    };
+    std::fs::write(amule.join("server.met"), met.write()).unwrap();
+    let loaded = config::load(&amule).unwrap();
+    assert!(!loaded.client.safe_connect);
+    // The server tried first stays silent; the other answers.
+    let (silent, answering) = if loaded.client.servers[0].port() == port_a {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = silent.accept().await {
+            held.push(s);
+        }
+    });
+    let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(lowid_server(answering, 1, seen_tx));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let daemon = tokio::spawn(client::run(loaded.client, Vec::new(), Vec::new(), async {
+        let _ = stop_rx.await;
+    }));
+
+    // Logged in and offering, well inside the first attempt's 25 s.
+    let started = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while seen.recv().await.unwrap() != (1, 0x15) {}
+    })
+    .await
+    .expect("no login to the second server");
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    stop_tx.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
 }

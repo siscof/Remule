@@ -38,6 +38,7 @@ use ed2k_formats::{preferences_dat, shareddir_dat};
 use ed2k_types::Md4Hash;
 use rand::RngCore;
 use remule_core::ip_filter::{AddressFilter, DEFAULT_LEVEL};
+use remule_core::share_exclude::{ShareExclude, DEFAULT_PATTERNS};
 use remule_ec::server::{Credentials, Limits};
 use remule_ec::srp::{is_password_digest, Verifier};
 
@@ -97,9 +98,12 @@ pub fn user_hash(dir: &Path) -> Result<Md4Hash, String> {
 /// Every folder at and below `root`, in a stable order. Unreadable ones
 /// are left out. Links to folders are followed when `follow` says
 /// (`FollowSymlinksInShares`), each folder walked once however reached.
+/// The folders below `root` whose names `exclude` leaves out are left out
+/// with all they hold (`ExpandRecursiveRoot`).
 fn expand_recursive(
     root: &Path,
     follow: bool,
+    exclude: &ShareExclude,
     seen: &mut std::collections::HashSet<PathBuf>,
     out: &mut Vec<PathBuf>,
 ) {
@@ -127,22 +131,39 @@ fn expand_recursive(
         .collect();
     subs.sort();
     for s in subs {
-        expand_recursive(&s, follow, seen, out);
+        if s.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| exclude.matches(n))
+        {
+            continue;
+        }
+        expand_recursive(&s, follow, exclude, seen, out);
     }
 }
 
 /// The shared folders of a config directory, recursive ones expanded
-/// (links to folders followed when `follow` says).
-pub fn shared_dirs(dir: &Path, follow: bool) -> Vec<PathBuf> {
+/// (links to folders followed when `follow` says, `exclude` leaving out
+/// folders below a recursive root by name).
+pub fn shared_dirs(dir: &Path, follow: bool, exclude: &ShareExclude) -> Vec<PathBuf> {
     let d = shared_dir_intents(dir);
     let mut out: Vec<PathBuf> = d.explicit.iter().map(PathBuf::from).collect();
     let mut seen = std::collections::HashSet::new();
     for r in &d.recursive {
-        expand_recursive(Path::new(r), follow, &mut seen, &mut out);
+        expand_recursive(Path::new(r), follow, exclude, &mut seen, &mut out);
     }
     let mut seen = std::collections::HashSet::new();
     out.retain(|p| seen.insert(p.clone()));
     out
+}
+
+/// `ExcludeSharePatterns` and `ExcludeSharePatternsUseRegex` from
+/// `amule.conf`: aMule's default patterns when it says nothing.
+pub fn share_exclude(conf: &ConfFile) -> ShareExclude {
+    ShareExclude::new(
+        conf.get("/eMule/ExcludeSharePatterns")
+            .unwrap_or(DEFAULT_PATTERNS),
+        conf_int(conf, "/eMule/ExcludeSharePatternsUseRegex").is_some_and(|v| v != 0),
+    )
 }
 
 /// The shared folders as configured (`LoadSharedFolderIntents`): the
@@ -475,6 +496,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         None
     };
 
+    let share_exclude = share_exclude(&conf);
     let mut client = ClientConfig {
         temp: conf_path(dir, prefs.temp_dir.as_deref(), "Temp"),
         incoming: conf_path(dir, prefs.incoming_dir.as_deref(), "Incoming"),
@@ -539,7 +561,8 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         queue_size: usize::from(conf_int(&conf, "/eMule/QueueSizePref").map_or(50, |n| n as u8))
             * 100,
         upload: true,
-        share: shared_dirs(dir, follow_symlinks(&conf)),
+        share: shared_dirs(dir, follow_symlinks(&conf), &share_exclude),
+        share_exclude: share_exclude.clone(),
         new_auto_down: conf_int(&conf, "/eMule/DAPPref").is_none_or(|v| v != 0),
         alloc_full: conf_int(&conf, "/eMule/AllocateFullFile").is_some_and(|v| v != 0),
         online_sig: conf_int(&conf, "/eMule/OnlineSignature").is_some_and(|v| v != 0),
@@ -564,6 +587,13 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         server_keepalive: Duration::from_secs(
             60 * conf_int(&conf, "/eMule/ServerKeepAliveTimeout").map_or(0, |m| m.max(0) as u64),
         ),
+        src_seeds: conf_int(&conf, "/ExternalConnect/UseSrcSeeds").is_some_and(|v| v != 0),
+        safe_connect: conf_int(&conf, "/eMule/SafeServerConnect").is_some_and(|v| v != 0),
+        smart_id: crate::server_conn::SmartId {
+            on: conf_int(&conf, "/eMule/SmartIdCheck").is_none_or(|v| v != 0),
+            state: conf_int(&conf, "/eMule/SmartIdState").map_or(0, |v| v.clamp(0, 3) as u8),
+        },
+        kad_strict_aich: conf_int(&conf, "/eMule/KadStrictAichPublishers").is_some_and(|v| v != 0),
         share_hidden: conf_int(&conf, "/eMule/ShareHiddenFiles").is_some_and(|v| v != 0),
         follow_symlinks: follow_symlinks(&conf),
         ipfilter_auto_update: ipfilter_auto_update(&conf),

@@ -165,3 +165,102 @@ fn a_sort_by_priority_starts_the_sweep_over() {
     assert_eq!(c.servers(), [addr(3), addr(2), addr(1)]);
     assert_eq!(c.start(now), connect(3, false));
 }
+
+/// `SmartIdCheck`: after a HighID, up to three LowIDs in a row are
+/// refused, then one is taken; a HighID starts it over. Off, every login
+/// is taken and the state left alone; a login with no ID counts either
+/// way.
+#[test]
+fn smart_id_refuses_lowids_after_a_highid() {
+    use crate::server_conn::SmartId;
+    let mut s = SmartId { on: true, state: 0 };
+    assert!(s.login(true), "no HighID seen: a LowID is taken");
+    assert_eq!(s.state, 0);
+    assert!(s.login(false));
+    assert_eq!(s.state, 1);
+    assert!(!s.login(true));
+    assert_eq!(s.state, 2);
+    assert!(!s.login(true));
+    assert_eq!(s.state, 3);
+    assert!(!s.login(true));
+    assert_eq!(s.state, 0, "past 3: back to taking a LowID");
+    assert!(s.login(true));
+    assert!(s.login(false));
+    assert!(!s.login(true));
+    assert!(s.login(false), "a HighID is always taken");
+    assert_eq!(s.state, 1);
+
+    // A refusal without an ID counts as a LowID refused.
+    s.no_id();
+    assert_eq!(s.state, 2);
+    s.no_id();
+    s.no_id();
+    assert_eq!(s.state, 0);
+    s.no_id();
+    assert_eq!(s.state, 0, "not counted from 0");
+
+    let mut off = SmartId {
+        on: false,
+        state: 2,
+    };
+    assert!(off.login(true));
+    assert!(off.login(false));
+    assert_eq!(off.state, 2);
+    off.no_id();
+    assert_eq!(off.state, 3);
+}
+
+/// `SafeServerConnect` off (aMule's default): a second attempt joins the
+/// first when asked ([`Connector::more`], once a second); a failure makes
+/// room for the next server; the next pass, or the wait, comes only once
+/// every attempt has ended.
+#[test]
+fn two_attempts_at_a_time_without_safe_connect() {
+    let t = Instant::now();
+    let mut c = Connector::new(vec![addr(1), addr(2), addr(3)], true, true);
+    c.set_safe_connect(false);
+    let a = |n, obfuscated| Attempt {
+        addr: addr(n),
+        obfuscated,
+    };
+    assert_eq!(c.start(t), connect(1, true));
+    assert_eq!(c.more(), Some(a(2, true)));
+    assert_eq!(c.more(), None, "two at most");
+    assert_eq!(c.attempts(), [a(1, true), a(2, true)]);
+    // The newer fails first: the third server takes its place.
+    assert_eq!(c.failed_one(a(2, true), t), connect(3, true));
+    assert_eq!(c.attempts(), [a(1, true), a(3, true)]);
+    // No server left in this pass: wait for the one still under way.
+    assert_eq!(c.failed_one(a(1, true), t), Next::Idle);
+    assert_eq!(c.more(), None);
+    // The last one ends: the plain pass.
+    assert_eq!(c.failed_one(a(3, true), t), connect(1, false));
+    assert_eq!(c.more(), Some(a(2, false)));
+    // One logs in: the other is over.
+    c.logged_in_as(a(2, false));
+    assert_eq!(c.connected(), Some(a(2, false)));
+    assert!(c.attempts().is_empty());
+    assert_eq!(c.more(), None);
+    // A result for an attempt no longer under way changes nothing.
+    assert_eq!(c.failed_one(a(1, false), t), Next::Idle);
+    assert_eq!(c.connected(), Some(a(2, false)));
+}
+
+/// `SafeServerConnect` on, and a server the user picked: one at a time.
+#[test]
+fn one_attempt_at_a_time_with_safe_connect_or_one_server() {
+    let t = Instant::now();
+    let mut c = Connector::new(vec![addr(1), addr(2)], false, true);
+    c.set_safe_connect(true);
+    assert_eq!(c.start(t), connect(1, false));
+    assert_eq!(c.more(), None);
+    c.set_safe_connect(false);
+    assert!(c.more().is_some(), "followed at once");
+    let mut c = Connector::new(vec![addr(1), addr(2)], false, true);
+    c.set_safe_connect(false);
+    assert_eq!(c.connect_to(addr(2)), connect(2, false));
+    assert_eq!(c.more(), None, "one server picked");
+    // A new sweep drops what an earlier one left under way.
+    assert_eq!(c.start(t), connect(1, false));
+    assert_eq!(c.attempts().len(), 1);
+}

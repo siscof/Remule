@@ -572,6 +572,9 @@ pub struct ReloadDirs {
     pub hidden: bool,
     /// `FollowSymlinksInShares`.
     pub follow_symlinks: bool,
+    /// `ExcludeSharePatterns`: files, and folders below a recursive root,
+    /// left out by name.
+    pub exclude: remule_core::share_exclude::ShareExclude,
 }
 
 impl ReloadDirs {
@@ -579,7 +582,7 @@ impl ReloadDirs {
     pub(crate) fn now(&self) -> ReloadDirs {
         let mut r = self.clone();
         if let Some((config, incoming)) = &self.incoming {
-            r.dirs = crate::config::shared_dirs(config, self.follow_symlinks);
+            r.dirs = crate::config::shared_dirs(config, self.follow_symlinks, &self.exclude);
             r.dirs.push(incoming.clone());
         }
         for c in &self.categories {
@@ -1044,6 +1047,7 @@ pub fn reload_now(shares: &Mutex<SharedFiles>, dirs: &ReloadDirs) {
         reserved: dirs.reserved.clone(),
         hidden: dirs.hidden,
         no_follow_symlinks: !dirs.follow_symlinks,
+        exclude: dirs.exclude.clone(),
     };
     let (before, to_hash) = {
         let mut s = shares.lock().unwrap_or_else(|e| e.into_inner());

@@ -1009,7 +1009,7 @@ impl Uploader {
         let h = SharedFiles::hash(path)?;
         let date = crate::shared::mtime(&std::fs::metadata(path)?);
         let mut s = self.shares.lock().unwrap_or_else(|e| e.into_inner());
-        s.add_hashed(path, &h, date, unix_now());
+        s.share_completed(path, &h, date, unix_now());
         s.save()
     }
 

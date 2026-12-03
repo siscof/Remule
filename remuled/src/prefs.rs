@@ -1109,11 +1109,7 @@ const ROWS: &[Row] = &[
 ];
 
 /// `ShareExclude::kDefaultPatterns`.
-const EXCLUDE_DEFAULT: &str = ".DS_Store|._*|.Spotlight-V100|.Trashes|.fseventsd|\
-    .DocumentRevisions-V100|.TemporaryItems|.apdisk|Thumbs.db|ehthumbs.db|desktop.ini|.directory|\
-    *.doc|*.docx|*.docm|*.dot|*.dotx|*.dotm|*.xls|*.xlsx|*.xlsm|*.xlsb|*.xlt|*.xltx|*.xltm|*.xlam|\
-    *.ppt|*.pptx|*.pptm|*.pot|*.potx|*.potm|*.pps|*.ppsx|*.ppsm|\
-    *.odt|*.ott|*.ods|*.ots|*.odp|*.otp|*.odg|*.otg|*.odf|*.odb|*.rtf|*.csv|*.tsv";
+const EXCLUDE_DEFAULT: &str = remule_core::share_exclude::DEFAULT_PATTERNS;
 
 /// The pages, as `EC_PREFS_*` selects them, in `CEC_Prefs_Packet`'s order.
 const PAGES: &[(u32, u16)] = &[
@@ -1244,7 +1240,7 @@ pub struct FilterSettings {
 }
 
 /// The switches that apply while running ([`PrefStore::switches`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Switches {
     /// `/eMule/AddNewFilesPaused`
     pub new_files_paused: bool,
@@ -1262,6 +1258,14 @@ pub struct Switches {
     pub dead_server_retries: Option<u32>,
     /// `/eMule/ShareHiddenFiles`
     pub share_hidden: bool,
+    /// `/eMule/KadStrictAichPublishers`
+    pub kad_strict_aich: bool,
+    /// `/eMule/SmartIdCheck`
+    pub smart_id_check: bool,
+    /// `/eMule/SafeServerConnect`
+    pub safe_connect: bool,
+    /// `/eMule/ExcludeSharePatterns` and `ExcludeSharePatternsUseRegex`
+    pub share_exclude: remule_core::share_exclude::ShareExclude,
     /// `/eMule/UAPPref`
     pub new_auto_up: bool,
     /// `/eMule/DAPPref`
@@ -1608,6 +1612,13 @@ impl PrefStore {
                     .min(u32::MAX.into()) as u32
             }),
             share_hidden: self.int(EC_TAG_DIRECTORIES_SHARE_HIDDEN) != 0,
+            kad_strict_aich: self.int(EC_TAG_KADEMLIA_STRICT_AICH_PUBLISHERS) != 0,
+            smart_id_check: self.int(EC_TAG_SERVERS_SMART_ID_CHECK) != 0,
+            safe_connect: self.int(EC_TAG_SERVERS_SAFE_SERVER_CONNECT) != 0,
+            share_exclude: remule_core::share_exclude::ShareExclude::new(
+                &self.text(EC_TAG_DIRECTORIES_EXCLUDE_PATTERNS),
+                self.int(EC_TAG_DIRECTORIES_EXCLUDE_REGEX) != 0,
+            ),
             new_auto_up: self.int(EC_TAG_FILES_NEW_AUTO_UL_PRIO) != 0,
             new_auto_down: self.int(EC_TAG_FILES_NEW_AUTO_DL_PRIO) != 0,
             alloc_full: self.int(EC_TAG_FILES_ALLOC_FULL_SIZE) != 0,
@@ -1643,6 +1654,7 @@ impl PrefStore {
             preview_prio: self.int(EC_TAG_FILES_PREVIEW_PRIO) != 0,
             file_buffer: self.int(EC_TAG_CORETW_FILEBUFFER),
             aich_trust_every_hash: self.int(EC_TAG_FILES_AICH_TRUST) != 0,
+            src_seeds: self.int(EC_TAG_FILES_SAVE_SOURCES) != 0,
             filter_lan: self.int(EC_TAG_IPFILTER_FILTER_LAN) != 0,
             reask: std::time::Duration::from_secs(
                 60 * (self.int(EC_TAG_CORETW_SOURCE_REASK_MS) / 60000).clamp(15, 60),

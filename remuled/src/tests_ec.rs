@@ -367,6 +367,7 @@ async fn ask(req: Packet, s: &Status, shutting_down: bool) -> (Packet, bool, Vec
                 }
                 Control::Shared(_) => seen.push("shared".to_string()),
                 Control::KadNotes(h) => seen.push(format!("kad notes {h}")),
+                Control::Upnp(on) => seen.push(format!("upnp {on}")),
                 Control::Proxy(p) => seen.push(format!(
                     "proxy {}",
                     p.map_or("none".to_owned(), |p| format!("{}:{}", p.host, p.port))
@@ -1589,4 +1590,19 @@ async fn a_changed_proxy_is_passed_on() {
     )
     .await;
     assert!(!seen.iter().any(|s| s.starts_with("proxy")), "{seen:?}");
+}
+
+/// `UPnPEnabled` turned on or off in the preferences is handed to the
+/// client, which starts or stops the forwards.
+#[tokio::test]
+async fn upnp_turned_on_or_off_is_passed_on() {
+    let set = |on: u64| {
+        Packet::new(EC_OP_SET_PREFERENCES)
+            .with(Tag::empty(EC_TAG_PREFS_CONNECTIONS).with(Tag::int(EC_TAG_CONN_UPNP_ENABLED, on)))
+    };
+    let (_, _, seen) = ask(set(1), &Status::default(), false).await;
+    assert!(seen.contains(&"upnp true".to_owned()), "{seen:?}");
+    // Off as it was: nothing.
+    let (_, _, seen) = ask(set(0), &Status::default(), false).await;
+    assert!(!seen.iter().any(|s| s.starts_with("upnp")), "{seen:?}");
 }

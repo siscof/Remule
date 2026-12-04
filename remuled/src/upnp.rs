@@ -350,6 +350,41 @@ pub async fn keep(
     }
 }
 
+/// UPnP running: our ports kept forwarded ([`keep`]) until [`Upnp::stop`].
+#[derive(Debug)]
+pub struct Upnp {
+    task: tokio::task::JoinHandle<()>,
+    maps: Vec<Mapping>,
+    current: Current,
+}
+
+impl Upnp {
+    /// `StartUPnP`: these mappings, at the gateway SSDP finds at `at`.
+    pub fn start(at: SocketAddr, maps: Vec<Mapping>) -> Upnp {
+        let current = Current::default();
+        let task = tokio::spawn(keep(at, maps.clone(), current.clone(), RETRY, REFRESH));
+        Upnp {
+            task,
+            maps,
+            current,
+        }
+    }
+
+    /// `StopUPnP`: no more renewing, and the forwards removed at the
+    /// gateway in use (within 10 s).
+    pub async fn stop(self) {
+        self.task.abort();
+        let gw = self
+            .current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(gw) = gw {
+            let _ = tokio::time::timeout(Duration::from_secs(10), stop(&gw, &self.maps)).await;
+        }
+    }
+}
+
 /// At shutdown: the mappings removed.
 pub async fn stop(gw: &Gateway, maps: &[Mapping]) {
     for m in maps {
@@ -538,6 +573,29 @@ mod tests {
         task.abort();
         assert!(current.lock().unwrap().is_some(), "found");
         assert!(adds() >= 2 * maps.len(), "mapped, then renewed: {}", adds());
+    }
+
+    /// Started, then stopped (`UPnPEnabled` turned off): mapped, then the
+    /// forwards removed at the gateway.
+    #[tokio::test]
+    async fn stopping_removes_the_forwards() {
+        let (ssdp_at, _, calls) = fake_gateway(0).await;
+        let maps = mappings(4662, 0, None);
+        let u = Upnp::start(ssdp_at, maps.clone());
+        let count = |what: &str| {
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(a, _)| a.contains(what))
+                .count()
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while count("AddPortMapping") < maps.len() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        u.stop().await;
+        assert_eq!(count("DeletePortMapping"), maps.len());
     }
 
     #[test]

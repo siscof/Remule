@@ -156,17 +156,19 @@ fn friends_are_added_given_the_slot_removed_and_saved() {
             .with(Tag::int(EC_TAG_SEARCH_REF, 77))
     };
     let two = u64::from(v[1].ecid);
-    let (r, start) = l.browse(&shared(two), true, &[], &mut searches);
+    let (r, start) = l.browse(&shared(two), true, &[], &mut searches, &Default::default());
     assert_eq!(r.opcode, EC_OP_STRINGS);
     assert_eq!(r.tag(EC_TAG_SEARCH_REF).unwrap().as_int(), 77);
     let id = r.tag(EC_TAG_SEARCH_ID).unwrap().as_int() as u32;
-    let (bid, addr, _) = start.expect("a browse to start");
+    let b = start.expect("a browse to start");
+    let (bid, addr, obfuscate) = (b.id, b.addr, b.obfuscate);
+    assert!(!obfuscate, "a friend's crypt support is unknown");
     assert_eq!(bid, id);
     assert_eq!(
         addr,
         std::net::SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 4672)
     );
-    let (r, start) = l.browse(&shared(two), true, &[], &mut searches);
+    let (r, start) = l.browse(&shared(two), true, &[], &mut searches, &Default::default());
     assert_eq!(
         r.tag(EC_TAG_SEARCH_ID).unwrap().as_int() as u32,
         id,
@@ -175,16 +177,22 @@ fn friends_are_added_given_the_slot_removed_and_saved() {
     assert!(start.is_none());
     // A legacy client: no ID told.
     searches.browse_failed(id);
-    let (r, start) = l.browse(&shared(two), false, &[], &mut searches);
+    let (r, start) = l.browse(&shared(two), false, &[], &mut searches, &Default::default());
     assert_eq!(r.opcode, EC_OP_NOOP);
     assert!(start.is_some());
     // Unknown friend, or client: refused with the reference.
-    let (r, start) = l.browse(&shared(999_999), true, &[], &mut searches);
+    let (r, start) = l.browse(
+        &shared(999_999),
+        true,
+        &[],
+        &mut searches,
+        &Default::default(),
+    );
     assert_eq!(r.message().unwrap(), "Friend not found.");
     assert_eq!(r.tag(EC_TAG_SEARCH_REF).unwrap().as_int(), 77);
     assert!(start.is_none());
     let by_client = Tag::empty(EC_TAG_FRIEND_SHARED).with(Tag::int(EC_TAG_CLIENT, 5));
-    let (r, _) = l.browse(&by_client, true, &[], &mut searches);
+    let (r, _) = l.browse(&by_client, true, &[], &mut searches, &Default::default());
     assert_eq!(r.message().unwrap(), "Client not found.");
     let client = crate::ec::Client {
         ecid: 5,
@@ -194,9 +202,47 @@ fn friends_are_added_given_the_slot_removed_and_saved() {
         port: 4662,
         ..Default::default()
     };
-    let (r, start) = l.browse(&by_client, true, &[client], &mut searches);
+    let (r, start) = l.browse(
+        &by_client,
+        true,
+        &[client],
+        &mut searches,
+        &Default::default(),
+    );
     assert_eq!(r.opcode, EC_OP_STRINGS);
-    assert_eq!(start.unwrap().2, Some(Md4Hash([5; 16])));
+    let start = start.unwrap();
+    assert_eq!(start.user, Some(Md4Hash([5; 16])));
+    assert!(!start.obfuscate, "not known to take obfuscation: plain");
+    // A client that takes it (`OBST_SUPPORTED`): obfuscated, as we ask.
+    let crypting = crate::ec::Client {
+        ecid: 6,
+        user_hash: Md4Hash([6; 16]),
+        ip: [10, 0, 0, 6],
+        port: 4662,
+        obfuscation: 2,
+        ..Default::default()
+    };
+    let by_six = Tag::empty(EC_TAG_FRIEND_SHARED).with(Tag::int(EC_TAG_CLIENT, 6));
+    let (_, start) = l.browse(
+        &by_six,
+        true,
+        &[crypting],
+        &mut searches,
+        &Default::default(),
+    );
+    assert!(start.unwrap().obfuscate);
+    // Obfuscation required: a friend, not known to take it, is not browsed.
+    let required = remule_core::obfuscation::Obfuscation {
+        required: true,
+        ..Default::default()
+    };
+    searches.browse_failed(id);
+    let (r, start) = l.browse(&shared(two), true, &[], &mut searches, &required);
+    assert_eq!(
+        r.message().unwrap(),
+        "Obfuscation is required, and that peer is not known to support it."
+    );
+    assert!(start.is_none());
 }
 
 /// A multi-search request answered with no network.

@@ -657,6 +657,10 @@ pub fn server_tag(s: &ServerInfo, is_static: bool, tcp_flags: u32, detail: u8) -
             if let Some(c) = text(EC_TAG_SERVER_NAME, &s.name) {
                 add(c);
             }
+            // Its host's country, with GeoIP on, even when unknown.
+            if let Some(code) = s.ip.and_then(crate::geoip::country) {
+                add(Tag::string(EC_TAG_SERVER_COUNTRY, &code));
+            }
         }
         // `EC_DETAIL_INC_UPDATE` "should not get here".
         _ => {}

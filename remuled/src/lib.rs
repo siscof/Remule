@@ -39,6 +39,7 @@ pub mod ec_stats;
 pub mod ec_update;
 pub mod firewall;
 pub mod friends;
+pub mod geoip;
 pub mod global_sources;
 pub mod graphs;
 pub mod http;
@@ -78,6 +79,8 @@ mod tests_ec_stats;
 mod tests_ec_update;
 #[cfg(test)]
 mod tests_firewall;
+#[cfg(test)]
+mod tests_geoip;
 #[cfg(test)]
 mod tests_graphs;
 #[cfg(test)]

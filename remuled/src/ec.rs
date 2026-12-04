@@ -494,8 +494,7 @@ fn bit_buffer(bits: &[bool]) -> Vec<u8> {
     v
 }
 
-/// `CEC_UpDownClient_Tag`. What remule does not keep (its country) is
-/// left out.
+/// `CEC_UpDownClient_Tag`.
 pub fn client_tag(u: &Client, detail: u8) -> Tag {
     let ip = |a: std::net::Ipv4Addr| u64::from(u32::from_le_bytes(a.octets()));
     let int = |name: u16, v: u64| Tag::int(name, v);
@@ -512,6 +511,10 @@ pub fn client_tag(u: &Client, detail: u8) -> Tag {
     add(Tag::string(EC_TAG_CLIENT_MOD_VERSION, &u.mod_version));
     add(int(EC_TAG_CLIENT_USER_IP, ip(u.ip.into())));
     add(int(EC_TAG_CLIENT_USER_PORT, u.port.into()));
+    // Its country, with GeoIP on, even when unknown.
+    if let Some(code) = crate::geoip::country(u.ip.into()) {
+        add(Tag::string(EC_TAG_CLIENT_COUNTRY, &code));
+    }
     add(int(
         EC_TAG_CLIENT_FROM,
         src.map_or(sf::NONE, |s| s.from).into(),

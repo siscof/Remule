@@ -727,6 +727,8 @@ async fn changed_tuning_reaches_the_client() {
         5000,
         expect.clone(),
     );
+    expect.ich = false;
+    change(FILES, EC_TAG_FILES_ICH_ENABLED, 0, expect.clone());
     expect.aich_trust_every_hash = true;
     change(FILES, EC_TAG_FILES_AICH_TRUST, 1, expect.clone());
     expect.max_conn_per_five = 20;

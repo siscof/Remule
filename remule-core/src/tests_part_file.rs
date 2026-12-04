@@ -223,6 +223,65 @@ fn a_corrupt_part_is_missing_again_until_it_downloads_clean() {
     assert!(read_met(pf.met_path()).1.corrupted_parts.is_empty());
 }
 
+/// ICH: a part corrupt in one block only matches its hash again once
+/// that block is downloaded again; the rest is taken as it stood, and the
+/// part is no longer listed as corrupt. Off, the whole part comes again.
+#[test]
+fn ich_keeps_a_corrupt_part_once_it_hashes_right() {
+    let run = |ich: bool| {
+        let dir = TempDir::new(if ich { "ich" } else { "no-ich" });
+        let (mut pf, d, h) = new_multi(&dir);
+        pf.set_ich(ich);
+        assert!(pf.set_hash_set(h.part_hashes.clone()));
+        let peer = parts(3, &[0]);
+        // Part 0, its first block damaged.
+        let mut last = None;
+        let mut first = true;
+        loop {
+            let blocks = pf.reserve_blocks(&mut last, &peer, 3);
+            if blocks.is_empty() {
+                break;
+            }
+            for b in blocks {
+                let mut piece = d[b.start as usize..b.end as usize].to_vec();
+                if std::mem::take(&mut first) {
+                    piece[0] ^= 0xFF;
+                }
+                pf.write(b.start, &piece).unwrap();
+                pf.release_block(b);
+            }
+        }
+        pf.flush().unwrap();
+        assert_eq!(pf.take_events(), [FileEvent::PartCorrupt(0)]);
+        // The first block again, right this time.
+        let mut last = None;
+        let b = pf.reserve_blocks(&mut last, &peer, 1).remove(0);
+        assert_eq!(b.start, 0);
+        pf.write(b.start, &d[b.start as usize..b.end as usize])
+            .unwrap();
+        pf.release_block(b.clone());
+        pf.flush().unwrap();
+        (dir, pf, b.end - b.start)
+    };
+    let (_dir, mut pf, block) = run(true);
+    assert_eq!(
+        pf.take_events(),
+        [FileEvent::IchRecovered {
+            part: 0,
+            saved: PARTSIZE - block
+        }]
+    );
+    assert!(pf.corrupted_parts().is_empty());
+    assert!(pf.gaps().iter().all(|(s, _)| s >= PARTSIZE), "part 0 whole");
+    assert_eq!(pf.saved_by_ich(), 1);
+    assert!(read_met(pf.met_path()).1.corrupted_parts.is_empty());
+
+    let (_dir, mut pf, _) = run(false);
+    assert!(pf.take_events().is_empty());
+    assert_eq!(pf.corrupted_parts(), [0]);
+    assert_eq!(pf.saved_by_ich(), 0);
+}
+
 #[test]
 fn a_download_resumes_from_its_met() {
     let dir = TempDir::new("resume");

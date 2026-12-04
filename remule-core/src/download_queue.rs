@@ -216,6 +216,8 @@ pub struct QueueConfig {
     /// buffered before they flush early (an eighth of it) and stop asking
     /// for blocks (all of it, until half is left; `WriteBufferBudget`).
     pub write_buffer_limit: u64,
+    /// `ICH`: a corrupt part hashed again after each write to it.
+    pub ich: bool,
     /// `AICHTrust`: the AICH root reported most is trusted, however few
     /// peers report it.
     pub aich_trust_every_hash: bool,
@@ -272,6 +274,7 @@ impl QueueConfig {
             preview_prio: false,
             file_buffer: crate::part_file::DEFAULT_BUFFER_LIMIT,
             write_buffer_limit: DEFAULT_WRITE_BUFFER_LIMIT,
+            ich: true,
             aich_trust_every_hash: false,
             src_seeds: false,
             endgame: true,
@@ -368,6 +371,13 @@ pub enum Report {
         part: u16,
     },
     AichRecovered {
+        file: Md4Hash,
+        part: u16,
+        bytes: u64,
+    },
+    /// ICH took a corrupt part as it stood once it hashed right; `bytes`
+    /// did not need downloading again.
+    IchRecovered {
         file: Md4Hash,
         part: u16,
         bytes: u64,
@@ -583,6 +593,8 @@ pub struct FileProgress {
     /// Unix time a complete source was last seen.
     pub last_seen_complete: u32,
     pub lost_to_corruption: u64,
+    /// Parts ICH recovered (`m_iTotalPacketsSavedDueToICH`).
+    pub saved_by_ich: u32,
     /// Bytes compressed blocks saved (`GetGainDueToCompression`).
     pub gained_by_compression: u64,
     /// When data last came in, unix time (`GetLastChangeDatetime`), and
@@ -828,6 +840,7 @@ impl DownloadQueue {
         self.config.preview_prio = t.preview_prio;
         self.config.file_buffer = t.file_buffer;
         self.config.write_buffer_limit = t.write_buffer_limit;
+        self.config.ich = t.ich;
         self.config.aich_trust_every_hash = t.aich_trust_every_hash;
         let files: Vec<Md4Hash> = self.files.keys().copied().collect();
         for h in files {
@@ -938,6 +951,7 @@ impl DownloadQueue {
         let preview_prio = c.preview_prio;
         let file_buffer = c.file_buffer;
         let trust = c.aich_trust_every_hash;
+        let ich = c.ich;
         let space = c
             .free_space
             .clone()
@@ -949,6 +963,7 @@ impl DownloadQueue {
             return;
         };
         e.file.set_space_check(space);
+        e.file.set_ich(ich);
         // `GetPreviewPrio`, for an archive or a video only.
         let previewable = matches!(
             ed2k_types::tags::FileType::of_name(e.file.name()),
@@ -1505,6 +1520,7 @@ impl DownloadQueue {
                     category: e.file.info().category,
                     last_seen_complete: e.file.info().last_seen_complete,
                     lost_to_corruption: e.file.lost_to_corruption(),
+                    saved_by_ich: e.file.saved_by_ich(),
                     gained_by_compression: e.file.gained_by_compression(),
                     last_changed: e.file.last_changed(),
                     dl_active_time: e.file.dl_active_time(),
@@ -2803,6 +2819,13 @@ impl DownloadQueue {
                     self.close_file_conns(file, now, out);
                 }
                 FileEvent::HashSetNeeded => {}
+                FileEvent::IchRecovered { part, saved } => {
+                    out.push(Action::Report(Report::IchRecovered {
+                        file,
+                        part,
+                        bytes: saved,
+                    }))
+                }
                 // `PauseForSpace`, unless paused already.
                 FileEvent::OutOfSpace => {
                     let running = self.files.get(&file).is_some_and(|e| !e.file.is_paused());

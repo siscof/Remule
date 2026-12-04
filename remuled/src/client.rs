@@ -1199,23 +1199,17 @@ pub async fn run(
     }
     crate::applog::set_verbose_logfile(c.verbose_logfile);
     // `StartUPnP`: the gateway asked to forward our ports, in the
-    // background (finding it takes seconds); removed at shutdown.
-    let upnp = c.ec.as_ref().and_then(|e| {
-        let (on, ec_on) = e.prefs.upnp();
-        on.then(|| {
-            let maps =
-                crate::upnp::mappings(c.tcp_port, c.udp_port, ec_on.then_some(e.addr.port()));
-            let current = crate::upnp::Current::default();
-            let task = tokio::spawn(crate::upnp::keep(
-                crate::upnp::SSDP.into(),
-                maps.clone(),
-                current.clone(),
-                crate::upnp::RETRY,
-                crate::upnp::REFRESH,
-            ));
-            (task, maps, current)
-        })
+    // background (finding it takes seconds); removed at shutdown, or when
+    // `UPnPEnabled` is turned off.
+    let upnp_maps = c.ec.as_ref().map(|e| {
+        let (_, ec_on) = e.prefs.upnp();
+        crate::upnp::mappings(c.tcp_port, c.udp_port, ec_on.then_some(e.addr.port()))
     });
+    let mut upnp =
+        c.ec.as_ref()
+            .filter(|e| e.prefs.upnp().0)
+            .zip(upnp_maps.clone())
+            .map(|(_, maps)| crate::upnp::Upnp::start(crate::upnp::SSDP.into(), maps));
     let listener = match c.egress.listen(c.tcp_port).await {
         Ok(l) => Some(l),
         Err(e) => {
@@ -2526,6 +2520,19 @@ pub async fn run(
                         c.egress.proxy.set(p.clone());
                         crate::http::set_proxy(p);
                     }
+                    // `UPnPEnabled` turned on or off: started, or stopped
+                    // and the forwards removed.
+                    Some(Control::Upnp(on)) => match (on, upnp.take(), &upnp_maps) {
+                        (true, None, Some(maps)) => {
+                            info!("UPnP enabled: forwarding our ports");
+                            upnp = Some(crate::upnp::Upnp::start(crate::upnp::SSDP.into(), maps.clone()));
+                        }
+                        (false, Some(u), _) => {
+                            info!("UPnP disabled: removing our port forwards");
+                            tokio::spawn(u.stop());
+                        }
+                        (_, running, _) => upnp = running,
+                    },
                     Some(Control::IpFilterReload) => {
                         if let Some(f) = c.ip_filter.clone() {
                             let dir = c.config.clone();
@@ -3037,13 +3044,8 @@ pub async fn run(
         k.save().await?;
     }
     // ~CUPnPControlPoint: the mappings removed.
-    if let Some((task, maps, current)) = upnp {
-        task.abort();
-        let gw = current.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(gw) = gw {
-            let _ =
-                tokio::time::timeout(Duration::from_secs(10), crate::upnp::stop(&gw, &maps)).await;
-        }
+    if let Some(u) = upnp {
+        u.stop().await;
     }
     // ~CServerList: written at every shutdown while eD2k is on (a client
     // without external connections, as remule's own commands run it, only

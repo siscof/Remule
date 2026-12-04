@@ -813,6 +813,8 @@ pub enum Control {
     CategoryRemoved(u32, oneshot::Sender<()>),
     /// `NotifyAlways_IPFilter_Reload`: the IP filter read again.
     IpFilterReload,
+    /// `UPnPEnabled` changed in the preferences.
+    Upnp(bool),
     /// The proxy changed in the preferences: from the next connection on.
     Proxy(Option<remule_net::proxy::Proxy>),
     /// `RequestKadNoteSearch`: others' notes of a download looked up on
@@ -1552,8 +1554,10 @@ pub async fn answer(
             let tuning_before = prefs.tuning();
             let filter_before = prefs.ip_filter_settings();
             let proxy_before = prefs.proxy();
+            let upnp_before = prefs.upnp().0;
             let reply = prefs.apply(req);
             let proxy = prefs.proxy();
+            let upnp = prefs.upnp().0;
             let filter = prefs.ip_filter_settings();
             let tuning = prefs.tuning();
             let nick = prefs.nick();
@@ -1582,6 +1586,9 @@ pub async fn answer(
             }
             if proxy != proxy_before {
                 let _ = control.send(Control::Proxy(proxy));
+            }
+            if upnp != upnp_before {
+                let _ = control.send(Control::Upnp(upnp));
             }
             if (up, down) != before {
                 let _ = control.send(Control::Limits {

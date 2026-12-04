@@ -11,9 +11,11 @@
 //! The list is handed to the client core (`remule_core::friends`), where
 //! the chat filters and `SeeShare` ask after friends.
 //!
-//! Not yet: friends are not linked to the peers remuled talks to, so none is
-//! ever connected; adding a connected client as a friend and browsing a
-//! friend's files are refused, as for a client that is gone.
+//! A friend's record follows it when it says hello ([`FriendList::seen`],
+//! `CFriend::LinkClient`): its name, a hash it lacked, its address.
+//!
+//! Not yet: browsing a friend's files, refused as for a client that is
+//! gone.
 
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -118,6 +120,44 @@ impl FriendList {
 
     fn push(&mut self, f: Friend) {
         self.friends.push((crate::ec_shared::next_ecid(), f));
+    }
+
+    /// `ProcessHelloTypePacket`'s `FindFriend` then `CFriend::LinkClient`:
+    /// a peer that said hello is matched to a friend (by user hash when
+    /// both have one, else by address and port, never by no address), whose
+    /// record then takes its name, its hash when it had none, its address
+    /// and now as when last seen. Kept in `emfriends.met` when more than
+    /// the time changed. Whether a friend was matched.
+    pub fn seen(&mut self, user: Md4Hash, name: &str, ip: Ipv4Addr, port: u16, now: u32) -> bool {
+        let known = user != Md4Hash([0; 16]);
+        let Some((_, f)) = self.friends.iter_mut().find(|(_, f)| {
+            if known && f.user_hash != Md4Hash([0; 16]) {
+                f.user_hash == user
+            } else {
+                !ip.is_unspecified() && f.ip == Some(ip) && f.port == port
+            }
+        }) else {
+            return false;
+        };
+        let before = (f.user_hash, f.name.clone(), f.ip, f.port);
+        if !name.is_empty() {
+            f.name = name.to_owned();
+        } else if f.name.is_empty() {
+            f.name = "?".into();
+        }
+        if known {
+            f.user_hash = user;
+        }
+        if !ip.is_unspecified() {
+            f.ip = Some(ip);
+            f.port = port;
+        }
+        f.last_seen = now;
+        if before != (f.user_hash, f.name.clone(), f.ip, f.port) {
+            debug!("Friend {} seen: its record updated", f.name);
+            self.save();
+        }
+        true
     }
 
     /// `SaveList`.

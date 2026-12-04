@@ -43,6 +43,34 @@ fn add_friend(ip: [u8; 4], port: u16, name: &str) -> Packet {
     )
 }
 
+/// `CFriend::LinkClient`: a friend added by its address says hello; its
+/// record takes its name, its user hash and when it was seen, and is
+/// saved; a peer elsewhere is no friend. A friend known by hash follows
+/// it to a new address.
+#[test]
+fn a_friend_seen_is_recorded_as_amule_records_it() {
+    let d = TempDir::new("friend-seen");
+    let mut l = FriendList::load(&d.0);
+    l.answer(&add_friend([10, 0, 0, 7], 4662, "old name"), &[]);
+    let hash = Md4Hash([0x77; 16]);
+    assert!(!l.seen(hash, "other", Ipv4Addr::new(10, 0, 0, 8), 4662, 100));
+    assert!(l.seen(hash, "alice", Ipv4Addr::new(10, 0, 0, 7), 4662, 100));
+    let again = FriendList::load(&d.0).view();
+    assert_eq!(again[0].name, "alice");
+    assert_eq!(again[0].user_hash, [0x77; 16], "learned and saved");
+    // Known by its hash now: found at a new address, which it takes.
+    assert!(l.seen(hash, "", Ipv4Addr::new(10, 0, 0, 9), 4663, 200));
+    let again = FriendList::load(&d.0).view();
+    assert_eq!(again[0].name, "alice", "an empty name keeps the old one");
+    assert_eq!(
+        (again[0].ip, again[0].port),
+        (u32::from_le_bytes([10, 0, 0, 9]), 4663)
+    );
+    // The client core sees it as a friend at once.
+    let core = l.shared();
+    assert_eq!(core[0].user_hash, Some(hash));
+}
+
 #[test]
 fn friends_are_added_given_the_slot_removed_and_saved() {
     let d = TempDir::new("friends");

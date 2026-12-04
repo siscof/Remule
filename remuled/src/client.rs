@@ -1191,6 +1191,20 @@ pub async fn run(
         crate::geoip::configure(&c.config, e.prefs.geoip_settings(), loaded_source, true);
     }
     crate::applog::set_verbose_logfile(c.verbose_logfile);
+    // `StartUPnP`: the gateway asked to forward our ports, in the
+    // background (finding it takes seconds); removed at shutdown.
+    let upnp = c.ec.as_ref().and_then(|e| {
+        let (on, ec_on) = e.prefs.upnp();
+        on.then(|| {
+            let maps =
+                crate::upnp::mappings(c.tcp_port, c.udp_port, ec_on.then_some(e.addr.port()));
+            let task = tokio::spawn({
+                let maps = maps.clone();
+                async move { crate::upnp::start(crate::upnp::SSDP.into(), &maps).await }
+            });
+            (task, maps)
+        })
+    });
     let listener = match c.egress.listen(c.tcp_port).await {
         Ok(l) => Some(l),
         Err(e) => {
@@ -2878,6 +2892,18 @@ pub async fn run(
     }
     if let Some(k) = kad_node {
         k.save().await?;
+    }
+    // ~CUPnPControlPoint: the mappings removed.
+    if let Some((task, maps)) = upnp {
+        if task.is_finished() {
+            if let Ok(Some(gw)) = task.await {
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(10), crate::upnp::stop(&gw, &maps))
+                        .await;
+            }
+        } else {
+            task.abort();
+        }
     }
     // ~CServerList: written at every shutdown while eD2k is on (a client
     // without external connections, as remule's own commands run it, only

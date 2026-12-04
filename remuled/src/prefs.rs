@@ -147,7 +147,7 @@ const ROWS: &[Row] = &[
         I(1),
         Rw,
     ),
-    // Built in: the version check; not built in: UPnP.
+    // Built in: the version check and UPnP.
     row(
         GENERAL,
         EC_TAG_GENERAL_VERSION_CHECK_AVAILABLE,
@@ -156,7 +156,7 @@ const ROWS: &[Row] = &[
         I(1),
         Ro,
     ),
-    row(GENERAL, EC_TAG_GENERAL_UPNP_AVAILABLE, Int, "", I(0), Ro),
+    row(GENERAL, EC_TAG_GENERAL_UPNP_AVAILABLE, Int, "", I(1), Ro),
     // Connections.
     row(
         CONN,
@@ -1735,6 +1735,14 @@ impl PrefStore {
             maxmind_license: self.text(EC_TAG_IP2COUNTRY_MAXMIND_LICENSE),
             auto_update: self.int(EC_TAG_IP2COUNTRY_AUTO_UPDATE) != 0,
         }
+    }
+
+    /// `UPnPEnabled` and `UPnPECEnabled`: map the ports, and the EC one.
+    pub fn upnp(&self) -> (bool, bool) {
+        (
+            self.int(EC_TAG_CONN_UPNP_ENABLED) != 0,
+            self.int(EC_TAG_EXTERNALCONN_UPNP) != 0,
+        )
     }
 
     /// `/eMule/SharedFileReverifyDays` (0: off).

@@ -1414,26 +1414,32 @@ fn a_peers_shares_are_browsed() {
     else {
         panic!()
     };
-    let answer = sends(&them.accept(2, h, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), now));
-    // Its hello answer: we ask for its files.
-    let mut asked = Vec::new();
-    for p in answer {
-        asked.extend(sends(&us.packet(1, p, now)));
-    }
-    let ask = asked
-        .iter()
-        .find(|p| p.opcode == u8::from(ed2k_types::ed2k::client_tcp::Standard::AskSharedFiles))
-        .expect("asked")
-        .clone();
-    let list = sends(&them.packet(2, ask, now));
+    // Back and forth until both are quiet: its hello answer, our ask for
+    // its folders (it tells an eMule version), its folders, our ask for
+    // each, their files.
+    let mut to_us = sends(&them.accept(2, h, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), now));
     let mut done = Vec::new();
-    for p in list {
-        done.extend(us.packet(1, p, now));
+    let mut asked_dirs = false;
+    while !to_us.is_empty() {
+        let mut to_them = Vec::new();
+        for p in to_us.drain(..) {
+            let a = us.packet(1, p, now);
+            to_them.extend(sends(&a));
+            done.extend(a);
+        }
+        for p in to_them {
+            asked_dirs |=
+                p.opcode == u8::from(ed2k_types::ed2k::client_tcp::Standard::AskSharedDirs);
+            to_us.extend(sends(&them.packet(2, p, now)));
+        }
     }
+    assert!(asked_dirs, "asked for its folders");
     match &reports(&done)[..] {
         [Report::Browsed { id: 5, files, .. }] => {
             assert_eq!(files.0.len(), 1);
-            assert_eq!(files.0[0].size, content.len() as u64);
+            let (dir, f) = &files.0[0];
+            assert_eq!(f.size, content.len() as u64);
+            assert!(!dir.is_empty(), "listed in its folder");
         }
         other => panic!("{other:?}"),
     }

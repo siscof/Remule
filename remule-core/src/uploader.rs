@@ -43,9 +43,20 @@ struct Peer {
     /// (`m_nUpCompleteSourcesCount`).
     up_parts: Option<ed2k_peer::PartStatus>,
     up_complete_sources: u16,
-    /// A browse of ours (`RequestSharedFileList`): its ID, and whether
+    /// A browse of ours (`RequestSharedFileList`).
     /// the list was asked for yet.
-    browse: Option<(u32, bool)>,
+    browse: Option<BrowseState>,
+}
+
+/// A browse of ours: its ID; whether the list was asked for yet; when the
+/// peer shares by folder, the folders whose files are still to come; and
+/// the files so far, each with its folder (empty for a plain list).
+#[derive(Debug)]
+struct BrowseState {
+    id: u32,
+    asked: bool,
+    dirs_left: Option<usize>,
+    files: Vec<(String, ed2k_server::SearchResult)>,
 }
 
 /// Where a waiting peer can be called back.
@@ -936,11 +947,17 @@ impl Uploader {
                         out.push(Action::Report(Report::PeerServer(server)));
                     }
                     out.extend(peer_hello(&h, ip));
-                    // A browse of ours: now ask (`OP_ASKSHAREDFILES`).
+                    // A browse of ours: now ask, its folders when it shares
+                    // them by folder (`m_fSharedDirectories`), else every
+                    // file at once.
                     if let Some(p) = self.peers.get_mut(&conn) {
-                        if let Some((_, asked @ false)) = p.browse.as_mut() {
-                            *asked = true;
-                            send.push(packets::ask_shared_files());
+                        if let Some(b) = p.browse.as_mut().filter(|b| !b.asked) {
+                            b.asked = true;
+                            send.push(if h.is_emule() {
+                                packets::ask_shared_dirs()
+                            } else {
+                                packets::ask_shared_files()
+                            });
                         }
                     }
                 }
@@ -959,13 +976,17 @@ impl Uploader {
                 }
                 Event::Unhandled(packet) => {
                     if let ed2k_peer::PeerPacket::Other(pk) = *packet {
-                        // A browse of ours answered: done with it.
-                        if let Some(r) = self.browse_reply(conn, &pk) {
-                            if let Some(p) = self.peers.get_mut(&conn) {
-                                p.browse = None;
+                        // A browse of ours answered: on to its folders, or
+                        // done with it.
+                        if let Some((asks, done)) = self.browse_step(conn, &pk) {
+                            send.extend(asks);
+                            if let Some(r) = done {
+                                if let Some(p) = self.peers.get_mut(&conn) {
+                                    p.browse = None;
+                                }
+                                out.push(Action::Report(r));
+                                close = true;
                             }
-                            out.push(Action::Report(r));
-                            close = true;
                             continue;
                         }
                         let mut log = Vec::new();
@@ -1029,9 +1050,12 @@ impl Uploader {
 
     /// The connection went (or never came): a browse still waiting fails.
     pub fn closed(&mut self, conn: ConnId) -> Vec<Action> {
-        let browse = self.peers.get(&conn).and_then(|p| p.browse);
+        let browse = self
+            .peers
+            .get(&conn)
+            .and_then(|p| p.browse.as_ref().map(|b| b.id));
         let mut out = self.drop_peer(conn, false);
-        if let Some((id, _)) = browse {
+        if let Some(id) = browse {
             out.push(Action::Report(Report::BrowseFailed {
                 id,
                 why: "the connection was lost".into(),
@@ -1072,7 +1096,12 @@ impl Uploader {
                 hello: Some(hello),
                 up_parts: None,
                 up_complete_sources: 0,
-                browse: Some((id, false)),
+                browse: Some(BrowseState {
+                    id,
+                    asked: false,
+                    dirs_left: None,
+                    files: Vec::new(),
+                }),
             },
         );
         vec![Action::Connect {
@@ -1082,49 +1111,88 @@ impl Uploader {
         }]
     }
 
-    /// The answer to a browse of ours: the list, or a refusal. `None` for
-    /// anything else.
-    fn browse_reply(&self, conn: ConnId, packet: &Packet) -> Option<Report> {
+    /// A browse of ours answered (`ProcessSharedFileList` and the folder
+    /// answers): the folders' files to ask for, and the report once the
+    /// list is whole or refused. `None` for anything else.
+    fn browse_step(
+        &mut self,
+        conn: ConnId,
+        packet: &Packet,
+    ) -> Option<(Vec<Packet>, Option<Report>)> {
         use ed2k_types::ed2k::client_tcp::Standard;
         if packet.protocol != ed2k_types::Protocol::Edonkey as u8 {
             return None;
         }
-        let p = self.peers.get(&conn)?;
-        let (id, true) = p.browse? else {
-            return None;
-        };
-        match Standard::try_from(packet.opcode).ok()? {
-            Standard::AskSharedFilesAnswer => {
-                let hello = p.session.peer();
-                Some(
-                    match ed2k_server::search::parse_search_answer(&packet.payload) {
-                        Ok((files, _)) => Report::Browsed {
-                            id,
-                            user: p.user_hash,
-                            name: hello.and_then(|h| h.name.clone()).unwrap_or_default(),
-                            addr: match p.ip {
-                                IpAddr::V4(v4) => {
-                                    SocketAddrV4::new(v4, hello.map_or(0, |h| h.port))
-                                }
-                                IpAddr::V6(_) => {
-                                    SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0)
-                                }
-                            },
-                            files: crate::download_queue::BrowsedFiles(files),
-                        },
-                        Err(e) => Report::BrowseFailed {
-                            id,
-                            why: format!("its list is unreadable ({e})"),
-                        },
-                    },
-                )
+        let op = Standard::try_from(packet.opcode).ok()?;
+        let p = self.peers.get_mut(&conn)?;
+        let b = p.browse.as_mut().filter(|b| b.asked)?;
+        let id = b.id;
+        let unicode = p
+            .session
+            .peer()
+            .and_then(|h| h.misc1)
+            .is_some_and(|m| m.unicode);
+        let failed = |why: String| Some((Vec::new(), Some(Report::BrowseFailed { id, why })));
+        let read =
+            |payload: &[u8]| ed2k_server::search::parse_search_answer(payload).map(|(f, _)| f);
+        match op {
+            Standard::AskSharedFilesAnswer => match read(&packet.payload) {
+                Ok(files) => b
+                    .files
+                    .extend(files.into_iter().map(|f| (String::new(), f))),
+                Err(e) => return failed(format!("its list is unreadable ({e})")),
+            },
+            Standard::AskSharedDirsAns if b.dirs_left.is_none() => {
+                let Some(dirs) = packets::parse_ask_shared_dirs_answer(&packet.payload, unicode)
+                else {
+                    return failed("its folder list is unreadable".into());
+                };
+                if !dirs.is_empty() {
+                    b.dirs_left = Some(dirs.len());
+                    let asks = dirs
+                        .iter()
+                        .map(|d| packets::ask_shared_files_dir(d, unicode))
+                        .collect();
+                    return Some((asks, None));
+                }
             }
-            Standard::AskSharedDeniedAns => Some(Report::BrowseFailed {
-                id,
-                why: "it does not show its shared files".into(),
-            }),
-            _ => None,
+            Standard::AskSharedFilesDirAns if b.dirs_left.is_some() => {
+                let Some((dir, at)) =
+                    packets::parse_ask_shared_files_dir_answer(&packet.payload, unicode)
+                else {
+                    return failed("a folder's list is unreadable".into());
+                };
+                match read(&packet.payload[at..]) {
+                    Ok(files) => b.files.extend(files.into_iter().map(|f| (dir.clone(), f))),
+                    Err(e) => return failed(format!("the list of {dir} is unreadable ({e})")),
+                }
+                let left = b.dirs_left.map_or(0, |n| n.saturating_sub(1));
+                b.dirs_left = Some(left);
+                if left > 0 {
+                    return Some((Vec::new(), None));
+                }
+            }
+            Standard::AskSharedDeniedAns => {
+                return failed("it does not show its shared files".into());
+            }
+            _ => return None,
         }
+        // Whole.
+        let files = std::mem::take(&mut b.files);
+        let hello = p.session.peer();
+        Some((
+            Vec::new(),
+            Some(Report::Browsed {
+                id,
+                user: p.user_hash,
+                name: hello.and_then(|h| h.name.clone()).unwrap_or_default(),
+                addr: match p.ip {
+                    IpAddr::V4(v4) => SocketAddrV4::new(v4, hello.map_or(0, |h| h.port)),
+                    IpAddr::V6(_) => SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0),
+                },
+                files: crate::download_queue::BrowsedFiles(files),
+            }),
+        ))
     }
 
     /// The periodic work: the upload rate, idle connections closed, and

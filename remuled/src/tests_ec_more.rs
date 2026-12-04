@@ -303,7 +303,21 @@ fn a_browse_is_a_search_of_its_own() {
             rating: 0,
             tags: Vec::new(),
         };
-        s.browse_results(id, vec![file], at);
+        s.browse_results(id, vec![("Movies".to_owned(), file)], at);
+        // Each listed with the folder the peer gave.
+        let r = ask(
+            &mut s,
+            Packet::new(EC_OP_SEARCH_RESULTS)
+                .with_detail(EC_DETAIL_FULL)
+                .with(Tag::int(EC_TAG_SEARCH_ID, id.into())),
+        )
+        .await;
+        let f = r
+            .tags
+            .iter()
+            .find(|t| t.name == EC_TAG_SEARCHFILE)
+            .expect("a result");
+        assert_eq!(f.child_str(EC_TAG_SEARCHFILE_DIRECTORY), "Movies");
         assert_eq!(s.browse_running(at), None);
         let p = ask(
             &mut s,

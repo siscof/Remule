@@ -18,6 +18,8 @@ use remule_net::{establish, Bandwidth, ConnConfig, Handshake, PacketReader, Prio
 use tokio::net::{TcpSocket, UdpSocket};
 
 use crate::client::{self, ClientConfig, KadSettings};
+use crate::test_ports::free_port as free_tcp_port;
+use crate::test_ports::free_port as free_udp_port;
 
 /// A directory under the system's temp dir, removed on drop.
 struct TempDir(PathBuf);
@@ -35,22 +37,6 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
-}
-
-fn free_tcp_port() -> u16 {
-    std::net::TcpListener::bind("0.0.0.0:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-fn free_udp_port() -> u16 {
-    std::net::UdpSocket::bind("0.0.0.0:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn lo(n: u8) -> Ipv4Addr {

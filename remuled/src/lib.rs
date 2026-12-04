@@ -53,6 +53,8 @@ pub mod udp_port;
 pub mod version_check;
 
 #[cfg(test)]
+mod test_ports;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_applog;

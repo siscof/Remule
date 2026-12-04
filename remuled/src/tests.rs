@@ -14,6 +14,7 @@ use ed2k_types::Md4Hash;
 
 use crate::client::{self, ClientConfig};
 use crate::config;
+use crate::test_ports::free_port;
 
 /// A directory under the system's temp dir, removed on drop.
 struct TempDir(PathBuf);
@@ -270,14 +271,6 @@ fn an_amule_directory_loads() {
     );
     assert!(l.client.server_keepalive.is_zero());
     assert!(config::load(&e.0.join("missing")).is_err());
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// The daemon, run from an aMule config directory with a legacy

@@ -375,6 +375,14 @@ pub enum Report {
     /// The server a source's hello says it is connected to, for the
     /// server list (`AddServersFromClient`).
     PeerServer(SocketAddrV4),
+    /// A peer said hello, a source or one we upload to: who it is and
+    /// where, so a friend's record can follow it (`CFriend::LinkClient`).
+    PeerHello {
+        user: Md4Hash,
+        name: String,
+        ip: Ipv4Addr,
+        port: u16,
+    },
     /// A shared file is due to be checked again (`MaybeScheduleVerification`,
     /// `SharedFileReverifyDays`): the application runs "Verify Local Data".
     VerifyDue(Md4Hash),
@@ -2623,6 +2631,12 @@ impl DownloadQueue {
                     if let Some(server) = h.server {
                         out.push(Action::Report(Report::PeerServer(server)));
                     }
+                    out.push(Action::Report(Report::PeerHello {
+                        user: h.user_hash,
+                        name: h.name.clone().unwrap_or_default(),
+                        ip: *s.endpoint.addr.ip(),
+                        port: h.port,
+                    }));
                     s.meta_counted = true;
                     note_udp(s, &h, &self.config.obfuscation);
                 }

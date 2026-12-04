@@ -554,6 +554,8 @@ impl Downloader {
                         }
                     }
                 }
+                // Who it is, for the friend list: not this helper's concern.
+                Action::Report(crate::download_queue::Report::PeerHello { .. }) => {}
                 a => rest.push(a),
             }
         }
@@ -1293,6 +1295,13 @@ fn a_downloaders_server_is_reported() {
             .any(|a| matches!(a, Action::Report(Report::PeerServer(s)) if *s == server)),
         "{out:?}"
     );
+    // Who it is, for a friend's record (`CFriend::LinkClient`).
+    assert!(out.iter().any(|a| matches!(
+        a,
+        Action::Report(Report::PeerHello { user, name, ip, port })
+            if *user == Md4Hash([0x11; 16]) && name == "getter"
+                && *ip == Ipv4Addr::new(10, 0, 0, 9) && *port == 4711
+    )));
     let out = up.accept(
         2,
         downloader_hello(),

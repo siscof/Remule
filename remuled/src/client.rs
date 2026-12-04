@@ -318,6 +318,7 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         Report::VerifyDue(_)
         | Report::PeerMet { .. }
         | Report::PeerServer(_)
+        | Report::PeerHello { .. }
         | Report::SourceAdded { .. }
         | Report::SourceDropped { .. }
         | Report::Queued { rank: None, .. }
@@ -1732,6 +1733,12 @@ pub async fn run(
                     download_changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
                 // `AddServersFromClient`: the server a peer is on.
+                // `CFriend::LinkClient`: a friend's record follows it.
+                if let Report::PeerHello { user, name, ip, port } = &r {
+                    if friends.seen(*user, name, *ip, *port, unix_now()) {
+                        friend_set.set(friends.shared());
+                    }
+                }
                 if let Report::PeerServer(a) = &r {
                     if c.add_servers_from_client
                         && crate::ec_servers::add_told_server(&mut server_list, &mut connector, *a, c.ip_filter.as_deref(), !c.allow_lan)

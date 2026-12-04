@@ -140,6 +140,17 @@ pub struct Uploader {
     friends: crate::friends::Friends,
 }
 
+/// [`Report::PeerHello`] for a peer at `ip` that said `hello`.
+fn peer_hello(hello: &Hello, ip: IpAddr) -> Option<Action> {
+    let IpAddr::V4(ip) = ip else { return None };
+    Some(Action::Report(Report::PeerHello {
+        user: hello.user_hash,
+        name: hello.name.clone().unwrap_or_default(),
+        ip,
+        port: hello.port,
+    }))
+}
+
 /// `GetUserIDHybrid`: a HighID peer's address, as a number read most
 /// significant byte first; a LowID peer's ID.
 fn user_id_hybrid(id: u32, ip: IpAddr) -> u32 {
@@ -498,6 +509,7 @@ impl Uploader {
             if let Some(server) = peer.server {
                 out.push(Action::Report(Report::PeerServer(server)));
             }
+            out.extend(peer_hello(&peer, ip));
         }
         if let Some(cfg) = self.ident_config(&user_hash, ip) {
             send.extend(
@@ -919,6 +931,7 @@ impl Uploader {
                     if let Some(server) = h.server {
                         out.push(Action::Report(Report::PeerServer(server)));
                     }
+                    out.extend(peer_hello(&h, ip));
                 }
                 // `ProcessExtendedInfo`: what it has of the file.
                 Event::FileRequested {

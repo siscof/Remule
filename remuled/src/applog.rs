@@ -195,15 +195,128 @@ impl Visit for Message {
 /// `VerboseDebug` (`CLogger::SetVerbose`): our debug lines shown too.
 static VERBOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// `VerboseDebugLogfile` (`CLogger::SetVerboseLogfile`): debug lines go
+/// to remuled's own output (its log file) only, not to the log External
+/// Connections read.
+static VERBOSE_LOGFILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_verbose_logfile(on: bool) {
+    VERBOSE_LOGFILE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Show our debug lines from now on, or stop.
 pub fn set_verbose(on: bool) {
     VERBOSE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// aMule's debug categories (`g_debugcats`), but `GUI`, which amuled
+/// neither reports nor changes.
+pub const CATEGORIES: &[&str] = &[
+    "General",
+    "Hasher",
+    "ED2k Client",
+    "Local Client Protocol",
+    "Remote Client Protocol",
+    "Packet Parsing Errors",
+    "CFile",
+    "FileIO",
+    "ZLib",
+    "AICH-Hasher",
+    "AICH-Transfer",
+    "AICH-Recovery",
+    "ListenSocket",
+    "Credits",
+    "ClientUDPSocket",
+    "DownloadQueue",
+    "IPFilter",
+    "KnownFileList",
+    "PartFiles",
+    "SHAHashSet",
+    "Servers",
+    "Proxy",
+    "Searching",
+    "ServerUDP",
+    "Client Kademlia UDP",
+    "Kademlia Search",
+    "Kademlia Routing",
+    "Kademlia Indexing",
+    "Kademlia Main Thread",
+    "Kademlia Preferences",
+    "PartFileConvert",
+    "MuleUDPSocket",
+    "ThreadScheduler",
+    "Universal Plug and Play",
+    "Kademlia UDP Firewall Tester",
+    "Kademlia Packet Tracking",
+    "Kademlia Entry Tracking",
+    "Kademlia Node Tracking",
+    "Kademlia Buddy",
+    "External Connect",
+    "HTTP",
+    "Asio Sockets",
+    "Media Probe",
+    "Verify Local Data",
+];
+
+/// The categories enabled (`/Debug/Cat_<name>`, all off by default).
+static ENABLED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+/// `CLogger::SetEnabled` for each category: `names` on, the rest off;
+/// names aMule does not know are ignored.
+pub fn set_enabled_categories<S: AsRef<str>>(names: &[S]) {
+    let on: Vec<&'static str> = CATEGORIES
+        .iter()
+        .copied()
+        .filter(|c| names.iter().any(|n| n.as_ref() == *c))
+        .collect();
+    *ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = on;
+}
+
+/// The categories enabled now.
+pub fn enabled_categories() -> Vec<String> {
+    ENABLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|c| c.to_string())
+        .collect()
+}
+
+/// Which of aMule's categories a line from this module belongs to.
+pub fn category_of(target: &str) -> &'static str {
+    const BY_MODULE: &[(&str, &str)] = &[
+        ("remuled::ec_search", "Searching"),
+        ("remuled::global_sources", "Searching"),
+        ("remuled::server_stats", "ServerUDP"),
+        ("remuled::server_udp", "ServerUDP"),
+        ("remuled::server_conn", "Servers"),
+        ("remuled::ec_servers", "Servers"),
+        ("remuled::http", "HTTP"),
+        ("remuled::version_check", "HTTP"),
+        ("remuled::bootstrap", "HTTP"),
+        ("remuled::friends", "ED2k Client"),
+        ("remuled::ec_clients", "ED2k Client"),
+        ("remuled::udp_port", "ClientUDPSocket"),
+        ("remuled::kad", "Kademlia Main Thread"),
+        ("remuled::firewall", "Kademlia Main Thread"),
+        ("remuled::ec_shared", "KnownFileList"),
+        ("remuled::dir_watch", "KnownFileList"),
+        ("remuled::disk", "FileIO"),
+        ("remuled::ec", "External Connect"),
+        ("remule_ec", "External Connect"),
+        ("ed2k_kad", "Kademlia Main Thread"),
+        ("remule_net", "Asio Sockets"),
+    ];
+    BY_MODULE
+        .iter()
+        .find(|(m, _)| target == *m || target.starts_with(&format!("{m}::")))
+        .map_or("General", |(_, c)| c)
+}
+
 /// Whether a line is logged, to the console and to the log External
-/// Connections read: up to info always, debug ones only when verbose and
-/// only remule's own (aMule's debug lines are its own, not its
-/// libraries').
+/// Connections read: up to info always; debug ones only remule's own
+/// (aMule's debug lines are its own, not its libraries'), when verbose
+/// and their category is enabled (`CLogger::IsEnabled`).
 pub fn shown(meta: &tracing::Metadata<'_>) -> bool {
     let level = *meta.level();
     if level <= Level::INFO {
@@ -213,12 +326,19 @@ pub fn shown(meta: &tracing::Metadata<'_>) -> bool {
     level == Level::DEBUG
         && VERBOSE.load(std::sync::atomic::Ordering::Relaxed)
         && ours(meta.target())
+        && ENABLED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&category_of(meta.target()))
 }
 
 impl<S: Subscriber> Layer<S> for EcLogLayer {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
         let level = *event.metadata().level();
         if !shown(event.metadata()) {
+            return;
+        }
+        if level == Level::DEBUG && VERBOSE_LOGFILE.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         let mut m = Message(String::new());

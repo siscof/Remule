@@ -87,8 +87,8 @@ fn server_messages_are_kept_and_logged() {
     assert_eq!(log.server_text(false), "");
 }
 
-/// `VerboseDebug`: our debug lines reach the log only when on, other
-/// crates' never.
+/// `VerboseDebug`: our debug lines reach the log only when on and their
+/// category is enabled (`/Debug/Cat_<name>`), other crates' never.
 #[test]
 fn debug_lines_are_logged_only_when_verbose() {
     use tracing_subscriber::layer::SubscriberExt;
@@ -96,20 +96,62 @@ fn debug_lines_are_logged_only_when_verbose() {
     tracing::subscriber::with_default(sub, || {
         tracing::debug!(target: "remuled::test", "quiet-debug-7d1f");
         crate::applog::set_verbose(true);
+        tracing::debug!(target: "remuled::test", "no-category-7d1f");
+        crate::applog::set_enabled_categories(&["General", "No Such Category"]);
+        assert_eq!(crate::applog::enabled_categories(), ["General"]);
         tracing::debug!(target: "remuled::test", "verbose-debug-7d1f");
+        tracing::debug!(target: "remuled::ec_search", "other-category-7d1f");
         tracing::debug!(target: "hyper::client", "library-debug-7d1f");
         tracing::trace!(target: "remuled::test", "trace-7d1f");
         crate::applog::set_verbose(false);
         tracing::debug!(target: "remule_core::x", "quiet-again-7d1f");
+        crate::applog::set_enabled_categories::<&str>(&[]);
     });
     let log = crate::applog::global().text();
     assert!(log.contains("verbose-debug-7d1f"), "{log}");
     for absent in [
         "quiet-debug-7d1f",
+        "no-category-7d1f",
+        "other-category-7d1f",
         "library-debug-7d1f",
         "trace-7d1f",
         "quiet-again-7d1f",
     ] {
         assert!(!log.contains(absent), "{absent}");
     }
+}
+
+/// Each module's lines go to one of aMule's categories, `General` for the
+/// rest.
+#[test]
+fn modules_have_amules_categories() {
+    use crate::applog::{category_of, CATEGORIES};
+    assert_eq!(category_of("remuled::ec_search"), "Searching");
+    assert_eq!(category_of("remuled::ec"), "External Connect");
+    assert_eq!(category_of("remuled::ec_shared"), "KnownFileList");
+    assert_eq!(category_of("ed2k_kad::node"), "Kademlia Main Thread");
+    assert_eq!(category_of("remuled::client"), "General");
+    assert_eq!(CATEGORIES.len(), 44, "aMule's 45 but GUI");
+    assert!(!CATEGORIES.contains(&"GUI"));
+}
+
+/// `VerboseDebugLogfile`: debug lines kept out of the log External
+/// Connections read.
+#[test]
+fn debug_lines_can_stay_out_of_the_ec_log() {
+    use tracing_subscriber::layer::SubscriberExt;
+    let sub = tracing_subscriber::registry().with(crate::applog::EcLogLayer);
+    tracing::subscriber::with_default(sub, || {
+        crate::applog::set_enabled_categories(&["Searching"]);
+        crate::applog::set_verbose(true);
+        crate::applog::set_verbose_logfile(true);
+        tracing::debug!(target: "remuled::ec_search", "logfile-only-9c2e");
+        crate::applog::set_verbose_logfile(false);
+        tracing::debug!(target: "remuled::ec_search", "both-9c2e");
+        crate::applog::set_verbose(false);
+        crate::applog::set_enabled_categories::<&str>(&[]);
+    });
+    let log = crate::applog::global().text();
+    assert!(!log.contains("logfile-only-9c2e"), "{log}");
+    assert!(log.contains("both-9c2e"), "{log}");
 }

@@ -300,6 +300,8 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         see_shares: 2,
         chat: Default::default(),
         verbose: false,
+        verbose_logfile: false,
+        debug_categories: Vec::new(),
         test_ips: Default::default(),
         egress: Default::default(),
         obfuscation: Default::default(),

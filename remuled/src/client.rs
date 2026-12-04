@@ -1205,11 +1205,15 @@ pub async fn run(
         on.then(|| {
             let maps =
                 crate::upnp::mappings(c.tcp_port, c.udp_port, ec_on.then_some(e.addr.port()));
-            let task = tokio::spawn({
-                let maps = maps.clone();
-                async move { crate::upnp::start(crate::upnp::SSDP.into(), &maps).await }
-            });
-            (task, maps)
+            let current = crate::upnp::Current::default();
+            let task = tokio::spawn(crate::upnp::keep(
+                crate::upnp::SSDP.into(),
+                maps.clone(),
+                current.clone(),
+                crate::upnp::RETRY,
+                crate::upnp::REFRESH,
+            ));
+            (task, maps, current)
         })
     });
     let listener = match c.egress.listen(c.tcp_port).await {
@@ -3033,15 +3037,12 @@ pub async fn run(
         k.save().await?;
     }
     // ~CUPnPControlPoint: the mappings removed.
-    if let Some((task, maps)) = upnp {
-        if task.is_finished() {
-            if let Ok(Some(gw)) = task.await {
-                let _ =
-                    tokio::time::timeout(Duration::from_secs(10), crate::upnp::stop(&gw, &maps))
-                        .await;
-            }
-        } else {
-            task.abort();
+    if let Some((task, maps, current)) = upnp {
+        task.abort();
+        let gw = current.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(gw) = gw {
+            let _ =
+                tokio::time::timeout(Duration::from_secs(10), crate::upnp::stop(&gw, &maps)).await;
         }
     }
     // ~CServerList: written at every shutdown while eD2k is on (a client

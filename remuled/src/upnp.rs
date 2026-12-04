@@ -290,6 +290,66 @@ pub async fn start(at: SocketAddr, maps: &[Mapping]) -> Option<Gateway> {
     Some(gw)
 }
 
+/// Looking for a gateway again, while none answered (a router that comes up
+/// after us: `CUPnPControlPoint` maps as soon as one registers).
+pub const RETRY: Duration = Duration::from_secs(5 * 60);
+/// Asking again for the forwards, once mapped (`RefreshPortMappings`: a
+/// router that restarted forgets them).
+pub const REFRESH: Duration = Duration::from_secs(30 * 60);
+
+/// The gateway our ports are forwarded at, once one is found.
+pub type Current = std::sync::Arc<std::sync::Mutex<Option<Gateway>>>;
+
+/// `StartUPnP` kept up: find the gateway at `at` and map the ports, trying
+/// again every `retry` while none answers; once mapped, ask again every
+/// `refresh`, and should no forward be taken any more, look for the
+/// gateway anew. `current` holds the gateway for the removal at shutdown.
+/// Runs until aborted.
+pub async fn keep(
+    at: SocketAddr,
+    maps: Vec<Mapping>,
+    current: Current,
+    retry: Duration,
+    refresh: Duration,
+) {
+    loop {
+        let found = current.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match found {
+            None => {
+                let gw = start(at, &maps).await;
+                let mapped = gw.is_some();
+                *current.lock().unwrap_or_else(|e| e.into_inner()) = gw;
+                if !mapped {
+                    tracing::info!(
+                        "UPnP: looking for an Internet gateway again in {} s",
+                        retry.as_secs()
+                    );
+                }
+                tokio::time::sleep(if mapped { refresh } else { retry }).await;
+            }
+            Some(gw) => {
+                let mut taken = 0;
+                for m in &maps {
+                    match gw.add(m).await {
+                        Ok(()) => taken += 1,
+                        Err(e) => {
+                            tracing::debug!("UPnP: renewing port {} {}: {e}", m.protocol, m.port)
+                        }
+                    }
+                }
+                if taken == 0 && !maps.is_empty() {
+                    tracing::warn!(
+                        "UPnP: the gateway took none of our forwards: looking for it anew"
+                    );
+                    *current.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    continue;
+                }
+                tokio::time::sleep(refresh).await;
+            }
+        }
+    }
+}
+
 /// At shutdown: the mappings removed.
 pub async fn stop(gw: &Gateway, maps: &[Mapping]) {
     for m in maps {
@@ -339,10 +399,11 @@ mod tests {
         assert_eq!(wan_service("<root></root>", "http://x/"), None);
     }
 
-    /// A gateway on localhost: SSDP answered, the description served and
-    /// every SOAP call recorded.
-    #[tokio::test]
-    async fn ports_are_mapped_and_removed_at_a_fake_gateway() {
+    type Calls = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+    /// A gateway on localhost: SSDP answered (all but the first `silent`
+    /// searches), the description served and every SOAP call recorded.
+    async fn fake_gateway(silent: usize) -> (SocketAddr, u16, Calls) {
         use std::sync::{Arc, Mutex};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -400,14 +461,29 @@ mod tests {
         let ssdp_at = ssdp.local_addr().unwrap();
         tokio::spawn(async move {
             let mut b = [0u8; 1024];
-            let (n, from) = ssdp.recv_from(&mut b).await.unwrap();
-            assert!(String::from_utf8_lossy(&b[..n]).starts_with("M-SEARCH * HTTP/1.1"));
-            let answer = format!(
-                "HTTP/1.1 200 OK\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\
-                 Location: http://127.0.0.1:{http_port}/desc.xml\r\n\r\n"
-            );
-            ssdp.send_to(answer.as_bytes(), from).await.unwrap();
+            let mut searches = 0;
+            loop {
+                let (n, from) = ssdp.recv_from(&mut b).await.unwrap();
+                assert!(String::from_utf8_lossy(&b[..n]).starts_with("M-SEARCH * HTTP/1.1"));
+                searches += 1;
+                if searches <= silent {
+                    continue;
+                }
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\
+                     Location: http://127.0.0.1:{http_port}/desc.xml\r\n\r\n"
+                );
+                ssdp.send_to(answer.as_bytes(), from).await.unwrap();
+            }
         });
+        (ssdp_at, http_port, calls)
+    }
+
+    /// A gateway on localhost: SSDP answered, the description served and
+    /// every SOAP call recorded.
+    #[tokio::test]
+    async fn ports_are_mapped_and_removed_at_a_fake_gateway() {
+        let (ssdp_at, http_port, calls) = fake_gateway(0).await;
         let maps = mappings(4662, 4672, None);
         let gw = start(ssdp_at, &maps).await.expect("the gateway is found");
         assert_eq!(gw.control_url, format!("http://127.0.0.1:{http_port}/ctl"));
@@ -430,6 +506,38 @@ mod tests {
         assert!(calls[5]
             .1
             .contains("<NewExternalPort>4672</NewExternalPort>"));
+    }
+
+    /// Kept up: a gateway that does not answer the first search is found
+    /// on a later one and mapped; the forwards are then asked for again.
+    #[tokio::test]
+    async fn a_late_gateway_is_found_and_the_forwards_renewed() {
+        let (ssdp_at, _, calls) = fake_gateway(1).await;
+        let maps = mappings(4662, 0, None);
+        let current = Current::default();
+        let task = tokio::spawn(keep(
+            ssdp_at,
+            maps.clone(),
+            current.clone(),
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+        ));
+        let adds = || {
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(a, _)| a.contains("AddPortMapping"))
+                .count()
+        };
+        // The first search waits out its 3 s; the retry finds it.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while adds() < 2 * maps.len() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        task.abort();
+        assert!(current.lock().unwrap().is_some(), "found");
+        assert!(adds() >= 2 * maps.len(), "mapped, then renewed: {}", adds());
     }
 
     #[test]

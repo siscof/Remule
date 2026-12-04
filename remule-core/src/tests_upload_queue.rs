@@ -1465,6 +1465,19 @@ fn a_peers_shares_are_browsed() {
         [Report::BrowseFailed { id: 6, .. }]
     ));
 
+    // Obfuscated for the peer's hash when asked; never without the hash.
+    let h = Md4Hash([0x44; 16]);
+    let a = us.browse(8, at, Some(h), true, now, &mut || 11);
+    assert!(matches!(a[..], [Action::Connect { obfuscate_for: Some(x), .. }] if x == h));
+    let a = us.browse(9, at, None, true, now, &mut || 12);
+    assert!(matches!(
+        a[..],
+        [Action::Connect {
+            obfuscate_for: None,
+            ..
+        }]
+    ));
+
     // The connection goes before any answer.
     us.browse(7, at, None, false, now, &mut || 9);
     assert!(matches!(

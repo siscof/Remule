@@ -2282,9 +2282,9 @@ pub async fn run(
                         }).unwrap_or_default();
                         // "View Files": a browse of the friend or client.
                         if let Some(shared) = req.tag(remule_ec::codes::EC_TAG_FRIEND_SHARED) {
-                            let (p, start) = friends.browse(shared, multi, &clients, &mut searches);
-                            if let Some((id, addr, user)) = start {
-                                let _ = cmd.send(Command::Browse { id, addr, user, obfuscate: false });
+                            let (p, start) = friends.browse(shared, multi, &clients, &mut searches, &c.obfuscation);
+                            if let Some(crate::friends::BrowseStart { id, addr, user, obfuscate }) = start {
+                                let _ = cmd.send(Command::Browse { id, addr, user, obfuscate });
                             }
                             let _ = reply.send(p);
                         } else {

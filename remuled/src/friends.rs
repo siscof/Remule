@@ -36,6 +36,16 @@ pub struct FriendList {
     friends: Vec<(u32, Friend)>,
 }
 
+/// A browse to start (`downloader::Command::Browse`): its search ID, the
+/// peer's address and hash, and whether to obfuscate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrowseStart {
+    pub id: u32,
+    pub addr: std::net::SocketAddrV4,
+    pub user: Option<Md4Hash>,
+    pub obfuscate: bool,
+}
+
 /// A friend as the update tells it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FriendView {
@@ -315,10 +325,8 @@ impl FriendList {
         multi: bool,
         clients: &[crate::ec::Client],
         searches: &mut crate::ec_search::Searches,
-    ) -> (
-        Packet,
-        Option<(u32, std::net::SocketAddrV4, Option<Md4Hash>)>,
-    ) {
+        crypt: &remule_core::obfuscation::Obfuscation,
+    ) -> (Packet, Option<BrowseStart>) {
         let reftag = shared.child(EC_TAG_SEARCH_REF).map(Tag::as_int);
         let fail = |m: &str| {
             let mut p = failed(m);
@@ -337,7 +345,8 @@ impl FriendList {
             }
             p
         };
-        let (name, peer, addr, user) = if let Some(f) = shared.child(EC_TAG_FRIEND) {
+        // `SupportsCryptLayer`: a friend's is not known before its hello.
+        let (name, peer, addr, user, supports) = if let Some(f) = shared.child(EC_TAG_FRIEND) {
             let Some((ecid, f)) = self
                 .friends
                 .iter()
@@ -354,6 +363,7 @@ impl FriendList {
                 *ecid,
                 std::net::SocketAddrV4::new(ip, f.port),
                 user,
+                false,
             )
         } else if let Some(c) = shared.child(EC_TAG_CLIENT) {
             let Some(c) = clients.iter().find(|x| u64::from(x.ecid) == c.as_int()) else {
@@ -368,15 +378,32 @@ impl FriendList {
                 c.ecid,
                 std::net::SocketAddrV4::new(ip, c.port),
                 Some(c.user_hash),
+                // `OBST_ENCRYPTED`, `OBST_SUPPORTED`.
+                matches!(c.obfuscation, 1 | 2),
             )
         } else {
             return fail("EC_TAG_FRIEND_SHARED requires EC_TAG_FRIEND or EC_TAG_CLIENT.");
         };
+        // `TryToConnect`: obfuscation required, and the peer not known to
+        // take it, is no connection.
+        if crypt.required() && !supports {
+            return fail("Obfuscation is required, and that peer is not known to support it.");
+        }
+        // `WantsStreamObfuscation`.
+        let obfuscate = supports && crypt.requested() && user.is_some();
         if let Some(running) = searches.browse_running(addr) {
             return (reply(running), None);
         }
         let id = searches.start_browse(&name, peer, addr);
         info!("Browsing the shared files of {name} ({addr})");
-        (reply(id), Some((id, addr, user)))
+        (
+            reply(id),
+            Some(BrowseStart {
+                id,
+                addr,
+                user,
+                obfuscate,
+            }),
+        )
     }
 }

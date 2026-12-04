@@ -28,9 +28,39 @@ pub struct Egress {
     /// `/eMule/NetworkInterface`: none for the system's choice.
     pub interface: Option<String>,
     /// `/Proxy/ProxyEnableProxy` and the rest: outgoing TCP connections
-    /// go through this proxy ([`crate::proxy`]).
-    pub proxy: Option<crate::proxy::Proxy>,
+    /// go through this proxy ([`crate::proxy`]). Shared by every copy of
+    /// this egress, so a change takes effect for the next connection
+    /// everywhere.
+    pub proxy: ProxySetting,
 }
+
+/// The proxy in use, shared by every copy of an [`Egress`].
+#[derive(Debug, Clone, Default)]
+pub struct ProxySetting(std::sync::Arc<std::sync::RwLock<Option<crate::proxy::Proxy>>>);
+
+impl ProxySetting {
+    pub fn new(proxy: Option<crate::proxy::Proxy>) -> Self {
+        ProxySetting(std::sync::Arc::new(std::sync::RwLock::new(proxy)))
+    }
+
+    /// The proxy now.
+    pub fn get(&self) -> Option<crate::proxy::Proxy> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The proxy from now on, for every copy.
+    pub fn set(&self, proxy: Option<crate::proxy::Proxy>) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = proxy;
+    }
+}
+
+impl PartialEq for ProxySetting {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl Eq for ProxySetting {}
 
 /// A bind to the interface failed since the last that worked: warn once.
 static BIND_FAILING: AtomicBool = AtomicBool::new(false);
@@ -49,7 +79,7 @@ impl Egress {
                 Egress {
                     address: Some(ip),
                     interface: None,
-                    proxy: None,
+                    proxy: ProxySetting::default(),
                 },
                 None,
             ),
@@ -108,7 +138,7 @@ impl Egress {
 
     /// Outgoing TCP through `proxy` from now on (`CProxySocket`).
     pub fn with_proxy(mut self, proxy: Option<crate::proxy::Proxy>) -> Egress {
-        self.proxy = proxy;
+        self.proxy = ProxySetting::new(proxy);
         self
     }
 
@@ -118,7 +148,7 @@ impl Egress {
         let SocketAddr::V4(to4) = to else {
             return TcpStream::connect(to).await;
         };
-        let Some(proxy) = &self.proxy else {
+        let Some(proxy) = self.proxy.get() else {
             return self.connect_direct(to).await;
         };
         let at = tokio::net::lookup_host((proxy.host.as_str(), proxy.port))
@@ -364,6 +394,24 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
     }
 
+    /// Every copy of an egress takes a changed proxy.
+    #[test]
+    fn copies_share_the_proxy() {
+        let e = Egress::default();
+        let copy = e.clone();
+        assert_eq!(copy.proxy.get(), None);
+        let p = crate::proxy::Proxy {
+            kind: crate::proxy::ProxyKind::Socks4,
+            host: "p".into(),
+            port: 1,
+            auth: None,
+        };
+        e.proxy.set(Some(p.clone()));
+        assert_eq!(copy.proxy.get(), Some(p));
+        e.proxy.set(None);
+        assert_eq!(copy.proxy.get(), None);
+    }
+
     /// Through a SOCKS5 proxy: the connection reaches the target by way of
     /// the proxy, which is asked for exactly that address.
     #[tokio::test]
@@ -405,7 +453,7 @@ mod tests {
         let e = Egress {
             address: Some(Ipv4Addr::LOCALHOST),
             interface: None,
-            proxy: None,
+            proxy: ProxySetting::default(),
         };
         let l = e.listen(0).await.unwrap();
         let at = l.local_addr().unwrap();

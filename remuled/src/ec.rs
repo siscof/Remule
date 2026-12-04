@@ -813,6 +813,8 @@ pub enum Control {
     CategoryRemoved(u32, oneshot::Sender<()>),
     /// `NotifyAlways_IPFilter_Reload`: the IP filter read again.
     IpFilterReload,
+    /// The proxy changed in the preferences: from the next connection on.
+    Proxy(Option<remule_net::proxy::Proxy>),
     /// `RequestKadNoteSearch`: others' notes of a download looked up on
     /// Kad.
     KadNotes(Md4Hash),
@@ -1549,7 +1551,9 @@ pub async fn answer(
             let switches_before = prefs.switches();
             let tuning_before = prefs.tuning();
             let filter_before = prefs.ip_filter_settings();
+            let proxy_before = prefs.proxy();
             let reply = prefs.apply(req);
+            let proxy = prefs.proxy();
             let filter = prefs.ip_filter_settings();
             let tuning = prefs.tuning();
             let nick = prefs.nick();
@@ -1575,6 +1579,9 @@ pub async fn answer(
             }
             if filter != filter_before {
                 let _ = control.send(Control::IpFilterSettings(filter));
+            }
+            if proxy != proxy_before {
+                let _ = control.send(Control::Proxy(proxy));
             }
             if (up, down) != before {
                 let _ = control.send(Control::Limits {
@@ -1836,7 +1843,7 @@ pub async fn listen(settings: &EcSettings) -> Option<TcpListener> {
     let egress = remule_net::Egress {
         address: (!a.ip().is_unspecified()).then_some(*a.ip()),
         interface: settings.interface.clone(),
-        proxy: None,
+        proxy: Default::default(),
     };
     if let Some(name) = &egress.interface {
         if let Err(e) = egress.check_interface() {

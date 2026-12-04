@@ -367,6 +367,10 @@ async fn ask(req: Packet, s: &Status, shutting_down: bool) -> (Packet, bool, Vec
                 }
                 Control::Shared(_) => seen.push("shared".to_string()),
                 Control::KadNotes(h) => seen.push(format!("kad notes {h}")),
+                Control::Proxy(p) => seen.push(format!(
+                    "proxy {}",
+                    p.map_or("none".to_owned(), |p| format!("{}:{}", p.host, p.port))
+                )),
                 Control::Update(reply) => {
                     let _ = reply.send(Default::default());
                     seen.push("update".to_string());
@@ -1558,4 +1562,31 @@ async fn the_ec_listener_binds_to_its_interface() {
     assert_eq!(at.ip(), std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
     let _c = tokio::net::TcpStream::connect(at).await.unwrap();
     l.accept().await.unwrap();
+}
+
+/// A proxy changed in the preferences is handed to the client, which uses
+/// it from the next connection on; unchanged, nothing.
+#[tokio::test]
+async fn a_changed_proxy_is_passed_on() {
+    let set = |host: &str| {
+        Packet::new(EC_OP_SET_PREFERENCES).with(
+            Tag::empty(EC_TAG_PREFS_CONNECTIONS)
+                .with(Tag::int(EC_TAG_PROXY_ENABLE, 1))
+                .with(Tag::string(EC_TAG_PROXY_HOST, host))
+                .with(Tag::int(EC_TAG_PROXY_PORT, 1080)),
+        )
+    };
+    let (_, _, seen) = ask(set("proxy.lan"), &Status::default(), false).await;
+    assert!(
+        seen.contains(&"proxy proxy.lan:1080".to_owned()),
+        "{seen:?}"
+    );
+    let (_, _, seen) = ask(
+        Packet::new(EC_OP_SET_PREFERENCES)
+            .with(Tag::empty(EC_TAG_PREFS_CONNECTIONS).with(Tag::int(EC_TAG_PROXY_PORT, 1080))),
+        &Status::default(),
+        false,
+    )
+    .await;
+    assert!(!seen.iter().any(|s| s.starts_with("proxy")), "{seen:?}");
 }

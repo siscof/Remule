@@ -1150,7 +1150,7 @@ pub async fn run(
     // Firewall checks answered; each ends with where a UDP ack goes, if one.
     let mut connect_backs: JoinSet<Option<SocketAddrV4>> = JoinSet::new();
 
-    if let Some(p) = &c.egress.proxy {
+    if let Some(p) = &c.egress.proxy.get() {
         info!(
             "Connecting to servers and peers through the {:?} proxy {}:{}{}",
             p.kind,
@@ -1181,7 +1181,7 @@ pub async fn run(
         }
     }
     crate::http::set_interface(c.egress.interface.clone());
-    crate::http::set_proxy(c.egress.proxy.clone());
+    crate::http::set_proxy(c.egress.proxy.get());
     crate::applog::set_verbose(c.verbose);
     crate::applog::set_enabled_categories(&c.debug_categories);
     // `CIP2Country`: read with `GeoIPEnabled` on, fetched when missing,
@@ -2507,6 +2507,20 @@ pub async fn run(
                             (_, Some(_)) => info!("Kad note search for '{name}' not started: Kad is not connected"),
                             _ => {}
                         }
+                    }
+                    // A changed proxy: the next connections, everywhere, and
+                    // HTTP downloads, go through it.
+                    Some(Control::Proxy(p)) => {
+                        match &p {
+                            Some(p) => info!(
+                                "Connecting to servers and peers through the {:?} proxy {}:{}{} from now on",
+                                p.kind, p.host, p.port,
+                                if p.auth.is_some() { ", with a user name" } else { "" }
+                            ),
+                            None => info!("Connecting to servers and peers directly from now on"),
+                        }
+                        c.egress.proxy.set(p.clone());
+                        crate::http::set_proxy(p);
                     }
                     Some(Control::IpFilterReload) => {
                         if let Some(f) = c.ip_filter.clone() {

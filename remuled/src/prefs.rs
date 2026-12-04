@@ -1737,6 +1737,19 @@ impl PrefStore {
         }
     }
 
+    /// `CProxyData`: the proxy outgoing connections go through, if any.
+    pub fn proxy(&self) -> Option<remule_net::proxy::Proxy> {
+        crate::config::proxy_of(crate::config::ProxyPrefs {
+            enabled: self.int(EC_TAG_PROXY_ENABLE) != 0,
+            kind: self.int(EC_TAG_PROXY_TYPE) as i64,
+            host: self.text(EC_TAG_PROXY_HOST),
+            port: self.int(EC_TAG_PROXY_PORT) as i64,
+            auth: self.int(EC_TAG_PROXY_AUTH) != 0,
+            user: self.text(EC_TAG_PROXY_USER),
+            password: self.text(EC_TAG_PROXY_PASSWORD),
+        })
+    }
+
     /// `UPnPEnabled` and `UPnPECEnabled`: map the ports, and the EC one.
     pub fn upnp(&self) -> (bool, bool) {
         (

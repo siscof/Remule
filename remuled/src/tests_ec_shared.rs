@@ -68,6 +68,8 @@ fn base() -> SharedBase {
             artist: "An Artist".into(),
             ..Default::default()
         },
+        others: Vec::new(),
+        kad_comment_searching: false,
     }
 }
 
@@ -665,6 +667,65 @@ fn a_changed_comment_is_published_anew() {
     notes_time(Some(5_000));
     set(&mut st, "good", 3);
     assert_eq!(notes_time(None), 5_000, "unchanged: not due");
+}
+
+/// A shared file's Kad notes (`AddNote`) are its others' comments in the
+/// list and its EC tag, filtered by `CommentFilter`; the search's running
+/// flag goes with it.
+#[test]
+fn a_shared_files_kad_notes_are_listed() {
+    use ed2k_kad::search::NoteResult;
+    use remule_ec::codes::*;
+    let d = TempDir::new("shared-notes");
+    let share = d.0.join("share");
+    std::fs::create_dir_all(&share).unwrap();
+    std::fs::write(share.join("s.bin"), b"shared").unwrap();
+    let shares = Mutex::new(SharedFiles::load(&d.0).unwrap());
+    let dirs = ReloadDirs {
+        dirs: vec![share.clone()],
+        reserved: Vec::new(),
+        incoming: None,
+        categories: Vec::new(),
+        hidden: false,
+        follow_symlinks: true,
+        exclude: Default::default(),
+    };
+    ec_shared::reload_now(&shares, &dirs);
+    let hash = shares.lock().unwrap().files()[0].0.hash;
+    let mut st = SharedState::default();
+    let note = |id: u128, comment: &str| NoteResult {
+        source: ed2k_types::UInt128::new(id),
+        ip: std::net::Ipv4Addr::new(10, 0, 0, id as u8),
+        name: "their name.bin".into(),
+        rating: 3,
+        comment: comment.into(),
+    };
+    st.set_notes_searching(hash, true);
+    assert!(st.add_kad_note(hash, note(1, "fine")));
+    assert!(st.add_kad_note(hash, note(2, "spam spam")));
+    assert!(
+        !st.add_kad_note(hash, note(1, "again")),
+        "one per publisher"
+    );
+    let f = st.list(&shares.lock().unwrap()).remove(0);
+    assert_eq!(f.others.len(), 2);
+    assert!(f.kad_comment_searching);
+    let t = ec_shared::shared_tag(EC_TAG_KNOWNFILE, &f, EC_DETAIL_FULL);
+    let c = t.child(EC_TAG_PARTFILE_COMMENTS).unwrap();
+    let texts: Vec<String> = c.children.iter().map(|t| t.as_str().to_owned()).collect();
+    assert_eq!(texts.len(), 8, "four children per comment");
+    assert_eq!(
+        (texts[0].as_str(), texts[1].as_str(), texts[3].as_str()),
+        ("10.0.0.2", "their name.bin", "spam spam"),
+        "newest first"
+    );
+    assert_eq!(c.children[2].as_int(), 3);
+    assert_eq!(t.child_int(EC_TAG_PARTFILE_KAD_COMMENT_SEARCHING), 1);
+    st.set_comment_filter(Some("spam".into()));
+    st.set_notes_searching(hash, false);
+    let f = st.list(&shares.lock().unwrap()).remove(0);
+    assert_eq!(f.others.len(), 1, "filtered");
+    assert!(!f.kad_comment_searching);
 }
 
 /// A shared file's media metadata is what its `known.met` record keeps

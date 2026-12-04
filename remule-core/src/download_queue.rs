@@ -17,6 +17,7 @@
 //! ported yet. A source whose queue we wait in is asked again over UDP
 //! first ([`Action::SendUdp`], [`DownloadQueue::udp_packet`]).
 
+use ed2k_kad::search::NoteResult;
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
@@ -179,6 +180,43 @@ pub struct FileRating {
     /// 0 (none) to 5.
     pub rating: u8,
     pub comment: String,
+}
+
+/// `AddNote`: a Kad note added to a file's, newest first; one per
+/// publisher (by Kad ID, or IP). Whether it was new.
+pub fn add_note(notes: &mut Vec<NoteResult>, note: NoteResult) -> bool {
+    if notes
+        .iter()
+        .any(|n| n.source == note.source || (!n.ip.is_unspecified() && n.ip == note.ip))
+    {
+        return false;
+    }
+    notes.insert(0, note);
+    true
+}
+
+/// `GetKadNotesComments`: a file's Kad notes as comments, named by the
+/// publisher's IP ("Kad user" without one), those `CommentFilter` catches
+/// left out.
+pub fn notes_comments<'a>(
+    notes: &'a [NoteResult],
+    filter: Option<&'a str>,
+) -> impl Iterator<Item = FileRating> + 'a {
+    notes
+        .iter()
+        .filter(move |n| {
+            !filter.is_some_and(|words| crate::chat::contains_any_keyword(&n.comment, words))
+        })
+        .map(|n| FileRating {
+            user_name: if n.ip.is_unspecified() {
+                "Kad user".to_owned()
+            } else {
+                n.ip.to_string()
+            },
+            file_name: n.name.clone(),
+            rating: n.rating,
+            comment: n.comment.clone(),
+        })
 }
 
 /// `OP_FILEDESC` (`ProcessMuleCommentPacket`): a rating (one above 5 taken
@@ -607,7 +645,7 @@ struct FileEntry {
     /// there is room again.
     insufficient: bool,
     /// `m_kadNotes`: others' notes a Kad notes search found, newest first.
-    kad_notes: Vec<ed2k_kad::search::NoteResult>,
+    kad_notes: Vec<NoteResult>,
     /// `IsKadCommentSearchRunning`.
     kad_notes_searching: bool,
 }
@@ -1604,25 +1642,10 @@ impl DownloadQueue {
                         })
                         // `GetKadNotesComments`: then the Kad notes, named
                         // by the publisher's IP.
-                        .chain(
-                            e.kad_notes
-                                .iter()
-                                .filter(|n| {
-                                    !self.config.comment_filter.as_deref().is_some_and(|words| {
-                                        crate::chat::contains_any_keyword(&n.comment, words)
-                                    })
-                                })
-                                .map(|n| FileRating {
-                                    user_name: if n.ip.is_unspecified() {
-                                        "Kad user".to_owned()
-                                    } else {
-                                        n.ip.to_string()
-                                    },
-                                    file_name: n.name.clone(),
-                                    rating: n.rating,
-                                    comment: n.comment.clone(),
-                                }),
-                        )
+                        .chain(notes_comments(
+                            &e.kad_notes,
+                            self.config.comment_filter.as_deref(),
+                        ))
                         .collect(),
                     kad_comment_searching: e.kad_notes_searching,
                     gained_by_compression: e.file.gained_by_compression(),
@@ -1758,18 +1781,11 @@ impl DownloadQueue {
     /// that failed recently, or a full list.
     /// `AddNote`: a Kad note of a download, newest first; one per
     /// publisher (by IP or Kad ID). Whether it was new.
-    pub fn add_kad_note(&mut self, file: Md4Hash, note: ed2k_kad::search::NoteResult) -> bool {
+    pub fn add_kad_note(&mut self, file: Md4Hash, note: NoteResult) -> bool {
         let Some(e) = self.files.get_mut(&file) else {
             return false;
         };
-        if e.kad_notes
-            .iter()
-            .any(|n| n.source == note.source || (!n.ip.is_unspecified() && n.ip == note.ip))
-        {
-            return false;
-        }
-        e.kad_notes.insert(0, note);
-        true
+        add_note(&mut e.kad_notes, note)
     }
 
     /// `SetKadCommentSearchRunning`

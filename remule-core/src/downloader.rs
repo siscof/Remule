@@ -370,6 +370,17 @@ fn part_data_len(p: &Packet) -> u64 {
     (p.payload.len() as u64).saturating_sub(header)
 }
 
+/// Which upload queue a packet goes in (`UploadBandwidthThrottler`): file
+/// data waits behind control packets (`QueueForSendingControlPacket`), so a
+/// handshake or an answer is never starved by the blocks other slots send.
+fn send_priority(p: &Packet) -> Priority {
+    if part_data_len(p) > 0 {
+        Priority::Standard
+    } else {
+        Priority::Control
+    }
+}
+
 enum How {
     /// To this address, leaving as the egress says.
     Outgoing(SocketAddr, Handshake, remule_net::Egress),
@@ -451,7 +462,7 @@ async fn conn_task(
                     hex(&p)
                 );
             }
-            if writer.send(&p, Priority::Control).await.is_err() {
+            if writer.send(&p, send_priority(&p)).await.is_err() {
                 break;
             }
             let data = part_data_len(&p);
@@ -1206,5 +1217,40 @@ async fn accept(listener: Option<&TcpListener>) -> Option<TcpStream> {
     match listener {
         Some(l) => l.accept().await.ok().map(|(s, _)| s),
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed2k_types::ed2k::client_tcp::{Extended, Standard};
+    use ed2k_types::Protocol;
+
+    /// File data goes behind control packets; everything else, hellos,
+    /// answers and the rest, first.
+    #[test]
+    fn file_data_waits_behind_control_packets() {
+        let data = [
+            Packet::new(Protocol::Edonkey, Standard::SendingPart, vec![0; 24 + 100]),
+            Packet::new(Protocol::Emule, Extended::SendingPartI64, vec![0; 32 + 100]),
+            Packet::new(Protocol::Emule, Extended::CompressedPart, vec![0; 24 + 100]),
+            Packet::new(
+                Protocol::Emule,
+                Extended::CompressedPartI64,
+                vec![0; 28 + 100],
+            ),
+        ];
+        for p in &data {
+            assert_eq!(send_priority(p), Priority::Standard, "{:#04x}", p.opcode);
+        }
+        let control = [
+            Packet::new(Protocol::Edonkey, Standard::HelloAnswer, vec![0; 90]),
+            Packet::new(Protocol::Emule, Extended::MultiPacketAnswer, vec![0; 56]),
+            Packet::new(Protocol::Emule, Extended::SecIdentState, vec![0; 5]),
+            Packet::new(Protocol::Emule, Extended::QueueRanking, vec![0; 12]),
+        ];
+        for p in &control {
+            assert_eq!(send_priority(p), Priority::Control, "{:#04x}", p.opcode);
+        }
     }
 }

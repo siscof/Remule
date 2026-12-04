@@ -9,7 +9,8 @@ use ed2k_types::tags::FileType;
 use ed2k_types::Md4Hash;
 
 use crate::publish::{
-    file_keywords, KadPublish, Publisher, SourceRoute, KEYWORD_REPUBLISH, SOURCE_REPUBLISH,
+    file_keywords, KadPublish, Publisher, SourceRoute, KEYWORD_REPUBLISH, NOTES_REPUBLISH,
+    SOURCE_REPUBLISH,
 };
 use crate::shared::SharedFiles;
 use crate::tests_part_file::TempDir;
@@ -276,4 +277,59 @@ fn keyword_publishes_carry_a_files_aich_root() {
         .1
         .iter()
         .any(|t| t.name.is(ed2k_types::tags::kad::KADAICHHASHPUB)));
+}
+
+/// `PublishNotes`: only commented or rated files, one in turn every two
+/// seconds, again after 24 hours; never with one still running.
+#[test]
+fn notes_are_published_for_commented_files() {
+    use ed2k_codec::TagValue;
+    let dir = TempDir::new("publish-notes");
+    let mut s = shares(&dir, &[("a.txt", 10), ("b.txt", 20), ("c.txt", 30)]);
+    let mut p = Publisher::new();
+    let a = Md4Hash([1; 16]);
+    let c = Md4Hash([3; 16]);
+    let comment = |h: &Md4Hash| match h.0[0] {
+        1 => Some(("nice".to_owned(), 0)),
+        3 => Some((String::new(), 5)),
+        _ => None,
+    };
+    let t = 1_000_000;
+    let mut out = Vec::new();
+    for i in 0..3 {
+        out.extend(p.kad_publish_notes(&mut s, 0, comment, t + 2 * i));
+    }
+    let hashes: Vec<Md4Hash> = out
+        .iter()
+        .map(|n| match n {
+            KadPublish::Notes { hash, .. } => *hash,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let mut sorted = hashes.clone();
+    sorted.sort_by_key(|h| h.0);
+    assert_eq!(sorted, [a, c], "b has neither a comment nor a rating");
+    let KadPublish::Notes { tags, size, .. } = out
+        .iter()
+        .find(|n| matches!(n, KadPublish::Notes { hash, .. } if *hash == a))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(*size, 10);
+    assert!(tags
+        .iter()
+        .any(|t| t.value == TagValue::String("nice".into())));
+    assert_eq!(tags.len(), 2, "name and comment; no rating");
+    // Not again before 24 hours, nor within two seconds, nor with one running.
+    for i in 3..6 {
+        assert!(p.kad_publish_notes(&mut s, 0, comment, t + 2 * i).is_none());
+    }
+    let late = t + NOTES_REPUBLISH + 10;
+    assert!(p.kad_publish_notes(&mut s, 1, comment, late).is_none());
+    let mut again = Vec::new();
+    for i in 0..3 {
+        again.extend(p.kad_publish_notes(&mut s, 0, comment, late + 2 * i));
+    }
+    assert_eq!(again.len(), 2);
 }

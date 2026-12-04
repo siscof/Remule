@@ -2773,17 +2773,32 @@ pub async fn run(
                             id: ed2k_types::UInt128::new(u128::MAX) ^ k.prefs.kad_id,
                         })
                     };
+                    let notes_running = if route.is_some() {
+                        k.handle.store_notes_count().await
+                    } else {
+                        usize::MAX
+                    };
                     let publishes = {
                         let mut sh = sh.lock().unwrap_or_else(|e| e.into_inner());
                         publisher.update_keywords(&sh);
-                        publisher.kad_publish(
+                        let mut p = publisher.kad_publish(
                             &mut sh,
                             running,
                             route,
                             c.tcp_port,
                             c.obfuscation.connect_options(),
                             unix_now().into(),
-                        )
+                        );
+                        // `PublishNotes`: our comments and ratings.
+                        if route.is_some() {
+                            p.extend(publisher.kad_publish_notes(
+                                &mut sh,
+                                notes_running,
+                                |h| shared_state.comment(h),
+                                unix_now().into(),
+                            ));
+                        }
+                        p
                     };
                     for p in publishes {
                         let r = match p {
@@ -2792,6 +2807,18 @@ pub async fn run(
                                 k.handle.store_keyword(target, files).await
                             }
                             KadPublish::Source { hash, size, tags } => k.handle.store_source(hash, size, tags).await,
+                            KadPublish::Notes { hash, size, tags } => {
+                                let r = k.handle.store_notes(hash, size, tags).await;
+                                // `SetLastPublishTimeKadNotes(0)`: tried again later
+                                // (the file's source publish may be running).
+                                if let Err(e) = r {
+                                    tracing::debug!("Kad notes publish: {e}");
+                                    if let Some(f) = sh.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&hash) {
+                                        f.kad_last_publish_notes = 0;
+                                    }
+                                }
+                                Ok(0)
+                            }
                         };
                         if let Err(e) = r {
                             warn!("Kad publish: {e}");

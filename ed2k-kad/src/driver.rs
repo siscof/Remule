@@ -77,7 +77,14 @@ enum Command {
         Vec<Tag>,
         oneshot::Sender<Result<u32, SearchError>>,
     ),
+    StoreNotes(
+        Md4Hash,
+        u64,
+        Vec<Tag>,
+        oneshot::Sender<Result<u32, SearchError>>,
+    ),
     StoreCounts(oneshot::Sender<(usize, usize)>),
+    StoreNotesCount(oneshot::Sender<usize>),
     Bootstrap(SocketAddrV4),
     FirewallAck(Ipv4Addr),
     FirewalledAck(SocketAddrV4),
@@ -235,6 +242,25 @@ impl KadHandle {
         self.ask(Command::StoreCounts)
             .await
             .unwrap_or((usize::MAX, usize::MAX))
+    }
+
+    /// Publish our comment and rating of a file (see [`Kad::store_notes`]).
+    pub async fn store_notes(
+        &self,
+        hash: Md4Hash,
+        size: u64,
+        tags: Vec<Tag>,
+    ) -> Result<u32, SearchError> {
+        self.ask(|tx| Command::StoreNotes(hash, size, tags, tx))
+            .await
+            .unwrap_or(Err(SearchError::AlreadySearching))
+    }
+
+    /// Notes publishes running (see [`Kad::store_notes_count`]).
+    pub async fn store_notes_count(&self) -> usize {
+        self.ask(Command::StoreNotesCount)
+            .await
+            .unwrap_or(usize::MAX)
     }
 
     /// [`Kad::udp_check_request`]: what `OP_FWCHECKUDPREQ` to `ip` carries.
@@ -438,6 +464,16 @@ async fn run(
                         }
                         Err(e) => { let _ = tx.send(Err(e)); }
                     },
+                    Command::StoreNotes(h, size, tags, tx) => match kad.store_notes(h, size, tags, t) {
+                        Ok((id, out)) => {
+                            socket.send(out).await;
+                            let _ = tx.send(Ok(id));
+                        }
+                        Err(e) => { let _ = tx.send(Err(e)); }
+                    },
+                    Command::StoreNotesCount(tx) => {
+                        let _ = tx.send(kad.store_notes_count());
+                    }
                     Command::StoreCounts(tx) => {
                         let _ = tx.send(kad.store_counts());
                     }

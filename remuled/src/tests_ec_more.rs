@@ -611,3 +611,25 @@ fn a_known_client_is_made_a_friend() {
     assert_eq!(crate::friends::FriendList::load(&d).view().len(), 1);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// `US_BANNED`: a listed client whose address we banned shows as banned;
+/// the others keep their state.
+#[test]
+fn banned_clients_show_as_banned() {
+    use crate::ec::{us, Client};
+    let mut list = vec![
+        Client {
+            ip: [10, 0, 0, 1],
+            upload_state: us::NONE,
+            ..Default::default()
+        },
+        Client {
+            ip: [10, 0, 0, 2],
+            upload_state: us::ONUPLOADQUEUE,
+            ..Default::default()
+        },
+    ];
+    Client::mark_banned(&mut list, &|ip| ip == Ipv4Addr::new(10, 0, 0, 1));
+    assert_eq!(list[0].upload_state, us::BANNED);
+    assert_eq!(list[1].upload_state, us::ONUPLOADQUEUE);
+}

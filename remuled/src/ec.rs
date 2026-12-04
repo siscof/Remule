@@ -402,6 +402,16 @@ pub struct Client {
 }
 
 impl Client {
+    /// `US_BANNED` (`Ban`): each of `clients` whose address we have banned,
+    /// as the client lists show it ("Banned").
+    pub fn mark_banned(clients: &mut [Client], banned: &dyn Fn(std::net::Ipv4Addr) -> bool) {
+        for c in clients {
+            if banned(std::net::Ipv4Addr::from(c.ip)) {
+                c.upload_state = us::BANNED;
+            }
+        }
+    }
+
     /// `m_Friend`: each of `clients` our friend list has, by user hash, or
     /// by address when the friend's hash is not known; its friend slot.
     pub fn mark_friends(clients: &mut [Client], friends: &[crate::friends::FriendView]) {
@@ -464,6 +474,7 @@ pub struct SourceSide {
 pub mod us {
     pub const UPLOADING: u8 = 0;
     pub const ONUPLOADQUEUE: u8 = 1;
+    pub const BANNED: u8 = 6;
     pub const NONE: u8 = 8;
 }
 

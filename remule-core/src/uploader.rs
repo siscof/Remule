@@ -136,6 +136,8 @@ pub struct Uploader {
     started: Instant,
     /// `SeeShare`: who may see our shared files.
     see_shares: u8,
+    /// Our friends, who may see them with `SeeShare` at friends.
+    friends: crate::friends::Friends,
 }
 
 /// `GetUserIDHybrid`: a HighID peer's address, as a number read most
@@ -149,6 +151,8 @@ fn user_id_hybrid(id: u32, ip: IpAddr) -> u32 {
 
 /// `vsfaEverybody`
 pub const SEE_SHARES_EVERYBODY: u8 = 0;
+/// `vsfaFriends`
+pub const SEE_SHARES_FRIENDS: u8 = 1;
 /// `vsfaNobody`, aMule's default.
 pub const SEE_SHARES_NOBODY: u8 = 2;
 
@@ -199,6 +203,7 @@ impl Uploader {
             schedules: HashMap::new(),
             started: Instant::now(),
             see_shares: SEE_SHARES_NOBODY,
+            friends: Default::default(),
         }
     }
 
@@ -330,6 +335,11 @@ impl Uploader {
         self.ours.kad_port = port;
     }
 
+    /// Our friends, from now on.
+    pub fn set_friends(&mut self, friends: crate::friends::Friends) {
+        self.friends = friends;
+    }
+
     /// `SeeShare`: who may see our shared files ([`SEE_SHARES_EVERYBODY`],
     /// friends, [`SEE_SHARES_NOBODY`]), and our hellos' "no view shared
     /// files" bit from now on.
@@ -340,10 +350,10 @@ impl Uploader {
 
     /// `OP_ASKSHAREDFILES`, `OP_ASKSHAREDDIRS`, `OP_ASKSHAREDFILESDIR`
     /// (`CClientTCPSocket::ProcessPacket`): a banned peer gets nothing; one
-    /// that may see our shares gets the list of every shared file, of the
-    /// shared folders by their public names, or of the files in one of
-    /// them; any other `OP_ASKSHAREDDENIEDANS` (remule has no friends
-    /// list, so "friends" lets no one in). `None` for anything else.
+    /// that may see our shares (everybody, or a friend with `SeeShare` at
+    /// friends) gets the list of every shared file, of the shared folders
+    /// by their public names, or of the files in one of them; any other
+    /// `OP_ASKSHAREDDENIEDANS`. `None` for anything else.
     fn browse_answer(
         &self,
         conn: ConnId,
@@ -380,7 +390,13 @@ impl Uploader {
             .then(|| packets::parse_ask_shared_files_dir(&packet.payload, unicode))
             .flatten()
             .unwrap_or_default();
-        let allowed = self.see_shares == SEE_SHARES_EVERYBODY;
+        // `vsfaFriends`: a friend may too.
+        let friend = match p.ip {
+            IpAddr::V4(v4) => self.friends.is_friend(hello.user_hash, v4, hello.port),
+            IpAddr::V6(_) => false,
+        };
+        let allowed = self.see_shares == SEE_SHARES_EVERYBODY
+            || (self.see_shares == SEE_SHARES_FRIENDS && friend);
         log.push(match (op, allowed) {
             (Standard::AskSharedFiles, true) => {
                 format!("{who} requested your sharedfiles-list -> Accepted")

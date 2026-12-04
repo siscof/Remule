@@ -33,6 +33,7 @@ pub mod chat;
 pub mod credits;
 pub mod download_queue;
 pub mod downloader;
+pub mod friends;
 pub mod gap_list;
 pub mod geoip;
 pub mod ip_filter;

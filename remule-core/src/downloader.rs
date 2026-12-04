@@ -290,6 +290,8 @@ pub struct DownloaderConfig {
     pub egress: remule_net::Egress,
     /// The message filter, at start.
     pub chat: crate::chat::ChatPrefs,
+    /// Our friends (the application keeps the list up to date).
+    pub friends: crate::friends::Friends,
 }
 
 impl DownloaderConfig {
@@ -304,6 +306,7 @@ impl DownloaderConfig {
             test_ips: Default::default(),
             egress: Default::default(),
             chat: Default::default(),
+            friends: Default::default(),
         }
     }
 }
@@ -514,6 +517,9 @@ pub async fn run_with(
     let mut buddies = Buddies::new(queue.config().ours.clone());
     let mut udp_checks = UdpChecks::new(queue.config().ours.clone());
     let mut chat = crate::chat::Chat::new(config.chat.clone());
+    if let Some(up) = uploader.as_mut() {
+        up.set_friends(config.friends.clone());
+    }
     // `AddTrackCallbackRequests`: direct callback requests by IP.
     let mut direct_callbacks: HashMap<Ipv4Addr, Instant> = HashMap::new();
     let mut ticker = tokio::time::interval(config.tick);
@@ -628,6 +634,7 @@ pub async fn run_with(
                                     ip,
                                     captcha: h.misc2.is_some_and(|m| m.captcha),
                                     unicode,
+                                    friend: config.friends.is_friend(h.user_hash, ip, h.port),
                                 };
                                 let o = chat.message(from, text);
                                 for line in o.log {

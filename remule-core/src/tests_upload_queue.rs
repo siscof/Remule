@@ -1484,6 +1484,20 @@ fn a_peers_shares_are_browsed() {
         }]
     ));
 
+    // Connected, and then nothing: closed for silence, and failed.
+    us.browse(10, at, None, false, now, &mut || 13);
+    us.connected(13, now);
+    let later = now + ed2k_types::ed2k::CONNECTION_TIMEOUT + Duration::from_secs(1);
+    let a = us.tick(later, &mut || 99);
+    // (Those left dialling above go the same way.)
+    assert!(
+        reports(&a)
+            .iter()
+            .any(|r| matches!(r, Report::BrowseFailed { id: 10, .. })),
+        "{a:?}"
+    );
+    assert!(a.iter().any(|x| matches!(x, Action::Close { conn: 13 })));
+
     // The connection goes before any answer.
     us.browse(7, at, None, false, now, &mut || 9);
     assert!(matches!(

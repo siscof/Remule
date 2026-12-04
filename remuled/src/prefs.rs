@@ -1069,7 +1069,7 @@ const ROWS: &[Row] = &[
         I(0),
         Rw,
     ),
-    // GeoIP: `geoip.mmdb` read (`crate::geoip`); not fetched yet.
+    // GeoIP: `geoip.mmdb` read and fetched (`crate::geoip`).
     row(GEOIP, EC_TAG_IP2COUNTRY_SUPPORTED, Int, "", I(1), Ro),
     row(
         GEOIP,
@@ -1726,6 +1726,17 @@ impl PrefStore {
         self.int(EC_TAG_IP2COUNTRY_ENABLED) != 0
     }
 
+    /// The GeoIP preferences.
+    pub fn geoip_settings(&self) -> crate::geoip::Settings {
+        crate::geoip::Settings {
+            enabled: self.geoip_enabled(),
+            source: crate::geoip::Source::from_code(self.int(EC_TAG_IP2COUNTRY_SOURCE)),
+            custom_url: self.text(EC_TAG_IP2COUNTRY_CUSTOM_URL),
+            maxmind_license: self.text(EC_TAG_IP2COUNTRY_MAXMIND_LICENSE),
+            auto_update: self.int(EC_TAG_IP2COUNTRY_AUTO_UPDATE) != 0,
+        }
+    }
+
     /// `/eMule/SharedFileReverifyDays` (0: off).
     pub fn reverify_days(&self) -> u32 {
         self.int(EC_TAG_FILES_SHARED_REVERIFY_DAYS)
@@ -1754,6 +1765,23 @@ impl PrefStore {
             // What aMule adds after a row.
             match r.tag {
                 EC_TAG_USER_NICK => t.children.push(Tag::hash(EC_TAG_USER_HASH, self.user_hash)),
+                // The resolver's live status, after its settings.
+                EC_TAG_IP2COUNTRY_AUTO_UPDATE => {
+                    let (path, loaded, downloading, result, source) =
+                        crate::geoip::status(&self.config);
+                    t.children
+                        .push(Tag::string(EC_TAG_IP2COUNTRY_DB_PATH, &path));
+                    t.children
+                        .push(Tag::int(EC_TAG_IP2COUNTRY_DB_LOADED, u64::from(loaded)));
+                    t.children.push(Tag::int(
+                        EC_TAG_IP2COUNTRY_DOWNLOADING,
+                        u64::from(downloading),
+                    ));
+                    t.children
+                        .push(Tag::string(EC_TAG_IP2COUNTRY_LAST_RESULT, &result));
+                    t.children
+                        .push(Tag::string(EC_TAG_IP2COUNTRY_LOADED_SOURCE, &source));
+                }
                 // `AddDebugSettingsTags`: the debug categories and those
                 // enabled.
                 EC_TAG_CORETW_VERBOSE_LOGFILE => {
@@ -1959,9 +1987,26 @@ impl PrefStore {
             }
         }
         self.save(&changed);
-        // GeoIP turned on or off: the database read again, or dropped.
-        if changed.contains(&EC_TAG_IP2COUNTRY_ENABLED) {
-            crate::geoip::load(&self.config, self.geoip_enabled());
+        // `EnableIP2Country`: the GeoIP settings changed, the database read
+        // again (fetched when missing) or dropped; then "Update now".
+        let geoip_tags = [
+            EC_TAG_IP2COUNTRY_ENABLED,
+            EC_TAG_IP2COUNTRY_SOURCE,
+            EC_TAG_IP2COUNTRY_CUSTOM_URL,
+            EC_TAG_IP2COUNTRY_MAXMIND_LICENSE,
+            EC_TAG_IP2COUNTRY_AUTO_UPDATE,
+        ];
+        if changed.iter().any(|t| geoip_tags.contains(t)) {
+            crate::geoip::configure(&self.config, self.geoip_settings(), String::new(), false);
+        }
+        let update_now = req
+            .tags
+            .iter()
+            .filter(|p| p.name == EC_TAG_PREFS_IP2COUNTRY)
+            .filter_map(|p| p.child(EC_TAG_IP2COUNTRY_UPDATE_NOW))
+            .any(|t| !t.is_int() || t.as_int() != 0);
+        if update_now {
+            crate::geoip::spawn_update(true);
         }
 
         let failed = !network_message.is_empty() || !refused.is_empty();

@@ -1162,9 +1162,18 @@ pub async fn run(
     crate::http::set_interface(c.egress.interface.clone());
     crate::applog::set_verbose(c.verbose);
     crate::applog::set_enabled_categories(&c.debug_categories);
-    // `CIP2Country::Enable`, with `GeoIPEnabled` on.
+    // `CIP2Country`: read with `GeoIPEnabled` on, fetched when missing,
+    // and checked for a new one every week with `GeoIPAutoUpdate`.
     if let Some(e) = &c.ec {
-        crate::geoip::load(&c.config, e.prefs.geoip_enabled());
+        let loaded_source = std::fs::read_to_string(c.config.join("amule.conf"))
+            .ok()
+            .and_then(|t| {
+                ed2k_formats::amule_conf::ConfFile::parse(&t)
+                    .get("/eMule/GeoIPLoadedSource")
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+        crate::geoip::configure(&c.config, e.prefs.geoip_settings(), loaded_source, true);
     }
     crate::applog::set_verbose_logfile(c.verbose_logfile);
     let listener = match c.egress.listen(c.tcp_port).await {

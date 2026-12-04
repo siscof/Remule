@@ -65,3 +65,60 @@ fn servers_and_peers_carry_their_country() {
     );
     TEST_DB.with(|t| *t.borrow_mut() = None);
 }
+
+/// `Update` and `DownloadFinished`: the database fetched from a custom
+/// URL is checked, put in place and its source kept; a file that is not
+/// one is refused and ours left alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_database_is_fetched_checked_and_put_in_place() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 4096];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = if req.starts_with("GET /good") {
+                database()
+            } else {
+                b"not a database".to_vec()
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(head.as_bytes()).await;
+            let _ = s.write_all(&body).await;
+        }
+    });
+    let d = TempDir::new("geoip-fetch");
+    std::fs::write(d.0.join("amule.conf"), "").unwrap();
+    // GeoIP off, so this test's database is not the one others see.
+    let settings = |path: &str| crate::geoip::Settings {
+        enabled: false,
+        source: crate::geoip::Source::Custom,
+        custom_url: format!("http://127.0.0.1:{port}/{path}"),
+        maxmind_license: String::new(),
+        auto_update: false,
+    };
+    crate::geoip::configure(&d.0, settings("good"), String::new(), false);
+    crate::geoip::update(true).await;
+    let (path, _, downloading, result, source) = crate::geoip::status(&d.0);
+    assert_eq!(result, "Successfully updated geoip.mmdb");
+    assert!(!downloading);
+    assert_eq!(source, "custom");
+    assert!(path.ends_with("geoip.mmdb"));
+    assert!(read(&d.0, true).is_some(), "in place and readable");
+    let conf = std::fs::read_to_string(d.0.join("amule.conf")).unwrap();
+    assert!(conf.contains("GeoIPLoadedSource=custom"), "{conf}");
+
+    crate::geoip::configure(&d.0, settings("bad"), String::new(), false);
+    crate::geoip::update(true).await;
+    let (_, _, _, result, _) = crate::geoip::status(&d.0);
+    assert_eq!(result, "Error updating geoip.mmdb");
+    assert!(read(&d.0, true).is_some(), "ours left alone");
+}

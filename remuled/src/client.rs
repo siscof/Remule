@@ -1289,6 +1289,10 @@ pub async fn run(
     dc.test_ips = c.test_ips.clone();
     dc.egress = c.egress.clone();
     dc.chat = c.chat.clone();
+    // Our friends, for the chat filters and `SeeShare`; filled once the
+    // list is read, and after each change.
+    let friend_set = remule_core::friends::Friends::default();
+    dc.friends = friend_set.clone();
     let (cmd, cmd_rx) = mpsc::unbounded_channel();
     let (rep_tx, mut reports) = mpsc::unbounded_channel();
     let uploader = match &shares {
@@ -1423,6 +1427,7 @@ pub async fn run(
     let mut shared_state = crate::ec_shared::SharedState::default();
     shared_state.load_comments(&c.config);
     let mut friends = crate::friends::FriendList::load(&c.config);
+    friend_set.set(friends.shared());
     // The servers' ECIDs, kept while they are listed.
     let mut server_ids = ServerIds::default();
     let mut client_ids = crate::ec_clients::ClientIds::default();
@@ -2195,6 +2200,7 @@ pub async fn run(
                             s.uploads.iter().chain(&s.waiting_clients).chain(&s.source_clients).cloned().collect()
                         }).unwrap_or_default();
                         let _ = reply.send(friends.answer(&req, &clients));
+                        friend_set.set(friends.shared());
                     }
                     Some(Control::CategoryRemoved(cat, done)) => {
                         let _ = cmd.send(Command::RemoveCategory(cat));

@@ -33,8 +33,8 @@ pub struct ChatPrefs {
     pub filter_words: bool,
     /// `MessageFilter`: comma-separated keywords, `*` for any message.
     pub words: String,
-    /// `MessagesFromFriendsOnly` (`MsgOnlyFriends`): remuled keeps no
-    /// friends list, so with it on every message is filtered.
+    /// `MessagesFromFriendsOnly` (`MsgOnlyFriends`): messages from anyone
+    /// but a friend are filtered.
     pub friends_only: bool,
     /// `MessageFromValidSourcesOnly` (`MsgOnlySecure`): messages from a
     /// peer that gave no nick are filtered.
@@ -109,6 +109,8 @@ pub struct ChatPeer<'a> {
     pub captcha: bool,
     /// Its strings are UTF-8 (`GetUnicodeSupport`).
     pub unicode: bool,
+    /// One of our friends (`IsFriend`).
+    pub friend: bool,
 }
 
 impl ChatPeer<'_> {
@@ -257,7 +259,7 @@ impl Chat {
         // The captcha outranks the other checks: once solved the peer is
         // taken not to be a spammer. A first message (we never send any)
         // from a peer that has not solved one.
-        if self.prefs.advanced_spam && self.prefs.captchas {
+        if self.prefs.advanced_spam && self.prefs.captchas && !from.friend {
             let p = self.peer(from.user_hash);
             if p.received == 0 && p.captcha != CaptchaState::Solved {
                 if p.captcha != CaptchaState::ChallengeSent {
@@ -302,10 +304,10 @@ impl Chat {
                 }
             }
         }
-        // The advanced spam filter (friends are never spammers, and we have
-        // none). We never answer, so every message counts as one sent
-        // before we responded (`GetMessagesSent() == 0`).
-        if self.prefs.advanced_spam {
+        // The advanced spam filter; friends are never spammers. We never
+        // answer, so every message counts as one sent before we responded
+        // (`GetMessagesSent() == 0`).
+        if self.prefs.advanced_spam && !from.friend {
             let p = self.peer(from.user_hash);
             let spam = p.spammer || looks_like_spam(&message) || p.received > 3;
             if spam {
@@ -327,9 +329,8 @@ impl Chat {
     /// a spammer.
     fn filtered(&mut self, from: ChatPeer<'_>, message: &str) -> bool {
         let p = &self.prefs;
-        // `IsFriend()` is never true: remuled has no friends.
         let filtered = p.filter
-            && (p.friends_only
+            && ((p.friends_only && !from.friend)
                 || (p.valid_sources_only && from.name().is_empty())
                 || p.message_filtered(message));
         if filtered {
@@ -365,6 +366,7 @@ mod tests {
             ip: Ipv4Addr::new(10, 0, 0, 1),
             captcha: false,
             unicode: true,
+            friend: false,
         }
     }
 
@@ -437,11 +439,15 @@ mod tests {
     }
 
     #[test]
-    fn only_friends_may_message_us_and_we_have_none() {
+    fn only_friends_may_message_us() {
         let mut c = Chat::new(ChatPrefs {
             friends_only: true,
             ..plain()
         });
+        let mut friend = peer("alice");
+        friend.friend = true;
+        friend.user_hash = Md4Hash([8; 16]);
+        assert!(!c.message(friend, "hi".into()).ban, "a friend");
         let o = c.message(peer("bob"), "hello".into());
         assert_eq!(o.log, ["Message filtered from 'bob' (IP:10.0.0.1)"]);
         assert!(o.ban);
@@ -577,5 +583,16 @@ mod tests {
             let mut c = Chat::new(prefs);
             assert_eq!(c.message(peer("old"), "hello".into()).log.len(), 1);
         }
+    }
+
+    /// Friends are never asked for a captcha nor taken for spammers.
+    #[test]
+    fn friends_skip_the_captcha_and_the_spam_filter() {
+        let mut c = Chat::default();
+        let mut alice = peer("alice");
+        alice.friend = true;
+        let o = c.message(alice, "see www.example.org".into());
+        assert!(o.send.is_empty() && !o.ban, "{o:?}");
+        assert_eq!(o.log.len(), 1);
     }
 }

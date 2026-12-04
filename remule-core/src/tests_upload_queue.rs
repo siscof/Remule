@@ -1271,3 +1271,51 @@ fn a_downloaders_server_is_reported() {
         .iter()
         .any(|a| matches!(a, Action::Report(Report::PeerServer(_)))));
 }
+
+/// `SeeShare` at friends (`vsfaFriends`): a friend sees our shares, anyone
+/// else is denied.
+#[test]
+fn friends_browse_our_shares_when_see_share_says_friends() {
+    use crate::download_queue::Action;
+    use crate::friends::{Friend, Friends};
+    use crate::uploader::SEE_SHARES_FRIENDS;
+    use ed2k_codec::Packet;
+    use ed2k_types::ed2k::client_tcp::Standard;
+    use ed2k_types::Protocol;
+
+    let dir = TempDir::new("upload-browse-friends");
+    let (mut up, _, _, now) = callback_setup(&dir);
+    let friends = Friends::default();
+    up.set_friends(friends.clone());
+    up.set_see_shares(SEE_SHARES_FRIENDS);
+    up.accept(
+        1,
+        downloader_hello(),
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)),
+        now,
+    );
+    let ask = || Packet::new(Protocol::Edonkey, Standard::AskSharedFiles, Vec::new());
+    let opcode = |a: Vec<Action>| {
+        a.iter()
+            .find_map(|a| match a {
+                Action::Send { packets, .. } => Some(packets[0].opcode),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(
+        opcode(up.packet(1, ask(), now)),
+        u8::from(Standard::AskSharedDeniedAns),
+        "not a friend"
+    );
+    friends.set(vec![Friend {
+        user_hash: Some(Md4Hash([0x11; 16])),
+        ip: Ipv4Addr::UNSPECIFIED,
+        port: 0,
+    }]);
+    assert_eq!(
+        opcode(up.packet(1, ask(), now)),
+        u8::from(Standard::AskSharedFilesAnswer),
+        "a friend, by hash"
+    );
+}

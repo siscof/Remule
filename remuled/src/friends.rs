@@ -8,6 +8,9 @@
 //! or gives one the friend slot (only one friend holds it). Each friend has an
 //! ECID for the life of the process, and is told in the incremental updates.
 //!
+//! The list is handed to the client core (`remule_core::friends`), where
+//! the chat filters and `SeeShare` ask after friends.
+//!
 //! Not yet: friends are not linked to the peers remuled talks to, so none is
 //! ever connected; adding a connected client as a friend and browsing a
 //! friend's files are refused, as for a client that is gone.
@@ -132,6 +135,18 @@ impl FriendList {
     }
 
     /// The friends as the update tells them.
+    /// The friends as the client core asks after them.
+    pub fn shared(&self) -> Vec<remule_core::friends::Friend> {
+        self.view()
+            .into_iter()
+            .map(|f| remule_core::friends::Friend {
+                user_hash: (f.user_hash != [0; 16]).then_some(Md4Hash(f.user_hash)),
+                ip: Ipv4Addr::from(f.ip.to_le_bytes()),
+                port: f.port,
+            })
+            .collect()
+    }
+
     pub fn view(&self) -> Vec<FriendView> {
         self.friends
             .iter()

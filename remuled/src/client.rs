@@ -375,7 +375,7 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         Report::UploadStarted { user, file } => {
             format!("uploading {} to {user}", name(file))
         }
-        Report::Chat(line) => line.clone(),
+        Report::Chat(line) | Report::Log(line) => line.clone(),
     };
     info!("[{:>5}s] {line}", t.as_secs());
 }

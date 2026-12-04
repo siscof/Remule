@@ -333,3 +333,20 @@ fn notes_are_published_for_commented_files() {
     }
     assert_eq!(again.len(), 2);
 }
+
+/// The user's comment and rating go with a shared file to the peers that
+/// download it (`SendCommentInfo`); neither, none.
+#[test]
+fn a_shared_files_comment_goes_to_its_downloaders() {
+    let dir = TempDir::new("shared-comment");
+    let mut s = shares(&dir, &[("a.bin", 10)]);
+    let hash = Md4Hash([1; 16]);
+    assert_eq!(s.shared_info(&hash).unwrap().comment, None);
+    s.set_comment(hash, "good".into(), 5);
+    assert_eq!(
+        s.shared_info(&hash).unwrap().comment,
+        Some(("good".to_owned(), 5))
+    );
+    s.set_comment(hash, String::new(), 0);
+    assert_eq!(s.shared_info(&hash).unwrap().comment, None);
+}

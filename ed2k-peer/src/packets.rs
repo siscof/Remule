@@ -413,6 +413,16 @@ pub fn file_name(hash: Md4Hash, name: &str, unicode: bool) -> Packet {
     edonkey(Standard::ReqFilenameAnswer, w.into_bytes())
 }
 
+/// `OP_FILEDESC` (`SendCommentInfo`): a rating and a comment, cut to
+/// `MAXFILECOMMENTLEN` (50) characters, with a 32-bit length.
+pub fn file_desc(rating: u8, comment: &str, unicode: bool) -> Packet {
+    let comment: String = comment.chars().take(50).collect();
+    let mut w = Writer::new();
+    w.u8(rating)
+        .string(&comment, encoding(unicode), LenField::U32);
+    emule(Extended::FileDesc, w.into_bytes())
+}
+
 /// `OP_SETREQFILEID`
 pub fn set_req_file_id(hash: Md4Hash) -> Packet {
     hash_only(Standard::SetReqFileId, hash)

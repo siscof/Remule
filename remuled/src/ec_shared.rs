@@ -700,9 +700,10 @@ impl SharedState {
                         .is_some()
                 }) {
                     // `SetLastPublishTimeKadNotes(0)`: published anew.
-                    if self.set_comment(config, hash, comment, rating) {
+                    if self.set_comment(config, hash, comment.clone(), rating) {
                         if let Some(s) = shares {
                             let mut s = s.lock().unwrap_or_else(|e| e.into_inner());
+                            s.set_comment(hash, comment, rating);
                             if let Some(f) = s.get_mut(&hash) {
                                 f.kad_last_publish_notes = 0;
                             }
@@ -809,6 +810,14 @@ impl SharedState {
     /// `CommentFilter` from now on (none: `FilterComments` off).
     pub fn set_comment_filter(&mut self, filter: Option<String>) {
         self.comment_filter = filter;
+    }
+
+    /// The comments and ratings read, given to the shared files for the
+    /// peers that download them.
+    pub fn push_comments(&self, shares: &mut SharedFiles) {
+        for (hash, (comment, rating)) in &self.comments {
+            shares.set_comment(*hash, comment.clone(), *rating);
+        }
     }
 
     /// The user's comment and rating of a file, when there is either.

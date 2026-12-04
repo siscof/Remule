@@ -48,6 +48,9 @@ pub struct SharedInfo {
     pub parts: PartStatus,
     /// The AICH root, when the whole hash set is known.
     pub aich_root: Option<AichHash>,
+    /// Our comment and rating of it, when we gave either (told to the
+    /// peer with `OP_FILEDESC`).
+    pub comment: Option<(String, u8)>,
 }
 
 impl SharedInfo {
@@ -144,6 +147,8 @@ struct PeerCaps {
     data_compression: u8,
     ext_protocol: bool,
     secure_ident: u8,
+    /// `m_byAcceptCommentVer`
+    comments: u8,
 }
 
 /// One connection to a peer that downloads from us.
@@ -170,6 +175,9 @@ pub struct UploadSession {
     /// ours (`m_OSInfo_sent`).
     peer_os: Option<String>,
     os_sent: bool,
+    /// `m_bCommentDirty`: our comment of the file it asks for is not told
+    /// yet.
+    comment_dirty: bool,
 }
 
 /// `IsUploadCompressible`: formats compressed by design, video and
@@ -288,6 +296,7 @@ impl UploadSession {
             give_slot: false,
             peer_os: None,
             os_sent: false,
+            comment_dirty: false,
         };
         let mut out = Output::default();
         // An eMule without CT_EMULE_VERSION expects the old capability packet.
@@ -325,6 +334,7 @@ impl UploadSession {
             give_slot: true,
             peer_os: None,
             os_sent: false,
+            comment_dirty: false,
         };
         Ok((s, hello))
     }
@@ -382,7 +392,15 @@ impl UploadSession {
             data_compression: m1.data_comp_version,
             ext_protocol: hello.misc1.is_some() || hello.is_emule(),
             secure_ident: m1.secure_ident,
+            // Without data compression, no comments either.
+            comments: if m1.data_comp_version == 0 {
+                0
+            } else {
+                m1.accept_comment_version
+            },
         };
+        // `SetCommentDirty` at a hello.
+        self.comment_dirty = true;
         out.events.push(Event::Handshake(Box::new(hello.clone())));
         self.peer = Some(hello);
     }
@@ -494,9 +512,26 @@ impl UploadSession {
 
     fn set_file(&mut self, hash: Md4Hash) {
         if self.file != Some(hash) {
+            // `SetCommentDirty`: another file, its comment to tell.
+            self.comment_dirty = true;
             self.file = Some(hash);
             self.pending.clear();
             self.done.clear();
+        }
+    }
+
+    /// `SendCommentInfo`: our comment and rating of the file, once per file
+    /// asked for, to a peer that takes comments; none without either.
+    fn send_comment(&mut self, f: &SharedInfo, out: &mut Output) {
+        if !self.comment_dirty || !self.caps.ext_protocol || self.caps.comments < 1 {
+            return;
+        }
+        self.comment_dirty = false;
+        if let Some((comment, rating)) = &f.comment {
+            if *rating != 0 || !comment.is_empty() {
+                out.send
+                    .push(packets::file_desc(*rating, comment, self.caps.unicode));
+            }
         }
     }
 
@@ -563,6 +598,11 @@ impl UploadSession {
                 self.caps.data_compression = info.compression;
                 self.caps.secure_ident = (info.features & 3) as u8;
                 self.caps.ext_protocol = true;
+                self.caps.comments = if info.compression == 0 {
+                    0
+                } else {
+                    info.comments
+                };
                 if !answer {
                     let reply = MuleInfo::Info(self.our_mule_info())
                         .to_packet(true)
@@ -576,6 +616,7 @@ impl UploadSession {
                     self.set_file(hash);
                     out.send
                         .push(packets::file_name(hash, &f.name, self.caps.unicode));
+                    self.send_comment(&f, out);
                     self.file_requested(hash, ext, out);
                 }
             }
@@ -646,8 +687,9 @@ impl UploadSession {
                 }
             }
             PeerPacket::StartUploadReq(hash) => {
-                if self.lookup(hash, None, shares).is_some() {
+                if let Some(f) = self.lookup(hash, None, shares) {
                     self.set_file(hash);
+                    self.send_comment(&f, out);
                     out.events.push(Event::UploadRequested(hash));
                 }
             }

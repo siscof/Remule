@@ -89,6 +89,9 @@ pub struct SharedFiles {
     /// The folders the last scan shared (`shareddir_list` and the
     /// incoming and category folders), for peers browsing them.
     dirs: Vec<PathBuf>,
+    /// The user's comment and rating of files (`GetFileComment`,
+    /// `GetFileRating`), told to the peers that download them.
+    comments: HashMap<Md4Hash, (String, u8)>,
 }
 
 /// A file's upload statistics for a session (`CStatisticFile`): peers
@@ -197,6 +200,7 @@ impl SharedFiles {
             new_auto_up: true,
             exclude: Default::default(),
             dirs: Vec::new(),
+            comments: HashMap::new(),
         };
         match fs::read(dir.join(KNOWN_MET)) {
             Ok(b) => {
@@ -624,7 +628,18 @@ impl SharedFiles {
             part_hashes: f.part_hashes.clone(),
             parts: complete_file_parts(f),
             aich_root: f.aich_hash.as_deref().and_then(|s| s.parse().ok()),
+            comment: self.comments.get(hash).cloned(),
         })
+    }
+
+    /// `SetFileCommentRating`: the user's comment and rating of a file
+    /// (neither: none), for the peers that download it.
+    pub fn set_comment(&mut self, hash: Md4Hash, comment: String, rating: u8) {
+        if comment.is_empty() && rating == 0 {
+            self.comments.remove(&hash);
+        } else {
+            self.comments.insert(hash, (comment, rating));
+        }
     }
 
     /// Read `range` of a shared file, for an upload (`CUploadDiskIOThread`).

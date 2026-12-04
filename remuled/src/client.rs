@@ -1455,6 +1455,9 @@ pub async fn run(
     let mut searches = ec_search::Searches::default();
     let mut shared_state = crate::ec_shared::SharedState::default();
     shared_state.load_comments(&c.config);
+    if let Some(s) = &shares {
+        shared_state.push_comments(&mut s.lock().unwrap_or_else(|e| e.into_inner()));
+    }
     if let Some(e) = &c.ec {
         shared_state.set_comment_filter(e.prefs.tuning().comment_filter);
         searches.set_comment_filter(e.prefs.tuning().comment_filter);

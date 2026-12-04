@@ -51,6 +51,7 @@ fn shared(name: &str, d: &[u8], h: &FileHashes) -> SharedInfo {
         part_hashes: h.part_hashes.clone(),
         parts: PartStatus::Complete,
         aich_root: h.aich_root,
+        comment: None,
     }
 }
 
@@ -584,4 +585,67 @@ fn os_info_is_exchanged_once() {
     h.compat_options = None;
     assert!(!crate::hello::supports_os_info(&h));
     assert!(crate::hello::supports_os_info(&hello(9, 0x0A00_0009)));
+}
+
+/// `SendCommentInfo`: our comment and rating of a file go with its name
+/// (or the upload request), once per file asked for, cut to 50
+/// characters; never to a peer that takes no comments, nor without one.
+#[test]
+fn our_comment_goes_with_the_file() {
+    use ed2k_types::ed2k::client_tcp::Extended;
+    let data = text(1000);
+    let h = hashes(&data);
+    let mut commented = shared("a.txt", &data, &h);
+    commented.comment = Some(("x".repeat(60), 4));
+    let other_data = text(2000);
+    let h2 = hashes(&other_data);
+    let plain = shared("b.txt", &other_data, &h2);
+    let shares = vec![commented, plain];
+    let ext = packets::FileRequestExt {
+        parts: PartStatus::Complete,
+        complete_sources: Some(0),
+    };
+    let descs = |out: &crate::upload::Output| -> Vec<Packet> {
+        out.send
+            .iter()
+            .filter(|p| p.opcode == Extended::FileDesc as u8)
+            .cloned()
+            .collect()
+    };
+    let (mut up, _) = UploadSession::accepted(hello(0x22, 1), hello(0x11, 2)).unwrap();
+    let ctx = up.parse_context();
+    let ask = |up: &mut UploadSession, p: Packet| up.handle(wire(p, ctx), &shares);
+    let out = ask(&mut up, packets::request_file_name(h.ed2k, Some(&ext)));
+    let d = descs(&out);
+    assert_eq!(d.len(), 1);
+    assert_eq!(d[0].protocol, ed2k_types::Protocol::Emule as u8);
+    // Rating, then a 32-bit length and the comment, cut.
+    assert_eq!(d[0].payload[0], 4);
+    assert_eq!(&d[0].payload[1..5], &50u32.to_le_bytes());
+    assert_eq!(d[0].payload.len(), 1 + 4 + 50);
+    // Told once for the file.
+    assert!(descs(&ask(&mut up, packets::start_upload_req(h.ed2k))).is_empty());
+    // A file with no comment: nothing; back to the first: told again.
+    assert!(descs(&ask(
+        &mut up,
+        packets::request_file_name(h2.ed2k, Some(&ext))
+    ))
+    .is_empty());
+    assert_eq!(
+        descs(&ask(&mut up, packets::start_upload_req(h.ed2k))).len(),
+        1
+    );
+
+    // A peer that takes no comments.
+    let mut deaf = hello(0x11, 2);
+    if let Some(m) = deaf.misc1.as_mut() {
+        m.accept_comment_version = 0;
+    }
+    let (mut up, _) = UploadSession::accepted(hello(0x22, 1), deaf).unwrap();
+    let ctx = up.parse_context();
+    let out = up.handle(
+        wire(packets::request_file_name(h.ed2k, Some(&ext)), ctx),
+        &shares,
+    );
+    assert!(descs(&out).is_empty());
 }

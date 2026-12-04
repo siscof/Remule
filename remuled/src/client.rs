@@ -1786,6 +1786,12 @@ pub async fn run(
                         friend_set.set(friends.shared());
                     }
                 }
+                // `ProcessSharedFileList`: a browse's list, or its failure.
+                match &r {
+                    Report::Browsed { id, addr, files, .. } => searches.browse_results(*id, files.0.clone(), *addr),
+                    Report::BrowseFailed { id, .. } => searches.browse_failed(*id),
+                    _ => {}
+                }
                 if let Report::PeerServer(a) = &r {
                     if c.add_servers_from_client
                         && crate::ec_servers::add_told_server(&mut server_list, &mut connector, *a, c.ip_filter.as_deref(), !c.allow_lan)
@@ -2269,13 +2275,22 @@ pub async fn run(
                             });
                         }
                     }
-                    Some(Control::Friend { req, reply }) => {
+                    Some(Control::Friend { req, multi, reply }) => {
                         let clients: Vec<_> = ec_view.as_ref().map(|v| {
                             let s = v.borrow();
                             s.uploads.iter().chain(&s.waiting_clients).chain(&s.source_clients).cloned().collect()
                         }).unwrap_or_default();
-                        let _ = reply.send(friends.answer(&req, &clients));
-                        friend_set.set(friends.shared());
+                        // "View Files": a browse of the friend or client.
+                        if let Some(shared) = req.tag(remule_ec::codes::EC_TAG_FRIEND_SHARED) {
+                            let (p, start) = friends.browse(shared, multi, &clients, &mut searches);
+                            if let Some((id, addr, user)) = start {
+                                let _ = cmd.send(Command::Browse { id, addr, user, obfuscate: false });
+                            }
+                            let _ = reply.send(p);
+                        } else {
+                            let _ = reply.send(friends.answer(&req, &clients));
+                            friend_set.set(friends.shared());
+                        }
                     }
                     Some(Control::CategoryRemoved(cat, done)) => {
                         let _ = cmd.send(Command::RemoveCategory(cat));

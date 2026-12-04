@@ -803,6 +803,8 @@ pub enum Control {
     /// friends ([`crate::friends`]).
     Friend {
         req: Packet,
+        /// The connection speaks multi-search (a browse is told its ID).
+        multi: bool,
         reply: oneshot::Sender<Packet>,
     },
     /// The credit history (`EC_OP_GET_CLIENT_HISTORY`).
@@ -1610,6 +1612,7 @@ pub async fn answer(
             let (reply, rx) = oneshot::channel();
             let p = match control.send(Control::Friend {
                 req: req.clone(),
+                multi: conn.search.multi,
                 reply,
             }) {
                 Ok(()) => rx

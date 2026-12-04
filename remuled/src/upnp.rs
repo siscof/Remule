@@ -1,0 +1,465 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! UPnP port mapping (`CUPnPControlPoint`, `CamuleApp::StartUPnP`): with
+//! `UPnPEnabled` on, the Internet gateway on the LAN is found (SSDP), its
+//! WAN connection service read from its description, and asked to forward
+//! our ports to us (`AddPortMapping`): the TCP listen port, the client UDP
+//! port, the server UDP socket at TCP + 3, and with `UPnPECEnabled` the EC
+//! port; at shutdown they are removed (`DeletePortMapping`).
+//!
+//! aMule's control point also listens for the gateway's events on
+//! `UPnPTCPPort`; this client asks and does not listen, so that port is
+//! unused.
+
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::time::Duration;
+
+use tokio::net::UdpSocket;
+
+/// Where SSDP is asked.
+pub const SSDP: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 1900);
+
+/// The WAN connection services a mapping can be asked of.
+const WAN_SERVICES: [&str; 2] = [
+    "urn:schemas-upnp-org:service:WANIPConnection:",
+    "urn:schemas-upnp-org:service:WANPPPConnection:",
+];
+
+/// `CUPnPPortMapping`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mapping {
+    pub port: u16,
+    pub protocol: &'static str,
+    pub description: &'static str,
+}
+
+/// `StartUPnP`'s mappings for these ports: the EC one only with
+/// `UPnPECEnabled`.
+pub fn mappings(tcp: u16, udp: u16, ec: Option<u16>) -> Vec<Mapping> {
+    let mut v = Vec::new();
+    if let Some(ec) = ec {
+        v.push(Mapping {
+            port: ec,
+            protocol: "TCP",
+            description: "aMule TCP External Connections Socket",
+        });
+    }
+    v.push(Mapping {
+        port: tcp.wrapping_add(3),
+        protocol: "UDP",
+        description: "aMule UDP socket (TCP+3)",
+    });
+    v.push(Mapping {
+        port: tcp,
+        protocol: "TCP",
+        description: "aMule TCP Listen Socket",
+    });
+    if udp != 0 {
+        v.push(Mapping {
+            port: udp,
+            protocol: "UDP",
+            description: "aMule UDP Extended eMule Socket",
+        });
+    }
+    v
+}
+
+/// A gateway's WAN connection service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gateway {
+    /// Where its control requests go.
+    pub control_url: String,
+    pub service_type: String,
+    /// Our address on the LAN, as the gateway sees us
+    /// (`UpnpGetServerIpAddress`).
+    pub local_ip: Ipv4Addr,
+}
+
+/// The first `LOCATION:` an SSDP answer gives, from whom it came.
+pub async fn discover(at: SocketAddr, wait: Duration) -> Option<(String, SocketAddr)> {
+    let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.ok()?;
+    let search = format!(
+        "M-SEARCH * HTTP/1.1\r\nHOST: {SSDP}\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\n\
+         ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n"
+    );
+    sock.send_to(search.as_bytes(), at).await.ok()?;
+    let mut buf = vec![0u8; 2048];
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let (n, from) = tokio::time::timeout_at(deadline, sock.recv_from(&mut buf))
+            .await
+            .ok()?
+            .ok()?;
+        let text = String::from_utf8_lossy(&buf[..n]);
+        if let Some(loc) = header(&text, "location") {
+            return Some((loc, from));
+        }
+    }
+}
+
+fn header(text: &str, name: &str) -> Option<String> {
+    text.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| v.trim().to_owned())
+    })
+}
+
+/// The text between the first `<tag>` and `</tag>` in `s`.
+fn element<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = s.find(&open)? + open.len();
+    let end = s[start..].find(&close)? + start;
+    Some(s[start..end].trim())
+}
+
+/// The WAN connection service of a device description, and its control
+/// URL made absolute against `location` (or the description's `URLBase`).
+pub fn wan_service(description: &str, location: &str) -> Option<(String, String)> {
+    let mut rest = description;
+    while let Some(i) = rest.find("<service>") {
+        let block_end = rest[i..].find("</service>").map_or(rest.len(), |j| i + j);
+        let block = &rest[i..block_end];
+        rest = &rest[block_end..];
+        let Some(ty) = element(block, "serviceType") else {
+            continue;
+        };
+        if !WAN_SERVICES.iter().any(|w| ty.starts_with(w)) {
+            continue;
+        }
+        let control = element(block, "controlURL")?;
+        let base = element(description, "URLBase").unwrap_or(location);
+        return Some((ty.to_owned(), absolute(base, control)));
+    }
+    None
+}
+
+/// `rel` made absolute against `base` (scheme, host and port of it).
+fn absolute(base: &str, rel: &str) -> String {
+    if rel.starts_with("http://") || rel.starts_with("https://") {
+        return rel.to_owned();
+    }
+    let after_scheme = base.find("://").map_or(0, |i| i + 3);
+    let host_end = base[after_scheme..]
+        .find('/')
+        .map_or(base.len(), |i| after_scheme + i);
+    let root = &base[..host_end];
+    if rel.starts_with('/') {
+        format!("{root}{rel}")
+    } else {
+        format!("{root}/{rel}")
+    }
+}
+
+fn client() -> Option<reqwest::Client> {
+    // The gateway is on the LAN: never through a proxy.
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .ok()
+}
+
+/// Find the gateway: SSDP at `at`, then its description.
+pub async fn find_gateway(at: SocketAddr) -> Result<Gateway, String> {
+    let (location, from) = discover(at, Duration::from_secs(3))
+        .await
+        .ok_or("UPnP: no Internet gateway answered")?;
+    let description = client()
+        .ok_or("UPnP: no HTTP client")?
+        .get(&location)
+        .send()
+        .await
+        .map_err(|e| format!("UPnP: {location}: {e}"))?
+        .text()
+        .await
+        .map_err(|e| format!("UPnP: {location}: {e}"))?;
+    let (service_type, control_url) = wan_service(&description, &location)
+        .ok_or("UPnP: the gateway has no WAN connection service")?;
+    // Our address towards the gateway.
+    let probe = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| e.to_string())?;
+    probe.connect(from).map_err(|e| e.to_string())?;
+    let local_ip = match probe.local_addr().map_err(|e| e.to_string())? {
+        SocketAddr::V4(a) => *a.ip(),
+        SocketAddr::V6(_) => return Err("UPnP: no IPv4 address towards the gateway".into()),
+    };
+    Ok(Gateway {
+        control_url,
+        service_type,
+        local_ip,
+    })
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// A SOAP action's envelope.
+pub fn soap_body(service_type: &str, action: &str, args: &[(&str, String)]) -> String {
+    let mut a = String::new();
+    for (k, v) in args {
+        a.push_str(&format!("<{k}>{}</{k}>", xml_escape(v)));
+    }
+    format!(
+        "<?xml version=\"1.0\"?>\r\n<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" \
+         s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body>\
+         <u:{action} xmlns:u=\"{service_type}\">{a}</u:{action}></s:Body></s:Envelope>"
+    )
+}
+
+impl Gateway {
+    async fn call(&self, action: &str, args: &[(&str, String)]) -> Result<(), String> {
+        let body = soap_body(&self.service_type, action, args);
+        let r = client()
+            .ok_or("no HTTP client")?
+            .post(&self.control_url)
+            .header("Content-Type", "text/xml; charset=\"utf-8\"")
+            .header("SOAPAction", format!("\"{}#{action}\"", self.service_type))
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if r.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("HTTP {}", r.status()))
+        }
+    }
+
+    /// `AddPortMapping`: forever (lease 0), to us on the same port.
+    pub async fn add(&self, m: &Mapping) -> Result<(), String> {
+        self.call(
+            "AddPortMapping",
+            &[
+                ("NewRemoteHost", String::new()),
+                ("NewExternalPort", m.port.to_string()),
+                ("NewProtocol", m.protocol.to_owned()),
+                ("NewInternalPort", m.port.to_string()),
+                ("NewInternalClient", self.local_ip.to_string()),
+                ("NewEnabled", "1".to_owned()),
+                ("NewPortMappingDescription", m.description.to_owned()),
+                ("NewLeaseDuration", "0".to_owned()),
+            ],
+        )
+        .await
+    }
+
+    /// `DeletePortMapping`
+    pub async fn delete(&self, m: &Mapping) -> Result<(), String> {
+        self.call(
+            "DeletePortMapping",
+            &[
+                ("NewRemoteHost", String::new()),
+                ("NewExternalPort", m.port.to_string()),
+                ("NewProtocol", m.protocol.to_owned()),
+            ],
+        )
+        .await
+    }
+}
+
+/// `StartUPnP`: find the gateway at `at` and map each port, logging how
+/// it went; the gateway, for the removal at shutdown.
+pub async fn start(at: SocketAddr, maps: &[Mapping]) -> Option<Gateway> {
+    let gw = match find_gateway(at).await {
+        Ok(g) => g,
+        Err(e) => {
+            tracing::warn!("{e}");
+            return None;
+        }
+    };
+    for m in maps {
+        match gw.add(m).await {
+            Ok(()) => tracing::info!(
+                "UPnP: port {} {} forwarded to {} ({})",
+                m.protocol,
+                m.port,
+                gw.local_ip,
+                m.description
+            ),
+            Err(e) => tracing::warn!(
+                "UPnP: could not forward port {} {}: {e}",
+                m.protocol,
+                m.port
+            ),
+        }
+    }
+    Some(gw)
+}
+
+/// At shutdown: the mappings removed.
+pub async fn stop(gw: &Gateway, maps: &[Mapping]) {
+    for m in maps {
+        if let Err(e) = gw.delete(m).await {
+            tracing::debug!("UPnP: removing {} {}: {e}", m.protocol, m.port);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_mappings_are_amules() {
+        let m = mappings(4662, 4672, Some(4712));
+        let ports: Vec<_> = m.iter().map(|m| (m.port, m.protocol)).collect();
+        assert_eq!(
+            ports,
+            [(4712, "TCP"), (4665, "UDP"), (4662, "TCP"), (4672, "UDP")]
+        );
+        assert_eq!(mappings(4662, 0, None).len(), 2, "no EC, no UDP port");
+    }
+
+    #[test]
+    fn the_wan_service_and_its_control_url_are_found() {
+        let d = "<root><device><serviceList>\
+            <service><serviceType>urn:schemas-upnp-org:service:Layer3Forwarding:1</serviceType>\
+            <controlURL>/l3f</controlURL></service>\
+            <service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>\
+            <controlURL>/ctl/IPConn</controlURL></service>\
+            </serviceList></device></root>";
+        assert_eq!(
+            wan_service(d, "http://192.168.1.1:5000/rootDesc.xml"),
+            Some((
+                "urn:schemas-upnp-org:service:WANIPConnection:1".to_owned(),
+                "http://192.168.1.1:5000/ctl/IPConn".to_owned()
+            ))
+        );
+        let ppp = "<root><URLBase>http://10.0.0.1:80</URLBase><service>\
+            <serviceType>urn:schemas-upnp-org:service:WANPPPConnection:1</serviceType>\
+            <controlURL>ppp</controlURL></service></root>";
+        assert_eq!(
+            wan_service(ppp, "http://x/desc").unwrap().1,
+            "http://10.0.0.1:80/ppp"
+        );
+        assert_eq!(wan_service("<root></root>", "http://x/"), None);
+    }
+
+    /// A gateway on localhost: SSDP answered, the description served and
+    /// every SOAP call recorded.
+    #[tokio::test]
+    async fn ports_are_mapped_and_removed_at_a_fake_gateway() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_port = http.local_addr().unwrap().port();
+        let calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let c2 = calls.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut c, _)) = http.accept().await else {
+                    return;
+                };
+                let mut req = Vec::new();
+                let mut b = [0u8; 4096];
+                // Head, then the body its length gives.
+                loop {
+                    let n = c.read(&mut b).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&b[..n]);
+                    let t = String::from_utf8_lossy(&req).into_owned();
+                    if let Some(h) = t.find("\r\n\r\n") {
+                        let len = header(&t[..h], "content-length")
+                            .and_then(|l| l.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if req.len() >= h + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let t = String::from_utf8_lossy(&req).into_owned();
+                let body = if t.starts_with("GET /desc.xml") {
+                    "<root><device><serviceList><service>\
+                     <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>\
+                     <controlURL>/ctl</controlURL></service></serviceList></device></root>"
+                        .to_owned()
+                } else {
+                    let action = header(&t, "soapaction").unwrap_or_default();
+                    let at = t.find("\r\n\r\n").unwrap();
+                    c2.lock().unwrap().push((action, t[at + 4..].to_owned()));
+                    String::new()
+                };
+                let _ = c
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        let ssdp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ssdp_at = ssdp.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut b = [0u8; 1024];
+            let (n, from) = ssdp.recv_from(&mut b).await.unwrap();
+            assert!(String::from_utf8_lossy(&b[..n]).starts_with("M-SEARCH * HTTP/1.1"));
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\
+                 Location: http://127.0.0.1:{http_port}/desc.xml\r\n\r\n"
+            );
+            ssdp.send_to(answer.as_bytes(), from).await.unwrap();
+        });
+        let maps = mappings(4662, 4672, None);
+        let gw = start(ssdp_at, &maps).await.expect("the gateway is found");
+        assert_eq!(gw.control_url, format!("http://127.0.0.1:{http_port}/ctl"));
+        assert_eq!(gw.local_ip, Ipv4Addr::LOCALHOST);
+        stop(&gw, &maps).await;
+        let calls = calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 6, "three added, three removed");
+        let svc = "urn:schemas-upnp-org:service:WANIPConnection:1";
+        assert_eq!(calls[0].0, format!("\"{svc}#AddPortMapping\""));
+        assert!(calls[0]
+            .1
+            .contains("<NewExternalPort>4665</NewExternalPort><NewProtocol>UDP</NewProtocol>"));
+        assert!(calls[1]
+            .1
+            .contains("<NewInternalClient>127.0.0.1</NewInternalClient>"));
+        assert!(calls[1].1.contains(
+            "<NewPortMappingDescription>aMule TCP Listen Socket</NewPortMappingDescription>"
+        ));
+        assert_eq!(calls[5].0, format!("\"{svc}#DeletePortMapping\""));
+        assert!(calls[5]
+            .1
+            .contains("<NewExternalPort>4672</NewExternalPort>"));
+    }
+
+    #[test]
+    fn no_gateway_answers_in_time() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // A socket that never answers.
+            let quiet = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let at = quiet.local_addr().unwrap();
+            assert!(discover(at, Duration::from_millis(200)).await.is_none());
+        });
+    }
+
+    #[test]
+    fn soap_bodies_carry_the_arguments() {
+        let b = soap_body(
+            "urn:schemas-upnp-org:service:WANIPConnection:1",
+            "DeletePortMapping",
+            &[
+                ("NewExternalPort", "4662".into()),
+                ("NewProtocol", "TCP".into()),
+            ],
+        );
+        assert!(b.contains(
+            "<u:DeletePortMapping xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">\
+             <NewExternalPort>4662</NewExternalPort><NewProtocol>TCP</NewProtocol>\
+             </u:DeletePortMapping>"
+        ));
+    }
+}

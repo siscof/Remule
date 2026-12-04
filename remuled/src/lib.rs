@@ -51,6 +51,7 @@ pub mod server_stats;
 pub mod server_udp;
 pub mod stats;
 pub mod udp_port;
+pub mod upnp;
 pub mod version_check;
 
 #[cfg(test)]

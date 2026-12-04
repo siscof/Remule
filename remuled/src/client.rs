@@ -1162,6 +1162,10 @@ pub async fn run(
     crate::http::set_interface(c.egress.interface.clone());
     crate::applog::set_verbose(c.verbose);
     crate::applog::set_enabled_categories(&c.debug_categories);
+    // `CIP2Country::Enable`, with `GeoIPEnabled` on.
+    if let Some(e) = &c.ec {
+        crate::geoip::load(&c.config, e.prefs.geoip_enabled());
+    }
     crate::applog::set_verbose_logfile(c.verbose_logfile);
     let listener = match c.egress.listen(c.tcp_port).await {
         Ok(l) => Some(l),

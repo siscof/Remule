@@ -1069,8 +1069,8 @@ const ROWS: &[Row] = &[
         I(0),
         Rw,
     ),
-    // GeoIP: the settings; no resolver is built in.
-    row(GEOIP, EC_TAG_IP2COUNTRY_SUPPORTED, Int, "", I(0), Ro),
+    // GeoIP: `geoip.mmdb` read (`crate::geoip`); not fetched yet.
+    row(GEOIP, EC_TAG_IP2COUNTRY_SUPPORTED, Int, "", I(1), Ro),
     row(
         GEOIP,
         EC_TAG_IP2COUNTRY_ENABLED,
@@ -1721,6 +1721,11 @@ impl PrefStore {
         }
     }
 
+    /// `/eMule/GeoIPEnabled`
+    pub fn geoip_enabled(&self) -> bool {
+        self.int(EC_TAG_IP2COUNTRY_ENABLED) != 0
+    }
+
     /// `/eMule/SharedFileReverifyDays` (0: off).
     pub fn reverify_days(&self) -> u32 {
         self.int(EC_TAG_FILES_SHARED_REVERIFY_DAYS)
@@ -1954,6 +1959,10 @@ impl PrefStore {
             }
         }
         self.save(&changed);
+        // GeoIP turned on or off: the database read again, or dropped.
+        if changed.contains(&EC_TAG_IP2COUNTRY_ENABLED) {
+            crate::geoip::load(&self.config, self.geoip_enabled());
+        }
 
         let failed = !network_message.is_empty() || !refused.is_empty();
         let mut out = Packet::new(if failed { EC_OP_FAILED } else { EC_OP_NOOP });

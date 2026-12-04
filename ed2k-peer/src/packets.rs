@@ -676,6 +676,12 @@ pub struct BrowsedFile {
     pub file_type: Option<ed2k_types::tags::FileType>,
 }
 
+/// `OP_ASKSHAREDFILES` (`RequestSharedFileList`): the peer's shared files,
+/// please.
+pub fn ask_shared_files() -> Packet {
+    edonkey(Standard::AskSharedFiles, Vec::new())
+}
+
 /// `OP_ASKSHAREDDENIEDANS`: our shares are not to be seen.
 pub fn ask_shared_denied() -> Packet {
     edonkey(Standard::AskSharedDeniedAns, Vec::new())

@@ -331,6 +331,13 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
             ..
         } => format!("{addr}: queue rank {n}"),
         Report::DownloadStarted { file, addr } => format!("{addr}: sending {}", name(file)),
+        Report::Browsed {
+            name: who,
+            addr,
+            files,
+            ..
+        } => format!("{addr}: {who} shares {} files", files.0.len()),
+        Report::BrowseFailed { why, .. } => format!("browsing a peer's files failed: {why}"),
         Report::BuddyLinked {
             addr,
             serving: false,

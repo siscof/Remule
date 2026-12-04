@@ -43,6 +43,9 @@ struct Peer {
     /// (`m_nUpCompleteSourcesCount`).
     up_parts: Option<ed2k_peer::PartStatus>,
     up_complete_sources: u16,
+    /// A browse of ours (`RequestSharedFileList`): its ID, and whether
+    /// the list was asked for yet.
+    browse: Option<(u32, bool)>,
 }
 
 /// Where a waiting peer can be called back.
@@ -529,6 +532,7 @@ impl Uploader {
                 hello: None,
                 up_parts: None,
                 up_complete_sources: 0,
+                browse: None,
             },
         );
         self.queue.set_connected(&user_hash, true);
@@ -932,6 +936,13 @@ impl Uploader {
                         out.push(Action::Report(Report::PeerServer(server)));
                     }
                     out.extend(peer_hello(&h, ip));
+                    // A browse of ours: now ask (`OP_ASKSHAREDFILES`).
+                    if let Some(p) = self.peers.get_mut(&conn) {
+                        if let Some((_, asked @ false)) = p.browse.as_mut() {
+                            *asked = true;
+                            send.push(packets::ask_shared_files());
+                        }
+                    }
                 }
                 // `ProcessExtendedInfo`: what it has of the file.
                 Event::FileRequested {
@@ -948,6 +959,15 @@ impl Uploader {
                 }
                 Event::Unhandled(packet) => {
                     if let ed2k_peer::PeerPacket::Other(pk) = *packet {
+                        // A browse of ours answered: done with it.
+                        if let Some(r) = self.browse_reply(conn, &pk) {
+                            if let Some(p) = self.peers.get_mut(&conn) {
+                                p.browse = None;
+                            }
+                            out.push(Action::Report(r));
+                            close = true;
+                            continue;
+                        }
                         let mut log = Vec::new();
                         if let Some(answer) = self.browse_answer(conn, &pk, &mut log) {
                             send.extend(answer);
@@ -1007,9 +1027,104 @@ impl Uploader {
         }
     }
 
-    /// The connection went.
-    pub fn closed(&mut self, conn: ConnId) {
-        self.drop_peer(conn, false);
+    /// The connection went (or never came): a browse still waiting fails.
+    pub fn closed(&mut self, conn: ConnId) -> Vec<Action> {
+        let browse = self.peers.get(&conn).and_then(|p| p.browse);
+        let mut out = self.drop_peer(conn, false);
+        if let Some((id, _)) = browse {
+            out.push(Action::Report(Report::BrowseFailed {
+                id,
+                why: "the connection was lost".into(),
+            }));
+        }
+        out
+    }
+
+    /// `RequestSharedFileList`: connect to the peer at `addr` (obfuscated
+    /// for `user` when it takes that) and ask for its shared files once it
+    /// answers our hello; the answer comes as [`Report::Browsed`] or
+    /// [`Report::BrowseFailed`], under `id`.
+    pub fn browse(
+        &mut self,
+        id: u32,
+        addr: SocketAddrV4,
+        user: Option<Md4Hash>,
+        obfuscate: bool,
+        now: Instant,
+        new_conn: &mut dyn FnMut() -> ConnId,
+    ) -> Vec<Action> {
+        let Ok((session, hello)) = UploadSession::connect_on_request(self.ours.clone()) else {
+            return vec![Action::Report(Report::BrowseFailed {
+                id,
+                why: "no hello".into(),
+            })];
+        };
+        let conn = new_conn();
+        self.peers.insert(
+            conn,
+            Peer {
+                session,
+                // Known once it answers.
+                user_hash: user.unwrap_or(Md4Hash([0; 16])),
+                ip: IpAddr::V4(*addr.ip()),
+                ident: IdentState::NotAvailable,
+                last_seen: now,
+                hello: Some(hello),
+                up_parts: None,
+                up_complete_sources: 0,
+                browse: Some((id, false)),
+            },
+        );
+        vec![Action::Connect {
+            conn,
+            addr: SocketAddr::V4(addr),
+            obfuscate_for: user.filter(|_| obfuscate),
+        }]
+    }
+
+    /// The answer to a browse of ours: the list, or a refusal. `None` for
+    /// anything else.
+    fn browse_reply(&self, conn: ConnId, packet: &Packet) -> Option<Report> {
+        use ed2k_types::ed2k::client_tcp::Standard;
+        if packet.protocol != ed2k_types::Protocol::Edonkey as u8 {
+            return None;
+        }
+        let p = self.peers.get(&conn)?;
+        let (id, true) = p.browse? else {
+            return None;
+        };
+        match Standard::try_from(packet.opcode).ok()? {
+            Standard::AskSharedFilesAnswer => {
+                let hello = p.session.peer();
+                Some(
+                    match ed2k_server::search::parse_search_answer(&packet.payload) {
+                        Ok((files, _)) => Report::Browsed {
+                            id,
+                            user: p.user_hash,
+                            name: hello.and_then(|h| h.name.clone()).unwrap_or_default(),
+                            addr: match p.ip {
+                                IpAddr::V4(v4) => {
+                                    SocketAddrV4::new(v4, hello.map_or(0, |h| h.port))
+                                }
+                                IpAddr::V6(_) => {
+                                    SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0)
+                                }
+                            },
+                            files: crate::download_queue::BrowsedFiles(files),
+                        },
+                        Err(e) => Report::BrowseFailed {
+                            id,
+                            why: format!("its list is unreadable ({e})"),
+                        },
+                    },
+                )
+            }
+            Standard::AskSharedDeniedAns => Some(Report::BrowseFailed {
+                id,
+                why: "it does not show its shared files".into(),
+            }),
+            _ => None,
+        }
     }
 
     /// The periodic work: the upload rate, idle connections closed, and
@@ -1138,6 +1253,7 @@ impl Uploader {
                 hello: Some(hello),
                 up_parts: None,
                 up_complete_sources: 0,
+                browse: None,
             },
         );
         vec![Action::Connect {
@@ -1173,6 +1289,7 @@ impl Uploader {
                 hello: Some(hello),
                 up_parts: None,
                 up_complete_sources: 0,
+                browse: None,
             },
         );
         vec![Action::Connect {
@@ -1211,6 +1328,7 @@ impl Uploader {
                 hello: Some(hello),
                 up_parts: None,
                 up_complete_sources: 0,
+                browse: None,
             },
         );
         vec![Action::Connect {

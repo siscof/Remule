@@ -60,6 +60,16 @@ pub enum Command {
         sources: Vec<Endpoint>,
         origin: Origin,
     },
+    /// `RequestSharedFileList`: browse the peer at `addr` (its user hash,
+    /// when known, to obfuscate for); the answer comes as a
+    /// [`crate::download_queue::Report::Browsed`] or `BrowseFailed` under
+    /// `id`.
+    Browse {
+        id: u32,
+        addr: std::net::SocketAddrV4,
+        user: Option<Md4Hash>,
+        obfuscate: bool,
+    },
     /// `AddNote`: a Kad note of a download.
     KadNote {
         file: Md4Hash,
@@ -728,10 +738,7 @@ pub async fn run_with(
                         } else if udp_checks.owns(c) {
                             udp_checks.closed(c)
                         } else { match uploader.as_mut() {
-                            Some(up) if up.owns(c) => {
-                                up.closed(c);
-                                Vec::new()
-                            }
+                            Some(up) if up.owns(c) => up.closed(c),
                             _ => queue.closed(c, now),
                         } }
                     }
@@ -781,6 +788,13 @@ pub async fn run_with(
                         let _ = reply.send((queue.progress(), queue.stats()));
                         Vec::new()
                     }
+                    Some(Command::Browse { id, addr, user, obfuscate }) => match uploader.as_mut() {
+                        Some(up) => up.browse(id, addr, user, obfuscate, now, &mut || queue.new_conn_id()),
+                        None => vec![Action::Report(Report::BrowseFailed {
+                            id,
+                            why: "not uploading, so no connections of that kind".into(),
+                        })],
+                    },
                     Some(Command::KadNote { file, note }) => {
                         queue.add_kad_note(file, note);
                         Vec::new()

@@ -399,6 +399,13 @@ pub struct UdpOut {
     pub obfuscate_for: Option<Md4Hash>,
 }
 
+/// A browsed peer's files, as a search answer gives them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrowsedFiles(pub Vec<ed2k_server::SearchResult>);
+
+// Compared only in tests; its tags hold no floats in practice.
+impl Eq for BrowsedFiles {}
+
 /// What happened, for the application to show or log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Report {
@@ -420,6 +427,22 @@ pub enum Report {
         name: String,
         ip: Ipv4Addr,
         port: u16,
+    },
+    /// A peer's shared files, as it listed them when we browsed it
+    /// (`OP_ASKSHAREDFILESANSWER`, `ProcessSharedFileList`).
+    Browsed {
+        /// The browse, as [`crate::downloader::Command::Browse`] named it.
+        id: u32,
+        user: Md4Hash,
+        name: String,
+        addr: SocketAddrV4,
+        files: BrowsedFiles,
+    },
+    /// A browse that got no list: refused (`OP_ASKSHAREDDENIEDANS`), or
+    /// the connection went first.
+    BrowseFailed {
+        id: u32,
+        why: String,
     },
     /// A shared file is due to be checked again (`MaybeScheduleVerification`,
     /// `SharedFileReverifyDays`): the application runs "Verify Local Data".

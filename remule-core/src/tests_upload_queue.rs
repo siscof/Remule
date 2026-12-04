@@ -1361,3 +1361,114 @@ fn friends_browse_our_shares_when_see_share_says_friends() {
         "a friend, by hash"
     );
 }
+
+/// `RequestSharedFileList`: we browse a peer (here another uploader of
+/// ours): our hello, then `OP_ASKSHAREDFILES` once it answers, then its
+/// list as a report and the connection closed; a refusal, or a
+/// connection gone first, fails the browse.
+#[test]
+fn a_peers_shares_are_browsed() {
+    use crate::download_queue::{Action, Report};
+    use crate::uploader::{SEE_SHARES_EVERYBODY, SEE_SHARES_NOBODY};
+    use ed2k_codec::Packet;
+    use std::net::SocketAddrV4;
+
+    let sends = |a: &[Action]| -> Vec<Packet> {
+        a.iter()
+            .filter_map(|a| match a {
+                Action::Send { packets, .. } => Some(packets.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    };
+    let reports = |a: &[Action]| -> Vec<Report> {
+        a.iter()
+            .filter_map(|a| match a {
+                Action::Report(r @ (Report::Browsed { .. } | Report::BrowseFailed { .. })) => {
+                    Some(r.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let dir_a = TempDir::new("browse-us");
+    let dir_b = TempDir::new("browse-them");
+    let (mut us, _, _, now) = callback_setup(&dir_a);
+    let (mut them, _, content, _) = callback_setup(&dir_b);
+    them.set_see_shares(SEE_SHARES_EVERYBODY);
+    let at = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 7), 4662);
+
+    let a = us.browse(5, at, None, false, now, &mut || 1);
+    assert!(matches!(
+        a[..],
+        [Action::Connect {
+            conn: 1,
+            obfuscate_for: None,
+            ..
+        }]
+    ));
+    let hello = sends(&us.connected(1, now)).remove(0);
+    let ed2k_peer::PeerPacket::Hello(h) =
+        ed2k_peer::PeerPacket::parse(hello, Default::default()).unwrap()
+    else {
+        panic!()
+    };
+    let answer = sends(&them.accept(2, h, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), now));
+    // Its hello answer: we ask for its files.
+    let mut asked = Vec::new();
+    for p in answer {
+        asked.extend(sends(&us.packet(1, p, now)));
+    }
+    let ask = asked
+        .iter()
+        .find(|p| p.opcode == u8::from(ed2k_types::ed2k::client_tcp::Standard::AskSharedFiles))
+        .expect("asked")
+        .clone();
+    let list = sends(&them.packet(2, ask, now));
+    let mut done = Vec::new();
+    for p in list {
+        done.extend(us.packet(1, p, now));
+    }
+    match &reports(&done)[..] {
+        [Report::Browsed { id: 5, files, .. }] => {
+            assert_eq!(files.0.len(), 1);
+            assert_eq!(files.0[0].size, content.len() as u64);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(done.iter().any(|a| matches!(a, Action::Close { conn: 1 })));
+    us.closed(1);
+    assert!(!us.owns(1));
+
+    // Refused.
+    them.set_see_shares(SEE_SHARES_NOBODY);
+    us.browse(6, at, None, false, now, &mut || 3);
+    let hello = sends(&us.connected(3, now)).remove(0);
+    let ed2k_peer::PeerPacket::Hello(h) =
+        ed2k_peer::PeerPacket::parse(hello, Default::default()).unwrap()
+    else {
+        panic!()
+    };
+    let mut asked = Vec::new();
+    for p in sends(&them.accept(4, h, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), now)) {
+        asked.extend(sends(&us.packet(3, p, now)));
+    }
+    let mut done = Vec::new();
+    for p in asked {
+        for q in sends(&them.packet(4, p, now)) {
+            done.extend(us.packet(3, q, now));
+        }
+    }
+    assert!(matches!(
+        &reports(&done)[..],
+        [Report::BrowseFailed { id: 6, .. }]
+    ));
+
+    // The connection goes before any answer.
+    us.browse(7, at, None, false, now, &mut || 9);
+    assert!(matches!(
+        &reports(&us.closed(9))[..],
+        [Report::BrowseFailed { id: 7, .. }]
+    ));
+}

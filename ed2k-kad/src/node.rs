@@ -1055,17 +1055,28 @@ impl Kad {
                 &to,
                 now,
             ),
-            Action::PublishKey { to, files } => self.send_to_contact(
-                &KadPacket::PublishKeyReq {
-                    key: search_target,
-                    files: files
-                        .into_iter()
-                        .map(|(id, tags)| (id, tags.into_iter().map(SizedTag::new).collect()))
-                        .collect(),
-                },
-                &to,
-                now,
-            ),
+            Action::PublishKey { to, files } => {
+                let protocol10 = self.protocol10;
+                self.send_to_contact(
+                    &KadPacket::PublishKeyReq {
+                        key: search_target,
+                        files: files
+                            .into_iter()
+                            .map(|(id, tags)| {
+                                (
+                                    id,
+                                    keyword_tags_for(tags, protocol10, to.version)
+                                        .into_iter()
+                                        .map(SizedTag::new)
+                                        .collect(),
+                                )
+                            })
+                            .collect(),
+                    },
+                    &to,
+                    now,
+                )
+            }
             Action::FindBuddy { to } => {
                 self.stats.buddy.requests_sent += 1;
                 self.send_to_contact(
@@ -1960,8 +1971,15 @@ impl Kad {
 }
 
 /// `PreparePacketForTags`: what a keyword publish says of a file. Archives
-/// and disc images are published as programs.
-pub fn keyword_publish_tags(name: &str, size: u64, complete_sources: u32) -> Vec<Tag> {
+/// and disc images are published as programs. `aich`, the root of the
+/// file's full AICH hash set (`HasProperAICHHashSet`), goes to the nodes
+/// that store it ([`Kad::set_protocol10`]); the others get it left out.
+pub fn keyword_publish_tags(
+    name: &str,
+    size: u64,
+    complete_sources: u32,
+    aich: Option<[u8; crate::aich::HASH_SIZE]>,
+) -> Vec<Tag> {
     use ed2k_types::tags::{kad as t, FileType};
     let mut tags = vec![
         Tag::new(
@@ -1971,6 +1989,12 @@ pub fn keyword_publish_tags(name: &str, size: u64, complete_sources: u32) -> Vec
         int_tag(t::FILESIZE, size),
         int_tag(t::SOURCES, u64::from(complete_sources)),
     ];
+    if let Some(root) = aich {
+        tags.push(Tag::new(
+            TagName::Str(tag::KADAICHHASHPUB.to_vec()),
+            TagValue::Bsob(root.to_vec()),
+        ));
+    }
     if let Some(ft) = FileType::of_name(name) {
         tags.push(Tag::new(
             TagName::Str(t::FILETYPE.to_vec()),
@@ -1978,6 +2002,17 @@ pub fn keyword_publish_tags(name: &str, size: u64, complete_sources: u32) -> Vec
         ));
     }
     tags
+}
+
+/// A keyword publish's tags as sent to a node at `version`: the AICH root
+/// only with `KadProtocol10` on, and only to a node that stores it
+/// (`PeerSupportsAICHKeywordStorage`, 0x09 and later); one at 0x08 has no
+/// handling for it.
+pub fn keyword_tags_for(tags: Vec<Tag>, protocol10: bool, version: u8) -> Vec<Tag> {
+    let aich = protocol10 && version >= ed2k_types::kad::version::V9_50A;
+    tags.into_iter()
+        .filter(|t| aich || !t.name.is(tag::KADAICHHASHPUB))
+        .collect()
 }
 
 /// The source tags of a `STOREFILE` for a client that can be reached

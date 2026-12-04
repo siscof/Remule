@@ -236,3 +236,44 @@ fn a_client_with_udp_open_publishes_for_direct_callbacks() {
     assert_eq!(get(t::SOURCEUPORT), Some(4672));
     assert_eq!(get(t::ENCRYPTION), Some(0x0B));
 }
+
+/// `PreparePacketForTags`: a file whose whole AICH hash set is known
+/// publishes its root with its keywords; one without, none (ed2k-kad then
+/// leaves it out for the nodes that do not store it).
+#[test]
+fn keyword_publishes_carry_a_files_aich_root() {
+    let dir = TempDir::new("publish-aich");
+    let mut s = SharedFiles::load(&dir.0.join("config")).unwrap();
+    let p = dir.incoming().join("delta.txt");
+    fs::write(&p, vec![5u8; 4000]).unwrap();
+    let h = SharedFiles::hash(&p).unwrap();
+    let root = h.aich_root.expect("an AICH root");
+    s.add_hashed(&p, &h, 1, 1);
+    let mut publisher = Publisher::new();
+    publisher.update_keywords(&s);
+    let out = publisher.kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, 1_000_000);
+    let KadPublish::Keyword { files, .. } = &out[0] else {
+        panic!("{out:?}")
+    };
+    let aich: Vec<_> = files[0]
+        .1
+        .iter()
+        .filter(|t| t.name.is(ed2k_types::tags::kad::KADAICHHASHPUB))
+        .collect();
+    assert_eq!(aich.len(), 1);
+    assert_eq!(aich[0].value, ed2k_codec::TagValue::Bsob(root.0.to_vec()));
+
+    // Without an AICH hash set: none.
+    let dir = TempDir::new("publish-no-aich");
+    let mut s = shares(&dir, &[("epsilon.txt", 10)]);
+    let mut publisher = Publisher::new();
+    publisher.update_keywords(&s);
+    let out = publisher.kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, 1_000_000);
+    let KadPublish::Keyword { files, .. } = &out[0] else {
+        panic!("{out:?}")
+    };
+    assert!(!files[0]
+        .1
+        .iter()
+        .any(|t| t.name.is(ed2k_types::tags::kad::KADAICHHASHPUB)));
+}

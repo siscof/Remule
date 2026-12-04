@@ -309,6 +309,8 @@ pub struct Download {
     pub saved_by_ich: u32,
     /// The sources' ratings and comments, filtered (`GetShownRatingAndComments`).
     pub comments: Vec<remule_core::download_queue::FileRating>,
+    /// A Kad notes search for it is running.
+    pub kad_comment_searching: bool,
     /// Bytes compressed blocks saved (`GetGainDueToCompression`).
     pub gained_by_compression: u64,
     /// When data last came in (`GetLastChangeDatetime`), the seconds spent
@@ -705,6 +707,7 @@ impl DownloadIds {
                     lost_to_corruption: f.lost_to_corruption,
                     saved_by_ich: f.saved_by_ich,
                     comments: f.comments.clone(),
+                    kad_comment_searching: f.kad_comment_searching,
                     gained_by_compression: f.gained_by_compression,
                     last_received: f.last_changed,
                     dl_active_time: f.dl_active_time,
@@ -808,6 +811,9 @@ pub enum Control {
     CategoryRemoved(u32, oneshot::Sender<()>),
     /// `NotifyAlways_IPFilter_Reload`: the IP filter read again.
     IpFilterReload,
+    /// `RequestKadNoteSearch`: others' notes of a download looked up on
+    /// Kad.
+    KadNotes(Md4Hash),
     /// How the IP filter is applied changed (`SetFilteringClients`).
     IpFilterSettings(crate::prefs::FilterSettings),
     /// `CIPFilter::Update`: `ipfilter.dat` fetched from this URL, then
@@ -1247,6 +1253,16 @@ pub fn partfile_tag(d: &Download, detail: u8) -> Tag {
             c.children
                 .push(Tag::string(EC_TAG_PARTFILE_COMMENTS, &r.comment));
         }
+    }
+    if let Some(c) = t
+        .children
+        .iter_mut()
+        .find(|c| c.name == EC_TAG_PARTFILE_KAD_COMMENT_SEARCHING)
+    {
+        *c = Tag::int(
+            EC_TAG_PARTFILE_KAD_COMMENT_SEARCHING,
+            d.kad_comment_searching.into(),
+        );
     }
     let mut add = |c: Tag| t.children.push(c);
     // CEC_PartFile_Tag.
@@ -1824,6 +1840,7 @@ pub async fn answer(
         | EC_OP_KNOWNFILE_DELETE
         | EC_OP_VERIFY_LOCAL_DATA
         | EC_OP_SHARED_FILE_SET_COMMENT
+        | EC_OP_SHARED_FILE_SEARCH_KAD_NOTES
         | EC_OP_RENAME_FILE => match crate::ec_shared::answer(req, control).await {
             Some(p) => (p, false),
             None => (failed("Invalid opcode (wrong protocol version?)"), false),

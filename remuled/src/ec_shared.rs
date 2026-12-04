@@ -456,6 +456,18 @@ pub async fn answer(req: &Packet, control: &mpsc::UnboundedSender<Control>) -> O
                 None => gone(),
             }
         }
+        EC_OP_SHARED_FILE_SEARCH_KAD_NOTES => {
+            // Answered at once; the notes come in with the download's
+            // comments.
+            if let Some(hash) = req
+                .tag(EC_TAG_KNOWNFILE)
+                .filter(|t| t.ty == EC_TAGTYPE_HASH16)
+                .and_then(Tag::as_hash)
+            {
+                let _ = control.send(Control::KadNotes(Md4Hash(hash)));
+            }
+            Packet::new(EC_OP_NOOP)
+        }
         EC_OP_VERIFY_LOCAL_DATA => {
             // Answered at once whatever it names, as aMule queues the task.
             if let Some(hash) = req

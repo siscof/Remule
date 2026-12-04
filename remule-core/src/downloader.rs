@@ -60,6 +60,16 @@ pub enum Command {
         sources: Vec<Endpoint>,
         origin: Origin,
     },
+    /// `AddNote`: a Kad note of a download.
+    KadNote {
+        file: Md4Hash,
+        note: ed2k_kad::search::NoteResult,
+    },
+    /// `SetKadCommentSearchRunning`
+    KadNotesSearching {
+        file: Md4Hash,
+        on: bool,
+    },
     /// Where each file stands, and the bytes received so far.
     Progress(tokio::sync::oneshot::Sender<(Vec<FileProgress>, QueueStats)>),
     /// The buddies' counters and state.
@@ -769,6 +779,14 @@ pub async fn run_with(
                         .collect(),
                     Some(Command::Progress(reply)) => {
                         let _ = reply.send((queue.progress(), queue.stats()));
+                        Vec::new()
+                    }
+                    Some(Command::KadNote { file, note }) => {
+                        queue.add_kad_note(file, note);
+                        Vec::new()
+                    }
+                    Some(Command::KadNotesSearching { file, on }) => {
+                        queue.set_kad_notes_searching(file, on);
                         Vec::new()
                     }
                     Some(Command::Sources(reply)) => {

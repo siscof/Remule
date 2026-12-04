@@ -1055,6 +1055,14 @@ impl Kad {
                 &to,
                 now,
             ),
+            Action::SearchNotes { to, size } => self.send_to_contact(
+                &KadPacket::SearchNotesReq {
+                    target: search_target,
+                    size,
+                },
+                &to,
+                now,
+            ),
             Action::PublishKey { to, files } => {
                 let protocol10 = self.protocol10;
                 self.send_to_contact(
@@ -1180,6 +1188,18 @@ impl Kad {
             .start(SearchKind::Keyword { terms }, target, now)
             .ok_or(SearchError::AlreadySearching)?;
         Ok((id, word, out))
+    }
+
+    /// `NOTES`: others' comments and ratings of a file.
+    pub fn search_notes(
+        &mut self,
+        hash: Md4Hash,
+        size: u64,
+        now: u64,
+    ) -> Result<(u32, Vec<Datagram>), SearchError> {
+        let target = UInt128::from_be_bytes(hash.0);
+        self.start(SearchKind::Notes { size }, target, now)
+            .ok_or(SearchError::AlreadySearching)
     }
 
     /// A source search for a file.

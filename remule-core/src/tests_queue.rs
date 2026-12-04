@@ -2597,3 +2597,62 @@ fn sources_comments_are_listed_and_filtered() {
     assert_eq!(c.len(), 2);
     assert!(c.iter().all(|r| !r.comment.contains("cheap")));
 }
+
+/// `AddNote` and `GetKadNotesComments`: a download's Kad notes are listed
+/// after its sources' comments, named by the publisher's IP ("Kad user"
+/// without one), one per publisher, the comment filter applied; the
+/// search's running flag goes with the download.
+#[test]
+fn kad_notes_are_listed_with_the_comments() {
+    use ed2k_kad::search::NoteResult;
+    use ed2k_types::UInt128;
+    use std::net::Ipv4Addr;
+    let (_dir, _d, h, mut q) = setup("q-kad-notes");
+    let note = |id: u128, ip: [u8; 4], rating: u8, comment: &str| NoteResult {
+        source: UInt128::new(id),
+        ip: Ipv4Addr::from(ip),
+        name: "theirs.bin".into(),
+        rating,
+        comment: comment.into(),
+    };
+    assert!(!q.progress()[0].kad_comment_searching);
+    q.set_kad_notes_searching(h.ed2k, true);
+    assert!(q.progress()[0].kad_comment_searching);
+    assert!(q.add_kad_note(h.ed2k, note(1, [10, 0, 0, 1], 5, "superb")));
+    assert!(q.add_kad_note(h.ed2k, note(2, [0, 0, 0, 0], 2, "cheap copy")));
+    // The same publisher again, by ID or by IP: kept once.
+    assert!(!q.add_kad_note(h.ed2k, note(1, [10, 0, 0, 9], 1, "again")));
+    assert!(!q.add_kad_note(h.ed2k, note(3, [10, 0, 0, 1], 1, "again")));
+    // Not a download: nothing.
+    assert!(!q.add_kad_note(
+        ed2k_types::Md4Hash([0x77; 16]),
+        note(4, [1, 2, 3, 4], 1, "x")
+    ));
+    let c = q.progress().remove(0).comments;
+    let shown: Vec<_> = c
+        .iter()
+        .map(|r| {
+            (
+                r.user_name.as_str(),
+                r.file_name.as_str(),
+                r.rating,
+                r.comment.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("Kad user", "theirs.bin", 2, "cheap copy"),
+            ("10.0.0.1", "theirs.bin", 5, "superb"),
+        ],
+        "newest first"
+    );
+    q.set_tuning(&crate::downloader::Tuning {
+        comment_filter: Some("cheap".into()),
+        ..tuning()
+    });
+    assert_eq!(q.progress()[0].comments.len(), 1, "filtered");
+    q.set_kad_notes_searching(h.ed2k, false);
+    assert!(!q.progress()[0].kad_comment_searching);
+}

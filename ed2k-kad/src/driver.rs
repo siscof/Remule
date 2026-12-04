@@ -66,6 +66,7 @@ enum Command {
         oneshot::Sender<Result<(u32, String), SearchError>>,
     ),
     Sources(Md4Hash, u64, oneshot::Sender<Result<u32, SearchError>>),
+    Notes(Md4Hash, u64, oneshot::Sender<Result<u32, SearchError>>),
     StoreKeyword(
         UInt128,
         Vec<(UInt128, Vec<Tag>)>,
@@ -203,6 +204,13 @@ impl KadHandle {
     /// Start a keyword search: its ID and the keyword it looks up.
     pub async fn search_keyword(&self, params: SearchParams) -> Result<(u32, String), SearchError> {
         self.ask(|tx| Command::Keyword(params, tx))
+            .await
+            .unwrap_or(Err(SearchError::AlreadySearching))
+    }
+
+    /// Look for others' notes of a file (see [`Kad::search_notes`]).
+    pub async fn search_notes(&self, hash: Md4Hash, size: u64) -> Result<u32, SearchError> {
+        self.ask(|tx| Command::Notes(hash, size, tx))
             .await
             .unwrap_or(Err(SearchError::AlreadySearching))
     }
@@ -443,6 +451,13 @@ async fn run(
                             Err(e) => { let _ = tx.send(Err(e)); }
                         }
                     }
+                    Command::Notes(h, size, tx) => match kad.search_notes(h, size, t) {
+                        Ok((id, out)) => {
+                            socket.send(out).await;
+                            let _ = tx.send(Ok(id));
+                        }
+                        Err(e) => { let _ = tx.send(Err(e)); }
+                    },
                     Command::Sources(h, size, tx) => match kad.search_sources(h, size, t) {
                         Ok((id, out)) => {
                             socket.send(out).await;

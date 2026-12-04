@@ -1494,6 +1494,8 @@ pub async fn run(
     let mut kad_connected: Option<Instant> = None;
     let mut next_kad_ask: Option<Instant> = None;
     let mut kad_searches: HashMap<u32, Md4Hash> = HashMap::new();
+    // Kad notes searches running, by search, for their download.
+    let mut notes_searches: HashMap<u32, Md4Hash> = HashMap::new();
     let mut done = 0usize;
     let mut last_received = 0u64;
     let mut last_status = Instant::now();
@@ -1905,6 +1907,17 @@ pub async fn run(
                         }
                     }
                     Some(KadEvent::Found { search, found: Found::Keyword(k) }) => searches.kad_result(search, *k),
+                    Some(KadEvent::Found { search, found: Found::Note(note) }) => {
+                        if let Some(&file) = notes_searches.get(&search) {
+                            let _ = cmd.send(Command::KadNote { file, note });
+                        }
+                    }
+                    Some(KadEvent::SearchDone { search, answers, .. }) if notes_searches.contains_key(&search) => {
+                        let file = notes_searches.remove(&search).unwrap_or_default();
+                        let _ = cmd.send(Command::KadNotesSearching { file, on: false });
+                        info!("[{:>5}s] Kad: {answers} notes for {}", start.elapsed().as_secs(),
+                            names.get(&file).map(String::as_str).unwrap_or("?"));
+                    }
                     Some(KadEvent::SearchDone { search, answers, .. }) => {
                         searches.kad_done(search);
                         if let Some(file) = kad_searches.remove(&search) {
@@ -2408,6 +2421,28 @@ pub async fn run(
                                     let _ = filter_done_tx.send(());
                                 }
                             }
+                        }
+                    }
+                    // `RequestKadNoteSearch`: a download's notes, while
+                    // Kad is connected; not while its source search runs
+                    // (searches go by the file's hash).
+                    Some(Control::KadNotes(hash)) => {
+                        let name = names.get(&hash).cloned().unwrap_or_else(|| hash.to_string());
+                        match (&kad_node, wanted.iter().find(|(h, _)| *h == hash)) {
+                            (Some(k), Some(&(_, size))) if kad_connected.is_some() => {
+                                match k.handle.search_notes(hash, size).await {
+                                    Ok(id) => {
+                                        notes_searches.insert(id, hash);
+                                        let _ = cmd.send(Command::KadNotesSearching { file: hash, on: true });
+                                    }
+                                    Err(_) => info!(
+                                        "Kad note search for '{name}' not started: another Kad search \
+                                         (e.g. a source search) is already using this file's hash - try again shortly"
+                                    ),
+                                }
+                            }
+                            (_, Some(_)) => info!("Kad note search for '{name}' not started: Kad is not connected"),
+                            _ => {}
                         }
                     }
                     Some(Control::IpFilterReload) => {

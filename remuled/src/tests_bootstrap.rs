@@ -319,3 +319,71 @@ fn a_packed_local_server_met_is_unpacked_in_place() {
     assert_eq!(notes.len(), 1);
     assert!(notes[0].contains("unknown format encountered"), "{notes:?}");
 }
+
+/// HTTP through an HTTP proxy (`ApplyProxyToSession`): the request goes to
+/// the proxy with the whole URL and Basic authentication; a SOCKS proxy is
+/// not used for HTTP, which then goes direct.
+#[tokio::test(flavor = "current_thread")]
+async fn http_goes_through_an_http_proxy() {
+    use remule_net::proxy::{Proxy, ProxyKind};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let s2 = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut c, _)) = l.accept().await else {
+                return;
+            };
+            let mut b = vec![0u8; 4096];
+            let n = c.read(&mut b).await.unwrap_or(0);
+            s2.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&b[..n]).into_owned());
+            let _ = c
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        }
+    });
+    crate::http::TEST_PROXY.with(|t| {
+        *t.borrow_mut() = Some(Proxy {
+            kind: ProxyKind::Http,
+            host: "127.0.0.1".into(),
+            port,
+            auth: Some(("bob".into(), "secret".into())),
+        })
+    });
+    // The host does not exist: only the proxy can answer.
+    let body = crate::http::fetch("http://remule-test.invalid/server.met")
+        .await
+        .unwrap();
+    assert_eq!(body, b"ok");
+    let req = seen.lock().unwrap()[0].clone();
+    assert!(
+        req.starts_with("GET http://remule-test.invalid/server.met HTTP/1.1"),
+        "{req}"
+    );
+    assert!(
+        req.lines().any(
+            |l| l.to_ascii_lowercase().starts_with("proxy-authorization:")
+                && l.ends_with("Basic Ym9iOnNlY3JldA==")
+        ),
+        "{req}"
+    );
+    // A SOCKS proxy is not used for HTTP: straight to the server.
+    crate::http::TEST_PROXY.with(|t| {
+        *t.borrow_mut() = Some(Proxy {
+            kind: ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1,
+            auth: None,
+        })
+    });
+    let body = crate::http::fetch(&format!("http://127.0.0.1:{port}/direct"))
+        .await
+        .unwrap();
+    assert_eq!(body, b"ok");
+    assert!(seen.lock().unwrap()[1].starts_with("GET /direct HTTP/1.1"));
+    crate::http::TEST_PROXY.with(|t| *t.borrow_mut() = None);
+}

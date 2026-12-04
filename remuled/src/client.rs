@@ -1174,6 +1174,7 @@ pub async fn run(
         }
     }
     crate::http::set_interface(c.egress.interface.clone());
+    crate::http::set_proxy(c.egress.proxy.clone());
     crate::applog::set_verbose(c.verbose);
     crate::applog::set_enabled_categories(&c.debug_categories);
     // `CIP2Country`: read with `GeoIPEnabled` on, fetched when missing,

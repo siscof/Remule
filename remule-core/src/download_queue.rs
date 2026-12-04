@@ -242,6 +242,11 @@ pub struct QueueConfig {
     pub ip_filter: Option<Arc<AddressFilter>>,
     /// Banned peers: neither taken as sources nor let in.
     pub bans: Arc<crate::bans::BanList>,
+    /// How much space is free in the temp folder, checked before each
+    /// write (`CheckFreeDiskSpace`); none, no check.
+    pub free_space: Option<crate::part_file::FreeSpaceProbe>,
+    /// `MinFreeDiskSpace` in bytes with `CheckDiskspace` on, else 0.
+    pub min_free: u64,
     /// Our key, for secure identification.
     pub identity: Option<Arc<Identity>>,
     pub our_public_ip: Option<Ipv4Addr>,
@@ -277,6 +282,8 @@ impl QueueConfig {
             filter_lan: true,
             ip_filter: None,
             bans: Arc::default(),
+            free_space: None,
+            min_free: 0,
             identity: None,
             our_public_ip: None,
             reachable: false,
@@ -931,9 +938,17 @@ impl DownloadQueue {
         let preview_prio = c.preview_prio;
         let file_buffer = c.file_buffer;
         let trust = c.aich_trust_every_hash;
+        let space = c
+            .free_space
+            .clone()
+            .map(|probe| crate::part_file::SpaceCheck {
+                probe,
+                min_free: c.min_free,
+            });
         let Some(e) = self.files.get_mut(hash) else {
             return;
         };
+        e.file.set_space_check(space);
         // `GetPreviewPrio`, for an archive or a video only.
         let previewable = matches!(
             ed2k_types::tags::FileType::of_name(e.file.name()),
@@ -1176,6 +1191,13 @@ impl DownloadQueue {
         out: &mut Vec<Action>,
     ) {
         use crate::part_file::Status as S;
+        if self.config.min_free != min_free {
+            self.config.min_free = min_free;
+            let hashes: Vec<Md4Hash> = self.files.keys().copied().collect();
+            for h in hashes {
+                self.apply_file_settings(&h);
+            }
+        }
         let min = min_free.max(ed2k_types::ed2k::PARTSIZE);
         let mut hashes: Vec<(u64, Md4Hash)> =
             self.files.iter().map(|(h, e)| (e.order, *h)).collect();
@@ -1193,9 +1215,7 @@ impl DownloadQueue {
                 if settled(e) || e.file.is_paused() {
                     continue;
                 }
-                self.pause(&h, now, out);
-                self.files.get_mut(&h).unwrap().insufficient = true;
-                out.push(Action::Report(Report::OutOfDiskSpace { file: h }));
+                self.pause_for_space(h, now, out);
             }
             return;
         }
@@ -1217,6 +1237,16 @@ impl DownloadQueue {
                 out.push(Action::Report(Report::DiskSpaceAgain { file: h }));
             }
         }
+    }
+
+    /// `PauseFile(true)`: paused as insufficient, resumed once there is
+    /// room again.
+    fn pause_for_space(&mut self, h: Md4Hash, now: Instant, out: &mut Vec<Action>) {
+        self.pause(&h, now, out);
+        if let Some(e) = self.files.get_mut(&h) {
+            e.insufficient = true;
+        }
+        out.push(Action::Report(Report::OutOfDiskSpace { file: h }));
     }
 
     /// `StopFile`: paused, and every source dropped.
@@ -2773,6 +2803,14 @@ impl DownloadQueue {
                     self.close_file_conns(file, now, out);
                 }
                 FileEvent::HashSetNeeded => {}
+                // `PauseForSpace`, unless paused already.
+                FileEvent::OutOfSpace => {
+                    let running = self.files.get(&file).is_some_and(|e| !e.file.is_paused());
+                    if running {
+                        self.pause_for_space(file, now, out);
+                    }
+                    return;
+                }
             }
         }
     }

@@ -2476,3 +2476,59 @@ fn the_write_budget_bounds_what_waits_to_be_written() {
     w.tick_until(30, World::completed);
     assert_eq!(std::fs::read(dir.incoming().join("whole.bin")).unwrap(), *d);
 }
+
+/// `CheckFreeDiskSpace` before each write: with too little space where
+/// the download lies, what it buffered stays buffered and it is paused as
+/// insufficient (`PauseForSpace`), not failed; with room, it writes.
+#[test]
+fn a_write_without_room_pauses_the_download() {
+    use crate::part_file::{free_space_allows, FreeSpaceProbe};
+    use ed2k_types::ed2k::PARTSIZE;
+    // `FreeSpaceAllows`.
+    assert!(!free_space_allows(None, 1, 0), "unknown");
+    assert!(!free_space_allows(Some(PARTSIZE - 1), 1, 0), "below a part");
+    assert!(free_space_allows(Some(PARTSIZE), PARTSIZE, 0), "unchecked");
+    assert!(free_space_allows(
+        Some(3 * PARTSIZE),
+        PARTSIZE,
+        2 * PARTSIZE
+    ));
+    assert!(!free_space_allows(
+        Some(3 * PARTSIZE),
+        PARTSIZE + 1,
+        2 * PARTSIZE
+    ));
+
+    let free = Arc::new(Mutex::new(0u64));
+    let run = |name: &str| {
+        let dir = TempDir::new(name);
+        let d = Arc::new(data(SIZE, 21));
+        let h = Arc::new(hashes(&d));
+        let mut c = config(&dir);
+        let f = free.clone();
+        c.free_space = Some(FreeSpaceProbe(Arc::new(move |_| Some(*f.lock().unwrap()))));
+        let mut q = DownloadQueue::new(c);
+        let pf = PartFile::create(&dir.temp(), "test file.bin", h.ed2k, SIZE).unwrap();
+        assert!(q.add_file(pf));
+        let mut w = World::new(q);
+        let mut s = seeder_at(1, &d, &h, PartStatus::Parts(vec![false, true, false]));
+        s.requests_left = Some(Arc::new(Mutex::new(5)));
+        let ep = s.endpoint();
+        w.add_seeder(s);
+        w.add_source(h.ed2k, ep);
+        w.tick();
+        w.tick();
+        (dir, h.ed2k, w)
+    };
+    let (_d, file, w) = run("q-no-room");
+    assert!(w.q.buffered_bytes() > 0, "kept");
+    assert!(w.reports.contains(&Report::OutOfDiskSpace { file }));
+    let p = w.q.progress().into_iter().find(|f| f.hash == file).unwrap();
+    assert!(p.insufficient, "paused for space, not failed");
+
+    *free.lock().unwrap() = 100 * PARTSIZE;
+    let (_d, file, w) = run("q-room");
+    assert!(!w.reports.contains(&Report::OutOfDiskSpace { file }));
+    let p = w.q.progress().into_iter().find(|f| f.hash == file).unwrap();
+    assert!(!p.insufficient);
+}

@@ -139,6 +139,11 @@ jobs:
         run: bash scripts/interop/udp-reask-with-amule.sh
         env:
           DIRECTION: remule-asks
+      # MIGRATION_PLAN.md 12.5: "View Files" on a stock aMule, by folder,
+      # plain and obfuscated, and refused.
+      - name: remule browses aMule
+        if: matrix.source == 'remule' && matrix.part == 'transfers'
+        run: bash scripts/interop/remule-browses-amule.sh
       # MIGRATION_PLAN.md 4.M: UDP obfuscation against aMule, on Kad.
       - name: Kad with aMule, obfuscated
         if: matrix.source == 'remule' && matrix.part == 'transfers'

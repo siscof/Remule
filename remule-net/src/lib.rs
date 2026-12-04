@@ -15,6 +15,7 @@ pub mod conn;
 pub mod egress;
 pub mod limits;
 pub mod overhead;
+pub mod proxy;
 pub mod throttle;
 pub mod udp;
 

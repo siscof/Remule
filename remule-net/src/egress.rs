@@ -27,6 +27,9 @@ pub struct Egress {
     pub address: Option<Ipv4Addr>,
     /// `/eMule/NetworkInterface`: none for the system's choice.
     pub interface: Option<String>,
+    /// `/Proxy/ProxyEnableProxy` and the rest: outgoing TCP connections
+    /// go through this proxy ([`crate::proxy`]).
+    pub proxy: Option<crate::proxy::Proxy>,
 }
 
 /// A bind to the interface failed since the last that worked: warn once.
@@ -46,6 +49,7 @@ impl Egress {
                 Egress {
                     address: Some(ip),
                     interface: None,
+                    proxy: None,
                 },
                 None,
             ),
@@ -102,12 +106,37 @@ impl Egress {
         self.address.unwrap_or(Ipv4Addr::UNSPECIFIED)
     }
 
-    /// A TCP connection to `to`, leaving from our address.
+    /// Outgoing TCP through `proxy` from now on (`CProxySocket`).
+    pub fn with_proxy(mut self, proxy: Option<crate::proxy::Proxy>) -> Egress {
+        self.proxy = proxy;
+        self
+    }
+
+    /// A TCP connection to `to`, leaving from our address, through the
+    /// proxy when there is one.
     pub async fn connect(&self, to: SocketAddr) -> io::Result<TcpStream> {
-        let s = match to {
-            SocketAddr::V4(_) => TcpSocket::new_v4()?,
-            SocketAddr::V6(_) => return TcpStream::connect(to).await,
+        let SocketAddr::V4(to4) = to else {
+            return TcpStream::connect(to).await;
         };
+        let Some(proxy) = &self.proxy else {
+            return self.connect_direct(to).await;
+        };
+        let at = tokio::net::lookup_host((proxy.host.as_str(), proxy.port))
+            .await?
+            .find(SocketAddr::is_ipv4)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("proxy {} not found", proxy.host),
+                )
+            })?;
+        let mut s = self.connect_direct(at).await?;
+        proxy.connect(&mut s, to4).await?;
+        Ok(s)
+    }
+
+    async fn connect_direct(&self, to: SocketAddr) -> io::Result<TcpStream> {
+        let s = TcpSocket::new_v4()?;
         self.bind_device(&s);
         if let Some(ip) = self.address {
             s.bind(SocketAddr::V4(SocketAddrV4::new(ip, 0)))?;
@@ -335,11 +364,48 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
     }
 
+    /// Through a SOCKS5 proxy: the connection reaches the target by way of
+    /// the proxy, which is asked for exactly that address.
+    #[tokio::test]
+    async fn connections_go_through_the_proxy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let to = target.local_addr().unwrap();
+        let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut c, _) = proxy.accept().await.unwrap();
+            let mut b = [0u8; 3];
+            c.read_exact(&mut b).await.unwrap();
+            c.write_all(&[5, 0]).await.unwrap();
+            let mut req = [0u8; 10];
+            c.read_exact(&mut req).await.unwrap();
+            let port = u16::from_be_bytes([req[8], req[9]]);
+            let ip = Ipv4Addr::new(req[4], req[5], req[6], req[7]);
+            let mut up = TcpStream::connect((ip, port)).await.unwrap();
+            c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut c, &mut up).await;
+        });
+        let e = Egress::default().with_proxy(Some(crate::proxy::Proxy {
+            kind: crate::proxy::ProxyKind::Socks5,
+            host: "localhost".into(),
+            port: proxy_port,
+            auth: None,
+        }));
+        let mut c = e.connect(to).await.unwrap();
+        let (mut t, _) = target.accept().await.unwrap();
+        c.write_all(b"hello").await.unwrap();
+        let mut b = [0u8; 5];
+        t.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"hello");
+    }
+
     #[tokio::test]
     async fn sockets_bind_to_the_address_and_connections_leave_from_it() {
         let e = Egress {
             address: Some(Ipv4Addr::LOCALHOST),
             interface: None,
+            proxy: None,
         };
         let l = e.listen(0).await.unwrap();
         let at = l.local_addr().unwrap();

@@ -1842,6 +1842,7 @@ pub async fn listen(settings: &EcSettings) -> Option<TcpListener> {
     let egress = remule_net::Egress {
         address: (!a.ip().is_unspecified()).then_some(*a.ip()),
         interface: settings.interface.clone(),
+        proxy: None,
     };
     if let Some(name) = &egress.interface {
         if let Err(e) = egress.check_interface() {

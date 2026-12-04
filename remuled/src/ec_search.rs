@@ -117,6 +117,12 @@ pub struct SearchFile {
     /// A Kad result's AICH root candidate and the node that told it
     /// (`TAG_AICHHASH` on a Kad hit), for a download started from it.
     pub kad_aich: Option<(ed2k_types::AichHash, std::net::Ipv4Addr)>,
+    /// Others' Kad notes of it (`m_kadNotes`), and those shown
+    /// (`GetShownRatingAndComments`: `CommentFilter` applied).
+    pub kad_notes: Vec<ed2k_kad::search::NoteResult>,
+    pub notes_shown: Vec<remule_core::download_queue::FileRating>,
+    /// A Kad notes search for it is running.
+    pub kad_comment_searching: bool,
 }
 
 /// A hit's media metadata (`FT_MEDIA_LENGTH`, `_BITRATE`, `_CODEC`,
@@ -272,7 +278,23 @@ impl SearchFile {
             self.sources.kad.into(),
         ));
         add(Tag::int(EC_TAG_PARTFILE_STATUS, status.into()));
-        add(Tag::int(EC_TAG_PARTFILE_KAD_COMMENT_SEARCHING, 0));
+        add(Tag::int(
+            EC_TAG_PARTFILE_KAD_COMMENT_SEARCHING,
+            self.kad_comment_searching.into(),
+        ));
+        // Only with notes: an empty container reads as "no notes".
+        if !self.notes_shown.is_empty() {
+            let mut c = Tag::empty(EC_TAG_PARTFILE_COMMENTS);
+            for r in &self.notes_shown {
+                c.children.extend([
+                    Tag::string(EC_TAG_PARTFILE_COMMENTS, &r.user_name),
+                    Tag::string(EC_TAG_PARTFILE_COMMENTS, &r.file_name),
+                    Tag::int(EC_TAG_PARTFILE_COMMENTS, r.rating.into()),
+                    Tag::string(EC_TAG_PARTFILE_COMMENTS, &r.comment),
+                ]);
+            }
+            add(c);
+        }
         if detail != EC_DETAIL_UPDATE {
             add(Tag::string(EC_TAG_PARTFILE_NAME, &self.name));
             add(Tag::int(EC_TAG_PARTFILE_SIZE_FULL, self.size));
@@ -660,6 +682,9 @@ impl SearchList {
                 children: Vec::new(),
                 parent: None,
                 kad_aich: None,
+                kad_notes: Vec::new(),
+                notes_shown: Vec::new(),
+                kad_comment_searching: false,
             });
         }
     }
@@ -694,6 +719,9 @@ impl SearchList {
             children: Vec::new(),
             parent: None,
             kad_aich: k.aich.map(|h| (ed2k_types::AichHash(h), k.from)),
+            kad_notes: Vec::new(),
+            notes_shown: Vec::new(),
+            kad_comment_searching: false,
         });
     }
 
@@ -1105,6 +1133,8 @@ struct ByIdSearch {
 #[derive(Debug, Default)]
 pub struct Searches {
     pub legacy: SearchList,
+    /// `CommentFilter`, with `FilterComments` on.
+    comment_filter: Option<String>,
     /// Most recently used first.
     by_id: Vec<ByIdSearch>,
     next_id: u32,
@@ -1150,6 +1180,69 @@ impl Searches {
 
     fn all_mut(&mut self) -> impl Iterator<Item = &mut SearchList> {
         std::iter::once(&mut self.legacy).chain(self.by_id.iter_mut().map(|s| &mut s.list))
+    }
+
+    fn all(&self) -> impl Iterator<Item = &SearchList> {
+        std::iter::once(&self.legacy).chain(self.by_id.iter().map(|s| &s.list))
+    }
+
+    /// Every result with this hash, parents and children, in every search
+    /// (`GetAllSearchFilesByID`).
+    fn each_with(&mut self, hash: &Md4Hash, mut f: impl FnMut(&mut SearchFile)) {
+        for l in self.all_mut() {
+            for r in &mut l.results {
+                if r.hash == *hash {
+                    f(r);
+                }
+                for c in r.children.iter_mut().filter(|c| c.hash == *hash) {
+                    f(c);
+                }
+            }
+        }
+    }
+
+    /// `GetSearchFileByID`: a result's size, when some search has it.
+    pub fn size_of(&self, hash: &Md4Hash) -> Option<u64> {
+        self.all()
+            .flat_map(|l| l.results.iter())
+            .find(|r| r.hash == *hash)
+            .map(|r| r.size)
+    }
+
+    /// `SetKadCommentSearchRunning` on every result with this hash.
+    pub fn set_notes_searching(&mut self, hash: &Md4Hash, on: bool) {
+        self.each_with(hash, |r| r.kad_comment_searching = on);
+    }
+
+    /// `AddNote` on every result with this hash. Whether any took it.
+    pub fn add_kad_note(&mut self, hash: &Md4Hash, note: ed2k_kad::search::NoteResult) -> bool {
+        let filter = self.comment_filter.clone();
+        let mut any = false;
+        self.each_with(hash, |r| {
+            if remule_core::download_queue::add_note(&mut r.kad_notes, note.clone()) {
+                any = true;
+                r.notes_shown =
+                    remule_core::download_queue::notes_comments(&r.kad_notes, filter.as_deref())
+                        .collect();
+            }
+        });
+        any
+    }
+
+    /// `CommentFilter` from now on (none: `FilterComments` off).
+    pub fn set_comment_filter(&mut self, filter: Option<String>) {
+        self.comment_filter = filter.clone();
+        let reshow = |f: &mut SearchFile| {
+            f.notes_shown =
+                remule_core::download_queue::notes_comments(&f.kad_notes, filter.as_deref())
+                    .collect();
+        };
+        for l in self.all_mut() {
+            for r in &mut l.results {
+                reshow(r);
+                r.children.iter_mut().for_each(reshow);
+            }
+        }
     }
 
     /// The server's answer, for the search whose eD2k part waits for it.

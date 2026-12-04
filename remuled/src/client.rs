@@ -1457,6 +1457,7 @@ pub async fn run(
     shared_state.load_comments(&c.config);
     if let Some(e) = &c.ec {
         shared_state.set_comment_filter(e.prefs.tuning().comment_filter);
+        searches.set_comment_filter(e.prefs.tuning().comment_filter);
     }
     let mut friends = crate::friends::FriendList::load(&c.config);
     friend_set.set(friends.shared());
@@ -1498,8 +1499,10 @@ pub async fn run(
     let mut next_kad_ask: Option<Instant> = None;
     let mut kad_searches: HashMap<u32, Md4Hash> = HashMap::new();
     // Kad notes searches running, by search: the file, and whether it is
-    // a download (else a shared file).
-    let mut notes_searches: HashMap<u32, (Md4Hash, bool)> = HashMap::new();
+    // a download (`Some(true)`), a shared file (`Some(false)`) or only
+    // search results (`None`); search results with its hash get the notes
+    // in every case, as `ProcessResultNotes` gives them.
+    let mut notes_searches: HashMap<u32, (Md4Hash, Option<bool>)> = HashMap::new();
     let mut done = 0usize;
     let mut last_received = 0u64;
     let mut last_status = Instant::now();
@@ -1912,18 +1915,22 @@ pub async fn run(
                     }
                     Some(KadEvent::Found { search, found: Found::Keyword(k) }) => searches.kad_result(search, *k),
                     Some(KadEvent::Found { search, found: Found::Note(note) }) => {
-                        match notes_searches.get(&search) {
-                            Some(&(file, true)) => { let _ = cmd.send(Command::KadNote { file, note }); }
-                            Some(&(file, false)) => { shared_state.add_kad_note(file, note); }
-                            None => {}
+                        if let Some(&(file, known)) = notes_searches.get(&search) {
+                            searches.add_kad_note(&file, note.clone());
+                            match known {
+                                Some(true) => { let _ = cmd.send(Command::KadNote { file, note }); }
+                                Some(false) => { shared_state.add_kad_note(file, note); }
+                                None => {}
+                            }
                         }
                     }
                     Some(KadEvent::SearchDone { search, answers, .. }) if notes_searches.contains_key(&search) => {
-                        let (file, download) = notes_searches.remove(&search).unwrap_or_default();
-                        if download {
-                            let _ = cmd.send(Command::KadNotesSearching { file, on: false });
-                        } else {
-                            shared_state.set_notes_searching(file, false);
+                        let (file, known) = notes_searches.remove(&search).unwrap_or_default();
+                        searches.set_notes_searching(&file, false);
+                        match known {
+                            Some(true) => { let _ = cmd.send(Command::KadNotesSearching { file, on: false }); }
+                            Some(false) => shared_state.set_notes_searching(file, false),
+                            None => {}
                         }
                         info!("[{:>5}s] Kad: {answers} notes for {}", start.elapsed().as_secs(),
                             names.get(&file).cloned().unwrap_or_else(|| file.to_string()));
@@ -2368,6 +2375,7 @@ pub async fn run(
                     }
                     Some(Control::Tuning(t)) => {
                         shared_state.set_comment_filter(t.comment_filter.clone());
+                        searches.set_comment_filter(t.comment_filter.clone());
                         c.slot_allocation = t.slot_allocation_kbps;
                         c.queue_size = t.queue_size;
                         c.max_sources_per_file = t.max_sources_per_file;
@@ -2438,26 +2446,31 @@ pub async fn run(
                     // Kad is connected; not while its source search runs
                     // (searches go by the file's hash).
                     Some(Control::KadNotes(hash)) => {
-                        // A download first, then a shared file.
+                        // A download first, then a shared file, then a
+                        // search result.
                         let target = match wanted.iter().find(|(h, _)| *h == hash) {
-                            Some(&(_, size)) => Some((size, true, names.get(&hash).cloned())),
-                            None => shares.as_ref().and_then(|s| {
-                                s.lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .get(&hash)
-                                    .map(|(f, _)| (f.size, false, Some(f.name.clone())))
-                            }),
+                            Some(&(_, size)) => Some((size, Some(true), names.get(&hash).cloned())),
+                            None => shares
+                                .as_ref()
+                                .and_then(|s| {
+                                    s.lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .get(&hash)
+                                        .map(|(f, _)| (f.size, Some(false), Some(f.name.clone())))
+                                })
+                                .or_else(|| searches.size_of(&hash).map(|size| (size, None, None))),
                         };
                         let name = target.as_ref().and_then(|t| t.2.clone()).unwrap_or_else(|| hash.to_string());
                         match (&kad_node, target) {
-                            (Some(k), Some((size, download, _))) if kad_connected.is_some() => {
+                            (Some(k), Some((size, known, _))) if kad_connected.is_some() => {
                                 match k.handle.search_notes(hash, size).await {
                                     Ok(id) => {
-                                        notes_searches.insert(id, (hash, download));
-                                        if download {
-                                            let _ = cmd.send(Command::KadNotesSearching { file: hash, on: true });
-                                        } else {
-                                            shared_state.set_notes_searching(hash, true);
+                                        notes_searches.insert(id, (hash, known));
+                                        searches.set_notes_searching(&hash, true);
+                                        match known {
+                                            Some(true) => { let _ = cmd.send(Command::KadNotesSearching { file: hash, on: true }); }
+                                            Some(false) => shared_state.set_notes_searching(hash, true),
+                                            None => {}
                                         }
                                     }
                                     Err(_) => info!(

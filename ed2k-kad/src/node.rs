@@ -1740,8 +1740,11 @@ impl Kad {
                 let Some(s) = self.searches.get_mut(&id) else {
                     return;
                 };
+                let protocol10 = self.protocol10;
                 for r in results {
-                    if let Some(found) = s.process_result(r.answer, &r.tags, ip) {
+                    if let Some(found) =
+                        s.process_result(r.answer, &r.tags, ip, from.port(), protocol10)
+                    {
                         out.events.push(Event::Found { search: id, found });
                     }
                 }

@@ -69,6 +69,7 @@ fn keyword(hash: u8, name: &str, availability: u32) -> KeywordResult {
         availability,
         publish_info: 0,
         from: Ipv4Addr::LOCALHOST,
+        aich: None,
     }
 }
 
@@ -185,6 +186,19 @@ fn results_merge_as_add_to_list_merges_them() {
     list.kad_result(8, keyword(6, "x.avi", 1));
     assert_eq!(list.results().len(), 1);
     assert_eq!(list.results()[0].sources.kad, 9);
+    // A Kad hit's AICH candidate is kept with the node that told it, the
+    // first one told.
+    let mut with_aich = keyword(5, "film.avi", 1);
+    with_aich.aich = Some([3; 20]);
+    with_aich.from = Ipv4Addr::new(10, 1, 2, 3);
+    list.kad_result(7, with_aich);
+    let mut other = keyword(5, "film.avi", 1);
+    other.aich = Some([4; 20]);
+    list.kad_result(7, other);
+    assert_eq!(
+        list.results()[0].kad_aich,
+        Some((ed2k_types::AichHash([3; 20]), Ipv4Addr::new(10, 1, 2, 3)))
+    );
 }
 
 #[test]

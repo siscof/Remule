@@ -114,6 +114,9 @@ pub struct SearchFile {
     pub parent: Option<u32>,
     /// Its media metadata, as the hit told it (`FT_MEDIA_*`).
     pub media: Media,
+    /// A Kad result's AICH root candidate and the node that told it
+    /// (`TAG_AICHHASH` on a Kad hit), for a download started from it.
+    pub kad_aich: Option<(ed2k_types::AichHash, std::net::Ipv4Addr)>,
 }
 
 /// A hit's media metadata (`FT_MEDIA_LENGTH`, `_BITRATE`, `_CODEC`,
@@ -213,6 +216,9 @@ impl SearchFile {
             if !self.clients.contains(c) {
                 self.clients.push(*c);
             }
+        }
+        if self.kad_aich.is_none() {
+            self.kad_aich = o.kad_aich;
         }
     }
 
@@ -653,6 +659,7 @@ impl SearchList {
                 clients,
                 children: Vec::new(),
                 parent: None,
+                kad_aich: None,
             });
         }
     }
@@ -686,6 +693,7 @@ impl SearchList {
             clients: Vec::new(),
             children: Vec::new(),
             parent: None,
+            kad_aich: k.aich.map(|h| (ed2k_types::AichHash(h), k.from)),
         });
     }
 
@@ -879,6 +887,8 @@ pub struct ToDownload {
     pub name: String,
     pub size: u64,
     pub sources: Vec<SocketAddrV4>,
+    /// The Kad AICH root candidate, and the node that told it.
+    pub kad_aich: Option<(ed2k_types::AichHash, std::net::Ipv4Addr)>,
 }
 
 /// `EC_TAG_SEARCH_FILE_TYPE` to a server file type; "Any" or nothing is
@@ -1059,6 +1069,7 @@ fn downloads(req: &Packet, list: &Searches) -> (Packet, Vec<ToDownload>) {
                 name: f.name.clone(),
                 size: f.size,
                 sources: f.clients.clone(),
+                kad_aich: f.kad_aich,
             }),
             None => all_found = false,
         }

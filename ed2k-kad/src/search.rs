@@ -140,6 +140,11 @@ pub struct KeywordResult {
     pub publish_info: u32,
     /// The node that answered.
     pub from: Ipv4Addr,
+    /// `TAG_KADAICHHASHRESULT`, with `KadProtocol10` and from a node that
+    /// stores AICH hashes: the one root a third and at least two of the
+    /// publishers agree on (`SelectCandidate`), as the node tells it. A
+    /// candidate only: the node reports both counts.
+    pub aich: Option<crate::aich::AichHash>,
 }
 
 /// A source found by a source search (`ProcessResultFile`).
@@ -575,12 +580,28 @@ impl Search {
         out
     }
 
-    /// `ProcessResult`: one answer of a `KADEMLIA2_SEARCH_RES`.
-    pub fn process_result(&mut self, answer: UInt128, tags: &[Tag], from_ip: u32) -> Option<Found> {
+    /// `ProcessResult`: one answer of a `KADEMLIA2_SEARCH_RES`, from the
+    /// node at `from_ip`:`from_port`. With `protocol10`, a result's AICH
+    /// tag is taken from a node we asked whose version is 0x09 or later
+    /// (`ProcessResultKeyword`); from an older one, or one we cannot find,
+    /// it is filtered.
+    pub fn process_result(
+        &mut self,
+        answer: UInt128,
+        tags: &[Tag],
+        from_ip: u32,
+        from_port: u16,
+        protocol10: bool,
+    ) -> Option<Found> {
+        let aich_from = protocol10
+            && self.tried.values().any(|c| {
+                c.ip == from_ip
+                    && c.udp_port == from_port
+                    && c.version >= ed2k_types::kad::version::V9_50A
+            });
         let found = match self.kind {
-            SearchKind::Keyword { .. } => {
-                keyword_result(answer, tags, from_ip).map(|k| Found::Keyword(Box::new(k)))
-            }
+            SearchKind::Keyword { .. } => keyword_result(answer, tags, from_ip, aich_from)
+                .map(|k| Found::Keyword(Box::new(k))),
             SearchKind::Source { .. } => source_result(answer, tags).map(Found::Source),
             _ => None,
         };
@@ -595,8 +616,14 @@ fn str_of(t: &Tag) -> String {
     t.as_str().unwrap_or_default().to_owned()
 }
 
-/// `ProcessResultKeyword`: `None` without a name and a size.
-pub fn keyword_result(answer: UInt128, tags: &[Tag], from_ip: u32) -> Option<KeywordResult> {
+/// `ProcessResultKeyword`: `None` without a name and a size. `aich_from`:
+/// the answering node may send an AICH tag (see [`Search::process_result`]).
+pub fn keyword_result(
+    answer: UInt128,
+    tags: &[Tag],
+    from_ip: u32,
+    aich_from: bool,
+) -> Option<KeywordResult> {
     let mut r = KeywordResult {
         hash: Md4Hash(answer.to_be_bytes()),
         name: String::new(),
@@ -612,8 +639,10 @@ pub fn keyword_result(answer: UInt128, tags: &[Tag], from_ip: u32) -> Option<Key
         availability: 0,
         publish_info: 0,
         from: Ipv4Addr::from(from_ip),
+        aich: None,
     };
     let mut has_size = false;
+    let mut aich_hashes = Vec::new();
     for t in tags {
         let n = &t.name;
         let int = t.as_int().unwrap_or(0);
@@ -647,8 +676,15 @@ pub fn keyword_result(answer: UInt128, tags: &[Tag], from_ip: u32) -> Option<Key
             r.availability = if int > 65500 { 0 } else { int as u32 };
         } else if n.is(tag::PUBLISHINFO) {
             r.publish_info = int as u32;
+        } else if aich_from && n.is(tag::KADAICHHASHRESULT) {
+            // A corrupt one is ignored.
+            if let TagValue::Bsob(b) = &t.value {
+                aich_hashes = crate::aich::decode_result_tag(b).unwrap_or_default();
+            }
         }
     }
+    let publishers = (r.publish_info >> 16) & 0xFF;
+    r.aich = crate::aich::select_candidate(&aich_hashes, publishers).map(|h| h.hash);
     (!r.name.is_empty() && has_size).then_some(r)
 }
 

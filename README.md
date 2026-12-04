@@ -24,6 +24,10 @@ Logs into a server, as a LowID since nothing listens for its callback, and runs 
 
 Pings a server over UDP (its TCP port + 4) for its user and file counts.
 
+    cargo run --release -p remule-cli -- browse 192.0.2.7:4662 [--user HASH] [--links]
+
+Lists a peer's shared files, as aMule's "View Files" does: folder by folder when the peer shares by folder, all at once otherwise. With `--user`, the connection is obfuscated for that user hash. A peer that shows its files to nobody refuses; `remule download --show-shares` lets everybody browse what it shares.
+
 ## remule kad: Kademlia
 
     cargo run --release -p remule-cli -- kad --nodes nodes.dat [--search "ubuntu iso"]... [--source HASH:SIZE]... [--duration SECS] [-v]

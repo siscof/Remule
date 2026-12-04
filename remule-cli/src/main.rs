@@ -212,6 +212,10 @@ enum Command {
         /// Peers ban a client that asks within about 10 minutes.
         #[arg(long, default_value_t = 900)]
         reask: u64,
+        /// Let everybody browse our shared files ("View Files"); by
+        /// default nobody may.
+        #[arg(long)]
+        show_shares: bool,
     },
     /// Share directories as aMule does: hash new files into known.met and
     /// known2_64.met, and list the shared files.
@@ -228,6 +232,24 @@ enum Command {
         /// Share files whose names start with a dot.
         #[arg(long)]
         hidden: bool,
+        /// Print each file's ed2k link.
+        #[arg(long)]
+        links: bool,
+    },
+    /// List a peer's shared files ("View Files"), folder by folder when it
+    /// shares by folder.
+    Browse {
+        /// The peer, IP:PORT (its TCP port).
+        peer: std::net::SocketAddrV4,
+        /// Its user hash (32 hex digits): the connection is obfuscated for it.
+        #[arg(long)]
+        user: Option<ed2k_types::Md4Hash>,
+        /// The config directory: our user hash (made if missing).
+        #[arg(long, default_value = "remule-config")]
+        config: PathBuf,
+        /// Seconds to wait for the whole list.
+        #[arg(long, default_value_t = 60)]
+        wait: u64,
         /// Print each file's ed2k link.
         #[arg(long)]
         links: bool,
@@ -405,6 +427,7 @@ fn main() -> ExitCode {
             reachable,
             allow_lan,
             reask,
+            show_shares,
         } => run_async(download::run(download::DownloadArgs {
             links,
             temp,
@@ -428,6 +451,7 @@ fn main() -> ExitCode {
             reachable,
             allow_lan,
             reask,
+            show_shares,
         })),
         Command::Share {
             dirs,
@@ -453,6 +477,15 @@ fn main() -> ExitCode {
             wait,
             obfuscated,
         } => run_async(server::ping(server, Duration::from_secs(wait), obfuscated)),
+        Command::Browse {
+            peer,
+            user,
+            config,
+            wait,
+            links,
+        } => run_async(async move {
+            remule_cli::browse::run(peer, user, &config, Duration::from_secs(wait), links).await
+        }),
         Command::Inspect {
             dir,
             verbose,

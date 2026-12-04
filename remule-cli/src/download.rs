@@ -55,6 +55,8 @@ pub struct DownloadArgs {
     pub allow_lan: bool,
     /// Seconds before asking a source again.
     pub reask: u64,
+    /// Let everybody see our shared files (`SeeShare` everybody), else nobody.
+    pub show_shares: bool,
 }
 
 /// Our user hash, kept in the temp directory so peers recognise us.
@@ -186,7 +188,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         kad_protocol10: true,
         src_seeds: false,
         endgame: true,
-        see_shares: 2,
+        see_shares: if a.show_shares { 0 } else { 2 },
         chat: Default::default(),
         verbose: false,
         verbose_logfile: false,

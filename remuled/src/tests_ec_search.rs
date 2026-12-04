@@ -1381,3 +1381,61 @@ fn a_stopped_search_gives_up_its_kad_lookup() {
     local(&mut list, Instant::now());
     assert_eq!(list.stop(), None);
 }
+
+/// Kad notes of a search result (`GetAllSearchFilesByID`, `AddNote`,
+/// `CEC_SearchFile_Tag`): every result with the hash, children too, takes
+/// them; the comments container is sent only with notes, the running flag
+/// always; `CommentFilter` applies.
+#[test]
+fn search_results_take_their_kad_notes() {
+    use crate::ec_search::Searches;
+    use ed2k_kad::search::NoteResult;
+    let mut s = Searches::default();
+    local(&mut s.legacy, Instant::now());
+    s.server_results(vec![
+        result(1, "film.mkv", 1000, 3, 1),
+        result(1, "film other name.mkv", 1000, 1, 0),
+        result(2, "else.iso", 50, 1, 0),
+    ]);
+    let h = Md4Hash([1; 16]);
+    assert_eq!(s.size_of(&h), Some(1000));
+    assert_eq!(s.size_of(&Md4Hash([9; 16])), None);
+    let tag_of = |s: &Searches, i: usize| s.legacy.results()[i].tag(EC_DETAIL_UPDATE, 0);
+    assert_eq!(
+        tag_of(&s, 0).child_int(EC_TAG_PARTFILE_KAD_COMMENT_SEARCHING),
+        0
+    );
+    assert!(tag_of(&s, 0).child(EC_TAG_PARTFILE_COMMENTS).is_none());
+
+    s.set_notes_searching(&h, true);
+    let note = |id: u128, comment: &str| NoteResult {
+        source: ed2k_types::UInt128::new(id),
+        ip: Ipv4Addr::new(10, 0, 0, id as u8),
+        name: "film.mkv".into(),
+        rating: 4,
+        comment: comment.into(),
+    };
+    assert!(s.add_kad_note(&h, note(1, "sharp picture")));
+    assert!(s.add_kad_note(&h, note(2, "spam link")));
+    assert!(!s.add_kad_note(&h, note(1, "twice")));
+    assert!(!s.add_kad_note(&Md4Hash([9; 16]), note(3, "nobody")));
+    let parent = s.legacy.results().iter().position(|r| r.hash == h).unwrap();
+    let t = tag_of(&s, parent);
+    assert_eq!(t.child_int(EC_TAG_PARTFILE_KAD_COMMENT_SEARCHING), 1);
+    assert_eq!(t.child(EC_TAG_PARTFILE_COMMENTS).unwrap().children.len(), 8);
+    let r = &s.legacy.results()[parent];
+    assert!(
+        r.children
+            .iter()
+            .all(|c| c.kad_notes.len() == 2 && c.kad_comment_searching),
+        "children too"
+    );
+    let other = s.legacy.results().iter().position(|r| r.hash != h).unwrap();
+    assert!(tag_of(&s, other).child(EC_TAG_PARTFILE_COMMENTS).is_none());
+
+    s.set_comment_filter(Some("spam".into()));
+    s.set_notes_searching(&h, false);
+    let t = tag_of(&s, parent);
+    assert_eq!(t.child(EC_TAG_PARTFILE_COMMENTS).unwrap().children.len(), 4);
+    assert_eq!(t.child_int(EC_TAG_PARTFILE_KAD_COMMENT_SEARCHING), 0);
+}

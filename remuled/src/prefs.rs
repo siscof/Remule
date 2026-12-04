@@ -1670,6 +1670,9 @@ impl PrefStore {
             preview_prio: self.int(EC_TAG_FILES_PREVIEW_PRIO) != 0,
             file_buffer: self.int(EC_TAG_CORETW_FILEBUFFER),
             ich: self.int(EC_TAG_FILES_ICH_ENABLED) != 0,
+            // `IsCommentFiltered`: with the switch on.
+            comment_filter: (self.int(EC_TAG_MSGFILTER_FILTER_COMMENTS) != 0)
+                .then(|| self.text(EC_TAG_MSGFILTER_COMMENT_KEYWORDS)),
             // `SetWriteBufferLimitMiB`: 1 to 1024 MiB.
             write_buffer_limit: self
                 .int(EC_TAG_CORETW_WRITE_BUFFER_LIMIT_MIB)

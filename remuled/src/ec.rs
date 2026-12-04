@@ -307,6 +307,8 @@ pub struct Download {
     pub last_seen_complete: u32,
     pub lost_to_corruption: u64,
     pub saved_by_ich: u32,
+    /// The sources' ratings and comments, filtered (`GetShownRatingAndComments`).
+    pub comments: Vec<remule_core::download_queue::FileRating>,
     /// Bytes compressed blocks saved (`GetGainDueToCompression`).
     pub gained_by_compression: u64,
     /// When data last came in (`GetLastChangeDatetime`), the seconds spent
@@ -699,6 +701,7 @@ impl DownloadIds {
                     last_seen_complete: f.last_seen_complete,
                     lost_to_corruption: f.lost_to_corruption,
                     saved_by_ich: f.saved_by_ich,
+                    comments: f.comments.clone(),
                     gained_by_compression: f.gained_by_compression,
                     last_received: f.last_changed,
                     dl_active_time: f.dl_active_time,
@@ -1224,6 +1227,24 @@ pub fn partfile_tag(d: &Download, detail: u8) -> Tag {
         ..Default::default()
     };
     let mut t = crate::ec_shared::shared_tag(EC_TAG_PARTFILE, &base, detail);
+    // The comments, four children each, read by position: user, file
+    // name, rating, comment.
+    if let Some(c) = t
+        .children
+        .iter_mut()
+        .find(|c| c.name == EC_TAG_PARTFILE_COMMENTS)
+    {
+        for r in &d.comments {
+            c.children
+                .push(Tag::string(EC_TAG_PARTFILE_COMMENTS, &r.user_name));
+            c.children
+                .push(Tag::string(EC_TAG_PARTFILE_COMMENTS, &r.file_name));
+            c.children
+                .push(Tag::int(EC_TAG_PARTFILE_COMMENTS, r.rating.into()));
+            c.children
+                .push(Tag::string(EC_TAG_PARTFILE_COMMENTS, &r.comment));
+        }
+    }
     let mut add = |c: Tag| t.children.push(c);
     // CEC_PartFile_Tag.
     add(int(EC_TAG_PARTFILE_STATUS, d.status.into()));

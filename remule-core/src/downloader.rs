@@ -220,6 +220,8 @@ pub struct Tuning {
     pub write_buffer_limit: u64,
     /// `ICH`
     pub ich: bool,
+    /// `FilterComments` with `CommentFilter`.
+    pub comment_filter: Option<String>,
     /// `AICHTrust`: the AICH root reported most is trusted.
     pub aich_trust_every_hash: bool,
     /// `UseSrcSeeds`: rare downloads' sources saved at shutdown.
@@ -254,6 +256,7 @@ impl Default for Tuning {
             file_buffer: 16 * 15000,
             write_buffer_limit: crate::download_queue::DEFAULT_WRITE_BUFFER_LIMIT,
             ich: true,
+            comment_filter: None,
             aich_trust_every_hash: false,
             src_seeds: false,
             endgame: true,

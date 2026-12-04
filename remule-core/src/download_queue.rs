@@ -171,6 +171,38 @@ impl Endpoint {
     }
 }
 
+/// A source's rating and comment of a download (`SFileRating`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileRating {
+    pub user_name: String,
+    pub file_name: String,
+    /// 0 (none) to 5.
+    pub rating: u8,
+    pub comment: String,
+}
+
+/// `OP_FILEDESC` (`ProcessMuleCommentPacket`): a rating (one above 5 taken
+/// as none) and a comment with a 32-bit length, read safely, cut to
+/// `MAXFILECOMMENTLEN` characters.
+pub fn parse_file_desc(p: &Packet, unicode: bool) -> Option<(u8, String)> {
+    use ed2k_types::ed2k::client_tcp::Extended;
+    if p.protocol != ed2k_types::Protocol::Emule as u8 || p.opcode != Extended::FileDesc as u8 {
+        return None;
+    }
+    let mut r = ed2k_codec::Reader::new(&p.payload);
+    let rating = r.u8().ok()?;
+    let comment = r
+        .string(unicode, ed2k_codec::LenField::U32, true)
+        .unwrap_or_default();
+    Some((
+        if rating > 5 { 0 } else { rating },
+        comment
+            .chars()
+            .take(ed2k_types::ed2k::MAXFILECOMMENTLEN)
+            .collect(),
+    ))
+}
+
 /// `WriteBufferLimits::defaultMiB`: 128 MiB.
 pub const DEFAULT_WRITE_BUFFER_LIMIT: u64 = 128 << 20;
 
@@ -218,6 +250,9 @@ pub struct QueueConfig {
     pub write_buffer_limit: u64,
     /// `ICH`: a corrupt part hashed again after each write to it.
     pub ich: bool,
+    /// `FilterComments` with `CommentFilter`: sources' comments holding
+    /// any of these comma-separated keywords are not shown; none, all are.
+    pub comment_filter: Option<String>,
     /// `AICHTrust`: the AICH root reported most is trusted, however few
     /// peers report it.
     pub aich_trust_every_hash: bool,
@@ -275,6 +310,7 @@ impl QueueConfig {
             file_buffer: crate::part_file::DEFAULT_BUFFER_LIMIT,
             write_buffer_limit: DEFAULT_WRITE_BUFFER_LIMIT,
             ich: true,
+            comment_filter: None,
             aich_trust_every_hash: false,
             src_seeds: false,
             endgame: true,
@@ -508,6 +544,10 @@ struct Source {
     /// What it calls the file (`GetClientFilename`, from its file name
     /// answer).
     file_name: Option<String>,
+    /// Its rating of the file and its comment (`OP_FILEDESC`,
+    /// `ProcessMuleCommentPacket`).
+    rating: u8,
+    comment: String,
     /// Its hello, kept after the connection closes.
     hello: Option<Box<Hello>>,
     /// Its place in its upload queue, as it last told it
@@ -595,6 +635,9 @@ pub struct FileProgress {
     pub lost_to_corruption: u64,
     /// Parts ICH recovered (`m_iTotalPacketsSavedDueToICH`).
     pub saved_by_ich: u32,
+    /// The sources' ratings and comments, those `CommentFilter` catches
+    /// left out (`GetShownRatingAndComments`).
+    pub comments: Vec<FileRating>,
     /// Bytes compressed blocks saved (`GetGainDueToCompression`).
     pub gained_by_compression: u64,
     /// When data last came in, unix time (`GetLastChangeDatetime`), and
@@ -841,6 +884,7 @@ impl DownloadQueue {
         self.config.file_buffer = t.file_buffer;
         self.config.write_buffer_limit = t.write_buffer_limit;
         self.config.ich = t.ich;
+        self.config.comment_filter = t.comment_filter.clone();
         self.config.aich_trust_every_hash = t.aich_trust_every_hash;
         let files: Vec<Md4Hash> = self.files.keys().copied().collect();
         for h in files {
@@ -1521,6 +1565,26 @@ impl DownloadQueue {
                     last_seen_complete: e.file.info().last_seen_complete,
                     lost_to_corruption: e.file.lost_to_corruption(),
                     saved_by_ich: e.file.saved_by_ich(),
+                    comments: self
+                        .sources
+                        .values()
+                        .filter(|s| s.file == hash && (s.rating > 0 || !s.comment.is_empty()))
+                        .filter(|s| {
+                            !self.config.comment_filter.as_deref().is_some_and(|words| {
+                                crate::chat::contains_any_keyword(&s.comment, words)
+                            })
+                        })
+                        .map(|s| FileRating {
+                            user_name: s
+                                .hello
+                                .as_ref()
+                                .and_then(|h| h.name.clone())
+                                .unwrap_or_default(),
+                            file_name: s.file_name.clone().unwrap_or_default(),
+                            rating: s.rating,
+                            comment: s.comment.clone(),
+                        })
+                        .collect(),
                     gained_by_compression: e.file.gained_by_compression(),
                     last_changed: e.file.last_changed(),
                     dl_active_time: e.file.dl_active_time(),
@@ -1737,6 +1801,8 @@ impl DownloadQueue {
                 callback_unanswered: false,
                 callback_other_layout: false,
                 file_name: None,
+                rating: 0,
+                comment: String::new(),
                 udp_pending: false,
                 remote_queue_full: false,
                 hello: None,
@@ -2632,8 +2698,22 @@ impl DownloadQueue {
                 Event::HashSetReceived
                 | Event::BlockFailed(_)
                 | Event::DownloadStopped
-                | Event::SourcesRejected(_)
-                | Event::Unhandled(_) => {}
+                | Event::SourcesRejected(_) => {}
+                // `OP_FILEDESC`: its rating and comment of the file.
+                Event::Unhandled(p) => {
+                    // Taken once its hello is (`CheckHandshakeFinished`).
+                    if let (PeerPacket::Other(pk), true) = (*p, s.hello.is_some()) {
+                        let unicode = s
+                            .hello
+                            .as_ref()
+                            .and_then(|h| h.misc1)
+                            .is_some_and(|m| m.unicode);
+                        if let Some((rating, comment)) = parse_file_desc(&pk, unicode) {
+                            s.rating = rating;
+                            s.comment = comment;
+                        }
+                    }
+                }
             }
         }
         // SetClientFilename.

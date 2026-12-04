@@ -175,6 +175,40 @@ async fn control_packets_go_before_file_data() {
     assert!(pos(3) < pos(0) && pos(3) < pos(1), "{order:?}");
 }
 
+/// Two slots streaming file data as fast as a 2 KiB/s bucket lets them do
+/// not starve another peer's handshake: its control packets take the next
+/// grants. With file data asking at control priority too, a handshake
+/// waited seconds here on a busy runtime, and in the interop test aMule hung
+/// up after 40 s without its answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_slots_do_not_starve_a_handshake() {
+    let l = Arc::new(RateLimiter::upload(2 * 1024));
+    let chunk = send_size(l.rate());
+    let mut slots = Vec::new();
+    for _ in 0..2 {
+        let l = l.clone();
+        slots.push(tokio::spawn(async move {
+            loop {
+                l.acquire(chunk, Priority::Standard).await;
+            }
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let t = std::time::Instant::now();
+    // Hello answer, OS info, our ident state and key, the file answer.
+    for size in [92, 17, 5, 77, 56] {
+        l.acquire(size, Priority::Control).await;
+    }
+    let waited = t.elapsed();
+    for s in slots {
+        s.abort();
+    }
+    assert!(
+        waited < Duration::from_secs(1),
+        "the handshake waited {waited:?}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_cancelled_control_wait_does_not_block_file_data() {
     let l = RateLimiter::upload(1024);

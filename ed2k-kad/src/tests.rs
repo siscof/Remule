@@ -516,6 +516,7 @@ fn results() {
             s(tag::FILETYPE, "Video"),
         ],
         ip(1, 2, 3, 4),
+        false,
     )
     .unwrap();
     assert_eq!(
@@ -534,13 +535,13 @@ fn results() {
         TagValue::Bsob((5u64 << 32).to_le_bytes().to_vec()),
     );
     assert_eq!(
-        keyword_result(h, &[s(tag::FILENAME, "y"), big], 0)
+        keyword_result(h, &[s(tag::FILENAME, "y"), big], 0, false)
             .unwrap()
             .size,
         5 << 32
     );
     // No name or no size: nothing.
-    assert!(keyword_result(h, &[i(tag::FILESIZE, 1)], 0).is_none());
+    assert!(keyword_result(h, &[i(tag::FILESIZE, 1)], 0, false).is_none());
     let src = source_result(
         h,
         &[
@@ -2010,4 +2011,56 @@ fn a_stopped_search_ends_at_once() {
     assert!(!events
         .iter()
         .any(|(i, e)| *i == 0 && matches!(e, Event::SearchDone { search, .. } if *search == sid)));
+}
+
+/// `ProcessResultKeyword` with `KadProtocol10`: a result's AICH root is
+/// taken from a node that may send it, when one hash alone is reported
+/// by at least two publishers and a third of them (`SelectCandidate`);
+/// otherwise, or from a node that may not, none.
+#[test]
+fn a_keyword_results_aich_root_is_a_checked_candidate() {
+    let s = |n: &[u8], v: &str| Tag::new(TagName::Str(n.to_vec()), TagValue::String(v.into()));
+    let i = |n: &[u8], v: u64| Tag::new(TagName::Str(n.to_vec()), TagValue::int(v));
+    let h = UInt128::from_be_bytes([0xAB; 16]);
+    let result_tag = |hashes: &[(u8, u8)]| {
+        let mut b = vec![hashes.len() as u8];
+        for &(pop, fill) in hashes {
+            b.push(pop);
+            b.extend_from_slice(&[fill; 20]);
+        }
+        Tag::new(
+            TagName::Str(tag::KADAICHHASHRESULT.to_vec()),
+            TagValue::Bsob(b),
+        )
+    };
+    let run = |publishers: u64, hashes: &[(u8, u8)], from_ok: bool| {
+        keyword_result(
+            h,
+            &[
+                s(tag::FILENAME, "x.avi"),
+                i(tag::FILESIZE, 700),
+                i(tag::PUBLISHINFO, publishers << 16),
+                result_tag(hashes),
+            ],
+            0,
+            from_ok,
+        )
+        .unwrap()
+        .aich
+    };
+    assert_eq!(run(4, &[(2, 9)], true), Some([9; 20]));
+    assert_eq!(
+        run(4, &[(2, 9)], false),
+        None,
+        "a node that may not send it"
+    );
+    assert_eq!(
+        run(7, &[(2, 9)], true),
+        Some([9; 20]),
+        "7 / 2 is 3, as aMule divides"
+    );
+    assert_eq!(run(8, &[(2, 9)], true), None, "less than a third");
+    assert_eq!(run(1, &[(1, 9)], true), None, "one publisher");
+    assert_eq!(run(4, &[(2, 9), (2, 8)], true), None, "competing hashes");
+    assert_eq!(run(0, &[(2, 9)], true), None, "no publisher count");
 }

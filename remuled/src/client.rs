@@ -816,6 +816,7 @@ fn add_link(
             hash: l.hash,
             size: l.size,
             aich: l.aich,
+            kad_aich: None,
             sources,
             origin: Origin::Manual,
             sources_if_downloading: true,
@@ -830,6 +831,9 @@ struct NewDownload<'a> {
     hash: Md4Hash,
     size: u64,
     aich: Option<ed2k_types::AichHash>,
+    /// A Kad search result's AICH root candidate, and the node that told
+    /// it: one vote for that root, not a verified one.
+    kad_aich: Option<(ed2k_types::AichHash, std::net::Ipv4Addr)>,
     sources: Vec<Endpoint>,
     origin: Origin,
     /// Hand the sources on when the file is already being downloaded
@@ -926,6 +930,9 @@ fn new_download(
     };
     if let Some(root) = d.aich {
         f.set_aich_root(root);
+    } else if let Some((root, node)) = d.kad_aich {
+        // `UntrustedHashReceived` from a Kad result, keyed by the node.
+        f.aich_hash_received(root, ed2k_hash::aich::signing_key_v4(node), true);
     }
     new_download_settings(&mut f, c.new_files_paused, c.new_auto_down);
     if c.alloc_full {
@@ -2055,7 +2062,7 @@ pub async fn run(
                         let started = !todo.is_empty();
                         for d in todo {
                             let add = new_download(&c, &wanted, shares.as_ref(), NewDownload {
-                                name: &d.name, hash: d.hash, size: d.size, aich: None,
+                                name: &d.name, hash: d.hash, size: d.size, aich: None, kad_aich: d.kad_aich,
                                 sources: d.sources.into_iter().map(Endpoint::new).collect(),
                                 origin: Origin::Server, sources_if_downloading: false,
                             });

@@ -14,6 +14,49 @@ pub fn set_interface(name: Option<String>) {
     *INTERFACE.write().unwrap_or_else(|e| e.into_inner()) = name;
 }
 
+/// The proxy HTTP goes through (`ApplyProxyToSession`): an HTTP one only;
+/// with SOCKS, HTTP is made direct, as aMule's web session takes HTTP
+/// proxies alone.
+static PROXY: std::sync::RwLock<Option<remule_net::proxy::Proxy>> = std::sync::RwLock::new(None);
+
+/// The proxy from now on.
+pub fn set_proxy(proxy: Option<remule_net::proxy::Proxy>) {
+    if let Some(p) = &proxy {
+        if p.kind != remule_net::proxy::ProxyKind::Http {
+            tracing::debug!("SOCKS proxies are not supported for HTTP; HTTP will be made direct");
+        }
+    }
+    *PROXY.write().unwrap_or_else(|e| e.into_inner()) = proxy;
+}
+
+/// The proxy URL reqwest takes for an HTTP proxy, its user and password
+/// sent as Basic authentication.
+fn http_proxy() -> Option<reqwest::Proxy> {
+    #[cfg(test)]
+    let test = TEST_PROXY.with(|t| t.borrow().clone());
+    #[cfg(not(test))]
+    let test: Option<remule_net::proxy::Proxy> = None;
+    let p = match test {
+        Some(p) => p,
+        None => PROXY.read().unwrap_or_else(|e| e.into_inner()).clone()?,
+    };
+    if p.kind != remule_net::proxy::ProxyKind::Http {
+        return None;
+    }
+    let proxy = reqwest::Proxy::all(format!("http://{}:{}", p.host, p.port)).ok()?;
+    Some(match &p.auth {
+        Some((user, pass)) if !user.is_empty() => proxy.basic_auth(user, pass),
+        _ => proxy,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// This thread's proxy, in place of the daemon's (tests run side by side).
+    pub static TEST_PROXY: std::cell::RefCell<Option<remule_net::proxy::Proxy>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// `MAX_HTTP_DOWNLOAD_SIZE`.
 pub const MAX_DOWNLOAD: u64 = 256 * 1024 * 1024;
 /// The whole request, connect to last byte.
@@ -49,6 +92,9 @@ pub async fn fetch_if_newer(
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = name;
+    }
+    if let Some(p) = http_proxy() {
+        builder = builder.proxy(p);
     }
     let client = builder.build().map_err(|e| e.to_string())?;
     let mut req = client.get(url);

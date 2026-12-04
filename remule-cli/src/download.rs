@@ -178,6 +178,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         upload: sharing,
         share: a.share.clone(),
         share_hidden: false,
+        auto_rescan: false,
         follow_symlinks: true,
         ipfilter_auto_update: None,
         share_exclude: Default::default(),

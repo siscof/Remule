@@ -546,6 +546,7 @@ async fn changed_settings_reach_the_client() {
             assert!(!sw.share_hidden, "off by default");
             assert!(!sw.kad_strict_aich, "off by default");
             assert!(sw.kad_protocol10, "on by default");
+            assert!(sw.auto_rescan, "on by default");
             assert!(sw.smart_id_check, "on by default");
             assert!(!sw.safe_connect, "off by default: two attempts at a time");
             assert_eq!(

@@ -1258,6 +1258,8 @@ pub struct Switches {
     pub dead_server_retries: Option<u32>,
     /// `/eMule/ShareHiddenFiles`
     pub share_hidden: bool,
+    /// `/eMule/AutoRescanSharedDirs`
+    pub auto_rescan: bool,
     /// `/eMule/KadStrictAichPublishers`
     pub kad_strict_aich: bool,
     /// `/eMule/KadProtocol10`
@@ -1620,6 +1622,7 @@ impl PrefStore {
                     .min(u32::MAX.into()) as u32
             }),
             share_hidden: self.int(EC_TAG_DIRECTORIES_SHARE_HIDDEN) != 0,
+            auto_rescan: self.int(EC_TAG_DIRECTORIES_AUTO_RESCAN) != 0,
             kad_strict_aich: self.int(EC_TAG_KADEMLIA_STRICT_AICH_PUBLISHERS) != 0,
             kad_protocol10: self.int(EC_TAG_KADEMLIA_PROTOCOL10) != 0,
             smart_id_check: self.int(EC_TAG_SERVERS_SMART_ID_CHECK) != 0,

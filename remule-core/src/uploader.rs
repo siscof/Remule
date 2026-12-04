@@ -1035,33 +1035,30 @@ impl Uploader {
     }
 
     fn drop_peer(&mut self, conn: ConnId, close: bool) -> Vec<Action> {
+        let mut out = Vec::new();
         if let Some(p) = self.peers.remove(&conn) {
             // It may have another connection (it called while we dialled).
             if !self.peers.values().any(|o| o.user_hash == p.user_hash) {
                 self.queue.set_connected(&p.user_hash, false);
             }
+            // A browse of ours still waiting fails with its connection: gone,
+            // never made, refused, or closed for silence (`browse::Fail`).
+            if let Some(b) = p.browse {
+                out.push(Action::Report(Report::BrowseFailed {
+                    id: b.id,
+                    why: "the connection ended before its list came".into(),
+                }));
+            }
         }
         if close {
-            vec![Action::Close { conn }]
-        } else {
-            Vec::new()
+            out.push(Action::Close { conn });
         }
+        out
     }
 
     /// The connection went (or never came): a browse still waiting fails.
     pub fn closed(&mut self, conn: ConnId) -> Vec<Action> {
-        let browse = self
-            .peers
-            .get(&conn)
-            .and_then(|p| p.browse.as_ref().map(|b| b.id));
-        let mut out = self.drop_peer(conn, false);
-        if let Some(id) = browse {
-            out.push(Action::Report(Report::BrowseFailed {
-                id,
-                why: "the connection was lost".into(),
-            }));
-        }
-        out
+        self.drop_peer(conn, false)
     }
 
     /// `RequestSharedFileList`: connect to the peer at `addr` (obfuscated

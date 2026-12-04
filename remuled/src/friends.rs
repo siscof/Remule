@@ -295,14 +295,88 @@ impl FriendList {
             self.save();
             return Packet::new(EC_OP_NOOP);
         }
-        if let Some(shared) = req.tag(EC_TAG_FRIEND_SHARED) {
-            // Browsing needs the friend's client, which is not kept yet.
-            let mut p = failed("Client not found.");
-            if let Some(r) = shared.child(EC_TAG_SEARCH_REF) {
-                p = p.with(Tag::int(EC_TAG_SEARCH_REF, r.as_int()));
-            }
-            return p;
+        if req.tag(EC_TAG_FRIEND_SHARED).is_some() {
+            // Answered by [`FriendList::browse`], which needs the searches.
+            return oops();
         }
         oops()
+    }
+
+    /// `EC_TAG_FRIEND_SHARED` ("View Files"): browse a friend
+    /// (`EC_TAG_FRIEND`) or a client (`EC_TAG_CLIENT`). A peer already
+    /// being browsed has that browse joined; otherwise a browse search is
+    /// registered and the browse to start returned (its ID, where, and the
+    /// peer's hash). A multi-search client is told the browse's ID
+    /// (`BuildBrowseReply`), any other gets `EC_OP_NOOP`; a failure echoes
+    /// `EC_TAG_SEARCH_REF`.
+    pub fn browse(
+        &self,
+        shared: &Tag,
+        multi: bool,
+        clients: &[crate::ec::Client],
+        searches: &mut crate::ec_search::Searches,
+    ) -> (
+        Packet,
+        Option<(u32, std::net::SocketAddrV4, Option<Md4Hash>)>,
+    ) {
+        let reftag = shared.child(EC_TAG_SEARCH_REF).map(Tag::as_int);
+        let fail = |m: &str| {
+            let mut p = failed(m);
+            if let Some(r) = reftag {
+                p = p.with(Tag::int(EC_TAG_SEARCH_REF, r));
+            }
+            (p, None)
+        };
+        let reply = |id: u32| {
+            if !multi {
+                return Packet::new(EC_OP_NOOP);
+            }
+            let mut p = Packet::new(EC_OP_STRINGS).with(Tag::int(EC_TAG_SEARCH_ID, id.into()));
+            if let Some(r) = reftag {
+                p = p.with(Tag::int(EC_TAG_SEARCH_REF, r));
+            }
+            p
+        };
+        let (name, peer, addr, user) = if let Some(f) = shared.child(EC_TAG_FRIEND) {
+            let Some((ecid, f)) = self
+                .friends
+                .iter()
+                .find(|(id, _)| u64::from(*id) == f.as_int())
+            else {
+                return fail("Friend not found.");
+            };
+            let Some(ip) = f.ip.filter(|ip| !ip.is_unspecified() && f.port != 0) else {
+                return fail("No address known for that friend yet.");
+            };
+            let user = (f.user_hash != Md4Hash([0; 16])).then_some(f.user_hash);
+            (
+                f.name.clone(),
+                *ecid,
+                std::net::SocketAddrV4::new(ip, f.port),
+                user,
+            )
+        } else if let Some(c) = shared.child(EC_TAG_CLIENT) {
+            let Some(c) = clients.iter().find(|x| u64::from(x.ecid) == c.as_int()) else {
+                return fail("Client not found.");
+            };
+            let ip = Ipv4Addr::from(c.ip);
+            if ip.is_unspecified() || c.port == 0 {
+                return fail("Client not found.");
+            }
+            (
+                c.name.clone(),
+                c.ecid,
+                std::net::SocketAddrV4::new(ip, c.port),
+                Some(c.user_hash),
+            )
+        } else {
+            return fail("EC_TAG_FRIEND_SHARED requires EC_TAG_FRIEND or EC_TAG_CLIENT.");
+        };
+        if let Some(running) = searches.browse_running(addr) {
+            return (reply(running), None);
+        }
+        let id = searches.start_browse(&name, peer, addr);
+        info!("Browsing the shared files of {name} ({addr})");
+        (reply(id), Some((id, addr, user)))
     }
 }

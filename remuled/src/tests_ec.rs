@@ -390,7 +390,7 @@ async fn ask(req: Packet, s: &Status, shutting_down: bool) -> (Packet, bool, Vec
                     let _ = reply.send(Vec::new());
                     seen.push("client history".to_string());
                 }
-                Control::Friend { req, reply } => {
+                Control::Friend { req, reply, .. } => {
                     let _ = reply.send(Packet::new(EC_OP_NOOP));
                     seen.push(format!("friend {:#x}", req.opcode));
                 }

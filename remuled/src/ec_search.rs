@@ -1120,11 +1120,53 @@ pub const MAX_EC_SEARCHES: usize = 20;
 #[derive(Debug)]
 struct ByIdSearch {
     id: u32,
-    /// The query, as `GetSearchStringById` tells it.
+    /// The query, as `GetSearchStringById` tells it (a browse: the peer's
+    /// name).
     name: String,
     type_text: String,
     params: SearchParams,
     list: SearchList,
+    /// A "View Files" browse of one peer (`RegisterBrowseSearch`), not a
+    /// query.
+    browse: Option<Browse>,
+}
+
+/// `SearchType::BrowseSearch`, as `EC_TAG_SEARCH_LIFECYCLE_KIND` gives it.
+pub const KIND_BROWSE: u64 = 4;
+
+/// `EBrowseStatus`, as `EC_TAG_SEARCH_BROWSE_STATUS` gives it.
+pub mod browse_status {
+    pub const IN_PROGRESS: u8 = 1;
+    pub const FINISHED: u8 = 2;
+    pub const FAILED: u8 = 3;
+}
+
+/// A browse: whom, and how it stands.
+#[derive(Debug, Clone, Copy)]
+struct Browse {
+    /// The friend's or client's ECID (`m_browsePeers`).
+    peer: u32,
+    addr: SocketAddrV4,
+    status: u8,
+}
+
+impl ByIdSearch {
+    /// Its kind, state, percent and bar (`EC_TAG_SEARCH_STATUS`): a
+    /// browse runs until its list came or it failed.
+    fn standing(&self, now: Instant) -> (u64, u64, u8, u32) {
+        match self.browse {
+            Some(b) if b.status == browse_status::IN_PROGRESS => {
+                (KIND_BROWSE, Lifecycle::Running as u64, 0, 0)
+            }
+            Some(_) => (KIND_BROWSE, Lifecycle::Finished as u64, 100, 0xffff),
+            None => (
+                self.list.kind() as u64,
+                self.list.lifecycle() as u64,
+                self.list.percent(now),
+                self.list.bar_status(now),
+            ),
+        }
+    }
 }
 
 /// The searches: the legacy one (`0xffffffff`) and those by ID, as one
@@ -1166,6 +1208,7 @@ impl Searches {
                 type_text: String::new(),
                 params: SearchParams::default(),
                 list,
+                browse: None,
             },
         );
     }
@@ -1198,6 +1241,69 @@ impl Searches {
                     f(c);
                 }
             }
+        }
+    }
+
+    /// `RegisterBrowseSearch`: a new browse of the peer `peer` (a friend's
+    /// or client's ECID) at `addr`, named by its nick; its ID.
+    pub fn start_browse(&mut self, name: &str, peer: u32, addr: SocketAddrV4) -> u32 {
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = self.next_id;
+        self.by_id.insert(
+            0,
+            ByIdSearch {
+                id,
+                name: name.to_owned(),
+                type_text: String::new(),
+                params: SearchParams::default(),
+                list: SearchList::default(),
+                browse: Some(Browse {
+                    peer,
+                    addr,
+                    status: browse_status::IN_PROGRESS,
+                }),
+            },
+        );
+        self.by_id.truncate(MAX_EC_SEARCHES);
+        id
+    }
+
+    /// `browseInFlightId`: the browse of the peer at `addr` still running.
+    pub fn browse_running(&self, addr: SocketAddrV4) -> Option<u32> {
+        self.by_id
+            .iter()
+            .find(|s| {
+                s.browse
+                    .is_some_and(|b| b.addr == addr && b.status == browse_status::IN_PROGRESS)
+            })
+            .map(|s| s.id)
+    }
+
+    /// `ProcessSharedFileList`: the peer's list, filed under its browse;
+    /// each file may be downloaded from it.
+    pub fn browse_results(&mut self, id: u32, mut files: Vec<SearchResult>, from: SocketAddrV4) {
+        let Some(s) = self.by_id.iter_mut().find(|s| s.id == id) else {
+            return;
+        };
+        let Some(b) = s.browse.as_mut() else { return };
+        b.status = browse_status::FINISHED;
+        for f in &mut files {
+            // `SetClientID` / `SetClientPort`: the browsed peer itself.
+            f.client_id = u32::from_le_bytes(from.ip().octets());
+            f.client_port = from.port();
+        }
+        s.list.add_server_results(files);
+    }
+
+    /// A browse that got no list.
+    pub fn browse_failed(&mut self, id: u32) {
+        if let Some(b) = self
+            .by_id
+            .iter_mut()
+            .find(|s| s.id == id)
+            .and_then(|s| s.browse.as_mut())
+        {
+            b.status = browse_status::FAILED;
         }
     }
 
@@ -1326,6 +1432,21 @@ impl Searches {
     /// `AppendSearchProgress`: one search's progress tags, after `out`'s.
     fn progress_tags(s: &ByIdSearch, out: &mut Vec<Tag>, now: Instant) {
         let l = &s.list;
+        // `AppendSearchProgress` for a browse: the bar first, then its
+        // status, and the lifecycle tags mapped from it.
+        if let Some(b) = s.browse {
+            let (_, state, percent, bar) = s.standing(now);
+            out.extend([
+                Tag::int(EC_TAG_SEARCH_STATUS, bar.into()),
+                Tag::int(EC_TAG_SEARCH_BROWSE_STATUS, b.status.into()),
+                Tag::int(EC_TAG_SEARCH_ID, s.id.into()),
+                Tag::string(EC_TAG_SEARCH_NAME, &s.name),
+                Tag::int(EC_TAG_SEARCH_RESULT_COUNT, l.results().len() as u64),
+                Tag::int(EC_TAG_SEARCH_LIFECYCLE_STATE, state),
+                Tag::int(EC_TAG_SEARCH_LIFECYCLE_PERCENT, percent.into()),
+            ]);
+            return;
+        }
         out.extend([
             Tag::int(EC_TAG_SEARCH_STATUS, l.bar_status(now).into()),
             Tag::int(EC_TAG_SEARCH_ID, s.id.into()),
@@ -1386,6 +1507,7 @@ impl Searches {
                 type_text: t.child_str(EC_TAG_SEARCH_FILE_TYPE),
                 params,
                 list,
+                browse: None,
             },
         );
         self.by_id.truncate(MAX_EC_SEARCHES);
@@ -1413,8 +1535,9 @@ impl Searches {
         let mut p = Packet::new(EC_OP_SEARCH_LIST);
         for s in self.by_ids() {
             let l = &s.list;
+            let (kind, state, percent, bar) = s.standing(now);
             let mut t = Tag::int(EC_TAG_SEARCH_ID, s.id.into())
-                .with(Tag::int(EC_TAG_SEARCH_STATUS, l.bar_status(now).into()))
+                .with(Tag::int(EC_TAG_SEARCH_STATUS, bar.into()))
                 .with(Tag::int(EC_TAG_SEARCH_ED2K_ACTIVE, l.ed2k_running().into()))
                 .with(Tag::int(EC_TAG_SEARCH_KAD_ACTIVE, l.kad_running().into()))
                 .with(Tag::string(EC_TAG_SEARCH_NAME, &s.name));
@@ -1440,20 +1563,19 @@ impl Searches {
                     t = t.with(Tag::string(name, v));
                 }
             }
+            // A browse names its peer: without it a GUI cannot make a
+            // browse tab of it.
+            if let Some(b) = s.browse {
+                t = t.with(Tag::int(EC_TAG_CLIENT, b.peer.into()));
+            }
             t = t
-                .with(Tag::int(EC_TAG_SEARCH_LIFECYCLE_KIND, l.kind() as u64))
-                .with(Tag::int(
-                    EC_TAG_SEARCH_LIFECYCLE_STATE,
-                    l.lifecycle() as u64,
-                ))
+                .with(Tag::int(EC_TAG_SEARCH_LIFECYCLE_KIND, kind))
+                .with(Tag::int(EC_TAG_SEARCH_LIFECYCLE_STATE, state))
                 .with(Tag::int(
                     EC_TAG_SEARCH_RESULT_COUNT,
                     l.results().len() as u64,
                 ))
-                .with(Tag::int(
-                    EC_TAG_SEARCH_LIFECYCLE_PERCENT,
-                    l.percent(now).into(),
-                ));
+                .with(Tag::int(EC_TAG_SEARCH_LIFECYCLE_PERCENT, percent.into()));
             p = p.with(t);
         }
         p

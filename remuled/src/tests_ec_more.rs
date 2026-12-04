@@ -146,16 +146,148 @@ fn friends_are_added_given_the_slot_removed_and_saved() {
         &[],
     );
     assert_eq!(r.opcode, EC_OP_FAILED);
-    let r = l.answer(
-        &Packet::new(EC_OP_FRIEND).with(
-            Tag::empty(EC_TAG_FRIEND_SHARED)
-                .with(Tag::int(EC_TAG_FRIEND, v[1].ecid.into()))
-                .with(Tag::int(EC_TAG_SEARCH_REF, 77)),
-        ),
-        &[],
-    );
-    assert_eq!(r.message().unwrap(), "Client not found.");
+    // "View Files": a friend with an address is browsed, under a browse
+    // search whose ID a multi-search client is told with its reference;
+    // asked again while it runs, the same browse.
+    let mut searches = crate::ec_search::Searches::default();
+    let shared = |friend: u64| {
+        Tag::empty(EC_TAG_FRIEND_SHARED)
+            .with(Tag::int(EC_TAG_FRIEND, friend))
+            .with(Tag::int(EC_TAG_SEARCH_REF, 77))
+    };
+    let two = u64::from(v[1].ecid);
+    let (r, start) = l.browse(&shared(two), true, &[], &mut searches);
+    assert_eq!(r.opcode, EC_OP_STRINGS);
     assert_eq!(r.tag(EC_TAG_SEARCH_REF).unwrap().as_int(), 77);
+    let id = r.tag(EC_TAG_SEARCH_ID).unwrap().as_int() as u32;
+    let (bid, addr, _) = start.expect("a browse to start");
+    assert_eq!(bid, id);
+    assert_eq!(
+        addr,
+        std::net::SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 4672)
+    );
+    let (r, start) = l.browse(&shared(two), true, &[], &mut searches);
+    assert_eq!(
+        r.tag(EC_TAG_SEARCH_ID).unwrap().as_int() as u32,
+        id,
+        "joined"
+    );
+    assert!(start.is_none());
+    // A legacy client: no ID told.
+    searches.browse_failed(id);
+    let (r, start) = l.browse(&shared(two), false, &[], &mut searches);
+    assert_eq!(r.opcode, EC_OP_NOOP);
+    assert!(start.is_some());
+    // Unknown friend, or client: refused with the reference.
+    let (r, start) = l.browse(&shared(999_999), true, &[], &mut searches);
+    assert_eq!(r.message().unwrap(), "Friend not found.");
+    assert_eq!(r.tag(EC_TAG_SEARCH_REF).unwrap().as_int(), 77);
+    assert!(start.is_none());
+    let by_client = Tag::empty(EC_TAG_FRIEND_SHARED).with(Tag::int(EC_TAG_CLIENT, 5));
+    let (r, _) = l.browse(&by_client, true, &[], &mut searches);
+    assert_eq!(r.message().unwrap(), "Client not found.");
+    let client = crate::ec::Client {
+        ecid: 5,
+        name: "peer".into(),
+        user_hash: Md4Hash([5; 16]),
+        ip: [10, 0, 0, 5],
+        port: 4662,
+        ..Default::default()
+    };
+    let (r, start) = l.browse(&by_client, true, &[client], &mut searches);
+    assert_eq!(r.opcode, EC_OP_STRINGS);
+    assert_eq!(start.unwrap().2, Some(Md4Hash([5; 16])));
+}
+
+/// A multi-search request answered with no network.
+async fn ask(s: &mut crate::ec_search::Searches, p: Packet) -> Packet {
+    let ctx = crate::ec_search::Ctx {
+        multi: true,
+        union: false,
+        current: 0,
+    };
+    let net = crate::ec_search::Net {
+        server: None,
+        kad: None,
+    };
+    let status = |_: &Md4Hash| 0u8;
+    crate::ec_search::serve(&p, s, ctx, net, &status).await.0
+}
+
+/// A browse search (`RegisterBrowseSearch`, `AppendSearchProgress`): in the
+/// search list with its peer and kind 4; running until its list comes,
+/// then finished with the files, each downloadable from the peer; a
+/// failed one finishes with none.
+#[test]
+fn a_browse_is_a_search_of_its_own() {
+    use crate::ec_search::{browse_status, Searches, KIND_BROWSE};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut s = Searches::default();
+        let at = std::net::SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 5), 4662);
+        let id = s.start_browse("peer", 5, at);
+        assert_eq!(s.browse_running(at), Some(id));
+        let list = ask(&mut s, Packet::new(EC_OP_SEARCH_LIST)).await;
+        let e = &list.tags[0];
+        assert_eq!(e.child_int(EC_TAG_CLIENT), 5);
+        assert_eq!(e.child_int(EC_TAG_SEARCH_LIFECYCLE_KIND), KIND_BROWSE);
+        assert_eq!(e.child_int(EC_TAG_SEARCH_LIFECYCLE_STATE), 1);
+        let p = ask(
+            &mut s,
+            Packet::new(EC_OP_SEARCH_PROGRESS).with(Tag::int(EC_TAG_SEARCH_ID, id.into())),
+        )
+        .await;
+        assert_eq!(p.tags[0].name, EC_TAG_SEARCH_STATUS, "the bar first");
+        assert_eq!(
+            p.tag(EC_TAG_SEARCH_BROWSE_STATUS).unwrap().as_int(),
+            u64::from(browse_status::IN_PROGRESS)
+        );
+        let file = ed2k_server::SearchResult {
+            hash: Md4Hash([9; 16]),
+            client_id: 0,
+            client_port: 0,
+            name: "shared.iso".into(),
+            size: 1234,
+            sources: 1,
+            complete_sources: 1,
+            file_type: None,
+            rating: 0,
+            tags: Vec::new(),
+        };
+        s.browse_results(id, vec![file], at);
+        assert_eq!(s.browse_running(at), None);
+        let p = ask(
+            &mut s,
+            Packet::new(EC_OP_SEARCH_PROGRESS).with(Tag::int(EC_TAG_SEARCH_ID, id.into())),
+        )
+        .await;
+        assert_eq!(
+            p.tag(EC_TAG_SEARCH_BROWSE_STATUS).unwrap().as_int(),
+            u64::from(browse_status::FINISHED)
+        );
+        assert_eq!(p.tag(EC_TAG_SEARCH_RESULT_COUNT).unwrap().as_int(), 1);
+        assert_eq!(p.tag(EC_TAG_SEARCH_LIFECYCLE_STATE).unwrap().as_int(), 2);
+        assert_eq!(s.size_of(&Md4Hash([9; 16])), Some(1234));
+
+        let id2 = s.start_browse(
+            "other",
+            6,
+            std::net::SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 6), 1),
+        );
+        s.browse_failed(id2);
+        let p = ask(
+            &mut s,
+            Packet::new(EC_OP_SEARCH_PROGRESS).with(Tag::int(EC_TAG_SEARCH_ID, id2.into())),
+        )
+        .await;
+        assert_eq!(
+            p.tag(EC_TAG_SEARCH_BROWSE_STATUS).unwrap().as_int(),
+            u64::from(browse_status::FAILED)
+        );
+    });
 }
 
 fn store(dir: &Path) -> PrefStore {

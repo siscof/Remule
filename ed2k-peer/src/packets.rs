@@ -682,6 +682,40 @@ pub fn ask_shared_files() -> Packet {
     edonkey(Standard::AskSharedFiles, Vec::new())
 }
 
+/// `OP_ASKSHAREDDIRS`: the peer's shared folders, please (one that tells
+/// an eMule version takes it, `m_fSharedDirectories`).
+pub fn ask_shared_dirs() -> Packet {
+    edonkey(Standard::AskSharedDirs, Vec::new())
+}
+
+/// `OP_ASKSHAREDFILESDIR`: the files of one of the peer's folders.
+pub fn ask_shared_files_dir(dir: &str, unicode: bool) -> Packet {
+    let mut w = Writer::new();
+    w.string(dir, str_enc(unicode), LenField::U16);
+    edonkey(Standard::AskSharedFilesDir, w.into_bytes())
+}
+
+/// `OP_ASKSHAREDDIRSANS`: the folder names (bytes after them, as eMule
+/// mods append, ignored).
+pub fn parse_ask_shared_dirs_answer(payload: &[u8], unicode: bool) -> Option<Vec<String>> {
+    let mut r = Reader::new(payload);
+    let n = r.u32().ok()?;
+    let mut dirs = Vec::new();
+    for _ in 0..n {
+        dirs.push(r.string(unicode, LenField::U16, false).ok()?);
+    }
+    Some(dirs)
+}
+
+/// `OP_ASKSHAREDFILESDIRANS`: the folder, and where its file list starts
+/// in `payload` (as an `OP_ASKSHAREDFILESANSWER` gives it).
+pub fn parse_ask_shared_files_dir_answer(payload: &[u8], unicode: bool) -> Option<(String, usize)> {
+    let mut r = Reader::new(payload);
+    let dir = r.string(unicode, LenField::U16, false).ok()?;
+    let rest = r.rest().len();
+    Some((dir, payload.len() - rest))
+}
+
 /// `OP_ASKSHAREDDENIEDANS`: our shares are not to be seen.
 pub fn ask_shared_denied() -> Packet {
     edonkey(Standard::AskSharedDeniedAns, Vec::new())

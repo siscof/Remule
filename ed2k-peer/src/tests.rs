@@ -764,3 +764,37 @@ fn fw_check_udp_request() {
     assert_eq!(parse_fw_check_udp_req(&p), Some((4672, 4673, 0x0102_0304)));
     assert_eq!(parse_fw_check_udp_req(&crate::packets::buddy_ping()), None);
 }
+
+/// Browsing by folder: the folder list and a folder's files read back as
+/// our answers write them, in UTF-8 and Latin-1.
+#[test]
+fn shared_folders_and_their_files_read_back() {
+    use crate::packets::{
+        ask_shared_dirs_answer, ask_shared_files_dir, ask_shared_files_dir_answer,
+        parse_ask_shared_dirs_answer, parse_ask_shared_files_dir,
+        parse_ask_shared_files_dir_answer, BrowsedFile, INCOMPLETE_SHARED_FILES,
+    };
+    for unicode in [true, false] {
+        let dirs = ["Films".to_owned(), "Música".to_owned()];
+        let p = ask_shared_dirs_answer(&dirs, unicode);
+        let back = parse_ask_shared_dirs_answer(&p.payload, unicode).unwrap();
+        assert_eq!(back, ["Films", "Música", INCOMPLETE_SHARED_FILES]);
+        let ask = ask_shared_files_dir("Música", unicode);
+        assert_eq!(
+            parse_ask_shared_files_dir(&ask.payload, unicode).as_deref(),
+            Some("Música")
+        );
+        let files = [BrowsedFile {
+            hash: Md4Hash([3; 16]),
+            name: "song.mp3".into(),
+            size: 4321,
+            file_type: None,
+        }];
+        let a = ask_shared_files_dir_answer("Música", &files, None, true, unicode, true);
+        let (dir, at) = parse_ask_shared_files_dir_answer(&a.payload, unicode).unwrap();
+        assert_eq!(dir, "Música");
+        // The list follows: its count, then the file (its hash first).
+        assert_eq!(&a.payload[at..at + 4], &1u32.to_le_bytes());
+        assert_eq!(&a.payload[at + 4..at + 20], &[3; 16]);
+    }
+}

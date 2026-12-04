@@ -123,6 +123,8 @@ pub struct SearchFile {
     pub notes_shown: Vec<remule_core::download_queue::FileRating>,
     /// A Kad notes search for it is running.
     pub kad_comment_searching: bool,
+    /// The folder a browsed peer listed it in (`GetDirectory`), else empty.
+    pub directory: String,
 }
 
 /// A hit's media metadata (`FT_MEDIA_LENGTH`, `_BITRATE`, `_CODEC`,
@@ -301,6 +303,10 @@ impl SearchFile {
             add(Tag::hash(EC_TAG_PARTFILE_HASH, self.hash.0));
             if let Some(p) = self.parent {
                 add(Tag::int(EC_TAG_SEARCH_PARENT, p.into()));
+            }
+            // A browsed peer's folder, only when it listed one.
+            if !self.directory.is_empty() {
+                add(Tag::string(EC_TAG_SEARCHFILE_DIRECTORY, &self.directory));
             }
             if self.rating != 0 {
                 add(Tag::int(EC_TAG_KNOWNFILE_RATING, self.rating.into()));
@@ -654,7 +660,12 @@ impl SearchList {
     }
 
     fn add_server_results(&mut self, results: Vec<SearchResult>) {
-        for r in results {
+        self.add_listed(results.into_iter().map(|r| (String::new(), r)).collect());
+    }
+
+    /// Results, each with the folder a browsed peer listed it in.
+    fn add_listed(&mut self, results: Vec<(String, SearchResult)>) {
+        for (directory, r) in results {
             let ecid = self.ecid();
             let ip = Ipv4Addr::from(r.client_id.to_le_bytes());
             let clients = if r.client_port != 0 && !ed2k_server::packets::is_low_id(r.client_id) {
@@ -685,6 +696,7 @@ impl SearchList {
                 kad_notes: Vec::new(),
                 notes_shown: Vec::new(),
                 kad_comment_searching: false,
+                directory,
             });
         }
     }
@@ -722,6 +734,7 @@ impl SearchList {
             kad_notes: Vec::new(),
             notes_shown: Vec::new(),
             kad_comment_searching: false,
+            directory: String::new(),
         });
     }
 
@@ -1281,18 +1294,23 @@ impl Searches {
 
     /// `ProcessSharedFileList`: the peer's list, filed under its browse;
     /// each file may be downloaded from it.
-    pub fn browse_results(&mut self, id: u32, mut files: Vec<SearchResult>, from: SocketAddrV4) {
+    pub fn browse_results(
+        &mut self,
+        id: u32,
+        mut files: Vec<(String, SearchResult)>,
+        from: SocketAddrV4,
+    ) {
         let Some(s) = self.by_id.iter_mut().find(|s| s.id == id) else {
             return;
         };
         let Some(b) = s.browse.as_mut() else { return };
         b.status = browse_status::FINISHED;
-        for f in &mut files {
+        for (_, f) in &mut files {
             // `SetClientID` / `SetClientPort`: the browsed peer itself.
             f.client_id = u32::from_le_bytes(from.ip().octets());
             f.client_port = from.port();
         }
-        s.list.add_server_results(files);
+        s.list.add_listed(files);
     }
 
     /// A browse that got no list.

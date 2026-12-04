@@ -399,9 +399,10 @@ pub struct UdpOut {
     pub obfuscate_for: Option<Md4Hash>,
 }
 
-/// A browsed peer's files, as a search answer gives them.
+/// A browsed peer's files, as a search answer gives them, each with the
+/// folder it listed it in (empty when it listed them all at once).
 #[derive(Debug, Clone, PartialEq)]
-pub struct BrowsedFiles(pub Vec<ed2k_server::SearchResult>);
+pub struct BrowsedFiles(pub Vec<(String, ed2k_server::SearchResult)>);
 
 // Compared only in tests; its tags hold no floats in practice.
 impl Eq for BrowsedFiles {}

@@ -46,6 +46,10 @@ pub const PUBLISH_INTERVAL: u64 = 2;
 pub const KEYWORD_REPUBLISH: u64 = 24 * 3600;
 /// `KADEMLIAREPUBLISHTIMES`: a source after 5 hours.
 pub const SOURCE_REPUBLISH: u64 = 5 * 3600;
+/// `KADEMLIAREPUBLISHTIMEN`: notes after 24 hours.
+pub const NOTES_REPUBLISH: u64 = 24 * 3600;
+/// `KADEMLIATOTALSTORENOTES`: notes publishes running at once.
+pub const MAX_NOTES_STORES: usize = 1;
 /// `KADEMLIATOTALSTOREKEY`, `KADEMLIATOTALSTORESRC`: publishes running at once.
 pub const MAX_KEYWORD_STORES: usize = 2;
 pub const MAX_SOURCE_STORES: usize = 3;
@@ -98,6 +102,12 @@ pub enum KadPublish {
         size: u64,
         tags: Vec<Tag>,
     },
+    /// Publish our comment and rating of the file.
+    Notes {
+        hash: Md4Hash,
+        size: u64,
+        tags: Vec<Tag>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +127,8 @@ pub struct Publisher {
     next_keyword_time: u64,
     source_cursor: Option<Md4Hash>,
     next_source_time: u64,
+    notes_cursor: Option<Md4Hash>,
+    next_notes_time: u64,
 }
 
 /// `GetRealPrio`: upload priorities in their real order, lowest first.
@@ -234,6 +246,43 @@ impl Publisher {
         .map(|(w, _)| w.clone());
         self.keyword_cursor = next.clone();
         next
+    }
+
+    /// The notes part of `CSharedFileList::Publish`: at most every two
+    /// seconds, the next shared file in turn, when we commented or rated
+    /// it and its notes are due (`PublishNotes`, every 24 hours, kept in
+    /// `known.met`). `comment` gives a file's comment and rating; `running`
+    /// is the notes publishes still going. Call it only with a route back
+    /// to us, as [`Publisher::kad_publish`] needs.
+    pub fn kad_publish_notes(
+        &mut self,
+        shared: &mut SharedFiles,
+        running: usize,
+        comment: impl Fn(&Md4Hash) -> Option<(String, u8)>,
+        now: u64,
+    ) -> Option<KadPublish> {
+        if running >= MAX_NOTES_STORES || now < self.next_notes_time {
+            return None;
+        }
+        self.next_notes_time = now + PUBLISH_INTERVAL;
+        let hashes: Vec<Md4Hash> = shared.files().iter().map(|(f, _)| f.hash).collect();
+        let start = self
+            .notes_cursor
+            .and_then(|c| hashes.iter().position(|h| *h == c))
+            .map_or(0, |i| i + 1);
+        let hash = *hashes.get(start % hashes.len().max(1))?;
+        self.notes_cursor = Some(hash);
+        let f = shared.get_mut(&hash)?;
+        if u64::from(f.kad_last_publish_notes) > now {
+            return None;
+        }
+        let (text, rating) = comment(&hash).filter(|(c, r)| !c.is_empty() || *r != 0)?;
+        f.kad_last_publish_notes = (now + NOTES_REPUBLISH) as u32;
+        Some(KadPublish::Notes {
+            hash,
+            size: f.size,
+            tags: ed2k_kad::node::notes_publish_tags(&f.name, rating, &text),
+        })
     }
 
     /// `CSharedFileList::Publish`: the Kad publishes to start now.

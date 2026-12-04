@@ -660,7 +660,15 @@ impl SharedState {
                         .get(&hash)
                         .is_some()
                 }) {
-                    self.set_comment(config, hash, comment, rating);
+                    // `SetLastPublishTimeKadNotes(0)`: published anew.
+                    if self.set_comment(config, hash, comment, rating) {
+                        if let Some(s) = shares {
+                            let mut s = s.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(f) = s.get_mut(&hash) {
+                                f.kad_last_publish_notes = 0;
+                            }
+                        }
+                    }
                 }
                 let _ = reply.send(());
             }
@@ -714,14 +722,15 @@ impl SharedState {
 
     /// `SetFileCommentRating`: kept, and written to `amule.conf`; neither
     /// a comment nor a rating removes the file's entries.
-    fn set_comment(&mut self, config: &Path, hash: Md4Hash, comment: String, rating: u8) {
+    /// Whether it changed.
+    fn set_comment(&mut self, config: &Path, hash: Md4Hash, comment: String, rating: u8) -> bool {
         if self
             .comments
             .get(&hash)
             .map_or(("", 0), |(c, r)| (c.as_str(), *r))
             == (comment.as_str(), rating)
         {
-            return;
+            return false;
         }
         let group = format!("/{hash}/");
         let r = crate::config::update_conf(config, |conf| {
@@ -741,6 +750,12 @@ impl SharedState {
         } else {
             self.comments.insert(hash, (comment, rating));
         }
+        true
+    }
+
+    /// The user's comment and rating of a file, when there is either.
+    pub fn comment(&self, hash: &Md4Hash) -> Option<(String, u8)> {
+        self.comments.get(hash).cloned()
     }
 
     /// `DeleteFileFromDisk`: only the file the client saw (its hash, ECID,

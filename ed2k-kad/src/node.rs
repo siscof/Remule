@@ -1099,6 +1099,16 @@ impl Kad {
                 &to,
                 now,
             ),
+            Action::PublishNotes { to, tags } => self.send_to_contact(
+                &KadPacket::PublishNotesReq {
+                    file: search_target,
+                    // Notes go by our Kad ID.
+                    source: self.cfg.kad_id,
+                    tags: tags.into_iter().map(SizedTag::new).collect(),
+                },
+                &to,
+                now,
+            ),
         }
     }
 
@@ -1211,6 +1221,20 @@ impl Kad {
             .ok_or(SearchError::AlreadySearching)
     }
 
+    /// `STORENOTES`: publish our comment and rating of a file, with these
+    /// tags ([`notes_publish_tags`]).
+    pub fn store_notes(
+        &mut self,
+        hash: Md4Hash,
+        size: u64,
+        tags: Vec<Tag>,
+        now: u64,
+    ) -> Result<(u32, Vec<Datagram>), SearchError> {
+        let target = UInt128::from_be_bytes(hash.0);
+        self.start(SearchKind::StoreNotes { tags, size }, target, now)
+            .ok_or(SearchError::AlreadySearching)
+    }
+
     /// Publish searches running now, keyword and source
     /// (`GetTotalStoreKey`, `GetTotalStoreSrc`).
     pub fn store_counts(&self) -> (usize, usize) {
@@ -1223,6 +1247,14 @@ impl Kad {
             }
         }
         k
+    }
+
+    /// Notes publishes running now (`GetTotalStoreNotes`).
+    pub fn store_notes_count(&self) -> usize {
+        self.searches
+            .values()
+            .filter(|s| matches!(s.kind, SearchKind::StoreNotes { .. }))
+            .count()
     }
 
     // ------------------------------------------------------------ timers
@@ -2016,6 +2048,26 @@ pub fn keyword_tags_for(tags: Vec<Tag>, protocol10: bool, version: u8) -> Vec<Ta
     tags.into_iter()
         .filter(|t| aich || !t.name.is(tag::KADAICHHASHPUB))
         .collect()
+}
+
+/// `CSearch::StorePacket` for `STORENOTES`: the file's name, our rating
+/// (when one is set) and comment (when there is one).
+pub fn notes_publish_tags(name: &str, rating: u8, comment: &str) -> Vec<Tag> {
+    use ed2k_types::tags::kad as t;
+    let mut tags = vec![Tag::new(
+        TagName::Str(t::FILENAME.to_vec()),
+        TagValue::String(name.into()),
+    )];
+    if rating != 0 {
+        tags.push(int_tag(t::FILERATING, u64::from(rating)));
+    }
+    if !comment.is_empty() {
+        tags.push(Tag::new(
+            TagName::Str(t::DESCRIPTION.to_vec()),
+            TagValue::String(comment.into()),
+        ));
+    }
+    tags
 }
 
 /// The source tags of a `STOREFILE` for a client that can be reached

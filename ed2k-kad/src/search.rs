@@ -34,6 +34,8 @@ pub const NODECOMP_TOTAL: u32 = 10;
 pub const RESULTS_TOTAL: u32 = 300;
 /// `SEARCHSTOREFILE_LIFETIME`, `SEARCHSTOREKEYWORD_LIFETIME`: seconds.
 pub const STORE_LIFETIME: u64 = 140;
+/// `SEARCHSTORENOTES_LIFETIME`
+pub const STORE_NOTES_LIFETIME: u64 = 100;
 /// `SEARCHSTOREFILE_TOTAL`, `SEARCHSTOREKEYWORD_TOTAL`: nodes that took a publish.
 pub const STORE_TOTAL: u32 = 10;
 /// `SEARCHFINDBUDDY_LIFETIME`: seconds.
@@ -60,6 +62,9 @@ pub enum SearchKind {
     /// `STOREFILE`: publish ourselves as a source of the file. `tags` are
     /// the source tags; the file size is added for nodes of version 2 on.
     StoreSource { tags: Vec<Tag>, size: u64 },
+    /// `STORENOTES`: publish our comment and rating of a file. `tags` are
+    /// the note's tags; the file size is added for nodes of version 2 on.
+    StoreNotes { tags: Vec<Tag>, size: u64 },
     /// `FINDBUDDY`: we are firewalled; ask the nodes close to our Kad ID
     /// with every bit flipped to be our buddy.
     FindBuddy,
@@ -77,6 +82,7 @@ impl SearchKind {
             SearchKind::Keyword { .. } | SearchKind::Source { .. } => FindType::FindValue.into(),
             SearchKind::StoreKeyword { .. }
             | SearchKind::StoreSource { .. }
+            | SearchKind::StoreNotes { .. }
             | SearchKind::FindBuddy => FindType::Store.into(),
         }
     }
@@ -84,13 +90,17 @@ impl SearchKind {
     fn is_store(&self) -> bool {
         matches!(
             self,
-            SearchKind::StoreKeyword { .. } | SearchKind::StoreSource { .. }
+            SearchKind::StoreKeyword { .. }
+                | SearchKind::StoreSource { .. }
+                | SearchKind::StoreNotes { .. }
         )
     }
 
     /// `SEARCH*_LIFETIME`
     fn lifetime(&self) -> u64 {
-        if self.is_store() {
+        if matches!(self, SearchKind::StoreNotes { .. }) {
+            STORE_NOTES_LIFETIME
+        } else if self.is_store() {
             STORE_LIFETIME
         } else if matches!(self, SearchKind::FindBuddy) {
             FINDBUDDY_LIFETIME
@@ -116,6 +126,8 @@ pub enum Action {
     },
     /// `KADEMLIA2_PUBLISH_SOURCE_REQ`
     PublishSource { to: Contact, tags: Vec<Tag> },
+    /// `KADEMLIA2_PUBLISH_NOTES_REQ`
+    PublishNotes { to: Contact, tags: Vec<Tag> },
     /// `KADEMLIA_FINDBUDDY_REQ`
     FindBuddy { to: Contact },
 }
@@ -330,7 +342,9 @@ impl Search {
                     return (false, Vec::new());
                 }
             }
-            SearchKind::StoreKeyword { .. } | SearchKind::StoreSource { .. } => {
+            SearchKind::StoreKeyword { .. }
+            | SearchKind::StoreSource { .. }
+            | SearchKind::StoreNotes { .. } => {
                 if age_end < now {
                     return (true, Vec::new());
                 }
@@ -474,6 +488,17 @@ impl Search {
                     ));
                 }
                 Action::PublishSource {
+                    to: from.clone(),
+                    tags,
+                }
+            }
+            SearchKind::StoreNotes { tags, size } => {
+                let mut tags = tags.clone();
+                tags.push(Tag::new(
+                    TagName::Str(tag::FILESIZE.to_vec()),
+                    TagValue::int(*size),
+                ));
+                Action::PublishNotes {
                     to: from.clone(),
                     tags,
                 }

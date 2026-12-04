@@ -603,6 +603,22 @@ fn store_searches_publish_keywords_and_sources() {
     }
     assert_eq!(net.nodes[5].store_counts(), (0, 0));
 
+    // Our comment and rating of the file, published as notes
+    // (`STORENOTES`) to the nodes close to it.
+    let now = net.now;
+    let tags = crate::node::notes_publish_tags("remule-0.1.tar.gz", 4, "works fine");
+    let (notes_id, out) = net.nodes[5]
+        .store_notes(file_hash, size, tags, now)
+        .unwrap();
+    net.post(5, out);
+    assert_eq!(net.nodes[5].store_notes_count(), 1);
+    let mut events = net.deliver();
+    events.extend(net.run(200));
+    assert!(net.nodes[38].index.stats().notes >= 1);
+    assert!(events.iter().any(|(n, e)| matches!(e,
+        Event::SearchDone { search, answers, .. } if *n == 5 && *search == notes_id && *answers >= 1)));
+    assert_eq!(net.nodes[5].store_notes_count(), 0);
+
     // Node 0 finds the file by keyword, then node 5 as its source.
     let now = net.now;
     let (sid, _, out) = net.nodes[0]

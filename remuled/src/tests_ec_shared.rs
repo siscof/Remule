@@ -614,6 +614,59 @@ fn comments_are_read_from_amule_conf() {
     assert_eq!((f.comment.as_str(), f.rating), ("hello", 5));
 }
 
+/// `SetFileCommentRating`: a changed comment or rating has the file's
+/// Kad notes published anew (`SetLastPublishTimeKadNotes(0)`); the same
+/// one again does not.
+#[test]
+fn a_changed_comment_is_published_anew() {
+    let d = TempDir::new("comment-republish");
+    let share = d.0.join("share");
+    std::fs::create_dir_all(&share).unwrap();
+    std::fs::write(share.join("n.bin"), b"noted").unwrap();
+    let shares = std::sync::Arc::new(Mutex::new(SharedFiles::load(&d.0).unwrap()));
+    let dirs = ReloadDirs {
+        dirs: vec![share.clone()],
+        reserved: Vec::new(),
+        incoming: None,
+        categories: Vec::new(),
+        hidden: false,
+        follow_symlinks: true,
+        exclude: Default::default(),
+    };
+    ec_shared::reload_now(&shares, &dirs);
+    let hash = shares.lock().unwrap().files()[0].0.hash;
+    let notes_time = |t: Option<u32>| {
+        let mut s = shares.lock().unwrap();
+        let f = s.get_mut(&hash).unwrap();
+        if let Some(t) = t {
+            f.kad_last_publish_notes = t;
+        }
+        f.kad_last_publish_notes
+    };
+    let mut st = SharedState::default();
+    let set = |st: &mut SharedState, comment: &str, rating: u8| {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        st.handle(
+            ec_shared::SharedRequest::SetComment {
+                hash,
+                comment: comment.into(),
+                rating,
+                reply: tx,
+            },
+            Some(&shares),
+            &dirs,
+            &d.0,
+        );
+    };
+    notes_time(Some(5_000));
+    set(&mut st, "good", 3);
+    assert_eq!(notes_time(None), 0, "due again");
+    assert_eq!(st.comment(&hash), Some(("good".to_owned(), 3)));
+    notes_time(Some(5_000));
+    set(&mut st, "good", 3);
+    assert_eq!(notes_time(None), 5_000, "unchanged: not due");
+}
+
 /// A shared file's media metadata is what its `known.met` record keeps
 /// (`FT_MEDIA_*`, among the tags remule does not otherwise read).
 #[test]

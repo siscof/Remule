@@ -619,6 +619,28 @@ fn store_searches_publish_keywords_and_sources() {
         Event::SearchDone { search, answers, .. } if *n == 5 && *search == notes_id && *answers >= 1)));
     assert_eq!(net.nodes[5].store_notes_count(), 0);
 
+    // Node 0 looks for the file's notes (`NOTES`) and finds node 5's.
+    let now = net.now;
+    let (nid, out) = net.nodes[0].search_notes(file_hash, size, now).unwrap();
+    net.post(0, out);
+    let mut events = net.deliver();
+    events.extend(net.run(200));
+    let note = events
+        .iter()
+        .find_map(|(n, e)| match e {
+            Event::Found {
+                search,
+                found: crate::search::Found::Note(note),
+            } if *n == 0 && *search == nid => Some(note.clone()),
+            _ => None,
+        })
+        .expect("the note is found");
+    assert_eq!(
+        (note.name.as_str(), note.rating, note.comment.as_str()),
+        ("remule-0.1.tar.gz", 4, "works fine")
+    );
+    assert_eq!(note.source, ids[5], "published under node 5's Kad ID");
+
     // Node 0 finds the file by keyword, then node 5 as its source.
     let now = net.now;
     let (sid, _, out) = net.nodes[0]

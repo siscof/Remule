@@ -366,6 +366,7 @@ async fn ask(req: Packet, s: &Status, shutting_down: bool) -> (Packet, bool, Vec
                     seen.push(format!("servers {:#x}", request.opcode));
                 }
                 Control::Shared(_) => seen.push("shared".to_string()),
+                Control::KadNotes(h) => seen.push(format!("kad notes {h}")),
                 Control::Update(reply) => {
                     let _ = reply.send(Default::default());
                     seen.push("update".to_string());
@@ -504,6 +505,7 @@ fn download(ecid: u32, hash: u8, status: u8) -> Download {
         lost_to_corruption: 0,
         saved_by_ich: 0,
         comments: Vec::new(),
+        kad_comment_searching: false,
         gained_by_compression: 0,
         last_received: 1_700_000_500,
         dl_active_time: 3_600,
@@ -644,6 +646,7 @@ fn download_ids_and_speeds_last_while_the_download_does() {
         lost_to_corruption: 0,
         saved_by_ich: 0,
         comments: Vec::new(),
+        kad_comment_searching: false,
         gained_by_compression: 0,
         last_changed: 0,
         dl_active_time: 0,
@@ -748,6 +751,19 @@ async fn a_download_is_renamed_as_rename_file_renames_it() {
         let (_, _, seen) = ask(rename(b, "x.iso"), &s, false).await;
         assert_eq!(seen, ["shared"]);
     }
+    // `EC_OP_SHARED_FILE_SEARCH_KAD_NOTES`: answered at once, the lookup
+    // handed to the client; without a file hash, nothing.
+    let (r, _, seen) = ask(
+        Packet::new(EC_OP_SHARED_FILE_SEARCH_KAD_NOTES).with(Tag::hash(EC_TAG_KNOWNFILE, [1; 16])),
+        &s,
+        false,
+    )
+    .await;
+    assert_eq!(r.opcode, EC_OP_NOOP);
+    assert_eq!(seen, [format!("kad notes {}", "01".repeat(16))]);
+    let (r, _, seen) = ask(Packet::new(EC_OP_SHARED_FILE_SEARCH_KAD_NOTES), &s, false).await;
+    assert_eq!(r.opcode, EC_OP_NOOP);
+    assert!(seen.is_empty());
 }
 
 #[tokio::test]

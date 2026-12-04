@@ -223,6 +223,8 @@ pub async fn run(a: KadArgs) -> Result<(), String> {
                             print_sources(&hash, &v);
                         }
                     }
+                    // No notes searches here.
+                    Event::Found { found: Found::Note(_), .. } => {}
                     // No TCP here: no firewall check either way.
                     Event::Firewalled(_) | Event::FirewallCheck { .. } => {}
                     // REMULE_TRACE: every datagram, and how it was obfuscated.

@@ -606,6 +606,10 @@ struct FileEntry {
     /// `m_insufficient`: paused for want of disk space, resumed once
     /// there is room again.
     insufficient: bool,
+    /// `m_kadNotes`: others' notes a Kad notes search found, newest first.
+    kad_notes: Vec<ed2k_kad::search::NoteResult>,
+    /// `IsKadCommentSearchRunning`.
+    kad_notes_searching: bool,
 }
 
 /// One file's progress.
@@ -648,6 +652,8 @@ pub struct FileProgress {
     /// The sources' ratings and comments, those `CommentFilter` catches
     /// left out (`GetShownRatingAndComments`).
     pub comments: Vec<FileRating>,
+    /// A Kad notes search for it is running (`IsKadCommentSearchRunning`).
+    pub kad_comment_searching: bool,
     /// Bytes compressed blocks saved (`GetGainDueToCompression`).
     pub gained_by_compression: u64,
     /// When data last came in, unix time (`GetLastChangeDatetime`), and
@@ -990,6 +996,8 @@ impl DownloadQueue {
                 insufficient: false,
                 last_a4af_check: None,
                 order,
+                kad_notes: Vec::new(),
+                kad_notes_searching: false,
             },
         );
         let e = self.files.get_mut(&hash).unwrap();
@@ -1594,7 +1602,29 @@ impl DownloadQueue {
                             rating: s.rating,
                             comment: s.comment.clone(),
                         })
+                        // `GetKadNotesComments`: then the Kad notes, named
+                        // by the publisher's IP.
+                        .chain(
+                            e.kad_notes
+                                .iter()
+                                .filter(|n| {
+                                    !self.config.comment_filter.as_deref().is_some_and(|words| {
+                                        crate::chat::contains_any_keyword(&n.comment, words)
+                                    })
+                                })
+                                .map(|n| FileRating {
+                                    user_name: if n.ip.is_unspecified() {
+                                        "Kad user".to_owned()
+                                    } else {
+                                        n.ip.to_string()
+                                    },
+                                    file_name: n.name.clone(),
+                                    rating: n.rating,
+                                    comment: n.comment.clone(),
+                                }),
+                        )
                         .collect(),
+                    kad_comment_searching: e.kad_notes_searching,
                     gained_by_compression: e.file.gained_by_compression(),
                     last_changed: e.file.last_changed(),
                     dl_active_time: e.file.dl_active_time(),
@@ -1726,6 +1756,29 @@ impl DownloadQueue {
     /// False for an unknown or finished file, a bad address, ourselves, a
     /// source already known (whose missing details are filled in), one
     /// that failed recently, or a full list.
+    /// `AddNote`: a Kad note of a download, newest first; one per
+    /// publisher (by IP or Kad ID). Whether it was new.
+    pub fn add_kad_note(&mut self, file: Md4Hash, note: ed2k_kad::search::NoteResult) -> bool {
+        let Some(e) = self.files.get_mut(&file) else {
+            return false;
+        };
+        if e.kad_notes
+            .iter()
+            .any(|n| n.source == note.source || (!n.ip.is_unspecified() && n.ip == note.ip))
+        {
+            return false;
+        }
+        e.kad_notes.insert(0, note);
+        true
+    }
+
+    /// `SetKadCommentSearchRunning`
+    pub fn set_kad_notes_searching(&mut self, file: Md4Hash, on: bool) {
+        if let Some(e) = self.files.get_mut(&file) {
+            e.kad_notes_searching = on;
+        }
+    }
+
     pub fn add_source(
         &mut self,
         file: Md4Hash,

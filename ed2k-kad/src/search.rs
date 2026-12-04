@@ -32,6 +32,8 @@ pub const NODECOMP_LIFETIME: u64 = 10;
 pub const NODECOMP_TOTAL: u32 = 10;
 /// `SEARCHKEYWORD_TOTAL` / `SEARCHFILE_TOTAL`
 pub const RESULTS_TOTAL: u32 = 300;
+/// `SEARCHNOTES_TOTAL`: notes answers before a notes search stops.
+pub const NOTES_TOTAL: u32 = 50;
 /// `SEARCHSTOREFILE_LIFETIME`, `SEARCHSTOREKEYWORD_LIFETIME`: seconds.
 pub const STORE_LIFETIME: u64 = 140;
 /// `SEARCHSTORENOTES_LIFETIME`
@@ -57,6 +59,8 @@ pub enum SearchKind {
     Keyword { terms: Vec<u8> },
     /// Sources of a file of this size.
     Source { size: u64 },
+    /// `NOTES`: others' comments and ratings of a file of this size.
+    Notes { size: u64 },
     /// `STOREKEYWORD`: publish these files (ID and tags) under the keyword.
     StoreKeyword { files: Vec<(UInt128, Vec<Tag>)> },
     /// `STOREFILE`: publish ourselves as a source of the file. `tags` are
@@ -79,7 +83,9 @@ impl SearchKind {
             SearchKind::Node | SearchKind::NodeComplete | SearchKind::NodeFwCheckUdp => {
                 FindType::FindNode.into()
             }
-            SearchKind::Keyword { .. } | SearchKind::Source { .. } => FindType::FindValue.into(),
+            SearchKind::Keyword { .. } | SearchKind::Source { .. } | SearchKind::Notes { .. } => {
+                FindType::FindValue.into()
+            }
             SearchKind::StoreKeyword { .. }
             | SearchKind::StoreSource { .. }
             | SearchKind::StoreNotes { .. }
@@ -119,6 +125,8 @@ pub enum Action {
     SearchKey { to: Contact, terms: Vec<u8> },
     /// `KADEMLIA2_SEARCH_SOURCE_REQ`
     SearchSource { to: Contact, size: u64 },
+    /// `KADEMLIA2_SEARCH_NOTES_REQ`
+    SearchNotes { to: Contact, size: u64 },
     /// `KADEMLIA2_PUBLISH_KEY_REQ` with up to 50 files.
     PublishKey {
         to: Contact,
@@ -217,6 +225,48 @@ fn decode_hex16(s: &str) -> Option<[u8; 16]> {
 pub enum Found {
     Keyword(Box<KeywordResult>),
     Source(SourceResult),
+    Note(NoteResult),
+}
+
+/// Someone's note of a file found by a notes search (`ProcessResultNotes`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteResult {
+    /// Who published it (their Kad ID).
+    pub source: UInt128,
+    /// From where, when the node said.
+    pub ip: Ipv4Addr,
+    /// The name they know the file by.
+    pub name: String,
+    /// 0 (none) to 5.
+    pub rating: u8,
+    pub comment: String,
+}
+
+/// `ProcessResultNotes`: the first name, the rating and the comment; a
+/// note with neither a rating nor a comment says nothing.
+pub fn note_result(answer: UInt128, tags: &[Tag]) -> Option<NoteResult> {
+    let mut r = NoteResult {
+        source: answer,
+        ip: Ipv4Addr::UNSPECIFIED,
+        name: String::new(),
+        rating: 0,
+        comment: String::new(),
+    };
+    for t in tags {
+        let n = &t.name;
+        if n.is(tag::SOURCEIP) {
+            r.ip = Ipv4Addr::from(t.as_int().unwrap_or(0) as u32);
+        } else if n.is(tag::FILENAME) {
+            if r.name.is_empty() {
+                r.name = str_of(t);
+            }
+        } else if n.is(tag::FILERATING) {
+            r.rating = t.as_int().unwrap_or(0).min(5) as u8;
+        } else if n.is(tag::DESCRIPTION) {
+            r.comment = str_of(t);
+        }
+    }
+    (r.rating != 0 || !r.comment.is_empty()).then_some(r)
 }
 
 /// One lookup.
@@ -333,11 +383,16 @@ impl Search {
                     return (true, Vec::new());
                 }
             }
-            SearchKind::Keyword { .. } | SearchKind::Source { .. } => {
+            SearchKind::Keyword { .. } | SearchKind::Source { .. } | SearchKind::Notes { .. } => {
                 if age_end < now {
                     return (true, Vec::new());
                 }
-                if self.answers > RESULTS_TOTAL || age_end - 20 < now {
+                let total = if matches!(self.kind, SearchKind::Notes { .. }) {
+                    NOTES_TOTAL
+                } else {
+                    RESULTS_TOTAL
+                };
+                if self.answers > total || age_end - 20 < now {
                     self.stop_at(now);
                     return (false, Vec::new());
                 }
@@ -444,6 +499,10 @@ impl Search {
                 terms: terms.clone(),
             },
             SearchKind::Source { size } => Action::SearchSource {
+                to: from.clone(),
+                size: *size,
+            },
+            SearchKind::Notes { size } => Action::SearchNotes {
                 to: from.clone(),
                 size: *size,
             },
@@ -628,6 +687,7 @@ impl Search {
             SearchKind::Keyword { .. } => keyword_result(answer, tags, from_ip, aich_from)
                 .map(|k| Found::Keyword(Box::new(k))),
             SearchKind::Source { .. } => source_result(answer, tags).map(Found::Source),
+            SearchKind::Notes { .. } => note_result(answer, tags).map(Found::Note),
             _ => None,
         };
         if found.is_some() {

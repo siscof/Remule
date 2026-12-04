@@ -374,6 +374,46 @@ pub fn chat_prefs(conf: &ConfFile) -> remule_core::chat::ChatPrefs {
     }
 }
 
+/// `CProxyData`: the proxy outgoing TCP goes through, with
+/// `ProxyEnableProxy` on; none when off, or with no host or an unknown
+/// type (warned of).
+pub fn proxy(conf: &ConfFile) -> Option<remule_net::proxy::Proxy> {
+    if !conf_int(conf, "/Proxy/ProxyEnableProxy").is_some_and(|v| v != 0) {
+        return None;
+    }
+    let host = conf
+        .get("/Proxy/ProxyName")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let code = conf_int(conf, "/Proxy/ProxyType").unwrap_or(0);
+    let Some(kind) = remule_net::proxy::ProxyKind::from_code(code) else {
+        tracing::warn!("Proxy type {code} is not known: no proxy used");
+        return None;
+    };
+    if host.is_empty() {
+        tracing::warn!("A proxy is enabled but no proxy host is set: no proxy used");
+        return None;
+    }
+    let port = conf_int(conf, "/Proxy/ProxyPort").map_or(1080, |p| p.clamp(0, 65535) as u16);
+    let auth = conf_int(conf, "/Proxy/ProxyEnablePassword")
+        .is_some_and(|v| v != 0)
+        .then(|| {
+            (
+                conf.get("/Proxy/ProxyUser").unwrap_or_default().to_owned(),
+                conf.get("/Proxy/ProxyPassword")
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+        });
+    Some(remule_net::proxy::Proxy {
+        kind,
+        host,
+        port,
+        auth,
+    })
+}
+
 /// `FollowSymlinksInShares`, on unless set off.
 fn follow_symlinks(conf: &ConfFile) -> bool {
     conf_int(conf, "/eMule/FollowSymlinksInShares").is_none_or(|v| v != 0)
@@ -638,6 +678,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
                 tracing::warn!("{w}");
             }
             e.with_interface(conf.get("/eMule/NetworkInterface").unwrap_or_default())
+                .with_proxy(proxy(&conf))
         },
         obfuscation: remule_core::obfuscation::Obfuscation {
             supported: conf_int(&conf, "/Obfuscation/IsClientCryptLayerSupported")

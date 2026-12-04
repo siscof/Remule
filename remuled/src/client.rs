@@ -1143,6 +1143,19 @@ pub async fn run(
     // Firewall checks answered; each ends with where a UDP ack goes, if one.
     let mut connect_backs: JoinSet<Option<SocketAddrV4>> = JoinSet::new();
 
+    if let Some(p) = &c.egress.proxy {
+        info!(
+            "Connecting to servers and peers through the {:?} proxy {}:{}{}",
+            p.kind,
+            p.host,
+            p.port,
+            if p.auth.is_some() {
+                ", with a user name"
+            } else {
+                ""
+            }
+        );
+    }
     // `TestSocketBindInterface`: say whether the interface binds (VPN-leak
     // prevention), loudly when it does not.
     if let Some(name) = &c.egress.interface {

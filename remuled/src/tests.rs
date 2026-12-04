@@ -1241,3 +1241,32 @@ async fn a_second_server_is_tried_while_the_first_is_silent() {
     stop_tx.send(()).unwrap();
     daemon.await.unwrap().unwrap();
 }
+
+/// `CProxyData` from `amule.conf`: on with a host and a known type; off,
+/// with no host or an unknown type, none.
+#[test]
+fn the_proxy_is_read_as_amule_stores_it() {
+    use ed2k_formats::amule_conf::ConfFile;
+    use remule_net::proxy::ProxyKind;
+    let p = |text: &str| config::proxy(&ConfFile::parse(text));
+    let on = "[Proxy]\nProxyEnableProxy=1\nProxyName=proxy.lan\n";
+    let socks5 = p(on).unwrap();
+    assert_eq!(
+        (socks5.kind, socks5.host.as_str(), socks5.port, socks5.auth),
+        (ProxyKind::Socks5, "proxy.lan", 1080, None)
+    );
+    let http = p(&format!(
+        "{on}ProxyType=2\nProxyPort=3128\nProxyEnablePassword=1\nProxyUser=u\nProxyPassword=pw\n"
+    ))
+    .unwrap();
+    assert_eq!(http.kind, ProxyKind::Http);
+    assert_eq!(http.port, 3128);
+    assert_eq!(http.auth, Some(("u".to_owned(), "pw".to_owned())));
+    assert_eq!(
+        p(&format!("{on}ProxyType=3\n")).unwrap().kind,
+        ProxyKind::Socks4a
+    );
+    assert!(p("[Proxy]\nProxyEnableProxy=0\nProxyName=proxy.lan\n").is_none());
+    assert!(p("[Proxy]\nProxyEnableProxy=1\n").is_none(), "no host");
+    assert!(p(&format!("{on}ProxyType=9\n")).is_none(), "unknown type");
+}

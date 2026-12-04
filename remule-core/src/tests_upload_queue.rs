@@ -26,6 +26,7 @@ fn asker(n: u8) -> Asker {
         udp_version: 4,
         crypt_udp: false,
         hello: None,
+        friend_slot: false,
     }
 }
 
@@ -173,6 +174,36 @@ fn full_slots_rotate_after_ten_megabytes() {
     assert_eq!(q.sent(&Md4Hash([2; 16]), 11 << 20, t), None);
     let actions = q.process(0, t + Duration::from_secs(4));
     assert_eq!(actions, [QueueAction::GiveSlot(Md4Hash([3; 16]))]);
+}
+
+/// The friend slot (`GetFriendSlot`): the friend goes first however
+/// late it came, and is never sent back to wait.
+#[test]
+fn the_friend_slot_goes_first_and_stays() {
+    let mut q = two_slots();
+    let t = Instant::now();
+    ask(&mut q, asker(1), t);
+    ask(&mut q, asker(2), t);
+    let t = t + Duration::from_secs(2);
+    q.process(0, t);
+    // Two wait, the friend last.
+    ask(&mut q, asker(3), t);
+    let mut friend = asker(4);
+    friend.friend_slot = true;
+    let t = t + Duration::from_secs(60);
+    ask(&mut q, friend, t);
+    let f = Md4Hash([4; 16]);
+    assert_eq!(q.rank(&f, t), Some(1), "first in line");
+    // A slot comes free: the friend's.
+    let h1 = Md4Hash([1; 16]);
+    q.process(0, t + Duration::from_secs(2));
+    assert_eq!(q.sent(&h1, 11 << 20, t), Some(QueueAction::TakeSlot(h1)));
+    let actions = q.process(0, t + Duration::from_secs(4));
+    assert_eq!(actions, [QueueAction::GiveSlot(f)]);
+    // However much it takes, it keeps it.
+    q.process(0, t + Duration::from_secs(6));
+    assert_eq!(q.sent(&f, 100 << 20, t + Duration::from_secs(6)), None);
+    assert!(q.has_slot(&f));
 }
 
 #[test]
@@ -412,6 +443,7 @@ fn a_shared_file_uploads_into_a_part_file() {
         udp_version: 0,
         crypt_udp: false,
         hello: None,
+        friend_slot: false,
     };
     let (mut up, out) = UploadSession::accepted(hello(0x22, 0x0200_000A), peer_hello).unwrap();
     let mut to_down: VecDeque<Packet> = out.send.into();
@@ -1312,6 +1344,7 @@ fn friends_browse_our_shares_when_see_share_says_friends() {
         user_hash: Some(Md4Hash([0x11; 16])),
         ip: Ipv4Addr::UNSPECIFIED,
         port: 0,
+        slot: false,
     }]);
     assert_eq!(
         opcode(up.packet(1, ask(), now)),

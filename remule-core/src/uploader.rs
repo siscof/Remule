@@ -786,6 +786,14 @@ impl Uploader {
                             .and_then(|h| h.misc1)
                             .map_or(0, |m| m.udp_version),
                         crypt_udp,
+                        friend_slot: match p.ip {
+                            IpAddr::V4(v4) => self.friends.has_friend_slot(
+                                p.user_hash,
+                                v4,
+                                hello.as_ref().map_or(0, |h| h.port),
+                            ),
+                            IpAddr::V6(_) => false,
+                        },
                         hello,
                     };
                     let had_slot = self.queue.has_slot(&p.user_hash);

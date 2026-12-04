@@ -76,6 +76,9 @@ pub struct Asker {
     /// Its last hello: who it is, kept while it waits away from us (aMule
     /// keeps the client object of a peer on the queue).
     pub hello: Option<ed2k_peer::Hello>,
+    /// The friend we gave the friend slot (`GetFriendSlot`): first in
+    /// line (a HighID), not held to the slots per address, never kicked.
+    pub friend_slot: bool,
 }
 
 /// What the queue makes of a UDP reask (`OP_REASKFILEPING`).
@@ -298,6 +301,10 @@ impl UploadQueue {
     /// `CalculateScoreInternal` for a waiting peer, its file's priority
     /// being `auto_prio` when automatic.
     fn score(w: &Waiting, now: Instant, auto_prio: u32) -> u32 {
+        // The friend slot (`IsFriend() && GetFriendSlot() && !HasLowID()`).
+        if w.asker.friend_slot && !w.asker.low_id {
+            return 0x0FFF_FFFF;
+        }
         let mut s = now.saturating_duration_since(w.wait_start).as_secs_f32();
         s *= w.asker.score_ratio;
         s *= priority_factor(if w.auto_priority {
@@ -584,7 +591,8 @@ impl UploadQueue {
         let mut pick = None;
         for i in 0..self.waiting.len() {
             let w = &self.waiting[i];
-            if self.slots_at(&w.asker.ip) >= MAX_SLOTS_PER_ADDRESS {
+            // A friend slot is the user's own grant: no cap per address.
+            if !w.asker.friend_slot && self.slots_at(&w.asker.ip) >= MAX_SLOTS_PER_ADDRESS {
                 continue;
             }
             if w.asker.low_id && !w.connected {
@@ -615,7 +623,8 @@ impl UploadQueue {
         let s = &mut self.slots[i];
         s.sent += bytes;
         *self.transferred_up.entry(*hash).or_default() += bytes;
-        if !self.allow_kicking || s.priority == priority::POWERSHARE {
+        // Never the friend.
+        if !self.allow_kicking || s.priority == priority::POWERSHARE || s.asker.friend_slot {
             return None;
         }
         let over = now.saturating_duration_since(s.started) > self.config.slot_time

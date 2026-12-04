@@ -143,6 +143,7 @@ impl FriendList {
                 user_hash: (f.user_hash != [0; 16]).then_some(Md4Hash(f.user_hash)),
                 ip: Ipv4Addr::from(f.ip.to_le_bytes()),
                 port: f.port,
+                slot: f.friend_slot,
             })
             .collect()
     }

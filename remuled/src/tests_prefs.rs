@@ -1059,3 +1059,40 @@ fn debug_categories_are_listed_and_changed() {
     assert_eq!(conf.get("/Debug/Cat_Servers"), Some("0"));
     crate::applog::set_enabled_categories::<&str>(&[]);
 }
+
+/// The proxy as the preferences set it (`CProxyData`): on with a host and a
+/// known type, off otherwise.
+#[test]
+fn the_proxy_follows_the_preferences() {
+    use remule_net::proxy::ProxyKind;
+    let d = TempDir::new("proxy-prefs");
+    let mut s = store(&d.0, "");
+    assert_eq!(s.proxy(), None);
+    s.apply(
+        &Packet::new(EC_OP_SET_PREFERENCES).with(
+            Tag::empty(EC_TAG_PREFS_CONNECTIONS)
+                .with(Tag::int(EC_TAG_PROXY_ENABLE, 1))
+                .with(Tag::int(EC_TAG_PROXY_TYPE, 2))
+                .with(Tag::string(EC_TAG_PROXY_HOST, "proxy.lan"))
+                .with(Tag::int(EC_TAG_PROXY_PORT, 3128))
+                .with(Tag::int(EC_TAG_PROXY_AUTH, 1))
+                .with(Tag::string(EC_TAG_PROXY_USER, "u"))
+                .with(Tag::string(EC_TAG_PROXY_PASSWORD, "pw")),
+        ),
+    );
+    let p = s.proxy().expect("a proxy");
+    assert_eq!(
+        (p.kind, p.host.as_str(), p.port, p.auth),
+        (
+            ProxyKind::Http,
+            "proxy.lan",
+            3128,
+            Some(("u".to_owned(), "pw".to_owned()))
+        )
+    );
+    s.apply(
+        &Packet::new(EC_OP_SET_PREFERENCES)
+            .with(Tag::empty(EC_TAG_PREFS_CONNECTIONS).with(Tag::int(EC_TAG_PROXY_ENABLE, 0))),
+    );
+    assert_eq!(s.proxy(), None);
+}

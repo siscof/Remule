@@ -378,39 +378,51 @@ pub fn chat_prefs(conf: &ConfFile) -> remule_core::chat::ChatPrefs {
 /// `ProxyEnableProxy` on; none when off, or with no host or an unknown
 /// type (warned of).
 pub fn proxy(conf: &ConfFile) -> Option<remule_net::proxy::Proxy> {
-    if !conf_int(conf, "/Proxy/ProxyEnableProxy").is_some_and(|v| v != 0) {
+    let int = |k: &str| conf_int(conf, k);
+    let text = |k: &str| conf.get(k).unwrap_or_default().to_owned();
+    proxy_of(ProxyPrefs {
+        enabled: int("/Proxy/ProxyEnableProxy").is_some_and(|v| v != 0),
+        kind: int("/Proxy/ProxyType").unwrap_or(0),
+        host: text("/Proxy/ProxyName"),
+        port: int("/Proxy/ProxyPort").unwrap_or(1080),
+        auth: int("/Proxy/ProxyEnablePassword").is_some_and(|v| v != 0),
+        user: text("/Proxy/ProxyUser"),
+        password: text("/Proxy/ProxyPassword"),
+    })
+}
+
+/// The proxy preferences, as stored.
+#[derive(Debug, Clone, Default)]
+pub struct ProxyPrefs {
+    pub enabled: bool,
+    pub kind: i64,
+    pub host: String,
+    pub port: i64,
+    pub auth: bool,
+    pub user: String,
+    pub password: String,
+}
+
+/// `CProxyData` from its preferences: none when off, or with no host or an
+/// unknown type (warned of).
+pub fn proxy_of(p: ProxyPrefs) -> Option<remule_net::proxy::Proxy> {
+    if !p.enabled {
         return None;
     }
-    let host = conf
-        .get("/Proxy/ProxyName")
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
-    let code = conf_int(conf, "/Proxy/ProxyType").unwrap_or(0);
-    let Some(kind) = remule_net::proxy::ProxyKind::from_code(code) else {
-        tracing::warn!("Proxy type {code} is not known: no proxy used");
+    let host = p.host.trim().to_owned();
+    let Some(kind) = remule_net::proxy::ProxyKind::from_code(p.kind) else {
+        tracing::warn!("Proxy type {} is not known: no proxy used", p.kind);
         return None;
     };
     if host.is_empty() {
         tracing::warn!("A proxy is enabled but no proxy host is set: no proxy used");
         return None;
     }
-    let port = conf_int(conf, "/Proxy/ProxyPort").map_or(1080, |p| p.clamp(0, 65535) as u16);
-    let auth = conf_int(conf, "/Proxy/ProxyEnablePassword")
-        .is_some_and(|v| v != 0)
-        .then(|| {
-            (
-                conf.get("/Proxy/ProxyUser").unwrap_or_default().to_owned(),
-                conf.get("/Proxy/ProxyPassword")
-                    .unwrap_or_default()
-                    .to_owned(),
-            )
-        });
     Some(remule_net::proxy::Proxy {
         kind,
         host,
-        port,
-        auth,
+        port: p.port.clamp(0, 65535) as u16,
+        auth: p.auth.then_some((p.user, p.password)),
     })
 }
 

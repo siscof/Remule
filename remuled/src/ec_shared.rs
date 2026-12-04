@@ -92,6 +92,11 @@ pub struct SharedBase {
     pub rating: u8,
     /// Its media metadata, as `known.met` keeps it (`FT_MEDIA_*`).
     pub media: crate::ec_search::Media,
+    /// Others' ratings and comments (`GetRatingAndComments`): a
+    /// download's sources', then the Kad notes found.
+    pub others: Vec<remule_core::download_queue::FileRating>,
+    /// A Kad notes search for it is running.
+    pub kad_comment_searching: bool,
 }
 
 /// `CreateED2kLink(file, false)`: `ed2k://|file|NAME|SIZE|HASH|/`, the
@@ -108,8 +113,8 @@ pub fn ed2k_link(name: &str, size: u64, hash: &Md4Hash) -> String {
 
 /// `CEC_SharedFile_Tag(file, detail_level, NULL, name)`: a tag named
 /// `name` (`EC_TAG_KNOWNFILE`, or `EC_TAG_PARTFILE` for a download, which
-/// adds its own after). Others' comments are not kept yet: their zeros and blanks are
-/// sent, as for a file nobody asked for.
+/// adds its own after), with others' comments (`GetRatingAndComments`)
+/// and whether a Kad notes search for it runs.
 pub fn shared_tag(name: u16, b: &SharedBase, detail: u8) -> Tag {
     let int = |n: u16, v: u64| Tag::int(n, v);
     let mut t = Tag::int(name, b.ecid.into());
@@ -140,8 +145,22 @@ pub fn shared_tag(name: u16, b: &SharedBase, detail: u8) -> Tag {
         add(Tag::string(EC_TAG_KNOWNFILE_VERIFY_CORRUPT_MD4, md4));
         add(Tag::string(EC_TAG_KNOWNFILE_VERIFY_CORRUPT_AICH, aich));
     }
-    add(Tag::empty(EC_TAG_PARTFILE_COMMENTS));
-    add(int(EC_TAG_PARTFILE_KAD_COMMENT_SEARCHING, 0));
+    // The comments, four children each, read by position: user, file
+    // name, rating, comment.
+    let mut comments = Tag::empty(EC_TAG_PARTFILE_COMMENTS);
+    for r in &b.others {
+        comments.children.extend([
+            Tag::string(EC_TAG_PARTFILE_COMMENTS, &r.user_name),
+            Tag::string(EC_TAG_PARTFILE_COMMENTS, &r.file_name),
+            Tag::int(EC_TAG_PARTFILE_COMMENTS, r.rating.into()),
+            Tag::string(EC_TAG_PARTFILE_COMMENTS, &r.comment),
+        ]);
+    }
+    add(comments);
+    add(int(
+        EC_TAG_PARTFILE_KAD_COMMENT_SEARCHING,
+        b.kad_comment_searching.into(),
+    ));
     if detail != EC_DETAIL_UPDATE {
         add(Tag::string(EC_TAG_PARTFILE_NAME, &b.name));
         add(Tag::hash(EC_TAG_PARTFILE_HASH, b.hash.0));
@@ -240,6 +259,8 @@ pub fn shared_base(ecid: u32, f: &KnownFile, path: &Path) -> SharedBase {
         comment: String::new(),
         rating: 0,
         media: crate::ec_search::Media::of_tags(&f.other_tags),
+        others: Vec::new(),
+        kad_comment_searching: false,
     }
 }
 
@@ -524,6 +545,12 @@ pub async fn answer(req: &Packet, control: &mpsc::UnboundedSender<Control>) -> O
 /// The client's side: the shared files, their ECIDs, a reload under way.
 #[derive(Debug, Default)]
 pub struct SharedState {
+    /// Others' Kad notes of shared files (`m_kadNotes`), and the files
+    /// whose notes search runs.
+    kad_notes: HashMap<Md4Hash, Vec<ed2k_kad::search::NoteResult>>,
+    notes_searching: std::collections::HashSet<Md4Hash>,
+    /// `CommentFilter`, with `FilterComments` on.
+    comment_filter: Option<String>,
     ids: HashMap<Md4Hash, u32>,
     reloading: Arc<AtomicBool>,
     /// A reload asked for while one runs: one more walk after it.
@@ -765,6 +792,25 @@ impl SharedState {
         true
     }
 
+    /// `AddNote`: a Kad note of a shared file. Whether it was new.
+    pub fn add_kad_note(&mut self, hash: Md4Hash, note: ed2k_kad::search::NoteResult) -> bool {
+        remule_core::download_queue::add_note(self.kad_notes.entry(hash).or_default(), note)
+    }
+
+    /// `SetKadCommentSearchRunning`
+    pub fn set_notes_searching(&mut self, hash: Md4Hash, on: bool) {
+        if on {
+            self.notes_searching.insert(hash);
+        } else {
+            self.notes_searching.remove(&hash);
+        }
+    }
+
+    /// `CommentFilter` from now on (none: `FilterComments` off).
+    pub fn set_comment_filter(&mut self, filter: Option<String>) {
+        self.comment_filter = filter;
+    }
+
     /// The user's comment and rating of a file, when there is either.
     pub fn comment(&self, hash: &Md4Hash) -> Option<(String, u8)> {
         self.comments.get(hash).cloned()
@@ -831,6 +877,14 @@ impl SharedState {
                     b.comment = comment.clone();
                     b.rating = *rating;
                 }
+                if let Some(notes) = self.kad_notes.get(&f.hash) {
+                    b.others = remule_core::download_queue::notes_comments(
+                        notes,
+                        self.comment_filter.as_deref(),
+                    )
+                    .collect();
+                }
+                b.kad_comment_searching = self.notes_searching.contains(&f.hash);
                 b
             })
             .collect();

@@ -1233,37 +1233,11 @@ pub fn partfile_tag(d: &Download, detail: u8) -> Tag {
         file_name: format!("{:03}.part", d.part_met_id),
         dir: d.dir.clone(),
         up_priority: d.up_priority,
+        others: d.comments.clone(),
+        kad_comment_searching: d.kad_comment_searching,
         ..Default::default()
     };
     let mut t = crate::ec_shared::shared_tag(EC_TAG_PARTFILE, &base, detail);
-    // The comments, four children each, read by position: user, file
-    // name, rating, comment.
-    if let Some(c) = t
-        .children
-        .iter_mut()
-        .find(|c| c.name == EC_TAG_PARTFILE_COMMENTS)
-    {
-        for r in &d.comments {
-            c.children
-                .push(Tag::string(EC_TAG_PARTFILE_COMMENTS, &r.user_name));
-            c.children
-                .push(Tag::string(EC_TAG_PARTFILE_COMMENTS, &r.file_name));
-            c.children
-                .push(Tag::int(EC_TAG_PARTFILE_COMMENTS, r.rating.into()));
-            c.children
-                .push(Tag::string(EC_TAG_PARTFILE_COMMENTS, &r.comment));
-        }
-    }
-    if let Some(c) = t
-        .children
-        .iter_mut()
-        .find(|c| c.name == EC_TAG_PARTFILE_KAD_COMMENT_SEARCHING)
-    {
-        *c = Tag::int(
-            EC_TAG_PARTFILE_KAD_COMMENT_SEARCHING,
-            d.kad_comment_searching.into(),
-        );
-    }
     let mut add = |c: Tag| t.children.push(c);
     // CEC_PartFile_Tag.
     add(int(EC_TAG_PARTFILE_STATUS, d.status.into()));

@@ -1391,6 +1391,9 @@ impl App {
         let table_height = ui.available_height() - log_height - 40.0;
         let mut connect_to = None;
         let mut remove = None;
+        let mut set_static: Option<(u32, bool)> = None;
+        let mut set_prio: Option<(u32, u32)> = None;
+        let server_ids = &self.server_ids;
         let servers = &self.servers;
         ui.allocate_ui(egui::vec2(ui.available_width(), table_height), |ui| {
             if let Some(cur) = current {
@@ -1425,6 +1428,29 @@ impl App {
                         ui.close_menu();
                     }
                     ui.separator();
+                    // By its ECID, as amulegui addresses it; known once the
+                    // incremental update has told it.
+                    let ecid = server_ids
+                        .iter()
+                        .find(|i| i.ip == s.ip && i.port == s.port)
+                        .map(|i| i.ecid);
+                    ui.add_enabled_ui(ecid.is_some(), |ui| {
+                        let mut on = s.is_static;
+                        if ui.checkbox(&mut on, "Static server").clicked() {
+                            set_static = ecid.map(|e| (e, on));
+                            ui.close_menu();
+                        }
+                        ui.menu_button("Priority", |ui| {
+                            // SRV_PR_*: 2 low, 0 normal, 1 high.
+                            for (label, p) in [("Low", 2), ("Normal", 0), ("High", 1)] {
+                                if ui.radio(u64::from(p) == s.priority, label).clicked() {
+                                    set_prio = ecid.map(|e| (e, p));
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    });
+                    ui.separator();
                     if ui.button("Remove server").clicked() {
                         remove = Some((s.ip, s.port));
                         ui.close_menu();
@@ -1440,6 +1466,14 @@ impl App {
                 c.server_connect(Some(target))
                     .map(|()| "Connecting…".to_owned())
             });
+        }
+        if let Some((ecid, on)) = set_static {
+            self.worker
+                .job(move |c| c.server_set_static(ecid, on).map(|()| String::new()));
+        }
+        if let Some((ecid, p)) = set_prio {
+            self.worker
+                .job(move |c| c.server_set_priority(ecid, p).map(|()| String::new()));
         }
         if let Some((ip, port)) = remove {
             self.worker

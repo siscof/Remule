@@ -120,6 +120,8 @@ pub struct App {
     pub category_shown: u32,
     pub new_category: String,
     pub clients: Vec<remule_ec::updates::Peer>,
+    /// The servers' ECIDs, by address (from the incremental update).
+    pub server_ids: Vec<remule_ec::updates::ServerId>,
     pub clients_table: TableState,
     pub clients_tab: ClientsTab,
 
@@ -203,6 +205,7 @@ impl App {
             category_shown: 0,
             new_category: String::new(),
             clients: Vec::new(),
+            server_ids: Vec::new(),
             clients_table: TableState::default(),
             clients_tab: ClientsTab::Uploads,
             friends: Vec::new(),
@@ -337,6 +340,7 @@ impl App {
                         .retain(|id| c.iter().any(|x| u64::from(x.ecid) == id));
                     self.clients = c;
                 }
+                Update::ServerIds(s) => self.server_ids = s,
                 Update::Friends(f) => {
                     self.friends_table
                         .retain(|id| f.iter().any(|x| u64::from(x.ecid) == id));

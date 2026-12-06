@@ -1673,13 +1673,28 @@ async fn remule_gui_s_folders_against_a_running_daemon() {
 /// remule-gui's Networks page actions against a running remuled: a
 /// server list URL checked, Kad's start refused while Kad is off, a
 /// nodes.dat URL remembered, the IP filter reloaded and its URL
-/// remembered, the log emptied. Nothing is fetched from outside: the URLs
+/// remembered, the log emptied; a server made static and given a
+/// priority, by the ECID the update tells. Nothing is fetched from outside: the URLs
 /// given point at a closed local port.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remule_gui_s_network_actions_against_a_running_daemon() {
     let (_d, ec_port, daemon) = searching_daemon("gui-netacts", Vec::new()).await;
     tokio::task::spawn_blocking(move || {
         let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        let mut u = remule_ec::updates::Updates::default();
+        let ids = c.update(&mut u).unwrap().servers;
+        let srv = c.servers().unwrap().remove(0);
+        let id = ids
+            .iter()
+            .find(|i| i.ip == srv.ip && i.port == srv.port)
+            .expect("the server by its address");
+        assert!(!srv.is_static);
+        c.server_set_static(id.ecid, true).unwrap();
+        c.server_set_priority(id.ecid, 1).unwrap();
+        let after = c.servers().unwrap().remove(0);
+        assert!(after.is_static, "static");
+        assert_eq!(after.priority, 1, "high");
+
         let e = c.server_list_update("not a url").unwrap_err().to_string();
         assert!(e.contains("Invalid URL"), "{e}");
         let e = c.server_list_update("").unwrap_err().to_string();

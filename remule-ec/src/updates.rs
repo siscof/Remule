@@ -165,6 +165,17 @@ impl Peer {
 pub struct UpdateView {
     pub friends: Vec<Friend>,
     pub clients: Vec<Peer>,
+    /// The servers by ECID, the handle `EC_OP_SERVER_SET_STATIC_PRIO`
+    /// takes: each with its address.
+    pub servers: Vec<ServerId>,
+}
+
+/// A server's ECID and address, from the incremental update.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ServerId {
+    pub ecid: u32,
+    pub ip: [u8; 4],
+    pub port: u16,
 }
 
 impl Updates {
@@ -207,6 +218,16 @@ impl Updates {
                 .container(p, EC_TAG_CLIENT)
                 .iter()
                 .map(peer_of)
+                .collect(),
+            servers: self
+                .container(p, EC_TAG_SERVER)
+                .iter()
+                .map(|t| ServerId {
+                    ecid: t.as_int() as u32,
+                    // Low byte first, as EC carries addresses.
+                    ip: (t.child_int(EC_TAG_SERVER_IP) as u32).to_le_bytes(),
+                    port: t.child_int(EC_TAG_SERVER_PORT) as u16,
+                })
                 .collect(),
         }
     }
@@ -285,6 +306,24 @@ impl Client {
         let reply =
             check(self.request(&Packet::new(EC_OP_GET_UPDATE).with_detail(EC_DETAIL_INC_UPDATE))?)?;
         Ok(updates.read(&reply))
+    }
+
+    /// A server made static or not (`EC_OP_SERVER_SET_STATIC_PRIO`, as
+    /// amulegui's `SetStaticServer` sends it): by its ECID.
+    pub fn server_set_static(&mut self, ecid: u32, on: bool) -> Result<(), Error> {
+        let p = Packet::new(EC_OP_SERVER_SET_STATIC_PRIO)
+            .with(Tag::int(EC_TAG_SERVER, ecid.into()))
+            .with(Tag::int(EC_TAG_SERVER_STATIC, on.into()));
+        check(self.request(&p)?).map(drop)
+    }
+
+    /// A server's priority (`SetServerPrio`): `SRV_PR_*`, 0 normal, 1
+    /// high, 2 low.
+    pub fn server_set_priority(&mut self, ecid: u32, prio: u32) -> Result<(), Error> {
+        let p = Packet::new(EC_OP_SERVER_SET_STATIC_PRIO)
+            .with(Tag::int(EC_TAG_SERVER, ecid.into()))
+            .with(Tag::int(EC_TAG_SERVER_PRIO, prio.into()));
+        check(self.request(&p)?).map(drop)
     }
 
     /// `EC_TAG_FRIEND_ADD`: a friend by its address (and name, if given).

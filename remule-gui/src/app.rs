@@ -122,6 +122,10 @@ pub struct App {
     pub clients: Vec<remule_ec::updates::Peer>,
     /// The servers' ECIDs, by address (from the incremental update).
     pub server_ids: Vec<remule_ec::updates::ServerId>,
+    /// The servers' messages, and whether they are shown instead of the
+    /// log.
+    pub server_info: String,
+    pub show_server_info: bool,
     pub clients_table: TableState,
     pub clients_tab: ClientsTab,
 
@@ -206,6 +210,8 @@ impl App {
             new_category: String::new(),
             clients: Vec::new(),
             server_ids: Vec::new(),
+            server_info: String::new(),
+            show_server_info: false,
             clients_table: TableState::default(),
             clients_tab: ClientsTab::Uploads,
             friends: Vec::new(),
@@ -341,6 +347,7 @@ impl App {
                     self.clients = c;
                 }
                 Update::ServerIds(s) => self.server_ids = s,
+                Update::ServerInfo(t) => self.server_info = t,
                 Update::Friends(f) => {
                     self.friends_table
                         .retain(|id| f.iter().any(|x| u64::from(x.ecid) == id));

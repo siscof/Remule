@@ -1566,11 +1566,18 @@ impl App {
         });
         ui.separator();
         ui.horizontal(|ui| {
-            ui.strong("aMule log");
+            ui.selectable_value(&mut self.show_server_info, false, "aMule log");
+            ui.selectable_value(&mut self.show_server_info, true, "Server info");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Clear log").clicked() {
-                    self.log.clear();
-                    self.worker.job(|c| c.reset_log().map(|()| String::new()));
+                if ui.button("Clear").clicked() {
+                    if self.show_server_info {
+                        self.server_info.clear();
+                        self.worker
+                            .job(|c| c.clear_server_info().map(|()| String::new()));
+                    } else {
+                        self.log.clear();
+                        self.worker.job(|c| c.reset_log().map(|()| String::new()));
+                    }
                 }
                 ui.separator();
                 if ui
@@ -1602,8 +1609,14 @@ impl App {
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                for l in &self.log {
-                    ui.label(RichText::new(l).monospace().size(12.0));
+                if self.show_server_info {
+                    for l in self.server_info.lines() {
+                        ui.label(RichText::new(l).monospace().size(12.0));
+                    }
+                } else {
+                    for l in &self.log {
+                        ui.label(RichText::new(l).monospace().size(12.0));
+                    }
                 }
             });
     }

@@ -1674,7 +1674,8 @@ async fn remule_gui_s_folders_against_a_running_daemon() {
 /// server list URL checked, Kad's start refused while Kad is off, a
 /// nodes.dat URL remembered, the IP filter reloaded and its URL
 /// remembered, the log emptied; a server made static and given a
-/// priority, by the ECID the update tells. Nothing is fetched from outside: the URLs
+/// priority, by the ECID the update tells; the servers' messages read
+/// and cleared. Nothing is fetched from outside: the URLs
 /// given point at a closed local port.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remule_gui_s_network_actions_against_a_running_daemon() {
@@ -1710,6 +1711,12 @@ async fn remule_gui_s_network_actions_against_a_running_daemon() {
         let filter = "http://127.0.0.1:1/ipfilter.dat";
         c.ipfilter_update(filter).unwrap();
         assert_eq!(c.security_prefs().unwrap().filter_url, filter);
+
+        let said = "gui-netacts: a server said this";
+        crate::applog::global().server_message(said);
+        assert!(c.server_info().unwrap().contains(said));
+        c.clear_server_info().unwrap();
+        assert!(!c.server_info().unwrap().contains(said));
 
         let marker = "gui-netacts: a line to clear";
         crate::applog::global().push(tracing::Level::INFO, marker);

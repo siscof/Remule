@@ -1919,6 +1919,18 @@ impl Client {
         check(self.request(&p)?).map(drop)
     }
 
+    /// The servers' messages so far (`EC_OP_GET_SERVERINFO`): the whole
+    /// text, as amuled keeps it.
+    pub fn server_info(&mut self) -> Result<String, Error> {
+        let reply = check(self.request(&Packet::new(EC_OP_GET_SERVERINFO))?)?;
+        Ok(reply.tags.first().map(Tag::as_str).unwrap_or_default())
+    }
+
+    /// The servers' messages emptied (`EC_OP_CLEAR_SERVERINFO`).
+    pub fn clear_server_info(&mut self) -> Result<(), Error> {
+        check(self.request(&Packet::new(EC_OP_CLEAR_SERVERINFO))?).map(drop)
+    }
+
     /// The Folders page.
     pub fn dir_prefs(&mut self) -> Result<DirPrefs, Error> {
         Ok(DirPrefs::from_packet(

@@ -62,6 +62,8 @@ pub enum Update {
     /// The upload slots, the queue and the sources' peers.
     Clients(Vec<remule_ec::updates::Peer>),
     ServerIds(Vec<remule_ec::updates::ServerId>),
+    /// The servers' messages, whole.
+    ServerInfo(String),
     /// The outcome of a user command, for the notice area.
     Notice {
         ok: bool,
@@ -154,6 +156,7 @@ struct Due {
     tree: Option<Instant>,
     categories: Option<Instant>,
     search_tabs: Option<Instant>,
+    server_info: Option<Instant>,
 }
 
 fn stale(last: Option<Instant>, every: Duration) -> bool {
@@ -391,6 +394,13 @@ impl Loop {
         }
         // The incremental update: the friends and the clients, for the
         // pages that show them.
+        // The servers' messages, while the Networks page shows them (as
+        // amulegui asks while its server window is up).
+        if page == Page::Networks && stale(self.due.server_info, secs(3)) {
+            let text = c.server_info()?;
+            self.due.server_info = Some(Instant::now());
+            let _ = self.out.send(Update::ServerInfo(text));
+        }
         // The servers' ECIDs too, for the Networks page's static and
         // priority.
         if matches!(page, Page::Messages | Page::Transfers | Page::Networks)

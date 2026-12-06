@@ -1283,6 +1283,8 @@ pub struct Server {
     pub priority: u64,
     pub failed: u64,
     pub is_static: bool,
+    /// Its host's country code (GeoIP on in the daemon), or empty.
+    pub country: String,
 }
 
 impl Server {
@@ -1301,6 +1303,7 @@ impl Server {
             priority: t.child_int(EC_TAG_SERVER_PRIO),
             failed: t.child_int(EC_TAG_SERVER_FAILED),
             is_static: t.child_int(EC_TAG_SERVER_STATIC) != 0,
+            country: t.child_str(EC_TAG_SERVER_COUNTRY),
         }
     }
 

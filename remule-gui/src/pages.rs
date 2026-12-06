@@ -676,6 +676,14 @@ impl App {
                     ui.label(c.address());
                 },
             },
+            Col {
+                title: "Country",
+                width: Column::initial(60.0),
+                cmp: |a, b| a.country.cmp(&b.country),
+                show: |ui, c| {
+                    ui.label(&c.country);
+                },
+            },
         ];
         table::show(
             ui,
@@ -871,6 +879,14 @@ impl App {
                 cmp: |a, b| (a.ip, a.port).cmp(&(b.ip, b.port)),
                 show: |ui, c| {
                     ui.label(c.address());
+                },
+            },
+            Col {
+                title: "Country",
+                width: Column::initial(60.0),
+                cmp: |a, b| a.country.cmp(&b.country),
+                show: |ui, c| {
+                    ui.label(&c.country);
                 },
             },
         ];
@@ -1475,6 +1491,14 @@ impl App {
                 cmp: |a, b| server_id(a).cmp(&server_id(b)),
                 show: |ui, s| {
                     ui.label(s.address());
+                },
+            },
+            Col {
+                title: "Country",
+                width: Column::initial(60.0),
+                cmp: |a, b| a.country.cmp(&b.country),
+                show: |ui, s| {
+                    ui.label(&s.country);
                 },
             },
             Col {

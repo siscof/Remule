@@ -132,6 +132,7 @@ pub fn server(s: &Server) -> Details {
     let rows = vec![
         ("Name", s.name.clone()),
         ("Address", s.address()),
+        ("Country", s.country.clone()),
         ("Description", s.description.clone()),
         ("Version", s.version.clone()),
         ("Users", format!("{} of at most {}", s.users, s.max_users)),

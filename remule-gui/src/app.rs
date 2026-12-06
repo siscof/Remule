@@ -30,6 +30,16 @@ pub struct Settings {
     /// login credential, the same thing amulegui keeps in remote.conf.
     pub password_digest: Option<String>,
     pub page: Page,
+    /// Daemons saved to pick from: a name, host and port.
+    pub profiles: Vec<Profile>,
+}
+
+/// A daemon saved on the connect screen.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Profile {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
 }
 
 impl Default for Settings {
@@ -40,6 +50,7 @@ impl Default for Settings {
             remember_password: false,
             password_digest: None,
             page: Page::Transfers,
+            profiles: Vec::new(),
         }
     }
 }
@@ -73,6 +84,27 @@ pub fn newly_completed(before: &[PartFile], now: &[PartFile]) -> Vec<String> {
 /// doubling, at most 2 minutes.
 pub fn reconnect_wait(tries: u32) -> std::time::Duration {
     std::time::Duration::from_secs((5u64 << tries.min(5)).min(120))
+}
+
+/// Whether `host:port` can be saved: not empty, not saved already.
+pub fn can_save_profile(list: &[Profile], host: &str, port: u16) -> bool {
+    !host.is_empty() && !list.iter().any(|p| p.host == host && p.port == port)
+}
+
+/// `host:port` saved, named after its host (and port when not the
+/// default).
+pub fn add_profile(list: &mut Vec<Profile>, host: &str, port: u16) {
+    if can_save_profile(list, host, port) {
+        list.push(Profile {
+            name: if port == 4712 {
+                host.to_owned()
+            } else {
+                format!("{host}:{port}")
+            },
+            host: host.to_owned(),
+            port,
+        });
+    }
 }
 
 /// The limits the status bar offers, KiB/s (0: none).
@@ -867,6 +899,38 @@ impl App {
             egui::Frame::group(ui.style()).inner_margin(16.0).show(ui, |ui| {
                 ui.set_width(FORM_WIDTH - 32.0);
                 egui::Grid::new("connect").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                    if !self.settings.profiles.is_empty() {
+                        ui.label("Saved");
+                        let mut pick = None;
+                        let mut forget = None;
+                        ui.add_enabled_ui(!connecting, |ui| {
+                            egui::ComboBox::from_id_salt("profiles")
+                                .selected_text("Pick a daemon…")
+                                .show_ui(ui, |ui| {
+                                    for (i, p) in self.settings.profiles.iter().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .selectable_label(false, format!("{} ({}:{})", p.name, p.host, p.port))
+                                                .clicked()
+                                            {
+                                                pick = Some(p.clone());
+                                            }
+                                            if ui.small_button("✖").on_hover_text("Forget it").clicked() {
+                                                forget = Some(i);
+                                            }
+                                        });
+                                    }
+                                });
+                        });
+                        if let Some(p) = pick {
+                            self.settings.host = p.host;
+                            self.settings.port = p.port;
+                        }
+                        if let Some(i) = forget {
+                            self.settings.profiles.remove(i);
+                        }
+                        ui.end_row();
+                    }
                     ui.label("Host");
                     ui.add_enabled(!connecting, egui::TextEdit::singleline(&mut self.settings.host).desired_width(240.0));
                     ui.end_row();
@@ -893,8 +957,22 @@ impl App {
                     if connecting {
                         ui.spinner();
                         ui.label("Connecting and authenticating…");
-                    } else if ui.button(RichText::new("Connect").size(15.0)).clicked() {
-                        self.connect();
+                    } else {
+                        if ui.button(RichText::new("Connect").size(15.0)).clicked() {
+                            self.connect();
+                        }
+                        let host = self.settings.host.trim().to_owned();
+                        let port = self.settings.port;
+                        if ui
+                            .add_enabled(
+                                can_save_profile(&self.settings.profiles, &host, port),
+                                egui::Button::new("Save this daemon"),
+                            )
+                            .on_hover_text("Keep its host and port to pick later (not its password)")
+                            .clicked()
+                        {
+                            add_profile(&mut self.settings.profiles, &host, port);
+                        }
                     }
                 });
                 if let Some((tries, at)) = self.reconnect.filter(|_| !connecting) {
@@ -985,6 +1063,37 @@ impl eframe::App for App {
             self.settings.password_digest = None;
         }
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::{add_profile, can_save_profile, Settings};
+
+    /// Settings saved before the saved daemons existed still load, as
+    /// they were; the new list starts empty.
+    #[test]
+    fn older_settings_still_load() {
+        let old = r#"(host:"nas.local",port:4713,remember_password:false,password_digest:None,page:Shared)"#;
+        let s: Settings = ron::from_str(old).unwrap();
+        assert_eq!((s.host.as_str(), s.port), ("nas.local", 4713));
+        assert!(s.profiles.is_empty());
+        let back: Settings = ron::from_str(&ron::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.host, "nas.local");
+    }
+
+    /// A daemon is saved once, named after its host (and port when not
+    /// the default).
+    #[test]
+    fn a_daemon_is_saved_once() {
+        let mut l = Vec::new();
+        add_profile(&mut l, "nas.local", 4712);
+        add_profile(&mut l, "nas.local", 4712);
+        add_profile(&mut l, "nas.local", 5000);
+        add_profile(&mut l, "", 4712);
+        let names: Vec<&str> = l.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["nas.local", "nas.local:5000"]);
+        assert!(!can_save_profile(&l, "nas.local", 5000));
     }
 }
 

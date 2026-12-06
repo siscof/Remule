@@ -91,6 +91,9 @@ pub struct App {
     pub new_server_name: String,
 
     pub stats_tree: Option<remule_ec::stattree::StatNode>,
+    /// The searches the daemon keeps, and the tab shown (0: the current).
+    pub search_tabs: Vec<remule_ec::model::SearchTab>,
+    pub search_tab: u32,
     /// The preferences dialog: open, and the settings being edited (none
     /// until read).
     pub prefs_open: bool,
@@ -170,6 +173,8 @@ impl App {
             new_server_addr: String::new(),
             new_server_name: String::new(),
             stats_tree: None,
+            search_tabs: Vec::new(),
+            search_tab: 0,
             prefs_open: false,
             category_edit: None,
             comment_edit: None,
@@ -220,11 +225,12 @@ impl App {
         self.settings.password_digest = self.settings.remember_password.then(|| digest.clone());
         self.password.clear();
         self.conn = Conn::Connecting;
-        self.worker.connect(ConnectOptions::new(
-            self.settings.host.trim(),
-            self.settings.port,
-            digest,
-        ));
+        let mut o = ConnectOptions::new(self.settings.host.trim(), self.settings.port, digest);
+        // Searches by ID, as amulegui: tabs, and the browses of peers'
+        // files among them.
+        o.capabilities
+            .push(remule_ec::codes::EC_TAG_CAN_MULTI_SEARCH);
+        self.worker.connect(o);
     }
 
     pub fn notify(&mut self, ok: bool, text: impl Into<String>) {
@@ -280,6 +286,13 @@ impl App {
                     self.shared = s;
                 }
                 Update::StatsTree(t) => self.stats_tree = Some(*t),
+                Update::SearchTabs(t) => {
+                    if self.search_tab != 0 && !t.iter().any(|x| x.id == self.search_tab) {
+                        self.search_tab = 0;
+                        self.worker.set_search_tab(0);
+                    }
+                    self.search_tabs = t;
+                }
                 Update::Prefs(p) => {
                     if self.prefs_open {
                         self.prefs_edit = Some(*p);

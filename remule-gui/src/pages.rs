@@ -343,6 +343,51 @@ impl App {
         self.clients_panel(ui);
     }
 
+    /// The search tabs (multi-search): the current search, then each the
+    /// daemon keeps, browses of a peer's files marked; ✖ closes one.
+    fn search_tab_row(&mut self, ui: &mut Ui) {
+        if self.search_tabs.is_empty() {
+            return;
+        }
+        let mut pick = None;
+        let mut close = None;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .selectable_label(self.search_tab == 0, "Current")
+                .clicked()
+            {
+                pick = Some(0);
+            }
+            for t in &self.search_tabs {
+                let icon = if t.is_browse() { "📂 " } else { "" };
+                let busy = if t.running { " …" } else { "" };
+                let label = format!("{icon}{} ({}){busy}", t.name, t.result_count);
+                if ui
+                    .selectable_label(self.search_tab == t.id, label)
+                    .clicked()
+                {
+                    pick = Some(t.id);
+                }
+                if ui.small_button("✖").on_hover_text("Close").clicked() {
+                    close = Some(t.id);
+                }
+            }
+        });
+        if let Some(id) = pick {
+            self.search_tab = id;
+            self.worker.set_search_tab(id);
+        }
+        if let Some(id) = close {
+            if self.search_tab == id {
+                self.search_tab = 0;
+                self.worker.set_search_tab(0);
+            }
+            self.worker
+                .job(move |c| c.search_close(id).map(|()| String::new()));
+        }
+        ui.separator();
+    }
+
     /// The category tabs over the downloads (`CMuleNotebook` of
     /// categories): All, then each category in its colour; right-click a
     /// category to delete it; a field to add one.
@@ -1391,12 +1436,14 @@ impl App {
                     };
                     self.search_results.clear();
                     self.search.running = true;
+                    self.search_tab = 0;
                     self.worker.search(self.search.kind, params);
                 }
                 _ => self.notify(false, "Sizes and sources must be numbers"),
             }
         }
 
+        self.search_tab_row(ui);
         let percent = self.search_progress.percent;
         ui.horizontal(|ui| {
             let frac = percent.map_or(0.0, |v| f32::from(v) / 100.0);

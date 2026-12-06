@@ -202,7 +202,8 @@ Source: `amule-remote-gui.cpp` (the EC glue), `amuleDlg.cpp`, `ServerWnd`/`Serve
 - Preferences (2026-12-06): a ⚙ Preferences dialog with the settings most changed: the nick, the ports and disabling UDP, the speed limits and the line's capacity, the connection and per-file source limits, eD2k and Kad, connecting at start and reconnecting; read when opened (`EC_OP_GET_PREFERENCES`, the general and connection pages), sent with Apply (`EC_OP_SET_PREFERENCES` at full detail, every flag by value).
 - A category edited (2026-12-06): its tab's Edit… opens `CatDialog`'s fields (title, folder, comment, colour, the priority new files get), sent with `EC_OP_UPDATE_CATEGORY`; a folder the daemon cannot use is kept as it was, so told.
 - Shared files' comments (2026-12-06): a Rating column; Comment and rate… (`CommentDialog`: a comment of up to 50 characters and a rating, `EC_OP_SHARED_FILE_SET_COMMENT`); under the list, the selected file's comment and others' Kad notes, with a Kad notes search.
-- Not yet: the other preference pages, chat, multi-search tabs, incremental (`EC_DETAIL_INC_UPDATE`) updates for very large lists, tray icon.
+- Search tabs (2026-12-06): the GUI logs in as a multi-search client (`EC_TAG_CAN_MULTI_SEARCH`); over the results, a tab for the current search and one for each the daemon keeps (`EC_OP_SEARCH_LIST`), browses of a peer's files (View files) marked, each showing its own results and progress (`EC_TAG_SEARCH_ID`), closed with ✖ (`EC_TAG_SEARCH_CLOSE`); a new search shows as the current one.
+- Not yet: the other preference pages, chat, incremental (`EC_DETAIL_INC_UPDATE`) updates for very large lists, tray icon.
 - **Milestone:** logs in to a real `amuled` and can search, download, pause/resume/cancel, and show stats. *Verified against `remuled` (13.3) and the C++ `amuled` (13.4), in CI: its requests at the model level, and the GUI itself opened on each page under Xvfb.*
 
 ### Later or never

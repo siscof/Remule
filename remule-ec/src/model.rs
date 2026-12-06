@@ -658,6 +658,27 @@ pub const FILE_TYPES: [(&str, &str); 8] = [
 ];
 
 /// `EC_OP_SEARCH_PROGRESS` for the single (legacy) search.
+/// A search the daemon keeps (multi-search): a query, or a browse of one
+/// peer's files (`browse_peer` its ECID, `kind` 4).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchTab {
+    pub id: u32,
+    /// The query, or the browsed peer's name.
+    pub name: String,
+    /// `SearchType`: 0 local, 1 global, 2 Kad, 4 browse, 5 all.
+    pub kind: u8,
+    pub running: bool,
+    pub result_count: u64,
+    pub browse_peer: u32,
+}
+
+impl SearchTab {
+    /// A browse of a peer's files ("View Files").
+    pub fn is_browse(&self) -> bool {
+        self.kind == 4
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SearchProgress {
     pub percent: Option<u8>,
@@ -869,16 +890,65 @@ impl Client {
     }
 
     pub fn search_results(&mut self) -> Result<Vec<SearchResult>, Error> {
-        let reply =
-            check(self.request(&Packet::new(EC_OP_SEARCH_RESULTS).with_detail(EC_DETAIL_FULL))?)?;
+        self.search_results_of(None)
+    }
+
+    pub fn search_progress(&mut self) -> Result<SearchProgress, Error> {
+        self.search_progress_of(None)
+    }
+
+    /// The results of the search by this ID (multi-search), or of the
+    /// current one.
+    pub fn search_results_of(&mut self, id: Option<u32>) -> Result<Vec<SearchResult>, Error> {
+        let mut p = Packet::new(EC_OP_SEARCH_RESULTS).with_detail(EC_DETAIL_FULL);
+        if let Some(id) = id {
+            p = p.with(Tag::int(EC_TAG_SEARCH_ID, id.into()));
+        }
+        let reply = check(self.request(&p)?)?;
         Ok(reply
             .tags_named(EC_TAG_SEARCHFILE)
             .map(SearchResult::from_tag)
             .collect())
     }
 
-    pub fn search_progress(&mut self) -> Result<SearchProgress, Error> {
-        let reply = check(self.request(&Packet::new(EC_OP_SEARCH_PROGRESS))?)?;
+    /// The searches this daemon keeps (multi-search, `EC_OP_SEARCH_LIST`),
+    /// browses of a peer's files among them.
+    pub fn search_list(&mut self) -> Result<Vec<SearchTab>, Error> {
+        let reply = check(self.request(&Packet::new(EC_OP_SEARCH_LIST))?)?;
+        Ok(reply
+            .tags
+            .iter()
+            .filter(|t| t.name == EC_TAG_SEARCH_ID)
+            .map(|t| SearchTab {
+                id: t.as_int() as u32,
+                name: t.child_str(EC_TAG_SEARCH_NAME),
+                kind: t.child_int(EC_TAG_SEARCH_LIFECYCLE_KIND) as u8,
+                running: t.child_int(EC_TAG_SEARCH_LIFECYCLE_STATE) == 1,
+                result_count: t.child_int(EC_TAG_SEARCH_RESULT_COUNT),
+                browse_peer: t.child_int(EC_TAG_CLIENT) as u32,
+            })
+            .collect())
+    }
+
+    /// Close a search's tab: stopped, its results freed.
+    pub fn search_close(&mut self, id: u32) -> Result<(), Error> {
+        check(
+            self.request(
+                &Packet::new(EC_OP_SEARCH_STOP)
+                    .with(Tag::int(EC_TAG_SEARCH_ID, id.into()))
+                    .with(Tag::empty(EC_TAG_SEARCH_CLOSE)),
+            )?,
+        )
+        .map(drop)
+    }
+
+    /// The progress of the search by this ID, or of the current one.
+    pub fn search_progress_of(&mut self, id: Option<u32>) -> Result<SearchProgress, Error> {
+        let mut p = Packet::new(EC_OP_SEARCH_PROGRESS);
+        if let Some(id) = id {
+            p = p.with(Tag::int(EC_TAG_SEARCH_ID, id.into()));
+        }
+        let reply = check(self.request(&p)?)?;
         let state = reply.tag(EC_TAG_SEARCH_LIFECYCLE_STATE).map(Tag::as_int);
         Ok(SearchProgress {
             percent: reply

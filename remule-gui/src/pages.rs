@@ -22,6 +22,11 @@ use crate::app::App;
 use crate::fmt;
 use crate::table::{self, by_name, right, Col};
 
+/// What a server's filter looks in: its name, address and description.
+fn server_filter_text(s: &Server) -> String {
+    format!("{} {} {}", s.name, s.address(), s.description)
+}
+
 pub fn server_id(s: &Server) -> u64 {
     (u64::from(u32::from_be_bytes(s.ip)) << 16) | u64::from(s.port)
 }
@@ -969,6 +974,19 @@ impl App {
                 });
                 self.worker.refresh_shared();
             }
+            ui.separator();
+            let shown = self
+                .shared
+                .iter()
+                .filter(|f| table::matches(&self.shared_filter, &f.name))
+                .count();
+            table::filter_box(
+                ui,
+                "shared_filter",
+                &mut self.shared_filter,
+                shown,
+                self.shared.len(),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let total: u64 = self.shared.iter().map(|f| f.size).sum();
                 ui.label(format!(
@@ -1063,7 +1081,13 @@ impl App {
         let mut verify: Vec<model::Hash> = Vec::new();
         let mut delete: Option<Vec<model::SharedFile>> = None;
         let can_delete = self.can_delete_complete();
-        let shared = &self.shared;
+        let shared_shown: Vec<SharedFile> = self
+            .shared
+            .iter()
+            .filter(|f| table::matches(&self.shared_filter, &f.name))
+            .cloned()
+            .collect();
+        let shared = &shared_shown;
         // The files above, the selected one's comments below.
         let list_height = (ui.available_height() * 0.7).max(160.0);
         ui.allocate_ui(egui::vec2(ui.available_width(), list_height), |ui| {
@@ -1319,6 +1343,19 @@ impl App {
                         .map(|()| "Updating the server list…".to_owned())
                 });
             }
+            ui.separator();
+            let shown = self
+                .servers
+                .iter()
+                .filter(|s| table::matches(&self.servers_filter, &server_filter_text(s)))
+                .count();
+            table::filter_box(
+                ui,
+                "servers_filter",
+                &mut self.servers_filter,
+                shown,
+                self.servers.len(),
+            );
         });
         ui.separator();
 
@@ -1408,7 +1445,13 @@ impl App {
         let mut set_static: Option<(u32, bool)> = None;
         let mut set_prio: Option<(u32, u32)> = None;
         let server_ids = &self.server_ids;
-        let servers = &self.servers;
+        let servers_shown: Vec<Server> = self
+            .servers
+            .iter()
+            .filter(|s| table::matches(&self.servers_filter, &server_filter_text(s)))
+            .cloned()
+            .collect();
+        let servers = &servers_shown;
         ui.allocate_ui(egui::vec2(ui.available_width(), table_height), |ui| {
             if let Some(cur) = current {
                 if let Some(s) = servers.iter().find(|s| server_id(s) == cur) {
@@ -1757,6 +1800,19 @@ impl App {
             {
                 self.download(sel);
             }
+            ui.separator();
+            let shown = self
+                .search_results
+                .iter()
+                .filter(|r| table::matches(&self.results_filter, &r.name))
+                .count();
+            table::filter_box(
+                ui,
+                "results_filter",
+                &mut self.results_filter,
+                shown,
+                self.search_results.len(),
+            );
         });
         ui.separator();
 
@@ -1820,7 +1876,13 @@ impl App {
         ];
         let mut dl = None;
         let mut copy_links = None;
-        let results = &self.search_results;
+        let results_shown: Vec<SearchResult> = self
+            .search_results
+            .iter()
+            .filter(|r| table::matches(&self.results_filter, &r.name))
+            .cloned()
+            .collect();
+        let results = &results_shown;
         let dbl = table::show(
             ui,
             "results",
@@ -1855,7 +1917,7 @@ impl App {
             },
         );
         if let Some(i) = dbl {
-            dl = Some(vec![self.search_results[i].hash]);
+            dl = Some(vec![results[i].hash]);
         }
         if let Some(h) = dl {
             self.download(h);

@@ -81,6 +81,8 @@ enum Cmd {
     Search(SearchKind, SearchParams),
     SearchStop,
     RefreshShared,
+    /// Everything fetched again at the next poll.
+    RefreshAll,
     LoadPrefs,
     /// Show this search's results (0: the current search's).
     SearchTab(u32),
@@ -131,6 +133,10 @@ impl Worker {
 
     pub fn refresh_shared(&self) {
         let _ = self.tx.send(Cmd::RefreshShared);
+    }
+
+    pub fn refresh_all(&self) {
+        let _ = self.tx.send(Cmd::RefreshAll);
     }
 
     /// The search tab shown (0: the current search).
@@ -298,6 +304,7 @@ impl Loop {
                 }
             }
             Cmd::RefreshShared => self.due.shared = None,
+            Cmd::RefreshAll => self.due = Due::default(),
             Cmd::SearchTab(id) => {
                 self.search_tab = id;
                 self.due.search = None;

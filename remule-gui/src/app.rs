@@ -44,6 +44,68 @@ impl Default for Settings {
     }
 }
 
+/// What a shortcut does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Page(Page),
+    Prefs,
+    Refresh,
+}
+
+/// A key, with Ctrl (Cmd on macOS) or not, and what it does.
+pub struct Shortcut {
+    pub key: egui::Key,
+    pub command: bool,
+    pub action: Action,
+}
+
+impl Shortcut {
+    /// Ctrl+1 to Ctrl+6 the pages in the toolbar's order, Ctrl+P the
+    /// preferences, F5 everything fetched again.
+    pub const ALL: [Shortcut; 8] = [
+        Shortcut {
+            key: egui::Key::Num1,
+            command: true,
+            action: Action::Page(Page::Networks),
+        },
+        Shortcut {
+            key: egui::Key::Num2,
+            command: true,
+            action: Action::Page(Page::Searches),
+        },
+        Shortcut {
+            key: egui::Key::Num3,
+            command: true,
+            action: Action::Page(Page::Transfers),
+        },
+        Shortcut {
+            key: egui::Key::Num4,
+            command: true,
+            action: Action::Page(Page::Shared),
+        },
+        Shortcut {
+            key: egui::Key::Num5,
+            command: true,
+            action: Action::Page(Page::Statistics),
+        },
+        Shortcut {
+            key: egui::Key::Num6,
+            command: true,
+            action: Action::Page(Page::Messages),
+        },
+        Shortcut {
+            key: egui::Key::P,
+            command: true,
+            action: Action::Prefs,
+        },
+        Shortcut {
+            key: egui::Key::F5,
+            command: false,
+            action: Action::Refresh,
+        },
+    ];
+}
+
 /// The tabs under the downloads, as aMule's transfer window has them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClientsTab {
@@ -437,13 +499,10 @@ impl App {
             ] {
                 if ui
                     .selectable_label(self.settings.page == page, RichText::new(label).size(15.0))
+                    .on_hover_text(format!("Ctrl+{}", page as u8 + 1))
                     .clicked()
                 {
-                    self.settings.page = page;
-                    self.worker.set_page(page);
-                    if page == Page::Shared {
-                        self.worker.refresh_shared();
-                    }
+                    self.show_page(page);
                 }
             }
             ui.separator();
@@ -469,6 +528,37 @@ impl App {
                 }
             });
         });
+    }
+
+    /// A page shown, its data asked for.
+    pub fn show_page(&mut self, page: Page) {
+        self.settings.page = page;
+        self.worker.set_page(page);
+        if page == Page::Shared {
+            self.worker.refresh_shared();
+        }
+    }
+
+    /// The keyboard shortcuts, unless a text field has the keys.
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let pressed = ctx.input(|i| {
+            Shortcut::ALL
+                .iter()
+                .find(|s| i.key_pressed(s.key) && i.modifiers.command == s.command)
+                .map(|s| s.action)
+        });
+        match pressed {
+            Some(Action::Page(p)) => self.show_page(p),
+            Some(Action::Prefs) => self.open_prefs(),
+            Some(Action::Refresh) => {
+                self.worker.refresh_all();
+                self.notify(true, "Refreshing");
+            }
+            None => {}
+        }
     }
 
     fn status_bar(&self, ui: &mut egui::Ui) {
@@ -642,6 +732,7 @@ impl eframe::App for App {
             self.connect_dialog(ctx);
             return;
         }
+        self.shortcuts(ctx);
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.add_space(4.0);
             self.toolbar(ui);
@@ -670,5 +761,38 @@ impl eframe::App for App {
             self.settings.password_digest = None;
         }
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
+    }
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::{Action, Shortcut};
+    use crate::worker::Page;
+
+    /// Ctrl+N is the toolbar's Nth page, no key is used twice.
+    #[test]
+    fn shortcuts_follow_the_toolbar() {
+        let keys = [
+            eframe::egui::Key::Num1,
+            eframe::egui::Key::Num2,
+            eframe::egui::Key::Num3,
+            eframe::egui::Key::Num4,
+            eframe::egui::Key::Num5,
+            eframe::egui::Key::Num6,
+        ];
+        for s in &Shortcut::ALL {
+            if let Action::Page(p) = s.action {
+                assert_eq!(s.key, keys[p as usize], "{p:?}");
+                assert!(s.command);
+            }
+        }
+        for (i, a) in Shortcut::ALL.iter().enumerate() {
+            for b in &Shortcut::ALL[i + 1..] {
+                assert!(a.key != b.key || a.command != b.command, "{:?}", a.key);
+            }
+        }
+        assert!(Shortcut::ALL
+            .iter()
+            .any(|s| s.action == Action::Page(Page::Messages)));
     }
 }

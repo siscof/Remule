@@ -1467,6 +1467,33 @@ async fn remule_gui_s_preferences_against_a_running_daemon() {
         t3.source_reask_ms = 60000;
         c.set_tweak_prefs(&t3).unwrap();
         assert_eq!(c.tweak_prefs().unwrap().source_reask_ms, 15 * 60000);
+        // The Kad and GeoIP pages: remuled's defaults, then changed and
+        // read back (the state is the daemon's, left as it is).
+        let k = c.kad_geo_prefs().unwrap();
+        assert!(k.kad_nodes_url.ends_with("nodes.dat"));
+        assert!(k.kad_protocol10 && !k.kad_strict_aich);
+        assert!(k.geoip_supported && k.geoip_enabled && k.geoip_auto_update);
+        assert_eq!(k.geoip_source, 0, "DB-IP");
+        let mut k2 = k.clone();
+        k2.kad_nodes_url = "http://example.invalid/nodes.dat".into();
+        k2.kad_strict_aich = true;
+        k2.geoip_source = 2;
+        k2.geoip_custom_url = "http://example.invalid/geo.mmdb".into();
+        k2.geoip_auto_update = false;
+        c.set_kad_geo_prefs(&k2).unwrap();
+        let k3 = c.kad_geo_prefs().unwrap();
+        assert_eq!(
+            (
+                &k3.kad_nodes_url,
+                k3.kad_strict_aich,
+                k3.geoip_source,
+                &k3.geoip_custom_url,
+                k3.geoip_auto_update
+            ),
+            (&k2.kad_nodes_url, true, 2, &k2.geoip_custom_url, false)
+        );
+        // "Update now" accepted (no download is made under test).
+        c.geoip_update_now().unwrap();
         // The network settings: no binding, no proxy, at first; the proxy
         // set (its password sent, never read back) and UPnP's port.
         let net = c.network_prefs().unwrap();

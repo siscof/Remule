@@ -49,6 +49,8 @@ pub struct PrefsEdit {
     pub shared: Vec<SharedDir>,
     /// A folder being added.
     pub new_shared: SharedDir,
+    /// A server list URL being added.
+    pub new_server_url: String,
     pub page: PrefsPage,
 }
 
@@ -112,7 +114,7 @@ pub fn file_fields(ui: &mut Ui, f: &mut FilePrefs) {
 }
 
 /// The Server list page's fields.
-pub fn server_fields(ui: &mut Ui, s: &mut ServerPrefs) {
+pub fn server_fields(ui: &mut Ui, s: &mut ServerPrefs, new_url: &mut String) {
     ui.checkbox(&mut s.auto_update, "Update the server list at start");
     ui.checkbox(&mut s.add_from_server, "Add the servers a server tells of");
     ui.checkbox(&mut s.add_from_client, "Add the servers clients tell of");
@@ -133,6 +135,45 @@ pub fn server_fields(ui: &mut Ui, s: &mut ServerPrefs) {
         .show(ui, |ui| {
             number(ui, "…after", &mut s.dead_retries, 100, "failed tries");
         });
+    ui.separator();
+    ui.strong("Update the list from");
+    let mut remove = None;
+    for (i, u) in s.urls.iter().enumerate() {
+        ui.horizontal(|ui| {
+            if ui.small_button("✖").on_hover_text("Remove").clicked() {
+                remove = Some(i);
+            }
+            ui.label(u);
+        });
+    }
+    if let Some(i) = remove {
+        s.urls.remove(i);
+    }
+    if s.urls.is_empty() {
+        ui.label(egui::RichText::new("No sources: the list is updated by hand only.").weak());
+    }
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(new_url)
+                .hint_text("https://…/server.met")
+                .desired_width(300.0),
+        );
+        let url = new_url.trim();
+        let ok = is_list_url(url) && !s.urls.iter().any(|u| u == url);
+        if ui.add_enabled(ok, egui::Button::new("Add")).clicked() {
+            s.urls.push(url.to_owned());
+            new_url.clear();
+        }
+    });
+}
+
+/// A server list source the daemon takes: http or https, with a host, and
+/// no spaces.
+fn is_list_url(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"));
+    rest.is_some_and(|r| !r.is_empty() && !r.starts_with('/') && !url.contains(char::is_whitespace))
 }
 
 /// A port field.
@@ -871,7 +912,9 @@ impl App {
                         }
                         PrefsPage::Files => file_fields(ui, &mut p.files),
                         PrefsPage::Folders => folder_fields(ui, p),
-                        PrefsPage::Servers => server_fields(ui, &mut p.servers),
+                        PrefsPage::Servers => {
+                            server_fields(ui, &mut p.servers, &mut p.new_server_url)
+                        }
                         PrefsPage::Security => security_fields(ui, &mut p.security),
                         PrefsPage::Messages => message_fields(ui, &mut p.messages),
                         PrefsPage::Tweaks => tweak_fields(ui, &mut p.tweaks),
@@ -964,6 +1007,23 @@ mod tests {
         );
         r.ec_enabled = false;
         assert_eq!(super::listener_text(&r), "Off");
+    }
+
+    /// Server list sources as the daemon takes them.
+    #[test]
+    fn server_list_urls_are_http_with_a_host() {
+        assert!(super::is_list_url("http://example.org/server.met"));
+        assert!(super::is_list_url("https://example.org"));
+        for bad in [
+            "",
+            "ftp://x/y",
+            "http://",
+            "http:///x",
+            "https://a b/c",
+            "example.org",
+        ] {
+            assert!(!super::is_list_url(bad), "{bad}");
+        }
     }
 
     /// A number field keeps digits only, within its maximum.

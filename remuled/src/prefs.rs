@@ -1895,6 +1895,43 @@ impl PrefStore {
         let mut changed: Vec<u16> = Vec::new();
         let mut refused: Vec<String> = Vec::new();
 
+        // `Apply`: the server list sources checked before any other
+        // preference changes; one not valid fails the whole request.
+        if let Some(page) = req.tags.iter().find(|t| t.name == SERVERS) {
+            let urls = if let Some(list) = page.child(EC_TAG_SERVERS_URL_LIST) {
+                Some(server_url_list(list))
+            } else {
+                // `SetEd2kServersUrl`: the first source replaced, the rest
+                // kept; empty, it is dropped.
+                page.child(EC_TAG_SERVERS_UPDATE_URL).map(|u| {
+                    let mut urls = self.server_urls.clone();
+                    if !urls.is_empty() {
+                        urls.remove(0);
+                    }
+                    let u = u.as_str();
+                    if !u.is_empty() {
+                        urls.insert(0, u);
+                    }
+                    let mut list = Tag::empty(EC_TAG_SERVERS_URL_LIST);
+                    list.children = urls.iter().map(|u| Tag::string(EC_TAG_STRING, u)).collect();
+                    server_url_list(&list)
+                })
+            };
+            match urls {
+                None => {}
+                Some(Some(urls)) => self.set_server_urls(urls),
+                Some(None) => {
+                    return Packet::new(EC_OP_FAILED).with(Tag::string(
+                        EC_TAG_STRING,
+                        &format!(
+                            "Could not save server list sources to {}. Check the URLs and \
+                             file permissions.",
+                            self.config.join("addresses.dat").display()
+                        ),
+                    ));
+                }
+            }
+        }
         for page in &req.tags {
             if !PAGES.iter().any(|&(_, p)| p == page.name) {
                 continue;
@@ -1919,19 +1956,6 @@ impl PrefStore {
                     }) {
                         warn!("{e}");
                     }
-                }
-            }
-            if page.name == SERVERS {
-                if let Some(list) = page.child(EC_TAG_SERVERS_URL_LIST) {
-                    let urls: Vec<String> = list
-                        .children
-                        .iter()
-                        .filter(|t| t.name == EC_TAG_STRING)
-                        .map(Tag::as_str)
-                        .collect();
-                    self.set_server_urls(urls);
-                } else if let Some(url) = page.child(EC_TAG_SERVERS_UPDATE_URL) {
-                    self.set_server_urls(vec![url.as_str()]);
                 }
             }
             for r in rows_of(page.name) {
@@ -2157,6 +2181,31 @@ fn ports_free(tcp: u16, udp: u16, tcp_changed: bool, udp_changed: bool) -> Resul
             .map_err(|e| format!("Could not listen on UDP port {udp}: {e}"))?;
     }
     Ok(())
+}
+
+/// `EC_TAG_SERVERS_URL_LIST` as `Apply` takes it: an empty container or a
+/// count of string children, each a valid URL; each kept once, in order.
+/// `None`: refused.
+pub(crate) fn server_url_list(list: &Tag) -> Option<Vec<String>> {
+    let shape = (list.ty == EC_TAGTYPE_CUSTOM && list.data.is_empty())
+        || (list.is_int() && list.as_int() == list.children.len() as u64);
+    if !shape {
+        return None;
+    }
+    let mut urls: Vec<String> = Vec::new();
+    for t in &list.children {
+        if t.name != EC_TAG_STRING || t.ty != EC_TAGTYPE_STRING {
+            return None;
+        }
+        let url = t.as_str();
+        if !crate::ec_servers::valid_list_url(&url) {
+            return None;
+        }
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    }
+    Some(urls)
 }
 
 /// A count with each item as a string child (`EC_TAG_DIRECTORIES_SHARED`).

@@ -35,6 +35,9 @@ pub struct Settings {
     /// The look: light, dark or as the system has it; the text's size.
     pub theme: Theme,
     pub zoom: f32,
+    /// Each list's sorting: its column and whether reversed, by the
+    /// list's name.
+    pub sorting: std::collections::BTreeMap<String, (usize, bool)>,
 }
 
 /// The GUI's colours.
@@ -83,6 +86,7 @@ impl Default for Settings {
             profiles: Vec::new(),
             theme: Theme::System,
             zoom: 1.0,
+            sorting: Default::default(),
         }
     }
 }
@@ -442,7 +446,26 @@ impl App {
         } else if app.settings.remember_password && app.settings.password_digest.is_some() {
             app.connect();
         }
+        let sorting = app.settings.sorting.clone();
+        for (name, t) in app.tables() {
+            if let Some(&(col, desc)) = sorting.get(name) {
+                t.sort_col = col;
+                t.descending = desc;
+            }
+        }
         app
+    }
+
+    /// The lists whose sorting is kept, by name.
+    fn tables(&mut self) -> [(&'static str, &mut TableState); 6] {
+        [
+            ("downloads", &mut self.downloads_table),
+            ("shared", &mut self.shared_table),
+            ("servers", &mut self.servers_table),
+            ("clients", &mut self.clients_table),
+            ("friends", &mut self.friends_table),
+            ("results", &mut self.search_table),
+        ]
     }
 
     fn connect(&mut self) {
@@ -1134,6 +1157,12 @@ impl eframe::App for App {
         if !self.settings.remember_password {
             self.settings.password_digest = None;
         }
+        let sorting: std::collections::BTreeMap<String, (usize, bool)> = self
+            .tables()
+            .into_iter()
+            .map(|(name, t)| (name.to_owned(), (t.sort_col, t.descending)))
+            .collect();
+        self.settings.sorting = sorting;
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
     }
 }
@@ -1151,6 +1180,7 @@ mod settings_tests {
         assert_eq!((s.host.as_str(), s.port), ("nas.local", 4713));
         assert!(s.profiles.is_empty());
         assert_eq!((s.theme, s.zoom), (super::Theme::System, 1.0), "defaults");
+        assert!(s.sorting.is_empty());
         let back: Settings = ron::from_str(&ron::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.host, "nas.local");
     }

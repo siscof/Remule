@@ -1876,6 +1876,16 @@ impl Client {
         check(self.request(&Packet::new(EC_OP_RESET_LOG))?).map(drop)
     }
 
+    /// A file renamed (`EC_OP_RENAME_FILE`, as amulegui's `RenameFile`
+    /// sends it): a download in progress, or a complete shared file on
+    /// disk. The name must be a plain file name.
+    pub fn rename_file(&mut self, hash: Hash, name: &str) -> Result<(), Error> {
+        let p = Packet::new(EC_OP_RENAME_FILE)
+            .with(Tag::hash(EC_TAG_KNOWNFILE, hash))
+            .with(Tag::string(EC_TAG_PARTFILE_NAME, name));
+        check(self.request(&p)?).map(drop)
+    }
+
     /// The Folders page.
     pub fn dir_prefs(&mut self) -> Result<DirPrefs, Error> {
         Ok(DirPrefs::from_packet(

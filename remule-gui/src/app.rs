@@ -108,6 +108,8 @@ pub struct App {
     /// A shared file's comment and rating being edited: its hash and name,
     /// the comment, the rating.
     pub comment_edit: Option<(remule_ec::model::Hash, String, String, u8)>,
+    /// A file being renamed: its hash, its name, the name typed.
+    pub rename_edit: Option<(remule_ec::model::Hash, String, String)>,
     pub prefs_edit: Option<crate::prefs::PrefsEdit>,
     /// `--prefs`: the dialog opened on this page once logged in.
     pub prefs_at_start: Option<crate::prefs::PrefsPage>,
@@ -191,6 +193,7 @@ impl App {
             prefs_open: false,
             category_edit: None,
             comment_edit: None,
+            rename_edit: None,
             prefs_edit: None,
             prefs_at_start,
             categories: Vec::new(),
@@ -618,6 +621,7 @@ impl eframe::App for App {
         self.prefs_dialog(ctx);
         self.category_dialog(ctx);
         self.comment_dialog(ctx);
+        self.rename_dialog(ctx);
         self.notices(ctx);
     }
 

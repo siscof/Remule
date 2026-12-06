@@ -601,6 +601,13 @@ fn listener_text(r: &RemotePrefs) -> String {
     )
 }
 
+/// A name the daemon takes for a file (`IsBareFileName`): not empty, no
+/// folder in it, not `.` or `..`.
+pub fn plain_name(name: &str) -> bool {
+    let n = name.trim();
+    !n.is_empty() && n != "." && n != ".." && !n.contains(['/', '\\'])
+}
+
 /// The Security page's fields.
 pub fn security_fields(ui: &mut Ui, s: &mut SecurityPrefs) {
     ui.strong("IP filter");
@@ -853,6 +860,53 @@ impl App {
         }
     }
 
+    /// The rename dialog, while a file is renamed: a download, or a
+    /// complete shared file.
+    pub fn rename_dialog(&mut self, ctx: &egui::Context) {
+        let Some((hash, old, new)) = self.rename_edit.as_mut() else {
+            return;
+        };
+        let (hash, old) = (*hash, old.clone());
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        egui::Window::new("Rename")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(format!("New name for {old}:"));
+                let r = ui.add(egui::TextEdit::singleline(new).desired_width(360.0));
+                let ok = plain_name(new);
+                if !ok && !new.trim().is_empty() {
+                    ui.label(egui::RichText::new("A plain file name, not a path.").weak());
+                }
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(ok, egui::Button::new("Rename")).clicked() || (ok && enter) {
+                        apply = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if apply {
+            if let Some((_, _, new)) = self.rename_edit.take() {
+                let new = new.trim().to_owned();
+                self.worker.job(move |c| {
+                    c.rename_file(hash, &new)
+                        .map(|()| format!("Renamed to {new}"))
+                });
+                self.worker.refresh_shared();
+            }
+        }
+        if cancel || !open {
+            self.rename_edit = None;
+        }
+    }
+
     /// The category dialog (`CatDialog`), while a category is edited.
     pub fn category_dialog(&mut self, ctx: &egui::Context) {
         if self.category_edit.is_none() {
@@ -1049,6 +1103,15 @@ mod tests {
             assert_eq!(page.name(), name);
         }
         assert_eq!(PrefsPage::from_name("nope"), None);
+    }
+
+    /// A file is renamed to a plain name only.
+    #[test]
+    fn a_new_name_is_a_plain_name() {
+        assert!(super::plain_name("film (2).mkv"));
+        for bad in ["", "  ", ".", "..", "a/b", "../x", "a\\b"] {
+            assert!(!super::plain_name(bad), "{bad}");
+        }
     }
 
     /// A number field keeps digits only, within its maximum.

@@ -222,6 +222,7 @@ impl App {
         let mut prio: Option<u8> = None;
         let mut cancel = false;
         let mut copy_links: Option<String> = None;
+        let mut rename: Option<(model::Hash, String)> = None;
         let mut set_cat: Option<(Vec<(model::Hash, u32)>, u32)> = None;
         // The category tab shown: its downloads only (0, "All": every one).
         let shown_cat = u64::from(self.category_shown);
@@ -289,6 +290,17 @@ impl App {
                             });
                         }
                         ui.separator();
+                        let one = downloads
+                            .iter()
+                            .filter(|f| sel.contains(&pf_id(f)))
+                            .collect::<Vec<_>>();
+                        if ui
+                            .add_enabled(one.len() == 1, egui::Button::new("Rename…"))
+                            .clicked()
+                        {
+                            rename = one.first().map(|f| (f.hash, f.name.clone()));
+                            ui.close_menu();
+                        }
                         if ui.button("Copy ed2k link").clicked() {
                             copy_links = Some(
                                 downloads
@@ -338,6 +350,9 @@ impl App {
         if let Some((t, cat)) = set_cat {
             self.worker
                 .job(move |c| c.set_download_category(&t, cat).map(|()| String::new()));
+        }
+        if let Some((hash, name)) = rename {
+            self.rename_edit = Some((hash, name.clone(), name));
         }
         ui.separator();
         self.clients_panel(ui);

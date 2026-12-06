@@ -1712,6 +1712,37 @@ async fn remule_gui_s_network_actions_against_a_running_daemon() {
         .unwrap();
 }
 
+/// remule-gui's file and server actions against a running remuled: a
+/// download renamed (a path refused).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remule_gui_s_file_actions_against_a_running_daemon() {
+    let (_d, ec_port, daemon) = searching_daemon("gui-fileacts", Vec::new()).await;
+    tokio::task::spawn_blocking(move || {
+        let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        let link = format!("ed2k://|file|Old%20Name.iso|5000000|{}|/", "AB".repeat(16));
+        c.add_links(&[link]).unwrap();
+        let find = |c: &mut Client, name: &str| {
+            c.download_queue()
+                .unwrap()
+                .into_iter()
+                .find(|f| f.name == name)
+        };
+        let f = find(&mut c, "Old Name.iso").expect("added");
+        c.rename_file(f.hash, "New Name.iso").unwrap();
+        assert!(find(&mut c, "New Name.iso").is_some(), "renamed");
+        assert!(c.rename_file(f.hash, "../escape.iso").is_err(), "a path");
+        assert!(find(&mut c, "New Name.iso").is_some(), "kept");
+        let _ = c.request(&Packet::new(EC_OP_SHUTDOWN));
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
+}
+
 /// remule-gui's categories against a running remuled: the default one
 /// alone at first; one created (its folder the incoming one), a download
 /// put in it, renamed, then deleted and the download back in the default.

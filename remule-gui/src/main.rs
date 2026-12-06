@@ -6,8 +6,10 @@
 //! `remuled` once that speaks EC (MIGRATION_PLAN.md, Phase 11).
 //!
 //!     remule-gui [-h|--host HOST] [-p|--port PORT] [-P|--password PASSWORD] [--page PAGE]
-//!                [--prefs PREFS_PAGE]
+//!                [--prefs PREFS_PAGE] [LINK...]
 //!
+//! Each ed2k:// or magnet: LINK is added once logged in, as amulegui adds
+//! the links it is given (a browser's link handler).
 //! The options are the ones aMule's EC tools take (ExternalConnector.cpp).
 //! Given a password, the GUI connects straight away. With `--prefs`, the
 //! preferences dialog opens on that page once logged in, and says on
@@ -31,12 +33,24 @@ pub struct Args {
     pub password: Option<String>,
     pub page: Option<worker::Page>,
     pub prefs: Option<prefs::PrefsPage>,
+    /// Links to add once logged in.
+    pub links: Vec<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
+    parse_from(std::env::args().skip(1))
+}
+
+/// The options given, the program's name left out.
+fn parse_from(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut a = Args::default();
-    let mut it = std::env::args().skip(1);
+    let mut it = args;
     while let Some(arg) = it.next() {
+        // A link, whole: it may hold '='.
+        if app::links_in(&arg) == [arg.trim()] {
+            a.links.push(arg.trim().to_owned());
+            continue;
+        }
         let (key, inline) = match arg.split_once('=') {
             Some((k, v)) => (k.to_owned(), Some(v.to_owned())),
             None => (arg.clone(), None),
@@ -86,6 +100,35 @@ fn parse_args() -> Result<Args, String> {
         }
     }
     Ok(a)
+}
+
+#[cfg(test)]
+mod tests {
+    fn parse(args: &[&str]) -> Result<super::Args, String> {
+        super::parse_from(args.iter().map(|s| s.to_string()))
+    }
+
+    /// Links are taken whole, beside the options; anything else is not.
+    #[test]
+    fn links_are_taken_from_the_command_line() {
+        let a = parse(&[
+            "-h",
+            "nas",
+            "ed2k://|file|a.iso|10|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/",
+            "magnet:?xt=urn:ed2k:aa&xl=1&dn=a",
+        ])
+        .unwrap();
+        assert_eq!(a.host.as_deref(), Some("nas"));
+        assert_eq!(
+            a.links,
+            [
+                "ed2k://|file|a.iso|10|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/",
+                "magnet:?xt=urn:ed2k:aa&xl=1&dn=a"
+            ]
+        );
+        assert!(parse(&["http://example.org"]).is_err());
+        assert!(parse(&["--page=shared"]).unwrap().page.is_some());
+    }
 }
 
 fn main() -> eframe::Result {

@@ -228,6 +228,8 @@ pub struct App {
     pub session: Option<ConnectOptions>,
     /// A reconnection under way: tries so far, and when the next is due.
     pub reconnect: Option<(u32, Instant)>,
+    /// Links from the command line, added once logged in.
+    pub pending_links: Vec<String>,
     /// Whether a downloads list has come since logging in: the first
     /// tells no completions (they were complete before).
     pub downloads_seen: bool,
@@ -348,6 +350,7 @@ impl App {
             log_filter: String::new(),
             session: None,
             reconnect: None,
+            pending_links: args.links.clone(),
             downloads_seen: false,
             details: None,
             downloads_state: crate::pages::StateFilter::All,
@@ -474,6 +477,13 @@ impl App {
                 Update::Connected(info) => {
                     self.downloads_seen = false;
                     self.reconnect = None;
+                    if !self.pending_links.is_empty() {
+                        let links = std::mem::take(&mut self.pending_links);
+                        let n = links.len();
+                        self.worker.job(move |c| {
+                            c.add_links(&links).map(|()| format!("Added {n} link(s)"))
+                        });
+                    }
                     self.log.push_back(format!(
                         "Connected to aMule {} ({})",
                         info.version, info.cipher

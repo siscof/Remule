@@ -203,6 +203,19 @@ impl App {
                 self.worker
                     .job(move |c| c.clear_completed(&done).map(|()| String::new()));
             }
+            ui.separator();
+            let shown = self
+                .downloads
+                .iter()
+                .filter(|f| table::matches(&self.downloads_filter, &f.name))
+                .count();
+            table::filter_box(
+                ui,
+                "downloads_filter",
+                &mut self.downloads_filter,
+                shown,
+                self.downloads.len(),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let total: u64 = self.downloads.iter().map(|f| f.speed).sum();
                 ui.label(format!(
@@ -230,6 +243,7 @@ impl App {
             .downloads
             .iter()
             .filter(|f| shown_cat == 0 || f.category == shown_cat)
+            .filter(|f| table::matches(&self.downloads_filter, &f.name))
             .cloned()
             .collect();
         let downloads = &shown;

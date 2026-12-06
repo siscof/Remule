@@ -142,3 +142,50 @@ pub fn right(ui: &mut Ui, text: impl Into<egui::WidgetText>) {
 pub fn by_name(a: &str, b: &str) -> Ordering {
     a.to_lowercase().cmp(&b.to_lowercase())
 }
+
+/// Whether `text` passes a list's filter: every word typed appears in it,
+/// whatever the case. An empty filter passes everything.
+pub fn matches(filter: &str, text: &str) -> bool {
+    let text = text.to_lowercase();
+    filter
+        .split_whitespace()
+        .all(|w| text.contains(&w.to_lowercase()))
+}
+
+/// A list's filter box: what is typed, a ✖ to clear it. `shown` of
+/// `total` rows pass.
+pub fn filter_box(ui: &mut Ui, salt: &str, filter: &mut String, shown: usize, total: usize) {
+    ui.push_id(salt, |ui| {
+        ui.label("🔎");
+        ui.add(
+            egui::TextEdit::singleline(filter)
+                .hint_text("filter")
+                .desired_width(160.0),
+        );
+        if !filter.is_empty() {
+            if ui
+                .small_button("✖")
+                .on_hover_text("Clear the filter")
+                .clicked()
+            {
+                filter.clear();
+            }
+            ui.label(RichText::new(format!("{shown} of {total}")).weak());
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every word, in any case, anywhere in the text.
+    #[test]
+    fn a_filter_needs_every_word() {
+        use super::matches;
+        assert!(matches("", "anything"));
+        assert!(matches("  ", "anything"));
+        assert!(matches("ubuntu", "Ubuntu 24.04 Desktop.iso"));
+        assert!(matches("iso UBUNTU", "Ubuntu 24.04 Desktop.iso"));
+        assert!(!matches("ubuntu debian", "Ubuntu 24.04 Desktop.iso"));
+        assert!(matches("24.04", "Ubuntu 24.04 Desktop.iso"));
+    }
+}

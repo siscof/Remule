@@ -80,6 +80,8 @@ pub struct App {
     pub downloads: Vec<PartFile>,
     pub downloads_table: TableState,
     pub link_input: String,
+    /// The lists' filters (`table::filter_box`).
+    pub downloads_filter: String,
     pub confirm_cancel: Option<Vec<(remule_ec::model::Hash, u32, String)>>,
     /// Shared files to delete from disk, once confirmed.
     pub confirm_delete: Option<Vec<remule_ec::model::SharedFile>>,
@@ -186,6 +188,7 @@ impl App {
             downloads: Vec::new(),
             downloads_table: TableState::sorted_by(0, false),
             link_input: String::new(),
+            downloads_filter: String::new(),
             confirm_cancel: None,
             confirm_delete: None,
             shared: Vec::new(),

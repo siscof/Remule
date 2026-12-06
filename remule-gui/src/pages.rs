@@ -1301,6 +1301,25 @@ impl App {
                     );
                 });
         });
+        // aMule's statistics tree (`StatisticsDlg`'s tree), as the daemon
+        // keeps it.
+        ui.separator();
+        ui.strong("Statistics tree");
+        match &self.stats_tree {
+            None => {
+                ui.label("Waiting for the statistics tree…");
+            }
+            Some(tree) => {
+                egui::ScrollArea::vertical()
+                    .id_salt("stats_tree")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (i, n) in tree.children.iter().enumerate() {
+                            stat_node(ui, n, &i.to_string(), 0);
+                        }
+                    });
+            }
+        }
     }
 }
 
@@ -1310,6 +1329,22 @@ fn limit(bytes_per_sec: u64) -> String {
     } else {
         fmt::speed(bytes_per_sec)
     }
+}
+
+/// A node of the statistics tree: a branch that opens, or a line.
+fn stat_node(ui: &mut Ui, n: &remule_ec::stattree::StatNode, path: &str, depth: usize) {
+    if n.children.is_empty() {
+        ui.label(&n.label);
+        return;
+    }
+    egui::CollapsingHeader::new(&n.label)
+        .id_salt(format!("stat/{path}"))
+        .default_open(depth == 0)
+        .show(ui, |ui| {
+            for (i, c) in n.children.iter().enumerate() {
+                stat_node(ui, c, &format!("{path}/{i}"), depth + 1);
+            }
+        });
 }
 
 fn friend_id(f: &remule_ec::updates::Friend) -> u64 {

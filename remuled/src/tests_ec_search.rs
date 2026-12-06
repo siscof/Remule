@@ -1240,6 +1240,46 @@ async fn remule_gui_s_friends_against_a_running_daemon() {
         .unwrap();
 }
 
+/// remule-gui's statistics tree against a running remuled: the whole tree,
+/// every label filled in (no `%` placeholder left), with the transfer
+/// branch among the top ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remule_gui_s_statistics_tree_against_a_running_daemon() {
+    let (_d, ec_port, daemon) = searching_daemon("gui-tree", Vec::new()).await;
+    tokio::task::spawn_blocking(move || {
+        let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        let tree = c.stats_tree().unwrap();
+        assert!(!tree.children.is_empty());
+        assert!(
+            tree.children
+                .iter()
+                .any(|n| n.label.starts_with("Transfer")),
+            "{:?}",
+            tree.children.iter().map(|n| &n.label).collect::<Vec<_>>()
+        );
+        fn walk(n: &remule_ec::stattree::StatNode, f: &mut dyn FnMut(&str)) {
+            f(&n.label);
+            for c in &n.children {
+                walk(c, f);
+            }
+        }
+        let mut count = 0;
+        walk(&tree, &mut |l| {
+            count += 1;
+            assert!(!l.contains("%s") && !l.contains("%llu"), "unfilled: {l}");
+        });
+        assert!(count > 20, "{count} nodes");
+        let _ = c.request(&Packet::new(EC_OP_SHUTDOWN));
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
+}
+
 /// remule-gui's client lists against a running remuled: a link with a
 /// source (in TEST-NET-3: never reached, never filtered as LAN) gives a
 /// download source, which the incremental update lists as a client, whole,

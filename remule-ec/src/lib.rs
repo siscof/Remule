@@ -23,6 +23,7 @@ pub mod model;
 pub mod rle;
 pub mod server;
 pub mod srp;
+pub mod stattree;
 pub mod tag;
 pub mod updates;
 

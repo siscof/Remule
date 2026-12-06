@@ -54,6 +54,7 @@ pub enum Update {
     Servers(Vec<Server>),
     Search(Vec<SearchResult>, SearchProgress),
     Friends(Vec<remule_ec::updates::Friend>),
+    StatsTree(Box<remule_ec::stattree::StatNode>),
     /// The upload slots, the queue and the sources' peers.
     Clients(Vec<remule_ec::updates::Peer>),
     /// The outcome of a user command, for the notice area.
@@ -132,6 +133,7 @@ struct Due {
     shared: Option<Instant>,
     search: Option<Instant>,
     update: Option<Instant>,
+    tree: Option<Instant>,
 }
 
 fn stale(last: Option<Instant>, every: Duration) -> bool {
@@ -299,6 +301,12 @@ impl Loop {
             let s = c.servers()?;
             self.due.servers = Some(Instant::now());
             let _ = self.out.send(Update::Servers(s));
+        }
+        // The statistics tree, for its page.
+        if page == Page::Statistics && stale(self.due.tree, secs(5)) {
+            let t = c.stats_tree()?;
+            self.due.tree = Some(Instant::now());
+            let _ = self.out.send(Update::StatsTree(Box::new(t)));
         }
         // The incremental update: the friends and the clients, for the
         // pages that show them.

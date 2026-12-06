@@ -45,7 +45,9 @@ impl Page {
 
 pub enum Update {
     Connected(ServerInfo),
-    ConnectFailed(String),
+    /// The login failed: why, and whether the daemon refused the password
+    /// (then trying again cannot help).
+    ConnectFailed(String, bool),
     /// The connection died after login.
     Lost(String),
     Stats(Box<Stats>),
@@ -270,7 +272,10 @@ impl Loop {
                         self.updates = Default::default();
                         self.send(Update::Connected(info));
                     }
-                    Err(e) => self.send(Update::ConnectFailed(e.to_string())),
+                    Err(e) => {
+                        let auth = matches!(e, Error::Auth(_));
+                        self.send(Update::ConnectFailed(e.to_string(), auth))
+                    }
                 }
             }
             Cmd::Disconnect => {

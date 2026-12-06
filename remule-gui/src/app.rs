@@ -69,6 +69,12 @@ pub fn newly_completed(before: &[PartFile], now: &[PartFile]) -> Vec<String> {
         .collect()
 }
 
+/// How long to wait before reconnecting, after `tries` failed: 5 seconds,
+/// doubling, at most 2 minutes.
+pub fn reconnect_wait(tries: u32) -> std::time::Duration {
+    std::time::Duration::from_secs((5u64 << tries.min(5)).min(120))
+}
+
 /// The limits the status bar offers, KiB/s (0: none).
 const LIMIT_PRESETS: [u32; 8] = [0, 10, 25, 50, 100, 250, 500, 1000];
 
@@ -185,6 +191,11 @@ pub struct App {
     pub results_filter: String,
     pub servers_filter: String,
     pub log_filter: String,
+    /// The options of the session last established, to log in again with
+    /// when it is lost; none once the user disconnects.
+    pub session: Option<ConnectOptions>,
+    /// A reconnection under way: tries so far, and when the next is due.
+    pub reconnect: Option<(u32, Instant)>,
     /// Whether a downloads list has come since logging in: the first
     /// tells no completions (they were complete before).
     pub downloads_seen: bool,
@@ -303,6 +314,8 @@ impl App {
             results_filter: String::new(),
             servers_filter: String::new(),
             log_filter: String::new(),
+            session: None,
+            reconnect: None,
             downloads_seen: false,
             details: None,
             downloads_state: crate::pages::StateFilter::All,
@@ -382,7 +395,38 @@ impl App {
         // files among them.
         o.capabilities
             .push(remule_ec::codes::EC_TAG_CAN_MULTI_SEARCH);
+        self.reconnect = None;
+        self.session = Some(o.clone());
         self.worker.connect(o);
+    }
+
+    /// After a session is lost: log in again with its options, after a
+    /// wait that grows with each try. Never for a login that never
+    /// succeeded, nor once the user disconnected.
+    fn reconnect_if_due(&mut self, ctx: &egui::Context) {
+        let Some((tries, at)) = self.reconnect else {
+            return;
+        };
+        if !matches!(self.conn, Conn::Disconnected { .. }) {
+            return;
+        }
+        let Some(o) = self.session.clone() else {
+            self.reconnect = None;
+            return;
+        };
+        if Instant::now() >= at {
+            self.conn = Conn::Connecting;
+            self.reconnect = Some((tries + 1, at));
+            self.worker.connect(o);
+        } else {
+            ctx.request_repaint_after(at - Instant::now());
+        }
+    }
+
+    /// The user's own disconnect: no reconnecting after it.
+    pub fn forget_session(&mut self) {
+        self.session = None;
+        self.reconnect = None;
     }
 
     pub fn notify(&mut self, ok: bool, text: impl Into<String>) {
@@ -397,6 +441,7 @@ impl App {
             match u {
                 Update::Connected(info) => {
                     self.downloads_seen = false;
+                    self.reconnect = None;
                     self.log.push_back(format!(
                         "Connected to aMule {} ({})",
                         info.version, info.cipher
@@ -406,12 +451,28 @@ impl App {
                         self.open_prefs();
                     }
                 }
-                Update::ConnectFailed(e) => self.conn = Conn::Disconnected { error: Some(e) },
+                Update::ConnectFailed(e, auth) => {
+                    // Reconnecting: try again later, unless the password
+                    // was refused (retrying could lock it out).
+                    self.reconnect = match self.reconnect {
+                        Some((tries, _)) if !auth && self.session.is_some() => {
+                            Some((tries, Instant::now() + reconnect_wait(tries)))
+                        }
+                        _ => None,
+                    };
+                    if auth {
+                        self.session = None;
+                    }
+                    self.conn = Conn::Disconnected { error: Some(e) };
+                }
                 Update::Lost(e) => {
                     self.conn = Conn::Disconnected {
                         error: Some(format!("Connection lost: {e}")),
                     };
                     self.stats = None;
+                    if self.session.is_some() {
+                        self.reconnect = Some((0, Instant::now() + reconnect_wait(0)));
+                    }
                 }
                 Update::Stats(s) => {
                     let t = self.started.elapsed().as_secs_f64();
@@ -572,6 +633,7 @@ impl App {
                     );
                     if ui.small_button("⏏ Daemon").on_hover_text(format!("{detail}\n\nClick to disconnect from the daemon")).clicked() {
                         self.worker.disconnect();
+                        self.forget_session();
                         self.conn = Conn::Disconnected { error: None };
                         self.stats = None;
                         return;
@@ -835,6 +897,15 @@ impl App {
                         self.connect();
                     }
                 });
+                if let Some((tries, at)) = self.reconnect.filter(|_| !connecting) {
+                    ui.horizontal(|ui| {
+                        let secs = at.saturating_duration_since(Instant::now()).as_secs();
+                        ui.label(format!("Reconnecting in {secs}s (try {})", tries + 1));
+                        if ui.button("Stop").clicked() {
+                            self.forget_session();
+                        }
+                    });
+                }
                 if let Conn::Disconnected { error: Some(e) } = &self.conn {
                     ui.add_space(8.0);
                     ui.colored_label(Color32::from_rgb(210, 70, 70), e);
@@ -878,6 +949,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_updates();
+        self.reconnect_if_due(ctx);
         if !self.connected() {
             self.connect_dialog(ctx);
             return;
@@ -913,6 +985,16 @@ impl eframe::App for App {
             self.settings.password_digest = None;
         }
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
+    }
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    /// 5 s, doubling, capped at 2 minutes.
+    #[test]
+    fn reconnecting_waits_longer_each_time() {
+        let w: Vec<u64> = (0..8).map(|t| super::reconnect_wait(t).as_secs()).collect();
+        assert_eq!(w, [5, 10, 20, 40, 80, 120, 120, 120]);
     }
 }
 

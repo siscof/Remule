@@ -1496,7 +1496,7 @@ async fn remule_gui_s_folders_against_a_running_daemon() {
         );
         assert!(c.shared_dirs().unwrap().is_empty());
 
-        let wanted = vec![
+        let mut sent = vec![
             SharedDir {
                 path: s(&a),
                 recursive: false,
@@ -1506,7 +1506,6 @@ async fn remule_gui_s_folders_against_a_running_daemon() {
                 recursive: true,
             },
         ];
-        let mut sent = wanted.clone();
         sent.push(SharedDir {
             path: s(&root.join("missing")),
             recursive: false,
@@ -1517,14 +1516,27 @@ async fn remule_gui_s_folders_against_a_running_daemon() {
             remule_ec::model::shared_dir_refusal(refused[0].1),
             "not found"
         );
-        assert_eq!(c.shared_dirs().unwrap(), wanted);
+        // Kept as the daemon spells them (canonical: on Windows the temp
+        // folder's short name is expanded).
+        let got = c.shared_dirs().unwrap();
+        let names: Vec<_> = got
+            .iter()
+            .map(|d| {
+                let p = std::path::Path::new(&d.path);
+                (p.file_name().unwrap().to_owned(), d.recursive)
+            })
+            .collect();
+        assert_eq!(names, [("a".into(), false), ("b".into(), true)]);
 
         let mut d2 = dirs.clone();
         d2.incoming = s(&incoming);
         d2.share_hidden = true;
         d2.exclude_patterns = "*.tmp".into();
         c.set_dir_prefs(&d2).unwrap();
-        assert_eq!(c.dir_prefs().unwrap(), d2);
+        let read = c.dir_prefs().unwrap();
+        assert!(read.incoming.ends_with("in"), "{}", read.incoming);
+        d2.incoming = read.incoming.clone();
+        assert_eq!(read, d2);
         // Outside the roots: refused, the rest applied.
         let mut d3 = d2.clone();
         d3.temp = "/".into();

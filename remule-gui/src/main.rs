@@ -102,6 +102,28 @@ fn parse_from(args: impl Iterator<Item = String>) -> Result<Args, String> {
     Ok(a)
 }
 
+fn main() -> eframe::Result {
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title("remule")
+            .with_inner_size([1180.0, 720.0])
+            .with_min_inner_size([760.0, 420.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "remule",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, args)))),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     fn parse(args: &[&str]) -> Result<super::Args, String> {
@@ -129,26 +151,4 @@ mod tests {
         assert!(parse(&["http://example.org"]).is_err());
         assert!(parse(&["--page=shared"]).unwrap().page.is_some());
     }
-}
-
-fn main() -> eframe::Result {
-    let args = match parse_args() {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(2);
-        }
-    };
-    let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("remule")
-            .with_inner_size([1180.0, 720.0])
-            .with_min_inner_size([760.0, 420.0]),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "remule",
-        options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, args)))),
-    )
 }

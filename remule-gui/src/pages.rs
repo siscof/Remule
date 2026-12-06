@@ -2194,9 +2194,25 @@ impl App {
             return;
         };
         let graph_h = (ui.available_height() * 0.5).max(180.0);
-        ui.strong("Transfer rates (last 10 minutes)");
-        let down: PlotPoints = self.history.iter().map(|&(t, d, _)| [t, d]).collect();
-        let up: PlotPoints = self.history.iter().map(|&(t, _, u)| [t, u]).collect();
+        ui.horizontal(|ui| {
+            ui.strong("Transfer rates over the last");
+            let span = self.graph_span;
+            egui::ComboBox::from_id_salt("graph_span")
+                .selected_text(
+                    crate::app::GRAPH_SPANS
+                        .iter()
+                        .find(|s| s.0 == span)
+                        .map_or("10 minutes", |s| s.1),
+                )
+                .show_ui(ui, |ui| {
+                    for (secs, label) in crate::app::GRAPH_SPANS {
+                        ui.selectable_value(&mut self.graph_span, secs, label);
+                    }
+                });
+        });
+        let shown = crate::app::in_span(&self.history, self.graph_span);
+        let down: PlotPoints = shown.iter().map(|&(t, d, _)| [t, d]).collect();
+        let up: PlotPoints = shown.iter().map(|&(t, _, u)| [t, u]).collect();
         Plot::new("speeds")
             .height(graph_h)
             .legend(Legend::default())
@@ -2207,7 +2223,11 @@ impl App {
             .y_axis_label("kB/s")
             .x_axis_formatter(|m, _| {
                 let s = m.value.max(0.0) as u64;
-                format!("{}:{:02}", s / 60, s % 60)
+                if s >= 3600 {
+                    format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+                } else {
+                    format!("{}:{:02}", s / 60, s % 60)
+                }
             })
             .show(ui, |p| {
                 p.line(

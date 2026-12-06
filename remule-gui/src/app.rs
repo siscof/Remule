@@ -252,8 +252,27 @@ pub enum Conn {
     Connected(ServerInfo),
 }
 
-/// Speed history for the statistics graph: (seconds since start, down, up).
-pub const HISTORY_LEN: usize = 600;
+/// Speed history for the statistics graph: (seconds since start, down,
+/// up), a sample a second: an hour of them.
+pub const HISTORY_LEN: usize = 3600;
+
+/// The spans the graph offers, seconds, and their names.
+pub const GRAPH_SPANS: [(u64, &str); 5] = [
+    (60, "1 minute"),
+    (300, "5 minutes"),
+    (600, "10 minutes"),
+    (1800, "30 minutes"),
+    (3600, "1 hour"),
+];
+
+/// The samples within `span` seconds of the newest.
+pub fn in_span(history: &VecDeque<(f64, f64, f64)>, span: u64) -> Vec<(f64, f64, f64)> {
+    let Some(&(newest, _, _)) = history.back() else {
+        return Vec::new();
+    };
+    let from = newest - span as f64;
+    history.iter().filter(|s| s.0 >= from).copied().collect()
+}
 
 pub struct App {
     pub settings: Settings,
@@ -264,6 +283,8 @@ pub struct App {
 
     pub stats: Option<Stats>,
     pub history: VecDeque<(f64, f64, f64)>,
+    /// How much of it the graph shows, seconds.
+    pub graph_span: u64,
     pub log: VecDeque<String>,
     pub notices: VecDeque<(Instant, bool, String)>,
 
@@ -393,6 +414,7 @@ impl App {
             started: Instant::now(),
             stats: None,
             history: VecDeque::with_capacity(HISTORY_LEN),
+            graph_span: 600,
             log: VecDeque::new(),
             notices: VecDeque::new(),
             downloads: Vec::new(),
@@ -1217,6 +1239,25 @@ mod settings_tests {
         let names: Vec<&str> = l.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["nas.local", "nas.local:5000"]);
         assert!(!can_save_profile(&l, "nas.local", 5000));
+    }
+}
+
+#[cfg(test)]
+mod graph_tests {
+    use std::collections::VecDeque;
+
+    /// Only the samples within the span of the newest; none, none.
+    #[test]
+    fn the_graph_shows_its_span() {
+        let h: VecDeque<_> = (0..100).map(|t| (f64::from(t), 1.0, 2.0)).collect();
+        let s = super::in_span(&h, 10);
+        assert_eq!(s.len(), 11);
+        assert_eq!(s[0].0, 89.0);
+        assert!(super::in_span(&VecDeque::new(), 10).is_empty());
+        assert_eq!(
+            super::GRAPH_SPANS.last().unwrap().0 as usize,
+            super::HISTORY_LEN
+        );
     }
 }
 

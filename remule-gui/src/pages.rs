@@ -174,6 +174,7 @@ impl App {
             }
         });
         ui.add_space(2.0);
+        self.category_tabs(ui);
 
         let sel: Vec<(model::Hash, u32, String)> =
             selected(&self.downloads, &self.downloads_table.selected, pf_id)
@@ -217,7 +218,17 @@ impl App {
         let mut prio: Option<u8> = None;
         let mut cancel = false;
         let mut copy_links: Option<String> = None;
-        let downloads = &self.downloads;
+        let mut set_cat: Option<(Vec<(model::Hash, u32)>, u32)> = None;
+        // The category tab shown: its downloads only (0, "All": every one).
+        let shown_cat = u64::from(self.category_shown);
+        let shown: Vec<PartFile> = self
+            .downloads
+            .iter()
+            .filter(|f| shown_cat == 0 || f.category == shown_cat)
+            .cloned()
+            .collect();
+        let downloads = &shown;
+        let categories = self.categories.clone();
         // The downloads above, the clients below (aMule's transfer window).
         let list_height = (ui.available_height() * 0.62).max(160.0);
         let dbl = ui
@@ -258,6 +269,21 @@ impl App {
                                 }
                             }
                         });
+                        if categories.len() > 1 {
+                            ui.menu_button("Set category", |ui| {
+                                for c in &categories {
+                                    let name = if c.index == 0 {
+                                        "All (none)".to_owned()
+                                    } else {
+                                        c.title.clone()
+                                    };
+                                    if ui.button(name).clicked() {
+                                        set_cat = Some((targets.clone(), c.index));
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        }
                         ui.separator();
                         if ui.button("Copy ed2k link").clicked() {
                             copy_links = Some(
@@ -281,7 +307,7 @@ impl App {
             .inner;
         if let Some(i) = dbl {
             // Double-click toggles pause, like the download list's default action.
-            let f = &self.downloads[i];
+            let f = &shown[i];
             let cmd = if f.status == model::PS_PAUSED || f.stopped {
                 PartFileCmd::Resume
             } else {
@@ -305,8 +331,88 @@ impl App {
             copy(ui, text);
             self.notify(true, "ed2k link copied");
         }
+        if let Some((t, cat)) = set_cat {
+            self.worker
+                .job(move |c| c.set_download_category(&t, cat).map(|()| String::new()));
+        }
         ui.separator();
         self.clients_panel(ui);
+    }
+
+    /// The category tabs over the downloads (`CMuleNotebook` of
+    /// categories): All, then each category in its colour; right-click a
+    /// category to delete it; a field to add one.
+    fn category_tabs(&mut self, ui: &mut Ui) {
+        let mut delete = None;
+        ui.horizontal(|ui| {
+            for c in &self.categories {
+                let (name, color) = if c.index == 0 {
+                    ("All".to_owned(), None)
+                } else {
+                    let [_, r, g, b] = c.color.to_be_bytes();
+                    (c.title.clone(), Some(Color32::from_rgb(r, g, b)))
+                };
+                let n = self
+                    .downloads
+                    .iter()
+                    .filter(|f| c.index == 0 || f.category == u64::from(c.index))
+                    .count();
+                let mut text = RichText::new(format!("{name} ({n})"));
+                if let Some(col) = color.filter(|_| c.color != 0) {
+                    text = text.color(col);
+                }
+                let r = ui
+                    .selectable_label(self.category_shown == c.index, text)
+                    .on_hover_text(if c.comment.is_empty() {
+                        &c.path
+                    } else {
+                        &c.comment
+                    });
+                if r.clicked() {
+                    self.category_shown = c.index;
+                }
+                if c.index != 0 {
+                    r.context_menu(|ui| {
+                        if ui.button("Delete category").clicked() {
+                            delete = Some((c.index, c.title.clone()));
+                            ui.close_menu();
+                        }
+                    });
+                }
+            }
+            ui.separator();
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_category)
+                    .hint_text("new category")
+                    .desired_width(120.0),
+            );
+            let title = self.new_category.trim().to_owned();
+            if ui
+                .add_enabled(!title.is_empty(), egui::Button::new("Add"))
+                .clicked()
+            {
+                self.worker.job(move |c| {
+                    let cat = model::Category {
+                        title: title.clone(),
+                        ..Default::default()
+                    };
+                    c.create_category(&cat).map(|kept| match kept {
+                        Some(dir) => format!("Category {title} added; its downloads go to {dir}"),
+                        None => format!("Category {title} added"),
+                    })
+                });
+                self.new_category.clear();
+            }
+        });
+        if let Some((index, title)) = delete {
+            if self.category_shown == index {
+                self.category_shown = 0;
+            }
+            self.worker.job(move |c| {
+                c.delete_category(index)
+                    .map(|()| format!("Category {title} deleted"))
+            });
+        }
     }
 
     /// The selected download's sources (aMule shows them under the file):

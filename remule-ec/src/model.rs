@@ -751,6 +751,69 @@ impl MessagePrefs {
     }
 }
 
+/// The Core tweaks page (`PrefsUnifiedDlg`'s Core Tweaks), in the units
+/// the wire carries them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TweakPrefs {
+    /// New connections allowed every five seconds.
+    pub max_conn_per_five: u32,
+    pub verbose: bool,
+    /// Bytes kept per download before writing.
+    pub file_buffer: u32,
+    /// The cap on all downloads' write buffers, MiB; `None` when the
+    /// daemon has none (not told, not sent).
+    pub write_buffer_limit_mib: Option<u32>,
+    /// Clients the upload queue holds.
+    pub upload_queue: u32,
+    /// Milliseconds between keep-alives to the server (0: none).
+    pub server_keepalive_ms: u32,
+    /// Kad source searches at once.
+    pub kad_max_searches: u32,
+    /// Milliseconds before asking Kad, and a source, again.
+    pub kad_reask_ms: u32,
+    pub source_reask_ms: u32,
+}
+
+impl TweakPrefs {
+    fn from_packet(p: &Packet) -> TweakPrefs {
+        let page = page_of(p, EC_TAG_PREFS_CORETWEAKS);
+        let int = |t: u16| page.map_or(0, |c| c.child_int(t)) as u32;
+        TweakPrefs {
+            max_conn_per_five: int(EC_TAG_CORETW_MAX_CONN_PER_FIVE),
+            verbose: page.is_some_and(|c| c.child(EC_TAG_CORETW_VERBOSE).is_some()),
+            file_buffer: int(EC_TAG_CORETW_FILEBUFFER),
+            write_buffer_limit_mib: page
+                .and_then(|c| c.child(EC_TAG_CORETW_WRITE_BUFFER_LIMIT_MIB))
+                .map(|t| t.as_int() as u32),
+            upload_queue: int(EC_TAG_CORETW_UL_QUEUE),
+            server_keepalive_ms: int(EC_TAG_CORETW_SRV_KEEPALIVE_TIMEOUT),
+            kad_max_searches: int(EC_TAG_CORETW_KAD_MAX_SEARCHES),
+            kad_reask_ms: int(EC_TAG_CORETW_KAD_REASK_MS),
+            source_reask_ms: int(EC_TAG_CORETW_SOURCE_REASK_MS),
+        }
+    }
+
+    fn to_tag(&self) -> Tag {
+        let int = |t: u16, v: u32| Tag::int(t, v.into());
+        let mut t = Tag::empty(EC_TAG_PREFS_CORETWEAKS)
+            .with(int(EC_TAG_CORETW_MAX_CONN_PER_FIVE, self.max_conn_per_five))
+            .with(Tag::int(EC_TAG_CORETW_VERBOSE, self.verbose.into()))
+            .with(int(EC_TAG_CORETW_FILEBUFFER, self.file_buffer))
+            .with(int(EC_TAG_CORETW_UL_QUEUE, self.upload_queue))
+            .with(int(
+                EC_TAG_CORETW_SRV_KEEPALIVE_TIMEOUT,
+                self.server_keepalive_ms,
+            ))
+            .with(int(EC_TAG_CORETW_KAD_MAX_SEARCHES, self.kad_max_searches))
+            .with(int(EC_TAG_CORETW_KAD_REASK_MS, self.kad_reask_ms))
+            .with(int(EC_TAG_CORETW_SOURCE_REASK_MS, self.source_reask_ms));
+        if let Some(mib) = self.write_buffer_limit_mib {
+            t = t.with(int(EC_TAG_CORETW_WRITE_BUFFER_LIMIT_MIB, mib));
+        }
+        t
+    }
+}
+
 /// A download category (`Category_Struct`): 0 is the default, "all".
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Category {
@@ -1548,6 +1611,19 @@ impl Client {
 
     pub fn set_message_prefs(&mut self, m: &MessagePrefs) -> Result<(), Error> {
         self.set_prefs_pages(vec![m.to_tag()])
+    }
+
+    /// The Core tweaks page.
+    pub fn tweak_prefs(&mut self) -> Result<TweakPrefs, Error> {
+        Ok(TweakPrefs::from_packet(
+            &self.prefs_pages(EC_PREFS_CORETWEAKS)?,
+        ))
+    }
+
+    /// Applied within the daemon's bounds (a source re-asked every 15 to
+    /// 60 minutes...).
+    pub fn set_tweak_prefs(&mut self, t: &TweakPrefs) -> Result<(), Error> {
+        self.set_prefs_pages(vec![t.to_tag()])
     }
 
     /// The Folders page.

@@ -8,7 +8,7 @@
 use eframe::egui::{self, Ui};
 use remule_ec::model::{
     shared_dir_refusal, CorePrefs, DirPrefs, FilePrefs, MessagePrefs, NetworkPrefs, SecurityPrefs,
-    ServerPrefs, SharedDir, PROXY_TYPES, SEE_SHARES,
+    ServerPrefs, SharedDir, TweakPrefs, PROXY_TYPES, SEE_SHARES,
 };
 
 /// The dialog's pages.
@@ -21,6 +21,7 @@ pub enum PrefsPage {
     Servers,
     Security,
     Messages,
+    Tweaks,
 }
 
 /// What the dialog edits: the three pages' settings, and the page shown.
@@ -35,6 +36,7 @@ pub struct PrefsEdit {
     pub security: SecurityPrefs,
     pub dirs: DirPrefs,
     pub messages: MessagePrefs,
+    pub tweaks: TweakPrefs,
     /// The shared folders as read, and as edited.
     pub shared_read: Vec<SharedDir>,
     pub shared: Vec<SharedDir>,
@@ -312,6 +314,82 @@ pub fn message_fields(ui: &mut Ui, m: &mut MessagePrefs) {
             .hint_text("word1|word2")
             .desired_width(360.0),
     );
+}
+
+/// A number shown in `scale`s of what it holds (minutes of milliseconds):
+/// left exact unless edited.
+fn scaled(ui: &mut Ui, label: &str, v: &mut u32, scale: u32, max: u32, hint: &str) {
+    let mut n = *v / scale;
+    let before = n;
+    number(ui, label, &mut n, max, hint);
+    if n != before {
+        *v = n.saturating_mul(scale);
+    }
+}
+
+/// The Core tweaks page's fields.
+pub fn tweak_fields(ui: &mut Ui, t: &mut TweakPrefs) {
+    ui.label(
+        egui::RichText::new(
+            "Change these only if you know why: the daemon keeps each within its bounds.",
+        )
+        .weak(),
+    );
+    egui::Grid::new("prefs_tweaks")
+        .num_columns(3)
+        .show(ui, |ui| {
+            number(
+                ui,
+                "Connections every 5 seconds",
+                &mut t.max_conn_per_five,
+                200,
+                "",
+            );
+            scaled(
+                ui,
+                "File buffer",
+                &mut t.file_buffer,
+                1000,
+                1000,
+                "KB per download",
+            );
+            if let Some(mib) = t.write_buffer_limit_mib.as_mut() {
+                number(ui, "Write buffers, all downloads", mib, 1024, "MiB");
+            }
+            number(ui, "Upload queue", &mut t.upload_queue, 10000, "clients");
+            scaled(
+                ui,
+                "Server keep-alive",
+                &mut t.server_keepalive_ms,
+                60000,
+                60,
+                "minutes, 0: none",
+            );
+            number(
+                ui,
+                "Kad source searches at once",
+                &mut t.kad_max_searches,
+                50,
+                "",
+            );
+            scaled(
+                ui,
+                "Ask Kad again after",
+                &mut t.kad_reask_ms,
+                60000,
+                60,
+                "minutes",
+            );
+            scaled(
+                ui,
+                "Ask a source again after",
+                &mut t.source_reask_ms,
+                60000,
+                60,
+                "minutes",
+            );
+        });
+    ui.checkbox(&mut t.verbose, "Verbose log");
 }
 
 /// The Security page's fields.
@@ -635,6 +713,7 @@ impl App {
                             (PrefsPage::Servers, "Server list"),
                             (PrefsPage::Security, "Security"),
                             (PrefsPage::Messages, "Messages"),
+                            (PrefsPage::Tweaks, "Core tweaks"),
                         ] {
                             ui.selectable_value(&mut p.page, page, label);
                         }
@@ -650,6 +729,7 @@ impl App {
                         PrefsPage::Servers => server_fields(ui, &mut p.servers),
                         PrefsPage::Security => security_fields(ui, &mut p.security),
                         PrefsPage::Messages => message_fields(ui, &mut p.messages),
+                        PrefsPage::Tweaks => tweak_fields(ui, &mut p.tweaks),
                     }
                     ui.separator();
                     ui.horizontal(|ui| {
@@ -676,6 +756,7 @@ impl App {
                     c.set_file_and_server_prefs(&p.files, &p.servers)?;
                     c.set_security_prefs(&p.security)?;
                     c.set_message_prefs(&p.messages)?;
+                    c.set_tweak_prefs(&p.tweaks)?;
                     let mut told = String::new();
                     if p.shared != p.shared_read {
                         let refused = c.set_shared_dirs(&p.shared)?;

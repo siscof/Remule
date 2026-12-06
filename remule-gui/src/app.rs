@@ -102,7 +102,7 @@ pub struct App {
     /// A shared file's comment and rating being edited: its hash and name,
     /// the comment, the rating.
     pub comment_edit: Option<(remule_ec::model::Hash, String, String, u8)>,
-    pub prefs_edit: Option<remule_ec::model::CorePrefs>,
+    pub prefs_edit: Option<crate::prefs::PrefsEdit>,
     /// The download categories, the one shown (0: all), a new one's title.
     pub categories: Vec<remule_ec::model::Category>,
     pub category_shown: u32,

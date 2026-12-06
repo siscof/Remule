@@ -6,7 +6,107 @@
 //! (a low upload limit caps the download one, a port must be free...).
 
 use eframe::egui::{self, Ui};
-use remule_ec::model::CorePrefs;
+use remule_ec::model::{CorePrefs, FilePrefs, ServerPrefs};
+
+/// The dialog's pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefsPage {
+    General,
+    Files,
+    Servers,
+}
+
+/// What the dialog edits: the three pages' settings, and the page shown.
+#[derive(Clone, Debug)]
+pub struct PrefsEdit {
+    pub core: CorePrefs,
+    pub files: FilePrefs,
+    pub servers: ServerPrefs,
+    pub page: PrefsPage,
+}
+
+/// The Files page's fields.
+pub fn file_fields(ui: &mut Ui, f: &mut FilePrefs) {
+    ui.strong("New downloads");
+    ui.checkbox(&mut f.new_paused, "Add new downloads paused");
+    ui.checkbox(
+        &mut f.new_auto_download_prio,
+        "New downloads at automatic priority",
+    );
+    ui.checkbox(
+        &mut f.preview_prio,
+        "Try to download the first and last parts first",
+    );
+    ui.checkbox(&mut f.alloc_full, "Allocate the whole file when starting");
+    ui.separator();
+    ui.strong("When a download completes");
+    ui.checkbox(&mut f.start_next_paused, "Start the next paused download");
+    ui.add_enabled_ui(f.start_next_paused, |ui| {
+        ui.checkbox(&mut f.start_next_same_cat, "…from the same category");
+        ui.checkbox(&mut f.start_next_alpha, "…in alphabetical order");
+    });
+    ui.separator();
+    ui.strong("Integrity");
+    ui.checkbox(&mut f.ich, "Intelligent Corruption Handling (ICH)");
+    ui.checkbox(&mut f.aich_trust, "Trust every AICH hash");
+    ui.checkbox(
+        &mut f.endgame,
+        "Endgame: ask several sources for the last blocks",
+    );
+    ui.separator();
+    ui.strong("Sharing and disk");
+    ui.checkbox(
+        &mut f.new_auto_upload_prio,
+        "New shared files at automatic priority",
+    );
+    ui.checkbox(&mut f.save_sources, "Keep the sources of rare downloads");
+    ui.checkbox(
+        &mut f.check_free_space,
+        "Stop downloading when the temp folder runs low",
+    );
+    egui::Grid::new("prefs_files")
+        .num_columns(3)
+        .show(ui, |ui| {
+            number(
+                ui,
+                "Keep free",
+                &mut f.min_free_space,
+                1 << 20,
+                "MiB in the temp folder",
+            );
+            number(
+                ui,
+                "Verify shared files every",
+                &mut f.reverify_days,
+                3650,
+                "days, 0: never",
+            );
+        });
+}
+
+/// The Server list page's fields.
+pub fn server_fields(ui: &mut Ui, s: &mut ServerPrefs) {
+    ui.checkbox(&mut s.auto_update, "Update the server list at start");
+    ui.checkbox(&mut s.add_from_server, "Add the servers a server tells of");
+    ui.checkbox(&mut s.add_from_client, "Add the servers clients tell of");
+    ui.checkbox(&mut s.score_system, "Pick servers by their score");
+    ui.checkbox(&mut s.smart_id_check, "Smart LowID check on connecting");
+    ui.checkbox(&mut s.safe_connect, "Connect to one server at a time");
+    ui.checkbox(
+        &mut s.autoconnect_static_only,
+        "Connect only to static servers",
+    );
+    ui.checkbox(
+        &mut s.manual_high_prio,
+        "Servers added by hand at high priority",
+    );
+    ui.checkbox(&mut s.remove_dead, "Remove dead servers");
+    egui::Grid::new("prefs_servers")
+        .num_columns(3)
+        .show(ui, |ui| {
+            number(ui, "…after", &mut s.dead_retries, 100, "failed tries");
+        });
+}
 
 use crate::app::App;
 
@@ -266,7 +366,21 @@ impl App {
                     ui.label("Reading the settings…");
                 }
                 Some(p) => {
-                    fields(ui, p);
+                    ui.horizontal(|ui| {
+                        for (page, label) in [
+                            (PrefsPage::General, "General"),
+                            (PrefsPage::Files, "Files"),
+                            (PrefsPage::Servers, "Server list"),
+                        ] {
+                            ui.selectable_value(&mut p.page, page, label);
+                        }
+                    });
+                    ui.separator();
+                    match p.page {
+                        PrefsPage::General => fields(ui, &mut p.core),
+                        PrefsPage::Files => file_fields(ui, &mut p.files),
+                        PrefsPage::Servers => server_fields(ui, &mut p.servers),
+                    }
                     ui.separator();
                     ui.horizontal(|ui| {
                         if ui.button("Apply").clicked() {
@@ -284,7 +398,8 @@ impl App {
         if apply {
             if let Some(p) = self.prefs_edit.clone() {
                 self.worker.job(move |c| {
-                    c.set_core_prefs(&p)
+                    c.set_core_prefs(&p.core)?;
+                    c.set_file_and_server_prefs(&p.files, &p.servers)
                         .map(|()| "Preferences applied".to_owned())
                 });
                 self.prefs_open = false;

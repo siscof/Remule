@@ -1387,6 +1387,24 @@ async fn remule_gui_s_preferences_against_a_running_daemon() {
         let after = c.core_prefs().unwrap();
         assert_eq!(after, p, "read back as set");
         assert_eq!(after.tcp_port, before.tcp_port);
+        // The Files and Server list pages: as aMule's defaults, then
+        // changed and read back.
+        let (f, sv) = c.file_and_server_prefs().unwrap();
+        assert!(f.ich && f.endgame && !f.new_paused);
+        assert!(sv.remove_dead && sv.score_system);
+        let mut f2 = f.clone();
+        f2.new_paused = true;
+        f2.endgame = false;
+        f2.min_free_space = 1234;
+        f2.reverify_days = 7;
+        let mut s2 = sv.clone();
+        s2.add_from_client = !sv.add_from_client;
+        s2.dead_retries = 5;
+        s2.safe_connect = true;
+        c.set_file_and_server_prefs(&f2, &s2).unwrap();
+        let (f3, s3) = c.file_and_server_prefs().unwrap();
+        assert_eq!(f3, f2);
+        assert_eq!(s3, s2);
         let _ = c.request(&Packet::new(EC_OP_SHUTDOWN));
     })
     .await

@@ -58,7 +58,7 @@ pub enum Update {
     Categories(Vec<remule_ec::model::Category>),
     SearchTabs(Vec<remule_ec::model::SearchTab>),
     /// The settings, for the preferences dialog.
-    Prefs(Box<remule_ec::model::CorePrefs>),
+    Prefs(Box<crate::prefs::PrefsEdit>),
     /// The upload slots, the queue and the sources' peers.
     Clients(Vec<remule_ec::updates::Peer>),
     /// The outcome of a user command, for the notice area.
@@ -299,7 +299,17 @@ impl Loop {
                 self.due.search = None;
             }
             Cmd::LoadPrefs => {
-                if let Some(r) = self.with_client(Client::core_prefs) {
+                let read = |c: &mut Client| {
+                    let core = c.core_prefs()?;
+                    let (files, servers) = c.file_and_server_prefs()?;
+                    Ok(crate::prefs::PrefsEdit {
+                        core,
+                        files,
+                        servers,
+                        page: crate::prefs::PrefsPage::General,
+                    })
+                };
+                if let Some(r) = self.with_client(read) {
                     match r {
                         Ok(p) => self.send(Update::Prefs(Box::new(p))),
                         Err(e) => self.notice(Err(e)),

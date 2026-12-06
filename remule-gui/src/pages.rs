@@ -2337,7 +2337,20 @@ impl App {
         // aMule's statistics tree (`StatisticsDlg`'s tree), as the daemon
         // keeps it.
         ui.separator();
-        ui.strong("Statistics tree");
+        ui.horizontal(|ui| {
+            ui.strong("Statistics tree");
+            if let Some(tree) = &self.stats_tree {
+                if ui
+                    .small_button("Copy")
+                    .on_hover_text("Copy the whole tree as text")
+                    .clicked()
+                {
+                    let text = tree_text(tree);
+                    copy(ui, text);
+                    self.notify(true, "Statistics copied");
+                }
+            }
+        });
         match &self.stats_tree {
             None => {
                 ui.label("Waiting for the statistics tree…");
@@ -2362,6 +2375,24 @@ fn limit(bytes_per_sec: u64) -> String {
     } else {
         fmt::speed(bytes_per_sec)
     }
+}
+
+/// The statistics tree as text, a line a node, each level indented by
+/// two spaces (the root's own label left out, as on the page).
+fn tree_text(root: &remule_ec::stattree::StatNode) -> String {
+    fn walk(n: &remule_ec::stattree::StatNode, depth: usize, out: &mut String) {
+        out.push_str(&"  ".repeat(depth));
+        out.push_str(&n.label);
+        out.push('\n');
+        for c in &n.children {
+            walk(c, depth + 1, out);
+        }
+    }
+    let mut out = String::new();
+    for c in &root.children {
+        walk(c, 0, &mut out);
+    }
+    out
 }
 
 /// A node of the statistics tree: a branch that opens, or a line.
@@ -2527,6 +2558,37 @@ impl App {
             self.worker
                 .job(move |c| c.friend_remove(ecid).map(|()| "Friend removed".to_owned()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tree_tests {
+    use remule_ec::stattree::StatNode;
+
+    fn n(label: &str, children: Vec<StatNode>) -> StatNode {
+        StatNode {
+            label: label.into(),
+            children,
+        }
+    }
+
+    /// A line a node, indented by its depth, the root left out.
+    #[test]
+    fn the_tree_is_copied_as_indented_lines() {
+        let root = n(
+            "root",
+            vec![
+                n("Uptime: 1h", vec![]),
+                n(
+                    "Transfer",
+                    vec![n("Uploaded: 2 MB", vec![n("Session", vec![])])],
+                ),
+            ],
+        );
+        assert_eq!(
+            super::tree_text(&root),
+            "Uptime: 1h\nTransfer\n  Uploaded: 2 MB\n    Session\n"
+        );
     }
 }
 

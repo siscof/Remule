@@ -193,6 +193,25 @@ fn download_cols() -> Vec<Col<PartFile>> {
             },
             show: |ui, f| right(ui, fmt::eta(f.size.saturating_sub(f.completed), f.speed)),
         },
+        Col {
+            title: "Last complete",
+            width: Column::initial(100.0),
+            cmp: |a, b| a.last_seen_complete.cmp(&b.last_seen_complete),
+            show: |ui, f| {
+                ui.label(crate::details::ago(
+                    f.last_seen_complete,
+                    crate::details::now(),
+                ));
+            },
+        },
+        Col {
+            title: "Last received",
+            width: Column::initial(100.0),
+            cmp: |a, b| a.last_received.cmp(&b.last_received),
+            show: |ui, f| {
+                ui.label(crate::details::ago(f.last_received, crate::details::now()));
+            },
+        },
     ]
 }
 

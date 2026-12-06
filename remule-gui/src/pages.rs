@@ -222,7 +222,7 @@ impl App {
             let edit = ui.add(
                 egui::TextEdit::singleline(&mut self.link_input)
                     .hint_text(
-                        "ed2k://|file|…|/   (several links: one per line or space-separated)",
+                        "ed2k://|file|…|/ or magnet:?xt=urn:ed2k:…   (several: space-separated)",
                     )
                     .desired_width(ui.available_width() - 70.0),
             );

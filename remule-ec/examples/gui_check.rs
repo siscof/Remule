@@ -217,6 +217,33 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     until(&mut c, 10, "cancelled", &|c| Ok(renamed(c)?.is_none()))?;
     println!("ok: cancelled");
 
+    // A magnet link, as the GUI copies one, added: the daemon takes it as
+    // its ed2k link.
+    const MAGNET_NAME: &str = "GUI Magnet.iso";
+    let mhash = [0xCDu8; 16];
+    let magnet = remule_ec::model::magnet_link(MAGNET_NAME, &mhash, 3_000_000);
+    c.add_links(&[magnet]).map_err(e)?;
+    let by_magnet = |c: &mut Client| -> R<Option<remule_ec::model::PartFile>> {
+        Ok(c.download_queue()
+            .map_err(e)?
+            .into_iter()
+            .find(|f| f.hash == mhash))
+    };
+    until(&mut c, 10, "the magnet's download in the queue", &|c| {
+        Ok(by_magnet(c)?.is_some())
+    })?;
+    let m = by_magnet(&mut c)?.unwrap();
+    check(
+        m.name == MAGNET_NAME && m.size == 3_000_000,
+        format!("from the magnet: {} of {} bytes", m.name, m.size),
+    )?;
+    c.partfile_cmd(PartFileCmd::Cancel, &[(m.hash, m.ecid)])
+        .map_err(e)?;
+    until(&mut c, 10, "the magnet's download cancelled", &|c| {
+        Ok(by_magnet(c)?.is_none())
+    })?;
+    println!("ok: a magnet link added as its ed2k link, then cancelled");
+
     // Shared files: a file in the incoming folder, after a reload.
     let name = "gui check shared.bin";
     std::fs::write(incoming.join(name), vec![7u8; 4096])

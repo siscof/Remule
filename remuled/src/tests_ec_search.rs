@@ -1405,6 +1405,23 @@ async fn remule_gui_s_preferences_against_a_running_daemon() {
         let (f3, s3) = c.file_and_server_prefs().unwrap();
         assert_eq!(f3, f2);
         assert_eq!(s3, s2);
+        // The Security page: aMule's defaults, then changed and read back.
+        let sec = c.security_prefs().unwrap();
+        assert_eq!(sec.can_see_shares, 2, "nobody");
+        assert!(sec.filter_clients && sec.filter_servers && sec.filter_lan);
+        assert_eq!(sec.filter_level, 127);
+        assert!(sec.obfuscation_supported && sec.obfuscation_requested);
+        assert!(!sec.obfuscation_required);
+        assert!(!sec.filter_url.is_empty());
+        let mut sec2 = sec.clone();
+        sec2.can_see_shares = 1;
+        sec2.filter_level = 100;
+        sec2.filter_servers = false;
+        sec2.filter_url = "http://example.invalid/ipfilter.dat".into();
+        sec2.obfuscation_required = true;
+        sec2.paranoid = !sec.paranoid;
+        c.set_security_prefs(&sec2).unwrap();
+        assert_eq!(c.security_prefs().unwrap(), sec2);
         let _ = c.request(&Packet::new(EC_OP_SHUTDOWN));
     })
     .await

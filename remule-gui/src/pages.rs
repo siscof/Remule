@@ -293,6 +293,7 @@ impl App {
         let mut cancel = false;
         let mut copy_links: Option<String> = None;
         let mut rename: Option<(model::Hash, String)> = None;
+        let mut details: Option<PartFile> = None;
         let mut set_cat: Option<(Vec<(model::Hash, u32)>, u32)> = None;
         // The category tab shown: its downloads only (0, "All": every one).
         let shown_cat = u64::from(self.category_shown);
@@ -386,6 +387,10 @@ impl App {
                             .iter()
                             .filter(|f| sel.contains(&pf_id(f)))
                             .collect::<Vec<_>>();
+                        if ui.button("Details…").clicked() {
+                            details = Some(f.clone());
+                            ui.close_menu();
+                        }
                         if ui
                             .add_enabled(one.len() == 1, egui::Button::new("Rename…"))
                             .clicked()
@@ -445,6 +450,9 @@ impl App {
         }
         if let Some((hash, name)) = rename {
             self.rename_edit = Some((hash, name.clone(), name));
+        }
+        if let Some(f) = details {
+            self.show_download(&f);
         }
         ui.separator();
         self.clients_panel(ui);
@@ -849,6 +857,7 @@ impl App {
         ];
         let mut browse = None;
         let mut befriend = None;
+        let mut details = None;
         table::show(
             ui,
             "clients",
@@ -857,6 +866,10 @@ impl App {
             |c| u64::from(c.ecid),
             &cols,
             |ui, c, _sel| {
+                if ui.button("Details…").clicked() {
+                    details = Some(crate::details::client(c));
+                    ui.close_menu();
+                }
                 if ui.button("View files").clicked() {
                     browse = Some(c.ecid);
                     ui.close_menu();
@@ -882,6 +895,9 @@ impl App {
                 c.friend_add_client(ecid)
                     .map(|()| "Added to friends".to_owned())
             });
+        }
+        if details.is_some() {
+            self.details = details;
         }
     }
 
@@ -1133,6 +1149,7 @@ impl App {
         let mut rename: Option<(model::Hash, String)> = None;
         let mut verify: Vec<model::Hash> = Vec::new();
         let mut delete: Option<Vec<model::SharedFile>> = None;
+        let mut details = None;
         let can_delete = self.can_delete_complete();
         let shared_shown: Vec<SharedFile> = self
             .shared
@@ -1152,6 +1169,10 @@ impl App {
                 sf_id,
                 &cols,
                 |ui, f, sel| {
+                    if ui.button("Details…").clicked() {
+                        details = Some(crate::details::shared(f));
+                        ui.close_menu();
+                    }
                     if ui.button("Comment and rate…").clicked() {
                         comment = Some((f.hash, f.name.clone(), f.comment.clone(), f.rating));
                         ui.close_menu();
@@ -1243,6 +1264,9 @@ impl App {
         }
         if let Some(files) = delete.filter(|f| !f.is_empty()) {
             self.confirm_delete = Some(files);
+        }
+        if details.is_some() {
+            self.details = details;
         }
         if !verify.is_empty() {
             let n = verify.len();
@@ -1497,6 +1521,7 @@ impl App {
         let mut remove = None;
         let mut set_static: Option<(u32, bool)> = None;
         let mut set_prio: Option<(u32, u32)> = None;
+        let mut server_details = None;
         let server_ids = &self.server_ids;
         let servers_shown: Vec<Server> = self
             .servers
@@ -1522,6 +1547,10 @@ impl App {
                 server_id,
                 &cols,
                 |ui, s, _sel| {
+                    if ui.button("Details…").clicked() {
+                        server_details = Some(crate::details::server(s));
+                        ui.close_menu();
+                    }
                     if ui.button("Connect to this server").clicked() {
                         connect_to = Some((s.ip, s.port));
                         ui.close_menu();
@@ -1576,6 +1605,9 @@ impl App {
                 c.server_connect(Some(target))
                     .map(|()| "Connecting…".to_owned())
             });
+        }
+        if server_details.is_some() {
+            self.details = server_details;
         }
         if let Some((ecid, on)) = set_static {
             self.worker

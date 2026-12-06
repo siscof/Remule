@@ -254,12 +254,14 @@ fn comments_of(t: &Tag) -> Vec<FileComment> {
         return Vec::new();
     };
     c.children
-        .chunks_exact(4)
-        .map(|q| FileComment {
-            user: q[0].as_str(),
-            file_name: q[1].as_str(),
-            rating: q[2].as_int().min(5) as u8,
-            comment: q[3].as_str(),
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|[user, file_name, rating, comment]| FileComment {
+            user: user.as_str(),
+            file_name: file_name.as_str(),
+            rating: rating.as_int().min(5) as u8,
+            comment: comment.as_str(),
         })
         .collect()
 }

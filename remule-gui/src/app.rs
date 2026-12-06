@@ -44,6 +44,22 @@ impl Default for Settings {
     }
 }
 
+/// The ed2k and magnet links in a text, each once, in order: words that
+/// start with `ed2k://` or `magnet:` (any case).
+pub fn links_in(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in text.split_whitespace() {
+        let w = w.trim_matches(|c| c == '"' || c == '\'' || c == '<' || c == '>');
+        let lower = w.to_ascii_lowercase();
+        if (lower.starts_with("ed2k://") || lower.starts_with("magnet:"))
+            && !out.iter().any(|x| x == w)
+        {
+            out.push(w.to_owned());
+        }
+    }
+    out
+}
+
 /// The limits the status bar offers, KiB/s (0: none).
 const LIMIT_PRESETS: [u32; 8] = [0, 10, 25, 50, 100, 250, 500, 1000];
 
@@ -582,6 +598,37 @@ impl App {
         }
     }
 
+    /// Files dropped on the window: the ed2k and magnet links in them
+    /// added (a text emulecollection, a list saved from a page...).
+    fn dropped_links(&mut self, ctx: &egui::Context) {
+        let files = ctx.input(|i| i.raw.dropped_files.clone());
+        if files.is_empty() {
+            return;
+        }
+        let mut links = Vec::new();
+        for f in &files {
+            let text = match (&f.bytes, &f.path) {
+                (Some(b), _) => String::from_utf8_lossy(b).into_owned(),
+                (None, Some(p)) => match std::fs::read(p) {
+                    Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+                    Err(e) => {
+                        self.notify(false, format!("{}: {e}", p.display()));
+                        continue;
+                    }
+                },
+                (None, None) => continue,
+            };
+            links.extend(links_in(&text));
+        }
+        if links.is_empty() {
+            self.notify(false, "No ed2k or magnet links in what was dropped");
+            return;
+        }
+        let n = links.len();
+        self.worker
+            .job(move |c| c.add_links(&links).map(|()| format!("Added {n} link(s)")));
+    }
+
     /// The keyboard shortcuts, unless a text field has the keys.
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.wants_keyboard_input() {
@@ -815,6 +862,7 @@ impl eframe::App for App {
             return;
         }
         self.shortcuts(ctx);
+        self.dropped_links(ctx);
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.add_space(4.0);
             self.toolbar(ui);
@@ -844,6 +892,27 @@ impl eframe::App for App {
             self.settings.password_digest = None;
         }
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
+    }
+}
+
+#[cfg(test)]
+mod drop_tests {
+    /// The links in a dropped file, each once; the rest left out.
+    #[test]
+    fn links_are_found_in_a_text() {
+        let text = "My list\n\
+                    ed2k://|file|a.iso|10|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/\n\
+                    see <MAGNET:?xt=urn:ed2k:aa&xl=1> too\n\
+                    ed2k://|file|a.iso|10|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/\n\
+                    http://example.org/not-a-link";
+        assert_eq!(
+            super::links_in(text),
+            [
+                "ed2k://|file|a.iso|10|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/",
+                "MAGNET:?xt=urn:ed2k:aa&xl=1",
+            ]
+        );
+        assert!(super::links_in("nothing here").is_empty());
     }
 }
 

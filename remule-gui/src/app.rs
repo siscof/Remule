@@ -44,6 +44,18 @@ impl Default for Settings {
     }
 }
 
+/// The limits the status bar offers, KiB/s (0: none).
+const LIMIT_PRESETS: [u32; 8] = [0, 10, 25, 50, 100, 250, 500, 1000];
+
+/// A speed's limit as the status bar adds it: none, or " (max N)".
+fn limit_suffix(bytes_per_sec: u64) -> String {
+    if bytes_per_sec == 0 {
+        String::new()
+    } else {
+        format!(" (max {})", crate::fmt::speed(bytes_per_sec))
+    }
+}
+
 /// What a shortcut does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -533,6 +545,34 @@ impl App {
         });
     }
 
+    /// An upload or download limit set (KiB/s, 0 for none): the core
+    /// settings read afresh, only that limit changed, and the limits the
+    /// daemon then has told (a low upload limit caps the download one).
+    fn set_limit(&self, up: bool, kib: u32) {
+        self.worker.job(move |c| {
+            let mut p = c.core_prefs()?;
+            if up {
+                p.max_upload = kib;
+            } else {
+                p.max_download = kib;
+            }
+            c.set_core_prefs(&p)?;
+            let now = c.core_prefs()?;
+            let show = |v: u32| {
+                if v == 0 {
+                    "unlimited".to_owned()
+                } else {
+                    format!("{v} kB/s")
+                }
+            };
+            Ok(format!(
+                "Limits: upload {}, download {}",
+                show(now.max_upload),
+                show(now.max_download)
+            ))
+        });
+    }
+
     /// A page shown, its data asked for.
     pub fn show_page(&mut self, page: Page) {
         self.settings.page = page;
@@ -620,11 +660,34 @@ impl App {
                 };
                 dot(ui, c.ed2k_connected(), c.low_id(), &ed2k);
                 ui.separator();
-                ui.label(format!(
-                    "Up: {}  Down: {}",
-                    crate::fmt::speed(s.ul_speed),
-                    crate::fmt::speed(s.dl_speed)
-                ));
+                ui.menu_button(
+                    format!(
+                        "Up: {}{}  Down: {}{}",
+                        crate::fmt::speed(s.ul_speed),
+                        limit_suffix(s.ul_limit),
+                        crate::fmt::speed(s.dl_speed),
+                        limit_suffix(s.dl_limit)
+                    ),
+                    |ui| {
+                        for (label, up) in [("Upload limit", true), ("Download limit", false)] {
+                            ui.menu_button(label, |ui| {
+                                for kib in LIMIT_PRESETS {
+                                    let text = if kib == 0 {
+                                        "Unlimited".to_owned()
+                                    } else {
+                                        format!("{kib} kB/s")
+                                    };
+                                    if ui.button(text).clicked() {
+                                        self.set_limit(up, kib);
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        }
+                    },
+                )
+                .response
+                .on_hover_text("Speeds; click to set the limits");
                 ui.separator();
                 ui.label(format!(
                     "Users: {}  Files: {}",
@@ -781,6 +844,17 @@ impl eframe::App for App {
             self.settings.password_digest = None;
         }
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    /// No limit adds nothing; a limit is told in kB/s.
+    #[test]
+    fn limits_are_told_after_the_speed() {
+        assert_eq!(super::limit_suffix(0), "");
+        assert_eq!(super::limit_suffix(50 * 1024), " (max 50.0 kB/s)");
+        assert_eq!(super::LIMIT_PRESETS[0], 0, "unlimited first");
     }
 }
 

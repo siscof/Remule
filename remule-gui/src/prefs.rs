@@ -138,6 +138,69 @@ pub fn file_fields(ui: &mut Ui, f: &mut FilePrefs) {
         });
 }
 
+/// Which of the dialog's requests have something to send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Changed {
+    pub core: bool,
+    pub network: bool,
+    pub files_servers: bool,
+    pub security: bool,
+    pub messages: bool,
+    pub tweaks: bool,
+    pub kad_geo: bool,
+    pub remote: bool,
+    pub shared: bool,
+    pub dirs: bool,
+}
+
+impl Changed {
+    pub const ALL: Changed = Changed {
+        core: true,
+        network: true,
+        files_servers: true,
+        security: true,
+        messages: true,
+        tweaks: true,
+        kad_geo: true,
+        remote: true,
+        shared: true,
+        dirs: true,
+    };
+
+    /// What differs between the settings read and those edited; a proxy
+    /// password typed is a change of its own.
+    pub fn between(read: &PrefsEdit, now: &PrefsEdit) -> Changed {
+        Changed {
+            core: read.core != now.core,
+            network: read.network != now.network || !now.proxy_password.is_empty(),
+            files_servers: read.files != now.files || read.servers != now.servers,
+            security: read.security != now.security,
+            messages: read.messages != now.messages,
+            tweaks: read.tweaks != now.tweaks,
+            kad_geo: read.kad_geo != now.kad_geo,
+            remote: read.remote != now.remote,
+            shared: now.shared != now.shared_read,
+            dirs: read.dirs != now.dirs,
+        }
+    }
+
+    pub fn any(&self) -> bool {
+        *self
+            != Changed {
+                core: false,
+                network: false,
+                files_servers: false,
+                security: false,
+                messages: false,
+                tweaks: false,
+                kad_geo: false,
+                remote: false,
+                shared: false,
+                dirs: false,
+            }
+    }
+}
+
 /// The Server list page's fields.
 pub fn server_fields(ui: &mut Ui, s: &mut ServerPrefs, new_url: &mut String) {
     ui.checkbox(&mut s.auto_update, "Update the server list at start");
@@ -1042,31 +1105,58 @@ impl App {
         }
         if apply {
             if let Some(mut p) = self.prefs_edit.clone() {
+                // Only the pages changed since they were read: an unchanged
+                // one is not sent back (all of them, when nothing was kept).
+                let ch = self
+                    .prefs_read
+                    .as_ref()
+                    .map_or(Changed::ALL, |r| Changed::between(r, &p));
                 if !p.proxy_password.is_empty() {
                     p.network.proxy_password = Some(std::mem::take(&mut p.proxy_password));
                 }
                 self.worker.job(move |c| {
-                    c.set_core_prefs(&p.core)?;
-                    c.set_network_prefs(&p.network)?;
-                    c.set_file_and_server_prefs(&p.files, &p.servers)?;
-                    c.set_security_prefs(&p.security)?;
-                    c.set_message_prefs(&p.messages)?;
-                    c.set_tweak_prefs(&p.tweaks)?;
-                    c.set_kad_geo_prefs(&p.kad_geo)?;
-                    c.set_remote_prefs(&p.remote)?;
+                    if !ch.any() {
+                        return Ok("Nothing changed".to_owned());
+                    }
+                    if ch.core {
+                        c.set_core_prefs(&p.core)?;
+                    }
+                    if ch.network {
+                        c.set_network_prefs(&p.network)?;
+                    }
+                    if ch.files_servers {
+                        c.set_file_and_server_prefs(&p.files, &p.servers)?;
+                    }
+                    if ch.security {
+                        c.set_security_prefs(&p.security)?;
+                    }
+                    if ch.messages {
+                        c.set_message_prefs(&p.messages)?;
+                    }
+                    if ch.tweaks {
+                        c.set_tweak_prefs(&p.tweaks)?;
+                    }
+                    if ch.kad_geo {
+                        c.set_kad_geo_prefs(&p.kad_geo)?;
+                    }
+                    if ch.remote {
+                        c.set_remote_prefs(&p.remote)?;
+                    }
                     if p.geoip_fetch {
                         c.geoip_update_now()?;
                     }
                     let mut told = String::new();
-                    if p.shared != p.shared_read {
+                    if ch.shared {
                         let refused = c.set_shared_dirs(&p.shared)?;
                         if !refused.is_empty() {
                             told = format!("Not shared:{}", refused_text(&refused));
                         }
                     }
                     // Last: a refused folder fails it, the rest applied.
-                    if let Err(e) = c.set_dir_prefs(&p.dirs) {
-                        told = format!("{e}\n{told}");
+                    if ch.dirs {
+                        if let Err(e) = c.set_dir_prefs(&p.dirs) {
+                            told = format!("{e}\n{told}");
+                        }
                     }
                     if told.is_empty() {
                         Ok("Preferences applied".to_owned())
@@ -1149,6 +1239,47 @@ mod tests {
         for bad in ["", "  ", ".", "..", "a/b", "../x", "a\\b"] {
             assert!(!super::plain_name(bad), "{bad}");
         }
+    }
+
+    /// Only what was edited is sent: an untouched dialog sends nothing, a
+    /// page changed is sent alone, a proxy password typed sends the
+    /// network page.
+    #[test]
+    fn only_the_pages_changed_are_sent() {
+        use super::{Changed, PrefsEdit, PrefsPage};
+        let read = PrefsEdit {
+            core: Default::default(),
+            network: Default::default(),
+            proxy_password: String::new(),
+            files: Default::default(),
+            servers: Default::default(),
+            security: Default::default(),
+            dirs: Default::default(),
+            shared_read: Vec::new(),
+            shared: Vec::new(),
+            new_shared: Default::default(),
+            new_server_url: String::new(),
+            messages: Default::default(),
+            tweaks: Default::default(),
+            kad_geo: Default::default(),
+            remote: Default::default(),
+            geoip_fetch: false,
+            page: PrefsPage::General,
+        };
+        let mut now = read.clone();
+        assert!(!Changed::between(&read, &now).any());
+        now.page = PrefsPage::Security;
+        assert!(!Changed::between(&read, &now).any(), "a page looked at");
+        now.security.filter_level = 100;
+        let ch = Changed::between(&read, &now);
+        assert!(ch.security && !ch.core && !ch.dirs && ch.any());
+        let mut pw = read.clone();
+        pw.proxy_password = "secret".into();
+        assert!(Changed::between(&read, &pw).network);
+        let mut sh = read.clone();
+        sh.shared.push(Default::default());
+        let ch = Changed::between(&read, &sh);
+        assert!(ch.shared && !ch.dirs);
     }
 
     /// A number field keeps digits only, within its maximum.

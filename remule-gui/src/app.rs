@@ -113,6 +113,8 @@ pub struct App {
     /// A file being renamed: its hash, its name, the name typed.
     pub rename_edit: Option<(remule_ec::model::Hash, String, String)>,
     pub prefs_edit: Option<crate::prefs::PrefsEdit>,
+    /// The settings as read, to send only what was changed.
+    pub prefs_read: Option<crate::prefs::PrefsEdit>,
     /// `--prefs`: the dialog opened on this page once logged in.
     pub prefs_at_start: Option<crate::prefs::PrefsPage>,
     /// The download categories, the one shown (0: all), a new one's title.
@@ -204,6 +206,7 @@ impl App {
             comment_edit: None,
             rename_edit: None,
             prefs_edit: None,
+            prefs_read: None,
             prefs_at_start,
             categories: Vec::new(),
             category_shown: 0,
@@ -332,6 +335,7 @@ impl App {
                             // For scripts (the CI's GUI tour): read and shown.
                             eprintln!("remule-gui: preferences read ({})", page.name());
                         }
+                        self.prefs_read = Some((*p).clone());
                         self.prefs_edit = Some(*p);
                     }
                 }

@@ -60,6 +60,15 @@ pub fn links_in(text: &str) -> Vec<String> {
     out
 }
 
+/// The downloads complete now that were known and not complete before.
+pub fn newly_completed(before: &[PartFile], now: &[PartFile]) -> Vec<String> {
+    now.iter()
+        .filter(|f| f.is_complete())
+        .filter(|f| before.iter().any(|b| b.hash == f.hash && !b.is_complete()))
+        .map(|f| f.name.clone())
+        .collect()
+}
+
 /// The limits the status bar offers, KiB/s (0: none).
 const LIMIT_PRESETS: [u32; 8] = [0, 10, 25, 50, 100, 250, 500, 1000];
 
@@ -176,6 +185,9 @@ pub struct App {
     pub results_filter: String,
     pub servers_filter: String,
     pub log_filter: String,
+    /// Whether a downloads list has come since logging in: the first
+    /// tells no completions (they were complete before).
+    pub downloads_seen: bool,
     /// The details window open, if any.
     pub details: Option<crate::details::Details>,
     /// Which downloads the list shows, by state.
@@ -291,6 +303,7 @@ impl App {
             results_filter: String::new(),
             servers_filter: String::new(),
             log_filter: String::new(),
+            downloads_seen: false,
             details: None,
             downloads_state: crate::pages::StateFilter::All,
             confirm_cancel: None,
@@ -383,6 +396,7 @@ impl App {
         while let Ok(u) = self.worker.rx.try_recv() {
             match u {
                 Update::Connected(info) => {
+                    self.downloads_seen = false;
                     self.log.push_back(format!(
                         "Connected to aMule {} ({})",
                         info.version, info.cipher
@@ -420,6 +434,13 @@ impl App {
                 Update::Downloads(d) => {
                     self.downloads_table
                         .retain(|id| d.iter().any(|f| u64::from(f.ecid) == id));
+                    if self.downloads_seen {
+                        for name in newly_completed(&self.downloads, &d) {
+                            self.log.push_back(format!("Download completed: {name}"));
+                            self.notify(true, format!("Download completed: {name}"));
+                        }
+                    }
+                    self.downloads_seen = true;
                     self.downloads = d;
                 }
                 Update::Shared(s) => {
@@ -892,6 +913,30 @@ impl eframe::App for App {
             self.settings.password_digest = None;
         }
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use remule_ec::model::{PartFile, PS_COMPLETE};
+
+    fn file(hash: u8, complete: bool) -> PartFile {
+        PartFile {
+            hash: [hash; 16],
+            name: format!("f{hash}"),
+            status: if complete { PS_COMPLETE } else { 0 },
+            ..Default::default()
+        }
+    }
+
+    /// Only a download that went from not complete to complete; one new
+    /// and already complete, or complete before too, is not told.
+    #[test]
+    fn a_completion_is_a_change() {
+        let before = [file(1, false), file(2, true), file(3, false)];
+        let now = [file(1, true), file(2, true), file(3, false), file(4, true)];
+        assert_eq!(super::newly_completed(&before, &now), ["f1"]);
+        assert!(super::newly_completed(&now, &now).is_empty());
     }
 }
 

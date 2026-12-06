@@ -60,13 +60,18 @@ pub fn download(f: &PartFile, now: u64) -> Details {
     (format!("Download: {}", f.name), rows)
 }
 
-/// A shared file's details.
-pub fn shared(f: &SharedFile) -> Details {
-    let ratio = if f.size == 0 {
+/// What a shared file has sent in all, over its size.
+pub fn share_ratio(f: &SharedFile) -> f64 {
+    if f.size == 0 {
         0.0
     } else {
         f.transferred_all as f64 / f.size as f64
-    };
+    }
+}
+
+/// A shared file's details.
+pub fn shared(f: &SharedFile) -> Details {
+    let ratio = share_ratio(f);
     let rows = vec![
         ("Name", f.name.clone()),
         ("Size", fmt::bytes(f.size)),

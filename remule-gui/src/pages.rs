@@ -1132,6 +1132,14 @@ impl App {
                 },
             },
             Col {
+                title: "Ratio",
+                width: Column::initial(60.0),
+                cmp: |a, b| {
+                    crate::details::share_ratio(a).total_cmp(&crate::details::share_ratio(b))
+                },
+                show: |ui, f| right(ui, format!("{:.2}", crate::details::share_ratio(f))),
+            },
+            Col {
                 title: "Requests",
                 width: Column::initial(80.0),
                 cmp: |a, b| a.requests_all.cmp(&b.requests_all),

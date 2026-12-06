@@ -344,6 +344,7 @@ impl App {
     /// category to delete it; a field to add one.
     fn category_tabs(&mut self, ui: &mut Ui) {
         let mut delete = None;
+        let mut edit = None;
         ui.horizontal(|ui| {
             for c in &self.categories {
                 let (name, color) = if c.index == 0 {
@@ -373,6 +374,10 @@ impl App {
                 }
                 if c.index != 0 {
                     r.context_menu(|ui| {
+                        if ui.button("Edit…").clicked() {
+                            edit = Some(c.clone());
+                            ui.close_menu();
+                        }
                         if ui.button("Delete category").clicked() {
                             delete = Some((c.index, c.title.clone()));
                             ui.close_menu();
@@ -404,6 +409,9 @@ impl App {
                 self.new_category.clear();
             }
         });
+        if edit.is_some() {
+            self.category_edit = edit;
+        }
         if let Some((index, title)) = delete {
             if self.category_shown == index {
                 self.category_shown = 0;

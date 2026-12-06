@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! A sortable, multi-select list: the role of aMule's `CMuleListCtrl`
 //! (click a header to sort, click again to reverse; Ctrl-click to extend the
-//! selection; right-click for the row menu; double-click for the default
+//! selection, Ctrl+A to select every row; right-click for the row menu; double-click for the default
 //! action).
 
 use std::cmp::Ordering;
@@ -62,6 +62,15 @@ pub fn show<T>(
     }
     let ctrl = ui.input(|i| i.modifiers.command);
     let mut double = None;
+
+    // Ctrl+A over the list selects every row, unless a text field has the
+    // keys.
+    if ui.ui_contains_pointer()
+        && !ui.ctx().wants_keyboard_input()
+        && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A))
+    {
+        state.selected = items.iter().map(id_of).collect();
+    }
 
     ui.push_id(salt, |ui| {
         let mut tb = TableBuilder::new(ui)

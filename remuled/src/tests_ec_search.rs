@@ -1714,7 +1714,8 @@ async fn remule_gui_s_network_actions_against_a_running_daemon() {
 
 /// remule-gui's file and server actions against a running remuled: a
 /// download renamed (a path refused); a shared file renamed on disk and
-/// verified; another deleted from disk (a stale request refused first).
+/// verified; another deleted from disk (a stale request refused first);
+/// a download's A4AF sources swapped, and its auto swap flipped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remule_gui_s_file_actions_against_a_running_daemon() {
     let (d, ec_port, daemon) = searching_daemon("gui-fileacts", Vec::new()).await;
@@ -1736,6 +1737,20 @@ async fn remule_gui_s_file_actions_against_a_running_daemon() {
         assert!(find(&mut c, "New Name.iso").is_some(), "renamed");
         assert!(c.rename_file(f.hash, "../escape.iso").is_err(), "a path");
         assert!(find(&mut c, "New Name.iso").is_some(), "kept");
+
+        use remule_ec::model::PartFileCmd;
+        let target = [(f.hash, f.ecid)];
+        assert!(!f.a4af_auto);
+        c.partfile_cmd(PartFileCmd::SwapA4afAuto, &target).unwrap();
+        assert!(
+            find(&mut c, "New Name.iso").unwrap().a4af_auto,
+            "flipped on"
+        );
+        c.partfile_cmd(PartFileCmd::SwapA4afAuto, &target).unwrap();
+        assert!(!find(&mut c, "New Name.iso").unwrap().a4af_auto, "and off");
+        c.partfile_cmd(PartFileCmd::SwapA4afHere, &target).unwrap();
+        c.partfile_cmd(PartFileCmd::SwapA4afOthers, &target)
+            .unwrap();
 
         c.shared_reload().unwrap();
         let shared = |c: &mut Client, name: &str| {

@@ -245,7 +245,7 @@ impl App {
                     downloads,
                     pf_id,
                     &cols,
-                    |ui, _f, sel| {
+                    |ui, f, sel| {
                         let targets: Vec<(model::Hash, u32)> = downloads
                             .iter()
                             .filter(|f| sel.contains(&pf_id(f)))
@@ -272,6 +272,26 @@ impl App {
                                     prio = Some(p);
                                     ui.close_menu();
                                 }
+                            }
+                        });
+                        // aMule's extended options: sources asked for
+                        // another file (A4AF).
+                        ui.menu_button("A4AF sources", |ui| {
+                            if ui.button("Swap every A4AF to this file now").clicked() {
+                                action = Some((PartFileCmd::SwapA4afHere, targets.clone()));
+                                ui.close_menu();
+                            }
+                            let mut auto = f.a4af_auto;
+                            if ui
+                                .checkbox(&mut auto, "Swap every A4AF to this file (Auto)")
+                                .clicked()
+                            {
+                                action = Some((PartFileCmd::SwapA4afAuto, targets.clone()));
+                                ui.close_menu();
+                            }
+                            if ui.button("Swap every A4AF to any other file now").clicked() {
+                                action = Some((PartFileCmd::SwapA4afOthers, targets.clone()));
+                                ui.close_menu();
                             }
                         });
                         if categories.len() > 1 {

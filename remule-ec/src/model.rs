@@ -213,6 +213,9 @@ pub struct PartFile {
     pub sources_not_current: u64,
     pub sources_xfer: u64,
     pub sources_a4af: u64,
+    /// Sources asked for another file swapped to this one when they can
+    /// be (`EC_TAG_PARTFILE_A4AFAUTO`).
+    pub a4af_auto: bool,
     pub available_parts: u64,
     pub last_seen_complete: u64,
     pub last_received: u64,
@@ -1107,6 +1110,7 @@ impl PartFile {
             sources_not_current: t.child_int(EC_TAG_PARTFILE_SOURCE_COUNT_NOT_CURRENT),
             sources_xfer: t.child_int(EC_TAG_PARTFILE_SOURCE_COUNT_XFER),
             sources_a4af: t.child_int(EC_TAG_PARTFILE_SOURCE_COUNT_A4AF),
+            a4af_auto: t.child_int(EC_TAG_PARTFILE_A4AFAUTO) != 0,
             available_parts: t.child_int(EC_TAG_PARTFILE_AVAILABLE_PARTS),
             last_seen_complete: t.child_int(EC_TAG_PARTFILE_LAST_SEEN_COMP),
             last_received: t.child_int(EC_TAG_PARTFILE_LAST_RECV),
@@ -1398,6 +1402,11 @@ pub enum PartFileCmd {
     Resume,
     Stop,
     Cancel,
+    /// Every source asked for another file (A4AF) swapped to this one
+    /// now; to the others; swapped automatically from now on, or not.
+    SwapA4afHere,
+    SwapA4afOthers,
+    SwapA4afAuto,
 }
 
 impl Client {
@@ -1453,6 +1462,10 @@ impl Client {
             PartFileCmd::Resume => EC_OP_PARTFILE_RESUME,
             PartFileCmd::Stop => EC_OP_PARTFILE_STOP,
             PartFileCmd::Cancel => EC_OP_PARTFILE_DELETE,
+            PartFileCmd::SwapA4afHere => EC_OP_PARTFILE_SWAP_A4AF_THIS,
+            PartFileCmd::SwapA4afOthers => EC_OP_PARTFILE_SWAP_A4AF_OTHERS,
+            // Flips it, as amulegui's checked menu item does.
+            PartFileCmd::SwapA4afAuto => EC_OP_PARTFILE_SWAP_A4AF_THIS_AUTO,
         };
         let mut p = Packet::new(op);
         for &(h, id) in files {

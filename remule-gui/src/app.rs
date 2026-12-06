@@ -91,6 +91,10 @@ pub struct App {
     pub new_server_name: String,
 
     pub stats_tree: Option<remule_ec::stattree::StatNode>,
+    /// The preferences dialog: open, and the settings being edited (none
+    /// until read).
+    pub prefs_open: bool,
+    pub prefs_edit: Option<remule_ec::model::CorePrefs>,
     /// The download categories, the one shown (0: all), a new one's title.
     pub categories: Vec<remule_ec::model::Category>,
     pub category_shown: u32,
@@ -161,6 +165,8 @@ impl App {
             new_server_addr: String::new(),
             new_server_name: String::new(),
             stats_tree: None,
+            prefs_open: false,
+            prefs_edit: None,
             categories: Vec::new(),
             category_shown: 0,
             new_category: String::new(),
@@ -267,6 +273,11 @@ impl App {
                     self.shared = s;
                 }
                 Update::StatsTree(t) => self.stats_tree = Some(*t),
+                Update::Prefs(p) => {
+                    if self.prefs_open {
+                        self.prefs_edit = Some(*p);
+                    }
+                }
                 Update::Categories(c) => {
                     if !c.iter().any(|x| x.index == self.category_shown) {
                         self.category_shown = 0;
@@ -350,6 +361,13 @@ impl App {
                         self.worker.refresh_shared();
                     }
                 }
+            }
+            ui.separator();
+            if ui
+                .button(RichText::new("⚙ Preferences").size(15.0))
+                .clicked()
+            {
+                self.open_prefs();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Conn::Connected(info) = &self.conn {
@@ -555,6 +573,7 @@ impl eframe::App for App {
             Page::Messages => self.messages_page(ui),
         });
         self.cancel_dialog(ctx);
+        self.prefs_dialog(ctx);
         self.notices(ctx);
     }
 

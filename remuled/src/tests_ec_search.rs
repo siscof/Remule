@@ -1240,6 +1240,38 @@ async fn remule_gui_s_friends_against_a_running_daemon() {
         .unwrap();
 }
 
+/// remule-gui's preferences dialog against a running remuled: the
+/// general and connection settings read, changed (the nick, the limits,
+/// the sources per file, Kad off) and read back as set; the ports left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remule_gui_s_preferences_against_a_running_daemon() {
+    let (_d, ec_port, daemon) = searching_daemon("gui-prefs", Vec::new()).await;
+    tokio::task::spawn_blocking(move || {
+        let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        let before = c.core_prefs().unwrap();
+        assert_ne!(before.tcp_port, 0);
+        assert!(before.ed2k);
+        let mut p = before.clone();
+        p.nick = "gui nick".into();
+        p.max_upload = 50;
+        p.max_download = 200;
+        p.max_sources_per_file = 123;
+        p.kad = false;
+        c.set_core_prefs(&p).unwrap();
+        let after = c.core_prefs().unwrap();
+        assert_eq!(after, p, "read back as set");
+        assert_eq!(after.tcp_port, before.tcp_port);
+        let _ = c.request(&Packet::new(EC_OP_SHUTDOWN));
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
+}
+
 /// remule-gui's categories against a running remuled: the default one
 /// alone at first; one created (its folder the incoming one), a download
 /// put in it, renamed, then deleted and the download back in the default.

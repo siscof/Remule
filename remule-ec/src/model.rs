@@ -224,6 +224,85 @@ pub struct PartFile {
     pub kad_comment_searching: bool,
 }
 
+/// The core settings the preferences dialog edits: the general page's
+/// nick and the connection page (`CEC_Prefs_Packet`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CorePrefs {
+    pub nick: String,
+    pub tcp_port: u16,
+    pub udp_port: u16,
+    pub udp_disabled: bool,
+    /// KiB/s; 0 for no limit.
+    pub max_upload: u32,
+    pub max_download: u32,
+    /// The line's capacity, KiB/s, for the statistics' scale.
+    pub upload_capacity: u32,
+    pub download_capacity: u32,
+    pub max_connections: u32,
+    pub max_sources_per_file: u32,
+    pub autoconnect: bool,
+    pub reconnect: bool,
+    pub ed2k: bool,
+    pub kad: bool,
+}
+
+impl CorePrefs {
+    fn from_packet(p: &Packet) -> CorePrefs {
+        let page = |name: u16| p.tags.iter().find(|t| t.name == name);
+        let general = page(EC_TAG_PREFS_GENERAL);
+        let conn = page(EC_TAG_PREFS_CONNECTIONS);
+        let int = |t: u16| conn.map_or(0, |c| c.child_int(t));
+        // A flag: present when on.
+        let flag = |t: u16| conn.is_some_and(|c| c.child(t).is_some());
+        CorePrefs {
+            nick: general
+                .map(|g| g.child_str(EC_TAG_USER_NICK))
+                .unwrap_or_default(),
+            tcp_port: int(EC_TAG_CONN_TCP_PORT) as u16,
+            udp_port: int(EC_TAG_CONN_UDP_PORT) as u16,
+            udp_disabled: flag(EC_TAG_CONN_UDP_DISABLE),
+            max_upload: int(EC_TAG_CONN_MAX_UL) as u32,
+            max_download: int(EC_TAG_CONN_MAX_DL) as u32,
+            upload_capacity: int(EC_TAG_CONN_UL_CAP) as u32,
+            download_capacity: int(EC_TAG_CONN_DL_CAP) as u32,
+            max_connections: int(EC_TAG_CONN_MAX_CONN) as u32,
+            max_sources_per_file: int(EC_TAG_CONN_MAX_FILE_SOURCES) as u32,
+            autoconnect: flag(EC_TAG_CONN_AUTOCONNECT),
+            reconnect: flag(EC_TAG_CONN_RECONNECT),
+            ed2k: flag(EC_TAG_NETWORK_ED2K),
+            kad: flag(EC_TAG_NETWORK_KADEMLIA),
+        }
+    }
+
+    /// As `EC_OP_SET_PREFERENCES` carries them at full detail: every flag
+    /// by value.
+    fn to_packet(&self) -> Packet {
+        let flag = |t: u16, on: bool| Tag::int(t, on.into());
+        Packet::new(EC_OP_SET_PREFERENCES)
+            .with_detail(EC_DETAIL_FULL)
+            .with(Tag::empty(EC_TAG_PREFS_GENERAL).with(Tag::string(EC_TAG_USER_NICK, &self.nick)))
+            .with(
+                Tag::empty(EC_TAG_PREFS_CONNECTIONS)
+                    .with(Tag::int(EC_TAG_CONN_TCP_PORT, self.tcp_port.into()))
+                    .with(Tag::int(EC_TAG_CONN_UDP_PORT, self.udp_port.into()))
+                    .with(flag(EC_TAG_CONN_UDP_DISABLE, self.udp_disabled))
+                    .with(Tag::int(EC_TAG_CONN_MAX_UL, self.max_upload.into()))
+                    .with(Tag::int(EC_TAG_CONN_MAX_DL, self.max_download.into()))
+                    .with(Tag::int(EC_TAG_CONN_UL_CAP, self.upload_capacity.into()))
+                    .with(Tag::int(EC_TAG_CONN_DL_CAP, self.download_capacity.into()))
+                    .with(Tag::int(EC_TAG_CONN_MAX_CONN, self.max_connections.into()))
+                    .with(Tag::int(
+                        EC_TAG_CONN_MAX_FILE_SOURCES,
+                        self.max_sources_per_file.into(),
+                    ))
+                    .with(flag(EC_TAG_CONN_AUTOCONNECT, self.autoconnect))
+                    .with(flag(EC_TAG_CONN_RECONNECT, self.reconnect))
+                    .with(flag(EC_TAG_NETWORK_ED2K, self.ed2k))
+                    .with(flag(EC_TAG_NETWORK_KADEMLIA, self.kad)),
+            )
+    }
+}
+
 /// A download category (`Category_Struct`): 0 is the default, "all".
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Category {
@@ -823,6 +902,28 @@ impl Client {
         } else {
             cats
         })
+    }
+
+    /// The general and connection preferences (`EC_OP_GET_PREFERENCES`).
+    pub fn core_prefs(&mut self) -> Result<CorePrefs, Error> {
+        let reply = check(
+            self.request(
+                &Packet::new(EC_OP_GET_PREFERENCES)
+                    .with_detail(EC_DETAIL_FULL)
+                    .with(Tag::int(
+                        EC_TAG_SELECT_PREFS,
+                        (EC_PREFS_GENERAL | EC_PREFS_CONNECTIONS).into(),
+                    )),
+            )?,
+        )?;
+        Ok(CorePrefs::from_packet(&reply))
+    }
+
+    /// `EC_OP_SET_PREFERENCES`: applied as the daemon's rules allow (a
+    /// port past 65532 falls back, a low upload limit caps the download
+    /// one...); what it refused, as its text.
+    pub fn set_core_prefs(&mut self, p: &CorePrefs) -> Result<(), Error> {
+        check(self.request(&p.to_packet())?).map(drop)
     }
 
     /// The daemon's incoming folder (`EC_PREFS_DIRECTORIES`): a new

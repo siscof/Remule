@@ -40,6 +40,10 @@ fn copy(ui: &Ui, text: String) {
 
 // ------------------------------------------------------------- Transfers ---
 
+fn sf_id(f: &SharedFile) -> u64 {
+    u64::from(f.ecid)
+}
+
 fn pf_id(f: &PartFile) -> u64 {
     u64::from(f.ecid)
 }
@@ -834,9 +838,6 @@ impl App {
             });
         });
         ui.separator();
-        fn sf_id(f: &SharedFile) -> u64 {
-            u64::from(f.ecid)
-        }
         let cols: Vec<Col<SharedFile>> = vec![
             Col {
                 title: "File name",
@@ -901,51 +902,72 @@ impl App {
                     ui.label(RichText::new(&f.path).weak());
                 },
             },
+            Col {
+                title: "Rating",
+                width: Column::initial(70.0),
+                cmp: |a, b| a.rating.cmp(&b.rating),
+                show: |ui, f| {
+                    let stars = "★".repeat(usize::from(f.rating));
+                    let r = ui.label(stars);
+                    if !f.comment.is_empty() {
+                        r.on_hover_text(&f.comment);
+                    }
+                },
+            },
         ];
         let mut copy_links = None;
         let mut prio = None;
+        let mut comment = None;
         let shared = &self.shared;
-        table::show(
-            ui,
-            "shared",
-            &mut self.shared_table,
-            shared,
-            sf_id,
-            &cols,
-            |ui, _f, sel| {
-                if ui.button("Copy ed2k link").clicked() {
-                    copy_links = Some(
-                        shared
-                            .iter()
-                            .filter(|f| sel.contains(&sf_id(f)))
-                            .map(|f| f.ed2k_link.clone())
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                    );
-                    ui.close_menu();
-                }
-                ui.menu_button("Priority", |ui| {
-                    for (label, p) in [
-                        ("Low", model::PR_LOW),
-                        ("Normal", model::PR_NORMAL),
-                        ("High", model::PR_HIGH),
-                        ("Auto", model::PR_AUTO),
-                    ] {
-                        if ui.button(label).clicked() {
-                            prio = Some((
-                                p,
-                                shared
-                                    .iter()
-                                    .filter(|f| sel.contains(&sf_id(f)))
-                                    .map(|f| f.hash)
-                                    .collect::<Vec<_>>(),
-                            ));
-                            ui.close_menu();
-                        }
+        // The files above, the selected one's comments below.
+        let list_height = (ui.available_height() * 0.7).max(160.0);
+        ui.allocate_ui(egui::vec2(ui.available_width(), list_height), |ui| {
+            table::show(
+                ui,
+                "shared",
+                &mut self.shared_table,
+                shared,
+                sf_id,
+                &cols,
+                |ui, f, sel| {
+                    if ui.button("Comment and rate…").clicked() {
+                        comment = Some((f.hash, f.name.clone(), f.comment.clone(), f.rating));
+                        ui.close_menu();
                     }
-                });
-            },
-        );
+                    if ui.button("Copy ed2k link").clicked() {
+                        copy_links = Some(
+                            shared
+                                .iter()
+                                .filter(|f| sel.contains(&sf_id(f)))
+                                .map(|f| f.ed2k_link.clone())
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        );
+                        ui.close_menu();
+                    }
+                    ui.menu_button("Priority", |ui| {
+                        for (label, p) in [
+                            ("Low", model::PR_LOW),
+                            ("Normal", model::PR_NORMAL),
+                            ("High", model::PR_HIGH),
+                            ("Auto", model::PR_AUTO),
+                        ] {
+                            if ui.button(label).clicked() {
+                                prio = Some((
+                                    p,
+                                    shared
+                                        .iter()
+                                        .filter(|f| sel.contains(&sf_id(f)))
+                                        .map(|f| f.hash)
+                                        .collect::<Vec<_>>(),
+                                ));
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                },
+            );
+        });
         if let Some(text) = copy_links {
             copy(ui, text);
             self.notify(true, "ed2k link copied");
@@ -955,6 +977,80 @@ impl App {
                 .job(move |c| c.set_shared_priority(&hashes, p).map(|()| String::new()));
             self.worker.refresh_shared();
         }
+        if comment.is_some() {
+            self.comment_edit = comment;
+        }
+        ui.separator();
+        self.shared_comments(ui);
+    }
+
+    /// The selected shared file's comments: ours, and others' Kad notes,
+    /// with a Kad notes search.
+    fn shared_comments(&mut self, ui: &mut Ui) {
+        let Some(f) = selected(&self.shared, &self.shared_table.selected, sf_id)
+            .first()
+            .map(|f| (*f).clone())
+        else {
+            ui.label("Select a file to see its comments.");
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.strong(&f.name);
+            ui.separator();
+            if f.comment.is_empty() && f.rating == 0 {
+                ui.label(RichText::new("Not commented or rated by you").weak());
+            } else {
+                let rated = model::FileComment {
+                    rating: f.rating,
+                    ..Default::default()
+                };
+                ui.label(format!("You: {} — {}", rated.rating_text(), f.comment));
+            }
+            ui.separator();
+            let searching = f.kad_comment_searching;
+            let label = if searching {
+                "Searching Kad…"
+            } else {
+                "Search Kad for notes"
+            };
+            if ui
+                .add_enabled(!searching, egui::Button::new(label))
+                .clicked()
+            {
+                let hash = f.hash;
+                self.worker.job(move |c| {
+                    c.search_kad_notes(hash)
+                        .map(|()| "Looking for Kad notes…".to_owned())
+                });
+                self.worker.refresh_shared();
+            }
+        });
+        if f.others.is_empty() {
+            ui.label("No one else's comments found yet.");
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("shared_comments")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("shared_comments_grid")
+                    .striped(true)
+                    .num_columns(4)
+                    .show(ui, |ui| {
+                        ui.strong("User");
+                        ui.strong("Rating");
+                        ui.strong("Comment");
+                        ui.strong("Their file name");
+                        ui.end_row();
+                        for c in &f.others {
+                            ui.label(&c.user);
+                            ui.label(c.rating_text());
+                            ui.label(&c.comment);
+                            ui.label(&c.file_name);
+                            ui.end_row();
+                        }
+                    });
+            });
     }
 
     // ------------------------------------------------------- Networks ---

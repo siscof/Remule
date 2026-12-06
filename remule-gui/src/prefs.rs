@@ -135,7 +135,77 @@ pub fn category_fields(ui: &mut Ui, c: &mut remule_ec::model::Category) {
     });
 }
 
+/// `CommentDialog`'s ratings, by value 0 to 5.
+pub const RATINGS: [&str; 6] = [
+    "Not rated",
+    "Invalid / Corrupt / Fake",
+    "Poor",
+    "Fair",
+    "Good",
+    "Excellent",
+];
+
 impl App {
+    /// Our comment and rating of a shared file (`CommentDialog`): told to
+    /// those who download it and published on Kad.
+    pub fn comment_dialog(&mut self, ctx: &egui::Context) {
+        let Some((hash, name, comment, rating)) = self.comment_edit.as_mut() else {
+            return;
+        };
+        let (hash, name) = (*hash, name.clone());
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        egui::Window::new("Comment and rate")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(&name);
+                egui::Grid::new("comment_edit")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        ui.label("Comment");
+                        ui.add(
+                            egui::TextEdit::singleline(comment)
+                                .char_limit(50)
+                                .desired_width(300.0),
+                        );
+                        ui.end_row();
+                        ui.label("Rating");
+                        egui::ComboBox::from_id_salt("comment_rating")
+                            .selected_text(RATINGS[usize::from(*rating).min(5)])
+                            .show_ui(ui, |ui| {
+                                for (i, r) in RATINGS.iter().enumerate() {
+                                    ui.selectable_value(rating, i as u8, *r);
+                                }
+                            });
+                        ui.end_row();
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Apply").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if apply {
+            if let Some((_, _, comment, rating)) = self.comment_edit.take() {
+                self.worker.job(move |c| {
+                    c.set_shared_comment(hash, &comment, rating)
+                        .map(|()| format!("Comment on {name} saved"))
+                });
+                self.worker.refresh_shared();
+            }
+        }
+        if cancel || !open {
+            self.comment_edit = None;
+        }
+    }
+
     /// The category dialog (`CatDialog`), while a category is edited.
     pub fn category_dialog(&mut self, ctx: &egui::Context) {
         if self.category_edit.is_none() {

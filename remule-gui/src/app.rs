@@ -257,6 +257,8 @@ pub struct App {
     pub downloads_filter: String,
     pub shared_filter: String,
     pub results_filter: String,
+    /// The category search results are downloaded into.
+    pub search_category: u32,
     pub servers_filter: String,
     pub log_filter: String,
     /// The options of the session last established, to log in again with
@@ -382,6 +384,7 @@ impl App {
             downloads_filter: String::new(),
             shared_filter: String::new(),
             results_filter: String::new(),
+            search_category: 0,
             servers_filter: String::new(),
             log_filter: String::new(),
             session: None,

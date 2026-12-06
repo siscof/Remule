@@ -1122,13 +1122,34 @@ async fn remule_gui_s_requests_against_a_running_daemon() {
         // Nothing shown for a file not had yet, as in aMule's list.
         assert_eq!(book.status_text(), "");
         // Downloaded: in the transfers list, and the result says so.
-        c.download_search_results(&[book.hash], 0).unwrap();
+        // Into a category, as the search page's choice sends it.
+        c.create_category(&remule_ec::model::Category {
+            title: "Books".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let books = c
+            .categories()
+            .unwrap()
+            .into_iter()
+            .find(|x| x.title == "Books")
+            .unwrap()
+            .index;
+        c.download_search_results(&[book.hash], books as u8)
+            .unwrap();
         until(&mut c, "the result in the queue", &|c| {
             c.download_queue()
                 .unwrap()
                 .iter()
                 .any(|f| f.name == "Ubuntu Book.pdf")
         });
+        let queued = c
+            .download_queue()
+            .unwrap()
+            .into_iter()
+            .find(|f| f.name == "Ubuntu Book.pdf")
+            .unwrap();
+        assert_eq!(queued.category, u64::from(books), "in Books");
         let r = c.search_results().unwrap();
         assert_eq!(
             r.iter()
@@ -1873,6 +1894,23 @@ async fn remule_gui_s_categories_against_a_running_daemon() {
         };
         let f = file(&mut c);
         assert_eq!(f.category, 0);
+        // A link added with a category (`AddLink(link, category)`) lands in
+        // it.
+        let link2 = format!("ed2k://|file|Cat%20Two.iso|6000000|{}|/", "EE".repeat(16));
+        c.request(
+            &Packet::new(EC_OP_ADD_LINK).with(
+                Tag::string(EC_TAG_STRING, &link2)
+                    .with(Tag::int(EC_TAG_PARTFILE_CAT, films.index.into())),
+            ),
+        )
+        .unwrap();
+        let two = c
+            .download_queue()
+            .unwrap()
+            .into_iter()
+            .find(|f| f.name == "Cat Two.iso")
+            .unwrap();
+        assert_eq!(two.category, u64::from(films.index), "added into Films");
         c.set_download_category(&[(f.hash, f.ecid)], films.index)
             .unwrap();
         assert_eq!(file(&mut c).category, u64::from(films.index));

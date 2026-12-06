@@ -60,6 +60,15 @@ impl StateFilter {
     }
 }
 
+/// A category as a choice: the default one is "All (none)".
+fn category_label(c: &model::Category) -> String {
+    if c.index == 0 {
+        "All (none)".to_owned()
+    } else {
+        c.title.clone()
+    }
+}
+
 /// What a server's filter looks in: its name, address and description.
 fn server_filter_text(s: &Server) -> String {
     format!("{} {} {}", s.name, s.address(), s.description)
@@ -1986,6 +1995,25 @@ impl App {
             {
                 self.download(sel);
             }
+            if self.categories.len() > 1 {
+                ui.label("into");
+                let shown_cat = self
+                    .categories
+                    .iter()
+                    .find(|c| c.index == self.search_category)
+                    .map_or_else(|| "All (none)".to_owned(), category_label);
+                egui::ComboBox::from_id_salt("search_category")
+                    .selected_text(shown_cat)
+                    .show_ui(ui, |ui| {
+                        for c in &self.categories {
+                            ui.selectable_value(
+                                &mut self.search_category,
+                                c.index,
+                                category_label(c),
+                            );
+                        }
+                    });
+            }
             ui.separator();
             let shown = self
                 .search_results
@@ -2126,8 +2154,14 @@ impl App {
 
     fn download(&mut self, hashes: Vec<model::Hash>) {
         let n = hashes.len();
+        // The category chosen, while it still exists.
+        let cat = self
+            .categories
+            .iter()
+            .find(|c| c.index == self.search_category)
+            .map_or(0, |c| c.index);
         self.worker.job(move |c| {
-            c.download_search_results(&hashes, 0)
+            c.download_search_results(&hashes, cat as u8)
                 .map(|()| format!("Queued {n} download(s)"))
         });
     }

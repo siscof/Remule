@@ -393,7 +393,10 @@ impl Loop {
             let _ = self.out.send(Update::SearchTabs(t));
         }
         // The categories, for the downloads' tabs.
-        if page == Page::Transfers && stale(self.due.categories, secs(10)) {
+        // The categories, for the downloads' tabs and for where search
+        // results go.
+        if matches!(page, Page::Transfers | Page::Searches) && stale(self.due.categories, secs(10))
+        {
             let cats = c.categories()?;
             self.due.categories = Some(Instant::now());
             let _ = self.out.send(Update::Categories(cats));

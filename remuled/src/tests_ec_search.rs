@@ -1389,7 +1389,11 @@ async fn remule_gui_s_preferences_against_a_running_daemon() {
         assert_ne!(before.tcp_port, 0);
         assert!(before.ed2k);
         let mut p = before.clone();
+        assert!(before.user_hash.is_some(), "our user hash told");
+        assert!(before.version_check_available && before.check_new_version);
         p.nick = "gui nick".into();
+        p.hostname = "me.example".into();
+        p.check_new_version = false;
         p.max_upload = 50;
         p.max_download = 200;
         p.max_sources_per_file = 123;

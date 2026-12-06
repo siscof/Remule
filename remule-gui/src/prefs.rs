@@ -710,7 +710,25 @@ pub fn fields(ui: &mut Ui, p: &mut CorePrefs) {
             ui.add(egui::TextEdit::singleline(&mut p.nick).desired_width(200.0));
             ui.label("");
             ui.end_row();
+            text(
+                ui,
+                "Host name",
+                &mut p.hostname,
+                "told to others; empty: none",
+            );
+            if let Some(h) = p.user_hash {
+                ui.label("User hash");
+                ui.label(egui::RichText::new(remule_ec::model::hash_hex(&h)).monospace());
+                ui.label("");
+                ui.end_row();
+            }
         });
+    ui.add_enabled_ui(p.version_check_available, |ui| {
+        ui.checkbox(&mut p.check_new_version, "Check for a newer aMule at start");
+    });
+    if !p.version_check_available {
+        ui.label(egui::RichText::new("The daemon was built without the version check.").weak());
+    }
     ui.separator();
     ui.strong("Connection");
     egui::Grid::new("prefs_conn").num_columns(3).show(ui, |ui| {

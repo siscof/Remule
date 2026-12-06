@@ -232,6 +232,14 @@ pub struct PartFile {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CorePrefs {
     pub nick: String,
+    /// The host name told to others (`YourHostname`).
+    pub hostname: String,
+    /// Look for a newer aMule at start; whether the daemon can at all
+    /// (told only; an old daemon says nothing: taken as able).
+    pub check_new_version: bool,
+    pub version_check_available: bool,
+    /// Our user hash, told only.
+    pub user_hash: Option<Hash>,
     pub tcp_port: u16,
     pub udp_port: u16,
     pub udp_disabled: bool,
@@ -261,6 +269,17 @@ impl CorePrefs {
             nick: general
                 .map(|g| g.child_str(EC_TAG_USER_NICK))
                 .unwrap_or_default(),
+            hostname: general
+                .map(|g| g.child_str(EC_TAG_USER_HOST))
+                .unwrap_or_default(),
+            check_new_version: general
+                .is_some_and(|g| g.child_int(EC_TAG_GENERAL_CHECK_NEW_VERSION) != 0),
+            version_check_available: general
+                .and_then(|g| g.child(EC_TAG_GENERAL_VERSION_CHECK_AVAILABLE))
+                .is_none_or(|t| t.as_int() != 0),
+            user_hash: general
+                .and_then(|g| g.child(EC_TAG_USER_HASH))
+                .and_then(Tag::as_hash),
             tcp_port: int(EC_TAG_CONN_TCP_PORT) as u16,
             udp_port: int(EC_TAG_CONN_UDP_PORT) as u16,
             udp_disabled: flag(EC_TAG_CONN_UDP_DISABLE),
@@ -283,7 +302,15 @@ impl CorePrefs {
         let flag = |t: u16, on: bool| Tag::int(t, on.into());
         Packet::new(EC_OP_SET_PREFERENCES)
             .with_detail(EC_DETAIL_FULL)
-            .with(Tag::empty(EC_TAG_PREFS_GENERAL).with(Tag::string(EC_TAG_USER_NICK, &self.nick)))
+            .with(
+                Tag::empty(EC_TAG_PREFS_GENERAL)
+                    .with(Tag::string(EC_TAG_USER_NICK, &self.nick))
+                    .with(Tag::string(EC_TAG_USER_HOST, &self.hostname))
+                    .with(Tag::int(
+                        EC_TAG_GENERAL_CHECK_NEW_VERSION,
+                        self.check_new_version.into(),
+                    )),
+            )
             .with(
                 Tag::empty(EC_TAG_PREFS_CONNECTIONS)
                     .with(Tag::int(EC_TAG_CONN_TCP_PORT, self.tcp_port.into()))

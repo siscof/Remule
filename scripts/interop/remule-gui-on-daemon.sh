@@ -16,7 +16,10 @@
 # its command line, and is left to poll for a few seconds. It must log in
 # (the daemon says so), stay up, and not lose the connection; each page is
 # captured as a PNG (ImageMagick's `import`) into SHOTS when that is set.
-# Last, remulecmd shuts the daemon down.
+# Then the preferences dialog, opened on each of its pages in turn
+# (`--prefs`): the GUI must read every page's settings from the daemon (it
+# says so on stderr) and stay up with the dialog drawn. Last, remulecmd
+# shuts the daemon down.
 #
 # Usage: xvfb-run -a -s '-screen 0 1400x900x24' scripts/interop/remule-gui-on-daemon.sh
 # Environment:
@@ -194,6 +197,32 @@ for page in networks searches transfers shared statistics messages; do
 	echo "ok: remule-gui logged in and stayed up on the $page page"
 done
 grep -qs "Connecting client: remule-gui" "$WORK/daemon.log" "$CFG/logfile" || fail "$KIND never saw remule-gui by name"
+
+# --- the preferences dialog, page by page -------------------------------------------
+
+for prefs in general network files folders servers security messages tweaks kad remote; do
+	log="$WORK/gui-prefs-$prefs.log"
+	"$REMULE_GUI" -h 127.0.0.1 -p "$EC_PORT" -P "$EC_PASS" --page networks --prefs "$prefs" \
+		>"$log" 2>&1 &
+	gui=$!
+	PIDS+=($gui)
+	# Logged in, then every page's settings read: within 30 s.
+	for _ in $(seq 60); do
+		kill -0 "$gui" 2>/dev/null || fail "remule-gui exited with the $prefs preferences"
+		grep -q "preferences read ($prefs)" "$log" && break
+		sleep 0.5
+	done
+	grep -q "preferences read ($prefs)" "$log" || fail "remule-gui did not read the preferences ($prefs)"
+	# Then up a while with the dialog drawn.
+	sleep 2
+	kill -0 "$gui" 2>/dev/null || fail "remule-gui exited with the $prefs preferences"
+	if [ -n "${SHOTS:-}" ]; then
+		import -window root "$SHOTS/prefs-$prefs.png" 2>/dev/null || echo "no screenshot of $prefs"
+	fi
+	kill "$gui"
+	wait "$gui" 2>/dev/null
+	echo "ok: remule-gui read and showed the $prefs preferences"
+done
 
 # --- shutdown ----------------------------------------------------------------------
 

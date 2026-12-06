@@ -1886,6 +1886,13 @@ impl Client {
         check(self.request(&p)?).map(drop)
     }
 
+    /// A shared file checked against its hashes (`EC_OP_VERIFY_LOCAL_DATA`):
+    /// answered at once, the outcome logged by the daemon.
+    pub fn verify_local_data(&mut self, hash: Hash) -> Result<(), Error> {
+        let p = Packet::new(EC_OP_VERIFY_LOCAL_DATA).with(Tag::hash(EC_TAG_KNOWNFILE, hash));
+        check(self.request(&p)?).map(drop)
+    }
+
     /// The Folders page.
     pub fn dir_prefs(&mut self) -> Result<DirPrefs, Error> {
         Ok(DirPrefs::from_packet(

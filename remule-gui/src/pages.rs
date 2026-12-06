@@ -978,6 +978,8 @@ impl App {
         let mut copy_links = None;
         let mut prio = None;
         let mut comment = None;
+        let mut rename: Option<(model::Hash, String)> = None;
+        let mut verify: Vec<model::Hash> = Vec::new();
         let shared = &self.shared;
         // The files above, the selected one's comments below.
         let list_height = (ui.available_height() * 0.7).max(160.0);
@@ -992,6 +994,27 @@ impl App {
                 |ui, f, sel| {
                     if ui.button("Comment and rate…").clicked() {
                         comment = Some((f.hash, f.name.clone(), f.comment.clone(), f.rating));
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(sel.len() == 1, egui::Button::new("Rename…"))
+                        .clicked()
+                    {
+                        rename = Some((f.hash, f.name.clone()));
+                        ui.close_menu();
+                    }
+                    if ui
+                        .button("Verify local data")
+                        .on_hover_text(
+                            "Check the files against their hashes; the outcome is logged",
+                        )
+                        .clicked()
+                    {
+                        verify = shared
+                            .iter()
+                            .filter(|f| sel.contains(&sf_id(f)))
+                            .map(|f| f.hash)
+                            .collect();
                         ui.close_menu();
                     }
                     if ui.button("Copy ed2k link").clicked() {
@@ -1039,6 +1062,18 @@ impl App {
         }
         if comment.is_some() {
             self.comment_edit = comment;
+        }
+        if let Some((hash, name)) = rename {
+            self.rename_edit = Some((hash, name.clone(), name));
+        }
+        if !verify.is_empty() {
+            let n = verify.len();
+            self.worker.job(move |c| {
+                for h in &verify {
+                    c.verify_local_data(*h)?;
+                }
+                Ok(format!("Verifying {n} file(s): see the log"))
+            });
         }
         ui.separator();
         self.shared_comments(ui);

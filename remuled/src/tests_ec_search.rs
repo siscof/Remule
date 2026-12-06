@@ -1713,10 +1713,13 @@ async fn remule_gui_s_network_actions_against_a_running_daemon() {
 }
 
 /// remule-gui's file and server actions against a running remuled: a
-/// download renamed (a path refused).
+/// download renamed (a path refused); a shared file renamed on disk and
+/// verified.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remule_gui_s_file_actions_against_a_running_daemon() {
-    let (_d, ec_port, daemon) = searching_daemon("gui-fileacts", Vec::new()).await;
+    let (d, ec_port, daemon) = searching_daemon("gui-fileacts", Vec::new()).await;
+    let incoming = d.0.join("Incoming");
+    std::fs::write(incoming.join("share me.txt"), b"some shared bytes").unwrap();
     tokio::task::spawn_blocking(move || {
         let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
         let link = format!("ed2k://|file|Old%20Name.iso|5000000|{}|/", "AB".repeat(16));
@@ -1732,6 +1735,31 @@ async fn remule_gui_s_file_actions_against_a_running_daemon() {
         assert!(find(&mut c, "New Name.iso").is_some(), "renamed");
         assert!(c.rename_file(f.hash, "../escape.iso").is_err(), "a path");
         assert!(find(&mut c, "New Name.iso").is_some(), "kept");
+
+        c.shared_reload().unwrap();
+        let shared = |c: &mut Client, name: &str| {
+            for _ in 0..100 {
+                if let Some(f) = c
+                    .shared_files()
+                    .unwrap()
+                    .into_iter()
+                    .find(|f| f.name == name)
+                {
+                    return Some(f);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            None
+        };
+        let f = shared(&mut c, "share me.txt").expect("the file is shared");
+        c.verify_local_data(f.hash).unwrap();
+        c.rename_file(f.hash, "renamed.txt").unwrap();
+        assert!(
+            shared(&mut c, "renamed.txt").is_some(),
+            "renamed in the list"
+        );
+        assert!(incoming.join("renamed.txt").exists(), "renamed on disk");
+        assert!(!incoming.join("share me.txt").exists());
         let _ = c.request(&Packet::new(EC_OP_SHUTDOWN));
     })
     .await

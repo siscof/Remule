@@ -51,20 +51,18 @@ fn parse_args() -> Result<Args, String> {
                 )
             }
             "-P" | "--password" => a.password = Some(value()?),
-            "--page" => {
-                a.page =
-                    Some(match value()?.as_str() {
-                        "networks" => worker::Page::Networks,
-                        "searches" => worker::Page::Searches,
-                        "transfers" => worker::Page::Transfers,
-                        "shared" => worker::Page::Shared,
-                        "statistics" => worker::Page::Statistics,
-                        _ => return Err(
-                            "--page is one of networks, searches, transfers, shared, statistics"
-                                .into(),
-                        ),
-                    })
-            }
+            "--page" => a.page = Some(match value()?.as_str() {
+                "networks" => worker::Page::Networks,
+                "searches" => worker::Page::Searches,
+                "transfers" => worker::Page::Transfers,
+                "shared" => worker::Page::Shared,
+                "statistics" => worker::Page::Statistics,
+                "messages" => worker::Page::Messages,
+                _ => return Err(
+                    "--page is one of networks, searches, transfers, shared, statistics, messages"
+                        .into(),
+                ),
+            }),
             "--help" => {
                 return Err(
                     "usage: remule-gui [-h HOST] [-p PORT] [-P PASSWORD] [--page PAGE]".into(),

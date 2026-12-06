@@ -1196,6 +1196,50 @@ async fn remule_gui_s_requests_against_a_running_daemon() {
         .unwrap();
 }
 
+/// remule-gui's Friends page against a running remuled: a friend added by
+/// address appears in the incremental update, takes the friend slot, is
+/// asked to be browsed, and is removed; each
+/// update read whole with what the earlier ones told (`Updates`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remule_gui_s_friends_against_a_running_daemon() {
+    use remule_ec::updates::Updates;
+    let (_d, ec_port, daemon) = searching_daemon("gui-friends", Vec::new()).await;
+    tokio::task::spawn_blocking(move || {
+        let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        let mut u = Updates::default();
+        assert!(c.update(&mut u).unwrap().friends.is_empty());
+        c.friend_add([203, 0, 113, 42], 4662, "alice").unwrap();
+        let v = c.update(&mut u).unwrap();
+        assert_eq!(v.friends.len(), 1);
+        let f = v.friends[0].clone();
+        assert_eq!(
+            (f.name.as_str(), f.address().as_str(), f.hash, f.friend_slot),
+            ("alice", "203.0.113.42:4662", None, false)
+        );
+        // The slot: only it changes, the rest still known.
+        c.friend_slot(f.ecid, true).unwrap();
+        let v = c.update(&mut u).unwrap();
+        assert!(v.friends[0].friend_slot);
+        assert_eq!(v.friends[0].name, "alice");
+        // Browsed: a browse search's ID comes back (a multi-search client
+        // gets it; this one is told 0 when the daemon does not say).
+        let _ = c.friend_browse(f.ecid).unwrap();
+        // Removing one not there: quietly fine, as aMule answers it.
+        let e = c.friend_remove(999_999).err();
+        assert!(e.is_none(), "removing a friend not there is quietly fine");
+        c.friend_remove(f.ecid).unwrap();
+        assert!(c.update(&mut u).unwrap().friends.is_empty());
+        let _ = c.request(&Packet::new(EC_OP_SHUTDOWN));
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
+}
+
 /// A server reached only over UDP that answers source requests: each file
 /// asked about gets two sources, the answers packed in one datagram. The
 /// requests (opcode, then payload) are told on `asked`.

@@ -194,7 +194,8 @@ Source: `amule-remote-gui.cpp` (the EC glue), `amuleDlg.cpp`, `ServerWnd`/`Serve
 - This pulls the *client* half of Phase 11 forward: `remule-ec` (codec, SRP-6a, X25519/HKDF/AEAD transport, blocking client, typed replies). The server half stays in Phase 11.
 - `remule-gui`: Networks (servers, Kad, log), Searches, Transfers, Shared files, Statistics. A worker thread owns the EC connection and polls; the UI never blocks.
 - `remule-ec --features fake-daemon --example fake_amuled`: a scripted stand-in daemon that speaks the real login, for GUI work and tests without `amuled`.
-- Not yet: preferences dialog, categories, per-file details/sources (`EC_OP_GET_ULOAD_QUEUE`, client lists), chat/messages, friends, statistics tree, multi-search tabs, incremental (`EC_DETAIL_INC_UPDATE`) updates for very large lists, tray icon.
+- Friends (2026-12-06): a Messages page with aMule's friend list, read from the incremental update (`EC_OP_GET_UPDATE`, each object's fields merged with what earlier updates told: `remule_ec::updates::Updates`, as `CRemoteContainer` keeps them); add by address, remove, give or take the friend slot, View files (`EC_TAG_FRIEND_SHARED`).
+- Not yet: preferences dialog, categories, per-file details/sources (`EC_OP_GET_ULOAD_QUEUE`, client lists), chat, statistics tree, multi-search tabs, incremental (`EC_DETAIL_INC_UPDATE`) updates for very large lists, tray icon.
 - **Milestone:** logs in to a real `amuled` and can search, download, pause/resume/cancel, and show stats. *Verified against `remuled` (13.3) and the C++ `amuled` (13.4), in CI: its requests at the model level, and the GUI itself opened on each page under Xvfb.*
 
 ### Later or never

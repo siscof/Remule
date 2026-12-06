@@ -26,6 +26,8 @@ pub enum Page {
     Transfers = 2,
     Shared = 3,
     Statistics = 4,
+    /// aMule's Messages window: the friend list (chat is not here yet).
+    Messages = 5,
 }
 
 impl Page {
@@ -35,6 +37,7 @@ impl Page {
             1 => Page::Searches,
             3 => Page::Shared,
             4 => Page::Statistics,
+            5 => Page::Messages,
             _ => Page::Transfers,
         }
     }
@@ -50,6 +53,7 @@ pub enum Update {
     Shared(Vec<SharedFile>),
     Servers(Vec<Server>),
     Search(Vec<SearchResult>, SearchProgress),
+    Friends(Vec<remule_ec::updates::Friend>),
     /// The outcome of a user command, for the notice area.
     Notice {
         ok: bool,
@@ -125,6 +129,7 @@ struct Due {
     servers: Option<Instant>,
     shared: Option<Instant>,
     search: Option<Instant>,
+    update: Option<Instant>,
 }
 
 fn stale(last: Option<Instant>, every: Duration) -> bool {
@@ -140,6 +145,8 @@ struct Loop {
     due: Due,
     /// Poll search results while a search runs, and once more after.
     search_active: bool,
+    /// What the incremental updates told on this connection.
+    updates: remule_ec::updates::Updates,
 }
 
 impl Loop {
@@ -157,6 +164,7 @@ impl Loop {
             client: None,
             due: Due::default(),
             search_active: false,
+            updates: Default::default(),
         }
     }
 
@@ -222,6 +230,8 @@ impl Loop {
                         let info = c.info().clone();
                         self.client = Some(c);
                         self.due = Due::default();
+                        // A new connection: the daemon sends everything anew.
+                        self.updates = Default::default();
                         self.send(Update::Connected(info));
                     }
                     Err(e) => self.send(Update::ConnectFailed(e.to_string())),
@@ -238,6 +248,7 @@ impl Loop {
                     self.due.downloads = None;
                     self.due.servers = None;
                     self.due.stats = None;
+                    self.due.update = None;
                 }
             }
             Cmd::Search(kind, params) => {
@@ -286,6 +297,12 @@ impl Loop {
             let s = c.servers()?;
             self.due.servers = Some(Instant::now());
             let _ = self.out.send(Update::Servers(s));
+        }
+        // The incremental update: the friends, for their page.
+        if page == Page::Messages && stale(self.due.update, secs(2)) {
+            let v = c.update(&mut self.updates)?;
+            self.due.update = Some(Instant::now());
+            let _ = self.out.send(Update::Friends(v.friends));
         }
         // The shared list can be large; fetch it only for its own page.
         if page == Page::Shared && stale(self.due.shared, secs(10)) {

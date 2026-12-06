@@ -16,6 +16,26 @@ pub fn hash_hex(h: &Hash) -> String {
     h.iter().map(|b| format!("{b:02X}")).collect()
 }
 
+/// `CreateMagnetLink`: a file's magnet link, its name cleaned as
+/// `CPath::Cleanup(false)` does (no `/`, no control characters, spaces as
+/// `%20`), both ed2k URNs and its size. (aMule adds an AICH URN when it has
+/// one; EC does not tell it here.)
+pub fn magnet_link(name: &str, hash: &Hash, size: u64) -> String {
+    let dn: String = name
+        .chars()
+        .filter(|&c| c != '/' && c >= ' ')
+        .map(|c| {
+            if c == ' ' {
+                "%20".to_owned()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect();
+    let h = hash_hex(hash).to_lowercase();
+    format!("magnet:?dn={dn}&xt=urn:ed2k:{h}&xt=urn:ed2khash:{h}&xl={size}")
+}
+
 fn ip_string(ip: [u8; 4]) -> String {
     format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
 }
@@ -2123,6 +2143,22 @@ impl Client {
             );
         }
         check(self.request(&p)?).map(drop)
+    }
+}
+
+#[cfg(test)]
+mod magnet_tests {
+    /// As `CreateMagnetLink` makes it.
+    #[test]
+    fn a_magnet_link_is_amules() {
+        let h = [0xABu8; 16];
+        assert_eq!(
+            super::magnet_link("My File/1.iso", &h, 1234),
+            format!(
+                "magnet:?dn=My%20File1.iso&xt=urn:ed2k:{0}&xt=urn:ed2khash:{0}&xl=1234",
+                "ab".repeat(16)
+            )
+        );
     }
 }
 

@@ -428,6 +428,17 @@ impl App {
                             );
                             ui.close_menu();
                         }
+                        if ui.button("Copy magnet link").clicked() {
+                            copy_links = Some(
+                                downloads
+                                    .iter()
+                                    .filter(|f| sel.contains(&pf_id(f)))
+                                    .map(|f| model::magnet_link(&f.name, &f.hash, f.size))
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            );
+                            ui.close_menu();
+                        }
                         ui.separator();
                         if ui.button("Cancel…").clicked() {
                             cancel = true;
@@ -461,7 +472,7 @@ impl App {
         }
         if let Some(text) = copy_links {
             copy(ui, text);
-            self.notify(true, "ed2k link copied");
+            self.notify(true, "Link copied");
         }
         if let Some((t, cat)) = set_cat {
             self.worker
@@ -1267,6 +1278,17 @@ impl App {
                         );
                         ui.close_menu();
                     }
+                    if ui.button("Copy magnet link").clicked() {
+                        copy_links = Some(
+                            shared
+                                .iter()
+                                .filter(|f| sel.contains(&sf_id(f)))
+                                .map(|f| model::magnet_link(&f.name, &f.hash, f.size))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        );
+                        ui.close_menu();
+                    }
                     ui.menu_button("Priority", |ui| {
                         for (label, p) in [
                             ("Low", model::PR_LOW),
@@ -1292,7 +1314,7 @@ impl App {
         });
         if let Some(text) = copy_links {
             copy(ui, text);
-            self.notify(true, "ed2k link copied");
+            self.notify(true, "Link copied");
         }
         if let Some((p, hashes)) = prio {
             self.worker
@@ -2078,6 +2100,16 @@ impl App {
                     );
                     ui.close_menu();
                 }
+                if ui.button("Copy magnet link").clicked() {
+                    copy_links = Some(
+                        chosen
+                            .iter()
+                            .map(|r| model::magnet_link(&r.name, &r.hash, r.size))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    );
+                    ui.close_menu();
+                }
             },
         );
         if let Some(i) = dbl {
@@ -2088,7 +2120,7 @@ impl App {
         }
         if let Some(text) = copy_links {
             copy(ui, text);
-            self.notify(true, "ed2k link copied");
+            self.notify(true, "Link copied");
         }
     }
 

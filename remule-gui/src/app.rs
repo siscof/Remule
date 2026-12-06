@@ -32,6 +32,36 @@ pub struct Settings {
     pub page: Page,
     /// Daemons saved to pick from: a name, host and port.
     pub profiles: Vec<Profile>,
+    /// The look: light, dark or as the system has it; the text's size.
+    pub theme: Theme,
+    pub zoom: f32,
+}
+
+/// The GUI's colours.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// The text sizes offered, as zoom factors.
+pub const ZOOMS: [(f32, &str); 5] = [
+    (0.85, "Small"),
+    (1.0, "Normal"),
+    (1.15, "Large"),
+    (1.3, "Larger"),
+    (1.5, "Largest"),
+];
+
+/// A zoom factor kept within those offered (a hand-edited setting).
+pub fn clamp_zoom(z: f32) -> f32 {
+    if z.is_finite() {
+        z.clamp(ZOOMS[0].0, ZOOMS[ZOOMS.len() - 1].0)
+    } else {
+        1.0
+    }
 }
 
 /// A daemon saved on the connect screen.
@@ -51,6 +81,8 @@ impl Default for Settings {
             password_digest: None,
             page: Page::Transfers,
             profiles: Vec::new(),
+            theme: Theme::System,
+            zoom: 1.0,
         }
     }
 }
@@ -663,10 +695,31 @@ impl App {
             ui.separator();
             if ui
                 .button(RichText::new("⚙ Preferences").size(15.0))
+                .on_hover_text("Ctrl+P")
                 .clicked()
             {
                 self.open_prefs();
             }
+            ui.menu_button(RichText::new("View").size(15.0), |ui| {
+                ui.label(RichText::new("Colours").strong());
+                for (t, label) in [
+                    (Theme::System, "As the system"),
+                    (Theme::Light, "Light"),
+                    (Theme::Dark, "Dark"),
+                ] {
+                    ui.radio_value(&mut self.settings.theme, t, label);
+                }
+                ui.separator();
+                ui.label(RichText::new("Text size").strong());
+                for (z, label) in ZOOMS {
+                    if ui
+                        .radio((self.settings.zoom - z).abs() < 0.01, label)
+                        .clicked()
+                    {
+                        self.settings.zoom = z;
+                    }
+                }
+            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Conn::Connected(info) = &self.conn {
                     let detail = format!(
@@ -1036,6 +1089,15 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        ctx.set_theme(match self.settings.theme {
+            Theme::System => egui::ThemePreference::System,
+            Theme::Light => egui::ThemePreference::Light,
+            Theme::Dark => egui::ThemePreference::Dark,
+        });
+        let zoom = clamp_zoom(self.settings.zoom);
+        if (ctx.zoom_factor() - zoom).abs() > f32::EPSILON {
+            ctx.set_zoom_factor(zoom);
+        }
         self.drain_updates();
         self.reconnect_if_due(ctx);
         if !self.connected() {
@@ -1088,6 +1150,7 @@ mod settings_tests {
         let s: Settings = ron::from_str(old).unwrap();
         assert_eq!((s.host.as_str(), s.port), ("nas.local", 4713));
         assert!(s.profiles.is_empty());
+        assert_eq!((s.theme, s.zoom), (super::Theme::System, 1.0), "defaults");
         let back: Settings = ron::from_str(&ron::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.host, "nas.local");
     }
@@ -1104,6 +1167,18 @@ mod settings_tests {
         let names: Vec<&str> = l.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["nas.local", "nas.local:5000"]);
         assert!(!can_save_profile(&l, "nas.local", 5000));
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    /// A zoom outside those offered is brought within them.
+    #[test]
+    fn the_zoom_stays_within_those_offered() {
+        assert_eq!(super::clamp_zoom(1.15), 1.15);
+        assert_eq!(super::clamp_zoom(9.0), 1.5);
+        assert_eq!(super::clamp_zoom(0.1), 0.85);
+        assert_eq!(super::clamp_zoom(f32::NAN), 1.0);
     }
 }
 

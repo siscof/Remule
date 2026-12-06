@@ -630,6 +630,22 @@ impl App {
                     "Users: {}  Files: {}",
                     s.ed2k_users + s.kad_users,
                     s.ed2k_files + s.kad_files
+                ))
+                .on_hover_text(format!(
+                    "eD2k: {} users, {} files\nKad: {} users, {} files, {} nodes",
+                    s.ed2k_users, s.ed2k_files, s.kad_users, s.kad_files, s.kad_nodes
+                ));
+                ui.separator();
+                ui.label(format!(
+                    "Session: ↑ {} ↓ {}",
+                    crate::fmt::bytes(s.session_sent),
+                    crate::fmt::bytes(s.session_received)
+                ))
+                .on_hover_text(format!(
+                    "In all: sent {}, received {}\nUp for {}",
+                    crate::fmt::bytes(s.total_sent),
+                    crate::fmt::bytes(s.total_received),
+                    crate::fmt::duration(s.uptime_secs)
                 ));
                 ui.separator();
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {

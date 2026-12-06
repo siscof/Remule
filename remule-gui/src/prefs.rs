@@ -463,6 +463,25 @@ pub fn tweak_fields(ui: &mut Ui, t: &mut TweakPrefs) {
             );
         });
     ui.checkbox(&mut t.verbose, "Verbose log");
+    if !t.debug_categories.is_empty() {
+        ui.add_enabled_ui(t.verbose, |ui| {
+            ui.checkbox(
+                &mut t.verbose_logfile_only,
+                "Verbose lines to the logfile only",
+            );
+            egui::CollapsingHeader::new("Debug categories")
+                .id_salt("debug_categories")
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(160.0)
+                        .show(ui, |ui| {
+                            for (name, on) in &mut t.debug_categories {
+                                ui.checkbox(on, name.as_str());
+                            }
+                        });
+                });
+        });
+    }
 }
 
 /// The Kad and GeoIP page's fields.

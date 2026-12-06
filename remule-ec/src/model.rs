@@ -792,6 +792,11 @@ pub struct TweakPrefs {
     /// Milliseconds before asking Kad, and a source, again.
     pub kad_reask_ms: u32,
     pub source_reask_ms: u32,
+    /// The daemon's debug log categories, each on or off, and whether
+    /// verbose lines go to the logfile only; empty when it tells none
+    /// (an older daemon: then nothing of them is sent).
+    pub debug_categories: Vec<(String, bool)>,
+    pub verbose_logfile_only: bool,
 }
 
 impl TweakPrefs {
@@ -810,6 +815,28 @@ impl TweakPrefs {
             kad_max_searches: int(EC_TAG_CORETW_KAD_MAX_SEARCHES),
             kad_reask_ms: int(EC_TAG_CORETW_KAD_REASK_MS),
             source_reask_ms: int(EC_TAG_CORETW_SOURCE_REASK_MS),
+            debug_categories: {
+                let list = |t: u16| -> Vec<String> {
+                    page.and_then(|c| c.child(t))
+                        .map(|l| {
+                            l.children
+                                .iter()
+                                .filter(|c| c.name == EC_TAG_STRING)
+                                .map(Tag::as_str)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let on = list(EC_TAG_CORETW_DEBUG_CATEGORIES_ENABLED);
+                list(EC_TAG_CORETW_DEBUG_CATEGORIES)
+                    .into_iter()
+                    .map(|n| {
+                        let enabled = on.contains(&n);
+                        (n, enabled)
+                    })
+                    .collect()
+            },
+            verbose_logfile_only: int(EC_TAG_CORETW_VERBOSE_LOGFILE) != 0,
         }
     }
 
@@ -829,6 +856,24 @@ impl TweakPrefs {
             .with(int(EC_TAG_CORETW_SOURCE_REASK_MS, self.source_reask_ms));
         if let Some(mib) = self.write_buffer_limit_mib {
             t = t.with(int(EC_TAG_CORETW_WRITE_BUFFER_LIMIT_MIB, mib));
+        }
+        // `ApplyDebugSettingsTags`: those listed on, the rest off; as
+        // `MakeStringListTag` makes it, a count of strings.
+        if !self.debug_categories.is_empty() {
+            let on: Vec<&String> = self
+                .debug_categories
+                .iter()
+                .filter(|(_, e)| *e)
+                .map(|(n, _)| n)
+                .collect();
+            let mut list = Tag::int(EC_TAG_CORETW_DEBUG_CATEGORIES_ENABLED, on.len() as u64);
+            list.children = on.iter().map(|n| Tag::string(EC_TAG_STRING, n)).collect();
+            t = t
+                .with(Tag::int(
+                    EC_TAG_CORETW_VERBOSE_LOGFILE,
+                    self.verbose_logfile_only.into(),
+                ))
+                .with(list);
         }
         t
     }

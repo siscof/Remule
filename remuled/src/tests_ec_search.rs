@@ -1486,6 +1486,16 @@ async fn remule_gui_s_preferences_against_a_running_daemon() {
         t2.write_buffer_limit_mib = Some(64);
         c.set_tweak_prefs(&t2).unwrap();
         assert_eq!(c.tweak_prefs().unwrap(), t2);
+        // The debug categories: told, one turned on and read back, then
+        // as they were (they are the process's).
+        assert!(!t.debug_categories.is_empty(), "remuled tells them");
+        let mut d = t2.clone();
+        let flipped = !d.debug_categories[0].1;
+        d.debug_categories[0].1 = flipped;
+        c.set_tweak_prefs(&d).unwrap();
+        assert_eq!(c.tweak_prefs().unwrap().debug_categories[0].1, flipped);
+        c.set_tweak_prefs(&t2).unwrap();
+        assert_eq!(c.tweak_prefs().unwrap(), t2);
         let mut t3 = t2.clone();
         t3.source_reask_ms = 60000;
         c.set_tweak_prefs(&t3).unwrap();

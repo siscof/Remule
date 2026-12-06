@@ -44,6 +44,14 @@ impl Default for Settings {
     }
 }
 
+/// The tabs under the downloads, as aMule's transfer window has them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientsTab {
+    Uploads,
+    Queue,
+    Clients,
+}
+
 pub enum Conn {
     Disconnected { error: Option<String> },
     Connecting,
@@ -77,6 +85,10 @@ pub struct App {
     pub servers_table: TableState,
     pub new_server_addr: String,
     pub new_server_name: String,
+
+    pub clients: Vec<remule_ec::updates::Peer>,
+    pub clients_table: TableState,
+    pub clients_tab: ClientsTab,
 
     pub friends: Vec<remule_ec::updates::Friend>,
     pub friends_table: TableState,
@@ -139,6 +151,9 @@ impl App {
             servers_table: TableState::sorted_by(2, true),
             new_server_addr: String::new(),
             new_server_name: String::new(),
+            clients: Vec::new(),
+            clients_table: TableState::default(),
+            clients_tab: ClientsTab::Uploads,
             friends: Vec::new(),
             friends_table: TableState::default(),
             new_friend_addr: String::new(),
@@ -237,6 +252,11 @@ impl App {
                     self.shared_table
                         .retain(|id| s.iter().any(|f| u64::from(f.ecid) == id));
                     self.shared = s;
+                }
+                Update::Clients(c) => {
+                    self.clients_table
+                        .retain(|id| c.iter().any(|x| u64::from(x.ecid) == id));
+                    self.clients = c;
                 }
                 Update::Friends(f) => {
                     self.friends_table

@@ -89,6 +89,12 @@ pub struct App {
     pub servers_table: TableState,
     pub new_server_addr: String,
     pub new_server_name: String,
+    /// The Networks page's fields: a server.met URL, a Kad node to start
+    /// from, a nodes.dat URL, an IP filter URL.
+    pub server_met_url: String,
+    pub kad_node: String,
+    pub nodes_url: String,
+    pub ipfilter_url: String,
 
     pub stats_tree: Option<remule_ec::stattree::StatNode>,
     /// The searches the daemon keeps, and the tab shown (0: the current).
@@ -172,6 +178,10 @@ impl App {
             servers_table: TableState::sorted_by(2, true),
             new_server_addr: String::new(),
             new_server_name: String::new(),
+            server_met_url: String::new(),
+            kad_node: String::new(),
+            nodes_url: String::new(),
+            ipfilter_url: String::new(),
             stats_tree: None,
             search_tabs: Vec::new(),
             search_tab: 0,

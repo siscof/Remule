@@ -151,6 +151,8 @@ pub struct Changed {
     pub remote: bool,
     pub shared: bool,
     pub dirs: bool,
+    /// "Update it when applied" ticked: a request of its own.
+    pub geoip_fetch: bool,
 }
 
 impl Changed {
@@ -165,6 +167,7 @@ impl Changed {
         remote: true,
         shared: true,
         dirs: true,
+        geoip_fetch: false,
     };
 
     /// What differs between the settings read and those edited; a proxy
@@ -181,6 +184,7 @@ impl Changed {
             remote: read.remote != now.remote,
             shared: now.shared != now.shared_read,
             dirs: read.dirs != now.dirs,
+            geoip_fetch: now.geoip_fetch,
         }
     }
 
@@ -197,6 +201,7 @@ impl Changed {
                 remote: false,
                 shared: false,
                 dirs: false,
+                geoip_fetch: false,
             }
     }
 }
@@ -1142,7 +1147,7 @@ impl App {
                     if ch.remote {
                         c.set_remote_prefs(&p.remote)?;
                     }
-                    if p.geoip_fetch {
+                    if ch.geoip_fetch {
                         c.geoip_update_now()?;
                     }
                     let mut told = String::new();
@@ -1280,6 +1285,11 @@ mod tests {
         sh.shared.push(Default::default());
         let ch = Changed::between(&read, &sh);
         assert!(ch.shared && !ch.dirs);
+        // "Update it when applied" alone is something to send.
+        let mut fetch = read.clone();
+        fetch.geoip_fetch = true;
+        let ch = Changed::between(&read, &fetch);
+        assert!(ch.any() && ch.geoip_fetch && !ch.kad_geo);
     }
 
     /// A number field keeps digits only, within its maximum.

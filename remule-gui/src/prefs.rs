@@ -7,7 +7,8 @@
 
 use eframe::egui::{self, Ui};
 use remule_ec::model::{
-    CorePrefs, FilePrefs, NetworkPrefs, SecurityPrefs, ServerPrefs, PROXY_TYPES, SEE_SHARES,
+    shared_dir_refusal, CorePrefs, DirPrefs, FilePrefs, NetworkPrefs, SecurityPrefs, ServerPrefs,
+    SharedDir, PROXY_TYPES, SEE_SHARES,
 };
 
 /// The dialog's pages.
@@ -16,6 +17,7 @@ pub enum PrefsPage {
     General,
     Network,
     Files,
+    Folders,
     Servers,
     Security,
 }
@@ -30,6 +32,12 @@ pub struct PrefsEdit {
     pub files: FilePrefs,
     pub servers: ServerPrefs,
     pub security: SecurityPrefs,
+    pub dirs: DirPrefs,
+    /// The shared folders as read, and as edited.
+    pub shared_read: Vec<SharedDir>,
+    pub shared: Vec<SharedDir>,
+    /// A folder being added.
+    pub new_shared: SharedDir,
     pub page: PrefsPage,
 }
 
@@ -187,6 +195,81 @@ pub fn network_fields(ui: &mut Ui, n: &mut NetworkPrefs, password: &mut String) 
                 });
         });
     });
+}
+
+/// The Folders page's fields: the download folders, the shared ones and
+/// what sharing leaves out.
+pub fn folder_fields(ui: &mut Ui, p: &mut PrefsEdit) {
+    let d = &mut p.dirs;
+    egui::Grid::new("prefs_dirs").num_columns(3).show(ui, |ui| {
+        text(ui, "Incoming", &mut d.incoming, "finished downloads");
+        text(ui, "Temp", &mut d.temp, "downloads in progress");
+    });
+    ui.label(
+        egui::RichText::new("A folder outside those the daemon allows is left as it was.").weak(),
+    );
+    ui.separator();
+    ui.strong("Shared folders");
+    let mut remove = None;
+    egui::ScrollArea::vertical()
+        .max_height(140.0)
+        .show(ui, |ui| {
+            if p.shared.is_empty() {
+                ui.label(egui::RichText::new("None").weak());
+            }
+            for (i, f) in p.shared.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui.small_button("✖").on_hover_text("Stop sharing").clicked() {
+                        remove = Some(i);
+                    }
+                    ui.checkbox(&mut f.recursive, "with subfolders");
+                    ui.label(&f.path);
+                });
+            }
+        });
+    if let Some(i) = remove {
+        p.shared.remove(i);
+    }
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut p.new_shared.path)
+                .hint_text("/path/to/folder")
+                .desired_width(260.0),
+        );
+        ui.checkbox(&mut p.new_shared.recursive, "with subfolders");
+        let path = p.new_shared.path.trim();
+        let fresh = !path.is_empty() && !p.shared.iter().any(|f| f.path == path);
+        if ui.add_enabled(fresh, egui::Button::new("Add")).clicked() {
+            let mut f = std::mem::take(&mut p.new_shared);
+            f.path = f.path.trim().to_owned();
+            p.shared.push(f);
+        }
+    });
+    ui.separator();
+    let d = &mut p.dirs;
+    ui.checkbox(&mut d.share_hidden, "Share hidden files");
+    ui.checkbox(
+        &mut d.auto_rescan,
+        "Rescan the shared folders when they change",
+    );
+    ui.add_enabled(
+        false,
+        egui::Checkbox::new(
+            &mut d.follow_symlinks,
+            "Follow symbolic links (set on the daemon)",
+        ),
+    );
+    ui.label("Leave out of sharing (separated by ;):");
+    ui.add(egui::TextEdit::singleline(&mut d.exclude_patterns).desired_width(360.0));
+    ui.checkbox(&mut d.exclude_regex, "The patterns are regular expressions");
+}
+
+/// What applying the shared folders told: the ones refused and why.
+pub fn refused_text(refused: &[(String, u64)]) -> String {
+    refused
+        .iter()
+        .map(|(dir, code)| format!("\n{dir} ({})", shared_dir_refusal(*code)))
+        .collect()
 }
 
 /// The Security page's fields.
@@ -506,6 +589,7 @@ impl App {
                             (PrefsPage::General, "General"),
                             (PrefsPage::Network, "Network"),
                             (PrefsPage::Files, "Files"),
+                            (PrefsPage::Folders, "Folders"),
                             (PrefsPage::Servers, "Server list"),
                             (PrefsPage::Security, "Security"),
                         ] {
@@ -519,6 +603,7 @@ impl App {
                             network_fields(ui, &mut p.network, &mut p.proxy_password)
                         }
                         PrefsPage::Files => file_fields(ui, &mut p.files),
+                        PrefsPage::Folders => folder_fields(ui, p),
                         PrefsPage::Servers => server_fields(ui, &mut p.servers),
                         PrefsPage::Security => security_fields(ui, &mut p.security),
                     }
@@ -545,8 +630,23 @@ impl App {
                     c.set_core_prefs(&p.core)?;
                     c.set_network_prefs(&p.network)?;
                     c.set_file_and_server_prefs(&p.files, &p.servers)?;
-                    c.set_security_prefs(&p.security)
-                        .map(|()| "Preferences applied".to_owned())
+                    c.set_security_prefs(&p.security)?;
+                    let mut told = String::new();
+                    if p.shared != p.shared_read {
+                        let refused = c.set_shared_dirs(&p.shared)?;
+                        if !refused.is_empty() {
+                            told = format!("Not shared:{}", refused_text(&refused));
+                        }
+                    }
+                    // Last: a refused folder fails it, the rest applied.
+                    if let Err(e) = c.set_dir_prefs(&p.dirs) {
+                        told = format!("{e}\n{told}");
+                    }
+                    if told.is_empty() {
+                        Ok("Preferences applied".to_owned())
+                    } else {
+                        Err(remule_ec::Error::Failed(told.trim().to_owned()))
+                    }
                 });
                 self.prefs_open = false;
             }

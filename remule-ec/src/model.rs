@@ -618,6 +618,70 @@ impl NetworkPrefs {
     }
 }
 
+/// The Folders page (`PrefsUnifiedDlg`'s Directories): where downloads
+/// are made and put, and what sharing leaves out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DirPrefs {
+    pub incoming: String,
+    pub temp: String,
+    pub share_hidden: bool,
+    /// Rescan the shared folders when they change.
+    pub auto_rescan: bool,
+    /// The daemon's own: told, not set remotely.
+    pub follow_symlinks: bool,
+    /// Names left out of sharing, `;`-separated globs (or regexes).
+    pub exclude_patterns: String,
+    pub exclude_regex: bool,
+}
+
+impl DirPrefs {
+    fn from_packet(p: &Packet) -> DirPrefs {
+        let page = page_of(p, EC_TAG_PREFS_DIRECTORIES);
+        let flag = |t: u16| page.is_some_and(|c| c.child(t).is_some());
+        let text = |t: u16| page.map(|c| c.child_str(t)).unwrap_or_default();
+        DirPrefs {
+            incoming: text(EC_TAG_DIRECTORIES_INCOMING),
+            temp: text(EC_TAG_DIRECTORIES_TEMP),
+            share_hidden: flag(EC_TAG_DIRECTORIES_SHARE_HIDDEN),
+            auto_rescan: flag(EC_TAG_DIRECTORIES_AUTO_RESCAN),
+            follow_symlinks: flag(EC_TAG_DIRECTORIES_FOLLOW_SYMLINKS),
+            exclude_patterns: text(EC_TAG_DIRECTORIES_EXCLUDE_PATTERNS),
+            exclude_regex: page.is_some_and(|c| c.child_int(EC_TAG_DIRECTORIES_EXCLUDE_REGEX) != 0),
+        }
+    }
+
+    fn to_tag(&self) -> Tag {
+        let flag = |t: u16, on: bool| Tag::int(t, on.into());
+        Tag::empty(EC_TAG_PREFS_DIRECTORIES)
+            .with(Tag::string(EC_TAG_DIRECTORIES_INCOMING, &self.incoming))
+            .with(Tag::string(EC_TAG_DIRECTORIES_TEMP, &self.temp))
+            .with(flag(EC_TAG_DIRECTORIES_SHARE_HIDDEN, self.share_hidden))
+            .with(flag(EC_TAG_DIRECTORIES_AUTO_RESCAN, self.auto_rescan))
+            .with(Tag::string(
+                EC_TAG_DIRECTORIES_EXCLUDE_PATTERNS,
+                &self.exclude_patterns,
+            ))
+            .with(flag(EC_TAG_DIRECTORIES_EXCLUDE_REGEX, self.exclude_regex))
+    }
+}
+
+/// A shared folder (`EC_TAG_SHAREDDIR`): with its subfolders or not.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SharedDir {
+    pub path: String,
+    pub recursive: bool,
+}
+
+/// Why the daemon refused a folder (`EC_TAG_SHAREDDIR_ERROR`), as
+/// amulegui words it.
+pub fn shared_dir_refusal(code: u64) -> &'static str {
+    match code {
+        2 => "not readable",
+        3 => "outside the folders the daemon allows (configured on the daemon)",
+        _ => "not found",
+    }
+}
+
 /// A download category (`Category_Struct`): 0 is the default, "all".
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Category {
@@ -1404,6 +1468,49 @@ impl Client {
         Ok(NetworkPrefs::from_packet(
             &self.prefs_pages(EC_PREFS_GENERAL | EC_PREFS_CONNECTIONS)?,
         ))
+    }
+
+    /// The Folders page.
+    pub fn dir_prefs(&mut self) -> Result<DirPrefs, Error> {
+        Ok(DirPrefs::from_packet(
+            &self.prefs_pages(EC_PREFS_DIRECTORIES)?,
+        ))
+    }
+
+    /// A folder the daemon may not use is left as it was: an error naming
+    /// it, the rest applied.
+    pub fn set_dir_prefs(&mut self, d: &DirPrefs) -> Result<(), Error> {
+        self.set_prefs_pages(vec![d.to_tag()])
+    }
+
+    /// The shared folders as configured (`EC_OP_GET_SHARED_DIRS`).
+    pub fn shared_dirs(&mut self) -> Result<Vec<SharedDir>, Error> {
+        let reply = check(self.request(&Packet::new(EC_OP_GET_SHARED_DIRS))?)?;
+        Ok(reply
+            .tags_named(EC_TAG_SHAREDDIR)
+            .map(|t| SharedDir {
+                path: t.as_str(),
+                recursive: t.child_int(EC_TAG_SHAREDDIR_RECURSIVE) != 0,
+            })
+            .collect())
+    }
+
+    /// The shared folders replaced (`EC_OP_SET_SHARED_DIRS`); those
+    /// refused, each with why ([`shared_dir_refusal`]).
+    pub fn set_shared_dirs(&mut self, dirs: &[SharedDir]) -> Result<Vec<(String, u64)>, Error> {
+        let mut p = Packet::new(EC_OP_SET_SHARED_DIRS);
+        for d in dirs {
+            let mut t = Tag::string(EC_TAG_SHAREDDIR, &d.path);
+            if d.recursive {
+                t = t.with(Tag::int(EC_TAG_SHAREDDIR_RECURSIVE, 1));
+            }
+            p = p.with(t);
+        }
+        let reply = check(self.request(&p)?)?;
+        Ok(reply
+            .tags_named(EC_TAG_SHAREDDIR_REJECTED)
+            .map(|t| (t.as_str(), t.child_int(EC_TAG_SHAREDDIR_ERROR)))
+            .collect())
     }
 
     /// The proxy's password only when given; the rest as they are.

@@ -569,7 +569,18 @@ async fn searching_daemon(
     u16,
     tokio::task::JoinHandle<Result<crate::client::Summary, String>>,
 ) {
-    let d = TempDir::new(name);
+    searching_daemon_in(TempDir::new(name), others).await
+}
+
+/// [`searching_daemon`] in a config directory made ready beforehand.
+async fn searching_daemon_in(
+    d: TempDir,
+    others: Vec<ServerRecord>,
+) -> (
+    TempDir,
+    u16,
+    tokio::task::JoinHandle<Result<crate::client::Summary, String>>,
+) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server_port = listener.local_addr().unwrap().port();
     tokio::spawn(searching_server(listener));
@@ -1452,6 +1463,86 @@ async fn remule_gui_s_preferences_against_a_running_daemon() {
     // The password reached the config, though never read back.
     let conf = std::fs::read_to_string(d.0.join("amule.conf")).unwrap();
     assert!(conf.contains("ProxyPassword=secret"), "{conf}");
+}
+
+/// remule-gui's Folders page against a running remuled: the folders and
+/// sharing rules read, the shared folders replaced (one missing, refused
+/// as such), the incoming folder moved within the allowed roots, and one
+/// outside them refused while the rest is applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remule_gui_s_folders_against_a_running_daemon() {
+    use remule_ec::model::SharedDir;
+    let d = TempDir::new("gui-dirs");
+    let root = d.0.join("root");
+    let (a, b, incoming) = (root.join("a"), root.join("b"), root.join("in"));
+    for p in [&a, &b, &incoming] {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    std::fs::write(
+        d.0.join("allowed-remote-dirs.dat"),
+        format!("{}\n", root.display()),
+    )
+    .unwrap();
+    let (_d, ec_port, daemon) = searching_daemon_in(d, Vec::new()).await;
+    tokio::task::spawn_blocking(move || {
+        let s = |p: &std::path::Path| p.display().to_string();
+        let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        let dirs = c.dir_prefs().unwrap();
+        assert!(!dirs.incoming.is_empty() && !dirs.temp.is_empty());
+        assert!(dirs.auto_rescan && dirs.follow_symlinks && !dirs.share_hidden);
+        assert!(
+            !dirs.exclude_patterns.is_empty(),
+            "aMule's default patterns"
+        );
+        assert!(c.shared_dirs().unwrap().is_empty());
+
+        let wanted = vec![
+            SharedDir {
+                path: s(&a),
+                recursive: false,
+            },
+            SharedDir {
+                path: s(&b),
+                recursive: true,
+            },
+        ];
+        let mut sent = wanted.clone();
+        sent.push(SharedDir {
+            path: s(&root.join("missing")),
+            recursive: false,
+        });
+        let refused = c.set_shared_dirs(&sent).unwrap();
+        assert_eq!(refused, [(s(&root.join("missing")), 1)]);
+        assert_eq!(
+            remule_ec::model::shared_dir_refusal(refused[0].1),
+            "not found"
+        );
+        assert_eq!(c.shared_dirs().unwrap(), wanted);
+
+        let mut d2 = dirs.clone();
+        d2.incoming = s(&incoming);
+        d2.share_hidden = true;
+        d2.exclude_patterns = "*.tmp".into();
+        c.set_dir_prefs(&d2).unwrap();
+        assert_eq!(c.dir_prefs().unwrap(), d2);
+        // Outside the roots: refused, the rest applied.
+        let mut d3 = d2.clone();
+        d3.temp = "/".into();
+        d3.share_hidden = false;
+        let e = c.set_dir_prefs(&d3).unwrap_err().to_string();
+        assert!(e.contains("outside the allowed remote directories"), "{e}");
+        let after = c.dir_prefs().unwrap();
+        assert_eq!(after.temp, d2.temp, "kept");
+        assert!(!after.share_hidden, "applied");
+        let _ = c.request(&Packet::new(EC_OP_SHUTDOWN));
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
 }
 
 /// remule-gui's categories against a running remuled: the default one

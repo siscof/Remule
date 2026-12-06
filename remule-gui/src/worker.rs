@@ -304,6 +304,8 @@ impl Loop {
                     let (files, servers) = c.file_and_server_prefs()?;
                     let security = c.security_prefs()?;
                     let network = c.network_prefs()?;
+                    let dirs = c.dir_prefs()?;
+                    let shared = c.shared_dirs()?;
                     Ok(crate::prefs::PrefsEdit {
                         core,
                         network,
@@ -311,6 +313,10 @@ impl Loop {
                         files,
                         servers,
                         security,
+                        dirs,
+                        shared_read: shared.clone(),
+                        shared,
+                        new_shared: Default::default(),
                         page: crate::prefs::PrefsPage::General,
                     })
                 };

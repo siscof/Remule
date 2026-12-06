@@ -1714,12 +1714,13 @@ async fn remule_gui_s_network_actions_against_a_running_daemon() {
 
 /// remule-gui's file and server actions against a running remuled: a
 /// download renamed (a path refused); a shared file renamed on disk and
-/// verified.
+/// verified; another deleted from disk (a stale request refused first).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remule_gui_s_file_actions_against_a_running_daemon() {
     let (d, ec_port, daemon) = searching_daemon("gui-fileacts", Vec::new()).await;
     let incoming = d.0.join("Incoming");
     std::fs::write(incoming.join("share me.txt"), b"some shared bytes").unwrap();
+    std::fs::write(incoming.join("delete me.txt"), b"bytes to delete").unwrap();
     tokio::task::spawn_blocking(move || {
         let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
         let link = format!("ed2k://|file|Old%20Name.iso|5000000|{}|/", "AB".repeat(16));
@@ -1760,6 +1761,18 @@ async fn remule_gui_s_file_actions_against_a_running_daemon() {
         );
         assert!(incoming.join("renamed.txt").exists(), "renamed on disk");
         assert!(!incoming.join("share me.txt").exists());
+
+        assert!(c
+            .info()
+            .echoed(remule_ec::codes::EC_TAG_CAN_DELETE_COMPLETE));
+        let g = shared(&mut c, "delete me.txt").expect("shared");
+        let mut stale = g.clone();
+        stale.name = "another name.txt".into();
+        assert!(c.delete_from_disk(&stale).is_err(), "not what was told");
+        assert!(incoming.join("delete me.txt").exists(), "kept");
+        c.delete_from_disk(&g).unwrap();
+        assert!(!incoming.join("delete me.txt").exists(), "deleted");
+        assert!(!c.shared_files().unwrap().iter().any(|f| f.hash == g.hash));
         let _ = c.request(&Packet::new(EC_OP_SHUTDOWN));
     })
     .await

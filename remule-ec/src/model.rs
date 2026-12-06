@@ -1893,6 +1893,19 @@ impl Client {
         check(self.request(&p)?).map(drop)
     }
 
+    /// A complete shared file deleted from disk (`EC_OP_KNOWNFILE_DELETE`,
+    /// as amulegui's `DeleteFileFromDisk` sends it): the daemon deletes it
+    /// only if its hash, ECID, folder and name still match what it told.
+    /// Only for a daemon that echoed `EC_TAG_CAN_DELETE_COMPLETE`.
+    pub fn delete_from_disk(&mut self, f: &SharedFile) -> Result<(), Error> {
+        let p = Packet::new(EC_OP_KNOWNFILE_DELETE)
+            .with(Tag::hash(EC_TAG_KNOWNFILE, f.hash))
+            .with(Tag::int(EC_TAG_ECID, f.ecid.into()))
+            .with(Tag::string(EC_TAG_KNOWNFILE_PATH, &f.path))
+            .with(Tag::string(EC_TAG_PARTFILE_NAME, &f.name));
+        check(self.request(&p)?).map(drop)
+    }
+
     /// The Folders page.
     pub fn dir_prefs(&mut self) -> Result<DirPrefs, Error> {
         Ok(DirPrefs::from_packet(

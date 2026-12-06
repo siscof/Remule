@@ -873,6 +873,53 @@ impl App {
         }
     }
 
+    /// Asked before deleting shared files from disk: it cannot be undone.
+    pub fn delete_dialog(&mut self, ctx: &egui::Context) {
+        let Some(files) = &self.confirm_delete else {
+            return;
+        };
+        let mut close = false;
+        egui::Window::new("Delete from disk?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Delete {} file(s) from the daemon's disk? This cannot be undone.",
+                    files.len()
+                ));
+                for f in files.iter().take(8) {
+                    ui.label(RichText::new(&f.name).weak());
+                }
+                if files.len() > 8 {
+                    ui.label(RichText::new(format!("… and {} more", files.len() - 8)).weak());
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(RichText::new("Delete").color(Color32::from_rgb(220, 80, 80)))
+                        .clicked()
+                    {
+                        let files = files.clone();
+                        self.worker.job(move |c| {
+                            for f in &files {
+                                c.delete_from_disk(f)?;
+                            }
+                            Ok(format!("Deleted {} file(s)", files.len()))
+                        });
+                        self.worker.refresh_shared();
+                        close = true;
+                    }
+                    if ui.button("Keep them").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close {
+            self.confirm_delete = None;
+        }
+    }
+
     // --------------------------------------------------------- Shared ---
 
     pub fn shared_page(&mut self, ui: &mut Ui) {
@@ -980,6 +1027,8 @@ impl App {
         let mut comment = None;
         let mut rename: Option<(model::Hash, String)> = None;
         let mut verify: Vec<model::Hash> = Vec::new();
+        let mut delete: Option<Vec<model::SharedFile>> = None;
+        let can_delete = self.can_delete_complete();
         let shared = &self.shared;
         // The files above, the selected one's comments below.
         let list_height = (ui.available_height() * 0.7).max(160.0);
@@ -1015,6 +1064,21 @@ impl App {
                             .filter(|f| sel.contains(&sf_id(f)))
                             .map(|f| f.hash)
                             .collect();
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(can_delete, egui::Button::new("Delete from disk…"))
+                        .on_disabled_hover_text("The daemon does not delete files")
+                        .clicked()
+                    {
+                        delete = Some(
+                            shared
+                                .iter()
+                                .filter(|f| sel.contains(&sf_id(f)))
+                                .cloned()
+                                .collect(),
+                        );
                         ui.close_menu();
                     }
                     if ui.button("Copy ed2k link").clicked() {
@@ -1065,6 +1129,9 @@ impl App {
         }
         if let Some((hash, name)) = rename {
             self.rename_edit = Some((hash, name.clone(), name));
+        }
+        if let Some(files) = delete.filter(|f| !f.is_empty()) {
+            self.confirm_delete = Some(files);
         }
         if !verify.is_empty() {
             let n = verify.len();

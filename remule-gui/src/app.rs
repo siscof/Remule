@@ -81,6 +81,8 @@ pub struct App {
     pub downloads_table: TableState,
     pub link_input: String,
     pub confirm_cancel: Option<Vec<(remule_ec::model::Hash, u32, String)>>,
+    /// Shared files to delete from disk, once confirmed.
+    pub confirm_delete: Option<Vec<remule_ec::model::SharedFile>>,
 
     pub shared: Vec<SharedFile>,
     pub shared_table: TableState,
@@ -177,6 +179,7 @@ impl App {
             downloads_table: TableState::sorted_by(0, false),
             link_input: String::new(),
             confirm_cancel: None,
+            confirm_delete: None,
             shared: Vec::new(),
             shared_table: TableState::sorted_by(0, false),
             servers: Vec::new(),
@@ -358,6 +361,13 @@ impl App {
 
     pub fn connected(&self) -> bool {
         matches!(self.conn, Conn::Connected(_))
+    }
+
+    /// Whether the daemon deletes complete files from disk (it echoed
+    /// `EC_TAG_CAN_DELETE_COMPLETE` at login, as amulegui checks).
+    pub fn can_delete_complete(&self) -> bool {
+        matches!(&self.conn, Conn::Connected(i)
+            if i.echoed(remule_ec::codes::EC_TAG_CAN_DELETE_COMPLETE))
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
@@ -618,6 +628,7 @@ impl eframe::App for App {
             Page::Messages => self.messages_page(ui),
         });
         self.cancel_dialog(ctx);
+        self.delete_dialog(ctx);
         self.prefs_dialog(ctx);
         self.category_dialog(ctx);
         self.comment_dialog(ctx);

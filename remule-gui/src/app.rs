@@ -38,6 +38,22 @@ pub struct Settings {
     /// Each list's sorting: its column and whether reversed, by the
     /// list's name.
     pub sorting: std::collections::BTreeMap<String, (usize, bool)>,
+    /// The last searches, newest first.
+    pub search_history: Vec<String>,
+}
+
+/// How many searches are remembered.
+pub const SEARCH_HISTORY: usize = 10;
+
+/// A search remembered: first, once, the oldest dropped past the limit.
+pub fn remember_search(history: &mut Vec<String>, text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    history.retain(|h| h != text);
+    history.insert(0, text.to_owned());
+    history.truncate(SEARCH_HISTORY);
 }
 
 /// The GUI's colours.
@@ -87,6 +103,7 @@ impl Default for Settings {
             theme: Theme::System,
             zoom: 1.0,
             sorting: Default::default(),
+            search_history: Vec::new(),
         }
     }
 }
@@ -1200,6 +1217,24 @@ mod settings_tests {
         let names: Vec<&str> = l.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["nas.local", "nas.local:5000"]);
         assert!(!can_save_profile(&l, "nas.local", 5000));
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    /// Newest first, each once, at most ten; blanks not kept.
+    #[test]
+    fn searches_are_remembered_newest_first() {
+        let mut h = Vec::new();
+        for t in ["a", "b", " a ", ""] {
+            super::remember_search(&mut h, t);
+        }
+        assert_eq!(h, ["a", "b"]);
+        for i in 0..20 {
+            super::remember_search(&mut h, &i.to_string());
+        }
+        assert_eq!(h.len(), super::SEARCH_HISTORY);
+        assert_eq!(h[0], "19");
     }
 }
 

@@ -1885,6 +1885,22 @@ impl App {
                     .desired_width(260.0),
             );
             start |= edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if !self.settings.search_history.is_empty() {
+                let mut again = None;
+                ui.menu_button("▾", |ui| {
+                    for h in &self.settings.search_history {
+                        if ui.button(h).clicked() {
+                            again = Some(h.clone());
+                            ui.close_menu();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Recent searches");
+                if let Some(h) = again {
+                    self.search.text = h;
+                }
+            }
             egui::ComboBox::from_id_salt("kind")
                 .selected_text(self.search.kind.label())
                 .show_ui(ui, |ui| {
@@ -1958,6 +1974,10 @@ impl App {
                         max_size,
                         availability,
                     };
+                    crate::app::remember_search(
+                        &mut self.settings.search_history,
+                        &self.search.text,
+                    );
                     self.search_results.clear();
                     self.search.running = true;
                     self.search_tab = 0;

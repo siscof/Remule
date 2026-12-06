@@ -8,7 +8,8 @@
 use eframe::egui::{self, Ui};
 use remule_ec::model::{
     shared_dir_refusal, CorePrefs, DirPrefs, FilePrefs, KadGeoPrefs, MessagePrefs, NetworkPrefs,
-    SecurityPrefs, ServerPrefs, SharedDir, TweakPrefs, GEOIP_SOURCES, PROXY_TYPES, SEE_SHARES,
+    RemotePrefs, SecurityPrefs, ServerPrefs, SharedDir, TweakPrefs, GEOIP_SOURCES, PROXY_TYPES,
+    SEE_SHARES,
 };
 
 /// The dialog's pages.
@@ -23,6 +24,7 @@ pub enum PrefsPage {
     Messages,
     Tweaks,
     KadGeo,
+    Remote,
 }
 
 /// What the dialog edits: the three pages' settings, and the page shown.
@@ -39,6 +41,7 @@ pub struct PrefsEdit {
     pub messages: MessagePrefs,
     pub tweaks: TweakPrefs,
     pub kad_geo: KadGeoPrefs,
+    pub remote: RemotePrefs,
     /// "Update now" pressed: fetched once applied.
     pub geoip_fetch: bool,
     /// The shared folders as read, and as edited.
@@ -466,6 +469,72 @@ pub fn kad_geo_fields(ui: &mut Ui, k: &mut KadGeoPrefs, fetch: &mut bool) {
     });
 }
 
+/// The Remote controls page's fields, with the online signature.
+pub fn remote_fields(ui: &mut Ui, r: &mut RemotePrefs) {
+    ui.strong("Web server");
+    ui.checkbox(&mut r.web_enabled, "Run the web server with the daemon");
+    egui::Grid::new("prefs_web").num_columns(3).show(ui, |ui| {
+        port(ui, "Port", &mut r.web_port, "");
+        number(
+            ui,
+            "Refresh pages every",
+            &mut r.web_refresh,
+            3600,
+            "seconds",
+        );
+        text(ui, "Template", &mut r.web_template, "a name, not a path");
+    });
+    ui.checkbox(&mut r.web_gzip, "Compress pages (gzip)");
+    ui.separator();
+    ui.strong("amuleapi (REST)");
+    ui.checkbox(&mut r.api_enabled, "Run amuleapi with the daemon");
+    egui::Grid::new("prefs_api").num_columns(3).show(ui, |ui| {
+        port(ui, "Port", &mut r.api_port, "");
+        text(ui, "Address", &mut r.api_bind, "to listen on");
+    });
+    ui.separator();
+    ui.strong("External connections (this link)");
+    ui.label(listener_text(r));
+    ui.label(egui::RichText::new("Set on the daemon; read again when it restarts.").weak());
+    ui.separator();
+    ui.strong("Online signature");
+    ui.checkbox(&mut r.osig_enabled, "Write the online signature files");
+    ui.add_enabled_ui(r.osig_enabled, |ui| {
+        egui::Grid::new("prefs_osig").num_columns(3).show(ui, |ui| {
+            number(ui, "Update every", &mut r.osig_update, 86400, "seconds");
+        });
+        if !r.osig_dir.is_empty() {
+            ui.label(egui::RichText::new(format!("In {} (set on the daemon)", r.osig_dir)).weak());
+        }
+    });
+}
+
+/// The EC listener, as told.
+fn listener_text(r: &RemotePrefs) -> String {
+    if !r.ec_enabled {
+        return "Off".to_owned();
+    }
+    let at = if r.ec_interface.is_empty() {
+        r.ec_address.clone()
+    } else {
+        format!("{} ({})", r.ec_address, r.ec_interface)
+    };
+    format!(
+        "On, at {at} port {}{}{}",
+        r.ec_port,
+        if r.ec_upnp {
+            ", forwarded with UPnP"
+        } else {
+            ""
+        },
+        if r.ec_password_set {
+            ", with a password"
+        } else {
+            ", no password set"
+        }
+    )
+}
+
 /// The Security page's fields.
 pub fn security_fields(ui: &mut Ui, s: &mut SecurityPrefs) {
     ui.strong("IP filter");
@@ -789,6 +858,7 @@ impl App {
                             (PrefsPage::Messages, "Messages"),
                             (PrefsPage::Tweaks, "Core tweaks"),
                             (PrefsPage::KadGeo, "Kad and GeoIP"),
+                            (PrefsPage::Remote, "Remote controls"),
                         ] {
                             ui.selectable_value(&mut p.page, page, label);
                         }
@@ -805,6 +875,7 @@ impl App {
                         PrefsPage::Security => security_fields(ui, &mut p.security),
                         PrefsPage::Messages => message_fields(ui, &mut p.messages),
                         PrefsPage::Tweaks => tweak_fields(ui, &mut p.tweaks),
+                        PrefsPage::Remote => remote_fields(ui, &mut p.remote),
                         PrefsPage::KadGeo => kad_geo_fields(ui, &mut p.kad_geo, &mut p.geoip_fetch),
                     }
                     ui.separator();
@@ -834,6 +905,7 @@ impl App {
                     c.set_message_prefs(&p.messages)?;
                     c.set_tweak_prefs(&p.tweaks)?;
                     c.set_kad_geo_prefs(&p.kad_geo)?;
+                    c.set_remote_prefs(&p.remote)?;
                     if p.geoip_fetch {
                         c.geoip_update_now()?;
                     }
@@ -874,6 +946,24 @@ mod tests {
     fn category_priorities_are_amules() {
         assert_eq!(super::CATEGORY_PRIOS[0], "Don't change");
         assert_eq!(super::CATEGORY_PRIOS[4], "Auto");
+    }
+
+    /// The EC listener as the page tells it.
+    #[test]
+    fn the_listener_is_told_as_it_is() {
+        let mut r = remule_ec::model::RemotePrefs {
+            ec_enabled: true,
+            ec_address: "127.0.0.1".into(),
+            ec_port: 4712,
+            ec_password_set: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::listener_text(&r),
+            "On, at 127.0.0.1 port 4712, with a password"
+        );
+        r.ec_enabled = false;
+        assert_eq!(super::listener_text(&r), "Off");
     }
 
     /// A number field keeps digits only, within its maximum.

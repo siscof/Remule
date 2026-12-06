@@ -1096,3 +1096,15 @@ fn the_proxy_follows_the_preferences() {
     );
     assert_eq!(s.proxy(), None);
 }
+
+/// `CPath::IsBareFileName`: the web template must be a name alone.
+#[test]
+fn a_web_template_is_a_bare_name() {
+    use crate::prefs::is_bare_file_name;
+    for ok in ["default", "dark.v2", "a..b"] {
+        assert!(is_bare_file_name(ok), "{ok}");
+    }
+    for bad in ["", ".", "..", "../etc", "/etc/passwd", "a/b", "a\\b", "C:x"] {
+        assert!(!is_bare_file_name(bad), "{bad}");
+    }
+}

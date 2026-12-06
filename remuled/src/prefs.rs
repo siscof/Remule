@@ -1116,6 +1116,15 @@ const ROWS: &[Row] = &[
     ),
 ];
 
+/// `CPath::IsBareFileName`: a name alone, no folder, not `.` or `..`.
+pub(crate) fn is_bare_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\'])
+        && !(name.len() >= 2 && name.as_bytes()[1] == b':')
+}
+
 /// `ShareExclude::kDefaultPatterns`.
 const EXCLUDE_DEFAULT: &str = remule_core::share_exclude::DEFAULT_PATTERNS;
 
@@ -1956,6 +1965,18 @@ impl PrefStore {
                     (EC_TAG_CORETW_WRITE_BUFFER_LIMIT_MIB, Val::I(n)) => Val::I(n.clamp(1, 1024)),
                     (EC_TAG_CORETW_KAD_REASK_MS, Val::I(ms)) => {
                         Val::I((ms / 60000).clamp(30, 60) * 60000)
+                    }
+                    // amuleweb joins the template onto its folders: a
+                    // remote value must be a bare name (CWE-22). An
+                    // unchanged one always passes.
+                    (EC_TAG_WEBSERVER_TEMPLATE, Val::S(name))
+                        if name != self.text(r.tag) && !is_bare_file_name(&name) =>
+                    {
+                        warn!(
+                            "Refused a remote request to set the web-server template: the value \
+                             must be a plain template name, not a path."
+                        );
+                        continue;
                     }
                     (EC_TAG_DIRECTORIES_INCOMING | EC_TAG_DIRECTORIES_TEMP, Val::S(dir)) => {
                         let current = self.text(r.tag);

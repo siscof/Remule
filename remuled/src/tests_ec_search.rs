@@ -1494,6 +1494,30 @@ async fn remule_gui_s_preferences_against_a_running_daemon() {
         );
         // "Update now" accepted (no download is made under test).
         c.geoip_update_now().unwrap();
+        // The Remote controls and Online signature pages: the defaults and
+        // this EC listener as it is, then changed and read back; a template
+        // given as a path is refused, the rest applied.
+        let r = c.remote_prefs().unwrap();
+        assert_eq!((r.web_port, r.api_port), (4711, 4713));
+        assert!(!r.web_enabled && r.web_gzip && !r.osig_enabled);
+        assert!(r.ec_enabled && r.ec_password_set);
+        assert_eq!(r.ec_port, ec_port);
+        let mut r2 = r.clone();
+        r2.web_port = 4800;
+        r2.web_refresh = 60;
+        r2.web_template = "dark".into();
+        r2.api_enabled = true;
+        r2.api_port = 4801;
+        r2.osig_enabled = true;
+        r2.osig_update = 30;
+        c.set_remote_prefs(&r2).unwrap();
+        assert_eq!(c.remote_prefs().unwrap(), r2);
+        let mut r3 = r2.clone();
+        r3.web_template = "../etc".into();
+        r3.web_refresh = 90;
+        let _ = c.set_remote_prefs(&r3);
+        let r4 = c.remote_prefs().unwrap();
+        assert_eq!((r4.web_template.as_str(), r4.web_refresh), ("dark", 90));
         // The network settings: no binding, no proxy, at first; the proxy
         // set (its password sent, never read back) and UPnP's port.
         let net = c.network_prefs().unwrap();

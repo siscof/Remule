@@ -1625,6 +1625,22 @@ impl App {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.show_server_info, false, "aMule log");
             ui.selectable_value(&mut self.show_server_info, true, "Server info");
+            ui.separator();
+            let lines = self.log_lines();
+            let total = if self.show_server_info {
+                self.server_info.lines().count()
+            } else {
+                self.log.len()
+            };
+            table::filter_box(ui, "log_filter", &mut self.log_filter, lines.len(), total);
+            if ui
+                .button("Copy")
+                .on_hover_text("Copy the lines shown")
+                .clicked()
+            {
+                copy(ui, lines.join("\n"));
+                self.notify(true, format!("{} line(s) copied", lines.len()));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Clear").clicked() {
                     if self.show_server_info {
@@ -1666,16 +1682,28 @@ impl App {
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                if self.show_server_info {
-                    for l in self.server_info.lines() {
-                        ui.label(RichText::new(l).monospace().size(12.0));
-                    }
-                } else {
-                    for l in &self.log {
-                        ui.label(RichText::new(l).monospace().size(12.0));
-                    }
+                for l in self.log_lines() {
+                    ui.label(RichText::new(l).monospace().size(12.0));
                 }
             });
+    }
+
+    /// The log's lines, or the servers' messages, that pass the filter.
+    fn log_lines(&self) -> Vec<String> {
+        let f = &self.log_filter;
+        if self.show_server_info {
+            self.server_info
+                .lines()
+                .filter(|l| table::matches(f, l))
+                .map(str::to_owned)
+                .collect()
+        } else {
+            self.log
+                .iter()
+                .filter(|l| table::matches(f, l))
+                .cloned()
+                .collect()
+        }
     }
 
     // ------------------------------------------------------- Searches ---

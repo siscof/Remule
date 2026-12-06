@@ -22,6 +22,44 @@ use crate::app::App;
 use crate::fmt;
 use crate::table::{self, by_name, right, Col};
 
+/// The downloads shown by their state, as aMule's download list filter
+/// offers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateFilter {
+    All,
+    /// Receiving data now.
+    Downloading,
+    /// Neither receiving, paused nor complete.
+    Waiting,
+    /// Paused or stopped.
+    Paused,
+    Completed,
+}
+
+impl StateFilter {
+    pub const ALL: [(StateFilter, &'static str); 5] = [
+        (StateFilter::All, "All"),
+        (StateFilter::Downloading, "Downloading"),
+        (StateFilter::Waiting, "Waiting"),
+        (StateFilter::Paused, "Paused"),
+        (StateFilter::Completed, "Completed"),
+    ];
+
+    /// Whether this download is one of those shown.
+    pub fn passes(self, f: &PartFile) -> bool {
+        let complete = f.is_complete();
+        let paused = !complete && (f.status == model::PS_PAUSED || f.stopped);
+        let receiving = !complete && !paused && (f.sources_xfer > 0 || f.speed > 0);
+        match self {
+            StateFilter::All => true,
+            StateFilter::Downloading => receiving,
+            StateFilter::Waiting => !complete && !paused && !receiving,
+            StateFilter::Paused => paused,
+            StateFilter::Completed => complete,
+        }
+    }
+}
+
 /// What a server's filter looks in: its name, address and description.
 fn server_filter_text(s: &Server) -> String {
     format!("{} {} {}", s.name, s.address(), s.description)
@@ -209,10 +247,24 @@ impl App {
                     .job(move |c| c.clear_completed(&done).map(|()| String::new()));
             }
             ui.separator();
+            let state = self.downloads_state;
+            egui::ComboBox::from_id_salt("downloads_state")
+                .selected_text(
+                    StateFilter::ALL
+                        .iter()
+                        .find(|s| s.0 == state)
+                        .map_or("All", |s| s.1),
+                )
+                .show_ui(ui, |ui| {
+                    for (s, label) in StateFilter::ALL {
+                        ui.selectable_value(&mut self.downloads_state, s, label);
+                    }
+                });
             let shown = self
                 .downloads
                 .iter()
                 .filter(|f| table::matches(&self.downloads_filter, &f.name))
+                .filter(|f| self.downloads_state.passes(f))
                 .count();
             table::filter_box(
                 ui,
@@ -249,6 +301,7 @@ impl App {
             .iter()
             .filter(|f| shown_cat == 0 || f.category == shown_cat)
             .filter(|f| table::matches(&self.downloads_filter, &f.name))
+            .filter(|f| self.downloads_state.passes(f))
             .cloned()
             .collect();
         let downloads = &shown;
@@ -2284,6 +2337,49 @@ impl App {
         if let Some(ecid) = remove {
             self.worker
                 .job(move |c| c.friend_remove(ecid).map(|()| "Friend removed".to_owned()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::StateFilter;
+    use remule_ec::model::{PartFile, PS_COMPLETE, PS_PAUSED};
+
+    /// Each download in one state, and All passes every one.
+    #[test]
+    fn each_download_is_in_one_state() {
+        let receiving = PartFile {
+            sources_xfer: 2,
+            speed: 1000,
+            ..Default::default()
+        };
+        let waiting = PartFile::default();
+        let paused = PartFile {
+            status: PS_PAUSED,
+            ..Default::default()
+        };
+        let stopped = PartFile {
+            stopped: true,
+            speed: 5,
+            ..Default::default()
+        };
+        let complete = PartFile {
+            status: PS_COMPLETE,
+            ..Default::default()
+        };
+        let cases = [
+            (&receiving, StateFilter::Downloading),
+            (&waiting, StateFilter::Waiting),
+            (&paused, StateFilter::Paused),
+            (&stopped, StateFilter::Paused),
+            (&complete, StateFilter::Completed),
+        ];
+        for (f, want) in cases {
+            for (s, _) in StateFilter::ALL {
+                let expect = s == StateFilter::All || s == want;
+                assert_eq!(s.passes(f), expect, "{s:?} on {f:?}");
+            }
         }
     }
 }

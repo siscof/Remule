@@ -86,6 +86,8 @@ pub struct App {
     pub results_filter: String,
     pub servers_filter: String,
     pub log_filter: String,
+    /// Which downloads the list shows, by state.
+    pub downloads_state: crate::pages::StateFilter,
     pub confirm_cancel: Option<Vec<(remule_ec::model::Hash, u32, String)>>,
     /// Shared files to delete from disk, once confirmed.
     pub confirm_delete: Option<Vec<remule_ec::model::SharedFile>>,
@@ -197,6 +199,7 @@ impl App {
             results_filter: String::new(),
             servers_filter: String::new(),
             log_filter: String::new(),
+            downloads_state: crate::pages::StateFilter::All,
             confirm_cancel: None,
             confirm_delete: None,
             shared: Vec::new(),

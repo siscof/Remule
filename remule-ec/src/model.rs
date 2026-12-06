@@ -217,6 +217,51 @@ pub struct PartFile {
     pub last_seen_complete: u64,
     pub last_received: u64,
     pub ed2k_link: String,
+    /// Others' ratings and comments: its sources', then the Kad notes
+    /// found (`EC_TAG_PARTFILE_COMMENTS`).
+    pub comments: Vec<FileComment>,
+    /// A Kad notes search for it is running.
+    pub kad_comment_searching: bool,
+}
+
+/// Someone's rating and comment of a file (`SFileRating`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileComment {
+    pub user: String,
+    pub file_name: String,
+    /// 0 (none) to 5.
+    pub rating: u8,
+    pub comment: String,
+}
+
+impl FileComment {
+    /// `GetRateString`
+    pub fn rating_text(&self) -> &'static str {
+        match self.rating {
+            1 => "Invalid / Corrupt / Fake",
+            2 => "Poor",
+            3 => "Fair",
+            4 => "Good",
+            5 => "Excellent",
+            _ => "Not rated",
+        }
+    }
+}
+
+/// `EC_TAG_PARTFILE_COMMENTS`: four children each, read by position.
+fn comments_of(t: &Tag) -> Vec<FileComment> {
+    let Some(c) = t.child(EC_TAG_PARTFILE_COMMENTS) else {
+        return Vec::new();
+    };
+    c.children
+        .chunks_exact(4)
+        .map(|q| FileComment {
+            user: q[0].as_str(),
+            file_name: q[1].as_str(),
+            rating: q[2].as_int().min(5) as u8,
+            comment: q[3].as_str(),
+        })
+        .collect()
 }
 
 impl PartFile {
@@ -245,6 +290,8 @@ impl PartFile {
             last_seen_complete: t.child_int(EC_TAG_PARTFILE_LAST_SEEN_COMP),
             last_received: t.child_int(EC_TAG_PARTFILE_LAST_RECV),
             ed2k_link: t.child_str(EC_TAG_PARTFILE_ED2K_LINK),
+            comments: comments_of(t),
+            kad_comment_searching: t.child_int(EC_TAG_PARTFILE_KAD_COMMENT_SEARCHING) != 0,
         }
     }
 
@@ -699,6 +746,15 @@ impl Client {
         })
     }
 
+    /// `EC_OP_SHARED_FILE_SEARCH_KAD_NOTES`: look up others' Kad notes of
+    /// a file (a download, a shared file or a search result); they come
+    /// in with its comments.
+    pub fn search_kad_notes(&mut self, hash: Hash) -> Result<(), Error> {
+        let p =
+            Packet::new(EC_OP_SHARED_FILE_SEARCH_KAD_NOTES).with(Tag::hash(EC_TAG_KNOWNFILE, hash));
+        check(self.request(&p)?).map(drop)
+    }
+
     pub fn download_search_results(&mut self, hashes: &[Hash], category: u8) -> Result<(), Error> {
         let mut p = Packet::new(EC_OP_DOWNLOAD_SEARCH_RESULT);
         for &h in hashes {
@@ -713,6 +769,35 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
+
+    /// A download's comments, four children each read by position; a
+    /// rating as `GetRateString` names it.
+    #[test]
+    fn comments_are_read_by_position() {
+        let mut c = Tag::empty(EC_TAG_PARTFILE_COMMENTS);
+        c.children = vec![
+            Tag::string(EC_TAG_PARTFILE_COMMENTS, "10.0.0.1"),
+            Tag::string(EC_TAG_PARTFILE_COMMENTS, "theirs.iso"),
+            Tag::int(EC_TAG_PARTFILE_COMMENTS, 4),
+            Tag::string(EC_TAG_PARTFILE_COMMENTS, "works"),
+        ];
+        let t = Tag::int(EC_TAG_PARTFILE, 1)
+            .with(c)
+            .with(Tag::int(EC_TAG_PARTFILE_KAD_COMMENT_SEARCHING, 1));
+        let f = PartFile::from_tag(&t);
+        assert_eq!(f.comments.len(), 1);
+        let x = &f.comments[0];
+        assert_eq!(
+            (
+                x.user.as_str(),
+                x.file_name.as_str(),
+                x.rating_text(),
+                x.comment.as_str()
+            ),
+            ("10.0.0.1", "theirs.iso", "Good", "works")
+        );
+        assert!(f.kad_comment_searching);
+    }
     use super::*;
 
     #[test]

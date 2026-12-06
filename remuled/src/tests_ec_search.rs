@@ -1315,6 +1315,19 @@ async fn remule_gui_s_clients_against_a_running_daemon() {
             .find(|x| x.ecid == p.ecid)
             .expect("still listed");
         assert_eq!(same.address(), p.address());
+        // A source of the download: its request file is the download's
+        // ECID (the Sources tab), its state told (not downloading).
+        let f = c
+            .download_queue()
+            .unwrap()
+            .into_iter()
+            .find(|f| f.name == "With Source.iso")
+            .unwrap();
+        assert_eq!(p.request_file, f.ecid);
+        assert_ne!(p.download_state_text(), "Downloading");
+        // Its comments (none yet), and a Kad notes search asked for.
+        assert!(f.comments.is_empty());
+        c.search_kad_notes(f.hash).unwrap();
         let _ = c.request(&Packet::new(EC_OP_SHUTDOWN));
     })
     .await

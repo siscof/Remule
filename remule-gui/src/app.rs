@@ -50,6 +50,10 @@ pub enum ClientsTab {
     Uploads,
     Queue,
     Clients,
+    /// The selected download's sources.
+    Sources,
+    /// The selected download's comments and Kad notes.
+    Comments,
 }
 
 pub enum Conn {

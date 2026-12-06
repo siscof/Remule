@@ -91,6 +91,9 @@ fn server_messages_are_kept_and_logged() {
 /// category is enabled (`/Debug/Cat_<name>`), other crates' never.
 #[test]
 fn debug_lines_are_logged_only_when_verbose() {
+    let _categories = crate::applog::CATEGORIES_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     use tracing_subscriber::layer::SubscriberExt;
     let sub = tracing_subscriber::registry().with(crate::applog::EcLogLayer);
     tracing::subscriber::with_default(sub, || {
@@ -139,6 +142,9 @@ fn modules_have_amules_categories() {
 /// Connections read.
 #[test]
 fn debug_lines_can_stay_out_of_the_ec_log() {
+    let _categories = crate::applog::CATEGORIES_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     use tracing_subscriber::layer::SubscriberExt;
     let sub = tracing_subscriber::registry().with(crate::applog::EcLogLayer);
     tracing::subscriber::with_default(sub, || {

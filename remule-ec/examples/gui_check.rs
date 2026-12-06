@@ -9,7 +9,11 @@
 //! to its end and its result downloaded, a link added, paused, resumed, set
 //! to high and cancelled, a file put in the incoming folder found after a
 //! reload and its priority set, the log; with `--shutdown`, the daemon
-//! stopped. Each reply is read as the GUI reads it. Prints a line a step;
+//! stopped. Then what the GUI writes: the download renamed and its A4AF
+//! sources swapped, the shared file verified and renamed, a server made
+//! static and given a priority (by the ECID the update tells), the servers'
+//! messages read and cleared, and every preference page sent back as read
+//! and read again unchanged. Each reply is read as the GUI reads it. Prints a line a step;
 //! exits with 1 at the first step that fails.
 
 use std::path::Path;
@@ -174,9 +178,44 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     until(&mut c, 10, "high priority", &|c| {
         Ok(file(c)?.is_some_and(|f| priority_text(f.priority) == "High"))
     })?;
+    println!("ok: a link added, paused, resumed and set to high");
+
+    // Renamed, then its A4AF sources: the auto swap flipped on and off,
+    // and swapped both ways.
+    const RENAMED: &str = "GUI Check renamed.iso";
+    c.rename_file(f.hash, RENAMED).map_err(e)?;
+    let renamed = |c: &mut Client| -> R<Option<remule_ec::model::PartFile>> {
+        Ok(c.download_queue()
+            .map_err(e)?
+            .into_iter()
+            .find(|f| f.name == RENAMED))
+    };
+    until(&mut c, 10, "renamed", &|c| Ok(renamed(c)?.is_some()))?;
+    check(
+        c.rename_file(f.hash, "../escape.iso").is_err(),
+        "a path taken as a new name",
+    )?;
+    println!("ok: the download renamed, a path refused");
+    let auto = renamed(&mut c)?.map(|f| f.a4af_auto).unwrap_or_default();
+    c.partfile_cmd(PartFileCmd::SwapA4afAuto, &target)
+        .map_err(e)?;
+    until(&mut c, 10, "the A4AF auto swap flipped", &|c| {
+        Ok(renamed(c)?.is_some_and(|f| f.a4af_auto != auto))
+    })?;
+    c.partfile_cmd(PartFileCmd::SwapA4afAuto, &target)
+        .map_err(e)?;
+    until(&mut c, 10, "the A4AF auto swap back", &|c| {
+        Ok(renamed(c)?.is_some_and(|f| f.a4af_auto == auto))
+    })?;
+    c.partfile_cmd(PartFileCmd::SwapA4afHere, &target)
+        .map_err(e)?;
+    c.partfile_cmd(PartFileCmd::SwapA4afOthers, &target)
+        .map_err(e)?;
+    println!("ok: its A4AF sources swapped, the auto swap flipped and back");
+
     c.partfile_cmd(PartFileCmd::Cancel, &target).map_err(e)?;
-    until(&mut c, 10, "cancelled", &|c| Ok(file(c)?.is_none()))?;
-    println!("ok: a link added, paused, resumed, set to high and cancelled");
+    until(&mut c, 10, "cancelled", &|c| Ok(renamed(c)?.is_none()))?;
+    println!("ok: cancelled");
 
     // Shared files: a file in the incoming folder, after a reload.
     let name = "gui check shared.bin";
@@ -200,6 +239,59 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     })?;
     println!("ok: a new file shared after a reload, its priority set");
 
+    // Verified (answered at once), then renamed on disk.
+    c.verify_local_data(sf.hash).map_err(e)?;
+    let new_name = "gui check renamed.bin";
+    c.rename_file(sf.hash, new_name).map_err(e)?;
+    until(&mut c, 10, "the shared file renamed", &|c| {
+        Ok(c.shared_files()
+            .map_err(e)?
+            .iter()
+            .any(|f| f.hash == sf.hash && f.name == new_name))
+    })?;
+    check(
+        incoming.join(new_name).exists() && !incoming.join(name).exists(),
+        "not renamed on disk",
+    )?;
+    println!("ok: the shared file verified and renamed on disk");
+
+    // A server made static and given a priority, by its ECID; then as it
+    // was.
+    // One reader for the connection: after the first update the daemon
+    // sends only what changed.
+    let mut u = remule_ec::updates::Updates::default();
+    let srv = c.servers().map_err(e)?.remove(0);
+    let mut id = None;
+    for _ in 0..40 {
+        let ids = c.update(&mut u).map_err(e)?.servers;
+        id = ids
+            .iter()
+            .find(|i| i.ip == srv.ip && i.port == srv.port)
+            .map(|i| i.ecid);
+        if id.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let ecid = id.ok_or("no ECID for the server in the update")?;
+    c.server_set_static(ecid, !srv.is_static).map_err(e)?;
+    c.server_set_priority(ecid, 1).map_err(e)?;
+    until(&mut c, 10, "the server static and high", &|c| {
+        let s = c.servers().map_err(e)?.remove(0);
+        Ok(s.is_static != srv.is_static && s.priority == 1)
+    })?;
+    c.server_set_static(ecid, srv.is_static).map_err(e)?;
+    c.server_set_priority(ecid, srv.priority as u32)
+        .map_err(e)?;
+    println!("ok: the server made static and high by its ECID, then as it was");
+
+    // The servers' messages, read and cleared.
+    c.server_info().map_err(e)?;
+    c.clear_server_info().map_err(e)?;
+    println!("ok: the servers' messages read and cleared");
+
+    prefs_round_trip(&mut c)?;
+
     // The log, as the Networks page asks for it.
     let log = c.log().map_err(e)?;
     check(!log.trim().is_empty(), "an empty log")?;
@@ -213,6 +305,98 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         )?;
         println!("ok: shutdown acknowledged");
     }
+    Ok(())
+}
+
+/// Every preference page the GUI edits, sent back as read and read
+/// again: it must come back the same (the daemon's own state, GeoIP's
+/// download and the like, left out).
+fn prefs_round_trip(c: &mut Client) -> R<()> {
+    fn same<T: PartialEq + std::fmt::Debug>(page: &str, a: &T, b: &T) -> R<()> {
+        check(a == b, format!("{page}: sent back {a:?}, read {b:?}"))
+    }
+    let core = c.core_prefs().map_err(e)?;
+    c.set_core_prefs(&core).map_err(e)?;
+    same("general", &core, &c.core_prefs().map_err(e)?)?;
+
+    let net = c.network_prefs().map_err(e)?;
+    c.set_network_prefs(&net).map_err(e)?;
+    same("network", &net, &c.network_prefs().map_err(e)?)?;
+
+    let (f, s) = c.file_and_server_prefs().map_err(e)?;
+    c.set_file_and_server_prefs(&f, &s).map_err(e)?;
+    same(
+        "files and servers",
+        &(f, s),
+        &c.file_and_server_prefs().map_err(e)?,
+    )?;
+
+    let sec = c.security_prefs().map_err(e)?;
+    c.set_security_prefs(&sec).map_err(e)?;
+    same("security", &sec, &c.security_prefs().map_err(e)?)?;
+
+    let msg = c.message_prefs().map_err(e)?;
+    c.set_message_prefs(&msg).map_err(e)?;
+    same("messages", &msg, &c.message_prefs().map_err(e)?)?;
+
+    let tw = c.tweak_prefs().map_err(e)?;
+    c.set_tweak_prefs(&tw).map_err(e)?;
+    same("core tweaks", &tw, &c.tweak_prefs().map_err(e)?)?;
+    // A debug category turned the other way and read back, then as it was
+    // (when the daemon tells them).
+    if !tw.debug_categories.is_empty() {
+        let mut d = tw.clone();
+        d.debug_categories[0].1 = !d.debug_categories[0].1;
+        c.set_tweak_prefs(&d).map_err(e)?;
+        same(
+            "a debug category changed",
+            &d.debug_categories,
+            &c.tweak_prefs().map_err(e)?.debug_categories,
+        )?;
+        c.set_tweak_prefs(&tw).map_err(e)?;
+        same(
+            "core tweaks as they were",
+            &tw,
+            &c.tweak_prefs().map_err(e)?,
+        )?;
+        println!(
+            "ok: the debug category {} turned the other way and back",
+            tw.debug_categories[0].0
+        );
+    }
+
+    // GeoIP's state is the daemon's: left out.
+    let settings = |mut k: remule_ec::model::KadGeoPrefs| {
+        k.geoip_loaded = false;
+        k.geoip_downloading = false;
+        k.geoip_last_result.clear();
+        k.geoip_loaded_source.clear();
+        k
+    };
+    let kg = c.kad_geo_prefs().map_err(e)?;
+    c.set_kad_geo_prefs(&kg).map_err(e)?;
+    same(
+        "kad and geoip",
+        &settings(kg),
+        &settings(c.kad_geo_prefs().map_err(e)?),
+    )?;
+
+    let rc = c.remote_prefs().map_err(e)?;
+    c.set_remote_prefs(&rc).map_err(e)?;
+    same("remote controls", &rc, &c.remote_prefs().map_err(e)?)?;
+
+    let dirs = c.dir_prefs().map_err(e)?;
+    c.set_dir_prefs(&dirs).map_err(e)?;
+    same("folders", &dirs, &c.dir_prefs().map_err(e)?)?;
+
+    let shared = c.shared_dirs().map_err(e)?;
+    let refused = c.set_shared_dirs(&shared).map_err(e)?;
+    check(
+        refused.is_empty(),
+        format!("shared folders refused: {refused:?}"),
+    )?;
+    same("shared folders", &shared, &c.shared_dirs().map_err(e)?)?;
+    println!("ok: every preference page sent back as read, read again the same");
     Ok(())
 }
 

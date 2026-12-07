@@ -528,13 +528,17 @@ impl App {
     }
 
     /// The search tabs (multi-search): the current search, then each the
-    /// daemon keeps, browses of a peer's files marked; ✖ closes one.
+    /// daemon keeps, browses of a peer's files marked; ✖ closes one, its
+    /// menu all of them or all the others.
     fn search_tab_row(&mut self, ui: &mut Ui) {
         if self.search_tabs.is_empty() {
             return;
         }
         let mut pick = None;
-        let mut close = None;
+        // Those to close: one, all, or all but one (`CMuleNotebook`'s
+        // Close tab, Close all tabs, Close other tabs).
+        let mut close: Option<Vec<u32>> = None;
+        let ids: Vec<u32> = self.search_tabs.iter().map(|t| t.id).collect();
         ui.horizontal_wrapped(|ui| {
             if ui
                 .selectable_label(self.search_tab == 0, "Current")
@@ -560,8 +564,26 @@ impl App {
                 if r.clicked() {
                     pick = Some(t.id);
                 }
+                r.context_menu(|ui| {
+                    let others: Vec<u32> = ids.iter().copied().filter(|&i| i != t.id).collect();
+                    if ui.button("Close tab").clicked() {
+                        close = Some(vec![t.id]);
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(!others.is_empty(), egui::Button::new("Close other tabs"))
+                        .clicked()
+                    {
+                        close = Some(others);
+                        ui.close_menu();
+                    }
+                    if ui.button("Close all tabs").clicked() {
+                        close = Some(ids.clone());
+                        ui.close_menu();
+                    }
+                });
                 if ui.small_button("✖").on_hover_text("Close").clicked() {
-                    close = Some(t.id);
+                    close = Some(vec![t.id]);
                 }
             }
         });
@@ -569,13 +591,19 @@ impl App {
             self.search_tab = id;
             self.worker.set_search_tab(id);
         }
-        if let Some(id) = close {
-            if self.search_tab == id {
+        if let Some(ids) = close {
+            if ids.contains(&self.search_tab) {
                 self.search_tab = 0;
                 self.worker.set_search_tab(0);
             }
-            self.worker
-                .job(move |c| c.search_close(id).map(|()| String::new()));
+            // Gone from the row at once; the daemon's list agrees later.
+            self.search_tabs.retain(|t| !ids.contains(&t.id));
+            self.worker.job(move |c| {
+                for id in &ids {
+                    c.search_close(*id)?;
+                }
+                Ok(String::new())
+            });
         }
         ui.separator();
     }

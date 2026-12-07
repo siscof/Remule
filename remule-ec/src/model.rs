@@ -2640,6 +2640,10 @@ pub enum PartFileCmd {
     SwapA4afHere,
     SwapA4afOthers,
     SwapA4afAuto,
+    /// The automatic swap set on or off (`EC_OP_PARTFILE_SET_A4AF_AUTO`),
+    /// not flipped: every file selected ends the same, and a request sent
+    /// twice does not undo itself.
+    SetA4afAuto(bool),
 }
 
 impl Client {
@@ -2875,10 +2879,18 @@ impl Client {
             PartFileCmd::SwapA4afOthers => EC_OP_PARTFILE_SWAP_A4AF_OTHERS,
             // Flips it, as amulegui's checked menu item does.
             PartFileCmd::SwapA4afAuto => EC_OP_PARTFILE_SWAP_A4AF_THIS_AUTO,
+            PartFileCmd::SetA4afAuto(_) => EC_OP_PARTFILE_SET_A4AF_AUTO,
         };
         let mut p = Packet::new(op);
         for &(h, id) in files {
-            p = p.with(partfile_target(h, id));
+            p = p.with(match cmd {
+                // The value is the target's first child, as both daemons
+                // read it; the ECID guard after it.
+                PartFileCmd::SetA4afAuto(on) => Tag::hash(EC_TAG_PARTFILE, h)
+                    .with(Tag::int(EC_TAG_PARTFILE_A4AFAUTO, u64::from(on)))
+                    .with(Tag::int(EC_TAG_ECID, u64::from(id))),
+                _ => partfile_target(h, id),
+            });
         }
         check(self.request(&p)?).map(drop)
     }

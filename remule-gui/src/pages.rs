@@ -383,7 +383,9 @@ impl App {
                                 .checkbox(&mut auto, "Swap every A4AF to this file (Auto)")
                                 .clicked()
                             {
-                                action = Some((PartFileCmd::SwapA4afAuto, targets.clone()));
+                                // Set, not flipped: every file selected
+                                // ends as this one now shows.
+                                action = Some((PartFileCmd::SetA4afAuto(auto), targets.clone()));
                                 ui.close_menu();
                             }
                             if ui.button("Swap every A4AF to any other file now").clicked() {

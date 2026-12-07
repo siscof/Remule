@@ -467,11 +467,24 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     until(&mut c, 10, "the A4AF auto swap back", &|c| {
         Ok(renamed(c)?.is_some_and(|f| f.a4af_auto == auto))
     })?;
+    // Set rather than flipped: sent twice, it stays.
+    for _ in 0..2 {
+        c.partfile_cmd(PartFileCmd::SetA4afAuto(!auto), &target)
+            .map_err(e)?;
+    }
+    until(&mut c, 10, "the A4AF auto swap set", &|c| {
+        Ok(renamed(c)?.is_some_and(|f| f.a4af_auto != auto))
+    })?;
+    c.partfile_cmd(PartFileCmd::SetA4afAuto(auto), &target)
+        .map_err(e)?;
+    until(&mut c, 10, "the A4AF auto swap set back", &|c| {
+        Ok(renamed(c)?.is_some_and(|f| f.a4af_auto == auto))
+    })?;
     c.partfile_cmd(PartFileCmd::SwapA4afHere, &target)
         .map_err(e)?;
     c.partfile_cmd(PartFileCmd::SwapA4afOthers, &target)
         .map_err(e)?;
-    println!("ok: its A4AF sources swapped, the auto swap flipped and back");
+    println!("ok: its A4AF sources swapped, the auto swap flipped and back, set twice and back");
 
     c.partfile_cmd(PartFileCmd::Cancel, &target).map_err(e)?;
     until(&mut c, 10, "cancelled", &|c| Ok(renamed(c)?.is_none()))?;

@@ -1635,6 +1635,22 @@ impl App {
                 },
             },
             Col {
+                title: "Verified",
+                width: Column::initial(150.0),
+                cmp: |a, b| {
+                    (a.verify_date, a.verify_corrupt()).cmp(&(b.verify_date, b.verify_corrupt()))
+                },
+                show: |ui, f| {
+                    let text = crate::details::verify_cell(f);
+                    if f.verify_corrupt() {
+                        ui.colored_label(Color32::from_rgb(220, 60, 60), text)
+                            .on_hover_text(f.verify_corrupt_text());
+                    } else {
+                        ui.label(text);
+                    }
+                },
+            },
+            Col {
                 title: "Rating",
                 width: Column::initial(70.0),
                 cmp: |a, b| a.rating.cmp(&b.rating),

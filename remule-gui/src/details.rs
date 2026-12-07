@@ -79,6 +79,37 @@ pub fn share_ratio(f: &SharedFile) -> f64 {
     }
 }
 
+fn or_unknown(s: &str) -> String {
+    if s.is_empty() {
+        "not known".into()
+    } else {
+        s.to_owned()
+    }
+}
+
+/// The Verify Local Data column (`COLUMN_SHARED_VERIFY`): "OK (date)" or
+/// "Failed (date)", empty when never verified.
+pub fn verify_cell(f: &SharedFile) -> String {
+    if f.verify_date == 0 {
+        String::new()
+    } else {
+        let what = if f.verify_corrupt() { "Failed" } else { "OK" };
+        format!("{what} ({})", fmt::date(f.verify_date))
+    }
+}
+
+/// The last verification, with what it found corrupt.
+fn verify_text(f: &SharedFile) -> String {
+    if f.verify_date == 0 {
+        return "never".into();
+    }
+    let mut t = format!("{} UTC", verify_cell(f));
+    if f.verify_corrupt() {
+        t += &format!(": {}", f.verify_corrupt_text());
+    }
+    t
+}
+
 /// A date, or "never" for none.
 fn or_never(d: String) -> String {
     if d.is_empty() {
@@ -127,6 +158,8 @@ pub fn shared(f: &SharedFile) -> Details {
         ("Comment", f.comment.clone()),
         ("Rating", "★".repeat(usize::from(f.rating))),
         ("Hash", model::hash_hex(&f.hash)),
+        ("AICH hash", or_unknown(&f.aich)),
+        ("Verified", verify_text(f)),
         ("ed2k link", f.ed2k_link.clone()),
     ];
     (format!("Shared file: {}", f.name), rows)
@@ -273,5 +306,15 @@ mod tests {
         assert_eq!(get("Complete sources"), "2 - 5");
         assert_eq!(get("Shared since"), "2026-12-07 00:00 UTC");
         assert_eq!(get("Last upload"), "never");
+        assert_eq!(get("Verified"), "never");
+        let f = SharedFile {
+            verify_date: 1_796_601_600,
+            verify_corrupt_md4: "2".into(),
+            ..f
+        };
+        assert_eq!(verify_cell(&f), "Failed (2026-12-07 00:00)");
+        let (_, rows) = shared(&f);
+        let v = &rows.iter().find(|r| r.0 == "Verified").unwrap().1;
+        assert_eq!(v, "Failed (2026-12-07 00:00) UTC: parts 2");
     }
 }

@@ -1516,6 +1516,14 @@ pub struct SharedFile {
     /// When it was last sent from and first shared (Unix seconds, 0 never).
     pub last_upload: u64,
     pub shared_since: u64,
+    /// Its AICH master hash (base32), empty while not known.
+    pub aich: String,
+    /// The last Verify Local Data: when (0 never), and the parts found
+    /// corrupt, as known.met keeps them (`FT_VERIFY_CORRUPTMD4` "p,p",
+    /// `FT_VERIFY_CORRUPTAICH` "p:b.b;p:b").
+    pub verify_date: u64,
+    pub verify_corrupt_md4: String,
+    pub verify_corrupt_aich: String,
     pub ed2k_link: String,
     /// Our comment and rating of it (0 to 5), told to its downloaders and
     /// published on Kad.
@@ -1544,6 +1552,41 @@ impl SharedFile {
         }
     }
 
+    /// The last verification found a part corrupt
+    /// (`CVerifyLocalDataResult::IsCorrupt`).
+    pub fn verify_corrupt(&self) -> bool {
+        !self.verify_corrupt_md4.is_empty() || !self.verify_corrupt_aich.is_empty()
+    }
+
+    /// What the last verification found corrupt, as aMule's log tells it:
+    /// "parts 3, 7" and "AICH blocks 4: (1,2), 9: (0)"
+    /// (`FormatCorruptedAICH`); empty when nothing was.
+    pub fn verify_corrupt_text(&self) -> String {
+        let mut out = Vec::new();
+        if !self.verify_corrupt_md4.is_empty() {
+            out.push(format!(
+                "parts {}",
+                self.verify_corrupt_md4
+                    .split(',')
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !self.verify_corrupt_aich.is_empty() {
+            let blocks: Vec<String> = self
+                .verify_corrupt_aich
+                .split(';')
+                .filter(|p| !p.is_empty())
+                .map(|p| match p.split_once(':') {
+                    Some((part, b)) => format!("{part}: ({})", b.replace('.', ",")),
+                    None => p.to_owned(),
+                })
+                .collect();
+            out.push(format!("AICH blocks {}", blocks.join(", ")));
+        }
+        out.join("; ")
+    }
+
     pub(crate) fn from_tag(t: &Tag) -> Self {
         SharedFile {
             ecid: t.as_int() as u32,
@@ -1569,6 +1612,10 @@ impl SharedFile {
             uploading: t.child_int(EC_TAG_KNOWNFILE_UPLOADING_COUNT),
             last_upload: t.child_int(EC_TAG_KNOWNFILE_LAST_UPLOAD),
             shared_since: t.child_int(EC_TAG_KNOWNFILE_SHARED_SINCE),
+            aich: t.child_str(EC_TAG_KNOWNFILE_AICH_MASTERHASH),
+            verify_date: t.child_int(EC_TAG_KNOWNFILE_VERIFY_DATE),
+            verify_corrupt_md4: t.child_str(EC_TAG_KNOWNFILE_VERIFY_CORRUPT_MD4),
+            verify_corrupt_aich: t.child_str(EC_TAG_KNOWNFILE_VERIFY_CORRUPT_AICH),
             ed2k_link: t.child_str(EC_TAG_PARTFILE_ED2K_LINK),
             comment: t.child_str(EC_TAG_KNOWNFILE_COMMENT),
             rating: t.child_int(EC_TAG_KNOWNFILE_RATING).min(5) as u8,
@@ -2665,6 +2712,21 @@ mod tests {
         assert_eq!(f(0, 4).complete_sources_text(), "< 4");
         assert_eq!(f(3, 3).complete_sources_text(), "3");
         assert_eq!(f(2, 9).complete_sources_text(), "2 - 9");
+    }
+
+    /// The verification's findings, read from known.met's notation.
+    #[test]
+    fn verify_results_told() {
+        let mut f = SharedFile::default();
+        assert!(!f.verify_corrupt());
+        assert_eq!(f.verify_corrupt_text(), "");
+        f.verify_corrupt_md4 = "3,7".into();
+        f.verify_corrupt_aich = "4:1.2;9:0".into();
+        assert!(f.verify_corrupt());
+        assert_eq!(
+            f.verify_corrupt_text(),
+            "parts 3, 7; AICH blocks 4: (1,2), 9: (0)"
+        );
     }
 
     #[test]

@@ -464,8 +464,26 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     update_like_shared(&mut c, &mut u)?;
     println!("ok: the shared files read from the incremental update as listed");
 
-    // Verified (answered at once), then renamed on disk.
+    // Verified (answered at once; its result told with the file once the
+    // check is done), then renamed on disk.
     c.verify_local_data(sf.hash).map_err(e)?;
+    until(&mut c, 20, "the verification's result", &|c| {
+        Ok(c.shared_files()
+            .map_err(e)?
+            .iter()
+            .any(|f| f.hash == sf.hash && f.verify_date > 0))
+    })?;
+    let v = c
+        .shared_files()
+        .map_err(e)?
+        .into_iter()
+        .find(|f| f.hash == sf.hash)
+        .ok_or("the shared file is gone")?;
+    check(
+        !v.verify_corrupt(),
+        format!("verified corrupt: {}", v.verify_corrupt_text()),
+    )?;
+    println!("ok: verified intact");
     let new_name = "gui check renamed.bin";
     c.rename_file(sf.hash, new_name).map_err(e)?;
     until(&mut c, 10, "the shared file renamed", &|c| {

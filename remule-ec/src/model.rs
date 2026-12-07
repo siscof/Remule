@@ -3672,6 +3672,16 @@ impl Client {
         Ok(reply.tags.first().map(Tag::as_str).unwrap_or_default())
     }
 
+    /// The log's last line (`EC_OP_GET_LAST_LOG_ENTRY`), as amuled cuts it
+    /// from its log: empty when the log is.
+    pub fn last_log_entry(&mut self) -> Result<String, Error> {
+        let reply = check(self.request(&Packet::new(EC_OP_GET_LAST_LOG_ENTRY))?)?;
+        Ok(reply
+            .tag(EC_TAG_STRING)
+            .map(Tag::as_str)
+            .unwrap_or_default())
+    }
+
     /// The servers' messages emptied (`EC_OP_CLEAR_SERVERINFO`).
     pub fn clear_server_info(&mut self) -> Result<(), Error> {
         check(self.request(&Packet::new(EC_OP_CLEAR_SERVERINFO))?).map(drop)

@@ -660,6 +660,14 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     let log = c.log().map_err(e)?;
     check(!log.trim().is_empty(), "an empty log")?;
     println!("ok: the log ({} lines)", log.lines().count());
+    // Its last line alone, as the status bar starts with it.
+    let last = c.last_log_entry().map_err(e)?;
+    // (A line may have come since: only that there is one is checked.)
+    check(
+        !last.is_empty() && !last.contains('\n'),
+        format!("the last log line {last:?}"),
+    )?;
+    println!("ok: the log's last line: {last}");
 
     // The debug log: aMule's is its log; read, then cleared.
     let debug = c.debug_log().map_err(e)?;

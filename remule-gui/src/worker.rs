@@ -71,6 +71,9 @@ pub enum Update {
     ServerIds(Vec<remule_ec::updates::ServerId>),
     /// The servers' messages, whole.
     ServerInfo(String),
+    /// The daemon's latest log line, asked at login, for the status bar
+    /// until new lines come with the statistics.
+    LastLog(String),
     /// "More" asked of a search (0: the current one): whether it can be
     /// widened again, when the daemon tells.
     SearchMore {
@@ -364,8 +367,9 @@ impl Loop {
             Cmd::Connect(o) => {
                 self.client = None;
                 match Client::connect(&o) {
-                    Ok(c) => {
+                    Ok(mut c) => {
                         let info = c.info().clone();
+                        let last = c.last_log_entry().unwrap_or_default();
                         self.client = Some(c);
                         self.due = Due::default();
                         // A new connection: the daemon sends everything anew.
@@ -375,6 +379,7 @@ impl Loop {
                         self.chat_cursor = 0;
                         self.chat_captchas.clear();
                         self.send(Update::Connected(info));
+                        self.send(Update::LastLog(last));
                     }
                     Err(e) => {
                         let auth = matches!(e, Error::Auth(_));

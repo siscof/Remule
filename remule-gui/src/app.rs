@@ -429,6 +429,9 @@ pub struct App {
     pub graph_span: u64,
     pub graph_kind: GraphKind,
     pub log: VecDeque<String>,
+    /// The daemon's last log line when we logged in
+    /// (`EC_OP_GET_LAST_LOG_ENTRY`): the status bar's until a new one.
+    pub last_log: String,
     pub notices: VecDeque<(Instant, bool, String)>,
 
     pub downloads: Vec<PartFile>,
@@ -609,6 +612,7 @@ impl App {
             graph_span: 600,
             graph_kind: GraphKind::default(),
             log: VecDeque::new(),
+            last_log: String::new(),
             notices: VecDeque::new(),
             downloads: Vec::new(),
             downloads_table: TableState::sorted_by(0, false),
@@ -937,6 +941,7 @@ impl App {
                 }
                 Update::ServerIds(s) => self.server_ids = s,
                 Update::ServerInfo(t) => self.server_info = t,
+                Update::LastLog(l) => self.last_log = l,
                 Update::Friends(f) => {
                     self.friends_table
                         .retain(|id| f.iter().any(|x| u64::from(x.ecid) == id));
@@ -1367,8 +1372,12 @@ impl App {
                 ));
                 ui.separator();
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    if let Some(l) = self.log.back() {
-                        ui.add(egui::Label::new(l.as_str()).truncate());
+                    let line = self
+                        .log
+                        .back()
+                        .map_or(self.last_log.as_str(), String::as_str);
+                    if !line.is_empty() {
+                        ui.add(egui::Label::new(line).truncate());
                     }
                 });
             });

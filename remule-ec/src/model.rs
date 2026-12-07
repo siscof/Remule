@@ -1780,6 +1780,8 @@ pub struct KadGeoPrefs {
     pub geoip_downloading: bool,
     pub geoip_last_result: String,
     pub geoip_loaded_source: String,
+    /// The database file on the daemon's machine (told only).
+    pub geoip_db_path: String,
 }
 
 impl KadGeoPrefs {
@@ -1805,6 +1807,7 @@ impl KadGeoPrefs {
             geoip_downloading: gint(EC_TAG_IP2COUNTRY_DOWNLOADING) != 0,
             geoip_last_result: gtext(EC_TAG_IP2COUNTRY_LAST_RESULT),
             geoip_loaded_source: gtext(EC_TAG_IP2COUNTRY_LOADED_SOURCE),
+            geoip_db_path: gtext(EC_TAG_IP2COUNTRY_DB_PATH),
         }
     }
 

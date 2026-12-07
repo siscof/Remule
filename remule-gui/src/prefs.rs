@@ -696,6 +696,19 @@ pub fn kad_geo_fields(ui: &mut Ui, k: &mut KadGeoPrefs, fetch: &mut bool) {
         if !k.geoip_last_result.is_empty() {
             ui.label(egui::RichText::new(format!("Last update: {}", k.geoip_last_result)).weak());
         }
+        // Where the daemon keeps it (`EC_TAG_IP2COUNTRY_DB_PATH`), told
+        // only; copied from its menu.
+        if !k.geoip_db_path.is_empty() {
+            let r = ui
+                .label(egui::RichText::new(format!("File: {}", k.geoip_db_path)).weak())
+                .on_hover_text("On the daemon's machine");
+            r.context_menu(|ui| {
+                if ui.button("Copy the path").clicked() {
+                    ui.ctx().copy_text(k.geoip_db_path.clone());
+                    ui.close_menu();
+                }
+            });
+        }
     });
 }
 

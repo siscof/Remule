@@ -750,9 +750,13 @@ fn prefs_round_trip(c: &mut Client) -> R<()> {
         k.geoip_downloading = false;
         k.geoip_last_result.clear();
         k.geoip_loaded_source.clear();
+        k.geoip_db_path.clear();
         k
     };
     let kg = c.kad_geo_prefs().map_err(e)?;
+    if kg.geoip_supported {
+        println!("ok: the GeoIP database's file told: {:?}", kg.geoip_db_path);
+    }
     c.set_kad_geo_prefs(&kg).map_err(e)?;
     same(
         "kad and geoip",

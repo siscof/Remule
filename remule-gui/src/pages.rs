@@ -339,18 +339,14 @@ impl App {
                 self.partfile_buttons(ui, &sel);
             });
             ui.separator();
-            let done: Vec<u32> = self
-                .downloads
-                .iter()
-                .filter(|f| f.is_complete())
-                .map(|f| f.ecid)
-                .collect();
             if ui
-                .add_enabled(!done.is_empty(), egui::Button::new("Clear completed"))
+                .add_enabled(
+                    self.downloads.iter().any(|f| f.is_complete()),
+                    egui::Button::new("Clear completed"),
+                )
                 .clicked()
             {
-                self.worker
-                    .job(move |c| c.clear_completed(&done).map(|()| String::new()));
+                self.clear_completed();
             }
             ui.separator();
             let state = self.downloads_state;
@@ -397,6 +393,8 @@ impl App {
         let mut action: Option<(PartFileCmd, Vec<(model::Hash, u32)>)> = None;
         let mut prio: Option<u8> = None;
         let mut cancel = false;
+        let mut clear_done = false;
+        let any_done = self.downloads.iter().any(|f| f.is_complete());
         let mut copy_links: Option<String> = None;
         let mut rename: Option<(model::Hash, String)> = None;
         let mut details: Option<PartFile> = None;
@@ -452,6 +450,14 @@ impl App {
                                 action = Some((cmd, targets.clone()));
                                 ui.close_menu();
                             }
+                        }
+                        // As the button beside the list.
+                        if ui
+                            .add_enabled(any_done, egui::Button::new("Clear completed"))
+                            .clicked()
+                        {
+                            clear_done = true;
+                            ui.close_menu();
                         }
                         // The file's priority checked, automatic as Auto.
                         ui.menu_button("Priority", |ui| {
@@ -624,6 +630,9 @@ impl App {
         if cancel {
             self.confirm_cancel = Some(sel);
         }
+        if clear_done {
+            self.clear_completed();
+        }
         if let Some(text) = copy_links {
             copy(ui, text);
             self.notify(true, "Link copied");
@@ -650,6 +659,20 @@ impl App {
         }
         ui.separator();
         self.clients_panel(ui);
+    }
+
+    /// `MP_CLEARCOMPLETED`: the completed downloads taken off the list.
+    fn clear_completed(&mut self) {
+        let done: Vec<u32> = self
+            .downloads
+            .iter()
+            .filter(|f| f.is_complete())
+            .map(|f| f.ecid)
+            .collect();
+        if !done.is_empty() {
+            self.worker
+                .job(move |c| c.clear_completed(&done).map(|()| String::new()));
+        }
     }
 
     /// The search tabs (multi-search): the current search, then each the

@@ -340,6 +340,33 @@ pub fn network_fields(ui: &mut Ui, n: &mut NetworkPrefs, password: &mut String) 
     if !n.upnp_available {
         ui.label(egui::RichText::new("The daemon was built without UPnP.").weak());
     }
+    // IPv6, where the daemon has it (`EC_TAG_CONN_ADDRESS_FAMILIES`).
+    if let Some(v6) = &mut n.ipv6 {
+        ui.separator();
+        ui.strong("IPv6");
+        egui::Grid::new("prefs_ipv6").num_columns(2).show(ui, |ui| {
+            ui.label("Address families");
+            choice(
+                ui,
+                "prefs_families",
+                &mut v6.families,
+                &remule_ec::model::ADDRESS_FAMILIES,
+            );
+            ui.end_row();
+            // As `UpdateAddressFamiliesControls`: only with IPv6 on.
+            ui.label("Advertise my IPv6 address");
+            ui.add_enabled_ui(v6.families == 1, |ui| {
+                choice(
+                    ui,
+                    "prefs_advertise6",
+                    &mut v6.advertise,
+                    &remule_ec::model::IPV6_ADVERTISING,
+                );
+            });
+            ui.end_row();
+        });
+        ui.label(egui::RichText::new("Takes effect after the daemon restarts.").weak());
+    }
     ui.separator();
     ui.checkbox(&mut n.proxy, "Connect through a proxy");
     ui.add_enabled_ui(n.proxy, |ui| {
@@ -1270,6 +1297,18 @@ impl App {
         self.prefs_open = true;
         self.worker.load_prefs();
     }
+}
+
+/// A choice among `names`, by index.
+fn choice(ui: &mut Ui, id: &str, value: &mut u32, names: &[&str]) {
+    let shown = names.get(*value as usize).copied().unwrap_or("?");
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(shown)
+        .show_ui(ui, |ui| {
+            for (i, n) in names.iter().enumerate() {
+                ui.selectable_value(value, i as u32, *n);
+            }
+        });
 }
 
 #[cfg(test)]

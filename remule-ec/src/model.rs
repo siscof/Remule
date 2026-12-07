@@ -1344,6 +1344,51 @@ pub struct NetworkPrefs {
     pub proxy_user: String,
     /// Never read back: set only when given.
     pub proxy_password: Option<String>,
+    /// IPv6, where the daemon tells it (`EC_TAG_CONN_ADDRESS_FAMILIES`,
+    /// never sent to one that did not): the address families and when
+    /// our IPv6 address is advertised.
+    pub ipv6: Option<Ipv6Prefs>,
+}
+
+/// The IPv6 box of the Connection page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ipv6Prefs {
+    /// [`ADDRESS_FAMILIES`]' index: IPv4 only, or IPv4 and IPv6.
+    pub families: u32,
+    /// [`IPV6_ADVERTISING`]' index (`EIPv6AdvertisingMode`).
+    pub advertise: u32,
+}
+
+/// `IDC_ADDRESSFAMILIES`' choices.
+pub const ADDRESS_FAMILIES: [&str; 2] = ["IPv4 only", "IPv4 and IPv6"];
+/// `EIPv6AdvertisingMode`, as `IDC_ADVERTISEIPV6MODE` names it.
+pub const IPV6_ADVERTISING: [&str; 3] = ["When verified", "Always", "Never"];
+
+impl Ipv6Prefs {
+    /// The mode tag rules; a daemon that sends only the boolean has
+    /// Always for true, When verified for false (`LegacyAdvertiseIPv6Mode`).
+    fn from_page(conn: &Tag) -> Option<Ipv6Prefs> {
+        let families = conn.child(EC_TAG_CONN_ADDRESS_FAMILIES)?.as_int() as u32;
+        let advertise = match conn.child(EC_TAG_CONN_ADVERTISE_IPV6_MODE) {
+            Some(m) if m.as_int() < IPV6_ADVERTISING.len() as u64 => m.as_int() as u32,
+            Some(_) => 0,
+            None => u32::from(conn.child_int(EC_TAG_CONN_ADVERTISE_IPV6) != 0),
+        };
+        Some(Ipv6Prefs {
+            families,
+            advertise,
+        })
+    }
+
+    /// The three tags amulegui sends: the boolean for a daemon that
+    /// predates the mode (`IPv6AdvertisingModeAsECBool`: Always only).
+    fn tags(&self) -> [Tag; 3] {
+        [
+            Tag::int(EC_TAG_CONN_ADDRESS_FAMILIES, self.families.into()),
+            Tag::int(EC_TAG_CONN_ADVERTISE_IPV6, u64::from(self.advertise == 1)),
+            Tag::int(EC_TAG_CONN_ADVERTISE_IPV6_MODE, self.advertise.into()),
+        ]
+    }
 }
 
 impl NetworkPrefs {
@@ -1367,6 +1412,7 @@ impl NetworkPrefs {
             proxy_auth: int(EC_TAG_PROXY_AUTH) != 0,
             proxy_user: text(EC_TAG_PROXY_USER),
             proxy_password: None,
+            ipv6: conn.and_then(Ipv6Prefs::from_page),
         }
     }
 
@@ -1391,7 +1437,66 @@ impl NetworkPrefs {
         if let Some(pw) = &self.proxy_password {
             t = t.with(Tag::string(EC_TAG_PROXY_PASSWORD, pw));
         }
+        if let Some(v6) = &self.ipv6 {
+            for x in v6.tags() {
+                t = t.with(x);
+            }
+        }
         t
+    }
+}
+
+#[cfg(test)]
+mod ipv6_tests {
+    use super::*;
+
+    fn conn(tags: Vec<Tag>) -> Packet {
+        let mut c = Tag::empty(EC_TAG_PREFS_CONNECTIONS);
+        c.children = tags;
+        Packet::new(EC_OP_SET_PREFERENCES).with(c)
+    }
+
+    /// Told only by a daemon with IPv6; the mode over the boolean; the
+    /// boolean alone read as `LegacyAdvertiseIPv6Mode` reads it.
+    #[test]
+    fn ipv6_read_as_told() {
+        assert_eq!(NetworkPrefs::from_packet(&conn(vec![])).ipv6, None);
+        let n = NetworkPrefs::from_packet(&conn(vec![
+            Tag::int(EC_TAG_CONN_ADDRESS_FAMILIES, 1),
+            Tag::int(EC_TAG_CONN_ADVERTISE_IPV6, 0),
+            Tag::int(EC_TAG_CONN_ADVERTISE_IPV6_MODE, 2),
+        ]));
+        assert_eq!(
+            n.ipv6,
+            Some(Ipv6Prefs {
+                families: 1,
+                advertise: 2
+            })
+        );
+        let old = NetworkPrefs::from_packet(&conn(vec![
+            Tag::int(EC_TAG_CONN_ADDRESS_FAMILIES, 0),
+            Tag::int(EC_TAG_CONN_ADVERTISE_IPV6, 1),
+        ]));
+        assert_eq!(old.ipv6.map(|v| v.advertise), Some(1));
+    }
+
+    /// Sent back with the boolean true only for Always; not at all when
+    /// not told.
+    #[test]
+    fn ipv6_sent_as_amulegui_sends_it() {
+        let none = NetworkPrefs::default().to_tag();
+        assert!(none.child(EC_TAG_CONN_ADDRESS_FAMILIES).is_none());
+        let t = NetworkPrefs {
+            ipv6: Some(Ipv6Prefs {
+                families: 1,
+                advertise: 1,
+            }),
+            ..Default::default()
+        }
+        .to_tag();
+        assert_eq!(t.child_int(EC_TAG_CONN_ADDRESS_FAMILIES), 1);
+        assert_eq!(t.child_int(EC_TAG_CONN_ADVERTISE_IPV6), 1);
+        assert_eq!(t.child_int(EC_TAG_CONN_ADVERTISE_IPV6_MODE), 1);
     }
 }
 

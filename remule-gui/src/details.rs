@@ -160,8 +160,28 @@ pub fn shared(f: &SharedFile) -> Details {
         ("Hash", model::hash_hex(&f.hash)),
         ("AICH hash", or_unknown(&f.aich)),
         ("Verified", verify_text(f)),
-        ("ed2k link", f.ed2k_link.clone()),
     ];
+    let mut rows = rows;
+    // Its media metadata, once probed.
+    let media: Vec<String> = [
+        fmt::media_length(f.media_length),
+        if f.media_bitrate > 0 {
+            format!("{} kbps", f.media_bitrate)
+        } else {
+            String::new()
+        },
+        model::media_codec_label(&f.media_codec),
+        f.media_artist.clone(),
+        f.media_album.clone(),
+        f.media_title.clone(),
+    ]
+    .into_iter()
+    .filter(|m| !m.is_empty())
+    .collect();
+    if !media.is_empty() {
+        rows.push(("Media", media.join(" · ")));
+    }
+    rows.push(("ed2k link", f.ed2k_link.clone()));
     (format!("Shared file: {}", f.name), rows)
 }
 
@@ -307,6 +327,15 @@ mod tests {
         assert_eq!(get("Shared since"), "2026-12-07 00:00 UTC");
         assert_eq!(get("Last upload"), "never");
         assert_eq!(get("Verified"), "never");
+        assert!(!rows.iter().any(|r| r.0 == "Media"));
+        let m = SharedFile {
+            media_length: 245,
+            media_codec: "h264".into(),
+            ..Default::default()
+        };
+        let (_, rows) = shared(&m);
+        let media = &rows.iter().find(|r| r.0 == "Media").unwrap().1;
+        assert_eq!(media, "4:05 mins · H.264");
         let f = SharedFile {
             verify_date: 1_796_601_600,
             verify_corrupt_md4: "2".into(),

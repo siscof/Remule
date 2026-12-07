@@ -589,7 +589,11 @@ impl App {
             confirm_delete: None,
             confirm: None,
             shared: Vec::new(),
-            shared_table: TableState::sorted_by(0, false),
+            // The media columns hidden until asked for, as aMule has them.
+            shared_table: TableState {
+                hidden: (14..20).collect(),
+                ..TableState::sorted_by(0, false)
+            },
             servers: Vec::new(),
             servers_table: TableState::sorted_by(2, true),
             new_server_addr: String::new(),

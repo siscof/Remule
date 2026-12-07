@@ -1489,6 +1489,147 @@ impl PartFile {
     }
 }
 
+/// `kCodecMap` (`MediaCodecName.cpp`): codec ids (FFmpeg names, eMule
+/// FOURCCs and audio format defines) to the label shown.
+const CODEC_LABELS: &[(&str, &str)] = &[
+    ("H264", "H.264"),
+    ("X264", "H.264"),
+    ("AVC1", "H.264"),
+    ("HEVC", "H.265"),
+    ("HVC1", "H.265"),
+    ("HEV1", "H.265"),
+    ("X265", "H.265"),
+    ("AV1", "AV1"),
+    ("AV01", "AV1"),
+    ("VP8", "VP8"),
+    ("VP80", "VP8"),
+    ("VP9", "VP9"),
+    ("VP90", "VP9"),
+    ("MPEG4", "MPEG-4"),
+    ("XVID", "MPEG-4"),
+    ("DIVX", "MPEG-4"),
+    ("DX50", "MPEG-4"),
+    ("FMP4", "MPEG-4"),
+    ("MP4V", "MPEG-4"),
+    ("DIV3", "MS MPEG-4 v3"),
+    ("DIV4", "MS MPEG-4 v3"),
+    ("MP43", "MS MPEG-4 v3"),
+    ("MSMPEG4V3", "MS MPEG-4 v3"),
+    ("MP42", "MS MPEG-4 v2"),
+    ("MSMPEG4V2", "MS MPEG-4 v2"),
+    ("MPG4", "MS MPEG-4 v1"),
+    ("MSMPEG4V1", "MS MPEG-4 v1"),
+    ("MPEG1VIDEO", "MPEG-1"),
+    ("MPEG2VIDEO", "MPEG-2"),
+    ("H263", "H.263"),
+    ("WMV1", "WMV 7"),
+    ("WMV2", "WMV 8"),
+    ("WMV3", "WMV 9"),
+    ("WMVA", "VC-1"),
+    ("WVC1", "VC-1"),
+    ("VC1", "VC-1"),
+    ("RV10", "RealVideo 1"),
+    ("RV13", "RealVideo 1"),
+    ("RV20", "RealVideo 2"),
+    ("RV30", "RealVideo 3"),
+    ("RV40", "RealVideo 4"),
+    ("THEORA", "Theora"),
+    ("FLV1", "Sorenson Spark"),
+    ("MJPG", "Motion JPEG"),
+    ("MJPEG", "Motion JPEG"),
+    ("IV32", "Indeo 3"),
+    ("INDEO3", "Indeo 3"),
+    ("IV40", "Indeo 4"),
+    ("INDEO4", "Indeo 4"),
+    ("IV50", "Indeo 5"),
+    ("INDEO5", "Indeo 5"),
+    ("CVID", "Cinepak"),
+    ("CINEPAK", "Cinepak"),
+    ("CRAM", "MS Video 1"),
+    ("MSVIDEO1", "MS Video 1"),
+    ("VP6", "VP6"),
+    ("VP6F", "VP6"),
+    ("VP6A", "VP6"),
+    ("SVQ1", "Sorenson Video 1"),
+    ("SVQ3", "Sorenson Video 3"),
+    ("TSCC", "TechSmith Screen Capture"),
+    ("TSCC2", "TechSmith Screen Capture"),
+    ("MP1", "MP1"),
+    ("MP2", "MP2"),
+    ("MP3", "MP3"),
+    ("AAC", "AAC"),
+    ("MPEG_ADTS_AAC", "AAC"),
+    ("MPEG_RAW_AAC", "AAC"),
+    ("RAAC", "AAC"),
+    ("RACP", "AAC"),
+    ("AAC_LATM", "AAC"),
+    ("AC3", "AC-3"),
+    ("DOLBY_AC3_SPDIF", "AC-3"),
+    ("ESST_AC3", "AC-3"),
+    ("DNET", "AC-3"),
+    ("EAC3", "E-AC-3"),
+    ("DTS", "DTS"),
+    ("TRUEHD", "TrueHD"),
+    ("FLAC", "FLAC"),
+    ("ALAC", "ALAC"),
+    ("OPUS", "Opus"),
+    ("VORBIS", "Vorbis"),
+    ("VORB", "Vorbis"),
+    ("SPEEX", "Speex"),
+    ("APE", "Monkey's Audio"),
+    ("WAVPACK", "WavPack"),
+    ("MUSEPACK7", "Musepack"),
+    ("MUSEPACK8", "Musepack"),
+    ("TTA", "TTA"),
+    ("WMAV1", "WMA 1"),
+    ("WMA1", "WMA 1"),
+    ("MSAUDIO1", "WMA 1"),
+    ("WMAV2", "WMA 2"),
+    ("WMA2", "WMA 2"),
+    ("WMAUDIO2", "WMA 2"),
+    ("WMAPRO", "WMA Pro"),
+    ("WMAUDIO3", "WMA Pro"),
+    ("WMALOSSLESS", "WMA Lossless"),
+    ("WMAUDIO_LOSSLESS", "WMA Lossless"),
+    ("WMAVOICE", "WMA Voice"),
+    ("WMAVOICE9", "WMA Voice"),
+    ("WMAVOICE10", "WMA Voice"),
+    ("COOK", "Cook"),
+    ("SIPR", "Sipro"),
+    ("RA14", "RealAudio 14.4"),
+    ("RA_144", "RealAudio 14.4"),
+    ("RA28", "RealAudio 28.8"),
+    ("RA_288", "RealAudio 28.8"),
+    ("AMR_NB", "AMR-NB"),
+    ("AMR_WB", "AMR-WB"),
+    ("GSM610", "GSM 6.10"),
+    ("GSM_MS", "GSM 6.10"),
+    ("GSM", "GSM 6.10"),
+    ("PCM", "PCM"),
+    ("IEEE_FLOAT", "PCM"),
+    ("ALAW", "G.711"),
+    ("MULAW", "G.711"),
+    ("PCM_ALAW", "G.711"),
+    ("PCM_MULAW", "G.711"),
+    ("ADPCM", "ADPCM"),
+    ("DVI_ADPCM", "ADPCM"),
+];
+
+/// `MediaCodecLabel`: the label for a codec id, matched without case; the
+/// PCM and ADPCM variants by prefix; anything else as it came.
+pub fn media_codec_label(raw: &str) -> String {
+    let upper = raw.to_ascii_uppercase();
+    if let Some((_, l)) = CODEC_LABELS.iter().find(|(id, _)| *id == upper) {
+        return (*l).to_owned();
+    }
+    for (prefix, l) in [("PCM_", "PCM"), ("ADPCM_", "ADPCM")] {
+        if upper.starts_with(prefix) {
+            return l.to_owned();
+        }
+    }
+    raw.to_owned()
+}
+
 /// A shared file (`CEC_SharedFile_Tag`).
 #[derive(Clone, Debug, Default)]
 pub struct SharedFile {
@@ -1524,6 +1665,14 @@ pub struct SharedFile {
     pub verify_date: u64,
     pub verify_corrupt_md4: String,
     pub verify_corrupt_aich: String,
+    /// Its media metadata, once probed (`FT_MEDIA_*`): length in seconds,
+    /// bitrate in kbps, codec id, artist, album, title.
+    pub media_length: u64,
+    pub media_bitrate: u64,
+    pub media_codec: String,
+    pub media_artist: String,
+    pub media_album: String,
+    pub media_title: String,
     pub ed2k_link: String,
     /// Our comment and rating of it (0 to 5), told to its downloaders and
     /// published on Kad.
@@ -1616,6 +1765,12 @@ impl SharedFile {
             verify_date: t.child_int(EC_TAG_KNOWNFILE_VERIFY_DATE),
             verify_corrupt_md4: t.child_str(EC_TAG_KNOWNFILE_VERIFY_CORRUPT_MD4),
             verify_corrupt_aich: t.child_str(EC_TAG_KNOWNFILE_VERIFY_CORRUPT_AICH),
+            media_length: t.child_int(EC_TAG_KNOWNFILE_MEDIA_LENGTH),
+            media_bitrate: t.child_int(EC_TAG_KNOWNFILE_MEDIA_BITRATE),
+            media_codec: t.child_str(EC_TAG_KNOWNFILE_MEDIA_CODEC),
+            media_artist: t.child_str(EC_TAG_KNOWNFILE_MEDIA_ARTIST),
+            media_album: t.child_str(EC_TAG_KNOWNFILE_MEDIA_ALBUM),
+            media_title: t.child_str(EC_TAG_KNOWNFILE_MEDIA_TITLE),
             ed2k_link: t.child_str(EC_TAG_PARTFILE_ED2K_LINK),
             comment: t.child_str(EC_TAG_KNOWNFILE_COMMENT),
             rating: t.child_int(EC_TAG_KNOWNFILE_RATING).min(5) as u8,
@@ -2712,6 +2867,17 @@ mod tests {
         assert_eq!(f(0, 4).complete_sources_text(), "< 4");
         assert_eq!(f(3, 3).complete_sources_text(), "3");
         assert_eq!(f(2, 9).complete_sources_text(), "2 - 9");
+    }
+
+    /// Codec ids named as aMule names them.
+    #[test]
+    fn codecs_labelled() {
+        assert_eq!(media_codec_label("h264"), "H.264");
+        assert_eq!(media_codec_label("XVID"), "MPEG-4");
+        assert_eq!(media_codec_label("pcm_s16le"), "PCM");
+        assert_eq!(media_codec_label("pcm_alaw"), "G.711");
+        assert_eq!(media_codec_label("weird"), "weird");
+        assert_eq!(media_codec_label(""), "");
     }
 
     /// The verification's findings, read from known.met's notation.

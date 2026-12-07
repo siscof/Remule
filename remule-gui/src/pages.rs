@@ -1594,6 +1594,26 @@ impl App {
                 show: |ui, f| right(ui, f.complete_sources_text()),
             },
             Col {
+                title: "Folder",
+                width: Column::initial(220.0).clip(true),
+                cmp: |a, b| a.path.cmp(&b.path),
+                show: |ui, f| {
+                    ui.label(RichText::new(&f.path).weak());
+                },
+            },
+            Col {
+                title: "Rating",
+                width: Column::initial(70.0),
+                cmp: |a, b| a.rating.cmp(&b.rating),
+                show: |ui, f| {
+                    let stars = "★".repeat(usize::from(f.rating));
+                    let r = ui.label(stars);
+                    if !f.comment.is_empty() {
+                        r.on_hover_text(&f.comment);
+                    }
+                },
+            },
+            Col {
                 title: "Speed",
                 width: Column::initial(80.0),
                 cmp: |a, b| a.upload_speed.cmp(&b.upload_speed),
@@ -1627,14 +1647,6 @@ impl App {
                 },
             },
             Col {
-                title: "Folder",
-                width: Column::initial(220.0).clip(true),
-                cmp: |a, b| a.path.cmp(&b.path),
-                show: |ui, f| {
-                    ui.label(RichText::new(&f.path).weak());
-                },
-            },
-            Col {
                 title: "Verified",
                 width: Column::initial(150.0),
                 cmp: |a, b| {
@@ -1651,15 +1663,53 @@ impl App {
                 },
             },
             Col {
-                title: "Rating",
-                width: Column::initial(70.0),
-                cmp: |a, b| a.rating.cmp(&b.rating),
+                title: "Length",
+                width: Column::initial(80.0),
+                cmp: |a, b| a.media_length.cmp(&b.media_length),
                 show: |ui, f| {
-                    let stars = "★".repeat(usize::from(f.rating));
-                    let r = ui.label(stars);
-                    if !f.comment.is_empty() {
-                        r.on_hover_text(&f.comment);
+                    ui.label(fmt::media_length(f.media_length));
+                },
+            },
+            Col {
+                title: "Bitrate",
+                width: Column::initial(80.0),
+                cmp: |a, b| a.media_bitrate.cmp(&b.media_bitrate),
+                show: |ui, f| {
+                    if f.media_bitrate > 0 {
+                        ui.label(format!("{} kbps", f.media_bitrate));
                     }
+                },
+            },
+            Col {
+                title: "Codec",
+                width: Column::initial(80.0),
+                cmp: |a, b| a.media_codec.cmp(&b.media_codec),
+                show: |ui, f| {
+                    ui.label(model::media_codec_label(&f.media_codec));
+                },
+            },
+            Col {
+                title: "Artist",
+                width: Column::initial(120.0).clip(true),
+                cmp: |a, b| by_name(&a.media_artist, &b.media_artist),
+                show: |ui, f| {
+                    ui.label(&f.media_artist);
+                },
+            },
+            Col {
+                title: "Album",
+                width: Column::initial(120.0).clip(true),
+                cmp: |a, b| by_name(&a.media_album, &b.media_album),
+                show: |ui, f| {
+                    ui.label(&f.media_album);
+                },
+            },
+            Col {
+                title: "Title",
+                width: Column::initial(140.0).clip(true),
+                cmp: |a, b| by_name(&a.media_title, &b.media_title),
+                show: |ui, f| {
+                    ui.label(&f.media_title);
                 },
             },
         ];

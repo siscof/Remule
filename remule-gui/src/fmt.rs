@@ -42,6 +42,22 @@ pub fn eta(remaining: u64, speed: u64) -> String {
     }
 }
 
+/// `CastSecondsToHM`, as the media Length column shows it; "" for none.
+pub fn media_length(secs: u64) -> String {
+    match secs {
+        0 => String::new(),
+        1..60 => format!("{secs:02} secs"),
+        60..3600 => format!("{}:{:02} mins", secs / 60, secs % 60),
+        3600..86_400 => format!("{}:{:02} hours", secs / 3600, secs % 3600 / 60),
+        _ => format!(
+            "{} days {:02}:{:02} hours",
+            secs / 86_400,
+            secs % 86_400 / 3600,
+            secs % 3600 / 60
+        ),
+    }
+}
+
 /// A time (Unix seconds) as a UTC date and time, "" for 0 (never).
 pub fn date(secs: u64) -> String {
     if secs == 0 {
@@ -90,6 +106,10 @@ mod tests {
         assert_eq!(parse_mb(""), Some(0));
         assert_eq!(parse_mb("x"), None);
         assert_eq!(date(0), "");
+        assert_eq!(media_length(0), "");
+        assert_eq!(media_length(7), "07 secs");
+        assert_eq!(media_length(245), "4:05 mins");
+        assert_eq!(media_length(5400), "1:30 hours");
         assert_eq!(date(951_782_400 + 3_660), "2000-02-29 01:01");
         assert_eq!(date(1_796_601_600), "2026-12-07 00:00");
     }

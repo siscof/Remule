@@ -583,6 +583,12 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     })?;
     let sf = shared(&mut c)?.unwrap();
     check(sf.size == 4096, format!("shared size {}", sf.size))?;
+    // Its folder, as Open finds the file on this machine.
+    let on_disk = std::path::Path::new(&sf.path).join(&sf.name);
+    check(
+        on_disk.exists(),
+        format!("{} not on disk", on_disk.display()),
+    )?;
     c.set_shared_priority(&[sf.hash], 3).map_err(e)?;
     until(&mut c, 10, "the shared file's priority", &|c| {
         Ok(shared(c)?.is_some_and(|f| f.priority == 3))

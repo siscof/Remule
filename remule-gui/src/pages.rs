@@ -1992,6 +1992,8 @@ impl App {
         let mut media: Option<Vec<model::Hash>> = None;
         let mut delete: Option<Vec<model::SharedFile>> = None;
         let mut details = None;
+        let mut open_local: Option<std::path::PathBuf> = None;
+        let here = crate::local::daemon_is_here(&self.settings.host);
         let can_delete = self.can_delete_complete();
         let shared_shown: Vec<SharedFile> = self
             .shared
@@ -2014,6 +2016,24 @@ impl App {
                     if ui.button("Details…").clicked() {
                         details = Some(crate::details::shared(f));
                         ui.close_menu();
+                    }
+                    // The file, or its folder, opened by the desktop: with
+                    // a daemon on this machine, and the file there.
+                    let file = here
+                        .then(|| std::path::Path::new(&f.path).join(&f.name))
+                        .filter(|p| !f.path.is_empty() && p.exists());
+                    for (label, target) in [
+                        ("Open", file.clone()),
+                        ("Open folder", file.as_ref().map(|_| std::path::PathBuf::from(&f.path))),
+                    ] {
+                        if ui
+                            .add_enabled(target.is_some(), egui::Button::new(label))
+                            .on_disabled_hover_text("Only with a daemon on this machine")
+                            .clicked()
+                        {
+                            open_local = target;
+                            ui.close_menu();
+                        }
                     }
                     if ui.button("Comment and rate…").clicked() {
                         comment = Some((f.hash, f.name.clone(), f.comment.clone(), f.rating));
@@ -2125,6 +2145,11 @@ impl App {
         }
         if comment.is_some() {
             self.comment_edit = comment;
+        }
+        if let Some(p) = open_local {
+            if let Err(e) = crate::local::open(&p) {
+                self.notify(false, e);
+            }
         }
         if let Some((hash, name)) = rename {
             self.rename_edit = Some((hash, name.clone(), name));

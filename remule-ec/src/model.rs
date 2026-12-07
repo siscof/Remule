@@ -2724,6 +2724,12 @@ impl SearchKind {
         SearchKind::All,
     ];
 
+    /// The kind a search's `EC_TAG_SEARCH_LIFECYCLE_KIND` names; None for
+    /// a browse or a kind not known.
+    pub fn from_code(code: u8) -> Option<SearchKind> {
+        SearchKind::ALL.into_iter().find(|k| k.code() == code)
+    }
+
     fn code(self) -> u8 {
         match self {
             SearchKind::Local => EC_SEARCH_LOCAL,
@@ -4323,6 +4329,15 @@ mod remote_password_tests {
 #[cfg(test)]
 mod search_progress_tests {
     use super::*;
+
+    /// A search tab's kind read back as the form's.
+    #[test]
+    fn a_kind_is_found_by_its_code() {
+        for k in SearchKind::ALL {
+            assert_eq!(SearchKind::from_code(k.code()), Some(k));
+        }
+        assert_eq!(SearchKind::from_code(200), None);
+    }
 
     /// A browsed result names its peer: by address for a HighID.
     #[test]

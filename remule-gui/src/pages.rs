@@ -538,6 +538,7 @@ impl App {
         // Those to close: one, all, or all but one (`CMuleNotebook`'s
         // Close tab, Close all tabs, Close other tabs).
         let mut close: Option<Vec<u32>> = None;
+        let mut load: Option<(String, model::SearchKind)> = None;
         let ids: Vec<u32> = self.search_tabs.iter().map(|t| t.id).collect();
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -565,6 +566,21 @@ impl App {
                     pick = Some(t.id);
                 }
                 r.context_menu(|ui| {
+                    // `CSearchDlg`'s "Load into search form": its words and
+                    // kind, for a search (not a browse, nor a related one).
+                    let kind = model::SearchKind::from_code(t.kind);
+                    let loadable = !t.is_browse() && !t.name.starts_with(RELATED_PREFIX);
+                    if ui
+                        .add_enabled(
+                            loadable && kind.is_some(),
+                            egui::Button::new("Load into search form"),
+                        )
+                        .clicked()
+                    {
+                        load = kind.map(|k| (t.name.clone(), k));
+                        ui.close_menu();
+                    }
+                    ui.separator();
                     let others: Vec<u32> = ids.iter().copied().filter(|&i| i != t.id).collect();
                     if ui.button("Close tab").clicked() {
                         close = Some(vec![t.id]);
@@ -590,6 +606,10 @@ impl App {
         if let Some(id) = pick {
             self.search_tab = id;
             self.worker.set_search_tab(id);
+        }
+        if let Some((text, kind)) = load {
+            self.search.text = text;
+            self.search.kind = kind;
         }
         if let Some(ids) = close {
             if ids.contains(&self.search_tab) {
@@ -3856,6 +3876,10 @@ pub fn shared_totals(files: &[&SharedFile]) -> (String, String) {
     );
     (line, more)
 }
+
+/// `RELATED_SEARCH_PREFIX`: a search for files related to others, by
+/// their hashes (`related::HASH::HASH`).
+pub const RELATED_PREFIX: &str = "related::";
 
 /// What is asked before it is done: a window titled `title` asks
 /// `question` over the `names` concerned; `button` does `job`.

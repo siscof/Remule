@@ -1447,6 +1447,26 @@ async fn remule_gui_s_preferences_against_a_running_daemon() {
         m2.captcha = Some(false);
         c.set_message_prefs(&m2).unwrap();
         assert_eq!(c.message_prefs().unwrap(), m2);
+        // The Core tweaks page: aMule's defaults in the wire's units, then
+        // changed and read back; one out of bounds is brought within them.
+        let t = c.tweak_prefs().unwrap();
+        assert_eq!(t.max_conn_per_five, 50);
+        assert_eq!(t.file_buffer, 16 * 15000);
+        assert_eq!(t.upload_queue, 50 * 100);
+        assert_eq!(t.source_reask_ms, 15 * 60000);
+        assert_eq!(t.kad_reask_ms, 30 * 60000);
+        assert_eq!(t.write_buffer_limit_mib, Some(128));
+        let mut t2 = t.clone();
+        t2.max_conn_per_five = 20;
+        t2.upload_queue = 80 * 100;
+        t2.source_reask_ms = 20 * 60000;
+        t2.write_buffer_limit_mib = Some(64);
+        c.set_tweak_prefs(&t2).unwrap();
+        assert_eq!(c.tweak_prefs().unwrap(), t2);
+        let mut t3 = t2.clone();
+        t3.source_reask_ms = 60000;
+        c.set_tweak_prefs(&t3).unwrap();
+        assert_eq!(c.tweak_prefs().unwrap().source_reask_ms, 15 * 60000);
         // The network settings: no binding, no proxy, at first; the proxy
         // set (its password sent, never read back) and UPnP's port.
         let net = c.network_prefs().unwrap();

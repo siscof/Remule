@@ -7,6 +7,9 @@
 //! tray host runs (no session bus, as under Xvfb) it is simply not there.
 //! Elsewhere there is none yet.
 
+// Elsewhere the stub is never built and the status never read.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
 use eframe::egui;
 
 /// What the tray shows: its tooltip's title and lines.
@@ -64,7 +67,6 @@ pub fn status(stats: Option<&remule_ec::model::Stats>, host: &str) -> TrayStatus
 
 /// A 32×32 icon: a ring in remule's blue with a down arrow, ARGB32 in
 /// network byte order as the StatusNotifierItem wants it.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn icon_argb() -> (i32, i32, Vec<u8>) {
     const N: i32 = 32;
     let mut data = Vec::with_capacity((N * N * 4) as usize);

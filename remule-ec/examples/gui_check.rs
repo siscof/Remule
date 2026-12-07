@@ -419,15 +419,20 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     let mut u = Updates::default();
     update_like_queue(&mut c, &mut u)?;
     println!("ok: the downloads read from the incremental update as listed");
-    // Its bar: nothing downloaded, so one gap over the whole file.
-    let bars = c
-        .update(&mut u)
+    // Its bar: nothing downloaded, so one gap over the whole file. Read
+    // on a connection of its own, as the GUI reads bars: only updates on
+    // it. (amuled's download queue at full detail starts the bars it
+    // encodes for a connection over, so this one's would be no change.)
+    let mut fresh = Client::connect(&opts).map_err(e)?;
+    let bars = fresh
+        .update(&mut Updates::default())
         .map_err(e)?
         .downloads
         .into_iter()
         .find(|d| d.ecid == f.ecid)
         .and_then(|d| d.bars)
         .ok_or("no bars for the link's download")?;
+    drop(fresh);
     check(
         bars.gaps == [(0, 4_999_999)],
         format!("its gaps: {:?}", bars.gaps),

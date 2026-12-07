@@ -593,7 +593,17 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     until(&mut c, 10, "the shared file's priority", &|c| {
         Ok(shared(c)?.is_some_and(|f| f.priority == 3))
     })?;
-    println!("ok: a new file shared after a reload, its priority set");
+    // aMule's other upload priorities: Release, then Very low, then back.
+    for p in [6u8, 4, 3] {
+        c.set_shared_priority(&[sf.hash], p).map_err(e)?;
+        until(
+            &mut c,
+            10,
+            &format!("the shared file's priority {p}"),
+            &|c| Ok(shared(c)?.is_some_and(|f| f.priority == u64::from(p))),
+        )?;
+    }
+    println!("ok: a new file shared after a reload, its priority set, Release and Very low too");
     update_like_shared(&mut c, &mut u)?;
     println!("ok: the shared files read from the incremental update as listed");
     // Each with its availability, a count per part, as its parts bar

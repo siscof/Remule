@@ -841,6 +841,11 @@ pub const PR_LOW: u8 = 0;
 pub const PR_NORMAL: u8 = 1;
 pub const PR_HIGH: u8 = 2;
 pub const PR_AUTO: u8 = 5;
+/// The shared files' other upload priorities (`PR_VERYHIGH`,
+/// `PR_VERY_LOW`, `PR_POWERSHARE`: "Release").
+pub const PR_VERY_HIGH: u8 = 3;
+pub const PR_VERY_LOW: u8 = 4;
+pub const PR_RELEASE: u8 = 6;
 
 /// A download (`CEC_PartFile_Tag`).
 #[derive(Clone, Debug, Default)]

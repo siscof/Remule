@@ -2139,14 +2139,23 @@ impl App {
                         );
                         ui.close_menu();
                     }
+                    // `CSharedFilesCtrl`'s priorities, the one set checked.
                     ui.menu_button("Priority", |ui| {
                         for (label, p) in [
+                            ("Very low", model::PR_VERY_LOW),
                             ("Low", model::PR_LOW),
                             ("Normal", model::PR_NORMAL),
                             ("High", model::PR_HIGH),
+                            ("Very high", model::PR_VERY_HIGH),
+                            ("Release", model::PR_RELEASE),
                             ("Auto", model::PR_AUTO),
                         ] {
-                            if ui.button(label).clicked() {
+                            let now = if f.priority >= 10 {
+                                model::PR_AUTO
+                            } else {
+                                f.priority as u8
+                            };
+                            if ui.radio(now == p, label).clicked() {
                                 prio = Some((
                                     p,
                                     shared

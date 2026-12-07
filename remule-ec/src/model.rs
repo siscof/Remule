@@ -2702,6 +2702,19 @@ fn check(reply: Packet) -> Result<Packet, Error> {
     }
 }
 
+/// A server list update's reply: started, already running (the refusal
+/// marked `EC_TAG_SERVER_UPDATE_BUSY`), or refused.
+fn server_update_outcome(reply: Packet) -> Result<bool, Error> {
+    if reply.opcode == EC_OP_FAILED
+        && reply
+            .tag(EC_TAG_SERVER_UPDATE_BUSY)
+            .is_some_and(|t| t.as_int() != 0)
+    {
+        return Ok(false);
+    }
+    check(reply).map(|_| true)
+}
+
 /// Address a download by hash, guarded by its ECID so a stale selection
 /// cannot hit a replacement file (see Get_EC_Response_PartFile_Cmd).
 fn partfile_target(hash: Hash, ecid: u32) -> Tag {
@@ -3375,12 +3388,15 @@ impl Client {
 
     /// `server.met` fetched and merged (`EC_OP_SERVER_UPDATE_FROM_URL`):
     /// from `url`, or from the configured sources when it is empty.
-    pub fn server_list_update(&mut self, url: &str) -> Result<(), Error> {
+    /// `Ok(false)` when one is already being fetched
+    /// (`EC_TAG_SERVER_UPDATE_BUSY` on the refusal): not this request's
+    /// fault, and nothing to fix but waiting.
+    pub fn server_list_update(&mut self, url: &str) -> Result<bool, Error> {
         let mut p = Packet::new(EC_OP_SERVER_UPDATE_FROM_URL);
         if !url.is_empty() {
             p = p.with(Tag::string(EC_TAG_SERVERS_UPDATE_URL, url));
         }
-        check(self.request(&p)?).map(drop)
+        server_update_outcome(self.request(&p)?)
     }
 
     /// `nodes.dat` fetched from `url` (remembered) and Kad started from it.
@@ -4033,6 +4049,21 @@ mod remote_password_tests {
 #[cfg(test)]
 mod search_progress_tests {
     use super::*;
+
+    /// Started; already running; refused for another reason.
+    #[test]
+    fn a_server_list_update_already_running_is_told_apart() {
+        assert!(server_update_outcome(Packet::new(EC_OP_NOOP)).unwrap());
+        let busy = Packet::new(EC_OP_FAILED)
+            .with(Tag::string(
+                EC_TAG_STRING,
+                "A server list download is already in progress.",
+            ))
+            .with(Tag::int(EC_TAG_SERVER_UPDATE_BUSY, 1));
+        assert!(!server_update_outcome(busy).unwrap());
+        let bad = Packet::new(EC_OP_FAILED).with(Tag::string(EC_TAG_STRING, "Invalid URL"));
+        assert!(matches!(server_update_outcome(bad), Err(Error::Failed(m)) if m == "Invalid URL"));
+    }
 
     /// A search's progress: its networks; an expired one, over; a
     /// browse's state.

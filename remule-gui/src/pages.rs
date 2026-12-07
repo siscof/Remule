@@ -2236,8 +2236,16 @@ impl App {
             if ui.button("Update").clicked() {
                 let url = self.server_met_url.trim().to_owned();
                 self.worker.job(move |c| {
-                    c.server_list_update(&url)
-                        .map(|()| "Updating the server list…".to_owned())
+                    c.server_list_update(&url).map(|started| {
+                        if started {
+                            "Updating the server list…".to_owned()
+                        } else {
+                            // `EC_TAG_SERVER_UPDATE_BUSY`: one is on its
+                            // way; this one is not needed.
+                            "The server list is already being updated; it will show once fetched"
+                                .to_owned()
+                        }
+                    })
                 });
             }
             ui.separator();

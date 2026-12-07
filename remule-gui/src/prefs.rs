@@ -125,6 +125,10 @@ pub fn file_fields(ui: &mut Ui, f: &mut FilePrefs) {
         egui::Checkbox::new(&mut f.media_metadata, "Read shared files' media metadata"),
     )
     .on_disabled_hover_text("The daemon has no media prober (ffprobe)");
+    // Only where the daemon can map files (`EC_TAG_FILES_MMAP_SUPPORTED`).
+    if let Some(on) = &mut f.mmap {
+        ui.checkbox(on, "Access files through memory mapping (mmap)");
+    }
     ui.checkbox(
         &mut f.check_free_space,
         "Stop downloading when the temp folder runs low",

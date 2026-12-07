@@ -1065,6 +1065,10 @@ pub struct FilePrefs {
     /// None from a daemon that does not say).
     pub media_metadata: bool,
     pub media_metadata_available: Option<bool>,
+    /// Memory-mapped file access: None where the daemon cannot
+    /// (`EC_TAG_FILES_MMAP_SUPPORTED` absent), else whether it is on
+    /// (`EC_TAG_FILES_MMAP_ENABLED`).
+    pub mmap: Option<bool>,
 }
 
 impl FilePrefs {
@@ -1093,13 +1097,21 @@ impl FilePrefs {
             media_metadata_available: page
                 .and_then(|c| c.child(EC_TAG_FILES_MEDIA_METADATA_AVAILABLE))
                 .map(|t| t.as_int() != 0),
+            mmap: flag(EC_TAG_FILES_MMAP_SUPPORTED).then(|| flag(EC_TAG_FILES_MMAP_ENABLED)),
         }
     }
 
     fn to_tag(&self) -> Tag {
         let flag = |t: u16, on: bool| Tag::int(t, on.into());
-        Tag::empty(EC_TAG_PREFS_FILES)
-            .with(flag(EC_TAG_FILES_ICH_ENABLED, self.ich))
+        let mut t = Tag::empty(EC_TAG_PREFS_FILES);
+        // Only to a daemon that said it can: by value, as every flag here
+        // (sent at full detail, a flag left out is left as it is).
+        if let Some(on) = self.mmap {
+            t = t
+                .with(Tag::empty(EC_TAG_FILES_MMAP_SUPPORTED))
+                .with(flag(EC_TAG_FILES_MMAP_ENABLED, on));
+        }
+        t.with(flag(EC_TAG_FILES_ICH_ENABLED, self.ich))
             .with(flag(EC_TAG_FILES_AICH_TRUST, self.aich_trust))
             .with(flag(EC_TAG_FILES_NEW_PAUSED, self.new_paused))
             .with(flag(
@@ -3808,6 +3820,21 @@ mod tests {
         let f = FilePrefs::from_packet(&p);
         assert!(f.create_normal && !f.media_metadata);
         assert_eq!(f.media_metadata_available, Some(false));
+        // No mmap told: none sent back.
+        assert_eq!(f.mmap, None);
+        assert!(f.to_tag().child(EC_TAG_FILES_MMAP_ENABLED).is_none());
+        let m = FilePrefs::from_packet(&Packet::new(EC_OP_SET_PREFERENCES).with(page(
+            EC_TAG_PREFS_FILES,
+            vec![Tag::empty(EC_TAG_FILES_MMAP_SUPPORTED)],
+        )));
+        assert_eq!(m.mmap, Some(false));
+        let back = FilePrefs {
+            mmap: Some(true),
+            ..m
+        }
+        .to_tag();
+        assert!(back.child(EC_TAG_FILES_MMAP_SUPPORTED).is_some());
+        assert_eq!(back.child_int(EC_TAG_FILES_MMAP_ENABLED), 1);
         let d = DirPrefs::from_packet(&Packet::new(EC_OP_SET_PREFERENCES).with(page(
             EC_TAG_PREFS_DIRECTORIES,
             vec![Tag::int(EC_TAG_DIRECTORIES_ALLOWED_ROOTS, 1)

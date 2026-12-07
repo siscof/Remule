@@ -3939,7 +3939,11 @@ impl App {
             .inner;
         match action {
             Some(crate::chat::ChatAction::Send(to, text)) => self.worker.chat_send(to, text),
-            Some(crate::chat::ChatAction::Close(to)) => self.worker.chat_close(to),
+            Some(crate::chat::ChatAction::Close(tos)) => {
+                for to in tos {
+                    self.worker.chat_close(to);
+                }
+            }
             Some(crate::chat::ChatAction::Browse { client, friend }) => {
                 self.worker.job(move |c| {
                     match (client, friend) {

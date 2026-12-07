@@ -501,6 +501,36 @@ pub struct Graphs {
     /// (`EC_TAG_STATSGRAPH_DEPTH`), when the daemon says.
     pub depth: Option<u16>,
     pub points: Vec<GraphPoint>,
+    /// The session's totals as of the newest point, when the daemon tells
+    /// them (`EC_TAG_STATSGRAPH_SESSION_*`).
+    pub session: Option<SessionTotals>,
+}
+
+/// What the session has done as of the newest graph point, for the
+/// averages aMule plots (`kBytesReceived / sTimestamp`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SessionTotals {
+    /// kB received and sent.
+    pub kb_received: u64,
+    pub kb_sent: u64,
+    /// The Kad node count summed over each second.
+    pub kad_node_seconds: u64,
+    /// Seconds the session has run.
+    pub seconds: f64,
+}
+
+impl SessionTotals {
+    /// The averages over the session: kB/s down and up, Kad nodes; None
+    /// before a second has passed.
+    pub fn averages(&self) -> Option<(f64, f64, f64)> {
+        (self.seconds >= 1.0).then(|| {
+            (
+                self.kb_received as f64 / self.seconds,
+                self.kb_sent as f64 / self.seconds,
+                self.kad_node_seconds as f64 / self.seconds,
+            )
+        })
+    }
 }
 
 impl Graphs {
@@ -541,6 +571,14 @@ impl Graphs {
                 .tag(EC_TAG_STATSGRAPH_DEPTH)
                 .map(|t| (t.as_int() as u16).max(1)),
             points,
+            session: p
+                .tag(EC_TAG_STATSGRAPH_SESSION_TIMESPAN)
+                .map(|ts| SessionTotals {
+                    kb_received: p.tag(EC_TAG_STATSGRAPH_SESSION_DL).map_or(0, Tag::as_int),
+                    kb_sent: p.tag(EC_TAG_STATSGRAPH_SESSION_UL).map_or(0, Tag::as_int),
+                    kad_node_seconds: p.tag(EC_TAG_STATSGRAPH_SESSION_KAD).map_or(0, Tag::as_int),
+                    seconds: ts.as_double(),
+                }),
         })
     }
 }
@@ -4077,6 +4115,25 @@ mod remote_password_tests {
 #[cfg(test)]
 mod search_progress_tests {
     use super::*;
+
+    /// The session's totals with the graph points, and its averages.
+    #[test]
+    fn session_totals_give_the_averages() {
+        let p = Packet::new(EC_OP_STATSGRAPHS)
+            .with(Tag::custom(EC_TAG_STATSGRAPH_DATA, vec![0; 16]))
+            .with(Tag::double(EC_TAG_STATSGRAPH_LAST, 100.0))
+            .with(Tag::int(EC_TAG_STATSGRAPH_SESSION_DL, 2000))
+            .with(Tag::int(EC_TAG_STATSGRAPH_SESSION_UL, 500))
+            .with(Tag::int(EC_TAG_STATSGRAPH_SESSION_KAD, 3000))
+            .with(Tag::double(EC_TAG_STATSGRAPH_SESSION_TIMESPAN, 100.0));
+        let g = Graphs::from_packet(&p, 1).unwrap();
+        assert_eq!(g.session.unwrap().averages(), Some((20.0, 5.0, 30.0)));
+        let p = Packet::new(EC_OP_STATSGRAPHS)
+            .with(Tag::custom(EC_TAG_STATSGRAPH_DATA, vec![0; 16]))
+            .with(Tag::double(EC_TAG_STATSGRAPH_LAST, 100.0));
+        assert_eq!(Graphs::from_packet(&p, 1).unwrap().session, None);
+        assert_eq!(SessionTotals::default().averages(), None);
+    }
 
     /// The time left from the smoothed rate when told, the shown one
     /// otherwise; none when stalled.

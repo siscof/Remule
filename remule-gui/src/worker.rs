@@ -45,7 +45,10 @@ impl Page {
 
 pub enum Update {
     /// Graph points newer than those sent before, oldest first.
-    Graphs(Vec<remule_ec::model::GraphPoint>),
+    Graphs(
+        Vec<remule_ec::model::GraphPoint>,
+        Option<remule_ec::model::SessionTotals>,
+    ),
     Connected(ServerInfo),
     /// The login failed: why, and whether the daemon refused the password
     /// (then trying again cannot help).
@@ -528,7 +531,7 @@ impl Loop {
                 if let Some(d) = g.depth {
                     self.graph_width = d.min(GRAPH_WIDTH);
                 }
-                let _ = self.out.send(Update::Graphs(g.points));
+                let _ = self.out.send(Update::Graphs(g.points, g.session));
             }
         }
         // The incremental update, as amulegui polls it: the downloads and

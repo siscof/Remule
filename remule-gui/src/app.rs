@@ -352,6 +352,22 @@ impl GraphKind {
         }
     }
 
+    /// The session's averages it draws as flat lines, as aMule plots the
+    /// session average: name and value, from the daemon's totals.
+    pub fn averages(self, s: &remule_ec::model::SessionTotals) -> Vec<(&'static str, f64)> {
+        let Some((down, up, kad)) = s.averages() else {
+            return Vec::new();
+        };
+        match self {
+            GraphKind::Rates => vec![
+                ("Download (session average)", down),
+                ("Upload (session average)", up),
+            ],
+            GraphKind::Connections => Vec::new(),
+            GraphKind::KadNodes => vec![("Kad nodes (session average)", kad)],
+        }
+    }
+
     pub fn unit(self) -> &'static str {
         match self {
             GraphKind::Rates => "kB/s",
@@ -403,6 +419,8 @@ pub struct App {
 
     pub stats: Option<Stats>,
     pub history: VecDeque<GraphPoint>,
+    /// The session's totals as the graphs last told them.
+    pub graph_session: Option<remule_ec::model::SessionTotals>,
     /// How much of it the graph shows, seconds.
     pub graph_span: u64,
     pub graph_kind: GraphKind,
@@ -582,6 +600,7 @@ impl App {
             password: String::new(),
             stats: None,
             history: VecDeque::with_capacity(HISTORY_LEN),
+            graph_session: None,
             graph_span: 600,
             graph_kind: GraphKind::default(),
             log: VecDeque::new(),
@@ -785,6 +804,7 @@ impl App {
                     self.chat_enabled = info.echoed(remule_ec::codes::EC_TAG_CAN_CHAT_SESSIONS);
                     // Another daemon, or the same one restarted: its own clock.
                     self.history.clear();
+                    self.graph_session = None;
                     self.reconnect = None;
                     if !self.pending_links.is_empty() {
                         let links = std::mem::take(&mut self.pending_links);
@@ -846,7 +866,12 @@ impl App {
                         self.kad_distribution = Some(d);
                     }
                 }
-                Update::Graphs(points) => add_points(&mut self.history, points),
+                Update::Graphs(points, session) => {
+                    add_points(&mut self.history, points);
+                    if session.is_some() {
+                        self.graph_session = session;
+                    }
+                }
                 Update::Stats(s) => {
                     for l in &s.new_log_lines {
                         self.log.extend(l.lines().map(str::to_owned));

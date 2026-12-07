@@ -12,7 +12,7 @@
 
 use eframe::egui::{self, Color32, RichText, Ui};
 use egui_extras::Column;
-use egui_plot::{Bar, BarChart, Legend, Line, Plot, PlotPoints, VLine};
+use egui_plot::{Bar, BarChart, HLine, Legend, Line, LineStyle, Plot, PlotPoints, VLine};
 use remule_ec::model::{
     self, PartFile, PartFileCmd, SearchKind, SearchParams, SearchResult, Server, SharedFile,
     FILE_TYPES,
@@ -3274,6 +3274,10 @@ impl App {
         });
         let shown = crate::app::in_span(&self.history, self.graph_span);
         let kind = self.graph_kind;
+        let averages = self
+            .graph_session
+            .map(|t| kind.averages(&t))
+            .unwrap_or_default();
         const COLORS: [Color32; 3] = [
             Color32::from_rgb(70, 140, 220),
             Color32::from_rgb(220, 120, 50),
@@ -3306,7 +3310,30 @@ impl App {
                             .width(2.0_f32),
                     );
                 }
+                // The session's averages (`EC_TAG_STATSGRAPH_SESSION_*`),
+                // dashed in their line's colour.
+                for (i, (name, v)) in averages.iter().enumerate() {
+                    p.hline(
+                        HLine::new(*v)
+                            .name(*name)
+                            .color(COLORS[i % COLORS.len()].gamma_multiply(0.7))
+                            .style(LineStyle::dashed_loose()),
+                    );
+                }
             });
+        if let Some(t) = self.graph_session.filter(|t| t.averages().is_some()) {
+            let (down, up, kad) = t.averages().unwrap_or_default();
+            ui.label(
+                RichText::new(format!(
+                    "Session average over {}: download {}, upload {}, {:.0} Kad nodes",
+                    fmt::duration(t.seconds as u64),
+                    fmt::speed((down * 1024.0) as u64),
+                    fmt::speed((up * 1024.0) as u64),
+                    kad
+                ))
+                .weak(),
+            );
+        }
         ui.add_space(8.0);
 
         let row = |ui: &mut Ui, k: &str, v: String| {

@@ -186,6 +186,12 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         !g.points.is_empty() && g.points.last().unwrap().timestamp == g.last,
         format!("{} points to {}", g.points.len(), g.last),
     )?;
+    // The session's totals come with them, over the session so far.
+    let t = g.session.ok_or("no session totals with the graphs")?;
+    check(
+        t.seconds > 0.0,
+        format!("a session of {}s at {}s", t.seconds, g.last),
+    )?;
     // The lower bound is inclusive in both daemons: the newest point may
     // come again (the GUI keeps only points newer than its own).
     let newer = c.stats_graphs(g.last, 1, 1800).map_err(e)?;
@@ -194,9 +200,10 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         format!("{:?} after {}", newer.map(|n| n.last), g.last),
     )?;
     println!(
-        "ok: {} graph points, the newest at {}s",
+        "ok: {} graph points, the newest at {}s, the session's totals over {}s",
         g.points.len(),
-        g.last
+        g.last,
+        t.seconds
     );
 
     // The known clients: offered at login, and answered.

@@ -3359,6 +3359,15 @@ impl App {
                         ui.selectable_value(&mut self.graph_span, secs, label);
                     }
                 });
+            if self.graph_kind.has_running_average() {
+                ui.separator();
+                ui.label("running average over");
+                ui.add(
+                    egui::DragValue::new(&mut self.settings.average_minutes)
+                        .range(1..=100)
+                        .suffix(" min"),
+                );
+            }
         });
         let shown = crate::app::in_span(&self.history, self.graph_span);
         let kind = self.graph_kind;
@@ -3397,6 +3406,24 @@ impl App {
                             .color(COLORS[i % COLORS.len()])
                             .width(2.0_f32),
                     );
+                }
+                // The running averages, thinner, in their line's colour.
+                if kind.has_running_average() {
+                    let from = shown.first().map_or(0.0, |g| g.timestamp);
+                    let window = f64::from(self.settings.average_minutes.max(1)) * 60.0;
+                    for (i, (name, value)) in kind.lines().iter().enumerate() {
+                        let avg: PlotPoints =
+                            crate::app::running_average(&self.history, *value, window)
+                                .into_iter()
+                                .filter(|p| p[0] >= from)
+                                .collect();
+                        p.line(
+                            Line::new(avg)
+                                .name(format!("{name} (running average)"))
+                                .color(COLORS[i % COLORS.len()].gamma_multiply(0.6))
+                                .width(1.0_f32),
+                        );
+                    }
                 }
                 // The session's averages (`EC_TAG_STATSGRAPH_SESSION_*`),
                 // dashed in their line's colour.

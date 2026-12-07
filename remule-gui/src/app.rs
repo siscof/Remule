@@ -50,6 +50,9 @@ pub struct Settings {
     /// When a download completes or a message comes while the window is
     /// not in front: ask for the user's attention (the taskbar flashes).
     pub attention: bool,
+    /// The running average's window on the graphs, minutes (aMule's
+    /// `StatsAverageMinutes`, 5 by default).
+    pub average_minutes: u8,
     /// How many client versions each list of the statistics tree shows
     /// (aMule's `MaxClientVersions`; 0: all).
     pub client_versions: u8,
@@ -118,6 +121,7 @@ impl Default for Settings {
             rates_in_title: 0,
             tray: true,
             attention: true,
+            average_minutes: 5,
             client_versions: 0,
             sorting: Default::default(),
             hidden_columns: Default::default(),
@@ -376,6 +380,12 @@ impl GraphKind {
         }
     }
 
+    /// Whether aMule draws a running average of its lines (the rates and
+    /// Kad, not the connections).
+    pub fn has_running_average(self) -> bool {
+        self != GraphKind::Connections
+    }
+
     pub fn unit(self) -> &'static str {
         match self {
             GraphKind::Rates => "kB/s",
@@ -383,6 +393,27 @@ impl GraphKind {
             GraphKind::KadNodes => "nodes",
         }
     }
+}
+
+/// A line's running average (aMule's `m_graphRunningAvg*`, over
+/// `StatsAverageMinutes`): at each point, the mean of the values over the
+/// `window` seconds up to it, from the points before it in `history`.
+pub fn running_average(
+    history: &VecDeque<GraphPoint>,
+    value: fn(&GraphPoint) -> f64,
+    window: f64,
+) -> Vec<[f64; 2]> {
+    let mut out = Vec::with_capacity(history.len());
+    let (mut from, mut sum) = (0, 0.0);
+    for (i, p) in history.iter().enumerate() {
+        sum += value(p);
+        while history[from].timestamp < p.timestamp - window {
+            sum -= value(&history[from]);
+            from += 1;
+        }
+        out.push([p.timestamp, sum / (i + 1 - from) as f64]);
+    }
+    out
 }
 
 /// Points added to the history: newer ones only, an hour kept.
@@ -1879,6 +1910,23 @@ mod completion_tests {
 
     /// Only a download that went from not complete to complete; one new
     /// and already complete, or complete before too, is not told.
+    /// The running average: each point the mean over the window up to it.
+    #[test]
+    fn the_running_average_follows_the_window() {
+        use remule_ec::model::GraphPoint;
+        let h: std::collections::VecDeque<GraphPoint> =
+            [(0.0, 10), (1.0, 20), (2.0, 30), (3.0, 40)]
+                .into_iter()
+                .map(|(t, v)| GraphPoint {
+                    timestamp: t,
+                    dl_speed: v,
+                    ..Default::default()
+                })
+                .collect();
+        let avg = super::running_average(&h, |p| f64::from(p.dl_speed), 1.0);
+        assert_eq!(avg, [[0.0, 10.0], [1.0, 15.0], [2.0, 25.0], [3.0, 35.0]]);
+    }
+
     #[test]
     fn a_completion_is_a_change() {
         let before = [file(1, false), file(2, true), file(3, false)];

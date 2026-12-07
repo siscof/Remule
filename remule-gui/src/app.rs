@@ -91,6 +91,10 @@ pub struct App {
     pub new_server_name: String,
 
     pub stats_tree: Option<remule_ec::stattree::StatNode>,
+    /// The download categories, the one shown (0: all), a new one's title.
+    pub categories: Vec<remule_ec::model::Category>,
+    pub category_shown: u32,
+    pub new_category: String,
     pub clients: Vec<remule_ec::updates::Peer>,
     pub clients_table: TableState,
     pub clients_tab: ClientsTab,
@@ -157,6 +161,9 @@ impl App {
             new_server_addr: String::new(),
             new_server_name: String::new(),
             stats_tree: None,
+            categories: Vec::new(),
+            category_shown: 0,
+            new_category: String::new(),
             clients: Vec::new(),
             clients_table: TableState::default(),
             clients_tab: ClientsTab::Uploads,
@@ -260,6 +267,12 @@ impl App {
                     self.shared = s;
                 }
                 Update::StatsTree(t) => self.stats_tree = Some(*t),
+                Update::Categories(c) => {
+                    if !c.iter().any(|x| x.index == self.category_shown) {
+                        self.category_shown = 0;
+                    }
+                    self.categories = c;
+                }
                 Update::Clients(c) => {
                     self.clients_table
                         .retain(|id| c.iter().any(|x| u64::from(x.ecid) == id));

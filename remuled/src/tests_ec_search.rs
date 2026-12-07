@@ -1240,6 +1240,77 @@ async fn remule_gui_s_friends_against_a_running_daemon() {
         .unwrap();
 }
 
+/// remule-gui's categories against a running remuled: the default one
+/// alone at first; one created (its folder the incoming one), a download
+/// put in it, renamed, then deleted and the download back in the default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remule_gui_s_categories_against_a_running_daemon() {
+    use remule_ec::model::Category;
+    let (_d, ec_port, daemon) = searching_daemon("gui-cats", Vec::new()).await;
+    tokio::task::spawn_blocking(move || {
+        let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        let cats = c.categories().unwrap();
+        assert_eq!(cats.len(), 1, "the default one");
+        // No folder given (and none may be given remotely without allowed
+        // roots): created, its folder the incoming one, so told.
+        let incoming = c.incoming_dir().unwrap();
+        assert!(!incoming.is_empty());
+        let kept = c
+            .create_category(&Category {
+                title: "Films".into(),
+                comment: "big ones".into(),
+                color: 0x3366cc,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(kept.as_deref(), Some(incoming.as_str()));
+        let cats = c.categories().unwrap();
+        assert_eq!(cats.len(), 2);
+        let films = cats.iter().find(|x| x.title == "Films").unwrap().clone();
+        assert_eq!(
+            (films.comment.as_str(), films.color),
+            ("big ones", 0x3366cc)
+        );
+        assert_eq!(films.path, incoming, "the incoming folder");
+
+        let link = format!("ed2k://|file|Cat%20Test.iso|5000000|{}|/", "EF".repeat(16));
+        c.add_links(&[link]).unwrap();
+        let file = |c: &mut Client| {
+            c.download_queue()
+                .unwrap()
+                .into_iter()
+                .find(|f| f.name == "Cat Test.iso")
+                .unwrap()
+        };
+        let f = file(&mut c);
+        assert_eq!(f.category, 0);
+        c.set_download_category(&[(f.hash, f.ecid)], films.index)
+            .unwrap();
+        assert_eq!(file(&mut c).category, u64::from(films.index));
+
+        c.update_category(&Category {
+            title: "Movies".into(),
+            ..films.clone()
+        })
+        .unwrap();
+        assert!(c.categories().unwrap().iter().any(|x| x.title == "Movies"));
+
+        // The default one cannot go; this one can, its download back in 0.
+        assert!(c.delete_category(0).is_err());
+        c.delete_category(films.index).unwrap();
+        assert_eq!(c.categories().unwrap().len(), 1);
+        assert_eq!(file(&mut c).category, 0);
+        let _ = c.request(&Packet::new(EC_OP_SHUTDOWN));
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
+}
+
 /// remule-gui's statistics tree against a running remuled: the whole tree,
 /// every label filled in (no `%` placeholder left), with the transfer
 /// branch among the top ones.

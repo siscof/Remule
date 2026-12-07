@@ -224,6 +224,58 @@ pub struct PartFile {
     pub kad_comment_searching: bool,
 }
 
+/// A download category (`Category_Struct`): 0 is the default, "all".
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Category {
+    pub index: u32,
+    pub title: String,
+    /// Where its finished downloads go.
+    pub path: String,
+    pub comment: String,
+    /// `0xRRGGBB`.
+    pub color: u32,
+    pub prio: u8,
+}
+
+impl Category {
+    fn from_tag(t: &Tag) -> Category {
+        Category {
+            index: t.as_int() as u32,
+            title: t.child_str(EC_TAG_CATEGORY_TITLE),
+            path: t.child_str(EC_TAG_CATEGORY_PATH),
+            comment: t.child_str(EC_TAG_CATEGORY_COMMENT),
+            color: t.child_int(EC_TAG_CATEGORY_COLOR) as u32,
+            prio: t.child_int(EC_TAG_CATEGORY_PRIO) as u8,
+        }
+    }
+
+    /// `CEC_Category_Tag`: as create and update send it.
+    fn to_tag(&self) -> Tag {
+        Tag::int(EC_TAG_CATEGORY, self.index.into())
+            .with(Tag::string(EC_TAG_CATEGORY_TITLE, &self.title))
+            .with(Tag::string(EC_TAG_CATEGORY_PATH, &self.path))
+            .with(Tag::string(EC_TAG_CATEGORY_COMMENT, &self.comment))
+            .with(Tag::int(EC_TAG_CATEGORY_COLOR, self.color.into()))
+            .with(Tag::int(EC_TAG_CATEGORY_PRIO, self.prio.into()))
+    }
+}
+
+/// A category request's answer: done; done with the folder asked for not
+/// made, the old one (or the incoming one) kept (`EC_TAG_CATEGORY_PATH`,
+/// `Some`); or refused, with the daemon's text.
+fn category_check(reply: Packet) -> Result<Option<String>, Error> {
+    if reply.opcode != EC_OP_FAILED {
+        return Ok(None);
+    }
+    if let Some(m) = reply.message() {
+        return Err(Error::Failed(m));
+    }
+    match reply.tags.iter().find(|t| t.name == EC_TAG_CATEGORY_PATH) {
+        Some(kept) => Ok(Some(kept.as_str())),
+        None => Err(Error::Failed("request failed".into())),
+    }
+}
+
 /// Someone's rating and comment of a file (`SFileRating`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileComment {
@@ -746,6 +798,82 @@ impl Client {
             // SearchLifecycleState: 0 idle, 1 running, 2 finished.
             finished: state.is_some_and(|s| s != 1),
         })
+    }
+
+    /// The download categories (`EC_PREFS_CATEGORIES`): none but the
+    /// default one when the daemon lists none.
+    pub fn categories(&mut self) -> Result<Vec<Category>, Error> {
+        let reply = check(
+            self.request(
+                &Packet::new(EC_OP_GET_PREFERENCES)
+                    .with_detail(EC_DETAIL_FULL)
+                    .with(Tag::int(EC_TAG_SELECT_PREFS, EC_PREFS_CATEGORIES.into())),
+            )?,
+        )?;
+        let cats: Vec<Category> = reply
+            .tags
+            .iter()
+            .filter(|t| t.name == EC_TAG_PREFS_CATEGORIES)
+            .flat_map(|t| t.children.iter())
+            .filter(|t| t.name == EC_TAG_CATEGORY)
+            .map(Category::from_tag)
+            .collect();
+        Ok(if cats.is_empty() {
+            vec![Category::default()]
+        } else {
+            cats
+        })
+    }
+
+    /// The daemon's incoming folder (`EC_PREFS_DIRECTORIES`): a new
+    /// category's folder when none is given.
+    pub fn incoming_dir(&mut self) -> Result<String, Error> {
+        let reply = check(
+            self.request(
+                &Packet::new(EC_OP_GET_PREFERENCES)
+                    .with_detail(EC_DETAIL_FULL)
+                    .with(Tag::int(EC_TAG_SELECT_PREFS, EC_PREFS_DIRECTORIES.into())),
+            )?,
+        )?;
+        Ok(reply
+            .tags
+            .iter()
+            .find(|t| t.name == EC_TAG_PREFS_DIRECTORIES)
+            .map(|t| t.child_str(EC_TAG_DIRECTORIES_INCOMING))
+            .unwrap_or_default())
+    }
+
+    /// `EC_OP_CREATE_CATEGORY` (its index is the daemon's to choose).
+    /// `Some(folder)`: created, its folder that one (none given, or the one
+    /// given could not be made).
+    pub fn create_category(&mut self, c: &Category) -> Result<Option<String>, Error> {
+        category_check(self.request(&Packet::new(EC_OP_CREATE_CATEGORY).with(c.to_tag()))?)
+    }
+
+    /// `EC_OP_UPDATE_CATEGORY`; `Some(folder)` as for [`Client::create_category`].
+    pub fn update_category(&mut self, c: &Category) -> Result<Option<String>, Error> {
+        category_check(self.request(&Packet::new(EC_OP_UPDATE_CATEGORY).with(c.to_tag()))?)
+    }
+
+    /// `EC_OP_DELETE_CATEGORY`: its downloads go back to the default one.
+    pub fn delete_category(&mut self, index: u32) -> Result<(), Error> {
+        check(self.request(
+            &Packet::new(EC_OP_DELETE_CATEGORY).with(Tag::int(EC_TAG_CATEGORY, index.into())),
+        )?)
+        .map(drop)
+    }
+
+    /// `EC_OP_PARTFILE_SET_CAT`
+    pub fn set_download_category(&mut self, files: &[(Hash, u32)], cat: u32) -> Result<(), Error> {
+        let mut p = Packet::new(EC_OP_PARTFILE_SET_CAT);
+        // The category as the file's first child: the daemon reads it so
+        // (`GetFirstTagSafe`), as amulegui sends it.
+        for &(h, _) in files {
+            p = p.with(
+                Tag::hash(EC_TAG_PARTFILE, h).with(Tag::int(EC_TAG_PARTFILE_CAT, cat.into())),
+            );
+        }
+        check(self.request(&p)?).map(drop)
     }
 
     /// `EC_OP_SHARED_FILE_SEARCH_KAD_NOTES`: look up others' Kad notes of

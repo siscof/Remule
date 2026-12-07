@@ -55,6 +55,7 @@ pub enum Update {
     Search(Vec<SearchResult>, SearchProgress),
     Friends(Vec<remule_ec::updates::Friend>),
     StatsTree(Box<remule_ec::stattree::StatNode>),
+    Categories(Vec<remule_ec::model::Category>),
     /// The upload slots, the queue and the sources' peers.
     Clients(Vec<remule_ec::updates::Peer>),
     /// The outcome of a user command, for the notice area.
@@ -134,6 +135,7 @@ struct Due {
     search: Option<Instant>,
     update: Option<Instant>,
     tree: Option<Instant>,
+    categories: Option<Instant>,
 }
 
 fn stale(last: Option<Instant>, every: Duration) -> bool {
@@ -253,6 +255,7 @@ impl Loop {
                     self.due.servers = None;
                     self.due.stats = None;
                     self.due.update = None;
+                    self.due.categories = None;
                 }
             }
             Cmd::Search(kind, params) => {
@@ -301,6 +304,12 @@ impl Loop {
             let s = c.servers()?;
             self.due.servers = Some(Instant::now());
             let _ = self.out.send(Update::Servers(s));
+        }
+        // The categories, for the downloads' tabs.
+        if page == Page::Transfers && stale(self.due.categories, secs(10)) {
+            let cats = c.categories()?;
+            self.due.categories = Some(Instant::now());
+            let _ = self.out.send(Update::Categories(cats));
         }
         // The statistics tree, for its page.
         if page == Page::Statistics && stale(self.due.tree, secs(5)) {

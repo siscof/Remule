@@ -2530,6 +2530,19 @@ impl App {
                         copy_links = Some(source_links(crate::links::Kind::AICH, sel));
                         ui.close_menu();
                     }
+                    // `MP_GETAICHED2KLINKSRC`: both, on the same gate (the
+                    // source left off while others cannot reach us).
+                    if ui
+                        .add_enabled(
+                            !f.aich.is_empty(),
+                            egui::Button::new("Copy ed2k link (AICH info and source)"),
+                        )
+                        .on_disabled_hover_text("The file has no complete AICH hash set")
+                        .clicked()
+                    {
+                        copy_links = Some(source_links(crate::links::Kind::AICH_SOURCE, sel));
+                        ui.close_menu();
+                    }
                     if ui.button("Copy magnet link").clicked() {
                         copy_links = Some(
                             shared

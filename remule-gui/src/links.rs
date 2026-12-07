@@ -23,7 +23,6 @@ pub enum Source {
     /// By our address (`theApp->GetID()`).
     Address,
     /// By `YourHostname`.
-    #[allow(dead_code)]
     Hostname,
 }
 
@@ -45,6 +44,11 @@ impl Kind {
     pub const SOURCE_CRYPT: Kind = Kind {
         source: Some(Source::Address),
         crypt: true,
+        aich: false,
+    };
+    pub const HOSTNAME: Kind = Kind {
+        source: Some(Source::Hostname),
+        crypt: false,
         aich: false,
     };
 }
@@ -145,6 +149,15 @@ mod tests {
         assert_eq!(
             link(BASE, "", Kind::SOURCE_CRYPT, &plain, &high()),
             format!("{BASE}|sources,192.0.2.7:4662:0|/")
+        );
+    }
+
+    /// By our host name instead of our address.
+    #[test]
+    fn a_hostname_link_names_our_host() {
+        assert_eq!(
+            link(BASE, "", Kind::HOSTNAME, &me(), &high()),
+            format!("{BASE}|sources,me.example.org:4662|/")
         );
     }
 

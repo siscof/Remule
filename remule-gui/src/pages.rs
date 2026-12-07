@@ -2496,6 +2496,18 @@ impl App {
                         copy_links = Some(source_links(crate::links::Kind::SOURCE_CRYPT, sel));
                         ui.close_menu();
                     }
+                    // `MP_GETHOSTNAMESOURCEED2KLINK`: by our host name,
+                    // when one is set (the source left off while others
+                    // cannot reach us, as aMule leaves it off).
+                    let named = !identity.hostname.is_empty();
+                    if ui
+                        .add_enabled(named, egui::Button::new("Copy ed2k link (host name)"))
+                        .on_disabled_hover_text("No host name is set in the daemon's preferences")
+                        .clicked()
+                    {
+                        copy_links = Some(source_links(crate::links::Kind::HOSTNAME, sel));
+                        ui.close_menu();
+                    }
                     if ui.button("Copy magnet link").clicked() {
                         copy_links = Some(
                             shared

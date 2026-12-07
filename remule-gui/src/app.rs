@@ -86,6 +86,7 @@ pub struct App {
     pub new_server_addr: String,
     pub new_server_name: String,
 
+    pub stats_tree: Option<remule_ec::stattree::StatNode>,
     pub clients: Vec<remule_ec::updates::Peer>,
     pub clients_table: TableState,
     pub clients_tab: ClientsTab,
@@ -151,6 +152,7 @@ impl App {
             servers_table: TableState::sorted_by(2, true),
             new_server_addr: String::new(),
             new_server_name: String::new(),
+            stats_tree: None,
             clients: Vec::new(),
             clients_table: TableState::default(),
             clients_tab: ClientsTab::Uploads,
@@ -253,6 +255,7 @@ impl App {
                         .retain(|id| s.iter().any(|f| u64::from(f.ecid) == id));
                     self.shared = s;
                 }
+                Update::StatsTree(t) => self.stats_tree = Some(*t),
                 Update::Clients(c) => {
                     self.clients_table
                         .retain(|id| c.iter().any(|x| u64::from(x.ecid) == id));

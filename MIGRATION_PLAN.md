@@ -196,7 +196,8 @@ Source: `amule-remote-gui.cpp` (the EC glue), `amuleDlg.cpp`, `ServerWnd`/`Serve
 - `remule-ec --features fake-daemon --example fake_amuled`: a scripted stand-in daemon that speaks the real login, for GUI work and tests without `amuled`.
 - Friends (2026-12-06): a Messages page with aMule's friend list, read from the incremental update (`EC_OP_GET_UPDATE`, each object's fields merged with what earlier updates told: `remule_ec::updates::Updates`, as `CRemoteContainer` keeps them); add by address, remove, give or take the friend slot, View files (`EC_TAG_FRIEND_SHARED`).
 - Client lists (2026-12-06): under the downloads, aMule's Uploads, Queue and Clients tabs, from the incremental update's clients (name, software and version, the file asked for, speed, sent this session, queue place, state, address; friends starred); View files and Add to friends on a client.
-- Not yet: preferences dialog, categories, per-file details/sources, chat, statistics tree, multi-search tabs, incremental (`EC_DETAIL_INC_UPDATE`) updates for very large lists, tray icon.
+- Statistics tree (2026-12-06): under the graphs and counters, aMule's tree (`EC_OP_GET_STATSTREE`), each branch collapsible, the labels filled in as `CEC_StatTree_Node_Tag::GetDisplayString` does; the formatting moved from remulecmd into `remule_ec::stattree`, shared.
+- Not yet: preferences dialog, categories, per-file details/sources, chat, multi-search tabs, incremental (`EC_DETAIL_INC_UPDATE`) updates for very large lists, tray icon.
 - **Milestone:** logs in to a real `amuled` and can search, download, pause/resume/cancel, and show stats. *Verified against `remuled` (13.3) and the C++ `amuled` (13.4), in CI: its requests at the model level, and the GUI itself opened on each page under Xvfb.*
 
 ### Later or never

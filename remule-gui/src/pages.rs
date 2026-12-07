@@ -2111,6 +2111,49 @@ impl App {
                     ui.label(&s.version);
                 },
             },
+            Col {
+                title: "Soft files",
+                width: Column::initial(70.0),
+                cmp: |a, b| a.soft_files.cmp(&b.soft_files),
+                show: |ui, s| {
+                    if s.soft_files > 0 {
+                        right(ui, s.soft_files.to_string());
+                    }
+                },
+            },
+            Col {
+                title: "Hard files",
+                width: Column::initial(70.0),
+                cmp: |a, b| a.hard_files.cmp(&b.hard_files),
+                show: |ui, s| {
+                    if s.hard_files > 0 {
+                        right(ui, s.hard_files.to_string());
+                    }
+                },
+            },
+            Col {
+                title: "TCP flags",
+                width: Column::initial(70.0),
+                cmp: |a, b| a.tcp_flags.cmp(&b.tcp_flags),
+                show: |ui, s| {
+                    ui.monospace(s.tcp_flags_text()).on_hover_text(
+                        "c compression, n new tags, u Unicode, r related search, \
+                         t type tags as integers, l large files, o obfuscation",
+                    );
+                },
+            },
+            Col {
+                title: "UDP flags",
+                width: Column::initial(70.0),
+                cmp: |a, b| a.udp_flags.cmp(&b.udp_flags),
+                show: |ui, s| {
+                    ui.monospace(s.udp_flags_text()).on_hover_text(
+                        "g extended get sources, f extended get files, n new tags, \
+                         u Unicode, G get sources 2, l large files, o UDP obfuscation, \
+                         O TCP obfuscation",
+                    );
+                },
+            },
         ];
 
         let log_height = (ui.available_height() * 0.35).max(120.0);

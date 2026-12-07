@@ -604,7 +604,12 @@ impl App {
                 ..TableState::sorted_by(0, false)
             },
             servers: Vec::new(),
-            servers_table: TableState::sorted_by(2, true),
+            // The flags are diagnostics, hidden until asked for, as in
+            // aMule's release builds.
+            servers_table: TableState {
+                hidden: [12, 13].into(),
+                ..TableState::sorted_by(2, true)
+            },
             new_server_addr: String::new(),
             new_server_name: String::new(),
             server_met_url: String::new(),

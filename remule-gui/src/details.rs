@@ -79,6 +79,14 @@ pub fn share_ratio(f: &SharedFile) -> f64 {
     }
 }
 
+fn or_untold(n: u64) -> String {
+    if n == 0 {
+        "untold".into()
+    } else {
+        n.to_string()
+    }
+}
+
 fn or_unknown(s: &str) -> String {
     if s.is_empty() {
         "not known".into()
@@ -229,6 +237,16 @@ pub fn server(s: &Server) -> Details {
         ("Priority", s.priority_text().to_owned()),
         ("Failed tries", s.failed.to_string()),
         ("Static", if s.is_static { "yes" } else { "no" }.into()),
+        (
+            "Files per user",
+            format!(
+                "{} soft, {} hard",
+                or_untold(s.soft_files),
+                or_untold(s.hard_files)
+            ),
+        ),
+        ("TCP flags", s.tcp_flags_text()),
+        ("UDP flags", s.udp_flags_text()),
     ];
     (format!("Server: {}", s.name), rows)
 }

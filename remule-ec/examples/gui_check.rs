@@ -152,6 +152,12 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         "the listed server is not the one connected to",
     )?;
     println!("ok: the server list: {}", servers[0].name);
+    // The flags it gave at login (fake_ed2k_server.py's TCP_FLAGS).
+    check(
+        servers[0].tcp_flags_text() == "cnulo",
+        format!("its TCP flags: {:?}", servers[0].tcp_flags_text()),
+    )?;
+    println!("ok: its TCP flags: {}", servers[0].tcp_flags_text());
 
     // The graphs: the daemon's history, then only what is newer.
     until(&mut c, 15, "graph history", &|c| {

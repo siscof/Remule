@@ -1630,6 +1630,14 @@ pub fn media_codec_label(raw: &str) -> String {
     raw.to_owned()
 }
 
+fn flag_letters(flags: u64, letters: &[(u64, char)]) -> String {
+    letters
+        .iter()
+        .filter(|(bit, _)| flags & bit != 0)
+        .map(|(_, c)| *c)
+        .collect()
+}
+
 /// A shared file (`CEC_SharedFile_Tag`).
 #[derive(Clone, Debug, Default)]
 pub struct SharedFile {
@@ -1798,6 +1806,13 @@ pub struct Server {
     pub is_static: bool,
     /// Its host's country code (GeoIP on in the daemon), or empty.
     pub country: String,
+    /// How many of a user's files it indexes at most, softly and hardly
+    /// (`GetSoftFiles`, `GetHardFiles`; 0 untold).
+    pub soft_files: u64,
+    pub hard_files: u64,
+    /// What it said it supports (`SRV_TCPFLG_*`, `SRV_UDPFLG_*`).
+    pub tcp_flags: u64,
+    pub udp_flags: u64,
 }
 
 impl Server {
@@ -1817,7 +1832,45 @@ impl Server {
             failed: t.child_int(EC_TAG_SERVER_FAILED),
             is_static: t.child_int(EC_TAG_SERVER_STATIC) != 0,
             country: t.child_str(EC_TAG_SERVER_COUNTRY),
+            soft_files: t.child_int(EC_TAG_SERVER_FILES_SOFT),
+            hard_files: t.child_int(EC_TAG_SERVER_FILES_HARD),
+            tcp_flags: t.child_int(EC_TAG_SERVER_TCP_FLAGS),
+            udp_flags: t.child_int(EC_TAG_SERVER_UDP_FLAGS),
         }
+    }
+
+    /// The TCP Flags column (`CServerListCtrl`): a letter for each
+    /// `SRV_TCPFLG_*` set.
+    pub fn tcp_flags_text(&self) -> String {
+        flag_letters(
+            self.tcp_flags,
+            &[
+                (0x01, 'c'),
+                (0x08, 'n'),
+                (0x10, 'u'),
+                (0x40, 'r'),
+                (0x80, 't'),
+                (0x100, 'l'),
+                (0x400, 'o'),
+            ],
+        )
+    }
+
+    /// The UDP Flags column: a letter for each `SRV_UDPFLG_*` set.
+    pub fn udp_flags_text(&self) -> String {
+        flag_letters(
+            self.udp_flags,
+            &[
+                (0x01, 'g'),
+                (0x02, 'f'),
+                (0x08, 'n'),
+                (0x10, 'u'),
+                (0x20, 'G'),
+                (0x100, 'l'),
+                (0x200, 'o'),
+                (0x400, 'O'),
+            ],
+        )
     }
 
     pub fn address(&self) -> String {
@@ -2980,6 +3033,18 @@ mod tests {
         assert_eq!(f(0, 4).complete_sources_text(), "< 4");
         assert_eq!(f(3, 3).complete_sources_text(), "3");
         assert_eq!(f(2, 9).complete_sources_text(), "2 - 9");
+    }
+
+    /// The servers' flags, lettered as `CServerListCtrl` letters them.
+    #[test]
+    fn server_flags_lettered() {
+        let s = Server {
+            tcp_flags: 0x01 | 0x10 | 0x100 | 0x400 | 0x1000,
+            udp_flags: 0x01 | 0x20 | 0x200 | 0x400,
+            ..Default::default()
+        };
+        assert_eq!(s.tcp_flags_text(), "culo");
+        assert_eq!(s.udp_flags_text(), "gGoO");
     }
 
     /// A result's sources by network, as `FormatSearchSources` puts them.

@@ -26,6 +26,7 @@ mod fmt;
 mod pages;
 mod prefs;
 mod table;
+mod tray;
 mod worker;
 
 /// Command-line overrides for the saved connection settings.

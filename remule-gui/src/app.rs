@@ -45,6 +45,8 @@ pub struct Settings {
     pub hidden_columns: std::collections::BTreeMap<String, Vec<usize>>,
     /// The last searches, newest first.
     pub search_history: Vec<String>,
+    /// A tray icon, where the desktop has a tray.
+    pub tray: bool,
 }
 
 /// How many searches are remembered.
@@ -108,6 +110,7 @@ impl Default for Settings {
             theme: Theme::System,
             zoom: 1.0,
             rates_in_title: 0,
+            tray: true,
             sorting: Default::default(),
             hidden_columns: Default::default(),
             search_history: Vec::new(),
@@ -453,6 +456,7 @@ pub struct App {
     pub kad_buddy: Option<Option<Vec<remule_ec::model::BuddyCounter>>>,
     /// Asking whether to shut the daemon down.
     pub confirm_shutdown: bool,
+    pub tray: crate::tray::TrayState,
     /// The About window is open.
     pub about: bool,
     /// Shared files to delete from disk, once confirmed.
@@ -604,6 +608,7 @@ impl App {
             kad_distribution: None,
             kad_buddy: None,
             confirm_shutdown: false,
+            tray: Default::default(),
             about: false,
             confirm_delete: None,
             confirm: None,
@@ -1013,6 +1018,14 @@ impl App {
                 for (m, label) in [(0, "Not shown"), (1, "After the name"), (2, "Before the name")] {
                     ui.radio_value(&mut self.settings.rates_in_title, m, label);
                 }
+                ui.separator();
+                ui.checkbox(&mut self.settings.tray, "Tray icon").on_hover_text(
+                    if self.tray.running() || !self.settings.tray {
+                        "The rates on hover; a click brings the window back"
+                    } else {
+                        "No tray answered on this desktop"
+                    },
+                );
                 ui.separator();
                 if ui.button("About remule-gui…").clicked() {
                     self.about = true;
@@ -1521,6 +1534,12 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
         }
+        // The tray icon, as wanted, with the state on hover.
+        let stats = self.stats.as_ref().filter(|_| self.connected());
+        let host = self.settings.host.clone();
+        self.tray.sync(ctx, self.settings.tray, || {
+            crate::tray::status(stats, &host)
+        });
         self.reconnect_if_due(ctx);
         if !self.connected() {
             self.connect_dialog(ctx);

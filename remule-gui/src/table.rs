@@ -26,6 +26,8 @@ pub struct TableState {
     pub hidden: BTreeSet<usize>,
     /// Those hidden until asked for, as the list starts.
     pub default_hidden: BTreeSet<usize>,
+    /// The widths dragged to be forgotten when next drawn.
+    pub reset_widths: bool,
 }
 
 impl TableState {
@@ -36,6 +38,7 @@ impl TableState {
             selected: BTreeSet::new(),
             hidden: BTreeSet::new(),
             default_hidden: BTreeSet::new(),
+            reset_widths: false,
         }
     }
 
@@ -49,6 +52,13 @@ impl TableState {
     /// `RestoreColumnLayout(false)`: every column shown, widths kept.
     pub fn show_all_columns(&mut self) {
         self.hidden.clear();
+    }
+
+    /// `RestoreColumnLayout(true)`: the columns the list starts with, at
+    /// their first widths.
+    pub fn restore_columns(&mut self) {
+        self.hidden = self.default_hidden.clone();
+        self.reset_widths = true;
     }
 
     /// Hide column `i` of `count`, or show it again; the last one shown
@@ -183,6 +193,9 @@ fn show_in<T>(
         for &i in &visible {
             tb = tb.column(cols[i].width);
         }
+        if std::mem::take(&mut state.reset_widths) {
+            tb.reset();
+        }
         tb.header(22.0, |mut header| {
             for &i in &visible {
                 let c = &cols[i];
@@ -221,6 +234,10 @@ fn show_in<T>(
                                 .clicked()
                             {
                                 state.show_all_columns();
+                                ui.close_menu();
+                            }
+                            if ui.button("Restore default columns and widths").clicked() {
+                                state.restore_columns();
                                 ui.close_menu();
                             }
                         });
@@ -322,6 +339,20 @@ pub fn filter_box(ui: &mut Ui, salt: &str, filter: &mut String, shown: usize, to
 
 #[cfg(test)]
 mod tests {
+    use super::TableState;
+
+    /// Restored, a list hides what it started hiding, and its widths are
+    /// forgotten once.
+    #[test]
+    fn columns_restored_as_the_list_starts() {
+        let mut t = TableState::default().with_hidden([3, 4]);
+        t.show_all_columns();
+        t.toggle_column(0, 6);
+        t.restore_columns();
+        assert_eq!(t.hidden, [3, 4].into());
+        assert!(t.reset_widths);
+    }
+
     /// Rows sorted, each child after its parent, sorted among its
     /// siblings; an orphan stands alone.
     #[test]

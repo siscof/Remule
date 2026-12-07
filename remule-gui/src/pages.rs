@@ -512,12 +512,20 @@ impl App {
             }
             for t in &self.search_tabs {
                 let icon = if t.is_browse() { "📂 " } else { "" };
-                let busy = if t.running { " …" } else { "" };
+                // A browse's marker from its progress (`SetBrowseStatus`);
+                // a search's from its running parts.
+                let busy = match self.browse_states.get(&t.id) {
+                    Some(b) if t.is_browse() && !b.text().is_empty() => format!(" — {}", b.text()),
+                    _ if t.running => " …".to_owned(),
+                    _ => String::new(),
+                };
                 let label = format!("{icon}{} ({}){busy}", t.name, t.result_count);
-                if ui
-                    .selectable_label(self.search_tab == t.id, label)
-                    .clicked()
-                {
+                let r = ui.selectable_label(self.search_tab == t.id, label);
+                let r = match search_tab_hover(t) {
+                    Some(h) => r.on_hover_text(h),
+                    None => r,
+                };
+                if r.clicked() {
                     pick = Some(t.id);
                 }
                 if ui.small_button("✖").on_hover_text("Close").clicked() {
@@ -2910,10 +2918,21 @@ impl App {
         let percent = self.search_progress.percent;
         ui.horizontal(|ui| {
             let frac = percent.map_or(0.0, |v| f32::from(v) / 100.0);
-            let label = if self.search.running {
-                format!("Searching… {} results", self.search_results.len())
-            } else {
-                format!("{} results", self.search_results.len())
+            let n = self.search_results.len();
+            let browse = self.search_progress.browse.filter(|_| {
+                self.search_tab != 0 && self.search_progress.id == Some(self.search_tab)
+            });
+            let label = match browse {
+                Some(model::BrowseStatus::InProgress) => format!("Browsing… {n} files"),
+                Some(model::BrowseStatus::Finished) => format!("Browsed: {n} files"),
+                Some(model::BrowseStatus::Failed) => {
+                    format!("Browse failed (denied, could not connect, or disconnected): {n} files")
+                }
+                _ if self.search.running => match self.search_progress.networks_text() {
+                    Some(nets) => format!("Searching {nets}… {n} results"),
+                    None => format!("Searching… {n} results"),
+                },
+                _ => format!("{n} results"),
             };
             ui.add(
                 egui::ProgressBar::new(if self.search.running { frac } else { 1.0 })
@@ -4028,9 +4047,51 @@ pub fn kad_info_rows(
     rows
 }
 
+/// A search tab's hover: which of its networks still run, when the daemon
+/// tells (`EC_TAG_SEARCH_ED2K_ACTIVE`, `_KAD_ACTIVE`).
+fn search_tab_hover(t: &model::SearchTab) -> Option<String> {
+    if t.is_browse() {
+        return None;
+    }
+    let word = |on: bool| if on { "searching" } else { "done" };
+    match (t.ed2k_active, t.kad_active) {
+        (None, None) => None,
+        (e, k) => Some(
+            [
+                e.map(|e| format!("eD2k: {}", word(e))),
+                k.map(|k| format!("Kad: {}", word(k))),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n"),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tab's hover names the networks it still asks; none for a browse
+    /// or a daemon that does not tell.
+    #[test]
+    fn a_search_tab_tells_its_networks() {
+        let mut t = model::SearchTab {
+            kind: 5,
+            ed2k_active: Some(false),
+            kad_active: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(search_tab_hover(&t).unwrap(), "eD2k: done\nKad: searching");
+        t.ed2k_active = None;
+        assert_eq!(search_tab_hover(&t).unwrap(), "Kad: searching");
+        t.kad_active = None;
+        assert_eq!(search_tab_hover(&t), None);
+        t.kind = 4;
+        t.kad_active = Some(true);
+        assert_eq!(search_tab_hover(&t), None);
+    }
 
     /// The eD2k info panel: not connected; a HighID, its address and
     /// since when.

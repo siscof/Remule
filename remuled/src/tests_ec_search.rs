@@ -1315,6 +1315,17 @@ async fn remule_gui_s_search_tabs_against_a_running_daemon() {
         assert_eq!(c.search_results_of(Some(tab.id)).unwrap().len(), 2);
         assert_eq!(c.search_results().unwrap().len(), 2, "the current one");
         assert!(c.search_progress_of(Some(tab.id)).unwrap().finished);
+        // Neither of its parts runs any more, in the list and in its
+        // progress.
+        assert_eq!(
+            (tab.ed2k_active, tab.kad_active),
+            (Some(false), Some(false))
+        );
+        let p = c.search_progress_of(Some(tab.id)).unwrap();
+        assert_eq!(
+            (p.id, p.ed2k_active, p.kad_active),
+            (Some(tab.id), Some(false), Some(false))
+        );
 
         c.friend_add([203, 0, 113, 9], 4662, "far").unwrap();
         let mut u = remule_ec::updates::Updates::default();
@@ -1333,9 +1344,18 @@ async fn remule_gui_s_search_tabs_against_a_running_daemon() {
         assert!(b.is_browse());
         assert_eq!(b.name, "far");
         assert_eq!(b.browse_peer, f);
+        // A browse's progress tells its state.
+        let p = c.search_progress_of(Some(browse_id)).unwrap();
+        assert!(p
+            .browse
+            .is_some_and(|b| b != remule_ec::model::BrowseStatus::None));
 
         c.search_close(tab.id).unwrap();
         assert!(c.search_list().unwrap().iter().all(|t| t.id != tab.id));
+        // Closed: its progress says it expired, naming it.
+        let p = c.search_progress_of(Some(tab.id)).unwrap();
+        assert!(p.expired && p.finished);
+        assert_eq!(p.id, Some(tab.id));
         let _ = c.request(&Packet::new(EC_OP_SHUTDOWN));
     })
     .await

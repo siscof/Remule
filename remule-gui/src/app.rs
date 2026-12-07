@@ -486,6 +486,8 @@ pub struct App {
     /// The searches "More" can no longer widen (`m_moreExhausted`; 0 the
     /// current one, cleared by a new search).
     pub more_exhausted: std::collections::HashSet<u32>,
+    /// Each browse tab's state, as its progress last told it.
+    pub browse_states: std::collections::HashMap<u32, remule_ec::model::BrowseStatus>,
     /// The preferences dialog: open, and the settings being edited (none
     /// until read).
     pub prefs_open: bool,
@@ -635,6 +637,7 @@ impl App {
             search_tabs: Vec::new(),
             search_tab: 0,
             more_exhausted: Default::default(),
+            browse_states: Default::default(),
             prefs_open: false,
             category_edit: None,
             comment_edit: None,
@@ -876,6 +879,8 @@ impl App {
                         self.search_tab = 0;
                         self.worker.set_search_tab(0);
                     }
+                    self.browse_states
+                        .retain(|id, _| t.iter().any(|x| x.id == *id));
                     self.search_tabs = t;
                 }
                 Update::Prefs(mut p) => {
@@ -913,6 +918,28 @@ impl App {
                     self.servers = s;
                 }
                 Update::Search(r, p) => {
+                    // Gone from the daemon (another client closed it, or it
+                    // was evicted): its tab closed here, as amulegui's
+                    // `ApplySearchProgress` closes it, rather than left
+                    // showing results that can no longer be downloaded.
+                    if p.expired
+                        && self.search_tab != 0
+                        && p.id.is_none_or(|id| id == self.search_tab)
+                    {
+                        let id = self.search_tab;
+                        self.search_tabs.retain(|t| t.id != id);
+                        self.browse_states.remove(&id);
+                        self.search_tab = 0;
+                        self.worker.set_search_tab(0);
+                        self.notify(
+                            false,
+                            "That search is no longer held by the daemon; its tab was closed",
+                        );
+                        continue;
+                    }
+                    if let (Some(id), Some(b)) = (p.id, p.browse) {
+                        self.browse_states.insert(id, b);
+                    }
                     self.search.running = !p.finished && self.search.running;
                     self.search_table
                         .retain(|id| r.iter().any(|x| u64::from(x.ecid) == id));

@@ -2590,6 +2590,11 @@ pub struct SearchTab {
     pub running: bool,
     pub result_count: u64,
     pub browse_peer: u32,
+    /// Whether its eD2k part and its Kad part still run
+    /// (`EC_TAG_SEARCH_ED2K_ACTIVE`, `_KAD_ACTIVE`); None when the daemon
+    /// does not tell.
+    pub ed2k_active: Option<bool>,
+    pub kad_active: Option<bool>,
 }
 
 impl SearchTab {
@@ -2609,6 +2614,81 @@ pub struct SearchProgress {
     pub percent: Option<u8>,
     pub result_count: u64,
     pub finished: bool,
+    /// The search this is about, as the daemon echoes it.
+    pub id: Option<u32>,
+    /// The daemon no longer holds the search asked about (closed by
+    /// another client, or evicted): `EC_TAG_SEARCH_EXPIRED`.
+    pub expired: bool,
+    /// Its eD2k and Kad parts still running, when the daemon tells.
+    pub ed2k_active: Option<bool>,
+    pub kad_active: Option<bool>,
+    /// A browse's state (`EBrowseStatus`), for a browse of a peer's files.
+    pub browse: Option<BrowseStatus>,
+}
+
+/// `EBrowseStatus`, as `EC_TAG_SEARCH_BROWSE_STATUS` carries it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowseStatus {
+    None,
+    InProgress,
+    Finished,
+    Failed,
+}
+
+impl BrowseStatus {
+    pub fn from_wire(v: u64) -> BrowseStatus {
+        match v {
+            1 => BrowseStatus::InProgress,
+            2 => BrowseStatus::Finished,
+            3 => BrowseStatus::Failed,
+            _ => BrowseStatus::None,
+        }
+    }
+
+    /// How the browse tab's marker reads.
+    pub fn text(self) -> &'static str {
+        match self {
+            BrowseStatus::None => "",
+            BrowseStatus::InProgress => "browsing",
+            BrowseStatus::Finished => "finished",
+            BrowseStatus::Failed => "failed",
+        }
+    }
+}
+
+impl SearchProgress {
+    /// `EC_OP_SEARCH_PROGRESS`'s reply for one search.
+    pub fn from_packet(reply: &Packet) -> SearchProgress {
+        let state = reply.tag(EC_TAG_SEARCH_LIFECYCLE_STATE).map(Tag::as_int);
+        let flag = |name| reply.tag(name).map(|t| t.as_int() != 0);
+        SearchProgress {
+            percent: reply
+                .tag(EC_TAG_SEARCH_LIFECYCLE_PERCENT)
+                .map(|t| t.as_int().min(100) as u8),
+            result_count: reply.tag(EC_TAG_SEARCH_RESULT_COUNT).map_or(0, Tag::as_int),
+            // SearchLifecycleState: 0 idle, 1 running, 2 finished. An
+            // expired search is over too.
+            finished: state.is_some_and(|s| s != 1) || reply.tag(EC_TAG_SEARCH_EXPIRED).is_some(),
+            id: reply.tag(EC_TAG_SEARCH_ID).map(|t| t.as_int() as u32),
+            expired: reply.tag(EC_TAG_SEARCH_EXPIRED).is_some(),
+            ed2k_active: flag(EC_TAG_SEARCH_ED2K_ACTIVE),
+            kad_active: flag(EC_TAG_SEARCH_KAD_ACTIVE),
+            browse: reply
+                .tag(EC_TAG_SEARCH_BROWSE_STATUS)
+                .map(|t| BrowseStatus::from_wire(t.as_int())),
+        }
+    }
+
+    /// Which networks it still asks, as the progress bar says it: None
+    /// when the daemon does not tell, or neither runs.
+    pub fn networks_text(&self) -> Option<&'static str> {
+        match (self.ed2k_active?, self.kad_active?) {
+            (true, true) => Some("eD2k and Kad"),
+            (true, false) => Some("eD2k"),
+            (false, true) => Some("Kad"),
+            (false, false) => None,
+        }
+    }
 }
 
 /// The `EC_OP_FAILED` text, or `Ok` for anything else.
@@ -3064,6 +3144,8 @@ impl Client {
                 running: t.child_int(EC_TAG_SEARCH_LIFECYCLE_STATE) == 1,
                 result_count: t.child_int(EC_TAG_SEARCH_RESULT_COUNT),
                 browse_peer: t.child_int(EC_TAG_CLIENT) as u32,
+                ed2k_active: t.child(EC_TAG_SEARCH_ED2K_ACTIVE).map(|x| x.as_int() != 0),
+                kad_active: t.child(EC_TAG_SEARCH_KAD_ACTIVE).map(|x| x.as_int() != 0),
             })
             .collect())
     }
@@ -3103,15 +3185,7 @@ impl Client {
             p = p.with(Tag::int(EC_TAG_SEARCH_ID, id.into()));
         }
         let reply = check(self.request(&p)?)?;
-        let state = reply.tag(EC_TAG_SEARCH_LIFECYCLE_STATE).map(Tag::as_int);
-        Ok(SearchProgress {
-            percent: reply
-                .tag(EC_TAG_SEARCH_LIFECYCLE_PERCENT)
-                .map(|t| t.as_int().min(100) as u8),
-            result_count: reply.tag(EC_TAG_SEARCH_RESULT_COUNT).map_or(0, Tag::as_int),
-            // SearchLifecycleState: 0 idle, 1 running, 2 finished.
-            finished: state.is_some_and(|s| s != 1),
-        })
+        Ok(SearchProgress::from_packet(&reply))
     }
 
     /// The download categories (`EC_PREFS_CATEGORIES`): none but the
@@ -3953,5 +4027,41 @@ mod remote_password_tests {
         let g = t.child(EC_TAG_AMULEAPI_GUEST_PASSWD).unwrap();
         assert_eq!(g.as_int(), 1);
         assert!(g.child(EC_TAG_PASSWD_HASH).is_some());
+    }
+}
+
+#[cfg(test)]
+mod search_progress_tests {
+    use super::*;
+
+    /// A search's progress: its networks; an expired one, over; a
+    /// browse's state.
+    #[test]
+    fn progress_tells_networks_expiry_and_browse() {
+        let p = SearchProgress::from_packet(
+            &Packet::new(EC_OP_SEARCH_PROGRESS)
+                .with(Tag::int(EC_TAG_SEARCH_STATUS, 40))
+                .with(Tag::int(EC_TAG_SEARCH_ID, 7))
+                .with(Tag::int(EC_TAG_SEARCH_LIFECYCLE_STATE, 1))
+                .with(Tag::int(EC_TAG_SEARCH_ED2K_ACTIVE, 0))
+                .with(Tag::int(EC_TAG_SEARCH_KAD_ACTIVE, 1)),
+        );
+        assert_eq!((p.id, p.finished, p.expired), (Some(7), false, false));
+        assert_eq!(p.networks_text(), Some("Kad"));
+        let p = SearchProgress::from_packet(
+            &Packet::new(EC_OP_SEARCH_PROGRESS)
+                .with(Tag::empty(EC_TAG_SEARCH_EXPIRED))
+                .with(Tag::int(EC_TAG_SEARCH_ID, 7)),
+        );
+        assert!(p.expired && p.finished);
+        assert_eq!(p.networks_text(), None);
+        let p = SearchProgress::from_packet(
+            &Packet::new(EC_OP_SEARCH_PROGRESS)
+                .with(Tag::int(EC_TAG_SEARCH_STATUS, 0xffff))
+                .with(Tag::int(EC_TAG_SEARCH_BROWSE_STATUS, 3))
+                .with(Tag::int(EC_TAG_SEARCH_ID, 9)),
+        );
+        assert_eq!(p.browse, Some(BrowseStatus::Failed));
+        assert_eq!(p.browse.unwrap().text(), "failed");
     }
 }

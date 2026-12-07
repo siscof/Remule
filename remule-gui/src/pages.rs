@@ -98,9 +98,41 @@ impl StateFilter {
     }
 }
 
-/// `PS_EMPTY`, `PS_ERROR`: a download with no data yet, or in error.
-const PS_EMPTY: u64 = 1;
-const PS_ERROR: u64 = 4;
+use model::{PS_EMPTY, PS_ERROR};
+
+/// What a download's menu offers, as `CDownloadListCtrl::OnItemRightClicked`
+/// enables it from the file clicked: nothing while its space is being
+/// allocated.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DownloadGates {
+    pub stop: bool,
+    pub pause: bool,
+    pub resume: bool,
+    pub cancel: bool,
+}
+
+impl DownloadGates {
+    pub fn of(f: &PartFile) -> DownloadGates {
+        if f.status == model::PS_ALLOCATING {
+            return DownloadGates {
+                stop: false,
+                pause: false,
+                resume: false,
+                cancel: false,
+            };
+        }
+        let stop = f.status != PS_ERROR && f.status != model::PS_COMPLETE && !f.stopped;
+        DownloadGates {
+            stop,
+            pause: f.status != model::PS_PAUSED && stop,
+            resume: matches!(
+                f.status,
+                model::PS_PAUSED | PS_ERROR | model::PS_INSUFFICIENT
+            ),
+            cancel: f.status != model::PS_COMPLETE,
+        }
+    }
+}
 
 /// A category as a choice: the default one is "All (none)".
 fn category_label(c: &model::Category) -> String {
@@ -410,12 +442,13 @@ impl App {
                             .filter(|f| sel.contains(&pf_id(f)))
                             .map(|f| (f.hash, f.ecid))
                             .collect();
-                        for (label, cmd) in [
-                            ("Pause", PartFileCmd::Pause),
-                            ("Resume", PartFileCmd::Resume),
-                            ("Stop", PartFileCmd::Stop),
+                        let gates = DownloadGates::of(f);
+                        for (label, cmd, on) in [
+                            ("Pause", PartFileCmd::Pause, gates.pause),
+                            ("Resume", PartFileCmd::Resume, gates.resume),
+                            ("Stop", PartFileCmd::Stop, gates.stop),
                         ] {
-                            if ui.button(label).clicked() {
+                            if ui.add_enabled(on, egui::Button::new(label)).clicked() {
                                 action = Some((cmd, targets.clone()));
                                 ui.close_menu();
                             }
@@ -434,26 +467,29 @@ impl App {
                             }
                         });
                         // aMule's extended options: sources asked for
-                        // another file (A4AF).
-                        ui.menu_button("A4AF sources", |ui| {
-                            if ui.button("Swap every A4AF to this file now").clicked() {
-                                action = Some((PartFileCmd::SwapA4afHere, targets.clone()));
-                                ui.close_menu();
-                            }
-                            let mut auto = f.a4af_auto;
-                            if ui
-                                .checkbox(&mut auto, "Swap every A4AF to this file (Auto)")
-                                .clicked()
-                            {
-                                // Set, not flipped: every file selected
-                                // ends as this one now shows.
-                                action = Some((PartFileCmd::SetA4afAuto(auto), targets.clone()));
-                                ui.close_menu();
-                            }
-                            if ui.button("Swap every A4AF to any other file now").clicked() {
-                                action = Some((PartFileCmd::SwapA4afOthers, targets.clone()));
-                                ui.close_menu();
-                            }
+                        // another file (A4AF), while it could be paused.
+                        ui.add_enabled_ui(gates.pause, |ui| {
+                            ui.menu_button("A4AF sources", |ui| {
+                                if ui.button("Swap every A4AF to this file now").clicked() {
+                                    action = Some((PartFileCmd::SwapA4afHere, targets.clone()));
+                                    ui.close_menu();
+                                }
+                                let mut auto = f.a4af_auto;
+                                if ui
+                                    .checkbox(&mut auto, "Swap every A4AF to this file (Auto)")
+                                    .clicked()
+                                {
+                                    // Set, not flipped: every file selected
+                                    // ends as this one now shows.
+                                    action =
+                                        Some((PartFileCmd::SetA4afAuto(auto), targets.clone()));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Swap every A4AF to any other file now").clicked() {
+                                    action = Some((PartFileCmd::SwapA4afOthers, targets.clone()));
+                                    ui.close_menu();
+                                }
+                            })
                         });
                         if categories.len() > 1 {
                             ui.menu_button("Set category", |ui| {
@@ -553,7 +589,10 @@ impl App {
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button("Cancel…").clicked() {
+                        if ui
+                            .add_enabled(gates.cancel, egui::Button::new("Cancel…"))
+                            .clicked()
+                        {
                             cancel = true;
                             ui.close_menu();
                         }
@@ -4793,6 +4832,26 @@ mod tree_tests {
 mod state_tests {
     use super::StateFilter;
     use remule_ec::model::{PartFile, PS_COMPLETE, PS_PAUSED};
+
+    /// The menu's entries as aMule enables them for the file clicked.
+    #[test]
+    fn a_downloads_menu_follows_its_state() {
+        let g = |status: u64, stopped: bool| {
+            let d = super::DownloadGates::of(&PartFile {
+                status,
+                stopped,
+                ..Default::default()
+            });
+            (d.stop, d.pause, d.resume, d.cancel)
+        };
+        assert_eq!(g(0, false), (true, true, false, true), "downloading");
+        assert_eq!(g(PS_PAUSED, false), (true, false, true, true), "paused");
+        assert_eq!(g(PS_PAUSED, true), (false, false, true, true), "stopped");
+        assert_eq!(g(4, false), (false, false, true, true), "in error");
+        assert_eq!(g(5, false), (true, true, true, true), "out of space");
+        assert_eq!(g(PS_COMPLETE, false), (false, false, false, false));
+        assert_eq!(g(10, false), (false, false, false, false), "allocating");
+    }
 
     /// As `CheckShowItemInGivenCat` sorts them: by state, by type, and
     /// All others only uncategorised ones in the All tab.

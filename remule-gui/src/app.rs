@@ -47,6 +47,9 @@ pub struct Settings {
     pub search_history: Vec<String>,
     /// A tray icon, where the desktop has a tray.
     pub tray: bool,
+    /// When a download completes or a message comes while the window is
+    /// not in front: ask for the user's attention (the taskbar flashes).
+    pub attention: bool,
     /// How many client versions each list of the statistics tree shows
     /// (aMule's `MaxClientVersions`; 0: all).
     pub client_versions: u8,
@@ -114,6 +117,7 @@ impl Default for Settings {
             zoom: 1.0,
             rates_in_title: 0,
             tray: true,
+            attention: true,
             client_versions: 0,
             sorting: Default::default(),
             hidden_columns: Default::default(),
@@ -429,6 +433,8 @@ pub struct App {
     pub graph_span: u64,
     pub graph_kind: GraphKind,
     pub log: VecDeque<String>,
+    /// A download completed or a message came since the last frame.
+    pub attention_due: bool,
     /// The daemon's last log line when we logged in
     /// (`EC_OP_GET_LAST_LOG_ENTRY`): the status bar's until a new one.
     pub last_log: String,
@@ -617,6 +623,7 @@ impl App {
             graph_span: 600,
             graph_kind: GraphKind::default(),
             log: VecDeque::new(),
+            attention_due: false,
             last_log: String::new(),
             notices: VecDeque::new(),
             downloads: Vec::new(),
@@ -875,6 +882,7 @@ impl App {
                         if !here {
                             self.notify(true, format!("New message from {}: {}", m.from, m.text));
                         }
+                        self.attention_due = true;
                     }
                 }
                 Update::KadLookups(text) => self.kad_lookups = Some(text),
@@ -911,6 +919,7 @@ impl App {
                         for name in newly_completed(&self.downloads, &d) {
                             self.log.push_back(format!("Download completed: {name}"));
                             self.notify(true, format!("Download completed: {name}"));
+                            self.attention_due = true;
                         }
                     }
                     self.downloads_seen = true;
@@ -1102,6 +1111,10 @@ impl App {
                         "No tray answered on this desktop"
                     },
                 );
+                ui.checkbox(&mut self.settings.attention, "Ask for attention")
+                    .on_hover_text(
+                        "When a download completes or a message comes while the window is behind others",
+                    );
                 ui.separator();
                 if ui.button("About remule-gui…").clicked() {
                     self.about = true;
@@ -1616,6 +1629,16 @@ impl eframe::App for App {
             ctx.set_zoom_factor(zoom);
         }
         self.drain_updates();
+        // Something new while the window is behind others: the taskbar
+        // asked to flash, once, as aMule's notification would.
+        if std::mem::take(&mut self.attention_due)
+            && self.settings.attention
+            && !ctx.input(|i| i.viewport().focused.unwrap_or(true))
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+        }
         // Messages waiting, in the window title (the taskbar shows it).
         // The rates too, when asked for.
         let rates = self

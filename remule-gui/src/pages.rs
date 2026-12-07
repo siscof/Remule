@@ -3553,7 +3553,16 @@ impl App {
                 width: Column::remainder().at_least(240.0).clip(true),
                 cmp: |a, b| by_name(&a.name, &b.name),
                 show: |ui, r| {
-                    let mut t = RichText::new(&r.name).color(result_colour(r, ui));
+                    // A child (another name of the same file) under its
+                    // parent; a parent tells how many it has.
+                    let text = if r.parent.is_some() {
+                        format!("    ↳ {}", r.name)
+                    } else if r.child_count > 0 {
+                        format!("{}  (+{} names)", r.name, r.child_count)
+                    } else {
+                        r.name.clone()
+                    };
+                    let mut t = RichText::new(text).color(result_colour(r, ui));
                     if r.parent.is_some() {
                         t = t.italics();
                     }
@@ -3683,21 +3692,56 @@ impl App {
             self.settings.stats_site_url.clone(),
         );
         let related_ok = self.related_search_offered();
+        // The rows, and the children of those expanded (`CSearchListCtrl`'s
+        // tree), each after its parent.
         let results_shown: Vec<SearchResult> = self
             .search_results
             .iter()
-            .filter(|r| self.result_shown(r))
+            .filter(|r| match r.parent {
+                None => self.result_shown(r),
+                Some(p) => self.results_expanded.contains(&p),
+            })
             .cloned()
             .collect();
+        let mut expand: Option<(Vec<u32>, bool)> = None;
+        let parents: Vec<u32> = self
+            .search_results
+            .iter()
+            .filter(|r| r.child_count > 0)
+            .map(|r| r.ecid)
+            .collect();
         let results = &results_shown;
-        let dbl = table::show(
+        let expanded = &self.results_expanded;
+        let dbl = table::show_grouped(
             ui,
             "results",
             &mut self.search_table,
             results,
             sr_id,
             &cols,
-            |ui, _r, sel| {
+            |ui, r, sel| {
+                // `MP_EXPANDALL`, `MP_COLLAPSEALL`, and the one row.
+                if r.child_count > 0 {
+                    let open = expanded.contains(&r.ecid);
+                    if ui
+                        .button(if open { "Collapse" } else { "Expand" })
+                        .clicked()
+                    {
+                        expand = Some((vec![r.ecid], !open));
+                        ui.close_menu();
+                    }
+                }
+                if !parents.is_empty() {
+                    if ui.button("Expand all").clicked() {
+                        expand = Some((parents.clone(), true));
+                        ui.close_menu();
+                    }
+                    if ui.button("Collapse all").clicked() {
+                        expand = Some((parents.clone(), false));
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                }
                 let chosen: Vec<&SearchResult> =
                     results.iter().filter(|r| sel.contains(&sr_id(r))).collect();
                 if ui.button("Download").clicked() {
@@ -3742,7 +3786,17 @@ impl App {
                     stats_page = Some(h);
                 }
             },
+            |r| r.parent.map(u64::from),
         );
+        if let Some((ids, open)) = expand {
+            for id in ids {
+                if open {
+                    self.results_expanded.insert(id);
+                } else {
+                    self.results_expanded.remove(&id);
+                }
+            }
+        }
         if let Some(url) = stats_page {
             if let Err(e) = crate::local::open_url(&url) {
                 self.notify(false, e);

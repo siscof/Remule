@@ -566,6 +566,8 @@ pub struct App {
     pub more_exhausted: std::collections::HashSet<u32>,
     /// Each browse tab's state, as its progress last told it.
     pub browse_states: std::collections::HashMap<u32, remule_ec::model::BrowseStatus>,
+    /// The search results whose other names are shown, by ECID.
+    pub results_expanded: std::collections::HashSet<u32>,
     /// The preferences dialog: open, and the settings being edited (none
     /// until read).
     pub prefs_open: bool,
@@ -728,6 +730,7 @@ impl App {
             search_tab: 0,
             more_exhausted: Default::default(),
             browse_states: Default::default(),
+            results_expanded: Default::default(),
             prefs_open: false,
             category_edit: None,
             comment_edit: None,

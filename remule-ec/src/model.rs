@@ -2589,6 +2589,8 @@ pub struct SearchResult {
     /// its hybrid ID and port, set for a browse of a peer's files.
     pub client_id: u32,
     pub client_port: u16,
+    /// How many children (other names of the same file) it has.
+    pub child_count: u32,
     /// Its media metadata, as the server or Kad told it (`FT_MEDIA_*`).
     pub media_length: u64,
     pub media_bitrate: u64,
@@ -2596,6 +2598,17 @@ pub struct SearchResult {
     pub media_artist: String,
     pub media_album: String,
     pub media_title: String,
+}
+
+/// Each result's count of children (its other names).
+pub fn count_children(results: &mut [SearchResult]) {
+    let mut n: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    for p in results.iter().filter_map(|r| r.parent) {
+        *n.entry(p).or_default() += 1;
+    }
+    for r in results.iter_mut() {
+        r.child_count = n.get(&r.ecid).copied().unwrap_or(0);
+    }
 }
 
 impl SearchResult {
@@ -2632,6 +2645,7 @@ impl SearchResult {
             directory: t.child_str(EC_TAG_SEARCHFILE_DIRECTORY),
             client_id: t.child_int(EC_TAG_SEARCHFILE_CLIENT_ID) as u32,
             client_port: t.child_int(EC_TAG_SEARCHFILE_CLIENT_PORT) as u16,
+            child_count: 0,
             media_length: t.child_int(EC_TAG_KNOWNFILE_MEDIA_LENGTH),
             media_bitrate: t.child_int(EC_TAG_KNOWNFILE_MEDIA_BITRATE),
             media_codec: t.child_str(EC_TAG_KNOWNFILE_MEDIA_CODEC),
@@ -3369,15 +3383,21 @@ impl Client {
     /// The results of the search by this ID (multi-search), or of the
     /// current one.
     pub fn search_results_of(&mut self, id: Option<u32>) -> Result<Vec<SearchResult>, Error> {
-        let mut p = Packet::new(EC_OP_SEARCH_RESULTS).with_detail(EC_DETAIL_FULL);
+        // The empty `EC_TAG_SEARCH_PARENT` asks for each result's other
+        // names too (same file, other names), each naming its parent.
+        let mut p = Packet::new(EC_OP_SEARCH_RESULTS)
+            .with_detail(EC_DETAIL_FULL)
+            .with(Tag::empty(EC_TAG_SEARCH_PARENT));
         if let Some(id) = id {
             p = p.with(Tag::int(EC_TAG_SEARCH_ID, id.into()));
         }
         let reply = check(self.request(&p)?)?;
-        Ok(reply
+        let mut results: Vec<SearchResult> = reply
             .tags_named(EC_TAG_SEARCHFILE)
             .map(SearchResult::from_tag)
-            .collect())
+            .collect();
+        count_children(&mut results);
+        Ok(results)
     }
 
     /// The searches this daemon keeps (multi-search, `EC_OP_SEARCH_LIST`),
@@ -4329,6 +4349,22 @@ mod remote_password_tests {
 #[cfg(test)]
 mod search_progress_tests {
     use super::*;
+
+    /// The children counted by their parents.
+    #[test]
+    fn children_are_counted() {
+        let r = |ecid: u32, parent: Option<u32>| SearchResult {
+            ecid,
+            parent,
+            ..Default::default()
+        };
+        let mut v = vec![r(1, None), r(2, Some(1)), r(3, Some(1)), r(4, None)];
+        count_children(&mut v);
+        assert_eq!(
+            v.iter().map(|r| r.child_count).collect::<Vec<_>>(),
+            [2, 0, 0, 0]
+        );
+    }
 
     /// A search tab's kind read back as the form's.
     #[test]

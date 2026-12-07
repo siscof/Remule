@@ -69,8 +69,38 @@ pub fn show<T>(
     items: &[T],
     id_of: fn(&T) -> u64,
     cols: &[Col<T>],
-    mut menu: impl FnMut(&mut Ui, &T, &BTreeSet<u64>),
+    menu: impl FnMut(&mut Ui, &T, &BTreeSet<u64>),
 ) -> Option<usize> {
+    show_in(ui, salt, state, items, id_of, cols, menu, None)
+}
+
+/// [`show`] for a list of rows and their children (a search result's
+/// other names): rows sorted among themselves, each followed by its
+/// children, sorted among themselves; `parent_of` names a child's row.
+#[allow(clippy::too_many_arguments)]
+pub fn show_grouped<T>(
+    ui: &mut Ui,
+    salt: &str,
+    state: &mut TableState,
+    items: &[T],
+    id_of: fn(&T) -> u64,
+    cols: &[Col<T>],
+    menu: impl FnMut(&mut Ui, &T, &BTreeSet<u64>),
+    parent_of: fn(&T) -> Option<u64>,
+) -> Option<usize> {
+    show_in(ui, salt, state, items, id_of, cols, menu, Some(parent_of))
+}
+
+/// The rows' order: sorted by the column chosen; with `parent_of`, each
+/// child after its parent (a child whose parent is not listed stands as a
+/// row of its own).
+pub fn order<T>(
+    state: &TableState,
+    items: &[T],
+    id_of: fn(&T) -> u64,
+    cols: &[Col<T>],
+    parent_of: Option<fn(&T) -> Option<u64>>,
+) -> Vec<usize> {
     let mut order: Vec<usize> = (0..items.len()).collect();
     if let Some(c) = cols.get(state.sort_col) {
         order.sort_by(|&a, &b| {
@@ -82,6 +112,37 @@ pub fn show<T>(
             }
         });
     }
+    let Some(parent_of) = parent_of else {
+        return order;
+    };
+    let ids: BTreeSet<u64> = items.iter().map(id_of).collect();
+    let is_child = |i: usize| parent_of(&items[i]).is_some_and(|p| ids.contains(&p));
+    let mut out = Vec::with_capacity(order.len());
+    for &i in order.iter().filter(|&&i| !is_child(i)) {
+        out.push(i);
+        let id = id_of(&items[i]);
+        out.extend(
+            order
+                .iter()
+                .copied()
+                .filter(|&j| is_child(j) && parent_of(&items[j]) == Some(id)),
+        );
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_in<T>(
+    ui: &mut Ui,
+    salt: &str,
+    state: &mut TableState,
+    items: &[T],
+    id_of: fn(&T) -> u64,
+    cols: &[Col<T>],
+    mut menu: impl FnMut(&mut Ui, &T, &BTreeSet<u64>),
+    parent_of: Option<fn(&T) -> Option<u64>>,
+) -> Option<usize> {
+    let order = order(state, items, id_of, cols, parent_of);
     let ctrl = ui.input(|i| i.modifiers.command);
     let mut double = None;
 
@@ -235,6 +296,33 @@ pub fn filter_box(ui: &mut Ui, salt: &str, filter: &mut String, shown: usize, to
 
 #[cfg(test)]
 mod tests {
+    /// Rows sorted, each child after its parent, sorted among its
+    /// siblings; an orphan stands alone.
+    #[test]
+    fn children_follow_their_parents() {
+        // (id, parent, key)
+        type R = (u64, Option<u64>, u32);
+        let cols = [super::Col::<R> {
+            title: "k",
+            width: egui_extras::Column::auto(),
+            cmp: |a, b| a.2.cmp(&b.2),
+            show: |_, _| {},
+        }];
+        let items: Vec<R> = vec![
+            (1, None, 5),
+            (2, Some(1), 9),
+            (3, Some(1), 1),
+            (4, None, 2),
+            (5, Some(99), 3),
+        ];
+        let state = super::TableState::default();
+        let o = super::order(&state, &items, |r| r.0, &cols, Some(|r: &R| r.1));
+        let ids: Vec<u64> = o.iter().map(|&i| items[i].0).collect();
+        assert_eq!(ids, [4, 5, 1, 3, 2]);
+        let flat = super::order(&state, &items, |r| r.0, &cols, None);
+        assert_eq!(flat.len(), 5);
+    }
+
     /// A column hidden and shown again; the last one shown cannot go;
     /// hidden ones past the list's end show it whole.
     #[test]

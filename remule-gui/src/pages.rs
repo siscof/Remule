@@ -2745,11 +2745,50 @@ impl App {
             .id_salt("log")
             .auto_shrink([false, false])
             .stick_to_bottom(true)
+            .max_height((ui.available_height() - 30.0).max(60.0))
             .show(ui, |ui| {
                 for l in self.log_lines() {
                     ui.label(RichText::new(l).monospace().size(12.0));
                 }
             });
+        if !self.show_server_info {
+            self.log_note_row(ui);
+        }
+    }
+
+    /// A line written into the daemon's log (`EC_OP_ADDLOGLINE`), or its
+    /// debug log; marked important, aMule shows it on its status line too.
+    fn log_note_row(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.log_note)
+                    .hint_text("A line to write into the daemon's log")
+                    .desired_width(320.0),
+            );
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.checkbox(&mut self.log_note_important, "Important")
+                .on_hover_text("aMule also shows it on its status line");
+            ui.checkbox(&mut self.log_note_debug, "To the debug log");
+            let text = self.log_note.trim().to_owned();
+            if (ui
+                .add_enabled(!text.is_empty(), egui::Button::new("Write"))
+                .clicked()
+                || enter)
+                && !text.is_empty()
+            {
+                let (debug, important) = (self.log_note_debug, self.log_note_important);
+                self.log_note.clear();
+                self.worker.job(move |c| {
+                    c.add_log_line(&text, debug, important).map(|()| {
+                        if debug {
+                            "Written to the debug log".to_owned()
+                        } else {
+                            "Written to the log".to_owned()
+                        }
+                    })
+                });
+            }
+        });
     }
 
     /// The log's lines, or the servers' messages, that pass the filter.

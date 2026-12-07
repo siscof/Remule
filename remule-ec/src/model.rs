@@ -3122,6 +3122,23 @@ impl Client {
         Ok(reply.message().unwrap_or_default())
     }
 
+    /// A line written into the daemon's log (`EC_OP_ADDLOGLINE`), or its
+    /// debug log (`EC_OP_ADDDEBUGLOGLINE`, under General); `important`
+    /// (`EC_TAG_LOG_TO_STATUS`) makes it one aMule also shows on its
+    /// status line (`AddLogLineC`).
+    pub fn add_log_line(&mut self, text: &str, debug: bool, important: bool) -> Result<(), Error> {
+        let op = if debug {
+            EC_OP_ADDDEBUGLOGLINE
+        } else {
+            EC_OP_ADDLOGLINE
+        };
+        let mut p = Packet::new(op);
+        if important {
+            p = p.with(Tag::empty(EC_TAG_LOG_TO_STATUS));
+        }
+        check(self.request(&p.with(Tag::string(EC_TAG_STRING, text)))?).map(drop)
+    }
+
     /// The debug log (`EC_OP_GET_DEBUGLOG`): in aMule, the same log, with
     /// the debug lines verbose logging lets in.
     pub fn debug_log(&mut self) -> Result<String, Error> {

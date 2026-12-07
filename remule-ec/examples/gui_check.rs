@@ -668,6 +668,15 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         format!("the last log line {last:?}"),
     )?;
     println!("ok: the log's last line: {last}");
+    // A line written into it, then read back there.
+    let note = format!("remule gui_check note {}", std::process::id());
+    c.add_log_line(&note, false, true).map_err(e)?;
+    check(
+        c.log().map_err(e)?.contains(&note),
+        "the line written into the log",
+    )?;
+    c.add_log_line(&note, true, false).map_err(e)?;
+    println!("ok: a line written into the log and read back, one into the debug log");
 
     // The debug log: aMule's is its log; read, then cleared.
     let debug = c.debug_log().map_err(e)?;

@@ -503,6 +503,11 @@ pub struct App {
     pub kad_node: String,
     pub nodes_url: String,
     pub ipfilter_url: String,
+    /// A line to write into the daemon's log: its text, whether to the
+    /// debug log, whether important.
+    pub log_note: String,
+    pub log_note_debug: bool,
+    pub log_note_important: bool,
 
     pub stats_tree: Option<remule_ec::stattree::StatNode>,
     /// The searches the daemon keeps, and the tab shown (0: the current).
@@ -661,6 +666,9 @@ impl App {
             kad_node: String::new(),
             nodes_url: String::new(),
             ipfilter_url: String::new(),
+            log_note: String::new(),
+            log_note_debug: false,
+            log_note_important: false,
             stats_tree: None,
             search_tabs: Vec::new(),
             search_tab: 0,

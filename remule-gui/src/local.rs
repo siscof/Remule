@@ -29,12 +29,27 @@ pub fn part_file(dir: &str, file_name: &str, part_met_id: u64) -> Option<PathBuf
     Some(Path::new(dir).join(name))
 }
 
+/// A web page opened in the desktop's browser (`LaunchUrl`): an http or
+/// https URL only.
+pub fn open_url(url: &str) -> Result<(), String> {
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err(format!("Not a web address: {url}"));
+    }
+    launch(std::ffi::OsStr::new(url)).map_err(|e| format!("Could not open {url}: {e}"))
+}
+
 /// `path` opened by the desktop (`xdg-open`, `open`, `start`), not waited
 /// for.
 pub fn open(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err(format!("{} is not on this machine", path.display()));
     }
+    launch(path.as_os_str()).map_err(|e| format!("Could not open {}: {e}", path.display()))
+}
+
+/// What the desktop opens `what` with, started and not waited for.
+fn launch(what: &std::ffi::OsStr) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     let mut cmd = {
         let mut c = std::process::Command::new("cmd");
@@ -46,15 +61,28 @@ pub fn open(path: &Path) -> Result<(), String> {
     let mut cmd = std::process::Command::new("open");
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let mut cmd = std::process::Command::new("xdg-open");
-    cmd.arg(path)
-        .spawn()
-        .map(drop)
-        .map_err(|e| format!("Could not open {}: {e}", path.display()))
+    cmd.arg(what).spawn().map(drop)
+}
+
+/// The page a file-statistics site shows for a file: its URL with the
+/// hash after it (`GetStatsServerURL() + hash`).
+pub fn stats_url(base: &str, hash_hex: &str) -> String {
+    format!("{}{hash_hex}", base.trim())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_web_pages_are_opened_as_urls() {
+        assert!(open_url("file:///etc/passwd").is_err());
+        assert!(open_url("javascript:x").is_err());
+        assert_eq!(
+            stats_url("https://ed2k.shortypower.org/?hash=", "AB"),
+            "https://ed2k.shortypower.org/?hash=AB"
+        );
+    }
 
     #[test]
     fn here_is_loopback_only() {

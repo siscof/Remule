@@ -50,6 +50,10 @@ pub struct Settings {
     /// When a download completes or a message comes while the window is
     /// not in front: ask for the user's attention (the taskbar flashes).
     pub attention: bool,
+    /// The site that tells about a file by its hash (aMule's
+    /// `StatsServerName`, `StatsServerURL`): "Get NAME for this file".
+    pub stats_site_name: String,
+    pub stats_site_url: String,
     /// The running average's window on the graphs, minutes (aMule's
     /// `StatsAverageMinutes`, 5 by default).
     pub average_minutes: u8,
@@ -122,6 +126,8 @@ impl Default for Settings {
             tray: true,
             attention: true,
             average_minutes: 5,
+            stats_site_name: "Shorty's ED2K stats".into(),
+            stats_site_url: "https://ed2k.shortypower.org/?hash=".into(),
             client_versions: 0,
             sorting: Default::default(),
             hidden_columns: Default::default(),
@@ -1147,6 +1153,18 @@ impl App {
                         "No tray answered on this desktop"
                     },
                 );
+                ui.menu_button("File statistics site", |ui| {
+                    ui.label("Offered as \"Get NAME for this file\" on search results and shared files");
+                    ui.horizontal(|ui| {
+                        ui.label("Name");
+                        ui.text_edit_singleline(&mut self.settings.stats_site_name);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("URL (the hash goes after it)");
+                        ui.text_edit_singleline(&mut self.settings.stats_site_url);
+                    });
+                    ui.label(RichText::new("An empty name offers none.").weak());
+                });
                 ui.checkbox(&mut self.settings.attention, "Ask for attention")
                     .on_hover_text(
                         "When a download completes or a message comes while the window is behind others",

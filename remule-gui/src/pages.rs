@@ -2041,6 +2041,11 @@ impl App {
         let mut delete: Option<Vec<model::SharedFile>> = None;
         let mut details = None;
         let mut open_local: Option<std::path::PathBuf> = None;
+        let mut stats_page: Option<String> = None;
+        let stats_site = (
+            self.settings.stats_site_name.clone(),
+            self.settings.stats_site_url.clone(),
+        );
         let here = crate::local::daemon_is_here(&self.settings.host);
         let can_delete = self.can_delete_complete();
         let shared_shown: Vec<SharedFile> = self
@@ -2082,6 +2087,9 @@ impl App {
                             open_local = target;
                             ui.close_menu();
                         }
+                    }
+                    if let Some(u) = stats_site_item(ui, &stats_site, Some(f.hash)) {
+                        stats_page = Some(u);
                     }
                     if ui.button("Comment and rate…").clicked() {
                         comment = Some((f.hash, f.name.clone(), f.comment.clone(), f.rating));
@@ -2205,6 +2213,11 @@ impl App {
         }
         if let Some(p) = open_local {
             if let Err(e) = crate::local::open(&p) {
+                self.notify(false, e);
+            }
+        }
+        if let Some(url) = stats_page {
+            if let Err(e) = crate::local::open_url(&url) {
                 self.notify(false, e);
             }
         }
@@ -3413,6 +3426,11 @@ impl App {
         let mut dl = None;
         let mut copy_links = None;
         let mut related: Option<Vec<model::Hash>> = None;
+        let mut stats_page: Option<String> = None;
+        let stats_site = (
+            self.settings.stats_site_name.clone(),
+            self.settings.stats_site_url.clone(),
+        );
         let related_ok = self.related_search_offered();
         let results_shown: Vec<SearchResult> = self
             .search_results
@@ -3469,8 +3487,16 @@ impl App {
                     related = Some(chosen.iter().map(|r| r.hash).collect::<Vec<_>>());
                     ui.close_menu();
                 }
+                if let Some(h) = stats_site_item(ui, &stats_site, chosen.first().map(|r| r.hash)) {
+                    stats_page = Some(h);
+                }
             },
         );
+        if let Some(url) = stats_page {
+            if let Err(e) = crate::local::open_url(&url) {
+                self.notify(false, e);
+            }
+        }
         if let Some(hashes) = related {
             self.related_search(&hashes);
         }
@@ -3944,6 +3970,28 @@ const SRV_TCPFLG_RELATEDSEARCH: u64 = 0x40;
 pub fn related_query(hashes: &[model::Hash]) -> String {
     let joined: Vec<String> = hashes.iter().map(model::hash_hex).collect();
     format!("{RELATED_PREFIX}{}", joined.join("::"))
+}
+
+/// "Get NAME for this file" (`MP_RAZORSTATS`), when a site is set: the
+/// page to open for `hash` once clicked.
+fn stats_site_item(
+    ui: &mut Ui,
+    site: &(String, String),
+    hash: Option<model::Hash>,
+) -> Option<String> {
+    let (name, url) = site;
+    let hash = hash?;
+    if name.trim().is_empty() || url.trim().is_empty() {
+        return None;
+    }
+    if ui
+        .button(format!("Get {} for this file", name.trim()))
+        .clicked()
+    {
+        ui.close_menu();
+        return Some(crate::local::stats_url(url, &model::hash_hex(&hash)));
+    }
+    None
 }
 
 /// What is asked before it is done: a window titled `title` asks

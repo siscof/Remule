@@ -545,24 +545,35 @@ impl App {
                             ui.close_menu();
                         }
                         // aMule's Preview: the .part file opened, where
-                        // the daemon is this machine.
+                        // the daemon is this machine; a completed file
+                        // opened as it is ("Open the file").
                         let part = here
-                            .then(|| crate::local::part_file(&f.path, &f.file_name, f.part_met_id))
+                            .then(|| {
+                                if f.is_complete() {
+                                    crate::local::completed_file(true, &f.path, &f.name)
+                                } else {
+                                    crate::local::part_file(&f.path, &f.file_name, f.part_met_id)
+                                }
+                            })
                             .flatten()
                             .filter(|p| p.exists());
                         // And only what aMule previews (`PreviewAvailable`).
-                        let why = crate::local::preview_available(
-                            &f.name,
-                            f.size,
-                            f.bars.as_ref().map(|b| b.gaps.as_slice()),
-                        );
+                        let why = if f.is_complete() {
+                            Ok(())
+                        } else {
+                            crate::local::preview_available(
+                                &f.name,
+                                f.size,
+                                f.bars.as_ref().map(|b| b.gaps.as_slice()),
+                            )
+                        };
                         let why_not = match (&part, why) {
                             (None, _) => "Only with a daemon on this machine",
                             (Some(_), Err(w)) => w,
                             (Some(_), Ok(())) => "",
                         };
                         if ui
-                            .add_enabled(why_not.is_empty(), egui::Button::new("Preview"))
+                            .add_enabled(why_not.is_empty(), egui::Button::new(preview_label(f)))
                             .on_disabled_hover_text(why_not)
                             .clicked()
                         {
@@ -4374,6 +4385,20 @@ fn friend_filter_text(f: &remule_ec::updates::Friend) -> String {
 
 /// The downloads shown, summed: how many, their size and what is done of
 /// it, the speed, the sources and those transferring.
+/// The Preview entry's label, as `CDownloadListCtrl` sets it: the `.part`
+/// file named ("Preview [001.part]"), or "Open the file" once complete.
+pub fn preview_label(f: &PartFile) -> String {
+    if f.is_complete() {
+        return "Open the file".to_owned();
+    }
+    let part = if f.file_name.is_empty() {
+        format!("{:03}.part", f.part_met_id)
+    } else {
+        f.file_name.clone()
+    };
+    format!("Preview [{part}]")
+}
+
 /// The completed downloads among `files`, as the shared files they
 /// became (by hash): what deleting them from disk addresses.
 pub fn completed_shared(files: &[&PartFile], shared: &[SharedFile]) -> Vec<SharedFile> {
@@ -4919,6 +4944,20 @@ mod tree_tests {
 mod state_tests {
     use super::StateFilter;
     use remule_ec::model::{PartFile, PS_COMPLETE, PS_PAUSED};
+
+    /// Preview names the .part file; a finished one is opened.
+    #[test]
+    fn preview_is_labelled_as_amule_labels_it() {
+        let mut f = PartFile {
+            part_met_id: 7,
+            ..Default::default()
+        };
+        assert_eq!(super::preview_label(&f), "Preview [007.part]");
+        f.file_name = "012.part".into();
+        assert_eq!(super::preview_label(&f), "Preview [012.part]");
+        f.status = PS_COMPLETE;
+        assert_eq!(super::preview_label(&f), "Open the file");
+    }
 
     /// Only finished downloads are deleted, as the shared files they are.
     #[test]

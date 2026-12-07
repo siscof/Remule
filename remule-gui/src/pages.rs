@@ -2497,6 +2497,58 @@ impl App {
                     egui::TextEdit::singleline(&mut self.search.availability).desired_width(40.0),
                 );
             });
+            // The media filters (`CSearchMetadataPanel`), when the daemon
+            // takes them.
+            let media = matches!(&self.conn, crate::app::Conn::Connected(i)
+                if i.echoed(remule_ec::codes::EC_TAG_CAN_SEARCH_METADATA));
+            ui.add_enabled_ui(media, |ui| {
+                ui.horizontal(|ui| {
+                    for (label, field) in [
+                        ("Artist:", &mut self.search.artist),
+                        ("Album:", &mut self.search.album),
+                        ("Title:", &mut self.search.title),
+                        ("Codec:", &mut self.search.codec),
+                    ] {
+                        ui.label(label);
+                        ui.add(egui::TextEdit::singleline(field).desired_width(90.0));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Minimum duration:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.search.min_length).desired_width(40.0),
+                    );
+                    egui::ComboBox::from_id_salt("length_unit")
+                        .selected_text(if self.search.length_in_seconds {
+                            "seconds"
+                        } else {
+                            "minutes"
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.search.length_in_seconds,
+                                false,
+                                "minutes",
+                            );
+                            ui.selectable_value(
+                                &mut self.search.length_in_seconds,
+                                true,
+                                "seconds",
+                            );
+                        });
+                    ui.label("Minimum bitrate (kbps):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.search.min_bitrate)
+                            .desired_width(50.0),
+                    );
+                });
+            })
+            .response
+            .on_hover_text(if media {
+                "Kad applies these filters; eD2k servers may ignore them"
+            } else {
+                "The connected daemon does not support media filters"
+            });
         });
         if start && !self.search.text.trim().is_empty() {
             match (
@@ -2511,7 +2563,29 @@ impl App {
                 }),
             ) {
                 (Some(min_size), Some(max_size), Ok(availability)) => {
+                    let media = matches!(&self.conn, crate::app::Conn::Connected(i)
+                        if i.echoed(remule_ec::codes::EC_TAG_CAN_SEARCH_METADATA));
+                    let Some((min_length, min_bitrate)) = media_numbers(&self.search) else {
+                        self.notify(
+                            false,
+                            "The duration and bitrate must be numbers, at most a day and 1000000 kbps",
+                        );
+                        return;
+                    };
+                    let text = |s: &String| {
+                        if media {
+                            s.trim().to_owned()
+                        } else {
+                            String::new()
+                        }
+                    };
                     let params = SearchParams {
+                        min_length: if media { min_length } else { 0 },
+                        min_bitrate: if media { min_bitrate } else { 0 },
+                        codec: text(&self.search.codec),
+                        title: text(&self.search.title),
+                        album: text(&self.search.album),
+                        artist: text(&self.search.artist),
                         text: self.search.text.clone(),
                         file_type: FILE_TYPES[self.search.file_type].1.to_owned(),
                         extension: self
@@ -3462,4 +3536,22 @@ mod link_tests {
             format!("ed2k://|file|a_b.iso|5|{}|/", "AB".repeat(16))
         );
     }
+}
+
+/// The media filter's numbers as typed: the least duration in seconds and
+/// the least bitrate, blank as 0; None when either is not a number or
+/// is more than the daemon takes.
+fn media_numbers(f: &crate::app::SearchForm) -> Option<(u64, u64)> {
+    let num = |s: &str| {
+        let s = s.trim();
+        if s.is_empty() {
+            Some(0)
+        } else {
+            s.parse::<u64>().ok()
+        }
+    };
+    let length = num(&f.min_length)?.checked_mul(if f.length_in_seconds { 1 } else { 60 })?;
+    let bitrate = num(&f.min_bitrate)?;
+    (length <= model::SEARCH_MAX_MIN_LENGTH && bitrate <= model::SEARCH_MAX_MIN_BITRATE)
+        .then_some((length, bitrate))
 }

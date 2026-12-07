@@ -530,6 +530,15 @@ pub struct SearchForm {
     pub min_mb: String,
     pub max_mb: String,
     pub availability: String,
+    /// The media filters, as typed: the least duration (in minutes, or
+    /// seconds), the least bitrate, and the words to find.
+    pub min_length: String,
+    pub length_in_seconds: bool,
+    pub min_bitrate: String,
+    pub codec: String,
+    pub title: String,
+    pub album: String,
+    pub artist: String,
     pub running: bool,
 }
 
@@ -642,6 +651,13 @@ impl App {
                 min_mb: String::new(),
                 max_mb: String::new(),
                 availability: String::new(),
+                min_length: String::new(),
+                length_in_seconds: false,
+                min_bitrate: String::new(),
+                codec: String::new(),
+                title: String::new(),
+                album: String::new(),
+                artist: String::new(),
                 running: false,
             },
         };

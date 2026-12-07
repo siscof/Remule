@@ -1929,6 +1929,32 @@ pub struct SearchParams {
     pub min_size: u64,
     pub max_size: u64,
     pub availability: u32,
+    /// The media filters (`CSearchMetadataPanel`), sent only to a daemon
+    /// that echoed `EC_TAG_CAN_SEARCH_METADATA`: the least length in
+    /// seconds and bitrate in kbps, and words the codec, title, album and
+    /// artist must hold.
+    pub min_length: u64,
+    pub min_bitrate: u64,
+    pub codec: String,
+    pub title: String,
+    pub album: String,
+    pub artist: String,
+}
+
+/// `SEARCH_MAX_MIN_DURATION_SECONDS`, `SEARCH_MAX_MIN_BITRATE_KBPS`: the
+/// most a media filter may ask; the daemon refuses more.
+pub const SEARCH_MAX_MIN_LENGTH: u64 = 86_400;
+pub const SEARCH_MAX_MIN_BITRATE: u64 = 1_000_000;
+
+impl SearchParams {
+    /// Any media filter set (`SearchFormHasMediaFilters`).
+    pub fn has_media_filters(&self) -> bool {
+        self.min_length > 0
+            || self.min_bitrate > 0
+            || [&self.codec, &self.title, &self.album, &self.artist]
+                .iter()
+                .any(|s| !s.trim().is_empty())
+    }
 }
 
 pub const FILE_TYPES: [(&str, &str); 8] = [
@@ -2320,6 +2346,22 @@ impl Client {
         }
         if params.max_size != 0 {
             t = t.with(Tag::int(EC_TAG_SEARCH_MAX_SIZE, params.max_size));
+        }
+        if params.min_bitrate != 0 {
+            t = t.with(Tag::int(EC_TAG_SEARCH_MIN_BITRATE, params.min_bitrate));
+        }
+        if params.min_length != 0 {
+            t = t.with(Tag::int(EC_TAG_SEARCH_MIN_LENGTH, params.min_length));
+        }
+        for (name, v) in [
+            (EC_TAG_SEARCH_CODEC, &params.codec),
+            (EC_TAG_SEARCH_TITLE, &params.title),
+            (EC_TAG_SEARCH_ALBUM, &params.album),
+            (EC_TAG_SEARCH_ARTIST, &params.artist),
+        ] {
+            if !v.trim().is_empty() {
+                t = t.with(Tag::string(name, v.trim()));
+            }
         }
         let reply = check(self.request(&Packet::new(EC_OP_SEARCH_START).with(t))?)?;
         Ok(reply.message().unwrap_or_default())

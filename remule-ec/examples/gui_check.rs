@@ -260,6 +260,24 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         Err(x) => return Err(format!("version check: {x}")),
     }
 
+    // The media filters: offered, and a duration over a day refused.
+    check(
+        c.info().echoed(EC_TAG_CAN_SEARCH_METADATA),
+        "no EC_TAG_CAN_SEARCH_METADATA at login",
+    )?;
+    match c.search_start(
+        SearchKind::Local,
+        &SearchParams {
+            text: "interop".into(),
+            min_length: remule_ec::model::SEARCH_MAX_MIN_LENGTH + 1,
+            ..Default::default()
+        },
+    ) {
+        Err(remule_ec::Error::Failed(m)) if m == "Invalid media search filter." => {}
+        other => return Err(format!("a duration over a day: {other:?}")),
+    }
+    println!("ok: media filters offered, one out of range refused");
+
     // Searches: a local search, its progress until done, its result.
     let note = c
         .search_start(

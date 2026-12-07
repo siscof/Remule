@@ -588,6 +588,9 @@ pub struct App {
 
     pub friends: Vec<remule_ec::updates::Friend>,
     pub friends_table: TableState,
+    /// The client lists' filter (Uploads, Queue, Clients) and the friends'.
+    pub clients_filter: String,
+    pub friends_filter: String,
     /// The conversations, and whether the daemon keeps them for us.
     pub chat: crate::chat::ChatState,
     pub chat_enabled: bool,
@@ -732,6 +735,8 @@ impl App {
             clients_tab: ClientsTab::Uploads,
             friends: Vec::new(),
             friends_table: TableState::default(),
+            clients_filter: String::new(),
+            friends_filter: String::new(),
             chat: Default::default(),
             chat_enabled: false,
             title: window_title(0, 0, None),

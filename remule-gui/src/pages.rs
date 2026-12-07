@@ -995,7 +995,7 @@ impl App {
             ClientsTab::Known => self.clients_tab = ClientsTab::Clients,
             _ => {}
         }
-        let shown: Vec<(Peer, crate::bars::Bar)> = self
+        let in_tab: Vec<&Peer> = self
             .clients
             .iter()
             .filter(|c| match self.clients_tab {
@@ -1003,6 +1003,12 @@ impl App {
                 ClientsTab::Queue => c.upload_state == upload_state::ON_QUEUE,
                 _ => true,
             })
+            .collect();
+        let total = in_tab.len();
+        let filter = self.clients_filter.clone();
+        let shown: Vec<(Peer, crate::bars::Bar)> = in_tab
+            .into_iter()
+            .filter(|c| table::matches(&filter, &client_filter_text(c)))
             .map(|c| {
                 // What it has of the file it asks for (`ColumnUserAvailable`).
                 let file = self.shared.iter().find(|f| f.ecid == c.upload_file_id);
@@ -1114,6 +1120,15 @@ impl App {
         let mut details = None;
         let mut write = None;
         let chat = self.chat_enabled;
+        ui.horizontal(|ui| {
+            table::filter_box(
+                ui,
+                "clients_filter",
+                &mut self.clients_filter,
+                shown.len(),
+                total,
+            );
+        });
         table::show(
             ui,
             "clients",
@@ -3670,6 +3685,29 @@ fn stat_node(ui: &mut Ui, n: &remule_ec::stattree::StatNode, path: &str, depth: 
         });
 }
 
+/// What a client list's filter looks in: the name, the software, the
+/// address, the files it is sent and asks for.
+fn client_filter_text(c: &remule_ec::updates::Peer) -> String {
+    format!(
+        "{} {} {} {} {}",
+        c.name,
+        c.software_text(),
+        c.address(),
+        c.upload_file,
+        c.remote_filename
+    )
+}
+
+/// What the friends' filter looks in: the name, the address, the hash.
+fn friend_filter_text(f: &remule_ec::updates::Friend) -> String {
+    format!(
+        "{} {} {}",
+        f.name,
+        f.address(),
+        f.hash.map(|h| model::hash_hex(&h)).unwrap_or_default()
+    )
+}
+
 /// What is asked before it is done: a window titled `title` asks
 /// `question` over the `names` concerned; `button` does `job`.
 pub struct Confirm {
@@ -3868,10 +3906,26 @@ impl App {
         let mut browse = None;
         let mut write = None;
         let chat = self.chat_enabled;
-        let friends = &self.friends;
-        if friends.is_empty() {
+        if self.friends.is_empty() {
             ui.label("No friends yet. Add one by address, as ip:port.");
+        } else {
+            let shown = self
+                .friends
+                .iter()
+                .filter(|f| table::matches(&self.friends_filter, &friend_filter_text(f)))
+                .count();
+            let total = self.friends.len();
+            ui.horizontal(|ui| {
+                table::filter_box(ui, "friends_filter", &mut self.friends_filter, shown, total);
+            });
         }
+        let friends: Vec<remule_ec::updates::Friend> = self
+            .friends
+            .iter()
+            .filter(|f| table::matches(&self.friends_filter, &friend_filter_text(f)))
+            .cloned()
+            .collect();
+        let friends = &friends;
         table::show(
             ui,
             "friends",

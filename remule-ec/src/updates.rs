@@ -177,6 +177,63 @@ pub struct Peer {
     pub country: String,
     pub is_friend: bool,
     pub connected: bool,
+    /// Its ID (`GetUserIDHybrid`): its address, or a LowID below 2^24.
+    pub user_id: u32,
+    /// Where we learnt of it as a source (`ESourceFrom`).
+    pub source_from: u8,
+    /// The server it is on, when told.
+    pub server_ip: [u8; 4],
+    pub server_port: u16,
+    pub server_name: String,
+    /// Its secure identification (`EIdentState`), its obfuscation
+    /// (`EObfuscationState`), whether it speaks the extended protocol, its
+    /// Kad port (0: not on Kad), its operating system and mod.
+    pub ident_state: u8,
+    pub obfuscation: u8,
+    pub ext_protocol: bool,
+    pub kad_port: u16,
+    pub os_info: String,
+    pub mod_version: String,
+    /// What it sent us this session.
+    pub transferred_down: u64,
+}
+
+/// `ESourceFrom`, as the lists name it.
+pub fn source_from_text(from: u8) -> &'static str {
+    match from {
+        1 => "Local server",
+        2 => "Remote server",
+        3 => "Kad",
+        4 => "Source exchange",
+        5 => "Passive",
+        6 => "Link",
+        7 => "Source seeds",
+        8 => "Search result",
+        _ => "",
+    }
+}
+
+/// `CClientRef::GetSecureIdentTextStatus`, from its `EIdentState`.
+pub fn ident_text(state: u8) -> &'static str {
+    match state {
+        0 => "Not supported",
+        1 => "Not complete",
+        2 => "Verified - OK",
+        3 => "Failed",
+        4 => "Bad Guy",
+        _ => "N/A",
+    }
+}
+
+/// `EObfuscationState`, as `CClientDetailDialog` words it.
+pub fn obfuscation_text(state: u8) -> &'static str {
+    match state {
+        1 => "Enabled",
+        2 => "Supported",
+        3 => "Not supported",
+        4 => "Disabled",
+        _ => "Unknown",
+    }
 }
 
 /// `GetClientSoftware`'s name for an `SO_*` value.
@@ -429,6 +486,20 @@ fn peer_of(t: &Tag) -> Peer {
         country: t.child_str(EC_TAG_CLIENT_COUNTRY),
         is_friend: t.child_int(EC_TAG_CLIENT_IS_FRIEND) != 0,
         connected: t.child_int(EC_TAG_CLIENT_CONNECTED) != 0,
+        user_id: t.child_int(EC_TAG_CLIENT_USER_ID) as u32,
+        source_from: t.child_int(EC_TAG_CLIENT_FROM) as u8,
+        server_ip: (t.child_int(EC_TAG_CLIENT_SERVER_IP) as u32).to_le_bytes(),
+        server_port: t.child_int(EC_TAG_CLIENT_SERVER_PORT) as u16,
+        server_name: t.child_str(EC_TAG_CLIENT_SERVER_NAME),
+        ident_state: t
+            .child(EC_TAG_CLIENT_IDENT_STATE)
+            .map_or(u8::MAX, |s| s.as_int() as u8),
+        obfuscation: t.child_int(EC_TAG_CLIENT_OBFUSCATION_STATUS) as u8,
+        ext_protocol: t.child_int(EC_TAG_CLIENT_EXT_PROTOCOL) != 0,
+        kad_port: t.child_int(EC_TAG_CLIENT_KAD_PORT) as u16,
+        os_info: t.child_str(EC_TAG_CLIENT_OS_INFO),
+        mod_version: t.child_str(EC_TAG_CLIENT_MOD_VERSION),
+        transferred_down: t.child_int(EC_TAG_PARTFILE_SIZE_XFER),
     }
 }
 

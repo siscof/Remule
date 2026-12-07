@@ -5,7 +5,7 @@
 
 use eframe::egui::{self, RichText};
 use remule_ec::model::{self, PartFile, Server, SharedFile};
-use remule_ec::updates::Peer;
+use remule_ec::updates::{self, Peer};
 
 use crate::app::App;
 use crate::fmt;
@@ -198,7 +198,7 @@ pub fn client(c: &Peer) -> Details {
     let rows = vec![
         ("User name", c.name.clone()),
         ("User hash", model::hash_hex(&c.hash)),
-        ("Software", c.software_text()),
+        ("Software", client_software(c)),
         ("Address", c.address()),
         ("Country", c.country.clone()),
         ("Upload", c.upload_state_text().to_owned()),
@@ -217,10 +217,77 @@ pub fn client(c: &Peer) -> Details {
             ),
         ),
         ("Received from them", fmt::bytes(c.downloaded_total)),
+        ("Received this session", fmt::bytes(c.transferred_down)),
         ("Friend", if c.is_friend { "yes" } else { "no" }.into()),
         ("Connected", if c.connected { "yes" } else { "no" }.into()),
+        // ClientDetailDialog's.
+        ("ID", id_text(c.user_id)),
+        ("Server", client_server(c)),
+        (
+            "Secure ident",
+            updates::ident_text(c.ident_state).to_owned(),
+        ),
+        (
+            "Obfuscation",
+            updates::obfuscation_text(c.obfuscation).to_owned(),
+        ),
+        (
+            "Kad",
+            if c.kad_port > 0 {
+                format!("Connected (port {})", c.kad_port)
+            } else {
+                "Disconnected".into()
+            },
+        ),
+        (
+            "Extended protocol",
+            if c.ext_protocol { "yes" } else { "no" }.into(),
+        ),
+        (
+            "Found by",
+            updates::source_from_text(c.source_from).to_owned(),
+        ),
     ];
     (format!("Client: {}", c.name), rows)
+}
+
+/// `CClientDetailDialog`'s ID: the number, and whether it is a LowID
+/// (below 2^24).
+fn id_text(id: u32) -> String {
+    if id == 0 {
+        "-".into()
+    } else {
+        let low = if id < 0x0100_0000 { "LowID" } else { "HighID" };
+        format!("{id} ({low})")
+    }
+}
+
+/// Its software, its mod, and its operating system when told
+/// (`FormatClientSoftware`, then " (os)").
+fn client_software(c: &Peer) -> String {
+    let mut t = c.software_text();
+    if !c.mod_version.is_empty() {
+        t += &format!(" [{}]", c.mod_version);
+    }
+    if !c.os_info.is_empty() {
+        t += &format!(" ({})", c.os_info);
+    }
+    t
+}
+
+/// The server a client is on, "Unknown" when not told.
+fn client_server(c: &Peer) -> String {
+    if c.server_ip == [0; 4] {
+        "Unknown".into()
+    } else {
+        let [a, b, x, d] = c.server_ip;
+        let addr = format!("{a}.{b}.{x}.{d}:{}", c.server_port);
+        if c.server_name.is_empty() {
+            addr
+        } else {
+            format!("{} ({addr})", c.server_name)
+        }
+    }
 }
 
 /// A server's details.
@@ -324,6 +391,36 @@ mod tests {
         assert_eq!(get("Lost to corruption"), fmt::bytes(9_728_000));
         assert_eq!(get("Packets saved by ICH"), "3");
         assert_eq!(get("Part file"), "007.part.met");
+    }
+
+    /// A client's identification, server, Kad and where it was found.
+    #[test]
+    fn a_client_is_detailed() {
+        let c = Peer {
+            name: "bob".into(),
+            user_id: 1234,
+            server_ip: [10, 0, 0, 1],
+            server_port: 4242,
+            server_name: "srv".into(),
+            ident_state: 2,
+            obfuscation: 1,
+            kad_port: 4672,
+            source_from: 4,
+            os_info: "Linux".into(),
+            ..Default::default()
+        };
+        let (_, rows) = client(&c);
+        let get = |k: &str| rows.iter().find(|r| r.0 == k).unwrap().1.clone();
+        assert_eq!(get("ID"), "1234 (LowID)");
+        assert_eq!(get("Server"), "srv (10.0.0.1:4242)");
+        assert_eq!(get("Secure ident"), "Verified - OK");
+        assert_eq!(get("Obfuscation"), "Enabled");
+        assert_eq!(get("Kad"), "Connected (port 4672)");
+        assert_eq!(get("Found by"), "Source exchange");
+        assert!(get("Software").ends_with("(Linux)"));
+        let (_, rows) = client(&Peer::default());
+        let get = |k: &str| rows.iter().find(|r| r.0 == k).unwrap().1.clone();
+        assert_eq!((get("ID"), get("Server")), ("-".into(), "Unknown".into()));
     }
 
     /// A shared file's ratio: all it sent over its size.

@@ -4582,6 +4582,8 @@ impl App {
         let mut remove = None;
         let mut slot = None;
         let mut browse = None;
+        let mut friend_details = None;
+        let clients = &self.clients;
         let mut write = None;
         let chat = self.chat_enabled;
         if self.friends.is_empty() {
@@ -4612,6 +4614,11 @@ impl App {
             friend_id,
             &cols,
             |ui, f, _sel| {
+                if ui.button("Show details…").clicked() {
+                    let c = clients.iter().find(|c| f.client != 0 && c.ecid == f.client);
+                    friend_details = Some(crate::details::friend(f, c));
+                    ui.close_menu();
+                }
                 if chat && ui.button("Send message").clicked() {
                     write = Some((
                         remule_ec::chat::ChatTarget::new(f.hash, f.ip, f.port),
@@ -4643,6 +4650,9 @@ impl App {
                 }
             },
         );
+        if friend_details.is_some() {
+            self.details = friend_details;
+        }
         if let Some(ecid) = browse {
             self.worker.job(move |c| {
                 c.friend_browse(ecid)

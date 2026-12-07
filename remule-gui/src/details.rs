@@ -341,6 +341,35 @@ pub fn server(s: &Server) -> Details {
     (format!("Server: {}", s.name), rows)
 }
 
+/// A friend (`FriendListCtrl`'s Show Details): who it is and where, its
+/// slot, and, while the daemon sees it as a client, that client's
+/// details after.
+pub fn friend(f: &updates::Friend, client: Option<&Peer>) -> Details {
+    let mut rows = vec![
+        ("User name", f.name.clone()),
+        (
+            "User hash",
+            f.hash
+                .map(|h| model::hash_hex(&h))
+                .unwrap_or_else(|| "not known yet".into()),
+        ),
+        ("Address", f.address()),
+        ("Connected", if f.connected { "yes" } else { "no" }.into()),
+        (
+            "Friend slot",
+            if f.friend_slot { "given" } else { "not given" }.into(),
+        ),
+    ];
+    if let Some(c) = client {
+        let (_, more) = self::client(c);
+        rows.extend(
+            more.into_iter()
+                .filter(|(k, _)| !matches!(*k, "User name" | "User hash" | "Address")),
+        );
+    }
+    (format!("Friend: {}", f.name), rows)
+}
+
 impl App {
     pub fn show_download(&mut self, f: &PartFile) {
         self.details = Some(download(f, now()));
@@ -380,6 +409,29 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A friend's details, with its client's when there is one.
+    #[test]
+    fn a_friends_details() {
+        let f = updates::Friend {
+            name: "pal".into(),
+            ip: [10, 0, 0, 1],
+            port: 4662,
+            friend_slot: true,
+            ..Default::default()
+        };
+        let (title, rows) = friend(&f, None);
+        assert_eq!(title, "Friend: pal");
+        assert!(rows.contains(&("User hash", "not known yet".into())));
+        assert!(rows.contains(&("Friend slot", "given".into())));
+        let c = Peer {
+            software: 0,
+            ..Default::default()
+        };
+        let (_, more) = friend(&f, Some(&c));
+        assert!(more.len() > rows.len());
+        assert_eq!(more.iter().filter(|(k, _)| *k == "User name").count(), 1);
+    }
 
     /// Never, now, or how long ago.
     #[test]

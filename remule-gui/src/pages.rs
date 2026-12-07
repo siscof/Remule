@@ -2936,6 +2936,7 @@ impl App {
             start |= edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if !self.settings.search_history.is_empty() {
                 let mut again = None;
+                let mut clear = false;
                 ui.menu_button("▾", |ui| {
                     for h in &self.settings.search_history {
                         if ui.button(h).clicked() {
@@ -2943,11 +2944,20 @@ impl App {
                             ui.close_menu();
                         }
                     }
+                    // `CSearchDlg`'s "Clear Search History".
+                    ui.separator();
+                    if ui.button("Clear search history").clicked() {
+                        clear = true;
+                        ui.close_menu();
+                    }
                 })
                 .response
                 .on_hover_text("Recent searches");
                 if let Some(h) = again {
                     self.search.text = h;
+                }
+                if clear {
+                    self.settings.search_history.clear();
                 }
             }
             egui::ComboBox::from_id_salt("kind")

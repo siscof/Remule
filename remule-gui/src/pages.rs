@@ -3928,7 +3928,16 @@ impl App {
                         }
                     })
                 });
-                if ui.button("Copy ed2k link").clicked() {
+                // Singular or plural, as the results chosen.
+                let single = chosen.len() == 1;
+                if ui
+                    .button(if single {
+                        "Copy ed2k link"
+                    } else {
+                        "Copy ed2k links"
+                    })
+                    .clicked()
+                {
                     copy_links = Some(
                         chosen
                             .iter()
@@ -3938,7 +3947,14 @@ impl App {
                     );
                     ui.close_menu();
                 }
-                if ui.button("Copy magnet link").clicked() {
+                if ui
+                    .button(if single {
+                        "Copy magnet link"
+                    } else {
+                        "Copy magnet links"
+                    })
+                    .clicked()
+                {
                     copy_links = Some(
                         chosen
                             .iter()
@@ -3948,13 +3964,18 @@ impl App {
                     );
                     ui.close_menu();
                 }
-                // `MP_GETCOMMENTS`: what others say of it.
+                // `MP_GETCOMMENTS`: what others say of it, for one
+                // result (it opens one window).
                 if ui
                     .add_enabled(
-                        !r.comments.is_empty(),
+                        single && !r.comments.is_empty(),
                         egui::Button::new("Show all comments"),
                     )
-                    .on_disabled_hover_text("Nobody has commented on it")
+                    .on_disabled_hover_text(if single {
+                        "Nobody has commented on it"
+                    } else {
+                        "For one result at a time"
+                    })
                     .clicked()
                 {
                     comments = Some(crate::details::result_comments(r));

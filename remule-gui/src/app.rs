@@ -723,17 +723,11 @@ impl App {
             confirm: None,
             shared: Vec::new(),
             // The media columns hidden until asked for, as aMule has them.
-            shared_table: TableState {
-                hidden: (14..20).collect(),
-                ..TableState::sorted_by(0, false)
-            },
+            shared_table: TableState::sorted_by(0, false).with_hidden(14..20),
             servers: Vec::new(),
             // The flags are diagnostics, hidden until asked for, as in
             // aMule's release builds.
-            servers_table: TableState {
-                hidden: [12, 13].into(),
-                ..TableState::sorted_by(2, true)
-            },
+            servers_table: TableState::sorted_by(2, true).with_hidden([12, 13]),
             new_server_addr: String::new(),
             new_server_name: String::new(),
             server_met_url: String::new(),
@@ -811,10 +805,8 @@ impl App {
                 t.sort_col = col;
                 t.descending = desc;
             }
-            if let Some(h) = hidden.get(name) {
-                t.hidden = h.iter().copied().collect();
-            }
         }
+        apply_hidden_columns(app.tables(), &hidden);
         app
     }
 
@@ -1781,14 +1773,31 @@ impl eframe::App for App {
             .map(|(name, t)| (name.to_owned(), (t.sort_col, t.descending)))
             .collect();
         self.settings.sorting = sorting;
-        let hidden = self
-            .tables()
-            .into_iter()
-            .filter(|(_, t)| !t.hidden.is_empty())
-            .map(|(name, t)| (name.to_owned(), t.hidden.iter().copied().collect()))
-            .collect();
-        self.settings.hidden_columns = hidden;
+        self.settings.hidden_columns = hidden_columns(self.tables());
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
+    }
+}
+
+/// Each list's hidden columns, to keep: every list, those showing every
+/// column too (left out, one would start with its defaults again).
+fn hidden_columns<'a>(
+    tables: impl IntoIterator<Item = (&'static str, &'a mut TableState)>,
+) -> std::collections::BTreeMap<String, Vec<usize>> {
+    tables
+        .into_iter()
+        .map(|(name, t)| (name.to_owned(), t.hidden.iter().copied().collect()))
+        .collect()
+}
+
+/// The hidden columns kept, put back; a list not kept keeps its defaults.
+fn apply_hidden_columns<'a>(
+    tables: impl IntoIterator<Item = (&'static str, &'a mut TableState)>,
+    kept: &std::collections::BTreeMap<String, Vec<usize>>,
+) {
+    for (name, t) in tables {
+        if let Some(h) = kept.get(name) {
+            t.hidden = h.iter().copied().collect();
+        }
     }
 }
 
@@ -1827,6 +1836,22 @@ fn title_rates(up: u64, down: u64) -> String {
 #[cfg(test)]
 mod settings_tests {
     use super::{add_profile, can_save_profile, Settings};
+    use crate::table::TableState;
+
+    /// A list showing every column stays so; one never saved keeps its
+    /// defaults.
+    #[test]
+    fn every_column_shown_is_kept() {
+        let mut shared = TableState::default().with_hidden(14..20);
+        shared.show_all_columns();
+        let kept = super::hidden_columns([("shared", &mut shared)]);
+        assert_eq!(kept.get("shared"), Some(&Vec::new()));
+        let mut again = TableState::default().with_hidden(14..20);
+        let mut servers = TableState::default().with_hidden([12, 13]);
+        super::apply_hidden_columns([("shared", &mut again), ("servers", &mut servers)], &kept);
+        assert!(again.hidden.is_empty());
+        assert_eq!(servers.hidden, [12, 13].into());
+    }
 
     /// Settings saved before the saved daemons existed still load, as
     /// they were; the new list starts empty.

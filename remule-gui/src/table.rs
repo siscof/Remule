@@ -24,6 +24,8 @@ pub struct TableState {
     pub selected: BTreeSet<u64>,
     /// The columns hidden, by index.
     pub hidden: BTreeSet<usize>,
+    /// Those hidden until asked for, as the list starts.
+    pub default_hidden: BTreeSet<usize>,
 }
 
 impl TableState {
@@ -33,7 +35,20 @@ impl TableState {
             descending,
             selected: BTreeSet::new(),
             hidden: BTreeSet::new(),
+            default_hidden: BTreeSet::new(),
         }
+    }
+
+    /// A list whose columns `hidden` start hidden.
+    pub fn with_hidden(mut self, hidden: impl IntoIterator<Item = usize>) -> Self {
+        self.default_hidden = hidden.into_iter().collect();
+        self.hidden = self.default_hidden.clone();
+        self
+    }
+
+    /// `RestoreColumnLayout(false)`: every column shown, widths kept.
+    pub fn show_all_columns(&mut self) {
+        self.hidden.clear();
     }
 
     /// Hide column `i` of `count`, or show it again; the last one shown
@@ -196,6 +211,17 @@ fn show_in<T>(
                                 if ui.checkbox(&mut shown, c.title).changed() {
                                     state.toggle_column(j, cols.len());
                                 }
+                            }
+                            ui.separator();
+                            if ui
+                                .add_enabled(
+                                    !state.hidden.is_empty(),
+                                    egui::Button::new("Show all columns (keep widths)"),
+                                )
+                                .clicked()
+                            {
+                                state.show_all_columns();
+                                ui.close_menu();
                             }
                         });
                 });

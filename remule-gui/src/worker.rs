@@ -74,6 +74,8 @@ pub enum Update {
     /// The daemon's latest log line, asked at login, for the status bar
     /// until new lines come with the statistics.
     LastLog(String),
+    /// The user's nick, asked at login (for the feedback copied).
+    Nick(String),
     /// "More" asked of a search (0: the current one): whether it can be
     /// widened again, when the daemon tells.
     SearchMore {
@@ -378,6 +380,7 @@ impl Loop {
                     Ok(mut c) => {
                         let info = c.info().clone();
                         let last = c.last_log_entry().unwrap_or_default();
+                        let nick = c.core_prefs().map(|p| p.nick).unwrap_or_default();
                         self.client = Some(c);
                         self.due = Due::default();
                         // A new connection: the daemon sends everything anew.
@@ -391,6 +394,7 @@ impl Loop {
                         self.chat_captchas.clear();
                         self.send(Update::Connected(info));
                         self.send(Update::LastLog(last));
+                        self.send(Update::Nick(nick));
                     }
                     Err(e) => {
                         let auth = matches!(e, Error::Auth(_));

@@ -475,6 +475,8 @@ pub struct App {
     /// The daemon's last log line when we logged in
     /// (`EC_OP_GET_LAST_LOG_ENTRY`): the status bar's until a new one.
     pub last_log: String,
+    /// The daemon's user nick, read at login.
+    pub nick: String,
     pub notices: VecDeque<(Instant, bool, String)>,
 
     pub downloads: Vec<PartFile>,
@@ -665,6 +667,7 @@ impl App {
             log: VecDeque::new(),
             attention_due: false,
             last_log: String::new(),
+            nick: String::new(),
             notices: VecDeque::new(),
             downloads: Vec::new(),
             downloads_table: TableState::sorted_by(0, false),
@@ -1007,6 +1010,7 @@ impl App {
                 Update::ServerIds(s) => self.server_ids = s,
                 Update::ServerInfo(t) => self.server_info = t,
                 Update::LastLog(l) => self.last_log = l,
+                Update::Nick(n) => self.nick = n,
                 Update::Friends(f) => {
                     self.friends_table
                         .retain(|id| f.iter().any(|x| u64::from(x.ecid) == id));

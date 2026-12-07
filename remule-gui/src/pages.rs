@@ -370,6 +370,8 @@ impl App {
         let mut details: Option<PartFile> = None;
         let mut set_cat: Option<(Vec<(model::Hash, u32)>, u32)> = None;
         let mut preview: Option<std::path::PathBuf> = None;
+        let shared_now = self.shared.clone();
+        let nick = self.nick.clone();
         let here = crate::local::daemon_is_here(&self.settings.host);
         // The category tab shown: its downloads only (0, "All": every one).
         let shown: Vec<PartFile> = self
@@ -470,6 +472,21 @@ impl App {
                             .collect::<Vec<_>>();
                         if ui.button("Details…").clicked() {
                             details = Some(f.clone());
+                            ui.close_menu();
+                        }
+                        if ui.button("Copy feedback to clipboard").clicked() {
+                            let parts: Vec<String> = one
+                                .iter()
+                                .map(|d| {
+                                    let up = shared_now
+                                        .iter()
+                                        .find(|s| s.hash == d.hash)
+                                        .map(UploadFigures::of)
+                                        .unwrap_or_default();
+                                    download_feedback(d, up)
+                                })
+                                .collect();
+                            copy_links = Some(feedback(&nick, &parts));
                             ui.close_menu();
                         }
                         // aMule's Preview: the .part file opened, where
@@ -2083,6 +2100,7 @@ impl App {
         let mut delete: Option<Vec<model::SharedFile>> = None;
         let mut details = None;
         let mut open_local: Option<std::path::PathBuf> = None;
+        let nick = self.nick.clone();
         let mut stats_page: Option<String> = None;
         let stats_site = (
             self.settings.stats_site_name.clone(),
@@ -2132,6 +2150,15 @@ impl App {
                     }
                     if let Some(u) = stats_site_item(ui, &stats_site, Some(f.hash)) {
                         stats_page = Some(u);
+                    }
+                    if ui.button("Copy feedback to clipboard").clicked() {
+                        let parts: Vec<String> = shared
+                            .iter()
+                            .filter(|x| sel.contains(&sf_id(x)))
+                            .map(|x| known_feedback(&x.name, x.size, UploadFigures::of(x)))
+                            .collect();
+                        copy_links = Some(feedback(&nick, &parts));
+                        ui.close_menu();
                     }
                     if ui.button("Comment and rate…").clicked() {
                         comment = Some((f.hash, f.name.clone(), f.comment.clone(), f.rating));
@@ -4103,6 +4130,89 @@ fn stats_site_item(
     None
 }
 
+/// A known file's upload figures, as `CKnownFile::GetFeedback` reads
+/// them: session's and all time's.
+#[derive(Clone, Copy, Default)]
+pub struct UploadFigures {
+    pub transferred: u64,
+    pub transferred_all: u64,
+    pub requests: u64,
+    pub requests_all: u64,
+    pub accepts: u64,
+    pub accepts_all: u64,
+    pub on_queue: u64,
+    pub complete_sources: u64,
+}
+
+impl UploadFigures {
+    pub fn of(f: &SharedFile) -> UploadFigures {
+        UploadFigures {
+            transferred: f.transferred,
+            transferred_all: f.transferred_all,
+            requests: f.requests,
+            requests_all: f.requests_all,
+            accepts: f.accepts,
+            accepts_all: f.accepts_all,
+            on_queue: f.on_queue,
+            complete_sources: f.complete_sources,
+        }
+    }
+}
+
+/// `CKnownFile::GetFeedback`: a file's name, size, share ratio and upload
+/// figures, a line each.
+pub fn known_feedback(name: &str, size: u64, u: UploadFigures) -> String {
+    let ratio = if size == 0 {
+        0.0
+    } else {
+        u.transferred_all as f64 / size as f64 * 100.0
+    };
+    format!(
+        "File name: {name}\nFile size: {}\nShare ratio: {ratio:.2}%\n\
+         Uploaded: {} ({})\nRequested: {} ({})\nAccepted: {} ({})\n\
+         On Queue: {}\nComplete sources: {}\n",
+        fmt::bytes(size),
+        fmt::bytes(u.transferred),
+        fmt::bytes(u.transferred_all),
+        u.requests,
+        u.requests_all,
+        u.accepts,
+        u.accepts_all,
+        u.on_queue,
+        u.complete_sources,
+    )
+}
+
+/// `CPartFile::GetFeedback`: the known file's, then, while incomplete,
+/// what is downloaded and the sources, then the status.
+pub fn download_feedback(f: &PartFile, u: UploadFigures) -> String {
+    let mut out = known_feedback(&f.name, f.size, u);
+    if !f.is_complete() {
+        let pct = if f.size == 0 {
+            0.0
+        } else {
+            f.completed as f64 * 100.0 / f.size as f64
+        };
+        out += &format!(
+            "Downloaded: {} ({pct:.2}%)\nSources: {}\n",
+            fmt::bytes(f.completed),
+            f.sources
+        );
+    }
+    out + &format!("Status: {}\n", f.status_text())
+}
+
+/// The feedback of several files, as `OnGetFeedback` joins them: a
+/// header naming who sends it, then each file's, a blank line between.
+pub fn feedback(nick: &str, files: &[String]) -> String {
+    let mut out = format!(
+        "Feedback from: {nick} (remule-gui {})\n\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    out += &files.join("\n");
+    out
+}
+
 /// What is asked before it is done: a window titled `title` asks
 /// `question` over the `names` concerned; `button` does `job`.
 pub struct Confirm {
@@ -4788,6 +4898,35 @@ mod tests {
         assert_eq!(
             related_query(&[[0xab; 16], [1; 16]]),
             format!("related::{}::{}", "AB".repeat(16), "01".repeat(16))
+        );
+    }
+
+    /// The feedback as aMule writes it, a header first.
+    #[test]
+    fn feedback_is_written_as_amule_writes_it() {
+        let f = PartFile {
+            name: "a.iso".into(),
+            size: 2048,
+            completed: 1024,
+            sources: 3,
+            ..Default::default()
+        };
+        let up = UploadFigures {
+            transferred_all: 1024,
+            requests: 2,
+            requests_all: 5,
+            ..Default::default()
+        };
+        let text = feedback("me", &[download_feedback(&f, up)]);
+        assert!(text.starts_with("Feedback from: me (remule-gui "), "{text}");
+        assert!(
+            text.contains("File name: a.iso\nFile size: 2.00 kB\nShare ratio: 50.00%\n"),
+            "{text}"
+        );
+        assert!(text.contains("Requested: 2 (5)\n"), "{text}");
+        assert!(
+            text.contains("Downloaded: 1.00 kB (50.00%)\nSources: 3\nStatus: "),
+            "{text}"
         );
     }
 

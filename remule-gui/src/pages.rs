@@ -2145,6 +2145,21 @@ impl App {
                 self.new_server_name.clear();
             }
         });
+        egui::CollapsingHeader::new("eD2k info")
+            .id_salt("ed2k_info")
+            .show(ui, |ui| {
+                let rows = ed2k_info_rows(&conn, crate::details::now());
+                egui::Grid::new("ed2k_info_grid")
+                    .num_columns(2)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (k, v) in rows {
+                            ui.label(k);
+                            ui.label(v);
+                            ui.end_row();
+                        }
+                    });
+            });
         ui.horizontal(|ui| {
             ui.label("Update the list from:");
             ui.add(
@@ -3818,6 +3833,42 @@ fn media_numbers(f: &crate::app::SearchForm) -> Option<(u64, u64)> {
         .then_some((length, bitrate))
 }
 
+/// The eD2k info panel's rows, as `CServerWnd::UpdateED2KInfo` lists them.
+pub fn ed2k_info_rows(conn: &model::ConnState, now: u64) -> Vec<(&'static str, String)> {
+    if !conn.ed2k_connected() {
+        return vec![("eD2k status", "Not connected".to_owned())];
+    }
+    let low = conn.low_id();
+    let mut rows = vec![("eD2k status", "Connected".to_owned())];
+    if let Some(srv) = &conn.server {
+        rows.push(("Server", format!("{} ({})", srv.name, srv.address())));
+    }
+    rows.push((
+        "IP",
+        if low {
+            "Server".to_owned()
+        } else {
+            model::ip_string(conn.ed2k_id.to_le_bytes())
+        },
+    ));
+    rows.push(("ID", conn.ed2k_id.to_string()));
+    rows.push((
+        "Connection type",
+        if low { "LowID" } else { "HighID" }.to_owned(),
+    ));
+    if let Some(since) = conn.ed2k_since.filter(|s| *s > 0) {
+        rows.push((
+            "Connected since",
+            format!(
+                "{} UTC ({})",
+                fmt::date(since),
+                crate::details::ago(since, now)
+            ),
+        ));
+    }
+    rows
+}
+
 /// The Kad info panel's rows, as `CServerWnd::UpdateKadInfo` lists them;
 /// the index's counts "-" until the daemon tells them.
 pub fn kad_info_rows(
@@ -3915,6 +3966,25 @@ pub fn kad_info_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The eD2k info panel: not connected; a HighID, its address and
+    /// since when.
+    #[test]
+    fn ed2k_info_as_amule_lists_it() {
+        let rows = ed2k_info_rows(&model::ConnState::default(), 0);
+        assert_eq!(rows, [("eD2k status", "Not connected".to_owned())]);
+        let conn = model::ConnState {
+            bits: 0x01,
+            ed2k_id: u32::from_le_bytes([10, 1, 2, 3]),
+            ed2k_since: Some(400),
+            ..Default::default()
+        };
+        let rows = ed2k_info_rows(&conn, 1000);
+        let get = |k: &str| rows.iter().find(|r| r.0 == k).map(|r| r.1.clone());
+        assert_eq!(get("IP").unwrap(), "10.1.2.3");
+        assert_eq!(get("Connection type").unwrap(), "HighID");
+        assert!(get("Connected since").unwrap().ends_with("(10m 0s ago)"));
+    }
 
     /// The Kad info panel: not running; connected and firewalled on TCP
     /// only, with the index's counts told and not.

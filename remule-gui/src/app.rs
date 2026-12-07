@@ -1168,7 +1168,8 @@ impl App {
                 ui.label("Not connected to a daemon");
                 return;
             };
-            let dot = |ui: &mut egui::Ui, on: bool, warn: bool, label: &str| {
+            let now = crate::details::now();
+            let dot = |ui: &mut egui::Ui, on: bool, warn: bool, label: &str, since: Option<u64>| {
                 let c = if !on {
                     Color32::from_rgb(200, 60, 60)
                 } else if warn {
@@ -1177,7 +1178,15 @@ impl App {
                     Color32::from_rgb(60, 170, 80)
                 };
                 // Right-to-left layout: the label first puts the dot before it.
-                ui.label(label);
+                let r = ui.label(label);
+                // How long it has been up, when the daemon tells it.
+                if let Some(t) = since.filter(|t| on && *t > 0) {
+                    r.on_hover_text(format!(
+                        "Connected since {} UTC ({})",
+                        crate::fmt::date(t),
+                        crate::details::ago(t, now)
+                    ));
+                }
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
                 ui.painter().circle_filled(rect.center(), 4.5, c);
@@ -1197,7 +1206,7 @@ impl App {
                 } else {
                     "Kad: off"
                 };
-                dot(ui, c.kad_connected(), c.kad_firewalled(), kad);
+                dot(ui, c.kad_connected(), c.kad_firewalled(), kad, c.kad_since);
                 ui.separator();
                 let ed2k = if !c.ed2k_enabled {
                     "eD2k: disabled".to_owned()
@@ -1216,7 +1225,7 @@ impl App {
                 } else {
                     "eD2k: not connected".into()
                 };
-                dot(ui, c.ed2k_connected(), c.low_id(), &ed2k);
+                dot(ui, c.ed2k_connected(), c.low_id(), &ed2k, c.ed2k_since);
                 ui.separator();
                 ui.menu_button(
                     format!(

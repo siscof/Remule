@@ -143,6 +143,12 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         "no free disk space in the statistics",
     )?;
     println!("ok: connected to {} with a HighID", server.address());
+    // Since when (the eD2k info panel, the status bar).
+    check(
+        s.conn.ed2k_since.is_some_and(|t| t > 0),
+        format!("connected since {:?}", s.conn.ed2k_since),
+    )?;
+    println!("ok: connected since {:?}", s.conn.ed2k_since);
 
     // Networks: the server list.
     let servers = c.servers().map_err(e)?;

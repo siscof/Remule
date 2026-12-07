@@ -3933,6 +3933,17 @@ impl App {
         });
         let shown = crate::app::in_span(&self.history, self.graph_span);
         let kind = self.graph_kind;
+        // The points shown, for a spreadsheet.
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!shown.is_empty(), egui::Button::new("Copy as CSV"))
+                .on_hover_text("The points shown, a row each")
+                .clicked()
+            {
+                copy(ui, crate::app::graph_csv(kind, &shown));
+                self.notify(true, format!("{} point(s) copied", shown.len()));
+            }
+        });
         let averages = self
             .graph_session
             .map(|t| kind.averages(&t))

@@ -422,6 +422,24 @@ pub fn running_average(
     out
 }
 
+/// The points shown, as CSV: the time (seconds of the daemon's clock)
+/// and each line's value in the graph's unit, a row a point.
+pub fn graph_csv(kind: GraphKind, points: &[GraphPoint]) -> String {
+    let mut out = String::from("seconds");
+    for (name, _) in kind.lines() {
+        out += &format!(",{name} ({})", kind.unit());
+    }
+    out.push('\n');
+    for p in points {
+        out += &format!("{:.3}", p.timestamp);
+        for (_, value) in kind.lines() {
+            out += &format!(",{}", value(p));
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// Points added to the history: newer ones only, an hour kept.
 pub fn add_points(history: &mut VecDeque<GraphPoint>, points: Vec<GraphPoint>) {
     for p in points {
@@ -1938,6 +1956,22 @@ mod completion_tests {
 
     /// Only a download that went from not complete to complete; one new
     /// and already complete, or complete before too, is not told.
+    /// The graph's points as CSV: a header, then a row a point.
+    #[test]
+    fn the_graph_is_copied_as_csv() {
+        use remule_ec::model::GraphPoint;
+        let p = GraphPoint {
+            timestamp: 1.5,
+            dl_speed: 2048,
+            ul_speed: 1024,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::graph_csv(super::GraphKind::Rates, &[p]),
+            "seconds,Download (kB/s),Upload (kB/s)\n1.500,2,1\n"
+        );
+    }
+
     /// The running average: each point the mean over the window up to it.
     #[test]
     fn the_running_average_follows_the_window() {

@@ -214,6 +214,16 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     )?;
     let lookups = c.kad_lookups().map_err(e)?;
     println!("ok: {} Kad lookups reported", lookups.len());
+    // The Kad buddy counters: every one of MakeKadBuddyTag's told.
+    let buddy = c
+        .kad_buddy_counters()
+        .map_err(e)?
+        .ok_or("no EC_TAG_KAD_BUDDY in the statistics")?;
+    check(
+        buddy.len() == remule_ec::model::BUDDY_COUNTERS.len(),
+        format!("{} of the Kad buddy counters", buddy.len()),
+    )?;
+    println!("ok: the {} Kad buddy counters", buddy.len());
     // The Kad contact distribution: told, and read as aMule reads it.
     let dist = c
         .kad_distribution()

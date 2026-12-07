@@ -183,6 +183,273 @@ impl KadDistribution {
     }
 }
 
+/// How a buddy counter reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuddyUnit {
+    Count,
+    Seconds,
+    Bytes,
+}
+
+/// `MakeKadBuddyTag`'s counters, grouped as amuleapi groups them
+/// (`KadBuddyServingSnapshot`, `KadBuddyOwnSnapshot`): the section, the
+/// label, the tag, and how it reads.
+pub const BUDDY_COUNTERS: &[(&str, &str, u16, BuddyUnit)] = {
+    use BuddyUnit::*;
+    &[
+        (
+            "Serving",
+            "Pending requests",
+            EC_TAG_KAD_BUDDY_PENDING,
+            Count,
+        ),
+        (
+            "Serving",
+            "Time served",
+            EC_TAG_KAD_BUDDY_SERVING_SECONDS,
+            Seconds,
+        ),
+        (
+            "Serving requests",
+            "Received",
+            EC_TAG_KAD_BUDDY_SERVING_REQUESTS,
+            Count,
+        ),
+        (
+            "Serving requests",
+            "Offered",
+            EC_TAG_KAD_BUDDY_SERVING_OFFERED,
+            Count,
+        ),
+        (
+            "Serving requests",
+            "Refused, firewalled",
+            EC_TAG_KAD_BUDDY_SERVING_REFUSED_FIREWALLED,
+            Count,
+        ),
+        (
+            "Serving requests",
+            "Refused, full",
+            EC_TAG_KAD_BUDDY_SERVING_REFUSED_FULL,
+            Count,
+        ),
+        (
+            "Serving requests",
+            "Refused, conflict",
+            EC_TAG_KAD_BUDDY_SERVING_REFUSED_CONFLICT,
+            Count,
+        ),
+        (
+            "Serving requests",
+            "Rate limited",
+            EC_TAG_KAD_BUDDY_SERVING_RATE_LIMITED,
+            Count,
+        ),
+        (
+            "Serving requests",
+            "Offers expired",
+            EC_TAG_KAD_BUDDY_SERVING_OFFERS_EXPIRED,
+            Count,
+        ),
+        (
+            "Serving requests",
+            "Offers superseded",
+            EC_TAG_KAD_BUDDY_SERVING_OFFERS_SUPERSEDED,
+            Count,
+        ),
+        (
+            "Serving requests",
+            "Offers duplicate",
+            EC_TAG_KAD_BUDDY_SERVING_OFFERS_DUPLICATE,
+            Count,
+        ),
+        (
+            "Serving buddies",
+            "Started",
+            EC_TAG_KAD_BUDDY_SERVING_STARTED,
+            Count,
+        ),
+        (
+            "Serving buddies",
+            "Released as extra",
+            EC_TAG_KAD_BUDDY_SERVING_RELEASED_EXTRA,
+            Count,
+        ),
+        (
+            "Serving buddies",
+            "Ended",
+            EC_TAG_KAD_BUDDY_SERVING_ENDED,
+            Count,
+        ),
+        (
+            "Serving buddies",
+            "Timed out",
+            EC_TAG_KAD_BUDDY_SERVING_TIMED_OUT,
+            Count,
+        ),
+        (
+            "Serving callbacks",
+            "Relayed",
+            EC_TAG_KAD_BUDDY_SERVING_CALLBACKS,
+            Count,
+        ),
+        (
+            "Serving callbacks",
+            "Relayed bytes",
+            EC_TAG_KAD_BUDDY_SERVING_CALLBACK_BYTES,
+            Bytes,
+        ),
+        (
+            "Serving callbacks",
+            "No buddy",
+            EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_NO_BUDDY,
+            Count,
+        ),
+        (
+            "Serving callbacks",
+            "Mismatched",
+            EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_MISMATCHED,
+            Count,
+        ),
+        (
+            "Serving callbacks",
+            "Rate limited",
+            EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_RATE_LIMITED,
+            Count,
+        ),
+        (
+            "Serving callbacks",
+            "Peak requests a minute",
+            EC_TAG_KAD_BUDDY_SERVING_CALLBACK_REQUESTS_PEAK,
+            Count,
+        ),
+        (
+            "Serving reasks",
+            "Relayed",
+            EC_TAG_KAD_BUDDY_SERVING_REASKS,
+            Count,
+        ),
+        (
+            "Serving reasks",
+            "Relayed bytes",
+            EC_TAG_KAD_BUDDY_SERVING_REASK_BYTES,
+            Bytes,
+        ),
+        (
+            "Serving reasks",
+            "No buddy",
+            EC_TAG_KAD_BUDDY_SERVING_REASKS_NO_BUDDY,
+            Count,
+        ),
+        (
+            "Serving reasks",
+            "Mismatched",
+            EC_TAG_KAD_BUDDY_SERVING_REASKS_MISMATCHED,
+            Count,
+        ),
+        (
+            "Serving reasks",
+            "Malformed",
+            EC_TAG_KAD_BUDDY_SERVING_REASKS_MALFORMED,
+            Count,
+        ),
+        (
+            "Serving",
+            "Peak relayed bytes a minute",
+            EC_TAG_KAD_BUDDY_SERVING_RELAY_BYTES_PEAK,
+            Bytes,
+        ),
+        (
+            "Own buddy",
+            "Searches",
+            EC_TAG_KAD_BUDDY_OWN_SEARCHES,
+            Count,
+        ),
+        (
+            "Own buddy",
+            "Time needed",
+            EC_TAG_KAD_BUDDY_OWN_NEEDED_SECONDS,
+            Seconds,
+        ),
+        (
+            "Own buddy",
+            "Time without one",
+            EC_TAG_KAD_BUDDY_OWN_MISSING_SECONDS,
+            Seconds,
+        ),
+        (
+            "Own buddy",
+            "Time connected",
+            EC_TAG_KAD_BUDDY_OWN_SECONDS,
+            Seconds,
+        ),
+        ("Own requests", "Sent", EC_TAG_KAD_BUDDY_OWN_REQUESTS, Count),
+        (
+            "Own requests",
+            "Skipped",
+            EC_TAG_KAD_BUDDY_OWN_REQUESTS_SKIPPED,
+            Count,
+        ),
+        (
+            "Own requests",
+            "Offers received",
+            EC_TAG_KAD_BUDDY_OWN_OFFERS,
+            Count,
+        ),
+        (
+            "Own connections",
+            "Attempted",
+            EC_TAG_KAD_BUDDY_OWN_CONNECT_ATTEMPTS,
+            Count,
+        ),
+        (
+            "Own connections",
+            "Failed",
+            EC_TAG_KAD_BUDDY_OWN_CONNECT_FAILURES,
+            Count,
+        ),
+        (
+            "Own buddies",
+            "Started",
+            EC_TAG_KAD_BUDDY_OWN_CONNECTED,
+            Count,
+        ),
+        ("Own buddies", "Ended", EC_TAG_KAD_BUDDY_OWN_ENDED, Count),
+        (
+            "Own buddies",
+            "Timed out",
+            EC_TAG_KAD_BUDDY_OWN_TIMED_OUT,
+            Count,
+        ),
+        (
+            "Own buddy",
+            "Callbacks received",
+            EC_TAG_KAD_BUDDY_OWN_CALLBACKS,
+            Count,
+        ),
+        (
+            "Own buddy",
+            "Reasks received",
+            EC_TAG_KAD_BUDDY_OWN_REASKS,
+            Count,
+        ),
+    ]
+};
+
+/// One buddy counter: its section, label, unit and value.
+pub type BuddyCounter = (&'static str, &'static str, BuddyUnit, u64);
+
+/// The buddy counters a daemon told, in [`BUDDY_COUNTERS`]' order, each
+/// with its value (those it did not send left out).
+pub fn buddy_counters(t: &Tag) -> Vec<BuddyCounter> {
+    BUDDY_COUNTERS
+        .iter()
+        .filter_map(|&(section, label, name, unit)| {
+            t.child(name).map(|c| (section, label, unit, c.as_int()))
+        })
+        .collect()
+}
+
 /// The index's totals: sources, keywords, notes and load
 /// (`EC_TAG_STATS_KAD_INDEXED_*`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2331,6 +2598,17 @@ impl Client {
         Ok(Stats::from_packet(&reply))
     }
 
+    /// `MakeKadBuddyTag`'s counters (`EC_TAG_KAD_BUDDY` in a statistics
+    /// request, at `EC_DETAIL_CMD`); None when the daemon does not tell
+    /// them.
+    pub fn kad_buddy_counters(&mut self) -> Result<Option<Vec<BuddyCounter>>, Error> {
+        let req = Packet::new(EC_OP_STAT_REQ)
+            .with_detail(EC_DETAIL_CMD)
+            .with(Tag::empty(EC_TAG_KAD_BUDDY));
+        let reply = check(self.request(&req)?)?;
+        Ok(reply.tag(EC_TAG_KAD_BUDDY).map(buddy_counters))
+    }
+
     /// The routing table's contacts over the ID space, as amulegui asks
     /// for them (`EC_TAG_STATS_KAD_DISTRIBUTION` in a statistics request,
     /// here at `EC_DETAIL_CMD` so no log lines are taken). None when the
@@ -3251,6 +3529,27 @@ mod tests {
         s.cpu_ms = Some(90_000);
         s.uptime_secs = 3600;
         assert_eq!(s.cpu_text().unwrap(), "1m 30s (2.5%)");
+    }
+
+    /// The buddy counters read by tag, in their table's order.
+    #[test]
+    fn buddy_counters_read() {
+        let t = Tag::empty(EC_TAG_KAD_BUDDY)
+            .with(Tag::int(EC_TAG_KAD_BUDDY_OWN_SEARCHES, 4))
+            .with(Tag::int(EC_TAG_KAD_BUDDY_PENDING, 1));
+        let c = buddy_counters(&t);
+        assert_eq!(
+            c,
+            [
+                ("Serving", "Pending requests", BuddyUnit::Count, 1),
+                ("Own buddy", "Searches", BuddyUnit::Count, 4)
+            ]
+        );
+        // Every counter MakeKadBuddyTag sends, once.
+        let mut names: Vec<u16> = BUDDY_COUNTERS.iter().map(|c| c.2).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 41);
     }
 
     /// The buddy's line, as `UpdateKadInfo` words it.

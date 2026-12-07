@@ -1484,6 +1484,54 @@ impl App {
         }
     }
 
+    /// The Kad buddy counters (`MakeKadBuddyTag`), by section.
+    pub fn kad_buddy_window(&mut self, ctx: &egui::Context) {
+        let Some(counters) = &self.kad_buddy else {
+            return;
+        };
+        let mut open = true;
+        let mut refresh = false;
+        egui::Window::new("Kad buddy diagnostics")
+            .open(&mut open)
+            .default_size([420.0, 520.0])
+            .resizable(true)
+            .show(ctx, |ui| {
+                refresh = ui.button("⟳ Refresh").clicked();
+                let Some(counters) = counters else {
+                    ui.label("Loading… (a daemon that does not tell them shows nothing)");
+                    return;
+                };
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    egui::Grid::new("kad_buddy_grid")
+                        .num_columns(2)
+                        .striped(true)
+                        .show(ui, |ui| {
+                            let mut section = "";
+                            for &(sec, label, unit, v) in counters {
+                                if sec != section {
+                                    section = sec;
+                                    ui.strong(sec);
+                                    ui.end_row();
+                                }
+                                ui.label(label);
+                                ui.label(match unit {
+                                    model::BuddyUnit::Count => v.to_string(),
+                                    model::BuddyUnit::Seconds => fmt::duration(v),
+                                    model::BuddyUnit::Bytes => fmt::bytes(v),
+                                });
+                                ui.end_row();
+                            }
+                        });
+                });
+            });
+        if refresh {
+            self.worker.kad_buddy();
+        }
+        if !open {
+            self.kad_buddy = None;
+        }
+    }
+
     /// aMule asks before cancelling: the partial data is deleted.
     pub fn cancel_dialog(&mut self, ctx: &egui::Context) {
         let Some(files) = &self.confirm_cancel else {
@@ -2076,6 +2124,14 @@ impl App {
         egui::CollapsingHeader::new("Kad info")
             .id_salt("kad_info")
             .show(ui, |ui| {
+                if ui
+                    .button("Buddy diagnostics…")
+                    .on_hover_text("How finding and serving Kad buddies has gone")
+                    .clicked()
+                {
+                    self.kad_buddy = Some(None);
+                    self.worker.kad_buddy();
+                }
                 let stats = self.stats.as_ref();
                 let rows = kad_info_rows(conn, stats, crate::details::now());
                 egui::Grid::new("kad_info_grid")

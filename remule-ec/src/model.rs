@@ -303,6 +303,161 @@ impl CorePrefs {
     }
 }
 
+/// A preference page read from a reply: its flags (on when present) and
+/// numbers.
+fn page_of(p: &Packet, page: u16) -> Option<&Tag> {
+    p.tags.iter().find(|t| t.name == page)
+}
+
+/// The Files page (`PrefsUnifiedDlg`'s Files): how downloads are made and
+/// kept.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FilePrefs {
+    /// Intelligent Corruption Handling, and trusting AICH.
+    pub ich: bool,
+    pub aich_trust: bool,
+    /// New downloads paused; at automatic priority; previews first.
+    pub new_paused: bool,
+    pub new_auto_download_prio: bool,
+    pub preview_prio: bool,
+    pub endgame: bool,
+    /// New shared files at automatic upload priority.
+    pub new_auto_upload_prio: bool,
+    /// Start the next paused download when one completes; from its
+    /// category; alphabetically.
+    pub start_next_paused: bool,
+    pub start_next_same_cat: bool,
+    pub start_next_alpha: bool,
+    /// Keep rare downloads' sources between sessions.
+    pub save_sources: bool,
+    /// Allocate the whole file at once.
+    pub alloc_full: bool,
+    /// Stop when the temp folder's free space falls below this (MiB).
+    pub check_free_space: bool,
+    pub min_free_space: u32,
+    /// Verify shared files again every so many days (0: never).
+    pub reverify_days: u32,
+}
+
+impl FilePrefs {
+    fn from_packet(p: &Packet) -> FilePrefs {
+        let page = page_of(p, EC_TAG_PREFS_FILES);
+        let flag = |t: u16| page.is_some_and(|c| c.child(t).is_some());
+        let int = |t: u16| page.map_or(0, |c| c.child_int(t));
+        FilePrefs {
+            ich: flag(EC_TAG_FILES_ICH_ENABLED),
+            aich_trust: flag(EC_TAG_FILES_AICH_TRUST),
+            new_paused: flag(EC_TAG_FILES_NEW_PAUSED),
+            new_auto_download_prio: flag(EC_TAG_FILES_NEW_AUTO_DL_PRIO),
+            preview_prio: flag(EC_TAG_FILES_PREVIEW_PRIO),
+            endgame: flag(EC_TAG_FILES_ENDGAME),
+            new_auto_upload_prio: flag(EC_TAG_FILES_NEW_AUTO_UL_PRIO),
+            start_next_paused: flag(EC_TAG_FILES_START_NEXT_PAUSED),
+            start_next_same_cat: flag(EC_TAG_FILES_RESUME_SAME_CAT),
+            start_next_alpha: flag(EC_TAG_FILES_START_NEXT_ALPHA),
+            save_sources: flag(EC_TAG_FILES_SAVE_SOURCES),
+            alloc_full: flag(EC_TAG_FILES_ALLOC_FULL_SIZE),
+            check_free_space: flag(EC_TAG_FILES_CHECK_FREE_SPACE),
+            min_free_space: int(EC_TAG_FILES_MIN_FREE_SPACE) as u32,
+            reverify_days: int(EC_TAG_FILES_SHARED_REVERIFY_DAYS) as u32,
+        }
+    }
+
+    fn to_tag(&self) -> Tag {
+        let flag = |t: u16, on: bool| Tag::int(t, on.into());
+        Tag::empty(EC_TAG_PREFS_FILES)
+            .with(flag(EC_TAG_FILES_ICH_ENABLED, self.ich))
+            .with(flag(EC_TAG_FILES_AICH_TRUST, self.aich_trust))
+            .with(flag(EC_TAG_FILES_NEW_PAUSED, self.new_paused))
+            .with(flag(
+                EC_TAG_FILES_NEW_AUTO_DL_PRIO,
+                self.new_auto_download_prio,
+            ))
+            .with(flag(EC_TAG_FILES_PREVIEW_PRIO, self.preview_prio))
+            .with(flag(EC_TAG_FILES_ENDGAME, self.endgame))
+            .with(flag(
+                EC_TAG_FILES_NEW_AUTO_UL_PRIO,
+                self.new_auto_upload_prio,
+            ))
+            .with(flag(EC_TAG_FILES_START_NEXT_PAUSED, self.start_next_paused))
+            .with(flag(EC_TAG_FILES_RESUME_SAME_CAT, self.start_next_same_cat))
+            .with(flag(EC_TAG_FILES_START_NEXT_ALPHA, self.start_next_alpha))
+            .with(flag(EC_TAG_FILES_SAVE_SOURCES, self.save_sources))
+            .with(flag(EC_TAG_FILES_ALLOC_FULL_SIZE, self.alloc_full))
+            .with(flag(EC_TAG_FILES_CHECK_FREE_SPACE, self.check_free_space))
+            .with(Tag::int(
+                EC_TAG_FILES_MIN_FREE_SPACE,
+                self.min_free_space.into(),
+            ))
+            .with(Tag::int(
+                EC_TAG_FILES_SHARED_REVERIFY_DAYS,
+                self.reverify_days.into(),
+            ))
+    }
+}
+
+/// The Server list page (`PrefsUnifiedDlg`'s Server).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServerPrefs {
+    /// Remove a server after so many failed tries.
+    pub remove_dead: bool,
+    pub dead_retries: u32,
+    /// Update the list from its URLs at start.
+    pub auto_update: bool,
+    /// Add servers a server or a client tells of.
+    pub add_from_server: bool,
+    pub add_from_client: bool,
+    /// Pick servers by their score; check our ID; connect to one at a time.
+    pub score_system: bool,
+    pub smart_id_check: bool,
+    pub safe_connect: bool,
+    /// Connect only to static servers; servers added by hand at high
+    /// priority.
+    pub autoconnect_static_only: bool,
+    pub manual_high_prio: bool,
+}
+
+impl ServerPrefs {
+    fn from_packet(p: &Packet) -> ServerPrefs {
+        let page = page_of(p, EC_TAG_PREFS_SERVERS);
+        let flag = |t: u16| page.is_some_and(|c| c.child(t).is_some());
+        ServerPrefs {
+            remove_dead: flag(EC_TAG_SERVERS_REMOVE_DEAD),
+            dead_retries: page.map_or(0, |c| c.child_int(EC_TAG_SERVERS_DEAD_SERVER_RETRIES))
+                as u32,
+            auto_update: flag(EC_TAG_SERVERS_AUTO_UPDATE),
+            add_from_server: flag(EC_TAG_SERVERS_ADD_FROM_SERVER),
+            add_from_client: flag(EC_TAG_SERVERS_ADD_FROM_CLIENT),
+            score_system: flag(EC_TAG_SERVERS_USE_SCORE_SYSTEM),
+            smart_id_check: flag(EC_TAG_SERVERS_SMART_ID_CHECK),
+            safe_connect: flag(EC_TAG_SERVERS_SAFE_SERVER_CONNECT),
+            autoconnect_static_only: flag(EC_TAG_SERVERS_AUTOCONN_STATIC_ONLY),
+            manual_high_prio: flag(EC_TAG_SERVERS_MANUAL_HIGH_PRIO),
+        }
+    }
+
+    fn to_tag(&self) -> Tag {
+        let flag = |t: u16, on: bool| Tag::int(t, on.into());
+        Tag::empty(EC_TAG_PREFS_SERVERS)
+            .with(flag(EC_TAG_SERVERS_REMOVE_DEAD, self.remove_dead))
+            .with(Tag::int(
+                EC_TAG_SERVERS_DEAD_SERVER_RETRIES,
+                self.dead_retries.into(),
+            ))
+            .with(flag(EC_TAG_SERVERS_AUTO_UPDATE, self.auto_update))
+            .with(flag(EC_TAG_SERVERS_ADD_FROM_SERVER, self.add_from_server))
+            .with(flag(EC_TAG_SERVERS_ADD_FROM_CLIENT, self.add_from_client))
+            .with(flag(EC_TAG_SERVERS_USE_SCORE_SYSTEM, self.score_system))
+            .with(flag(EC_TAG_SERVERS_SMART_ID_CHECK, self.smart_id_check))
+            .with(flag(EC_TAG_SERVERS_SAFE_SERVER_CONNECT, self.safe_connect))
+            .with(flag(
+                EC_TAG_SERVERS_AUTOCONN_STATIC_ONLY,
+                self.autoconnect_static_only,
+            ))
+            .with(flag(EC_TAG_SERVERS_MANUAL_HIGH_PRIO, self.manual_high_prio))
+    }
+}
+
 /// A download category (`Category_Struct`): 0 is the default, "all".
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Category {
@@ -1020,6 +1175,37 @@ impl Client {
     /// one...); what it refused, as its text.
     pub fn set_core_prefs(&mut self, p: &CorePrefs) -> Result<(), Error> {
         check(self.request(&p.to_packet())?).map(drop)
+    }
+
+    /// The Files and Server list pages.
+    pub fn file_and_server_prefs(&mut self) -> Result<(FilePrefs, ServerPrefs), Error> {
+        let reply = check(
+            self.request(
+                &Packet::new(EC_OP_GET_PREFERENCES)
+                    .with_detail(EC_DETAIL_FULL)
+                    .with(Tag::int(
+                        EC_TAG_SELECT_PREFS,
+                        (EC_PREFS_FILES | EC_PREFS_SERVERS).into(),
+                    )),
+            )?,
+        )?;
+        Ok((
+            FilePrefs::from_packet(&reply),
+            ServerPrefs::from_packet(&reply),
+        ))
+    }
+
+    /// Both pages set, at full detail (every flag by value).
+    pub fn set_file_and_server_prefs(
+        &mut self,
+        f: &FilePrefs,
+        s: &ServerPrefs,
+    ) -> Result<(), Error> {
+        let p = Packet::new(EC_OP_SET_PREFERENCES)
+            .with_detail(EC_DETAIL_FULL)
+            .with(f.to_tag())
+            .with(s.to_tag());
+        check(self.request(&p)?).map(drop)
     }
 
     /// The daemon's incoming folder (`EC_PREFS_DIRECTORIES`): a new

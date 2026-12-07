@@ -2100,6 +2100,7 @@ impl App {
         let mut delete: Option<Vec<model::SharedFile>> = None;
         let mut details = None;
         let mut open_local: Option<std::path::PathBuf> = None;
+        let mut export: Option<Vec<String>> = None;
         let nick = self.nick.clone();
         let mut stats_page: Option<String> = None;
         let stats_site = (
@@ -2150,6 +2151,15 @@ impl App {
                     }
                     if let Some(u) = stats_site_item(ui, &stats_site, Some(f.hash)) {
                         stats_page = Some(u);
+                    }
+                    if ui.button("Export selected files to an emulecollection…").clicked() {
+                        let links: Vec<String> = shared
+                            .iter()
+                            .filter(|x| sel.contains(&sf_id(x)))
+                            .map(|x| x.ed2k_link.clone())
+                            .collect();
+                        export = Some(links);
+                        ui.close_menu();
                     }
                     if ui.button("Copy feedback to clipboard").clicked() {
                         let parts: Vec<String> = shared
@@ -2290,6 +2300,15 @@ impl App {
                 self.notify(false, e);
             }
         }
+        if let Some(links) = export.filter(|l| !l.is_empty()) {
+            let dir = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(std::path::PathBuf::from)
+                .unwrap_or_default();
+            let name = crate::collection::export_name(crate::details::now());
+            self.export = Some((dir.join(name).display().to_string(), links, false));
+        }
+        self.export_dialog(ui.ctx());
         if let Some((hash, name)) = rename {
             self.rename_edit = Some((hash, name.clone(), name));
         }
@@ -3092,6 +3111,63 @@ impl App {
     }
 
     // ------------------------------------------------------- Searches ---
+
+    /// `OnExportCollection`'s dialog: where the selected shared files'
+    /// links go, as a text collection; a file there replaced only when
+    /// told to.
+    fn export_dialog(&mut self, ctx: &egui::Context) {
+        let Some((path, links, overwrite)) = &mut self.export else {
+            return;
+        };
+        let mut done = None;
+        let mut close = false;
+        egui::Window::new("Export to emulecollection")
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "{} file(s), as a text collection of their links.",
+                    links.len()
+                ));
+                ui.horizontal(|ui| {
+                    ui.label("Save as");
+                    ui.add(egui::TextEdit::singleline(path).desired_width(360.0));
+                });
+                let target = crate::collection::export_path(path);
+                let exists = target.exists();
+                if exists {
+                    ui.checkbox(overwrite, format!("Replace '{}'", target.display()));
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !path.trim().is_empty() && (!exists || *overwrite),
+                            egui::Button::new("Save"),
+                        )
+                        .clicked()
+                    {
+                        done = Some(crate::collection::save(&target, links).map(|()| {
+                            format!("Exported {} file(s) to {}", links.len(), target.display())
+                        }));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if let Some(r) = done {
+            match r {
+                Ok(t) => {
+                    self.notify(true, t);
+                    close = true;
+                }
+                Err(e) => self.notify(false, e),
+            }
+        }
+        if close {
+            self.export = None;
+        }
+    }
 
     /// Whether the eD2k server we are on answers related-files searches
     /// (`GetRelatedSearchSupport`: `SRV_TCPFLG_RELATEDSEARCH`).

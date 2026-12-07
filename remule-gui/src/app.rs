@@ -475,6 +475,9 @@ pub struct App {
     /// The daemon's last log line when we logged in
     /// (`EC_OP_GET_LAST_LOG_ENTRY`): the status bar's until a new one.
     pub last_log: String,
+    /// An export of shared files to a collection being saved: where, the
+    /// links, and whether a file there may be replaced.
+    pub export: Option<(String, Vec<String>, bool)>,
     /// The daemon's user nick, read at login.
     pub nick: String,
     pub notices: VecDeque<(Instant, bool, String)>,
@@ -668,6 +671,7 @@ impl App {
             attention_due: false,
             last_log: String::new(),
             nick: String::new(),
+            export: None,
             notices: VecDeque::new(),
             downloads: Vec::new(),
             downloads_table: TableState::sorted_by(0, false),

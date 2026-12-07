@@ -1112,8 +1112,15 @@ async fn remule_gui_s_requests_against_a_running_daemon() {
         });
         let p = c.search_progress().unwrap();
         assert_eq!((p.percent, p.result_count), (Some(100), 2));
+        // The rows, and their other names under them (asked for with the
+        // empty EC_TAG_SEARCH_PARENT), each naming a listed parent.
         let results = c.search_results().unwrap();
-        assert_eq!(results.len(), 2);
+        let rows: Vec<_> = results.iter().filter(|r| r.parent.is_none()).collect();
+        assert_eq!(rows.len(), 2);
+        assert!(results
+            .iter()
+            .filter_map(|r| r.parent)
+            .all(|p| rows.iter().any(|r| r.ecid == p)));
         let book = results
             .iter()
             .find(|r| r.name == "Ubuntu Book.pdf")
@@ -1312,8 +1319,11 @@ async fn remule_gui_s_search_tabs_against_a_running_daemon() {
             .clone();
         assert!(!tab.is_browse());
         assert_eq!(tab.result_count, 2);
-        assert_eq!(c.search_results_of(Some(tab.id)).unwrap().len(), 2);
-        assert_eq!(c.search_results().unwrap().len(), 2, "the current one");
+        let rows = |v: Vec<remule_ec::model::SearchResult>| {
+            v.iter().filter(|r| r.parent.is_none()).count()
+        };
+        assert_eq!(rows(c.search_results_of(Some(tab.id)).unwrap()), 2);
+        assert_eq!(rows(c.search_results().unwrap()), 2, "the current one");
         assert!(c.search_progress_of(Some(tab.id)).unwrap().finished);
         // Neither of its parts runs any more, in the list and in its
         // progress.

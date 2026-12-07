@@ -778,6 +778,59 @@ impl App {
 
     /// The selected download's comments (`CommentDialogLst`): its sources'
     /// and the Kad notes, and a Kad notes search.
+    /// What the selected download's sources call it, with how many do
+    /// (`CFileDetailDialog::FillSourcenameList`); a name taken for the
+    /// file with Rename to this (its "Takeover").
+    fn names_tab(&mut self, ui: &mut Ui, file: Option<&PartFile>) {
+        let Some(f) = file else {
+            ui.label("Select a download to see the names its sources give it.");
+            return;
+        };
+        if f.source_names.is_empty() {
+            ui.label("No source has named it yet.");
+            return;
+        }
+        let total: u32 = f.source_names.iter().map(|n| n.1).sum();
+        let mut rename = None;
+        egui::ScrollArea::vertical()
+            .id_salt("source_names")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("source_names_grid")
+                    .striped(true)
+                    .num_columns(3)
+                    .show(ui, |ui| {
+                        ui.strong("File name");
+                        ui.strong("Sources");
+                        ui.label("");
+                        ui.end_row();
+                        for (name, count) in &f.source_names {
+                            let mut text = RichText::new(name);
+                            if *name == f.name {
+                                text = text.strong();
+                            }
+                            ui.label(text);
+                            ui.label(format!(
+                                "{count} ({:.0}%)",
+                                100.0 * f64::from(*count) / f64::from(total.max(1))
+                            ));
+                            if *name != f.name
+                                && ui
+                                    .small_button("Rename to this")
+                                    .on_hover_text("Edit it before renaming the download")
+                                    .clicked()
+                            {
+                                rename = Some(name.clone());
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+        if let Some(name) = rename {
+            self.rename_edit = Some((f.hash, f.name.clone(), name));
+        }
+    }
+
     fn comments_tab(&mut self, ui: &mut Ui, file: Option<&PartFile>) {
         let Some(f) = file else {
             ui.label("Select a download to see its comments.");
@@ -852,6 +905,7 @@ impl App {
                 .count()
         });
         let comments = file.as_ref().map_or(0, |f| f.comments.len());
+        let names = file.as_ref().map_or(0, |f| f.source_names.len());
         // Only offered by a daemon that answers it, as in aMule.
         let history = matches!(&self.conn, crate::app::Conn::Connected(i)
             if i.echoed(remule_ec::codes::EC_TAG_CAN_CLIENT_HISTORY));
@@ -862,6 +916,7 @@ impl App {
                 (ClientsTab::Clients, format!("Clients ({all})")),
                 (ClientsTab::Sources, format!("Sources ({sources})")),
                 (ClientsTab::Comments, format!("Comments ({comments})")),
+                (ClientsTab::Names, format!("Names ({names})")),
             ];
             if history {
                 tabs.push((ClientsTab::Known, "Known".to_owned()));
@@ -881,6 +936,7 @@ impl App {
         });
         match self.clients_tab {
             ClientsTab::Comments => return self.comments_tab(ui, file.as_ref()),
+            ClientsTab::Names => return self.names_tab(ui, file.as_ref()),
             ClientsTab::Sources => return self.sources_tab(ui, file.as_ref()),
             ClientsTab::Known if history => return self.known_tab(ui),
             ClientsTab::Known => self.clients_tab = ClientsTab::Clients,

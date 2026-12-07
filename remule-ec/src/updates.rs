@@ -34,6 +34,11 @@ struct BarDecoder {
     gaps: RleData,
     reqs: RleData,
     bars: PartBars,
+    /// A bar was sent.
+    has_bars: bool,
+    /// The source names told, by the ID the daemon gave each, with their
+    /// counts (`SourcenameItemMap`).
+    names: BTreeMap<u32, (String, u32)>,
 }
 
 impl Default for BarDecoder {
@@ -43,6 +48,8 @@ impl Default for BarDecoder {
             gaps: RleData::new(true),
             reqs: RleData::new(true),
             bars: PartBars::default(),
+            has_bars: false,
+            names: BTreeMap::new(),
         }
     }
 }
@@ -56,6 +63,13 @@ impl BarDecoder {
     /// `CPartFile` update in `CDownQueueRem::ProcessItemUpdate`: each bar
     /// sent is applied to what was decoded before.
     fn apply(&mut self, t: &Tag) {
+        self.has_bars |= [
+            EC_TAG_PARTFILE_GAP_STATUS,
+            EC_TAG_PARTFILE_PART_STATUS,
+            EC_TAG_PARTFILE_REQ_STATUS,
+        ]
+        .iter()
+        .any(|&n| t.child(n).is_some());
         if let Some(g) = t.child(EC_TAG_PARTFILE_GAP_STATUS) {
             self.bars.gaps = ranges(self.gaps.decode_u64(&g.data));
         }
@@ -65,6 +79,29 @@ impl BarDecoder {
         if let Some(r) = t.child(EC_TAG_PARTFILE_REQ_STATUS) {
             self.bars.requested = ranges(self.reqs.decode_u64(&r.data));
         }
+        // Each name by its ID: a count of 0 drops it, a name with it is new.
+        if let Some(n) = t.child(EC_TAG_PARTFILE_SOURCE_NAMES) {
+            for item in &n.children {
+                let id = item.as_int() as u32;
+                let count = item.child_int(EC_TAG_PARTFILE_SOURCE_NAMES_COUNTS) as u32;
+                if count == 0 {
+                    self.names.remove(&id);
+                } else {
+                    let e = self.names.entry(id).or_default();
+                    e.1 = count;
+                    if let Some(name) = item.child(EC_TAG_PARTFILE_SOURCE_NAMES) {
+                        e.0 = name.as_str().to_owned();
+                    }
+                }
+            }
+        }
+    }
+
+    /// The names, most told first.
+    fn source_names(&self) -> Vec<(String, u32)> {
+        let mut v: Vec<(String, u32)> = self.names.values().cloned().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        v
     }
 }
 
@@ -272,8 +309,10 @@ impl Updates {
 
     /// Read an update reply.
     pub fn read(&mut self, p: &Packet) -> UpdateView {
-        // The bars first: each is a change to the last one decoded.
+        // The bars and source names first: each is a change to the last
+        // one decoded.
         let bar_tags = [
+            EC_TAG_PARTFILE_SOURCE_NAMES,
             EC_TAG_PARTFILE_GAP_STATUS,
             EC_TAG_PARTFILE_PART_STATUS,
             EC_TAG_PARTFILE_REQ_STATUS,
@@ -304,7 +343,11 @@ impl Updates {
                 .iter()
                 .map(|t| {
                     let mut f = PartFile::from_tag(t);
-                    f.bars = self.bars.get(&t.as_int()).map(|d| d.bars.clone());
+                    if let Some(d) = self.bars.get(&t.as_int()) {
+                        // Names alone are no bars.
+                        f.bars = d.has_bars.then(|| d.bars.clone());
+                        f.source_names = d.source_names();
+                    }
                     f
                 })
                 .collect(),
@@ -650,5 +693,38 @@ mod tests {
         // Gone: the decoder is dropped.
         u.read(&Packet::new(EC_OP_SHARED_FILES));
         assert!(u.bars.is_empty());
+    }
+
+    /// Source names are told by ID: a new one with its name, a changed
+    /// count alone, one gone with a count of 0.
+    #[test]
+    fn source_names_kept_by_id() {
+        let name = |id: u64, n: Option<&str>, count: u64| {
+            let mut t = Tag::int(EC_TAG_PARTFILE_SOURCE_NAMES, id)
+                .with(Tag::int(EC_TAG_PARTFILE_SOURCE_NAMES_COUNTS, count));
+            if let Some(n) = n {
+                t = t.with(Tag::string(EC_TAG_PARTFILE_SOURCE_NAMES, n));
+            }
+            t
+        };
+        let send = |items: Vec<Tag>| {
+            let mut names = Tag::empty(EC_TAG_PARTFILE_SOURCE_NAMES);
+            names.children = items;
+            Packet::new(EC_OP_SHARED_FILES).with(Tag::int(EC_TAG_PARTFILE, 4).with(names))
+        };
+        let mut u = Updates::default();
+        let v = u.read(&send(vec![
+            name(1, Some("a.iso"), 1),
+            name(2, Some("b.iso"), 3),
+        ]));
+        assert!(v.downloads[0].bars.is_none());
+        assert_eq!(
+            v.downloads[0].source_names,
+            [("b.iso".to_owned(), 3), ("a.iso".to_owned(), 1)]
+        );
+        let v = u.read(&send(vec![name(1, None, 5), name(2, None, 0)]));
+        assert_eq!(v.downloads[0].source_names, [("a.iso".to_owned(), 5)]);
+        let v = u.read(&Packet::new(EC_OP_SHARED_FILES).with(Tag::int(EC_TAG_PARTFILE, 4)));
+        assert_eq!(v.downloads[0].source_names.len(), 1);
     }
 }

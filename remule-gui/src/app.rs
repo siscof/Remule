@@ -290,6 +290,8 @@ pub enum ClientsTab {
     Sources,
     /// The selected download's comments and Kad notes.
     Comments,
+    /// What the selected download's sources call it.
+    Names,
     /// Every peer the daemon's credit store knows (`ClientsWnd`'s Known).
     Known,
 }

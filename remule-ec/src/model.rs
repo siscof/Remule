@@ -406,6 +406,9 @@ pub struct PartFile {
     /// Its parts bar, from the incremental update (`m_PartFileEncoderData`);
     /// None until the daemon sent one.
     pub bars: Option<PartBars>,
+    /// What its sources call it, with how many do, most first
+    /// (`GetSourcenameItemMap`, from the incremental update).
+    pub source_names: Vec<(String, u32)>,
     /// The parts hashed so far while it is being checked
     /// (`EC_TAG_PARTFILE_HASHED_PART_COUNT`, `GetHashingProgress`).
     pub hashed_parts: u64,
@@ -1449,6 +1452,7 @@ impl PartFile {
             comments: comments_of(t),
             kad_comment_searching: t.child_int(EC_TAG_PARTFILE_KAD_COMMENT_SEARCHING) != 0,
             bars: None,
+            source_names: Vec::new(),
             hashed_parts: t.child_int(EC_TAG_PARTFILE_HASHED_PART_COUNT),
         }
     }

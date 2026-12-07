@@ -185,16 +185,23 @@ fn download_cols() -> Vec<Col<PartFile>> {
         Col {
             title: "Time left",
             width: Column::initial(80.0),
+            // From the smoothed rate, as aMule's column reckons it; the
+            // stalled last.
             cmp: |a, b| {
-                let left = |f: &PartFile| {
-                    f.size
-                        .saturating_sub(f.completed)
-                        .checked_div(f.speed)
-                        .unwrap_or(u64::MAX)
-                };
+                let left = |f: &PartFile| f.time_remaining().unwrap_or(u64::MAX);
                 left(a).cmp(&left(b))
             },
-            show: |ui, f| right(ui, fmt::eta(f.size.saturating_sub(f.completed), f.speed)),
+            show: |ui, f| {
+                if f.is_complete() || f.status == model::PS_COMPLETING {
+                    return;
+                }
+                let left = f.size.saturating_sub(f.completed);
+                let text = f.time_remaining().map_or_else(String::new, fmt::duration);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(text)
+                        .on_hover_text(format!("{} left", fmt::bytes(left)));
+                });
+            },
         },
         Col {
             title: "Last complete",

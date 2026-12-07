@@ -815,6 +815,10 @@ pub struct PartFile {
     pub transferred: u64,
     pub completed: u64,
     pub speed: u64,
+    /// The rate its time left is reckoned from, in KiB/s (`GetKBpsDown`,
+    /// `EC_TAG_PARTFILE_SPEED_SMOOTHED`); None when the daemon does not
+    /// tell it.
+    pub speed_smoothed: Option<f64>,
     pub status: u64,
     pub stopped: bool,
     pub priority: u64,
@@ -1909,6 +1913,16 @@ fn comments_of(t: &Tag) -> Vec<FileComment> {
 }
 
 impl PartFile {
+    /// `CPartFile::getTimeRemaining`: seconds until done at the smoothed
+    /// rate (`UpdateDownloadRates`: the shown rate when the daemon tells
+    /// none); None when stalled.
+    pub fn time_remaining(&self) -> Option<u64> {
+        let kbps = self.speed_smoothed.unwrap_or(self.speed as f64 / 1024.0);
+        // Whole bytes per second, as aMule divides by them.
+        let bps = (kbps * 1024.0) as u64;
+        (kbps >= 0.001 && bps > 0).then(|| self.size.saturating_sub(self.completed) / bps)
+    }
+
     pub(crate) fn from_tag(t: &Tag) -> Self {
         PartFile {
             ecid: t.as_int() as u32,
@@ -1922,6 +1936,7 @@ impl PartFile {
             transferred: t.child_int(EC_TAG_PARTFILE_SIZE_XFER),
             completed: t.child_int(EC_TAG_PARTFILE_SIZE_DONE),
             speed: t.child_int(EC_TAG_PARTFILE_SPEED),
+            speed_smoothed: t.child(EC_TAG_PARTFILE_SPEED_SMOOTHED).map(Tag::as_double),
             status: t.child_int(EC_TAG_PARTFILE_STATUS),
             stopped: t.child_int(EC_TAG_PARTFILE_STOPPED) != 0,
             priority: t.child_int(EC_TAG_PARTFILE_PRIO),
@@ -4062,6 +4077,26 @@ mod remote_password_tests {
 #[cfg(test)]
 mod search_progress_tests {
     use super::*;
+
+    /// The time left from the smoothed rate when told, the shown one
+    /// otherwise; none when stalled.
+    #[test]
+    fn time_left_as_get_time_remaining_reckons_it() {
+        let mut f = PartFile {
+            size: 10 * 1024 * 1024,
+            completed: 1024 * 1024,
+            speed: 1024,
+            ..Default::default()
+        };
+        assert_eq!(f.time_remaining(), Some(9 * 1024));
+        f.speed_smoothed = Some(512.0);
+        assert_eq!(f.time_remaining(), Some(18));
+        f.speed_smoothed = Some(0.0);
+        assert_eq!(f.time_remaining(), None);
+        f.speed_smoothed = None;
+        f.speed = 0;
+        assert_eq!(f.time_remaining(), None);
+    }
 
     /// Started; already running; refused for another reason.
     #[test]

@@ -33,15 +33,6 @@ pub fn duration(secs: u64) -> String {
     }
 }
 
-/// Seconds until done at the current rate, or "" when stalled.
-pub fn eta(remaining: u64, speed: u64) -> String {
-    if speed == 0 || remaining == 0 {
-        String::new()
-    } else {
-        duration(remaining / speed)
-    }
-}
-
 /// `CastSecondsToHM`, as the media Length column shows it; "" for none.
 pub fn media_length(secs: u64) -> String {
     match secs {
@@ -101,7 +92,6 @@ mod tests {
         assert_eq!(bytes(3 * 1024 * 1024 * 1024), "3.00 GB");
         assert_eq!(speed(10 * 1024), "10.0 kB/s");
         assert_eq!(duration(3725), "1h 2m");
-        assert_eq!(eta(100, 0), "");
         assert_eq!(parse_mb("1.5"), Some(1_572_864));
         assert_eq!(parse_mb(""), Some(0));
         assert_eq!(parse_mb("x"), None);

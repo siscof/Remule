@@ -148,6 +148,41 @@ fn server_filter_text(s: &Server) -> String {
     format!("{} {} {}", s.name, s.address(), s.description)
 }
 
+/// What the server list's menu offers for the servers chosen, as
+/// `CServerListCtrl::OnItemRightClicked` sets it: Reconnect for the one we
+/// are on, connecting to one server only, static on or off for those not
+/// or already so, and link or links.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ServerMenu {
+    pub connect: bool,
+    pub connect_label: &'static str,
+    pub static_on: bool,
+    pub static_off: bool,
+    pub copy_label: &'static str,
+}
+
+impl ServerMenu {
+    pub fn of(chosen: &[&Server], current: Option<u64>) -> ServerMenu {
+        let single = chosen.len() == 1;
+        let on_it = chosen.iter().any(|s| Some(server_id(s)) == current);
+        ServerMenu {
+            connect: single,
+            connect_label: if single && on_it {
+                "Reconnect to server"
+            } else {
+                "Connect to server"
+            },
+            static_on: chosen.iter().any(|s| !s.is_static),
+            static_off: chosen.iter().any(|s| s.is_static),
+            copy_label: if chosen.len() > 1 {
+                "Copy ed2k links"
+            } else {
+                "Copy ed2k link"
+            },
+        }
+    }
+}
+
 pub fn server_id(s: &Server) -> u64 {
     (u64::from(u32::from_be_bytes(s.ip)) << 16) | u64::from(s.port)
 }
@@ -2922,11 +2957,22 @@ impl App {
                         server_details = Some(crate::details::server(s));
                         ui.close_menu();
                     }
-                    if ui.button("Connect to this server").clicked() {
+                    let gates = {
+                        let chosen: Vec<&Server> = servers
+                            .iter()
+                            .filter(|x| sel.contains(&server_id(x)))
+                            .collect();
+                        ServerMenu::of(&chosen, current)
+                    };
+                    if ui
+                        .add_enabled(gates.connect, egui::Button::new(gates.connect_label))
+                        .on_disabled_hover_text("One server at a time")
+                        .clicked()
+                    {
                         connect_to = Some((s.ip, s.port));
                         ui.close_menu();
                     }
-                    if ui.button("Copy ed2k link").clicked() {
+                    if ui.button(gates.copy_label).clicked() {
                         // Every server selected, as aMule copies them.
                         let links: Vec<String> = servers
                             .iter()
@@ -2963,17 +3009,26 @@ impl App {
                     };
                     ui.add_enabled_ui(!ecids.is_empty(), |ui| {
                         if ui
-                            .button(plural("Mark server as static", "Mark servers as static"))
+                            .add_enabled(
+                                gates.static_on,
+                                egui::Button::new(plural(
+                                    "Mark server as static",
+                                    "Mark servers as static",
+                                )),
+                            )
                             .clicked()
                         {
                             set_static = Some((ecids.clone(), true));
                             ui.close_menu();
                         }
                         if ui
-                            .button(plural(
-                                "Mark server as non-static",
-                                "Mark servers as non-static",
-                            ))
+                            .add_enabled(
+                                gates.static_off,
+                                egui::Button::new(plural(
+                                    "Mark server as non-static",
+                                    "Mark servers as non-static",
+                                )),
+                            )
                             .clicked()
                         {
                             set_static = Some((ecids.clone(), false));
@@ -5009,6 +5064,43 @@ mod tree_tests {
 mod state_tests {
     use super::StateFilter;
     use remule_ec::model::{PartFile, PS_COMPLETE, PS_PAUSED};
+
+    /// The server menu as aMule sets it for the servers chosen.
+    #[test]
+    fn the_server_menu_follows_the_servers_chosen() {
+        let sv = |n: u8, is_static: bool| remule_ec::model::Server {
+            ip: [10, 0, 0, n],
+            port: 4661,
+            is_static,
+            ..Default::default()
+        };
+        let (a, b) = (sv(1, false), sv(2, true));
+        let on_a = Some(super::server_id(&a));
+        let one = super::ServerMenu::of(&[&a], on_a);
+        assert_eq!(
+            (
+                one.connect,
+                one.connect_label,
+                one.static_on,
+                one.static_off
+            ),
+            (true, "Reconnect to server", true, false)
+        );
+        assert_eq!(
+            super::ServerMenu::of(&[&b], on_a).connect_label,
+            "Connect to server"
+        );
+        let both = super::ServerMenu::of(&[&a, &b], on_a);
+        assert_eq!(
+            (
+                both.connect,
+                both.static_on,
+                both.static_off,
+                both.copy_label
+            ),
+            (false, true, true, "Copy ed2k links")
+        );
+    }
 
     /// Preview names the .part file; a finished one is opened.
     #[test]

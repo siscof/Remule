@@ -395,6 +395,8 @@ impl App {
         let mut cancel = false;
         let mut clear_done = false;
         let any_done = self.downloads.iter().any(|f| f.is_complete());
+        let can_delete = self.can_delete_complete();
+        let mut delete: Option<Vec<SharedFile>> = None;
         let mut copy_links: Option<String> = None;
         let mut rename: Option<(model::Hash, String)> = None;
         let mut details: Option<PartFile> = None;
@@ -604,6 +606,25 @@ impl App {
                             cancel = true;
                             ui.close_menu();
                         }
+                        // `MP_DELETEFROMDISK`: the finished ones, as the
+                        // shared files they now are; one still
+                        // downloading is cancelled instead.
+                        let finished = completed_shared(&one, &shared_now);
+                        if ui
+                            .add_enabled(
+                                f.is_complete() && can_delete && !finished.is_empty(),
+                                egui::Button::new("Delete file from disk…"),
+                            )
+                            .on_disabled_hover_text(if can_delete {
+                                "Only a completed file, once shared"
+                            } else {
+                                "The daemon does not delete files"
+                            })
+                            .clicked()
+                        {
+                            delete = Some(finished);
+                            ui.close_menu();
+                        }
                     },
                 )
             })
@@ -632,6 +653,9 @@ impl App {
         }
         if clear_done {
             self.clear_completed();
+        }
+        if delete.is_some() {
+            self.confirm_delete = delete;
         }
         if let Some(text) = copy_links {
             copy(ui, text);
@@ -4328,6 +4352,16 @@ fn friend_filter_text(f: &remule_ec::updates::Friend) -> String {
 
 /// The downloads shown, summed: how many, their size and what is done of
 /// it, the speed, the sources and those transferring.
+/// The completed downloads among `files`, as the shared files they
+/// became (by hash): what deleting them from disk addresses.
+pub fn completed_shared(files: &[&PartFile], shared: &[SharedFile]) -> Vec<SharedFile> {
+    files
+        .iter()
+        .filter(|f| f.is_complete())
+        .filter_map(|f| shared.iter().find(|s| s.hash == f.hash).cloned())
+        .collect()
+}
+
 /// The priority a menu checks: Auto for one the daemon sets itself (told
 /// with 10 added), else the one set.
 pub fn priority_checked(priority: u64) -> u8 {
@@ -4863,6 +4897,27 @@ mod tree_tests {
 mod state_tests {
     use super::StateFilter;
     use remule_ec::model::{PartFile, PS_COMPLETE, PS_PAUSED};
+
+    /// Only finished downloads are deleted, as the shared files they are.
+    #[test]
+    fn finished_downloads_are_deleted_as_shared_files() {
+        let pf = |h: u8, status: u64| PartFile {
+            hash: [h; 16],
+            status,
+            ..Default::default()
+        };
+        let (done, going, gone) = (pf(1, PS_COMPLETE), pf(2, 0), pf(3, PS_COMPLETE));
+        let shared: Vec<_> = [1u8, 2]
+            .iter()
+            .map(|&h| remule_ec::model::SharedFile {
+                hash: [h; 16],
+                ecid: u32::from(h),
+                ..Default::default()
+            })
+            .collect();
+        let out = super::completed_shared(&[&done, &going, &gone], &shared);
+        assert_eq!(out.iter().map(|s| s.ecid).collect::<Vec<_>>(), [1]);
+    }
 
     /// Auto checked for a priority the daemon sets itself.
     #[test]

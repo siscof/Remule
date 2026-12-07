@@ -785,21 +785,16 @@ impl App {
             Col {
                 title: "Parts",
                 width: Column::initial(150.0),
-                cmp: |(a, ..), (b, ..)| {
-                    let n = |p: &Peer| {
-                        p.part_status.as_ref().map_or(0, |b| {
-                            if b.is_empty() {
-                                u32::MAX
-                            } else {
-                                b.iter().map(|x| x.count_ones()).sum()
-                            }
-                        })
-                    };
-                    n(a).cmp(&n(b))
-                },
-                show: |ui, (_, _, bar)| {
+                // By how many parts it has, as amulegui sorts its
+                // progress column (`GetAvailablePartCount`).
+                cmp: |(a, ..), (b, ..)| a.parts_had(u64::MAX).cmp(&b.parts_had(u64::MAX)),
+                show: |ui, (c, _, bar)| {
                     if let Some((size, spans)) = bar {
-                        crate::bars::cell(ui, *size, spans);
+                        let parts = size.div_ceil(crate::bars::PARTSIZE).max(1);
+                        let r = crate::bars::cell(ui, *size, spans);
+                        if let Some(n) = c.parts_had(parts) {
+                            r.on_hover_text(format!("{n} of {parts} parts"));
+                        }
                     }
                 },
             },

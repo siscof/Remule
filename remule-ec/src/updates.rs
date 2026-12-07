@@ -170,6 +170,9 @@ pub struct Peer {
     pub score: u64,
     /// Our place in its queue.
     pub remote_rank: u64,
+    /// How many parts of the file it has (`EC_TAG_CLIENT_AVAILABLE_PARTS`,
+    /// `GetAvailablePartCount`), when told.
+    pub available_parts: Option<u64>,
     /// Its rank before the last one it told (`EC_TAG_CLIENT_OLD_REMOTE_QUEUE_RANK`).
     pub old_remote_rank: u64,
     /// The file it asks of us.
@@ -319,6 +322,20 @@ impl Peer {
     }
 
     /// `DownloadStateToStr`, as a source's state shows.
+    /// How many parts it has: as the daemon counts them, else from its
+    /// parts bar (an empty one: all of them, of `parts`).
+    pub fn parts_had(&self, parts: u64) -> Option<u64> {
+        self.available_parts.or_else(|| {
+            self.part_status.as_ref().map(|b| {
+                if b.is_empty() {
+                    parts
+                } else {
+                    b.iter().map(|x| u64::from(x.count_ones())).sum()
+                }
+            })
+        })
+    }
+
     /// The place in its queue and how it moved, as amulegui's source list
     /// tells it (`ColumnUserQueueRankRemote`) for a peer whose queue we
     /// are on: "Queue Full", "On Queue: rank (change)", "On Queue"; the
@@ -576,6 +593,7 @@ fn peer_of(t: &Tag) -> Peer {
         score: t.child_int(EC_TAG_CLIENT_SCORE),
         remote_rank: t.child_int(EC_TAG_CLIENT_REMOTE_QUEUE_RANK),
         old_remote_rank: t.child_int(EC_TAG_CLIENT_OLD_REMOTE_QUEUE_RANK),
+        available_parts: t.child(EC_TAG_CLIENT_AVAILABLE_PARTS).map(Tag::as_int),
         upload_file: t.child_str(EC_TAG_PARTFILE_NAME),
         request_file: t.child_int(EC_TAG_CLIENT_REQUEST_FILE) as u32,
         remote_filename: t.child_str(EC_TAG_CLIENT_REMOTE_FILENAME),
@@ -736,6 +754,26 @@ mod tests {
             p(1, 20, 15).queue_rank(),
             Some(("On Queue: 20 (5)".into(), 5))
         );
+        // The parts: the daemon's count first, else the bar's.
+        let q = Peer {
+            part_status: Some(vec![0b1011]),
+            ..Default::default()
+        };
+        assert_eq!(q.parts_had(4), Some(3));
+        assert_eq!(
+            Peer {
+                available_parts: Some(2),
+                ..q
+            }
+            .parts_had(4),
+            Some(2)
+        );
+        let full = Peer {
+            part_status: Some(vec![]),
+            ..Default::default()
+        };
+        assert_eq!(full.parts_had(4), Some(4));
+        assert_eq!(Peer::default().parts_had(4), None);
         // A first rank (no old one) is no move.
         assert_eq!(p(1, 7, 0).queue_rank(), Some(("On Queue: 7 (0)".into(), 0)));
     }

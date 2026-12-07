@@ -209,6 +209,11 @@ pub fn client(c: &Peer) -> Details {
         ("Score", c.score.to_string()),
         ("Their queue rank", c.remote_rank.to_string()),
         (
+            "Parts they have",
+            c.available_parts
+                .map_or_else(String::new, |n| n.to_string()),
+        ),
+        (
             "Sent to them",
             format!(
                 "{} this session, {} in all",

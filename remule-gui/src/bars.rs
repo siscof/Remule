@@ -320,15 +320,16 @@ pub fn shared_spans(f: &model::SharedFile) -> Option<(SharedBar, Vec<Span>)> {
 }
 
 /// A bar cell: the spans over `size` bytes, as tall as a row.
-pub fn cell(ui: &mut Ui, size: u64, spans: &[Span]) {
+pub fn cell(ui: &mut Ui, size: u64, spans: &[Span]) -> egui::Response {
     let h = ui
         .spacing()
         .interact_size
         .y
         .min(ui.available_height())
         .max(8.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::hover());
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::hover());
     paint(ui, rect.shrink2(egui::vec2(0.0, 2.0)), size, spans);
+    r
 }
 
 /// Paint `spans` over a file of `size` bytes in `rect`.

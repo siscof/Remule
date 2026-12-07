@@ -36,7 +36,7 @@ pub fn magnet_link(name: &str, hash: &Hash, size: u64) -> String {
     format!("magnet:?dn={dn}&xt=urn:ed2k:{h}&xt=urn:ed2khash:{h}&xl={size}")
 }
 
-fn ip_string(ip: [u8; 4]) -> String {
+pub fn ip_string(ip: [u8; 4]) -> String {
     format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
 }
 
@@ -50,6 +50,10 @@ pub struct ConnState {
     pub ed2k_id: u32,
     pub client_id: u32,
     pub kad_id: Option<String>,
+    /// When the server and Kad connections came up (Unix seconds), when
+    /// told (`EC_TAG_ED2K_CONNECTED_SINCE`, `EC_TAG_KAD_CONNECTED_SINCE`).
+    pub ed2k_since: Option<u64>,
+    pub kad_since: Option<u64>,
 }
 
 impl ConnState {
@@ -86,6 +90,53 @@ impl ConnState {
             kad_id: t
                 .child(EC_TAG_KAD_ID)
                 .map(|k| k.data.iter().map(|b| format!("{b:02X}")).collect()),
+            ed2k_since: t.child(EC_TAG_ED2K_CONNECTED_SINCE).map(Tag::as_int),
+            kad_since: t.child(EC_TAG_KAD_CONNECTED_SINCE).map(Tag::as_int),
+        }
+    }
+}
+
+/// What the Kad info panel shows (`CServerWnd::UpdateKadInfo`), from the
+/// statistics: told only while Kad is connected, but for the index's
+/// totals, told once it is loaded.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KadInfo {
+    pub udp_firewalled: bool,
+    pub ip: [u8; 4],
+    pub lan_mode: bool,
+    /// `EBuddyState`: 0 none, 1 connecting, 2 connected.
+    pub buddy_status: u8,
+    pub buddy_ip: [u8; 4],
+    pub buddy_port: u16,
+    /// The firewalled peers we serve as their buddy, and how many at most.
+    pub served: u64,
+    pub served_limit: u64,
+}
+
+/// The index's totals: sources, keywords, notes and load
+/// (`EC_TAG_STATS_KAD_INDEXED_*`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KadIndexed {
+    pub sources: u64,
+    pub keywords: u64,
+    pub notes: u64,
+    pub load: u64,
+}
+
+impl KadInfo {
+    /// The firewalled state's line (`UpdateKadInfo`'s buddy state), for a
+    /// Kad firewalled on TCP or UDP.
+    pub fn buddy_text(&self, tcp_firewalled: bool) -> String {
+        match self.buddy_status {
+            1 => "Connecting to buddy".into(),
+            2 => format!(
+                "Connected to buddy at {}:{}",
+                ip_string(self.buddy_ip),
+                self.buddy_port
+            ),
+            _ if !tcp_firewalled => "No buddy required - TCP port open".into(),
+            _ if !self.udp_firewalled => "No buddy required - UDP port open".into(),
+            _ => "No buddy".into(),
         }
     }
 }
@@ -252,6 +303,9 @@ pub struct Stats {
     /// The daemon's last version check, once one has finished.
     pub version_check: Option<VersionCheck>,
     pub conn: ConnState,
+    /// Kad's state, while it is connected.
+    pub kad: Option<KadInfo>,
+    pub kad_indexed: Option<KadIndexed>,
     /// New log lines since the previous FULL stats request on this
     /// connection. The daemon keeps the cursor per connection.
     pub new_log_lines: Vec<String>,
@@ -306,6 +360,23 @@ impl Stats {
                 .tag(EC_TAG_CONNSTATE)
                 .map(ConnState::from_tag)
                 .unwrap_or_default(),
+            kad: p.tag(EC_TAG_STATS_KAD_IP_ADDRESS).map(|ip| KadInfo {
+                udp_firewalled: g(EC_TAG_STATS_KAD_FIREWALLED_UDP) != 0,
+                // Low byte first, as EC carries addresses.
+                ip: (ip.as_int() as u32).to_le_bytes(),
+                lan_mode: g(EC_TAG_STATS_KAD_IN_LAN_MODE) != 0,
+                buddy_status: g(EC_TAG_STATS_BUDDY_STATUS) as u8,
+                buddy_ip: (g(EC_TAG_STATS_BUDDY_IP) as u32).to_le_bytes(),
+                buddy_port: g(EC_TAG_STATS_BUDDY_PORT) as u16,
+                served: g(EC_TAG_STATS_BUDDY_SERVED),
+                served_limit: g(EC_TAG_STATS_BUDDY_SERVED_LIMIT),
+            }),
+            kad_indexed: p.tag(EC_TAG_STATS_KAD_INDEXED_SOURCES).map(|_| KadIndexed {
+                sources: g(EC_TAG_STATS_KAD_INDEXED_SOURCES),
+                keywords: g(EC_TAG_STATS_KAD_INDEXED_KEYWORDS),
+                notes: g(EC_TAG_STATS_KAD_INDEXED_NOTES),
+                load: g(EC_TAG_STATS_KAD_INDEXED_LOAD),
+            }),
             new_log_lines: p
                 .tag(EC_TAG_STATS_LOGGER_MESSAGE)
                 .map(|t| {
@@ -3033,6 +3104,20 @@ mod tests {
         assert_eq!(f(0, 4).complete_sources_text(), "< 4");
         assert_eq!(f(3, 3).complete_sources_text(), "3");
         assert_eq!(f(2, 9).complete_sources_text(), "2 - 9");
+    }
+
+    /// The buddy's line, as `UpdateKadInfo` words it.
+    #[test]
+    fn kad_buddy_worded() {
+        let mut k = KadInfo::default();
+        assert_eq!(k.buddy_text(false), "No buddy required - TCP port open");
+        assert_eq!(k.buddy_text(true), "No buddy required - UDP port open");
+        k.udp_firewalled = true;
+        assert_eq!(k.buddy_text(true), "No buddy");
+        k.buddy_status = 2;
+        k.buddy_ip = [10, 0, 0, 2];
+        k.buddy_port = 4672;
+        assert_eq!(k.buddy_text(true), "Connected to buddy at 10.0.0.2:4672");
     }
 
     /// The servers' flags, lettered as `CServerListCtrl` letters them.

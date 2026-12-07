@@ -627,6 +627,12 @@ fn ec_status(i: EcInputs<'_>) -> Status {
             ),
             nodes: snap.contacts as u32,
             since: since.filter(|_| snap.connected),
+            indexed: Some([
+                snap.index.sources,
+                snap.index.keywords,
+                snap.index.notes,
+                snap.index.loads,
+            ]),
         },
         None => KadStatus {
             id,

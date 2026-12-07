@@ -193,6 +193,7 @@ fn busy() -> Status {
             files: 13_333_248,
             nodes: 147,
             since: Some(1_700_000_010),
+            indexed: Some([11, 22, 3, 4]),
         }),
         ul_speed: 2048,
         dl_speed: 4096,
@@ -312,6 +313,16 @@ fn statistics_follow_the_detail_level() {
     open.kad.as_mut().unwrap().udp_firewalled = false;
     let p = ec::stats_reply(&open, EC_DETAIL_CMD);
     assert_eq!(get(&p, EC_TAG_STATS_KAD_FIREWALLED_UDP), Some(0));
+    // The index's totals, as `CIndexed` keeps them.
+    assert_eq!(get(&cmd, EC_TAG_STATS_KAD_INDEXED_SOURCES), Some(11));
+    assert_eq!(get(&cmd, EC_TAG_STATS_KAD_INDEXED_KEYWORDS), Some(22));
+    assert_eq!(get(&cmd, EC_TAG_STATS_KAD_INDEXED_NOTES), Some(3));
+    assert_eq!(get(&cmd, EC_TAG_STATS_KAD_INDEXED_LOAD), Some(4));
+    // Before the node runs: none.
+    let mut idle = busy();
+    idle.kad.as_mut().unwrap().indexed = None;
+    let p = ec::stats_reply(&idle, EC_DETAIL_CMD);
+    assert_eq!(get(&p, EC_TAG_STATS_KAD_INDEXED_SOURCES), None);
     // The session and totals only at the GUI's levels.
     assert_eq!(get(&cmd, EC_TAG_STATS_UPTIME_SECONDS), None);
     let full = ec::stats_reply(&s, EC_DETAIL_FULL);

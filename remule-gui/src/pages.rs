@@ -1992,6 +1992,26 @@ impl App {
 
     // ------------------------------------------------------- Networks ---
 
+    /// `CServerWnd::UpdateKadInfo`'s panel, under the Kad line.
+    fn kad_info(&mut self, ui: &mut Ui, conn: &model::ConnState) {
+        egui::CollapsingHeader::new("Kad info")
+            .id_salt("kad_info")
+            .show(ui, |ui| {
+                let stats = self.stats.as_ref();
+                let rows = kad_info_rows(conn, stats, crate::details::now());
+                egui::Grid::new("kad_info_grid")
+                    .num_columns(2)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (k, v) in rows {
+                            ui.label(k);
+                            ui.label(v);
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
     pub fn networks_page(&mut self, ui: &mut Ui) {
         let conn = self
             .stats
@@ -2389,6 +2409,7 @@ impl App {
                 }
             });
         });
+        self.kad_info(ui, &conn);
         ui.add_enabled_ui(conn.kad_enabled, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Start from a node:");
@@ -3708,4 +3729,146 @@ fn media_numbers(f: &crate::app::SearchForm) -> Option<(u64, u64)> {
     let bitrate = num(&f.min_bitrate)?;
     (length <= model::SEARCH_MAX_MIN_LENGTH && bitrate <= model::SEARCH_MAX_MIN_BITRATE)
         .then_some((length, bitrate))
+}
+
+/// The Kad info panel's rows, as `CServerWnd::UpdateKadInfo` lists them;
+/// the index's counts "-" until the daemon tells them.
+pub fn kad_info_rows(
+    conn: &model::ConnState,
+    stats: Option<&model::Stats>,
+    now: u64,
+) -> Vec<(&'static str, String)> {
+    let mut rows = vec![];
+    if !conn.kad_running() {
+        rows.push(("Kademlia status", "Not running".to_owned()));
+        return rows;
+    }
+    let kad = stats.and_then(|s| s.kad.as_ref());
+    let lan = kad.is_some_and(|k| k.lan_mode);
+    rows.push((
+        "Kademlia status",
+        if lan {
+            "Running in LAN mode"
+        } else {
+            "Running"
+        }
+        .to_owned(),
+    ));
+    if let Some(id) = &conn.kad_id {
+        rows.push(("Kademlia client ID", id.clone()));
+    }
+    let connected = conn.kad_connected();
+    rows.push((
+        "Status",
+        if connected {
+            "Connected"
+        } else {
+            "Disconnected"
+        }
+        .to_owned(),
+    ));
+    if !connected {
+        return rows;
+    }
+    if let Some(since) = conn.kad_since.filter(|s| *s > 0) {
+        rows.push((
+            "Connected since",
+            format!(
+                "{} UTC ({})",
+                fmt::date(since),
+                crate::details::ago(since, now)
+            ),
+        ));
+    }
+    let tcp_fw = conn.kad_firewalled();
+    rows.push((
+        "Connection state",
+        if tcp_fw {
+            "Firewalled - open the TCP port in your router or firewall"
+        } else {
+            "OK"
+        }
+        .to_owned(),
+    ));
+    if let Some(k) = kad {
+        rows.push((
+            "UDP connection state",
+            if k.udp_firewalled {
+                "Firewalled - open the UDP port in your router or firewall"
+            } else {
+                "OK"
+            }
+            .to_owned(),
+        ));
+        if tcp_fw || k.udp_firewalled {
+            rows.push(("Firewalled state", k.buddy_text(tcp_fw)));
+        } else if k.served_limit != 0 {
+            rows.push((
+                "Served buddies",
+                format!("{} of {}", k.served, k.served_limit),
+            ));
+        }
+        rows.push(("IP address", model::ip_string(k.ip)));
+    }
+    let idx = stats.and_then(|s| s.kad_indexed);
+    let count = |f: fn(&model::KadIndexed) -> u64| {
+        idx.as_ref().map_or("-".to_owned(), |i| f(i).to_string())
+    };
+    rows.push(("Indexed sources", count(|i| i.sources)));
+    rows.push(("Indexed keywords", count(|i| i.keywords)));
+    rows.push(("Indexed notes", count(|i| i.notes)));
+    rows.push(("Indexed load", count(|i| i.load)));
+    if let Some(s) = stats {
+        rows.push(("Average users", s.kad_users.to_string()));
+        rows.push(("Average files", s.kad_files.to_string()));
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Kad info panel: not running; connected and firewalled on TCP
+    /// only, with the index's counts told and not.
+    #[test]
+    fn kad_info_as_amule_lists_it() {
+        let rows = kad_info_rows(&model::ConnState::default(), None, 0);
+        assert_eq!(rows, [("Kademlia status", "Not running".to_owned())]);
+        let conn = model::ConnState {
+            bits: 0x04 | 0x08 | 0x10,
+            kad_since: Some(940),
+            ..Default::default()
+        };
+        let mut stats = model::Stats {
+            kad: Some(model::KadInfo {
+                ip: [1, 2, 3, 4],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let get =
+            |rows: &[(&str, String)], k: &str| rows.iter().find(|r| r.0 == k).map(|r| r.1.clone());
+        let rows = kad_info_rows(&conn, Some(&stats), 1000);
+        assert_eq!(get(&rows, "Kademlia status").unwrap(), "Running");
+        assert!(get(&rows, "Connected since")
+            .unwrap()
+            .ends_with("(1m 0s ago)"));
+        assert!(get(&rows, "Connection state")
+            .unwrap()
+            .starts_with("Firewalled"));
+        assert_eq!(get(&rows, "UDP connection state").unwrap(), "OK");
+        assert_eq!(
+            get(&rows, "Firewalled state").unwrap(),
+            "No buddy required - UDP port open"
+        );
+        assert_eq!(get(&rows, "IP address").unwrap(), "1.2.3.4");
+        assert_eq!(get(&rows, "Indexed sources").unwrap(), "-");
+        stats.kad_indexed = Some(model::KadIndexed {
+            sources: 12,
+            ..Default::default()
+        });
+        let rows = kad_info_rows(&conn, Some(&stats), 1000);
+        assert_eq!(get(&rows, "Indexed sources").unwrap(), "12");
+    }
 }

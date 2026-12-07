@@ -75,6 +75,9 @@ pub struct KadStatus {
     pub nodes: u32,
     /// Unix time it connected.
     pub since: Option<u32>,
+    /// What our index holds (`CIndexed`'s totals): sources, keywords,
+    /// notes and load entries; None until the node runs.
+    pub indexed: Option<[u32; 4]>,
 }
 
 impl Default for KadStatus {
@@ -89,6 +92,7 @@ impl Default for KadStatus {
             files: 0,
             nodes: 0,
             since: None,
+            indexed: None,
         }
     }
 }
@@ -995,6 +999,14 @@ pub fn stats_reply(s: &Status, detail: u8) -> Packet {
                 EC_TAG_STATS_KAD_NODES,
                 kad.map_or(0, |k| k.nodes).into(),
             ));
+        // The index's totals, once it is loaded, before Kad connects too.
+        if let Some([sources, keywords, notes, load]) = kad.and_then(|k| k.indexed) {
+            p = p
+                .with(int(EC_TAG_STATS_KAD_INDEXED_SOURCES, sources.into()))
+                .with(int(EC_TAG_STATS_KAD_INDEXED_KEYWORDS, keywords.into()))
+                .with(int(EC_TAG_STATS_KAD_INDEXED_NOTES, notes.into()))
+                .with(int(EC_TAG_STATS_KAD_INDEXED_LOAD, load.into()));
+        }
         if let Some(k) = kad.filter(|k| k.connected) {
             p = p
                 .with(int(

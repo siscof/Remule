@@ -2944,6 +2944,42 @@ impl App {
 
     // ------------------------------------------------------- Searches ---
 
+    /// Whether the eD2k server we are on answers related-files searches
+    /// (`GetRelatedSearchSupport`: `SRV_TCPFLG_RELATEDSEARCH`).
+    fn related_search_offered(&self) -> bool {
+        let Some(conn) = self.stats.as_ref().map(|s| &s.conn) else {
+            return false;
+        };
+        let Some(cur) = conn.server.as_ref().filter(|_| conn.ed2k_connected()) else {
+            return false;
+        };
+        self.servers
+            .iter()
+            .find(|s| server_id(s) == server_id(cur))
+            .is_some_and(|s| s.tcp_flags & SRV_TCPFLG_RELATEDSEARCH != 0)
+    }
+
+    /// `OnRelatedSearch`: a local search for `related::HASH::HASH`, shown
+    /// as the current search.
+    fn related_search(&mut self, hashes: &[model::Hash]) {
+        if hashes.is_empty() {
+            return;
+        }
+        let text = related_query(hashes);
+        self.search.text = text.clone();
+        self.search.kind = model::SearchKind::Local;
+        self.search_results.clear();
+        self.queued_here.clear();
+        self.search.running = true;
+        self.search_tab = 0;
+        self.more_exhausted.remove(&0);
+        let params = SearchParams {
+            text,
+            ..Default::default()
+        };
+        self.worker.search(model::SearchKind::Local, params);
+    }
+
     pub fn search_page(&mut self, ui: &mut Ui) {
         let mut start = false;
         ui.horizontal(|ui| {
@@ -3376,6 +3412,8 @@ impl App {
         ];
         let mut dl = None;
         let mut copy_links = None;
+        let mut related: Option<Vec<model::Hash>> = None;
+        let related_ok = self.related_search_offered();
         let results_shown: Vec<SearchResult> = self
             .search_results
             .iter()
@@ -3417,8 +3455,25 @@ impl App {
                     );
                     ui.close_menu();
                 }
+                ui.separator();
+                // `OnRelatedSearch`: the files like these, asked of the
+                // server we are on, when it answers such searches.
+                if ui
+                    .add_enabled(
+                        related_ok,
+                        egui::Button::new("Search related files (eD2k, local server)"),
+                    )
+                    .on_disabled_hover_text("The server we are connected to does not offer it")
+                    .clicked()
+                {
+                    related = Some(chosen.iter().map(|r| r.hash).collect::<Vec<_>>());
+                    ui.close_menu();
+                }
             },
         );
+        if let Some(hashes) = related {
+            self.related_search(&hashes);
+        }
         if let Some(i) = dbl {
             dl = Some(vec![results[i].hash]);
         }
@@ -3880,6 +3935,16 @@ pub fn shared_totals(files: &[&SharedFile]) -> (String, String) {
 /// `RELATED_SEARCH_PREFIX`: a search for files related to others, by
 /// their hashes (`related::HASH::HASH`).
 pub const RELATED_PREFIX: &str = "related::";
+
+/// `SRV_TCPFLG_RELATEDSEARCH`: the server answers related-files searches.
+const SRV_TCPFLG_RELATEDSEARCH: u64 = 0x40;
+
+/// The words of a related-files search: the prefix, then each file's hash
+/// in hex, `::` between them (`OnRelatedSearch`).
+pub fn related_query(hashes: &[model::Hash]) -> String {
+    let joined: Vec<String> = hashes.iter().map(model::hash_hex).collect();
+    format!("{RELATED_PREFIX}{}", joined.join("::"))
+}
 
 /// What is asked before it is done: a window titled `title` asks
 /// `question` over the `names` concerned; `button` does `job`.
@@ -4547,6 +4612,15 @@ mod tests {
         assert!(
             more.contains("In all: 0 requested, 0 accepted, 30 "),
             "{more}"
+        );
+    }
+
+    /// A related search names every file's hash after the prefix.
+    #[test]
+    fn a_related_search_names_the_files() {
+        assert_eq!(
+            related_query(&[[0xab; 16], [1; 16]]),
+            format!("related::{}::{}", "AB".repeat(16), "01".repeat(16))
         );
     }
 

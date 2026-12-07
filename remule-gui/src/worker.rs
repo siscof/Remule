@@ -56,6 +56,7 @@ pub enum Update {
     Friends(Vec<remule_ec::updates::Friend>),
     StatsTree(Box<remule_ec::stattree::StatNode>),
     Categories(Vec<remule_ec::model::Category>),
+    SearchTabs(Vec<remule_ec::model::SearchTab>),
     /// The settings, for the preferences dialog.
     Prefs(Box<remule_ec::model::CorePrefs>),
     /// The upload slots, the queue and the sources' peers.
@@ -78,6 +79,8 @@ enum Cmd {
     SearchStop,
     RefreshShared,
     LoadPrefs,
+    /// Show this search's results (0: the current search's).
+    SearchTab(u32),
 }
 
 pub struct Worker {
@@ -127,6 +130,11 @@ impl Worker {
         let _ = self.tx.send(Cmd::RefreshShared);
     }
 
+    /// The search tab shown (0: the current search).
+    pub fn set_search_tab(&self, id: u32) {
+        let _ = self.tx.send(Cmd::SearchTab(id));
+    }
+
     /// Read the settings (answered with [`Update::Prefs`]).
     pub fn load_prefs(&self) {
         let _ = self.tx.send(Cmd::LoadPrefs);
@@ -144,6 +152,7 @@ struct Due {
     update: Option<Instant>,
     tree: Option<Instant>,
     categories: Option<Instant>,
+    search_tabs: Option<Instant>,
 }
 
 fn stale(last: Option<Instant>, every: Duration) -> bool {
@@ -161,6 +170,8 @@ struct Loop {
     search_active: bool,
     /// What the incremental updates told on this connection.
     updates: remule_ec::updates::Updates,
+    /// The search tab shown: its results are polled (0: the current).
+    search_tab: u32,
 }
 
 impl Loop {
@@ -179,6 +190,7 @@ impl Loop {
             due: Due::default(),
             search_active: false,
             updates: Default::default(),
+            search_tab: 0,
         }
     }
 
@@ -267,6 +279,8 @@ impl Loop {
                 }
             }
             Cmd::Search(kind, params) => {
+                // A new search: shown as the current one.
+                self.search_tab = 0;
                 if let Some(r) = self.with_client(|c| c.search_start(kind, &params)) {
                     self.search_active = r.is_ok();
                     self.due.search = None;
@@ -280,6 +294,10 @@ impl Loop {
                 }
             }
             Cmd::RefreshShared => self.due.shared = None,
+            Cmd::SearchTab(id) => {
+                self.search_tab = id;
+                self.due.search = None;
+            }
             Cmd::LoadPrefs => {
                 if let Some(r) = self.with_client(Client::core_prefs) {
                     match r {
@@ -321,6 +339,12 @@ impl Loop {
             self.due.servers = Some(Instant::now());
             let _ = self.out.send(Update::Servers(s));
         }
+        // The search tabs, for their page.
+        if page == Page::Searches && stale(self.due.search_tabs, secs(2)) {
+            let t = c.search_list()?;
+            self.due.search_tabs = Some(Instant::now());
+            let _ = self.out.send(Update::SearchTabs(t));
+        }
         // The categories, for the downloads' tabs.
         if page == Page::Transfers && stale(self.due.categories, secs(10)) {
             let cats = c.categories()?;
@@ -354,8 +378,9 @@ impl Loop {
         };
         if (self.search_active || self.due.search.is_none()) && stale(self.due.search, search_every)
         {
-            let progress = c.search_progress()?;
-            let results = c.search_results()?;
+            let tab = (self.search_tab != 0).then_some(self.search_tab);
+            let progress = c.search_progress_of(tab)?;
+            let results = c.search_results_of(tab)?;
             self.due.search = Some(Instant::now());
             if progress.finished {
                 self.search_active = false;

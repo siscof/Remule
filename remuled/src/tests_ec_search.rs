@@ -1240,6 +1240,81 @@ async fn remule_gui_s_friends_against_a_running_daemon() {
         .unwrap();
 }
 
+/// remule-gui's search tabs against a running remuled, as a multi-search
+/// client: a search started as before is listed with its ID, its results
+/// read by ID and as the current one; a friend's browse is listed as a
+/// browse tab; a tab closed is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remule_gui_s_search_tabs_against_a_running_daemon() {
+    use remule_ec::model::{SearchKind, SearchParams};
+    let (_d, ec_port, daemon) = searching_daemon("gui-tabs", Vec::new()).await;
+    tokio::task::spawn_blocking(move || {
+        let mut o = ConnectOptions::new("127.0.0.1", ec_port, SECRET);
+        o.capabilities.push(EC_TAG_CAN_MULTI_SEARCH);
+        let mut c = Client::connect(&o).unwrap();
+        for _ in 0..100 {
+            if c.stats().unwrap().conn.ed2k_connected() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        c.search_start(
+            SearchKind::Local,
+            &SearchParams {
+                text: "ubuntu".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for _ in 0..100 {
+            if c.search_progress().unwrap().finished {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let tabs = c.search_list().unwrap();
+        let tab = tabs
+            .iter()
+            .find(|t| t.name == "ubuntu")
+            .expect("listed")
+            .clone();
+        assert!(!tab.is_browse());
+        assert_eq!(tab.result_count, 2);
+        assert_eq!(c.search_results_of(Some(tab.id)).unwrap().len(), 2);
+        assert_eq!(c.search_results().unwrap().len(), 2, "the current one");
+        assert!(c.search_progress_of(Some(tab.id)).unwrap().finished);
+
+        c.friend_add([203, 0, 113, 9], 4662, "far").unwrap();
+        let mut u = remule_ec::updates::Updates::default();
+        let f = c.update(&mut u).unwrap().friends[0].ecid;
+        let browse_id = c.friend_browse(f).unwrap();
+        assert_ne!(
+            browse_id, 0,
+            "a multi-search client is told the browse's ID"
+        );
+        let b = c
+            .search_list()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == browse_id)
+            .expect("the browse is a tab");
+        assert!(b.is_browse());
+        assert_eq!(b.name, "far");
+        assert_eq!(b.browse_peer, f);
+
+        c.search_close(tab.id).unwrap();
+        assert!(c.search_list().unwrap().iter().all(|t| t.id != tab.id));
+        let _ = c.request(&Packet::new(EC_OP_SHUTDOWN));
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
+}
+
 /// remule-gui's comment dialog against a running remuled: a shared file
 /// commented and rated, read back with the shared list; cleared again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

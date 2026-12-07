@@ -42,6 +42,11 @@ impl Kind {
         crypt: false,
         aich: false,
     };
+    pub const SOURCE_CRYPT: Kind = Kind {
+        source: Some(Source::Address),
+        crypt: true,
+        aich: false,
+    };
 }
 
 /// Whether others can reach us, so that we can name ourselves a source
@@ -122,6 +127,24 @@ mod tests {
         assert_eq!(
             link(BASE, "", Kind::SOURCE, &me(), &high()),
             format!("{BASE}|sources,192.0.2.7:4662|/")
+        );
+    }
+
+    /// The crypt options as a byte (0x80 when supported, then required,
+    /// asked for, supported), and our user hash when supported.
+    #[test]
+    fn the_crypt_options_follow_the_port() {
+        assert_eq!(
+            link(BASE, "", Kind::SOURCE_CRYPT, &me(), &high()),
+            format!("{BASE}|sources,192.0.2.7:4662:131:{}|/", "AB".repeat(16))
+        );
+        let plain = Identity {
+            crypt: (false, false, false),
+            ..me()
+        };
+        assert_eq!(
+            link(BASE, "", Kind::SOURCE_CRYPT, &plain, &high()),
+            format!("{BASE}|sources,192.0.2.7:4662:0|/")
         );
     }
 

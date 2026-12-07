@@ -2483,6 +2483,19 @@ impl App {
                         copy_links = Some(source_links(crate::links::Kind::SOURCE, sel));
                         ui.close_menu();
                     }
+                    // `MP_GETCRYPTSOURCEDED2KLINK`: with our obfuscation
+                    // settings and user hash too.
+                    if ui
+                        .add_enabled(
+                            reachable,
+                            egui::Button::new("Copy ed2k link (source, with crypt options)"),
+                        )
+                        .on_disabled_hover_text("You need a HighID to create a valid source link")
+                        .clicked()
+                    {
+                        copy_links = Some(source_links(crate::links::Kind::SOURCE_CRYPT, sel));
+                        ui.close_menu();
+                    }
                     if ui.button("Copy magnet link").clicked() {
                         copy_links = Some(
                             shared

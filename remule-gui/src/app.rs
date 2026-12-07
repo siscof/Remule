@@ -161,14 +161,14 @@ fn selected_links(app: &App, page: Page) -> Vec<String> {
             .downloads
             .iter()
             .filter(|f| app.downloads_table.selected.contains(&u64::from(f.ecid)))
-            .map(|f| f.ed2k_link.clone())
+            .map(|f| crate::links::plain(&f.ed2k_link).to_owned())
             .filter(|l| !l.is_empty())
             .collect(),
         Page::Shared => app
             .shared
             .iter()
             .filter(|f| app.shared_table.selected.contains(&u64::from(f.ecid)))
-            .map(|f| f.ed2k_link.clone())
+            .map(|f| crate::links::plain(&f.ed2k_link).to_owned())
             .filter(|l| !l.is_empty())
             .collect(),
         Page::Searches => app

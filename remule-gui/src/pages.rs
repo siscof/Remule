@@ -664,7 +664,7 @@ impl App {
                                 downloads
                                     .iter()
                                     .filter(|f| sel.contains(&pf_id(f)))
-                                    .map(|f| f.ed2k_link.clone())
+                                    .map(|f| crate::links::plain(&f.ed2k_link).to_owned())
                                     .collect::<Vec<_>>()
                                     .join("\n"),
                             );
@@ -2394,7 +2394,7 @@ impl App {
                         let links: Vec<String> = shared
                             .iter()
                             .filter(|x| sel.contains(&sf_id(x)))
-                            .map(|x| x.ed2k_link.clone())
+                            .map(|x| crate::links::plain(&x.ed2k_link).to_owned())
                             .collect();
                         export = Some(links);
                         ui.close_menu();
@@ -2467,7 +2467,7 @@ impl App {
                             shared
                                 .iter()
                                 .filter(|f| sel.contains(&sf_id(f)))
-                                .map(|f| f.ed2k_link.clone())
+                                .map(|f| crate::links::plain(&f.ed2k_link).to_owned())
                                 .collect::<Vec<_>>()
                                 .join("\n"),
                         );

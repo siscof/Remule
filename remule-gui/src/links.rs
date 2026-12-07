@@ -78,6 +78,14 @@ pub fn magnet(name: &str, hash: &Hash, size: u64, aich: &str) -> String {
     m
 }
 
+/// The plain file link in what the daemon tells (`EC_TAG_PARTFILE_ED2K_LINK`):
+/// amuled adds `|sources,IP:PORT|/` to it while we have a HighID
+/// (`GetED2kLinkForEC`), where aMule's own copy and export entries give
+/// it plain. A file name cannot hold `|`, so the first `|/` ends it.
+pub fn plain(link: &str) -> &str {
+    link.find("|/").map_or(link, |i| &link[..i + 2])
+}
+
 /// Whether others can reach us, so that we can name ourselves a source
 /// (`!IsFirewalled()`): an eD2k HighID, or Kad connected and open.
 pub fn reachable(conn: &ConnState) -> bool {
@@ -89,6 +97,7 @@ pub fn reachable(conn: &ConnState) -> bool {
 /// `|sources,WHO:PORT[:CRYPT[:HASH]]|/` when asked and we are reachable
 /// (left off otherwise, as aMule leaves it off).
 pub fn link(base: &str, aich: &str, kind: Kind, id: &Identity, conn: &ConnState) -> String {
+    let base = plain(base);
     let mut url = base.strip_suffix('/').unwrap_or(base).to_owned();
     if kind.aich && !aich.is_empty() {
         url += &format!("h={aich}|");
@@ -207,6 +216,23 @@ mod tests {
         );
         assert!(magnet("a", &[1; 16], 5, "ROOT32").ends_with("&xl=5&xt=urn:aich:ROOT32"));
         assert!(magnet("a", &[1; 16], 5, "").ends_with("&xl=5"));
+    }
+
+    /// amuled's link carries our source already: it is built on the plain
+    /// one, never twice, and the AICH root goes before it.
+    #[test]
+    fn the_daemons_own_source_is_dropped() {
+        let told = format!("{BASE}|sources,192.0.2.7:4662|/");
+        assert_eq!(plain(&told), BASE);
+        assert_eq!(plain(BASE), BASE);
+        assert_eq!(
+            link(&told, "", Kind::SOURCE, &me(), &high()),
+            format!("{BASE}|sources,192.0.2.7:4662|/")
+        );
+        assert_eq!(
+            link(&told, "R", Kind::AICH, &me(), &high()),
+            BASE.replace("|/", "|h=R|/")
+        );
     }
 
     /// Unreachable (a LowID, no Kad), the source is left off.

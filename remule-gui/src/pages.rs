@@ -453,14 +453,16 @@ impl App {
                                 ui.close_menu();
                             }
                         }
+                        // The file's priority checked, automatic as Auto.
                         ui.menu_button("Priority", |ui| {
+                            let now = priority_checked(f.priority);
                             for (label, p) in [
                                 ("Low", model::PR_LOW),
                                 ("Normal", model::PR_NORMAL),
                                 ("High", model::PR_HIGH),
                                 ("Auto", model::PR_AUTO),
                             ] {
-                                if ui.button(label).clicked() {
+                                if ui.radio(now == p, label).clicked() {
                                     prio = Some(p);
                                     ui.close_menu();
                                 }
@@ -2343,11 +2345,7 @@ impl App {
                             ("Release", model::PR_RELEASE),
                             ("Auto", model::PR_AUTO),
                         ] {
-                            let now = if f.priority >= 10 {
-                                model::PR_AUTO
-                            } else {
-                                f.priority as u8
-                            };
+                            let now = priority_checked(f.priority);
                             if ui.radio(now == p, label).clicked() {
                                 prio = Some((
                                     p,
@@ -4307,6 +4305,16 @@ fn friend_filter_text(f: &remule_ec::updates::Friend) -> String {
 
 /// The downloads shown, summed: how many, their size and what is done of
 /// it, the speed, the sources and those transferring.
+/// The priority a menu checks: Auto for one the daemon sets itself (told
+/// with 10 added), else the one set.
+pub fn priority_checked(priority: u64) -> u8 {
+    if priority >= 10 {
+        model::PR_AUTO
+    } else {
+        priority as u8
+    }
+}
+
 pub fn downloads_totals(files: &[PartFile]) -> String {
     let size: u64 = files.iter().map(|f| f.size).sum();
     let done: u64 = files.iter().map(|f| f.completed.min(f.size)).sum();
@@ -4832,6 +4840,14 @@ mod tree_tests {
 mod state_tests {
     use super::StateFilter;
     use remule_ec::model::{PartFile, PS_COMPLETE, PS_PAUSED};
+
+    /// Auto checked for a priority the daemon sets itself.
+    #[test]
+    fn the_priority_set_is_checked() {
+        use remule_ec::model::{PR_AUTO, PR_HIGH, PR_LOW};
+        assert_eq!(super::priority_checked(u64::from(PR_HIGH)), PR_HIGH);
+        assert_eq!(super::priority_checked(10 + u64::from(PR_LOW)), PR_AUTO);
+    }
 
     /// The menu's entries as aMule enables them for the file clicked.
     #[test]

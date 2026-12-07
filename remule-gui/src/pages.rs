@@ -397,6 +397,8 @@ impl App {
         let any_done = self.downloads.iter().any(|f| f.is_complete());
         let can_delete = self.can_delete_complete();
         let mut delete: Option<Vec<SharedFile>> = None;
+        let kad_up = self.stats.as_ref().is_some_and(|s| s.conn.kad_connected());
+        let mut show_comments: Option<u64> = None;
         let mut copy_links: Option<String> = None;
         let mut rename: Option<(model::Hash, String)> = None;
         let mut details: Option<PartFile> = None;
@@ -523,6 +525,19 @@ impl App {
                             .collect::<Vec<_>>();
                         if ui.button("Details…").clicked() {
                             details = Some(f.clone());
+                            ui.close_menu();
+                        }
+                        // `MP_VIEWFILECOMMENTS`: its Comments tab, when
+                        // there are some or Kad can be asked for notes.
+                        if ui
+                            .add_enabled(
+                                !f.comments.is_empty() || kad_up,
+                                egui::Button::new("Show all comments"),
+                            )
+                            .on_disabled_hover_text("No comments, and Kad is not connected to ask")
+                            .clicked()
+                        {
+                            show_comments = Some(pf_id(f));
                             ui.close_menu();
                         }
                         // `DownloadListCtrl`'s "Get NAME for this file".
@@ -689,6 +704,10 @@ impl App {
         }
         if delete.is_some() {
             self.confirm_delete = delete;
+        }
+        if let Some(id) = show_comments {
+            self.downloads_table.selected = [id].into();
+            self.clients_tab = crate::app::ClientsTab::Comments;
         }
         if let Some(text) = copy_links {
             copy(ui, text);

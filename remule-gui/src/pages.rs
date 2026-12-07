@@ -737,14 +737,27 @@ impl App {
                 width: Column::initial(150.0),
                 cmp: |(a, x, _), (b, y, _)| (x, a.download_state).cmp(&(y, b.download_state)),
                 show: |ui, (c, other, _)| {
-                    let text = if let Some(other) = other {
-                        format!("A4AF: {other}")
-                    } else if c.download_state == 1 && c.remote_rank > 0 {
-                        format!("On Queue: {}", c.remote_rank)
+                    if let Some(other) = other {
+                        ui.label(format!("A4AF: {other}"));
+                    } else if let Some((text, diff)) = c.queue_rank() {
+                        // The move's colour, as amulegui's: down (better)
+                        // blue, up red.
+                        let dark = ui.visuals().dark_mode;
+                        let colour = match diff.signum() {
+                            -1 if dark => Some(Color32::from_rgb(120, 170, 255)),
+                            -1 => Some(Color32::from_rgb(0, 80, 200)),
+                            1 if dark => Some(Color32::from_rgb(255, 100, 100)),
+                            1 => Some(Color32::from_rgb(220, 0, 0)),
+                            _ => None,
+                        };
+                        let mut t = RichText::new(text);
+                        if let Some(c) = colour {
+                            t = t.color(c);
+                        }
+                        ui.label(t);
                     } else {
-                        c.download_state_text().to_owned()
-                    };
-                    ui.label(text);
+                        ui.label(c.download_state_text());
+                    }
                 },
             },
             Col {

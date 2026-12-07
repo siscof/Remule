@@ -27,38 +27,80 @@ use crate::table::{self, by_name, right, Col};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StateFilter {
     All,
-    /// Receiving data now.
-    Downloading,
-    /// Neither receiving, paused nor complete.
-    Waiting,
-    /// Paused or stopped.
-    Paused,
+    /// In the All tab, those in no category (`acfAllOthers`).
+    AllOthers,
+    Incomplete,
     Completed,
+    /// Ready but no source sending (`acfWaiting`).
+    Waiting,
+    /// Ready with a source sending (`acfDownloading`).
+    Downloading,
+    Erroneous,
+    /// Paused, not stopped.
+    Paused,
+    Stopped,
+    Video,
+    Audio,
+    Archive,
+    DiscImages,
+    Pictures,
+    Text,
+    /// Neither stopped nor paused.
+    Active,
 }
 
 impl StateFilter {
-    pub const ALL: [(StateFilter, &'static str); 5] = [
+    /// `CTransferWnd`'s view filters, in its order.
+    pub const ALL: [(StateFilter, &'static str); 16] = [
         (StateFilter::All, "All"),
-        (StateFilter::Downloading, "Downloading"),
-        (StateFilter::Waiting, "Waiting"),
-        (StateFilter::Paused, "Paused"),
+        (StateFilter::AllOthers, "All others"),
+        (StateFilter::Incomplete, "Incomplete"),
         (StateFilter::Completed, "Completed"),
+        (StateFilter::Waiting, "Waiting"),
+        (StateFilter::Downloading, "Downloading"),
+        (StateFilter::Erroneous, "Erroneous"),
+        (StateFilter::Paused, "Paused"),
+        (StateFilter::Stopped, "Stopped"),
+        (StateFilter::Video, "Video"),
+        (StateFilter::Audio, "Audio"),
+        (StateFilter::Archive, "Archive"),
+        (StateFilter::DiscImages, "Disc images"),
+        (StateFilter::Pictures, "Pictures"),
+        (StateFilter::Text, "Text"),
+        (StateFilter::Active, "Active"),
     ];
 
-    /// Whether this download is one of those shown.
-    pub fn passes(self, f: &PartFile) -> bool {
-        let complete = f.is_complete();
-        let paused = !complete && (f.status == model::PS_PAUSED || f.stopped);
-        let receiving = !complete && !paused && (f.sources_xfer > 0 || f.speed > 0);
+    /// `CheckShowItemInGivenCat`'s filter: whether this download shows
+    /// in the category tab `cat` (0: All).
+    pub fn passes(self, f: &PartFile, cat: u32) -> bool {
+        use ed2k_types::tags::FileType;
+        let ready = f.status == model::PS_READY || f.status == PS_EMPTY;
+        let part_file = f.status != model::PS_COMPLETE;
+        let kind = || FileType::of_name(&f.name);
         match self {
             StateFilter::All => true,
-            StateFilter::Downloading => receiving,
-            StateFilter::Waiting => !complete && !paused && !receiving,
-            StateFilter::Paused => paused,
-            StateFilter::Completed => complete,
+            StateFilter::AllOthers => f.category == 0 || cat > 0,
+            StateFilter::Incomplete => part_file,
+            StateFilter::Completed => !part_file,
+            StateFilter::Waiting => ready && f.sources_xfer == 0,
+            StateFilter::Downloading => ready && f.sources_xfer > 0,
+            StateFilter::Erroneous => f.status == PS_ERROR,
+            StateFilter::Paused => f.status == model::PS_PAUSED && !f.stopped,
+            StateFilter::Stopped => f.stopped,
+            StateFilter::Video => kind() == Some(FileType::Video),
+            StateFilter::Audio => kind() == Some(FileType::Audio),
+            StateFilter::Archive => kind() == Some(FileType::Archive),
+            StateFilter::DiscImages => kind() == Some(FileType::CdImage),
+            StateFilter::Pictures => kind() == Some(FileType::Image),
+            StateFilter::Text => kind() == Some(FileType::Document),
+            StateFilter::Active => !f.stopped && f.status != model::PS_PAUSED,
         }
     }
 }
+
+/// `PS_EMPTY`, `PS_ERROR`: a download with no data yet, or in error.
+const PS_EMPTY: u64 = 1;
+const PS_ERROR: u64 = 4;
 
 /// A category as a choice: the default one is "All (none)".
 fn category_label(c: &model::Category) -> String {
@@ -296,7 +338,7 @@ impl App {
                 .downloads
                 .iter()
                 .filter(|f| table::matches(&self.downloads_filter, &f.name))
-                .filter(|f| self.downloads_state.passes(f))
+                .filter(|f| self.downloads_state.passes(f, self.category_shown))
                 .count();
             table::filter_box(
                 ui,
@@ -335,7 +377,7 @@ impl App {
             .iter()
             .filter(|f| in_category(f, self.category_shown))
             .filter(|f| table::matches(&self.downloads_filter, &f.name))
-            .filter(|f| self.downloads_state.passes(f))
+            .filter(|f| self.downloads_state.passes(f, self.category_shown))
             .cloned()
             .collect();
         let downloads = &shown;
@@ -4411,41 +4453,51 @@ mod state_tests {
     use super::StateFilter;
     use remule_ec::model::{PartFile, PS_COMPLETE, PS_PAUSED};
 
-    /// Each download in one state, and All passes every one.
+    /// As `CheckShowItemInGivenCat` sorts them: by state, by type, and
+    /// All others only uncategorised ones in the All tab.
     #[test]
-    fn each_download_is_in_one_state() {
-        let receiving = PartFile {
-            sources_xfer: 2,
-            speed: 1000,
+    fn the_view_filters_are_amules() {
+        let f = |status: u64, xfer: u64, stopped: bool, name: &str| PartFile {
+            status,
+            sources_xfer: xfer,
+            stopped,
+            name: name.into(),
             ..Default::default()
         };
-        let waiting = PartFile::default();
-        let paused = PartFile {
-            status: PS_PAUSED,
-            ..Default::default()
-        };
-        let stopped = PartFile {
-            stopped: true,
-            speed: 5,
-            ..Default::default()
-        };
-        let complete = PartFile {
-            status: PS_COMPLETE,
-            ..Default::default()
-        };
-        let cases = [
-            (&receiving, StateFilter::Downloading),
-            (&waiting, StateFilter::Waiting),
-            (&paused, StateFilter::Paused),
-            (&stopped, StateFilter::Paused),
-            (&complete, StateFilter::Completed),
-        ];
-        for (f, want) in cases {
-            for (s, _) in StateFilter::ALL {
-                let expect = s == StateFilter::All || s == want;
-                assert_eq!(s.passes(f), expect, "{s:?} on {f:?}");
-            }
+        let receiving = f(0, 2, false, "a.avi");
+        let waiting = f(0, 0, false, "a.mp3");
+        let paused = f(PS_PAUSED, 0, false, "a.zip");
+        let stopped = f(PS_PAUSED, 0, true, "a.iso");
+        let complete = f(PS_COMPLETE, 0, false, "a.jpg");
+        let error = f(4, 0, false, "a.txt");
+        let yes = |s: StateFilter, x: &PartFile| s.passes(x, 0);
+        assert!(
+            yes(StateFilter::Downloading, &receiving) && !yes(StateFilter::Waiting, &receiving)
+        );
+        assert!(yes(StateFilter::Waiting, &waiting));
+        assert!(yes(StateFilter::Paused, &paused) && !yes(StateFilter::Paused, &stopped));
+        assert!(yes(StateFilter::Stopped, &stopped) && !yes(StateFilter::Active, &stopped));
+        assert!(yes(StateFilter::Active, &receiving) && !yes(StateFilter::Active, &paused));
+        assert!(yes(StateFilter::Completed, &complete) && !yes(StateFilter::Incomplete, &complete));
+        assert!(yes(StateFilter::Erroneous, &error));
+        for (s, x) in [
+            (StateFilter::Video, &receiving),
+            (StateFilter::Audio, &waiting),
+            (StateFilter::Archive, &paused),
+            (StateFilter::DiscImages, &stopped),
+            (StateFilter::Pictures, &complete),
+            (StateFilter::Text, &error),
+        ] {
+            assert!(yes(s, x), "{s:?}");
+            assert!(!yes(s, &f(0, 0, false, "x.unknownext")), "{s:?}");
         }
+        let in_cat = PartFile {
+            category: 2,
+            ..Default::default()
+        };
+        assert!(!StateFilter::AllOthers.passes(&in_cat, 0));
+        assert!(StateFilter::AllOthers.passes(&in_cat, 2));
+        assert!(StateFilter::AllOthers.passes(&waiting, 0));
     }
 }
 

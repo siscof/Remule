@@ -3627,6 +3627,7 @@ dependencies = [
 name = "remule-gui"
 version = "0.1.0"
 dependencies = [
+ "ed2k-types",
  "eframe",
  "egui_extras",
  "egui_plot",

@@ -5,6 +5,7 @@
 
 use eframe::egui::{self, Color32, Rect, Sense, Ui};
 use remule_ec::model::{self, PartFile};
+use remule_ec::updates::{part_bit, Peer};
 
 /// `PARTSIZE`: the ed2k part.
 pub const PARTSIZE: u64 = 9_728_000;
@@ -158,6 +159,79 @@ pub fn download_spans(f: &PartFile) -> Option<Vec<Span>> {
     Some(spans)
 }
 
+/// `SourcePartColour`'s fills, not flat: a part the source lacks, one
+/// we have, the one it sends now, the one asked next, one we need.
+pub const SRC_MISSING: Color32 = rgb(240, 240, 240);
+pub const SRC_COMPLETE: Color32 = rgb(0, 192, 0);
+pub const SRC_DOWNLOADING: Color32 = PENDING;
+pub const SRC_NEXT: Color32 = rgb(255, 255, 100);
+pub const SRC_NEEDED: Color32 = rgb(104, 104, 104);
+
+/// Whether we have part `i` of a download: complete, or no gap in it.
+fn have_part(f: &PartFile, i: u64) -> bool {
+    if f.is_complete() {
+        return true;
+    }
+    let (start, end) = (i * PARTSIZE, ((i + 1) * PARTSIZE).min(f.size) - 1);
+    f.bars
+        .as_ref()
+        .is_some_and(|b| !b.gaps.iter().any(|&(gs, ge)| gs <= end && ge >= start))
+}
+
+/// The Sources list's bar (`CGenericClientListCtrl`, `ColumnUserProgress`):
+/// each part the source has, coloured by what it is to us; None until it
+/// told its parts for this file.
+pub fn source_spans(p: &Peer, f: &PartFile) -> Option<Vec<Span>> {
+    let bits = p.part_status.as_ref()?;
+    let parts = f.size.div_ceil(PARTSIZE);
+    if f.size == 0 || (!bits.is_empty() && bits.len() as u64 != parts.div_ceil(8)) {
+        return None;
+    }
+    // DS_DOWNLOADING
+    let downloading = if p.download_state == 0 {
+        p.last_downloading_part
+    } else {
+        u16::MAX
+    };
+    Some(
+        (0..parts)
+            .map(|i| {
+                let mut colour = if !part_bit(bits, i as usize) {
+                    SRC_MISSING
+                } else if have_part(f, i) {
+                    SRC_COMPLETE
+                } else if i == u64::from(downloading) {
+                    SRC_DOWNLOADING
+                } else if i == u64::from(p.next_requested_part) {
+                    SRC_NEXT
+                } else {
+                    SRC_NEEDED
+                };
+                if f.stopped {
+                    colour = blend(colour, 50);
+                }
+                Span {
+                    start: i * PARTSIZE,
+                    end: ((i + 1) * PARTSIZE).min(f.size) - 1,
+                    colour,
+                }
+            })
+            .collect(),
+    )
+}
+
+/// A bar cell: the spans over `size` bytes, as tall as a row.
+pub fn cell(ui: &mut Ui, size: u64, spans: &[Span]) {
+    let h = ui
+        .spacing()
+        .interact_size
+        .y
+        .min(ui.available_height())
+        .max(8.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::hover());
+    paint(ui, rect.shrink2(egui::vec2(0.0, 2.0)), size, spans);
+}
+
 /// Paint `spans` over a file of `size` bytes in `rect`.
 pub fn paint(ui: &Ui, rect: Rect, size: u64, spans: &[Span]) {
     let p = ui.painter_at(rect);
@@ -260,6 +334,58 @@ pub fn download_cell(ui: &mut Ui, f: &PartFile) {
 mod tests {
     use super::*;
     use remule_ec::model::PartBars;
+
+    /// A source's parts: one it lacks, one we have, the one it sends, the
+    /// one asked next, one we need.
+    #[test]
+    fn a_source_bar_as_amule_fills_it() {
+        let f = PartFile {
+            size: 5 * PARTSIZE,
+            bars: Some(PartBars {
+                gaps: vec![(PARTSIZE, 5 * PARTSIZE - 1)],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let p = Peer {
+            part_status: Some(vec![0b11110]),
+            download_state: 0,
+            last_downloading_part: 2,
+            next_requested_part: 3,
+            ..Default::default()
+        };
+        let colours: Vec<Color32> = source_spans(&p, &f)
+            .unwrap()
+            .iter()
+            .map(|s| s.colour)
+            .collect();
+        assert_eq!(
+            colours,
+            [
+                SRC_MISSING,
+                SRC_NEEDED,
+                SRC_DOWNLOADING,
+                SRC_NEXT,
+                SRC_NEEDED
+            ]
+        );
+        // A full source (an empty buffer); part 0 is ours.
+        let full = Peer {
+            part_status: Some(vec![]),
+            download_state: 1,
+            ..p.clone()
+        };
+        let s = source_spans(&full, &f).unwrap();
+        assert_eq!(s[0].colour, SRC_COMPLETE);
+        assert_eq!(s[2].colour, SRC_NEEDED);
+        // Parts not told, or for a file of another size: none.
+        assert!(source_spans(&Peer::default(), &f).is_none());
+        let wrong = Peer {
+            part_status: Some(vec![1, 1]),
+            ..p
+        };
+        assert!(source_spans(&wrong, &f).is_none());
+    }
 
     /// The fade's ends are `kAvailFew` and `kAvailMany`; ten sources or
     /// more are as dark as it gets.

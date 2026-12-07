@@ -196,6 +196,21 @@ pub struct Peer {
     pub mod_version: String,
     /// What it sent us this session.
     pub transferred_down: u64,
+    /// As a source: the parts it has of our download, one bit each, low
+    /// bit first (`BitVector`; empty: every part), when told; the part it
+    /// sends now and the one we ask next.
+    pub part_status: Option<Vec<u8>>,
+    pub last_downloading_part: u16,
+    pub next_requested_part: u16,
+    /// As a downloader: the shared file it asks for (its ECID) and the
+    /// parts of it it has, when told.
+    pub upload_file_id: u32,
+    pub upload_part_status: Option<Vec<u8>>,
+}
+
+/// Bit `i` of a `BitVector` buffer; an empty buffer has them all.
+pub fn part_bit(bits: &[u8], i: usize) -> bool {
+    bits.is_empty() || bits.get(i / 8).is_some_and(|b| b & (1 << (i % 8)) != 0)
 }
 
 /// `ESourceFrom`, as the lists name it.
@@ -500,6 +515,17 @@ fn peer_of(t: &Tag) -> Peer {
         os_info: t.child_str(EC_TAG_CLIENT_OS_INFO),
         mod_version: t.child_str(EC_TAG_CLIENT_MOD_VERSION),
         transferred_down: t.child_int(EC_TAG_PARTFILE_SIZE_XFER),
+        part_status: t.child(EC_TAG_CLIENT_PART_STATUS).map(|p| p.data.clone()),
+        last_downloading_part: t
+            .child(EC_TAG_CLIENT_LAST_DOWNLOADING_PART)
+            .map_or(u16::MAX, |p| p.as_int() as u16),
+        next_requested_part: t
+            .child(EC_TAG_CLIENT_NEXT_REQUESTED_PART)
+            .map_or(u16::MAX, |p| p.as_int() as u16),
+        upload_file_id: t.child_int(EC_TAG_CLIENT_UPLOAD_FILE) as u32,
+        upload_part_status: t
+            .child(EC_TAG_CLIENT_UPLOAD_PART_STATUS)
+            .map(|p| p.data.clone()),
     }
 }
 

@@ -569,6 +569,28 @@ impl App {
                             preview = part;
                             ui.close_menu();
                         }
+                        // `MP_SHOWINFOLDER`: a completed file's folder,
+                        // where the daemon is this machine.
+                        let folder = here
+                            .then(|| {
+                                crate::local::completed_file(f.is_complete(), &f.path, &f.name)
+                            })
+                            .flatten()
+                            .filter(|p| p.exists())
+                            .map(|_| std::path::PathBuf::from(&f.path));
+                        if ui
+                            .add_enabled(
+                                folder.is_some(),
+                                egui::Button::new("Show in file manager"),
+                            )
+                            .on_disabled_hover_text(
+                                "Only a completed file, with a daemon on this machine",
+                            )
+                            .clicked()
+                        {
+                            preview = folder;
+                            ui.close_menu();
+                        }
                         if ui
                             .add_enabled(one.len() == 1, egui::Button::new("Rename…"))
                             .clicked()

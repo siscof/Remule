@@ -93,7 +93,93 @@ pub fn fields(ui: &mut Ui, p: &mut CorePrefs) {
     ui.checkbox(&mut p.reconnect, "Reconnect when the connection is lost");
 }
 
+/// `CatDialog`'s priority choices: what new files put in the category get.
+pub const CATEGORY_PRIOS: [&str; 5] = ["Don't change", "Low", "Normal", "High", "Auto"];
+
+/// The category dialog's fields, on `c`.
+pub fn category_fields(ui: &mut Ui, c: &mut remule_ec::model::Category) {
+    egui::Grid::new("category").num_columns(2).show(ui, |ui| {
+        ui.label("Title");
+        ui.add(egui::TextEdit::singleline(&mut c.title).desired_width(260.0));
+        ui.end_row();
+        ui.label("Folder");
+        ui.add(
+            egui::TextEdit::singleline(&mut c.path)
+                .desired_width(260.0)
+                .hint_text("where its finished downloads go"),
+        );
+        ui.end_row();
+        ui.label("Comment");
+        ui.add(egui::TextEdit::singleline(&mut c.comment).desired_width(260.0));
+        ui.end_row();
+        ui.label("Colour");
+        let [_, r, g, b] = c.color.to_be_bytes();
+        let mut rgb = [r, g, b];
+        if ui.color_edit_button_srgb(&mut rgb).changed() {
+            c.color = u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]]);
+        }
+        ui.end_row();
+        ui.label("Priority of new files");
+        let current = CATEGORY_PRIOS
+            .get(usize::from(c.prio))
+            .copied()
+            .unwrap_or("Don't change");
+        egui::ComboBox::from_id_salt("category_prio")
+            .selected_text(current)
+            .show_ui(ui, |ui| {
+                for (i, name) in CATEGORY_PRIOS.iter().enumerate() {
+                    ui.selectable_value(&mut c.prio, i as u8, *name);
+                }
+            });
+        ui.end_row();
+    });
+}
+
 impl App {
+    /// The category dialog (`CatDialog`), while a category is edited.
+    pub fn category_dialog(&mut self, ctx: &egui::Context) {
+        if self.category_edit.is_none() {
+            return;
+        }
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        egui::Window::new("Edit category")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                if let Some(c) = self.category_edit.as_mut() {
+                    category_fields(ui, c);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Apply").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if apply {
+            if let Some(c) = self.category_edit.take() {
+                self.worker.job(move |ec| {
+                    ec.update_category(&c).map(|kept| match kept {
+                        Some(dir) => format!(
+                            "Category {} saved; its folder stays {dir} (the one given could not be used)",
+                            c.title
+                        ),
+                        None => format!("Category {} saved", c.title),
+                    })
+                });
+            }
+        }
+        if cancel || !open {
+            self.category_edit = None;
+        }
+    }
+
     /// The dialog, while open.
     pub fn prefs_dialog(&mut self, ctx: &egui::Context) {
         if !self.prefs_open {
@@ -146,6 +232,13 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    /// The category priorities as `CatDialog` lists them.
+    #[test]
+    fn category_priorities_are_amules() {
+        assert_eq!(super::CATEGORY_PRIOS[0], "Don't change");
+        assert_eq!(super::CATEGORY_PRIOS[4], "Auto");
+    }
+
     /// A number field keeps digits only, within its maximum.
     #[test]
     fn numbers_are_digits_within_their_maximum() {

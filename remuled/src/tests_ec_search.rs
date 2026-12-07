@@ -1326,6 +1326,25 @@ async fn remule_gui_s_categories_against_a_running_daemon() {
         })
         .unwrap();
         assert!(c.categories().unwrap().iter().any(|x| x.title == "Movies"));
+        // Edited as its dialog sends it: colour, comment, priority.
+        c.update_category(&Category {
+            title: "Movies".into(),
+            comment: "edited".into(),
+            color: 0xcc3300,
+            prio: 3,
+            ..films.clone()
+        })
+        .unwrap();
+        let m = c
+            .categories()
+            .unwrap()
+            .into_iter()
+            .find(|x| x.index == films.index)
+            .unwrap();
+        assert_eq!(
+            (m.comment.as_str(), m.color, m.prio),
+            ("edited", 0xcc3300, 3)
+        );
 
         // The default one cannot go; this one can, its download back in 0.
         assert!(c.delete_category(0).is_err());

@@ -4901,6 +4901,17 @@ impl App {
             Some(crate::chat::ChatAction::Captcha(to, id, text)) => {
                 self.worker.chat_captcha(to, id, text)
             }
+            Some(crate::chat::ChatAction::AddFriend {
+                hash,
+                ip,
+                port,
+                name,
+            }) => {
+                self.worker.job(move |c| {
+                    c.friend_add_peer(hash, ip, port, &name)
+                        .map(|()| "Friend added".to_owned())
+                });
+            }
             Some(crate::chat::ChatAction::Befriend(ecid)) => {
                 self.worker.job(move |c| {
                     c.friend_add_client(ecid)

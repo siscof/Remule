@@ -197,6 +197,7 @@ impl Same for ChatTarget {
 }
 
 /// What the user did in the panel.
+#[derive(Debug, PartialEq, Eq)]
 pub enum ChatAction {
     Send(ChatTarget, String),
     /// Conversations forgotten: one, all, or all but one.
@@ -208,8 +209,38 @@ pub enum ChatAction {
     },
     /// "Add to friends": the live client.
     Befriend(u32),
+    /// "Add to Friends" on a tab with no live client: the peer by its
+    /// user hash (zero when not known), address and name.
+    AddFriend {
+        hash: remule_ec::model::Hash,
+        ip: [u8; 4],
+        port: u16,
+        name: String,
+    },
     /// The answer to the captcha `id`.
     Captcha(ChatTarget, u32, String),
+}
+
+/// `CanAddAsFriend`: not a friend yet, and something to know the peer
+/// by: its user hash, or an address and port.
+pub fn can_add_as_friend(c: &Chat) -> bool {
+    let (ip, port) = remule_ec::chat::route(c.target.gui_id);
+    c.friend.is_none() && (c.target.hash.is_some() || (ip != [0; 4] && port != 0))
+}
+
+/// The friend added for a conversation: its live client, linked at once;
+/// else by its hash, address and name, as amulegui adds it.
+fn befriend(c: &Chat) -> ChatAction {
+    if let Some(ecid) = c.client {
+        return ChatAction::Befriend(ecid);
+    }
+    let (ip, port) = remule_ec::chat::route(c.target.gui_id);
+    ChatAction::AddFriend {
+        hash: c.target.hash.unwrap_or_default(),
+        ip,
+        port,
+        name: c.name.clone(),
+    }
 }
 
 /// The chat panel: the tabs, the transcript shown, the line to write.
@@ -284,6 +315,15 @@ pub fn panel(ui: &mut Ui, st: &mut ChatState, enabled: bool) -> Option<ChatActio
                 }
                 if ui.button("Close all tabs").clicked() {
                     action = Some(ChatAction::Close(all));
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(can_add_as_friend(c), egui::Button::new("Add to Friends"))
+                    .on_disabled_hover_text("Already a friend, or nothing to know the peer by")
+                    .clicked()
+                {
+                    action = Some(befriend(c));
                     ui.close_menu();
                 }
             });
@@ -508,6 +548,38 @@ mod tests {
         assert_eq!(st.chats.len(), 1);
         assert!(!st.chats[0].local);
         assert_eq!(st.chats[0].name, "peer2");
+    }
+
+    /// A peer becomes a friend once, known by its hash or its address;
+    /// its live client when there is one.
+    #[test]
+    fn a_conversation_adds_its_peer_as_a_friend() {
+        let by_addr = Chat {
+            target: ChatTarget::new(None, [198, 51, 100, 4], 4662),
+            name: "bob".into(),
+            ..Default::default()
+        };
+        assert!(can_add_as_friend(&by_addr));
+        assert_eq!(
+            befriend(&by_addr),
+            ChatAction::AddFriend {
+                hash: [0; 16],
+                ip: [198, 51, 100, 4],
+                port: 4662,
+                name: "bob".into()
+            }
+        );
+        let live = Chat {
+            client: Some(7),
+            ..by_addr.clone()
+        };
+        assert_eq!(befriend(&live), ChatAction::Befriend(7));
+        let friend = Chat {
+            friend: Some(1),
+            ..by_addr
+        };
+        assert!(!can_add_as_friend(&friend));
+        assert!(!can_add_as_friend(&Chat::default()));
     }
 
     /// The live client and the friend entry follow what the daemon tells,

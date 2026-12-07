@@ -894,6 +894,8 @@ pub struct CorePrefs {
     pub download_capacity: u32,
     pub max_connections: u32,
     pub max_sources_per_file: u32,
+    /// The upload slot allocation, KiB/s (`GetSlotAllocation`).
+    pub slot_allocation: u32,
     pub autoconnect: bool,
     pub reconnect: bool,
     pub ed2k: bool,
@@ -932,6 +934,7 @@ impl CorePrefs {
             download_capacity: int(EC_TAG_CONN_DL_CAP) as u32,
             max_connections: int(EC_TAG_CONN_MAX_CONN) as u32,
             max_sources_per_file: int(EC_TAG_CONN_MAX_FILE_SOURCES) as u32,
+            slot_allocation: int(EC_TAG_CONN_SLOT_ALLOCATION) as u32,
             autoconnect: flag(EC_TAG_CONN_AUTOCONNECT),
             reconnect: flag(EC_TAG_CONN_RECONNECT),
             ed2k: flag(EC_TAG_NETWORK_ED2K),
@@ -967,6 +970,10 @@ impl CorePrefs {
                     .with(Tag::int(
                         EC_TAG_CONN_MAX_FILE_SOURCES,
                         self.max_sources_per_file.into(),
+                    ))
+                    .with(Tag::int(
+                        EC_TAG_CONN_SLOT_ALLOCATION,
+                        self.slot_allocation.into(),
                     ))
                     .with(flag(EC_TAG_CONN_AUTOCONNECT, self.autoconnect))
                     .with(flag(EC_TAG_CONN_RECONNECT, self.reconnect))
@@ -1010,6 +1017,12 @@ pub struct FilePrefs {
     pub min_free_space: u32,
     /// Verify shared files again every so many days (0: never).
     pub reverify_days: u32,
+    /// Create new downloads as normal files, not sparse ones.
+    pub create_normal: bool,
+    /// Probe shared files' media metadata; whether the daemon can (told:
+    /// None from a daemon that does not say).
+    pub media_metadata: bool,
+    pub media_metadata_available: Option<bool>,
 }
 
 impl FilePrefs {
@@ -1033,6 +1046,11 @@ impl FilePrefs {
             check_free_space: flag(EC_TAG_FILES_CHECK_FREE_SPACE),
             min_free_space: int(EC_TAG_FILES_MIN_FREE_SPACE) as u32,
             reverify_days: int(EC_TAG_FILES_SHARED_REVERIFY_DAYS) as u32,
+            create_normal: flag(EC_TAG_FILES_CREATE_NORMAL),
+            media_metadata: flag(EC_TAG_FILES_MEDIA_METADATA_ENABLED),
+            media_metadata_available: page
+                .and_then(|c| c.child(EC_TAG_FILES_MEDIA_METADATA_AVAILABLE))
+                .map(|t| t.as_int() != 0),
         }
     }
 
@@ -1066,6 +1084,11 @@ impl FilePrefs {
                 EC_TAG_FILES_SHARED_REVERIFY_DAYS,
                 self.reverify_days.into(),
             ))
+            .with(flag(EC_TAG_FILES_CREATE_NORMAL, self.create_normal))
+            .with(flag(
+                EC_TAG_FILES_MEDIA_METADATA_ENABLED,
+                self.media_metadata,
+            ))
     }
 }
 
@@ -1090,6 +1113,9 @@ pub struct ServerPrefs {
     pub manual_high_prio: bool,
     /// Where the list is updated from (`addresses.dat`), in order.
     pub urls: Vec<String>,
+    /// Offer new shared files to the server at once; None from a daemon
+    /// that does not tell it, and then not sent.
+    pub accelerated_publication: Option<bool>,
 }
 
 impl ServerPrefs {
@@ -1118,13 +1144,20 @@ impl ServerPrefs {
                         .collect()
                 })
                 .unwrap_or_default(),
+            // By value.
+            accelerated_publication: page
+                .and_then(|c| c.child(EC_TAG_SERVERS_ED2K_ACCELERATED_PUBLICATION))
+                .map(|t| t.as_int() != 0),
         }
     }
 
     fn to_tag(&self) -> Tag {
         let flag = |t: u16, on: bool| Tag::int(t, on.into());
-        Tag::empty(EC_TAG_PREFS_SERVERS)
-            .with(flag(EC_TAG_SERVERS_REMOVE_DEAD, self.remove_dead))
+        let mut t = Tag::empty(EC_TAG_PREFS_SERVERS);
+        if let Some(on) = self.accelerated_publication {
+            t = t.with(flag(EC_TAG_SERVERS_ED2K_ACCELERATED_PUBLICATION, on));
+        }
+        t.with(flag(EC_TAG_SERVERS_REMOVE_DEAD, self.remove_dead))
             .with(Tag::int(
                 EC_TAG_SERVERS_DEAD_SERVER_RETRIES,
                 self.dead_retries.into(),
@@ -1322,6 +1355,9 @@ pub struct DirPrefs {
     /// Names left out of sharing, `;`-separated globs (or regexes).
     pub exclude_patterns: String,
     pub exclude_regex: bool,
+    /// The folders below which the daemon takes remote folder settings
+    /// (`allowed_remote_dir_roots`), told only; empty when not limited.
+    pub allowed_roots: Vec<String>,
 }
 
 impl DirPrefs {
@@ -1337,6 +1373,16 @@ impl DirPrefs {
             follow_symlinks: flag(EC_TAG_DIRECTORIES_FOLLOW_SYMLINKS),
             exclude_patterns: text(EC_TAG_DIRECTORIES_EXCLUDE_PATTERNS),
             exclude_regex: page.is_some_and(|c| c.child_int(EC_TAG_DIRECTORIES_EXCLUDE_REGEX) != 0),
+            allowed_roots: page
+                .and_then(|c| c.child(EC_TAG_DIRECTORIES_ALLOWED_ROOTS))
+                .map(|l| {
+                    l.children
+                        .iter()
+                        .filter(|t| t.name == EC_TAG_STRING)
+                        .map(Tag::as_str)
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 
@@ -1665,6 +1711,9 @@ pub struct RemotePrefs {
     pub ec_port: u16,
     pub ec_upnp: bool,
     pub ec_password_set: bool,
+    /// Whether this listener requires encryption (told only; amuled always
+    /// does).
+    pub ec_requires_encryption: bool,
     pub osig_enabled: bool,
     /// Where the signature files go: the daemon's own, told only.
     pub osig_dir: String,
@@ -1705,6 +1754,7 @@ impl RemotePrefs {
             ec_port: int(EC_TAG_EXTERNALCONN_PORT) as u16,
             ec_upnp: int(EC_TAG_EXTERNALCONN_UPNP) != 0,
             ec_password_set: int(EC_TAG_EXTERNALCONN_PASSWD_SET) != 0,
+            ec_requires_encryption: int(EC_TAG_EXTERNALCONN_REQUIRE_ENCRYPTION) != 0,
             osig_enabled: os.is_some_and(|c| c.child(EC_TAG_ONLINESIG_ENABLED).is_some()),
             osig_dir: os
                 .map(|c| c.child_str(EC_TAG_ONLINESIG_DIRECTORY))
@@ -3535,6 +3585,52 @@ mod tests {
         s.cpu_ms = Some(90_000);
         s.uptime_secs = 3600;
         assert_eq!(s.cpu_text().unwrap(), "1m 30s (2.5%)");
+    }
+
+    /// Accelerated publication is by value and sent back only when told;
+    /// the allowed roots are told only; the files page's two flags by
+    /// presence.
+    #[test]
+    fn newer_prefs_read_and_sent() {
+        let page = |name: u16, children: Vec<Tag>| {
+            let mut t = Tag::empty(name);
+            t.children = children;
+            t
+        };
+        let p = Packet::new(EC_OP_SET_PREFERENCES)
+            .with(page(
+                EC_TAG_PREFS_SERVERS,
+                vec![Tag::int(EC_TAG_SERVERS_ED2K_ACCELERATED_PUBLICATION, 0)],
+            ))
+            .with(page(
+                EC_TAG_PREFS_FILES,
+                vec![
+                    Tag::empty(EC_TAG_FILES_CREATE_NORMAL),
+                    Tag::int(EC_TAG_FILES_MEDIA_METADATA_AVAILABLE, 0),
+                ],
+            ));
+        let s = ServerPrefs::from_packet(&p);
+        assert_eq!(s.accelerated_publication, Some(false));
+        assert!(s
+            .to_tag()
+            .child(EC_TAG_SERVERS_ED2K_ACCELERATED_PUBLICATION)
+            .is_some());
+        let old = ServerPrefs::from_packet(&Packet::new(EC_OP_SET_PREFERENCES));
+        assert!(old
+            .to_tag()
+            .child(EC_TAG_SERVERS_ED2K_ACCELERATED_PUBLICATION)
+            .is_none());
+        let f = FilePrefs::from_packet(&p);
+        assert!(f.create_normal && !f.media_metadata);
+        assert_eq!(f.media_metadata_available, Some(false));
+        let d = DirPrefs::from_packet(&Packet::new(EC_OP_SET_PREFERENCES).with(page(
+            EC_TAG_PREFS_DIRECTORIES,
+            vec![Tag::int(EC_TAG_DIRECTORIES_ALLOWED_ROOTS, 1)
+                .with(Tag::string(EC_TAG_STRING, "/srv"))],
+        )));
+        assert_eq!(d.allowed_roots, ["/srv"]);
+        // Told only: never sent.
+        assert!(d.to_tag().child(EC_TAG_DIRECTORIES_ALLOWED_ROOTS).is_none());
     }
 
     /// The buddy counters read by tag, in their table's order.

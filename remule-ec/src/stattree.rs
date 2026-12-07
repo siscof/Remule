@@ -281,8 +281,18 @@ impl crate::client::Client {
     /// `EC_OP_GET_STATSTREE` at full detail: the whole tree, labels filled
     /// in as the GUI shows them.
     pub fn stats_tree(&mut self) -> Result<StatNode, crate::Error> {
-        let reply = self
-            .request(&crate::tag::Packet::new(EC_OP_GET_STATSTREE).with_detail(EC_DETAIL_FULL))?;
+        self.stats_tree_capped(0)
+    }
+
+    /// The tree with each list of client versions cut to its first `cap`
+    /// (`EC_TAG_STATTREE_CAPPING`, sent only when not 0, as
+    /// `CStatTreeRem::DoRequery` sends aMule's `MaxClientVersions`).
+    pub fn stats_tree_capped(&mut self, cap: u8) -> Result<StatNode, crate::Error> {
+        let mut p = crate::tag::Packet::new(EC_OP_GET_STATSTREE).with_detail(EC_DETAIL_FULL);
+        if cap != 0 {
+            p = p.with(crate::tag::Tag::int(EC_TAG_STATTREE_CAPPING, cap.into()));
+        }
+        let reply = self.request(&p)?;
         if reply.opcode == EC_OP_FAILED {
             return Err(crate::Error::Failed(
                 reply.message().unwrap_or_else(|| "request failed".into()),

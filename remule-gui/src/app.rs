@@ -47,6 +47,9 @@ pub struct Settings {
     pub search_history: Vec<String>,
     /// A tray icon, where the desktop has a tray.
     pub tray: bool,
+    /// How many client versions each list of the statistics tree shows
+    /// (aMule's `MaxClientVersions`; 0: all).
+    pub client_versions: u8,
 }
 
 /// How many searches are remembered.
@@ -111,6 +114,7 @@ impl Default for Settings {
             zoom: 1.0,
             rates_in_title: 0,
             tray: true,
+            client_versions: 0,
             sorting: Default::default(),
             hidden_columns: Default::default(),
             search_history: Vec::new(),
@@ -593,6 +597,7 @@ impl App {
         let prefs_at_start = args.prefs;
         let worker = Worker::spawn(cc.egui_ctx.clone());
         worker.set_page(settings.page);
+        worker.set_tree_cap(settings.client_versions);
         let mut app = App {
             settings,
             worker,

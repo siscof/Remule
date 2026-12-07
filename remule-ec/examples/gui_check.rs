@@ -192,6 +192,14 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         t.seconds > 0.0,
         format!("a session of {}s at {}s", t.seconds, g.last),
     )?;
+    // The statistics tree, whole and with its client versions capped.
+    let whole = c.stats_tree().map_err(e)?;
+    let capped = c.stats_tree_capped(1).map_err(e)?;
+    check(
+        !whole.children.is_empty() && !capped.children.is_empty(),
+        "an empty statistics tree",
+    )?;
+    println!("ok: the statistics tree, whole and capped at one client version");
     // The lower bound is inclusive in both daemons: the newest point may
     // come again (the GUI keeps only points newer than its own).
     let newer = c.stats_graphs(g.last, 1, 1800).map_err(e)?;

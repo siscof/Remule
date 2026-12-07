@@ -1987,6 +1987,8 @@ async fn remule_gui_s_statistics_tree_against_a_running_daemon() {
         let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
         let tree = c.stats_tree().unwrap();
         assert!(!tree.children.is_empty());
+        // Capped, as the GUI's "Client versions shown" asks: answered.
+        assert!(!c.stats_tree_capped(1).unwrap().children.is_empty());
         assert!(
             tree.children
                 .iter()

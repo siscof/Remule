@@ -3448,6 +3448,34 @@ impl App {
                     self.notify(true, "Statistics copied");
                 }
             }
+            ui.separator();
+            // aMule's "Client versions to show" (`MaxClientVersions`),
+            // sent with the request (`EC_TAG_STATTREE_CAPPING`).
+            ui.label("Client versions shown:");
+            let r = ui
+                .add(
+                    egui::DragValue::new(&mut self.settings.client_versions)
+                        .range(0..=255)
+                        .custom_formatter(|v, _| {
+                            if v == 0.0 {
+                                "all".to_owned()
+                            } else {
+                                format!("{v}")
+                            }
+                        })
+                        .custom_parser(|t| {
+                            let t = t.trim();
+                            if t.eq_ignore_ascii_case("all") {
+                                Some(0.0)
+                            } else {
+                                t.parse().ok()
+                            }
+                        }),
+                )
+                .on_hover_text("How many versions of each client the tree lists (0: all)");
+            if r.changed() {
+                self.worker.set_tree_cap(self.settings.client_versions);
+            }
         });
         match &self.stats_tree {
             None => {

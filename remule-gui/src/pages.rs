@@ -1743,13 +1743,16 @@ impl App {
                 shown,
                 self.shared.len(),
             );
+            // What the files shown come to, their uploads summed on hover.
+            let filter = &self.shared_filter;
+            let shown: Vec<&SharedFile> = self
+                .shared
+                .iter()
+                .filter(|f| table::matches(filter, &f.name))
+                .collect();
+            let (line, more) = shared_totals(&shown);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let total: u64 = self.shared.iter().map(|f| f.size).sum();
-                ui.label(format!(
-                    "{} files · {}",
-                    self.shared.len(),
-                    fmt::bytes(total)
-                ));
+                ui.label(line).on_hover_text(more);
             });
         });
         ui.separator();
@@ -3734,6 +3737,33 @@ pub fn downloads_totals(files: &[PartFile]) -> String {
     )
 }
 
+/// The shared files shown, summed: a line (how many, their size, the
+/// upload speed now) and, for its hover, their uploads this session and
+/// in all.
+pub fn shared_totals(files: &[&SharedFile]) -> (String, String) {
+    let sum = |f: fn(&SharedFile) -> u64| files.iter().map(|x| f(x)).sum::<u64>();
+    let line = format!(
+        "{} files · {} · ↑ {}",
+        files.len(),
+        fmt::bytes(sum(|f| f.size)),
+        fmt::speed(sum(|f| f.upload_speed))
+    );
+    let more = format!(
+        "This session: {} requested, {} accepted, {} sent\n\
+         In all: {} requested, {} accepted, {} sent\n\
+         Now: {} uploading, {} waiting",
+        sum(|f| f.requests),
+        sum(|f| f.accepts),
+        fmt::bytes(sum(|f| f.transferred)),
+        sum(|f| f.requests_all),
+        sum(|f| f.accepts_all),
+        fmt::bytes(sum(|f| f.transferred_all)),
+        sum(|f| f.uploading),
+        sum(|f| f.on_queue),
+    );
+    (line, more)
+}
+
 /// What is asked before it is done: a window titled `title` asks
 /// `question` over the `names` concerned; `button` does `job`.
 pub struct Confirm {
@@ -4379,6 +4409,25 @@ fn search_tab_hover(t: &model::SearchTab) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shared files' line and its hover, summed.
+    #[test]
+    fn the_shared_files_are_summed() {
+        let f = |size, requests, transferred_all| SharedFile {
+            size,
+            requests,
+            transferred_all,
+            ..Default::default()
+        };
+        let (a, b) = (f(1024, 2, 10), f(1024, 3, 20));
+        let (line, more) = shared_totals(&[&a, &b]);
+        assert!(line.starts_with("2 files · "), "{line}");
+        assert!(more.starts_with("This session: 5 requested"), "{more}");
+        assert!(
+            more.contains("In all: 0 requested, 0 accepted, 30 "),
+            "{more}"
+        );
+    }
 
     /// The downloads' line: summed, the done part capped at each size.
     #[test]

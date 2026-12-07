@@ -459,6 +459,16 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     let mut u = Updates::default();
     update_like_queue(&mut c, &mut u)?;
     println!("ok: the downloads read from the incremental update as listed");
+    // Each with its .part file, as Preview opens it on this machine.
+    let v = c.update(&mut u).map_err(e)?;
+    let d = v.downloads.first().ok_or("no download in the update")?;
+    check(
+        d.file_name.ends_with(".part") && !d.path.is_empty(),
+        format!("a download's .part file {:?} in {:?}", d.file_name, d.path),
+    )?;
+    let part = std::path::Path::new(&d.path).join(&d.file_name);
+    check(part.exists(), format!("{} not on disk", part.display()))?;
+    println!("ok: its .part file to preview: {}", part.display());
     // Its bar: nothing downloaded, so one gap over the whole file. Read
     // on a connection of its own, as the GUI reads bars: only updates on
     // it. (amuled's download queue at full detail starts the bars it

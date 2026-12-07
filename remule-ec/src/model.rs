@@ -893,6 +893,8 @@ pub struct PartFile {
     pub download_active: u64,
     /// Its `NNN.part.met` number (`GetPartMetNumber`).
     pub part_met_id: u64,
+    /// Its `.part` file's name in the temp folder (`EC_TAG_KNOWNFILE_FILENAME`).
+    pub file_name: String,
     /// What its sources call it, with how many do, most first
     /// (`GetSourcenameItemMap`, from the incremental update).
     pub source_names: Vec<(String, u32)>,
@@ -2125,6 +2127,7 @@ impl PartFile {
             saved_by_ich: t.child_int(EC_TAG_PARTFILE_SAVED_ICH),
             download_active: t.child_int(EC_TAG_PARTFILE_DOWNLOAD_ACTIVE),
             part_met_id: t.child_int(EC_TAG_PARTFILE_PARTMETID),
+            file_name: t.child_str(EC_TAG_KNOWNFILE_FILENAME),
             source_names: Vec::new(),
             hashed_parts: t.child_int(EC_TAG_PARTFILE_HASHED_PART_COUNT),
         }

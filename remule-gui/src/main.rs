@@ -24,6 +24,7 @@ mod chat;
 mod collection;
 mod details;
 mod fmt;
+mod local;
 mod pages;
 mod prefs;
 mod table;

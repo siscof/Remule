@@ -372,6 +372,11 @@ impl App {
         let mut preview: Option<std::path::PathBuf> = None;
         let shared_now = self.shared.clone();
         let nick = self.nick.clone();
+        let mut stats_page: Option<String> = None;
+        let stats_site = (
+            self.settings.stats_site_name.clone(),
+            self.settings.stats_site_url.clone(),
+        );
         let here = crate::local::daemon_is_here(&self.settings.host);
         // The category tab shown: its downloads only (0, "All": every one).
         let shown: Vec<PartFile> = self
@@ -473,6 +478,10 @@ impl App {
                         if ui.button("Details…").clicked() {
                             details = Some(f.clone());
                             ui.close_menu();
+                        }
+                        // `DownloadListCtrl`'s "Get NAME for this file".
+                        if let Some(u) = stats_site_item(ui, &stats_site, Some(f.hash)) {
+                            stats_page = Some(u);
                         }
                         if ui.button("Copy feedback to clipboard").clicked() {
                             let parts: Vec<String> = one
@@ -584,6 +593,11 @@ impl App {
         }
         if let Some(p) = preview {
             if let Err(e) = crate::local::open(&p) {
+                self.notify(false, e);
+            }
+        }
+        if let Some(url) = stats_page {
+            if let Err(e) = crate::local::open_url(&url) {
                 self.notify(false, e);
             }
         }

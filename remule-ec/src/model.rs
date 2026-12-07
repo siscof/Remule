@@ -2577,6 +2577,10 @@ pub struct SearchResult {
     pub kad_sources: Option<u64>,
     /// The folder a browsed peer keeps it in (`EC_TAG_SEARCHFILE_DIRECTORY`).
     pub directory: String,
+    /// The peer it came from (`EC_TAG_SEARCHFILE_CLIENT_ID`, `_PORT`):
+    /// its hybrid ID and port, set for a browse of a peer's files.
+    pub client_id: u32,
+    pub client_port: u16,
     /// Its media metadata, as the server or Kad told it (`FT_MEDIA_*`).
     pub media_length: u64,
     pub media_bitrate: u64,
@@ -2587,6 +2591,21 @@ pub struct SearchResult {
 }
 
 impl SearchResult {
+    /// The peer it came from: its address for a HighID (the ID being the
+    /// IPv4 address, first octet lowest), "LowID n" for a LowID; None when
+    /// not told.
+    pub fn from_peer(&self) -> Option<String> {
+        if self.client_id == 0 {
+            return None;
+        }
+        Some(if self.client_id < 0x0100_0000 {
+            format!("LowID {}", self.client_id)
+        } else {
+            let ip = std::net::Ipv4Addr::from(self.client_id.to_le_bytes());
+            format!("{ip}:{}", self.client_port)
+        })
+    }
+
     fn from_tag(t: &Tag) -> Self {
         SearchResult {
             ecid: t.as_int() as u32,
@@ -2603,6 +2622,8 @@ impl SearchResult {
             ed2k_sources: t.child(EC_TAG_SEARCHFILE_ED2K_SOURCES).map(Tag::as_int),
             kad_sources: t.child(EC_TAG_SEARCHFILE_KAD_SOURCES).map(Tag::as_int),
             directory: t.child_str(EC_TAG_SEARCHFILE_DIRECTORY),
+            client_id: t.child_int(EC_TAG_SEARCHFILE_CLIENT_ID) as u32,
+            client_port: t.child_int(EC_TAG_SEARCHFILE_CLIENT_PORT) as u16,
             media_length: t.child_int(EC_TAG_KNOWNFILE_MEDIA_LENGTH),
             media_bitrate: t.child_int(EC_TAG_KNOWNFILE_MEDIA_BITRATE),
             media_codec: t.child_str(EC_TAG_KNOWNFILE_MEDIA_CODEC),
@@ -4294,6 +4315,24 @@ mod remote_password_tests {
 #[cfg(test)]
 mod search_progress_tests {
     use super::*;
+
+    /// A browsed result names its peer: by address for a HighID.
+    #[test]
+    fn a_browsed_result_names_its_peer() {
+        let t = |id: u64, port: u64| {
+            SearchResult::from_tag(
+                &Tag::int(EC_TAG_SEARCHFILE, 1)
+                    .with(Tag::int(EC_TAG_SEARCHFILE_CLIENT_ID, id))
+                    .with(Tag::int(EC_TAG_SEARCHFILE_CLIENT_PORT, port)),
+            )
+        };
+        assert_eq!(
+            t(u64::from(u32::from_le_bytes([10, 0, 0, 7])), 4662).from_peer(),
+            Some("10.0.0.7:4662".into())
+        );
+        assert_eq!(t(1234, 4662).from_peer(), Some("LowID 1234".into()));
+        assert_eq!(t(0, 0).from_peer(), None);
+    }
 
     /// The session's totals with the graph points, and its averages.
     #[test]

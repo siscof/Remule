@@ -3227,6 +3227,17 @@ impl App {
                     ui.label(RichText::new(&r.directory).weak());
                 },
             },
+            // The peer browsed (`EC_TAG_SEARCHFILE_CLIENT_ID`, `_PORT`).
+            Col {
+                title: "From",
+                width: Column::initial(130.0).clip(true),
+                cmp: |a, b| (a.client_id, a.client_port).cmp(&(b.client_id, b.client_port)),
+                show: |ui, r| {
+                    if let Some(p) = r.from_peer() {
+                        ui.label(RichText::new(p).weak());
+                    }
+                },
+            },
         ];
         let mut dl = None;
         let mut copy_links = None;

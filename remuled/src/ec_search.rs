@@ -125,6 +125,9 @@ pub struct SearchFile {
     pub kad_comment_searching: bool,
     /// The folder a browsed peer listed it in (`GetDirectory`), else empty.
     pub directory: String,
+    /// The peer it came from, as the list or the browse told it
+    /// (`m_clientID`, `m_clientPort`: both set, or neither).
+    pub client: Option<(u32, u16)>,
 }
 
 /// A hit's media metadata (`FT_MEDIA_LENGTH`, `_BITRATE`, `_CODEC`,
@@ -307,6 +310,11 @@ impl SearchFile {
             // A browsed peer's folder, only when it listed one.
             if !self.directory.is_empty() {
                 add(Tag::string(EC_TAG_SEARCHFILE_DIRECTORY, &self.directory));
+            }
+            // The peer it came from, when known (`GetClientID`).
+            if let Some((id, port)) = self.client {
+                add(Tag::int(EC_TAG_SEARCHFILE_CLIENT_ID, id.into()));
+                add(Tag::int(EC_TAG_SEARCHFILE_CLIENT_PORT, port.into()));
             }
             if self.rating != 0 {
                 add(Tag::int(EC_TAG_KNOWNFILE_RATING, self.rating.into()));
@@ -660,7 +668,16 @@ impl SearchList {
     }
 
     fn add_server_results(&mut self, results: Vec<SearchResult>) {
-        self.add_listed(results.into_iter().map(|r| (String::new(), r)).collect());
+        // `CSearchFile`: a source the server told is kept only when it is
+        // a good address (not a LowID); a browse's is its peer, kept.
+        let results = results.into_iter().map(|mut r| {
+            if ed2k_server::packets::is_low_id(r.client_id) {
+                r.client_id = 0;
+                r.client_port = 0;
+            }
+            (String::new(), r)
+        });
+        self.add_listed(results.collect());
     }
 
     /// Results, each with the folder a browsed peer listed it in.
@@ -674,7 +691,12 @@ impl SearchList {
                 Vec::new()
             };
             let media = Media::of_tags(&r.tags);
+            // `CSearchFile`'s reading: an ID without a port, or a port
+            // without an ID, is neither.
+            let client =
+                (r.client_id != 0 && r.client_port != 0).then_some((r.client_id, r.client_port));
             self.add(SearchFile {
+                client,
                 ecid,
                 media,
                 hash: r.hash,
@@ -735,6 +757,7 @@ impl SearchList {
             notes_shown: Vec::new(),
             kad_comment_searching: false,
             directory: String::new(),
+            client: None,
         });
     }
 

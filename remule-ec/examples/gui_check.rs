@@ -213,6 +213,18 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         "an empty statistics tree",
     )?;
     println!("ok: the statistics tree, whole and capped at one client version");
+    // The figures behind its lines, as the hover shows them.
+    fn count(n: &remule_ec::stattree::StatNode, keyed: &mut usize, exact: &mut usize) {
+        *keyed += usize::from(n.key.is_some());
+        *exact += usize::from(n.raw.is_some() || n.ratio.is_some());
+        for c in &n.children {
+            count(c, keyed, exact);
+        }
+    }
+    let (mut keyed, mut exact) = (0, 0);
+    count(&whole, &mut keyed, &mut exact);
+    check(keyed > 0, "no statistics line with a key")?;
+    println!("ok: {keyed} statistics lines with a key, {exact} with an exact figure");
     // The lower bound is inclusive in both daemons: the newest point may
     // come again (the GUI keeps only points newer than its own).
     let newer = c.stats_graphs(g.last, 1, 1800).map_err(e)?;

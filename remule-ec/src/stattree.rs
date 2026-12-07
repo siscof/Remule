@@ -256,15 +256,24 @@ pub fn stat_tree(node: Option<&Tag>, depth: usize) -> String {
 }
 
 /// One node of the statistics tree, its label filled in.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct StatNode {
     pub label: String,
     pub children: Vec<StatNode>,
+    /// What the daemon tells beside the label, for a reader that wants the
+    /// figure rather than the text: a stable key (`EC_TAG_STAT_NODE_KEY`),
+    /// the exact value (`EC_TAG_STAT_NODE_RAW`), and for a ratio its
+    /// session's and all-time figures (`EC_TAG_STAT_NODE_RATIO`, `_TOTAL`).
+    pub key: Option<String>,
+    pub raw: Option<String>,
+    pub ratio: Option<f64>,
+    pub ratio_total: Option<f64>,
 }
 
 impl StatNode {
     /// The tree under an `EC_TAG_STATTREE_NODE`.
     pub fn from_tag(t: &Tag) -> StatNode {
+        let text = |name: u16| t.child(name).map(Tag::as_str).filter(|s| !s.is_empty());
         StatNode {
             label: stat_label(t),
             children: t
@@ -273,7 +282,30 @@ impl StatNode {
                 .filter(|c| c.name == EC_TAG_STATTREE_NODE)
                 .map(StatNode::from_tag)
                 .collect(),
+            key: text(EC_TAG_STAT_NODE_KEY),
+            raw: text(EC_TAG_STAT_NODE_RAW),
+            ratio: t.child(EC_TAG_STAT_NODE_RATIO).map(Tag::as_double),
+            ratio_total: t.child(EC_TAG_STAT_NODE_RATIO_TOTAL).map(Tag::as_double),
         }
+    }
+
+    /// What a reader may want beside the label: its key, exact value and
+    /// ratios, a line each; empty when the daemon told none.
+    pub fn detail(&self) -> String {
+        let mut out = Vec::new();
+        if let Some(r) = &self.raw {
+            out.push(format!("Exact value: {r}"));
+        }
+        if let Some(r) = self.ratio {
+            out.push(format!("This session: {r:.4}"));
+        }
+        if let Some(r) = self.ratio_total {
+            out.push(format!("In all: {r:.4}"));
+        }
+        if let Some(k) = &self.key {
+            out.push(format!("Key: {k}"));
+        }
+        out.join("\n")
     }
 }
 
@@ -312,6 +344,28 @@ mod tests {
     use super::*;
 
     /// Each node's label with its values put in, its children below it.
+    #[test]
+    fn a_node_keeps_its_key_exact_value_and_ratios() {
+        let n = StatNode::from_tag(
+            &Tag::string(EC_TAG_STATTREE_NODE, "Ratio")
+                .with(Tag::int(EC_TAG_STATTREE_NODEID, 7))
+                .with(Tag::string(EC_TAG_STAT_NODE_KEY, "transfer.ratio"))
+                .with(Tag::string(EC_TAG_STAT_NODE_RAW, "1048576"))
+                .with(Tag::double(EC_TAG_STAT_NODE_RATIO, 0.5))
+                .with(Tag::double(EC_TAG_STAT_NODE_RATIO_TOTAL, 2.0)),
+        );
+        assert_eq!(n.label, "Ratio");
+        assert_eq!(n.key.as_deref(), Some("transfer.ratio"));
+        assert_eq!(
+            n.detail(),
+            "Exact value: 1048576\nThis session: 0.5000\nIn all: 2.0000\nKey: transfer.ratio"
+        );
+        assert_eq!(
+            StatNode::from_tag(&Tag::string(EC_TAG_STATTREE_NODE, "x")).detail(),
+            ""
+        );
+    }
+
     #[test]
     fn the_tree_reads_with_its_labels_filled_in() {
         let bytes = Tag::int(EC_TAG_STAT_NODE_VALUE, 3 * 1_048_576)

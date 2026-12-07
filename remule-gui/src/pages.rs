@@ -3612,7 +3612,25 @@ fn tree_text(root: &remule_ec::stattree::StatNode) -> String {
 /// A node of the statistics tree: a branch that opens, or a line.
 fn stat_node(ui: &mut Ui, n: &remule_ec::stattree::StatNode, path: &str, depth: usize) {
     if n.children.is_empty() {
-        ui.label(&n.label);
+        // The exact figures the daemon tells beside the text, on hover;
+        // the line or its value copied from its menu.
+        let mut r = ui.label(&n.label);
+        let detail = n.detail();
+        if !detail.is_empty() {
+            r = r.on_hover_text(detail);
+        }
+        r.context_menu(|ui| {
+            if ui.button("Copy line").clicked() {
+                ui.ctx().copy_text(n.label.clone());
+                ui.close_menu();
+            }
+            if let Some(raw) = &n.raw {
+                if ui.button("Copy exact value").clicked() {
+                    ui.ctx().copy_text(raw.clone());
+                    ui.close_menu();
+                }
+            }
+        });
         return;
     }
     egui::CollapsingHeader::new(&n.label)
@@ -3921,6 +3939,10 @@ mod tree_tests {
 
     fn n(label: &str, children: Vec<StatNode>) -> StatNode {
         StatNode {
+            key: None,
+            raw: None,
+            ratio: None,
+            ratio_total: None,
             label: label.into(),
             children,
         }

@@ -15,6 +15,7 @@
 mod app;
 mod fmt;
 mod pages;
+mod prefs;
 mod table;
 mod worker;
 

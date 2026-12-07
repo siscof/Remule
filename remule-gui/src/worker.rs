@@ -56,6 +56,8 @@ pub enum Update {
     Friends(Vec<remule_ec::updates::Friend>),
     StatsTree(Box<remule_ec::stattree::StatNode>),
     Categories(Vec<remule_ec::model::Category>),
+    /// The settings, for the preferences dialog.
+    Prefs(Box<remule_ec::model::CorePrefs>),
     /// The upload slots, the queue and the sources' peers.
     Clients(Vec<remule_ec::updates::Peer>),
     /// The outcome of a user command, for the notice area.
@@ -75,6 +77,7 @@ enum Cmd {
     Search(SearchKind, SearchParams),
     SearchStop,
     RefreshShared,
+    LoadPrefs,
 }
 
 pub struct Worker {
@@ -122,6 +125,11 @@ impl Worker {
 
     pub fn refresh_shared(&self) {
         let _ = self.tx.send(Cmd::RefreshShared);
+    }
+
+    /// Read the settings (answered with [`Update::Prefs`]).
+    pub fn load_prefs(&self) {
+        let _ = self.tx.send(Cmd::LoadPrefs);
     }
 }
 
@@ -272,6 +280,14 @@ impl Loop {
                 }
             }
             Cmd::RefreshShared => self.due.shared = None,
+            Cmd::LoadPrefs => {
+                if let Some(r) = self.with_client(Client::core_prefs) {
+                    match r {
+                        Ok(p) => self.send(Update::Prefs(Box::new(p))),
+                        Err(e) => self.notice(Err(e)),
+                    }
+                }
+            }
         }
     }
 

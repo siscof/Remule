@@ -167,7 +167,7 @@ sleep 2
 
 # --- the GUI, page by page -----------------------------------------------------
 
-for page in networks searches transfers shared statistics; do
+for page in networks searches transfers shared statistics messages; do
 	before=$(daemon_log | grep -c "Access granted")
 	"$REMULE_GUI" -h 127.0.0.1 -p "$EC_PORT" -P "$EC_PASS" --page "$page" \
 		>"$WORK/gui-$page.log" 2>&1 &

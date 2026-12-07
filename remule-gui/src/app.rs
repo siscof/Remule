@@ -78,6 +78,11 @@ pub struct App {
     pub new_server_addr: String,
     pub new_server_name: String,
 
+    pub friends: Vec<remule_ec::updates::Friend>,
+    pub friends_table: TableState,
+    pub new_friend_addr: String,
+    pub new_friend_name: String,
+
     pub search_results: Vec<SearchResult>,
     pub search_progress: SearchProgress,
     pub search_table: TableState,
@@ -134,6 +139,10 @@ impl App {
             servers_table: TableState::sorted_by(2, true),
             new_server_addr: String::new(),
             new_server_name: String::new(),
+            friends: Vec::new(),
+            friends_table: TableState::default(),
+            new_friend_addr: String::new(),
+            new_friend_name: String::new(),
             search_results: Vec::new(),
             search_progress: SearchProgress::default(),
             search_table: TableState::sorted_by(2, true),
@@ -229,6 +238,11 @@ impl App {
                         .retain(|id| s.iter().any(|f| u64::from(f.ecid) == id));
                     self.shared = s;
                 }
+                Update::Friends(f) => {
+                    self.friends_table
+                        .retain(|id| f.iter().any(|x| u64::from(x.ecid) == id));
+                    self.friends = f;
+                }
                 Update::Servers(s) => {
                     self.servers_table
                         .retain(|id| s.iter().any(|x| crate::pages::server_id(x) == id));
@@ -284,6 +298,7 @@ impl App {
                 (Page::Transfers, "⬇ Transfers"),
                 (Page::Shared, "📂 Shared files"),
                 (Page::Statistics, "📊 Statistics"),
+                (Page::Messages, "💬 Messages"),
             ] {
                 if ui
                     .selectable_label(self.settings.page == page, RichText::new(label).size(15.0))
@@ -497,6 +512,7 @@ impl eframe::App for App {
             Page::Transfers => self.transfers_page(ui),
             Page::Shared => self.shared_page(ui),
             Page::Statistics => self.statistics_page(ui),
+            Page::Messages => self.messages_page(ui),
         });
         self.cancel_dialog(ctx);
         self.notices(ctx);

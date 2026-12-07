@@ -24,6 +24,7 @@ pub mod rle;
 pub mod server;
 pub mod srp;
 pub mod tag;
+pub mod updates;
 
 #[cfg(test)]
 mod tests_server;

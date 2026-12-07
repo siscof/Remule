@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! The five pages of the main window. Each one corresponds to an aMule window:
+//! The pages of the main window. Each one corresponds to an aMule window:
 //!
 //! | Page        | aMule                                                  |
 //! |-------------|--------------------------------------------------------|
@@ -8,6 +8,7 @@
 //! | Transfers   | `TransferWnd` + `DownloadListCtrl`, fast ed2k links     |
 //! | Shared      | `SharedFilesWnd` + `SharedFilesCtrl`                    |
 //! | Statistics  | `StatisticsDlg` (speed graphs + counters)               |
+//! | Messages    | `ChatWnd`'s friend list (`FriendListCtrl`)              |
 
 use eframe::egui::{self, Color32, RichText, Ui};
 use egui_extras::Column;
@@ -1152,5 +1153,168 @@ fn limit(bytes_per_sec: u64) -> String {
         "none".into()
     } else {
         fmt::speed(bytes_per_sec)
+    }
+}
+
+fn friend_id(f: &remule_ec::updates::Friend) -> u64 {
+    u64::from(f.ecid)
+}
+
+/// "a.b.c.d:port" as the four bytes and the port.
+fn parse_peer(s: &str) -> Option<([u8; 4], u16)> {
+    let a: std::net::SocketAddrV4 = s.trim().parse().ok()?;
+    Some((a.ip().octets(), a.port()))
+}
+
+impl App {
+    /// aMule's Messages window, its friend list (`FriendListCtrl`): add a
+    /// friend by address, remove one, give it the friend slot, view its
+    /// files.
+    pub fn messages_page(&mut self, ui: &mut Ui) {
+        use remule_ec::updates::Friend;
+        ui.horizontal(|ui| {
+            ui.strong("Friends");
+            ui.separator();
+            ui.label("Add:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_friend_addr)
+                    .hint_text("ip:port")
+                    .desired_width(150.0),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_friend_name)
+                    .hint_text("name (optional)")
+                    .desired_width(130.0),
+            );
+            let peer = parse_peer(&self.new_friend_addr);
+            if ui
+                .add_enabled(peer.is_some(), egui::Button::new("Add friend"))
+                .clicked()
+            {
+                if let Some((ip, port)) = peer {
+                    let name = self.new_friend_name.trim().to_owned();
+                    self.worker.job(move |c| {
+                        c.friend_add(ip, port, &name)
+                            .map(|()| "Friend added".to_owned())
+                    });
+                }
+                self.new_friend_addr.clear();
+                self.new_friend_name.clear();
+            }
+        });
+        ui.separator();
+        let cols: Vec<Col<Friend>> = vec![
+            Col {
+                title: "Name",
+                width: Column::remainder().at_least(160.0).clip(true),
+                cmp: |a, b| by_name(&a.name, &b.name),
+                show: |ui, f| {
+                    let name = if f.name.is_empty() {
+                        "(no name yet)"
+                    } else {
+                        &f.name
+                    };
+                    ui.label(name);
+                },
+            },
+            Col {
+                title: "Address",
+                width: Column::initial(150.0),
+                cmp: |a, b| (a.ip, a.port).cmp(&(b.ip, b.port)),
+                show: |ui, f| {
+                    ui.label(f.address());
+                },
+            },
+            Col {
+                title: "User hash",
+                width: Column::initial(250.0),
+                cmp: |a, b| a.hash.cmp(&b.hash),
+                show: |ui, f| {
+                    ui.monospace(f.hash.map(|h| model::hash_hex(&h)).unwrap_or_default());
+                },
+            },
+            Col {
+                title: "Connected",
+                width: Column::initial(80.0),
+                cmp: |a, b| a.connected.cmp(&b.connected),
+                show: |ui, f| {
+                    ui.label(if f.connected { "yes" } else { "" });
+                },
+            },
+            Col {
+                title: "Friend slot",
+                width: Column::initial(80.0),
+                cmp: |a, b| a.friend_slot.cmp(&b.friend_slot),
+                show: |ui, f| {
+                    ui.label(if f.friend_slot { "yes" } else { "" });
+                },
+            },
+        ];
+        let mut remove = None;
+        let mut slot = None;
+        let mut browse = None;
+        let friends = &self.friends;
+        if friends.is_empty() {
+            ui.label("No friends yet. Add one by address, as ip:port.");
+        }
+        table::show(
+            ui,
+            "friends",
+            &mut self.friends_table,
+            friends,
+            friend_id,
+            &cols,
+            |ui, f, _sel| {
+                if ui.button("View files").clicked() {
+                    browse = Some(f.ecid);
+                    ui.close_menu();
+                }
+                let label = if f.friend_slot {
+                    "Take back the friend slot"
+                } else {
+                    "Give the friend slot"
+                };
+                if ui.button(label).clicked() {
+                    slot = Some((f.ecid, !f.friend_slot));
+                    ui.close_menu();
+                }
+                if ui.button("Copy address").clicked() {
+                    copy(ui, f.address());
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Remove friend").clicked() {
+                    remove = Some(f.ecid);
+                    ui.close_menu();
+                }
+            },
+        );
+        if let Some(ecid) = browse {
+            self.worker.job(move |c| {
+                c.friend_browse(ecid)
+                    .map(|_| "Asked for the friend's files: they come as a search".to_owned())
+            });
+        }
+        if let Some((ecid, on)) = slot {
+            self.worker
+                .job(move |c| c.friend_slot(ecid, on).map(|()| String::new()));
+        }
+        if let Some(ecid) = remove {
+            self.worker
+                .job(move |c| c.friend_remove(ecid).map(|()| "Friend removed".to_owned()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod friend_tests {
+    #[test]
+    fn peers_are_read_as_ip_and_port() {
+        assert_eq!(
+            super::parse_peer(" 203.0.113.42:4662 "),
+            Some(([203, 0, 113, 42], 4662))
+        );
+        assert_eq!(super::parse_peer("host:4662"), None);
+        assert_eq!(super::parse_peer("203.0.113.42"), None);
     }
 }

@@ -495,9 +495,20 @@ impl App {
                             .then(|| crate::local::part_file(&f.path, &f.file_name, f.part_met_id))
                             .flatten()
                             .filter(|p| p.exists());
+                        // And only what aMule previews (`PreviewAvailable`).
+                        let why = crate::local::preview_available(
+                            &f.name,
+                            f.size,
+                            f.bars.as_ref().map(|b| b.gaps.as_slice()),
+                        );
+                        let why_not = match (&part, why) {
+                            (None, _) => "Only with a daemon on this machine",
+                            (Some(_), Err(w)) => w,
+                            (Some(_), Ok(())) => "",
+                        };
                         if ui
-                            .add_enabled(part.is_some(), egui::Button::new("Preview"))
-                            .on_disabled_hover_text("Only with a daemon on this machine")
+                            .add_enabled(why_not.is_empty(), egui::Button::new("Preview"))
+                            .on_disabled_hover_text(why_not)
                             .clicked()
                         {
                             preview = part;

@@ -39,6 +39,34 @@ pub fn open_url(url: &str) -> Result<(), String> {
     launch(std::ffi::OsStr::new(url)).map_err(|e| format!("Could not open {url}: {e}"))
 }
 
+/// `PreviewAvailable`'s least: the start of the file that must be there.
+pub const PREVIEW_MIN: u64 = 256 * 1024;
+
+/// `CPartFile::PreviewAvailable`: a video or audio file of at least
+/// 256 kB whose first 256 kB are downloaded (no gap there); why not
+/// otherwise. `gaps` are inclusive ranges, None while not known.
+pub fn preview_available(
+    name: &str,
+    size: u64,
+    gaps: Option<&[(u64, u64)]>,
+) -> Result<(), &'static str> {
+    use ed2k_types::tags::FileType;
+    if !matches!(
+        FileType::of_name(name),
+        Some(FileType::Video | FileType::Audio)
+    ) {
+        return Err("Only video and audio files are previewed");
+    }
+    if size < PREVIEW_MIN {
+        return Err("Too small to preview");
+    }
+    let gaps = gaps.ok_or("Its parts are not known yet")?;
+    if gaps.iter().any(|&(start, _)| start < PREVIEW_MIN) {
+        return Err("Its first 256 kB are not downloaded yet");
+    }
+    Ok(())
+}
+
 /// `path` opened by the desktop (`xdg-open`, `open`, `start`), not waited
 /// for.
 pub fn open(path: &Path) -> Result<(), String> {
@@ -82,6 +110,17 @@ mod tests {
             stats_url("https://ed2k.shortypower.org/?hash=", "AB"),
             "https://ed2k.shortypower.org/?hash=AB"
         );
+    }
+
+    #[test]
+    fn previews_as_amule_allows_them() {
+        let big = 10 * PREVIEW_MIN;
+        assert!(preview_available("a.mkv", big, Some(&[(PREVIEW_MIN, big - 1)])).is_ok());
+        assert!(preview_available("a.mp3", big, Some(&[])).is_ok());
+        assert!(preview_available("a.mkv", big, Some(&[(1000, 2000)])).is_err());
+        assert!(preview_available("a.iso", big, Some(&[])).is_err());
+        assert!(preview_available("a.mkv", 1000, Some(&[])).is_err());
+        assert!(preview_available("a.mkv", big, None).is_err());
     }
 
     #[test]

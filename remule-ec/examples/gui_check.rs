@@ -576,6 +576,18 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         format!("verified corrupt: {}", v.verify_corrupt_text()),
     )?;
     println!("ok: verified intact");
+    // Its media metadata probed again: queued, or refused for a reason the
+    // daemon names (no helper, turned off, not audio or video).
+    match c.refresh_media_metadata(&[sf.hash]) {
+        Ok(n) => println!("ok: media metadata refresh queued {n}"),
+        Err(remule_ec::Error::Failed(m))
+            if m.starts_with("Media metadata extraction is")
+                || m.starts_with("File is not eligible") =>
+        {
+            println!("ok: media metadata refresh refused: {m}")
+        }
+        Err(x) => return Err(format!("media metadata refresh: {x}")),
+    }
     let new_name = "gui check renamed.bin";
     c.rename_file(sf.hash, new_name).map_err(e)?;
     until(&mut c, 10, "the shared file renamed", &|c| {

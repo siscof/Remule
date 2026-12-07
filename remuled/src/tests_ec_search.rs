@@ -1750,6 +1750,14 @@ async fn remule_gui_s_network_actions_against_a_running_daemon() {
         let e = c.server_list_update("").unwrap_err().to_string();
         assert!(e.contains("No server list sources"), "{e}");
 
+        // No media probe is built in: refused, as aMule refuses without
+        // its helper.
+        let e = c.refresh_media_metadata(&[]).unwrap_err().to_string();
+        assert!(
+            e.contains("Media metadata extraction is unavailable"),
+            "{e}"
+        );
+
         let e = c.kad_bootstrap([127, 0, 0, 1], 1).unwrap_err().to_string();
         assert!(e.contains("Kad is disabled"), "{e}");
         let nodes = "http://127.0.0.1:1/nodes.dat";

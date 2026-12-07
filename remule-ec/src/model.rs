@@ -3515,6 +3515,23 @@ impl Client {
         check(self.request(&p)?).map(drop)
     }
 
+    /// Media metadata probed again (`EC_OP_REFRESH_MEDIA_METADATA`, as
+    /// amulegui sends it): for these files, every one in one request, or
+    /// for the whole share when none is named. How many probes were queued
+    /// (`EC_TAG_KNOWNFILE_MEDIA_QUEUED`); refused, with the daemon's reason,
+    /// when extraction is off or unavailable, or a single file is not
+    /// audio or video.
+    pub fn refresh_media_metadata(&mut self, hashes: &[Hash]) -> Result<u32, Error> {
+        let mut p = Packet::new(EC_OP_REFRESH_MEDIA_METADATA);
+        for &h in hashes {
+            p = p.with(Tag::hash(EC_TAG_KNOWNFILE, h));
+        }
+        let reply = check(self.request(&p)?)?;
+        Ok(reply
+            .tag(EC_TAG_KNOWNFILE_MEDIA_QUEUED)
+            .map_or(0, |t| t.as_int() as u32))
+    }
+
     /// A complete shared file deleted from disk (`EC_OP_KNOWNFILE_DELETE`,
     /// as amulegui's `DeleteFileFromDisk` sends it): the daemon deletes it
     /// only if its hash, ECID, folder and name still match what it told.

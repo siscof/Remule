@@ -1759,6 +1759,11 @@ impl PrefStore {
         }
     }
 
+    /// `/MediaMetadata/Enabled`
+    pub fn media_metadata_enabled(&self) -> bool {
+        self.int(EC_TAG_FILES_MEDIA_METADATA_ENABLED) != 0
+    }
+
     /// `/eMule/GeoIPEnabled`
     pub fn geoip_enabled(&self) -> bool {
         self.int(EC_TAG_IP2COUNTRY_ENABLED) != 0

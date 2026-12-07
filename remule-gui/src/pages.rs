@@ -1938,6 +1938,7 @@ impl App {
         let mut comment = None;
         let mut rename: Option<(model::Hash, String)> = None;
         let mut verify: Vec<model::Hash> = Vec::new();
+        let mut media: Option<Vec<model::Hash>> = None;
         let mut delete: Option<Vec<model::SharedFile>> = None;
         let mut details = None;
         let can_delete = self.can_delete_complete();
@@ -1986,6 +1987,20 @@ impl App {
                             .filter(|f| sel.contains(&sf_id(f)))
                             .map(|f| f.hash)
                             .collect();
+                        ui.close_menu();
+                    }
+                    if ui
+                        .button("Refresh media metadata")
+                        .on_hover_text("Probe the audio and video files again for their length, codec and tags")
+                        .clicked()
+                    {
+                        media = Some(
+                            shared
+                                .iter()
+                                .filter(|f| sel.contains(&sf_id(f)))
+                                .map(|f| f.hash)
+                                .collect(),
+                        );
                         ui.close_menu();
                     }
                     ui.separator();
@@ -2077,6 +2092,15 @@ impl App {
         }
         if details.is_some() {
             self.details = details;
+        }
+        // One request for the whole selection, as amulegui sends it.
+        if let Some(files) = media.filter(|f| !f.is_empty()) {
+            self.worker.job(move |c| {
+                let queued = c.refresh_media_metadata(&files)?;
+                Ok(format!(
+                    "Media metadata: {queued} file(s) queued to be probed"
+                ))
+            });
         }
         if !verify.is_empty() {
             let n = verify.len();

@@ -338,6 +338,10 @@ impl App {
             .collect();
         let downloads = &shown;
         let categories = self.categories.clone();
+        // What the downloads shown come to, as one line.
+        if !shown.is_empty() {
+            ui.label(RichText::new(downloads_totals(&shown)).weak());
+        }
         // The downloads above, the clients below (aMule's transfer window).
         let list_height = (ui.available_height() * 0.62).max(160.0);
         let dbl = ui
@@ -3708,6 +3712,28 @@ fn friend_filter_text(f: &remule_ec::updates::Friend) -> String {
     )
 }
 
+/// The downloads shown, summed: how many, their size and what is done of
+/// it, the speed, the sources and those transferring.
+pub fn downloads_totals(files: &[PartFile]) -> String {
+    let size: u64 = files.iter().map(|f| f.size).sum();
+    let done: u64 = files.iter().map(|f| f.completed.min(f.size)).sum();
+    let speed: u64 = files.iter().map(|f| f.speed).sum();
+    let sources: u64 = files.iter().map(|f| f.sources).sum();
+    let xfer: u64 = files.iter().map(|f| f.sources_xfer).sum();
+    let pct = if size == 0 {
+        0.0
+    } else {
+        done as f64 * 100.0 / size as f64
+    };
+    format!(
+        "{} download(s): {} of {} ({pct:.1}%), {}; {sources} source(s), {xfer} transferring",
+        files.len(),
+        fmt::bytes(done),
+        fmt::bytes(size),
+        fmt::speed(speed),
+    )
+}
+
 /// What is asked before it is done: a window titled `title` asks
 /// `question` over the `names` concerned; `button` does `job`.
 pub struct Confirm {
@@ -4353,6 +4379,21 @@ fn search_tab_hover(t: &model::SearchTab) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The downloads' line: summed, the done part capped at each size.
+    #[test]
+    fn the_downloads_are_summed() {
+        let f = |size, completed, speed, sources| PartFile {
+            size,
+            completed,
+            speed,
+            sources,
+            ..Default::default()
+        };
+        let t = downloads_totals(&[f(100, 50, 1024, 2), f(100, 150, 0, 1)]);
+        assert!(t.starts_with("2 download(s): "), "{t}");
+        assert!(t.contains("(75.0%)") && t.contains("3 source(s)"), "{t}");
+    }
 
     /// A tab's hover names the networks it still asks; none for a browse
     /// or a daemon that does not tell.

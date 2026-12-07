@@ -668,7 +668,7 @@ impl App {
             .collect();
         // An A4AF row says which file the peer is asked for instead; a
         // source of this file has its parts bar.
-        type Bar = Option<(u64, Vec<crate::bars::Span>)>;
+        use crate::bars::Bar;
         let shown: Vec<(Peer, Option<String>, Bar)> = shown
             .into_iter()
             .map(|c| {
@@ -970,7 +970,7 @@ impl App {
             ClientsTab::Known => self.clients_tab = ClientsTab::Clients,
             _ => {}
         }
-        let shown: Vec<Peer> = self
+        let shown: Vec<(Peer, crate::bars::Bar)> = self
             .clients
             .iter()
             .filter(|c| match self.clients_tab {
@@ -978,14 +978,19 @@ impl App {
                 ClientsTab::Queue => c.upload_state == upload_state::ON_QUEUE,
                 _ => true,
             })
-            .cloned()
+            .map(|c| {
+                // What it has of the file it asks for (`ColumnUserAvailable`).
+                let file = self.shared.iter().find(|f| f.ecid == c.upload_file_id);
+                let bar = file.and_then(|f| crate::bars::peer_spans(c, f.size));
+                (c.clone(), bar)
+            })
             .collect();
-        let cols: Vec<Col<Peer>> = vec![
+        let cols: Vec<Col<(Peer, crate::bars::Bar)>> = vec![
             Col {
                 title: "User name",
                 width: Column::initial(150.0).clip(true),
-                cmp: |a, b| by_name(&a.name, &b.name),
-                show: |ui, c| {
+                cmp: |(a, _), (b, _)| by_name(&a.name, &b.name),
+                show: |ui, (c, _)| {
                     let name = if c.is_friend {
                         format!("★ {}", c.name)
                     } else {
@@ -997,36 +1002,36 @@ impl App {
             Col {
                 title: "Client software",
                 width: Column::initial(130.0).clip(true),
-                cmp: |a, b| (a.software, &a.version).cmp(&(b.software, &b.version)),
-                show: |ui, c| {
+                cmp: |(a, _), (b, _)| (a.software, &a.version).cmp(&(b.software, &b.version)),
+                show: |ui, (c, _)| {
                     ui.label(c.software_text());
                 },
             },
             Col {
                 title: "File",
                 width: Column::remainder().at_least(120.0).clip(true),
-                cmp: |a, b| by_name(&a.upload_file, &b.upload_file),
-                show: |ui, c| {
+                cmp: |(a, _), (b, _)| by_name(&a.upload_file, &b.upload_file),
+                show: |ui, (c, _)| {
                     ui.label(&c.upload_file);
                 },
             },
             Col {
                 title: "Speed",
                 width: Column::initial(80.0),
-                cmp: |a, b| a.up_speed.cmp(&b.up_speed),
-                show: |ui, c| right(ui, fmt::speed(c.up_speed)),
+                cmp: |(a, _), (b, _)| a.up_speed.cmp(&b.up_speed),
+                show: |ui, (c, _)| right(ui, fmt::speed(c.up_speed)),
             },
             Col {
                 title: "Transferred",
                 width: Column::initial(90.0),
-                cmp: |a, b| a.session_up.cmp(&b.session_up),
-                show: |ui, c| right(ui, fmt::bytes(c.session_up)),
+                cmp: |(a, _), (b, _)| a.session_up.cmp(&b.session_up),
+                show: |ui, (c, _)| right(ui, fmt::bytes(c.session_up)),
             },
             Col {
                 title: "Queue",
                 width: Column::initial(60.0),
-                cmp: |a, b| a.waiting_position.cmp(&b.waiting_position),
-                show: |ui, c| {
+                cmp: |(a, _), (b, _)| a.waiting_position.cmp(&b.waiting_position),
+                show: |ui, (c, _)| {
                     right(
                         ui,
                         if c.waiting_position > 0 {
@@ -1040,25 +1045,42 @@ impl App {
             Col {
                 title: "Status",
                 width: Column::initial(80.0),
-                cmp: |a, b| a.upload_state.cmp(&b.upload_state),
-                show: |ui, c| {
+                cmp: |(a, _), (b, _)| a.upload_state.cmp(&b.upload_state),
+                show: |ui, (c, _)| {
                     ui.label(c.upload_state_text());
                 },
             },
             Col {
                 title: "Address",
                 width: Column::initial(140.0),
-                cmp: |a, b| (a.ip, a.port).cmp(&(b.ip, b.port)),
-                show: |ui, c| {
+                cmp: |(a, _), (b, _)| (a.ip, a.port).cmp(&(b.ip, b.port)),
+                show: |ui, (c, _)| {
                     ui.label(c.address());
                 },
             },
             Col {
                 title: "Country",
                 width: Column::initial(60.0),
-                cmp: |a, b| a.country.cmp(&b.country),
-                show: |ui, c| {
+                cmp: |(a, _), (b, _)| a.country.cmp(&b.country),
+                show: |ui, (c, _)| {
                     ui.label(&c.country);
+                },
+            },
+            Col {
+                title: "Their parts",
+                width: Column::initial(150.0),
+                cmp: |(a, _), (b, _)| {
+                    let n = |p: &Peer| {
+                        p.upload_part_status
+                            .as_ref()
+                            .map_or(0, |b| b.iter().map(|x| x.count_ones()).sum::<u32>())
+                    };
+                    n(a).cmp(&n(b))
+                },
+                show: |ui, (_, bar)| {
+                    if let Some((size, spans)) = bar {
+                        crate::bars::cell(ui, *size, spans);
+                    }
                 },
             },
         ];
@@ -1072,9 +1094,9 @@ impl App {
             "clients",
             &mut self.clients_table,
             &shown,
-            |c| u64::from(c.ecid),
+            |(c, _)| u64::from(c.ecid),
             &cols,
-            |ui, c, _sel| {
+            |ui, (c, _), _sel| {
                 if ui.button("Details…").clicked() {
                     details = Some(crate::details::client(c));
                     ui.close_menu();

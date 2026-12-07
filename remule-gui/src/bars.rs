@@ -22,6 +22,9 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+/// A row's bar: the size it spans and its spans; None to draw nothing.
+pub type Bar = Option<(u64, Vec<Span>)>;
+
 /// `crHave`: the parts we have.
 pub const HAVE: Color32 = rgb(104, 104, 104);
 /// `crPending`: the blocks being asked for.
@@ -220,6 +223,33 @@ pub fn source_spans(p: &Peer, f: &PartFile) -> Option<Vec<Span>> {
     )
 }
 
+/// `kAvailable`, `kUnavailable`: a part a downloader has, or lacks.
+pub const PEER_HAS: Color32 = rgb(104, 104, 104);
+pub const PEER_LACKS: Color32 = SRC_MISSING;
+
+/// The bar of what a downloader has of the file it asks us for
+/// (`ColumnUserAvailable`), each part a whole `PARTSIZE`; None until it
+/// told its parts, or when they are not for a file of `size` bytes.
+pub fn peer_spans(p: &Peer, size: u64) -> Option<(u64, Vec<Span>)> {
+    let bits = p.upload_part_status.as_ref()?;
+    let parts = size.div_ceil(PARTSIZE);
+    if parts == 0 || bits.len() as u64 != parts.div_ceil(8) {
+        return None;
+    }
+    let spans = (0..parts)
+        .map(|i| Span {
+            start: i * PARTSIZE,
+            end: (i + 1) * PARTSIZE - 1,
+            colour: if part_bit(bits, i as usize) {
+                PEER_HAS
+            } else {
+                PEER_LACKS
+            },
+        })
+        .collect();
+    Some((parts * PARTSIZE, spans))
+}
+
 /// A bar cell: the spans over `size` bytes, as tall as a row.
 pub fn cell(ui: &mut Ui, size: u64, spans: &[Span]) {
     let h = ui
@@ -385,6 +415,22 @@ mod tests {
             ..p
         };
         assert!(source_spans(&wrong, &f).is_none());
+    }
+
+    /// A downloader's parts of our file, each a whole part wide.
+    #[test]
+    fn a_peer_bar_as_amule_fills_it() {
+        let p = Peer {
+            upload_part_status: Some(vec![0b101]),
+            ..Default::default()
+        };
+        let (size, s) = peer_spans(&p, 3 * PARTSIZE - 5).unwrap();
+        assert_eq!(size, 3 * PARTSIZE);
+        let colours: Vec<Color32> = s.iter().map(|s| s.colour).collect();
+        assert_eq!(colours, [PEER_HAS, PEER_LACKS, PEER_HAS]);
+        // Not told, or not this file's size: none.
+        assert!(peer_spans(&Peer::default(), PARTSIZE).is_none());
+        assert!(peer_spans(&p, 9 * PARTSIZE).is_none());
     }
 
     /// The fade's ends are `kAvailFew` and `kAvailMany`; ten sources or

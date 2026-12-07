@@ -76,6 +76,8 @@ pub enum Update {
     LastLog(String),
     /// The user's nick, asked at login (for the feedback copied).
     Nick(String),
+    /// What our links name us by, asked at login.
+    Identity(crate::links::Identity),
     /// "More" asked of a search (0: the current one): whether it can be
     /// widened again, when the daemon tells.
     SearchMore {
@@ -380,7 +382,24 @@ impl Loop {
                     Ok(mut c) => {
                         let info = c.info().clone();
                         let last = c.last_log_entry().unwrap_or_default();
-                        let nick = c.core_prefs().map(|p| p.nick).unwrap_or_default();
+                        let core = c.core_prefs().unwrap_or_default();
+                        let nick = core.nick.clone();
+                        let crypt = c
+                            .security_prefs()
+                            .map(|p| {
+                                (
+                                    p.obfuscation_supported,
+                                    p.obfuscation_requested,
+                                    p.obfuscation_required,
+                                )
+                            })
+                            .unwrap_or_default();
+                        let identity = crate::links::Identity {
+                            hostname: core.hostname,
+                            port: core.tcp_port,
+                            user_hash: core.user_hash,
+                            crypt,
+                        };
                         self.client = Some(c);
                         self.due = Due::default();
                         // A new connection: the daemon sends everything anew.
@@ -395,6 +414,7 @@ impl Loop {
                         self.send(Update::Connected(info));
                         self.send(Update::LastLog(last));
                         self.send(Update::Nick(nick));
+                        self.send(Update::Identity(identity));
                     }
                     Err(e) => {
                         let auth = matches!(e, Error::Auth(_));

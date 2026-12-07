@@ -2319,6 +2319,22 @@ impl App {
             .cloned()
             .collect();
         let shared = &shared_shown;
+        let conn = self
+            .stats
+            .as_ref()
+            .map(|s| s.conn.clone())
+            .unwrap_or_default();
+        let reachable = crate::links::reachable(&conn);
+        let identity = &self.identity;
+        // The selected files' links of one kind, a line each.
+        let source_links = |kind, sel: &std::collections::BTreeSet<u64>| {
+            shared
+                .iter()
+                .filter(|f| sel.contains(&sf_id(f)))
+                .map(|f| crate::links::link(&f.ed2k_link, &f.aich, kind, identity, &conn))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         // The files above, the selected one's comments below.
         let list_height = (ui.available_height() * 0.7).max(160.0);
         ui.allocate_ui(egui::vec2(ui.available_width(), list_height), |ui| {
@@ -2455,6 +2471,16 @@ impl App {
                                 .collect::<Vec<_>>()
                                 .join("\n"),
                         );
+                        ui.close_menu();
+                    }
+                    // `MP_GETSOURCEED2KLINK`: with us as a source, which
+                    // needs others able to reach us.
+                    if ui
+                        .add_enabled(reachable, egui::Button::new("Copy ed2k link (source)"))
+                        .on_disabled_hover_text("You need a HighID to create a valid source link")
+                        .clicked()
+                    {
+                        copy_links = Some(source_links(crate::links::Kind::SOURCE, sel));
                         ui.close_menu();
                     }
                     if ui.button("Copy magnet link").clicked() {

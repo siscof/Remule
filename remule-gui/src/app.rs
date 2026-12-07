@@ -498,6 +498,8 @@ pub struct App {
     pub export: Option<(String, Vec<String>, bool)>,
     /// The daemon's user nick, read at login.
     pub nick: String,
+    /// What our links name us by, read at login.
+    pub identity: crate::links::Identity,
     pub notices: VecDeque<(Instant, bool, String)>,
 
     pub downloads: Vec<PartFile>,
@@ -691,6 +693,7 @@ impl App {
             attention_due: false,
             last_log: String::new(),
             nick: String::new(),
+            identity: Default::default(),
             export: None,
             notices: VecDeque::new(),
             downloads: Vec::new(),
@@ -1028,6 +1031,7 @@ impl App {
                 Update::ServerInfo(t) => self.server_info = t,
                 Update::LastLog(l) => self.last_log = l,
                 Update::Nick(n) => self.nick = n,
+                Update::Identity(i) => self.identity = i,
                 Update::Friends(f) => {
                     self.friends_table
                         .retain(|id| f.iter().any(|x| u64::from(x.ecid) == id));

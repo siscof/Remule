@@ -56,6 +56,21 @@ impl Kind {
         crypt: true,
         aich: false,
     };
+    pub const AICH: Kind = Kind {
+        source: None,
+        crypt: false,
+        aich: true,
+    };
+}
+
+/// `CreateMagnetLink` for a known file: its AICH root added when it has
+/// one, as aMule adds it.
+pub fn magnet(name: &str, hash: &Hash, size: u64, aich: &str) -> String {
+    let mut m = remule_ec::model::magnet_link(name, hash, size);
+    if !aich.is_empty() {
+        m += &format!("&xt=urn:aich:{aich}");
+    }
+    m
 }
 
 /// Whether others can reach us, so that we can name ourselves a source
@@ -171,6 +186,18 @@ mod tests {
                 "AB".repeat(16)
             )
         );
+    }
+
+    /// The AICH root before the link's end; none without one.
+    #[test]
+    fn an_aich_link_carries_the_root() {
+        assert_eq!(
+            link(BASE, "ROOT32", Kind::AICH, &me(), &high()),
+            BASE.replace("|/", "|h=ROOT32|/")
+        );
+        assert_eq!(link(BASE, "", Kind::AICH, &me(), &high()), BASE);
+        assert!(magnet("a", &[1; 16], 5, "ROOT32").ends_with("&xl=5&xt=urn:aich:ROOT32"));
+        assert!(magnet("a", &[1; 16], 5, "").ends_with("&xl=5"));
     }
 
     /// Unreachable (a LowID, no Kad), the source is left off.

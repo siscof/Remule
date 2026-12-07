@@ -2520,12 +2520,22 @@ impl App {
                         copy_links = Some(source_links(crate::links::Kind::HOSTNAME_CRYPT, sel));
                         ui.close_menu();
                     }
+                    // `MP_GETAICHED2KLINK`: with the file's AICH root,
+                    // once it has a complete AICH hash set.
+                    if ui
+                        .add_enabled(!f.aich.is_empty(), egui::Button::new("Copy ed2k link (AICH info)"))
+                        .on_disabled_hover_text("The file has no complete AICH hash set")
+                        .clicked()
+                    {
+                        copy_links = Some(source_links(crate::links::Kind::AICH, sel));
+                        ui.close_menu();
+                    }
                     if ui.button("Copy magnet link").clicked() {
                         copy_links = Some(
                             shared
                                 .iter()
                                 .filter(|f| sel.contains(&sf_id(f)))
-                                .map(|f| model::magnet_link(&f.name, &f.hash, f.size))
+                                .map(|f| crate::links::magnet(&f.name, &f.hash, f.size, &f.aich))
                                 .collect::<Vec<_>>()
                                 .join("\n"),
                         );

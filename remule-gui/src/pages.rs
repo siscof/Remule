@@ -1118,7 +1118,13 @@ impl App {
                     details = Some(crate::details::client(c));
                     ui.close_menu();
                 }
-                if ui.button("View files").clicked() {
+                // Greyed for a peer that hides its files, as aMule greys
+                // `MP_SHOWLIST`.
+                if ui
+                    .add_enabled(!c.hides_shared, egui::Button::new("View files"))
+                    .on_disabled_hover_text("This client does not share its file list")
+                    .clicked()
+                {
                     browse = Some(c.ecid);
                     ui.close_menu();
                 }

@@ -247,6 +247,24 @@ pub fn client(c: &Peer) -> Details {
             "Found by",
             updates::source_from_text(c.source_from).to_owned(),
         ),
+        // `ColumnUserSharedFiles`, the friend slot, and what it says it
+        // can do beyond eMule (`GetModCapabilitiesText`).
+        (
+            "Shares its file list",
+            if c.hides_shared { "no" } else { "yes" }.into(),
+        ),
+        (
+            "Friend slot",
+            if c.friend_slot { "yes" } else { "no" }.into(),
+        ),
+        ("Capabilities", {
+            let t = updates::mod_capabilities_text(c.mod_capabilities);
+            if t.is_empty() {
+                "-".into()
+            } else {
+                t
+            }
+        }),
     ];
     (format!("Client: {}", c.name), rows)
 }

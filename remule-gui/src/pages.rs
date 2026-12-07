@@ -950,6 +950,7 @@ impl App {
                     copy(ui, c.address());
                     ui.close_menu();
                 }
+                crate::bars::legend_menu(ui, &[crate::bars::Legend::SourceParts]);
             },
         );
         if let Some(ecid) = swap {
@@ -1273,6 +1274,7 @@ impl App {
                     details = Some(crate::details::client(c));
                     ui.close_menu();
                 }
+                crate::bars::legend_menu(ui, &[crate::bars::Legend::PeerParts]);
                 // Greyed for a peer that hides its files, as aMule greys
                 // `MP_SHOWLIST`.
                 if ui
@@ -2153,6 +2155,10 @@ impl App {
                     if let Some(u) = stats_site_item(ui, &stats_site, Some(f.hash)) {
                         stats_page = Some(u);
                     }
+                    crate::bars::legend_menu(
+                        ui,
+                        &[crate::bars::Legend::SharedAvailability, crate::bars::Legend::SharedHashing],
+                    );
                     // `MP_ADDCOLLECTION`: a shared collection's files
                     // downloaded, read where the daemon keeps it (so only
                     // with a daemon on this machine).

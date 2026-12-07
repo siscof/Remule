@@ -1371,7 +1371,7 @@ async fn remule_gui_s_shared_comments_against_a_running_daemon() {
 /// the sources per file, Kad off) and read back as set; the ports left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remule_gui_s_preferences_against_a_running_daemon() {
-    let (_d, ec_port, daemon) = searching_daemon("gui-prefs", Vec::new()).await;
+    let (d, ec_port, daemon) = searching_daemon("gui-prefs", Vec::new()).await;
     tokio::task::spawn_blocking(move || {
         let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
         let before = c.core_prefs().unwrap();
@@ -1422,6 +1422,24 @@ async fn remule_gui_s_preferences_against_a_running_daemon() {
         sec2.paranoid = !sec.paranoid;
         c.set_security_prefs(&sec2).unwrap();
         assert_eq!(c.security_prefs().unwrap(), sec2);
+        // The network settings: no binding, no proxy, at first; the proxy
+        // set (its password sent, never read back) and UPnP's port.
+        let net = c.network_prefs().unwrap();
+        assert!(net.bind_address.is_empty() && !net.proxy);
+        assert_eq!((net.proxy_port, net.upnp_tcp_port), (1080, 50000));
+        assert!(net.upnp_available);
+        let mut net2 = net.clone();
+        net2.proxy = true;
+        net2.proxy_type = 2;
+        net2.proxy_host = "proxy.example".into();
+        net2.proxy_port = 3128;
+        net2.proxy_auth = true;
+        net2.proxy_user = "me".into();
+        net2.proxy_password = Some("secret".into());
+        net2.upnp_tcp_port = 50001;
+        c.set_network_prefs(&net2).unwrap();
+        net2.proxy_password = None;
+        assert_eq!(c.network_prefs().unwrap(), net2);
         let _ = c.request(&Packet::new(EC_OP_SHUTDOWN));
     })
     .await
@@ -1431,6 +1449,9 @@ async fn remule_gui_s_preferences_against_a_running_daemon() {
         .expect("the daemon did not stop")
         .unwrap()
         .unwrap();
+    // The password reached the config, though never read back.
+    let conf = std::fs::read_to_string(d.0.join("amule.conf")).unwrap();
+    assert!(conf.contains("ProxyPassword=secret"), "{conf}");
 }
 
 /// remule-gui's categories against a running remuled: the default one

@@ -6,12 +6,15 @@
 //! (a low upload limit caps the download one, a port must be free...).
 
 use eframe::egui::{self, Ui};
-use remule_ec::model::{CorePrefs, FilePrefs, SecurityPrefs, ServerPrefs, SEE_SHARES};
+use remule_ec::model::{
+    CorePrefs, FilePrefs, NetworkPrefs, SecurityPrefs, ServerPrefs, PROXY_TYPES, SEE_SHARES,
+};
 
 /// The dialog's pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrefsPage {
     General,
+    Network,
     Files,
     Servers,
     Security,
@@ -21,6 +24,9 @@ pub enum PrefsPage {
 #[derive(Clone, Debug)]
 pub struct PrefsEdit {
     pub core: CorePrefs,
+    pub network: NetworkPrefs,
+    /// The proxy password typed, sent only when not empty.
+    pub proxy_password: String,
     pub files: FilePrefs,
     pub servers: ServerPrefs,
     pub security: SecurityPrefs,
@@ -108,6 +114,79 @@ pub fn server_fields(ui: &mut Ui, s: &mut ServerPrefs) {
         .show(ui, |ui| {
             number(ui, "…after", &mut s.dead_retries, 100, "failed tries");
         });
+}
+
+/// A port field.
+fn port(ui: &mut Ui, label: &str, v: &mut u16, hint: &str) {
+    let mut n = u32::from(*v);
+    number(ui, label, &mut n, 65535, hint);
+    *v = n as u16;
+}
+
+/// A text field in a grid row.
+fn text(ui: &mut Ui, label: &str, v: &mut String, hint: &str) {
+    ui.label(label);
+    ui.add(egui::TextEdit::singleline(v).desired_width(200.0));
+    ui.label(egui::RichText::new(hint).weak());
+    ui.end_row();
+}
+
+/// The Network page's fields: binding, UPnP, the proxy.
+pub fn network_fields(ui: &mut Ui, n: &mut NetworkPrefs, password: &mut String) {
+    egui::Grid::new("prefs_bind").num_columns(3).show(ui, |ui| {
+        text(ui, "Bind to address", &mut n.bind_address, "empty: all");
+        text(ui, "…or interface", &mut n.bind_interface, "empty: any");
+    });
+    ui.separator();
+    ui.add_enabled_ui(n.upnp_available, |ui| {
+        ui.checkbox(&mut n.upnp, "Forward the ports with UPnP");
+        egui::Grid::new("prefs_upnp").num_columns(3).show(ui, |ui| {
+            port(ui, "Gateway's TCP port", &mut n.upnp_tcp_port, "");
+        });
+    });
+    if !n.upnp_available {
+        ui.label(egui::RichText::new("The daemon was built without UPnP.").weak());
+    }
+    ui.separator();
+    ui.checkbox(&mut n.proxy, "Connect through a proxy");
+    ui.add_enabled_ui(n.proxy, |ui| {
+        egui::Grid::new("prefs_proxy")
+            .num_columns(3)
+            .show(ui, |ui| {
+                ui.label("Type");
+                let shown = PROXY_TYPES
+                    .get(n.proxy_type as usize)
+                    .copied()
+                    .unwrap_or("?");
+                egui::ComboBox::from_id_salt("proxy_type")
+                    .selected_text(shown)
+                    .show_ui(ui, |ui| {
+                        for (i, name) in PROXY_TYPES.iter().enumerate() {
+                            ui.selectable_value(&mut n.proxy_type, i as u32, *name);
+                        }
+                    });
+                ui.label("");
+                ui.end_row();
+                text(ui, "Host", &mut n.proxy_host, "");
+                port(ui, "Port", &mut n.proxy_port, "");
+            });
+        ui.checkbox(&mut n.proxy_auth, "The proxy asks for a user and password");
+        ui.add_enabled_ui(n.proxy_auth, |ui| {
+            egui::Grid::new("prefs_proxy_auth")
+                .num_columns(3)
+                .show(ui, |ui| {
+                    text(ui, "User", &mut n.proxy_user, "");
+                    ui.label("Password");
+                    ui.add(
+                        egui::TextEdit::singleline(password)
+                            .password(true)
+                            .desired_width(200.0),
+                    );
+                    ui.label(egui::RichText::new("empty: kept as it is").weak());
+                    ui.end_row();
+                });
+        });
+    });
 }
 
 /// The Security page's fields.
@@ -425,6 +504,7 @@ impl App {
                     ui.horizontal(|ui| {
                         for (page, label) in [
                             (PrefsPage::General, "General"),
+                            (PrefsPage::Network, "Network"),
                             (PrefsPage::Files, "Files"),
                             (PrefsPage::Servers, "Server list"),
                             (PrefsPage::Security, "Security"),
@@ -435,6 +515,9 @@ impl App {
                     ui.separator();
                     match p.page {
                         PrefsPage::General => fields(ui, &mut p.core),
+                        PrefsPage::Network => {
+                            network_fields(ui, &mut p.network, &mut p.proxy_password)
+                        }
                         PrefsPage::Files => file_fields(ui, &mut p.files),
                         PrefsPage::Servers => server_fields(ui, &mut p.servers),
                         PrefsPage::Security => security_fields(ui, &mut p.security),
@@ -454,9 +537,13 @@ impl App {
             self.prefs_open = false;
         }
         if apply {
-            if let Some(p) = self.prefs_edit.clone() {
+            if let Some(mut p) = self.prefs_edit.clone() {
+                if !p.proxy_password.is_empty() {
+                    p.network.proxy_password = Some(std::mem::take(&mut p.proxy_password));
+                }
                 self.worker.job(move |c| {
                     c.set_core_prefs(&p.core)?;
+                    c.set_network_prefs(&p.network)?;
                     c.set_file_and_server_prefs(&p.files, &p.servers)?;
                     c.set_security_prefs(&p.security)
                         .map(|()| "Preferences applied".to_owned())

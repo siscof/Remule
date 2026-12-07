@@ -303,8 +303,11 @@ impl Loop {
                     let core = c.core_prefs()?;
                     let (files, servers) = c.file_and_server_prefs()?;
                     let security = c.security_prefs()?;
+                    let network = c.network_prefs()?;
                     Ok(crate::prefs::PrefsEdit {
                         core,
+                        network,
+                        proxy_password: String::new(),
                         files,
                         servers,
                         security,

@@ -544,6 +544,80 @@ impl SecurityPrefs {
     }
 }
 
+/// The proxy kinds (`CProxyType`), as `EC_TAG_PROXY_TYPE` numbers them.
+pub const PROXY_TYPES: [&str; 4] = ["SOCKS5", "SOCKS4", "HTTP", "SOCKS4a"];
+
+/// The connection page's network settings (`PrefsUnifiedDlg`'s Connection
+/// and Proxy): which address to bind, UPnP, the proxy.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NetworkPrefs {
+    /// Listen on this address or interface only (empty: all).
+    pub bind_address: String,
+    pub bind_interface: String,
+    /// Forward the ports with UPnP; whether the daemon can.
+    pub upnp: bool,
+    pub upnp_tcp_port: u16,
+    pub upnp_available: bool,
+    pub proxy: bool,
+    /// [`PROXY_TYPES`]' index.
+    pub proxy_type: u32,
+    pub proxy_host: String,
+    pub proxy_port: u16,
+    pub proxy_auth: bool,
+    pub proxy_user: String,
+    /// Never read back: set only when given.
+    pub proxy_password: Option<String>,
+}
+
+impl NetworkPrefs {
+    fn from_packet(p: &Packet) -> NetworkPrefs {
+        let conn = page_of(p, EC_TAG_PREFS_CONNECTIONS);
+        let int = |t: u16| conn.map_or(0, |c| c.child_int(t));
+        let text = |t: u16| conn.map(|c| c.child_str(t)).unwrap_or_default();
+        NetworkPrefs {
+            bind_address: text(EC_TAG_CONN_BIND_ADDRESS),
+            bind_interface: text(EC_TAG_CONN_BIND_INTERFACE),
+            upnp: int(EC_TAG_CONN_UPNP_ENABLED) != 0,
+            upnp_tcp_port: int(EC_TAG_CONN_UPNP_TCP_PORT) as u16,
+            // An old daemon tells nothing: take it as able.
+            upnp_available: page_of(p, EC_TAG_PREFS_GENERAL)
+                .and_then(|g| g.child(EC_TAG_GENERAL_UPNP_AVAILABLE))
+                .is_none_or(|t| t.as_int() != 0),
+            proxy: int(EC_TAG_PROXY_ENABLE) != 0,
+            proxy_type: int(EC_TAG_PROXY_TYPE) as u32,
+            proxy_host: text(EC_TAG_PROXY_HOST),
+            proxy_port: int(EC_TAG_PROXY_PORT) as u16,
+            proxy_auth: int(EC_TAG_PROXY_AUTH) != 0,
+            proxy_user: text(EC_TAG_PROXY_USER),
+            proxy_password: None,
+        }
+    }
+
+    fn to_tag(&self) -> Tag {
+        let mut t = Tag::empty(EC_TAG_PREFS_CONNECTIONS)
+            .with(Tag::string(EC_TAG_CONN_BIND_ADDRESS, &self.bind_address))
+            .with(Tag::string(
+                EC_TAG_CONN_BIND_INTERFACE,
+                &self.bind_interface,
+            ))
+            .with(Tag::int(EC_TAG_CONN_UPNP_ENABLED, self.upnp.into()))
+            .with(Tag::int(
+                EC_TAG_CONN_UPNP_TCP_PORT,
+                self.upnp_tcp_port.into(),
+            ))
+            .with(Tag::int(EC_TAG_PROXY_ENABLE, self.proxy.into()))
+            .with(Tag::int(EC_TAG_PROXY_TYPE, self.proxy_type.into()))
+            .with(Tag::string(EC_TAG_PROXY_HOST, &self.proxy_host))
+            .with(Tag::int(EC_TAG_PROXY_PORT, self.proxy_port.into()))
+            .with(Tag::int(EC_TAG_PROXY_AUTH, self.proxy_auth.into()))
+            .with(Tag::string(EC_TAG_PROXY_USER, &self.proxy_user));
+        if let Some(pw) = &self.proxy_password {
+            t = t.with(Tag::string(EC_TAG_PROXY_PASSWORD, pw));
+        }
+        t
+    }
+}
+
 /// A download category (`Category_Struct`): 0 is the default, "all".
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Category {
@@ -1323,6 +1397,18 @@ impl Client {
 
     pub fn set_security_prefs(&mut self, s: &SecurityPrefs) -> Result<(), Error> {
         self.set_prefs_pages(vec![s.to_tag()])
+    }
+
+    /// The bind address, UPnP and the proxy.
+    pub fn network_prefs(&mut self) -> Result<NetworkPrefs, Error> {
+        Ok(NetworkPrefs::from_packet(
+            &self.prefs_pages(EC_PREFS_GENERAL | EC_PREFS_CONNECTIONS)?,
+        ))
+    }
+
+    /// The proxy's password only when given; the rest as they are.
+    pub fn set_network_prefs(&mut self, n: &NetworkPrefs) -> Result<(), Error> {
+        self.set_prefs_pages(vec![n.to_tag()])
     }
 
     /// The daemon's incoming folder (`EC_PREFS_DIRECTORIES`): a new

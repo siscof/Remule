@@ -2174,6 +2174,13 @@ pub struct SharedFile {
     /// Others' (the Kad notes found).
     pub others: Vec<FileComment>,
     pub kad_comment_searching: bool,
+    /// Parts re-hashed so far while it is being hashed again
+    /// (`GetHashingProgress`, the part + 1 last done; 0 while not).
+    pub hashed_parts: u64,
+    /// How many sources each part has, as the incremental update tells it
+    /// (`CKnownFile_Encoder`: what uploads saw, or a download's sources);
+    /// None while not told.
+    pub availability: Option<Vec<u8>>,
 }
 
 impl SharedFile {
@@ -2269,6 +2276,12 @@ impl SharedFile {
             rating: t.child_int(EC_TAG_KNOWNFILE_RATING).min(5) as u8,
             others: comments_of(t),
             kad_comment_searching: t.child_int(EC_TAG_PARTFILE_KAD_COMMENT_SEARCHING) != 0,
+            // A shared download tells it as a download does.
+            hashed_parts: t
+                .child(EC_TAG_KNOWNFILE_HASHED_PART_COUNT)
+                .or_else(|| t.child(EC_TAG_PARTFILE_HASHED_PART_COUNT))
+                .map_or(0, Tag::as_int),
+            availability: None,
         }
     }
 }

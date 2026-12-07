@@ -24,6 +24,8 @@ pub struct Updates {
     /// Each download's bars, sent as changes to what this connection
     /// decoded before (`PartFileEncoderData`), by ECID.
     bars: HashMap<u64, BarDecoder>,
+    /// Each known file's part availability, likewise (`CKnownFile_Encoder`).
+    shared_parts: HashMap<u64, (RleData, Vec<u8>)>,
 }
 
 /// `PartFileEncoderData`, the decoding side: one per download per
@@ -397,18 +399,44 @@ impl Updates {
                 self.bars.entry(t.as_int()).or_default().apply(t);
             }
         }
+        let known: std::collections::HashSet<u64> =
+            p.tags_named(EC_TAG_KNOWNFILE).map(Tag::as_int).collect();
+        self.shared_parts.retain(|id, _| known.contains(id));
+        for t in p.tags_named(EC_TAG_KNOWNFILE) {
+            if let Some(d) = t.child(EC_TAG_PARTFILE_PART_STATUS) {
+                let e = self
+                    .shared_parts
+                    .entry(t.as_int())
+                    .or_insert_with(|| (RleData::new(true), Vec::new()));
+                e.1 = e.0.decode(&d.data).to_vec();
+            }
+        }
         let parts = self.top(p, EC_TAG_PARTFILE);
         // Shared: the known files, and the downloads shared already (with
-        // a part complete), as amulegui's shared list takes them.
+        // a part complete), as amulegui's shared list takes them; each
+        // with its availability once told.
         let shared = self
             .top(p, EC_TAG_KNOWNFILE)
             .iter()
+            .map(|t| {
+                let mut f = SharedFile::from_tag(t);
+                f.availability = self.shared_parts.get(&t.as_int()).map(|e| e.1.clone());
+                f
+            })
             .chain(
                 parts
                     .iter()
-                    .filter(|t| t.child_int(EC_TAG_PARTFILE_SHARED) != 0),
+                    .filter(|t| t.child_int(EC_TAG_PARTFILE_SHARED) != 0)
+                    .map(|t| {
+                        let mut f = SharedFile::from_tag(t);
+                        f.availability = self
+                            .bars
+                            .get(&t.as_int())
+                            .filter(|d| !d.bars.part_frequency.is_empty())
+                            .map(|d| d.bars.part_frequency.clone());
+                        f
+                    }),
             )
-            .map(SharedFile::from_tag)
             .collect();
         UpdateView {
             downloads: parts
@@ -749,6 +777,36 @@ mod tests {
         let mut q = p.clone();
         q.upload_state = upload_state::ON_QUEUE;
         assert_eq!(q.upload_state_text(), "On Queue");
+    }
+
+    /// A known file's availability is a change to the last one decoded,
+    /// kept while nothing is sent, dropped once the file is gone.
+    #[test]
+    fn shared_availability_decoded_as_changes() {
+        let mut enc = RleData::new(true);
+        let mut send = |parts: &[u16]| {
+            let mut d = Tag::int(EC_TAG_KNOWNFILE, 6).with(Tag::string(EC_TAG_PARTFILE_NAME, "a"));
+            let (p, changed) = enc.encode_u16(parts);
+            if changed {
+                d.children.push(Tag::custom(EC_TAG_PARTFILE_PART_STATUS, p));
+            }
+            Packet::new(EC_OP_SHARED_FILES).with(d)
+        };
+        let mut u = Updates::default();
+        assert_eq!(
+            u.read(&send(&[0, 2])).shared[0].availability,
+            Some(vec![0, 2])
+        );
+        assert_eq!(
+            u.read(&send(&[1, 2])).shared[0].availability,
+            Some(vec![1, 2])
+        );
+        assert_eq!(
+            u.read(&send(&[1, 2])).shared[0].availability,
+            Some(vec![1, 2])
+        );
+        assert!(u.read(&Packet::new(EC_OP_SHARED_FILES)).shared.is_empty());
+        assert!(u.shared_parts.is_empty());
     }
 
     /// A download's bars are changes to the last ones decoded on this

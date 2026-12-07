@@ -1899,6 +1899,26 @@ impl App {
                     ui.label(&f.media_title);
                 },
             },
+            Col {
+                title: "Parts",
+                width: Column::initial(140.0),
+                cmp: |a, b| a.hashed_parts.cmp(&b.hashed_parts),
+                show: |ui, f| {
+                    if let Some((mode, spans)) = crate::bars::shared_spans(f) {
+                        let hint = match mode {
+                            crate::bars::SharedBar::Hashing(done, all) => {
+                                format!("Hashing again: {done} of {all} parts")
+                            }
+                            crate::bars::SharedBar::Availability => {
+                                "Each part's sources: red none, darker blue more".to_owned()
+                            }
+                        };
+                        ui.scope(|ui| crate::bars::cell(ui, f.size, &spans))
+                            .response
+                            .on_hover_text(hint);
+                    }
+                },
+            },
         ];
         let mut copy_links = None;
         let mut prio = None;

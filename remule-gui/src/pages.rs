@@ -3845,6 +3845,8 @@ impl App {
             },
         ];
         let mut dl = None;
+        let mut dl_in: Option<(Vec<model::Hash>, u32)> = None;
+        let categories = self.categories.clone();
         let mut copy_links = None;
         let mut related: Option<Vec<model::Hash>> = None;
         let mut comments = None;
@@ -3910,6 +3912,22 @@ impl App {
                     dl = Some(chosen.iter().map(|r| r.hash).collect::<Vec<_>>());
                     ui.close_menu();
                 }
+                // `MP_MENU_CATS`: into a category named here, Main first.
+                ui.add_enabled_ui(categories.len() > 1, |ui| {
+                    ui.menu_button("Download in category", |ui| {
+                        for c in &categories {
+                            let name = if c.index == 0 {
+                                "Main"
+                            } else {
+                                c.title.as_str()
+                            };
+                            if ui.button(name).clicked() {
+                                dl_in = Some((chosen.iter().map(|r| r.hash).collect(), c.index));
+                                ui.close_menu();
+                            }
+                        }
+                    })
+                });
                 if ui.button("Copy ed2k link").clicked() {
                     copy_links = Some(
                         chosen
@@ -3999,6 +4017,9 @@ impl App {
         if let Some(h) = dl {
             self.download(h);
         }
+        if let Some((h, cat)) = dl_in {
+            self.download_in(h, cat);
+        }
         if let Some(text) = copy_links {
             copy(ui, text);
             self.notify(true, "Link copied");
@@ -4016,13 +4037,17 @@ impl App {
     }
 
     fn download(&mut self, hashes: Vec<model::Hash>) {
+        self.download_in(hashes, self.search_category);
+    }
+
+    /// Download into category `cat`, while it still exists (else none).
+    fn download_in(&mut self, hashes: Vec<model::Hash>, cat: u32) {
         self.queued_here.extend(hashes.iter().copied());
         let n = hashes.len();
-        // The category chosen, while it still exists.
         let cat = self
             .categories
             .iter()
-            .find(|c| c.index == self.search_category)
+            .find(|c| c.index == cat)
             .map_or(0, |c| c.index);
         self.worker.job(move |c| {
             c.download_search_results(&hashes, cat as u8)

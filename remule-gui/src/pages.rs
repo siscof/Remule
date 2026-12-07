@@ -4925,11 +4925,15 @@ impl App {
             ui.strong("Friends");
             ui.separator();
             ui.label("Add:");
-            ui.add(
+            let addr = ui.add(
                 egui::TextEdit::singleline(&mut self.new_friend_addr)
                     .hint_text("ip:port")
                     .desired_width(150.0),
             );
+            // "Add a friend" from the list's menu: the address to type.
+            if std::mem::take(&mut self.add_friend_asked) {
+                addr.request_focus();
+            }
             ui.add(
                 egui::TextEdit::singleline(&mut self.new_friend_name)
                     .hint_text("name (optional)")
@@ -5002,6 +5006,7 @@ impl App {
         let mut remove = None;
         let mut slot = None;
         let mut browse = None;
+        let mut add_friend = false;
         let mut friend_details = None;
         let clients = &self.clients;
         let mut write = None;
@@ -5050,13 +5055,10 @@ impl App {
                     browse = Some(f.ecid);
                     ui.close_menu();
                 }
-                let label = if f.friend_slot {
-                    "Take back the friend slot"
-                } else {
-                    "Give the friend slot"
-                };
-                if ui.button(label).clicked() {
-                    slot = Some((f.ecid, !f.friend_slot));
+                // `MP_FRIENDSLOT`, checked while the friend holds it.
+                let mut held = f.friend_slot;
+                if ui.checkbox(&mut held, "Establish friend slot").clicked() {
+                    slot = Some((f.ecid, held));
                     ui.close_menu();
                 }
                 if ui.button("Copy address").clicked() {
@@ -5064,6 +5066,11 @@ impl App {
                     ui.close_menu();
                 }
                 ui.separator();
+                // `MP_ADDFRIEND`: another, by address.
+                if ui.button("Add a friend…").clicked() {
+                    add_friend = true;
+                    ui.close_menu();
+                }
                 if ui.button("Remove friend").clicked() {
                     remove = Some(f.ecid);
                     ui.close_menu();
@@ -5072,6 +5079,9 @@ impl App {
         );
         if friend_details.is_some() {
             self.details = friend_details;
+        }
+        if add_friend {
+            self.add_friend_asked = true;
         }
         if let Some(ecid) = browse {
             self.worker.job(move |c| {

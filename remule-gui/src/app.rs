@@ -630,6 +630,8 @@ pub struct App {
     /// The window title set last.
     pub title: String,
     pub new_friend_addr: String,
+    /// "Add a friend" chosen: the address field takes the keys.
+    pub add_friend_asked: bool,
     pub new_friend_name: String,
 
     pub search_results: Vec<SearchResult>,
@@ -772,6 +774,7 @@ impl App {
             chat_enabled: false,
             title: window_title(0, 0, None),
             new_friend_addr: String::new(),
+            add_friend_asked: false,
             new_friend_name: String::new(),
             search_results: Vec::new(),
             search_progress: SearchProgress::default(),

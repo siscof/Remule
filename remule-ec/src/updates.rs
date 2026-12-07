@@ -87,6 +87,10 @@ pub struct Peer {
     pub remote_rank: u64,
     /// The file it asks of us.
     pub upload_file: String,
+    /// As a source: the download it is one for (its ECID, 0 for none),
+    /// and the name it knows the file by.
+    pub request_file: u32,
+    pub remote_filename: String,
     pub country: String,
     pub is_friend: bool,
     pub connected: bool,
@@ -121,6 +125,27 @@ impl Peer {
             name.to_owned()
         } else {
             format!("{name} {}", self.version)
+        }
+    }
+
+    /// `DownloadStateToStr`, as a source's state shows.
+    pub fn download_state_text(&self) -> &'static str {
+        match self.download_state {
+            0 => "Downloading",
+            1 => "On Queue",
+            2 => "Asking",
+            3 => "Connecting",
+            4 => "Connecting via server",
+            5 => "Connecting via Kad",
+            6 => "Receiving hashset",
+            7 => "No needed parts",
+            8 => "Too many connections",
+            9 => "Too many Kad connections",
+            10 => "Cannot connect LowID to LowID",
+            11 => "Banned",
+            12 => "Connection Error",
+            14 => "Remote Queue Full",
+            _ => "Unknown",
         }
     }
 
@@ -222,7 +247,10 @@ fn peer_of(t: &Tag) -> Peer {
         upload_state: t
             .child(EC_TAG_CLIENT_UPLOAD_STATE)
             .map_or(upload_state::NONE, |s| s.as_int() as u8),
-        download_state: t.child_int(EC_TAG_CLIENT_DOWNLOAD_STATE) as u8,
+        // Missing: `DS_NONE`, not downloading (0).
+        download_state: t
+            .child(EC_TAG_CLIENT_DOWNLOAD_STATE)
+            .map_or(13, |s| s.as_int() as u8),
         up_speed: t.child_int(EC_TAG_CLIENT_UP_SPEED),
         down_speed: t.child_double(EC_TAG_CLIENT_DOWN_SPEED),
         session_up: t.child_int(EC_TAG_CLIENT_UPLOAD_SESSION),
@@ -232,6 +260,8 @@ fn peer_of(t: &Tag) -> Peer {
         score: t.child_int(EC_TAG_CLIENT_SCORE),
         remote_rank: t.child_int(EC_TAG_CLIENT_REMOTE_QUEUE_RANK),
         upload_file: t.child_str(EC_TAG_PARTFILE_NAME),
+        request_file: t.child_int(EC_TAG_CLIENT_REQUEST_FILE) as u32,
+        remote_filename: t.child_str(EC_TAG_CLIENT_REMOTE_FILENAME),
         country: t.child_str(EC_TAG_CLIENT_COUNTRY),
         is_friend: t.child_int(EC_TAG_CLIENT_IS_FRIEND) != 0,
         connected: t.child_int(EC_TAG_CLIENT_CONNECTED) != 0,

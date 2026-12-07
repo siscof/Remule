@@ -309,6 +309,146 @@ impl App {
         self.clients_panel(ui);
     }
 
+    /// The selected download's sources (aMule shows them under the file):
+    /// the clients whose request file it is.
+    fn sources_tab(&mut self, ui: &mut Ui, file: Option<&PartFile>) {
+        use remule_ec::updates::Peer;
+        let Some(f) = file else {
+            ui.label("Select a download to see its sources.");
+            return;
+        };
+        let shown: Vec<Peer> = self
+            .clients
+            .iter()
+            .filter(|c| c.request_file == f.ecid)
+            .cloned()
+            .collect();
+        if shown.is_empty() {
+            ui.label(format!("No sources of {} known yet.", f.name));
+            return;
+        }
+        let cols: Vec<Col<Peer>> = vec![
+            Col {
+                title: "User name",
+                width: Column::initial(150.0).clip(true),
+                cmp: |a, b| by_name(&a.name, &b.name),
+                show: |ui, c| {
+                    ui.label(&c.name).on_hover_text(c.address());
+                },
+            },
+            Col {
+                title: "Client software",
+                width: Column::initial(130.0).clip(true),
+                cmp: |a, b| (a.software, &a.version).cmp(&(b.software, &b.version)),
+                show: |ui, c| {
+                    ui.label(c.software_text());
+                },
+            },
+            Col {
+                title: "Their file name",
+                width: Column::remainder().at_least(120.0).clip(true),
+                cmp: |a, b| by_name(&a.remote_filename, &b.remote_filename),
+                show: |ui, c| {
+                    ui.label(&c.remote_filename);
+                },
+            },
+            Col {
+                title: "Status",
+                width: Column::initial(150.0),
+                cmp: |a, b| a.download_state.cmp(&b.download_state),
+                show: |ui, c| {
+                    let text = if c.download_state == 1 && c.remote_rank > 0 {
+                        format!("On Queue: {}", c.remote_rank)
+                    } else {
+                        c.download_state_text().to_owned()
+                    };
+                    ui.label(text);
+                },
+            },
+            Col {
+                title: "Speed",
+                width: Column::initial(80.0),
+                cmp: |a, b| a.down_speed.total_cmp(&b.down_speed),
+                show: |ui, c| right(ui, fmt::speed((c.down_speed * 1024.0) as u64)),
+            },
+            Col {
+                title: "Address",
+                width: Column::initial(140.0),
+                cmp: |a, b| (a.ip, a.port).cmp(&(b.ip, b.port)),
+                show: |ui, c| {
+                    ui.label(c.address());
+                },
+            },
+        ];
+        table::show(
+            ui,
+            "sources",
+            &mut self.clients_table,
+            &shown,
+            |c| u64::from(c.ecid),
+            &cols,
+            |ui, c, _sel| {
+                if ui.button("Copy address").clicked() {
+                    copy(ui, c.address());
+                    ui.close_menu();
+                }
+            },
+        );
+    }
+
+    /// The selected download's comments (`CommentDialogLst`): its sources'
+    /// and the Kad notes, and a Kad notes search.
+    fn comments_tab(&mut self, ui: &mut Ui, file: Option<&PartFile>) {
+        let Some(f) = file else {
+            ui.label("Select a download to see its comments.");
+            return;
+        };
+        ui.horizontal(|ui| {
+            let searching = f.kad_comment_searching;
+            let label = if searching {
+                "Searching Kad…"
+            } else {
+                "Search Kad for notes"
+            };
+            if ui
+                .add_enabled(!searching, egui::Button::new(label))
+                .clicked()
+            {
+                let hash = f.hash;
+                self.worker.job(move |c| {
+                    c.search_kad_notes(hash)
+                        .map(|()| "Looking for Kad notes…".to_owned())
+                });
+            }
+        });
+        if f.comments.is_empty() {
+            ui.label("No comments yet.");
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("comments")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("comments_grid")
+                    .striped(true)
+                    .num_columns(4)
+                    .show(ui, |ui| {
+                        ui.strong("User");
+                        ui.strong("Rating");
+                        ui.strong("Comment");
+                        ui.strong("Their file name");
+                        ui.end_row();
+                        for c in &f.comments {
+                            ui.label(&c.user);
+                            ui.label(c.rating_text());
+                            ui.label(&c.comment);
+                            ui.label(&c.file_name);
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
     /// The tabs under the downloads: the upload slots, the upload queue,
     /// and every client known (aMule's `UploadListCtrl`, `QueueListCtrl`,
     /// `ClientListCtrl`).
@@ -321,11 +461,24 @@ impl App {
             count(upload_state::ON_QUEUE),
             self.clients.len(),
         );
+        // The download the details are of: the first selected.
+        let file = selected(&self.downloads, &self.downloads_table.selected, pf_id)
+            .first()
+            .map(|f| (*f).clone());
+        let sources = file.as_ref().map_or(0, |f| {
+            self.clients
+                .iter()
+                .filter(|c| c.request_file == f.ecid)
+                .count()
+        });
+        let comments = file.as_ref().map_or(0, |f| f.comments.len());
         ui.horizontal(|ui| {
             for (tab, label) in [
                 (ClientsTab::Uploads, format!("Uploads ({up})")),
                 (ClientsTab::Queue, format!("Queue ({queue})")),
                 (ClientsTab::Clients, format!("Clients ({all})")),
+                (ClientsTab::Sources, format!("Sources ({sources})")),
+                (ClientsTab::Comments, format!("Comments ({comments})")),
             ] {
                 if ui
                     .selectable_label(self.clients_tab == tab, label)
@@ -335,13 +488,18 @@ impl App {
                 }
             }
         });
+        match self.clients_tab {
+            ClientsTab::Comments => return self.comments_tab(ui, file.as_ref()),
+            ClientsTab::Sources => return self.sources_tab(ui, file.as_ref()),
+            _ => {}
+        }
         let shown: Vec<Peer> = self
             .clients
             .iter()
             .filter(|c| match self.clients_tab {
                 ClientsTab::Uploads => c.upload_state == upload_state::UPLOADING,
                 ClientsTab::Queue => c.upload_state == upload_state::ON_QUEUE,
-                ClientsTab::Clients => true,
+                _ => true,
             })
             .cloned()
             .collect();

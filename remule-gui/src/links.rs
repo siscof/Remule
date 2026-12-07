@@ -51,6 +51,11 @@ impl Kind {
         crypt: false,
         aich: false,
     };
+    pub const HOSTNAME_CRYPT: Kind = Kind {
+        source: Some(Source::Hostname),
+        crypt: true,
+        aich: false,
+    };
 }
 
 /// Whether others can reach us, so that we can name ourselves a source
@@ -158,6 +163,13 @@ mod tests {
         assert_eq!(
             link(BASE, "", Kind::HOSTNAME, &me(), &high()),
             format!("{BASE}|sources,me.example.org:4662|/")
+        );
+        assert_eq!(
+            link(BASE, "", Kind::HOSTNAME_CRYPT, &me(), &high()),
+            format!(
+                "{BASE}|sources,me.example.org:4662:131:{}|/",
+                "AB".repeat(16)
+            )
         );
     }
 

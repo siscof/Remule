@@ -2508,6 +2508,18 @@ impl App {
                         copy_links = Some(source_links(crate::links::Kind::HOSTNAME, sel));
                         ui.close_menu();
                     }
+                    // `MP_GETHOSTNAMECRYPTSOURCEED2KLINK`
+                    if ui
+                        .add_enabled(
+                            named,
+                            egui::Button::new("Copy ed2k link (host name, with crypt options)"),
+                        )
+                        .on_disabled_hover_text("No host name is set in the daemon's preferences")
+                        .clicked()
+                    {
+                        copy_links = Some(source_links(crate::links::Kind::HOSTNAME_CRYPT, sel));
+                        ui.close_menu();
+                    }
                     if ui.button("Copy magnet link").clicked() {
                         copy_links = Some(
                             shared

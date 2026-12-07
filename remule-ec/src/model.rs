@@ -406,6 +406,16 @@ pub struct PartFile {
     /// Its parts bar, from the incremental update (`m_PartFileEncoderData`);
     /// None until the daemon sent one.
     pub bars: Option<PartBars>,
+    /// Bytes lost to corruption, gained by compression, and the parts
+    /// saved by intelligent corruption handling (`GetLostDueToCorruption`,
+    /// `GetGainDueToCompression`, `TotalPacketsSavedDueToICH`).
+    pub lost_to_corruption: u64,
+    pub gained_by_compression: u64,
+    pub saved_by_ich: u64,
+    /// Seconds spent downloading it (`GetDlActiveTime`).
+    pub download_active: u64,
+    /// Its `NNN.part.met` number (`GetPartMetNumber`).
+    pub part_met_id: u64,
     /// What its sources call it, with how many do, most first
     /// (`GetSourcenameItemMap`, from the incremental update).
     pub source_names: Vec<(String, u32)>,
@@ -1452,6 +1462,11 @@ impl PartFile {
             comments: comments_of(t),
             kad_comment_searching: t.child_int(EC_TAG_PARTFILE_KAD_COMMENT_SEARCHING) != 0,
             bars: None,
+            lost_to_corruption: t.child_int(EC_TAG_PARTFILE_LOST_CORRUPTION),
+            gained_by_compression: t.child_int(EC_TAG_PARTFILE_GAINED_COMPRESSION),
+            saved_by_ich: t.child_int(EC_TAG_PARTFILE_SAVED_ICH),
+            download_active: t.child_int(EC_TAG_PARTFILE_DOWNLOAD_ACTIVE),
+            part_met_id: t.child_int(EC_TAG_PARTFILE_PARTMETID),
             source_names: Vec::new(),
             hashed_parts: t.child_int(EC_TAG_PARTFILE_HASHED_PART_COUNT),
         }

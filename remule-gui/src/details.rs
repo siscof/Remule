@@ -53,10 +53,20 @@ pub fn download(f: &PartFile, now: u64) -> Details {
         ("Parts available", f.available_parts.to_string()),
         ("Last seen complete", ago(f.last_seen_complete, now)),
         ("Last received", ago(f.last_received, now)),
+        // FileDetailDialog's statistics.
+        ("Download active time", fmt::duration(f.download_active)),
+        ("Lost to corruption", fmt::bytes(f.lost_to_corruption)),
+        ("Gained by compression", fmt::bytes(f.gained_by_compression)),
+        ("Packets saved by ICH", f.saved_by_ich.to_string()),
         ("Hash", model::hash_hex(&f.hash)),
         ("Folder", f.path.clone()),
-        ("ed2k link", f.ed2k_link.clone()),
     ];
+    let mut rows = rows;
+    // Its .part.met, once the daemon told it (not in updates).
+    if f.part_met_id > 0 {
+        rows.push(("Part file", format!("{:03}.part.met", f.part_met_id)));
+    }
+    rows.push(("ed2k link", f.ed2k_link.clone()));
     (format!("Download: {}", f.name), rows)
 }
 
@@ -208,6 +218,9 @@ mod tests {
             sources: 5,
             sources_xfer: 2,
             last_seen_complete: 940,
+            lost_to_corruption: 9_728_000,
+            saved_by_ich: 3,
+            part_met_id: 7,
             ..Default::default()
         };
         let (title, rows) = download(&f, 1000);
@@ -217,6 +230,9 @@ mod tests {
         assert!(get("Sources").starts_with("5 (2 transferring"));
         assert_eq!(get("Last seen complete"), "1m 0s ago");
         assert_eq!(get("Last received"), "never");
+        assert_eq!(get("Lost to corruption"), fmt::bytes(9_728_000));
+        assert_eq!(get("Packets saved by ICH"), "3");
+        assert_eq!(get("Part file"), "007.part.met");
     }
 
     /// A shared file's ratio: all it sent over its size.

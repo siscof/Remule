@@ -1182,7 +1182,8 @@ impl App {
     }
 
     /// Files dropped on the window: the ed2k and magnet links in them
-    /// added (a text emulecollection, a list saved from a page...).
+    /// added (an emulecollection, binary or text; a list saved from a
+    /// page...).
     fn dropped_links(&mut self, ctx: &egui::Context) {
         let files = ctx.input(|i| i.raw.dropped_files.clone());
         if files.is_empty() {
@@ -1190,10 +1191,10 @@ impl App {
         }
         let mut links = Vec::new();
         for f in &files {
-            let text = match (&f.bytes, &f.path) {
-                (Some(b), _) => String::from_utf8_lossy(b).into_owned(),
+            let bytes = match (&f.bytes, &f.path) {
+                (Some(b), _) => b.to_vec(),
                 (None, Some(p)) => match std::fs::read(p) {
-                    Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+                    Ok(b) => b,
                     Err(e) => {
                         self.notify(false, format!("{}: {e}", p.display()));
                         continue;
@@ -1201,7 +1202,20 @@ impl App {
                 },
                 (None, None) => continue,
             };
-            links.extend(links_in(&text));
+            // A binary emulecollection read as one, never searched as text.
+            if crate::collection::is_binary(&bytes) {
+                match crate::collection::links(&bytes) {
+                    Some(l) => links.extend(l),
+                    None => self.notify(
+                        false,
+                        format!("{}: not a collection remule can read", f.name),
+                    ),
+                }
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            // A text collection saved with a byte-order mark.
+            links.extend(links_in(text.trim_start_matches('\u{feff}')));
         }
         if links.is_empty() {
             self.notify(false, "No ed2k or magnet links in what was dropped");

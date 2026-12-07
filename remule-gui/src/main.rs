@@ -21,6 +21,7 @@ mod app;
 mod bars;
 mod bmp;
 mod chat;
+mod collection;
 mod details;
 mod fmt;
 mod pages;

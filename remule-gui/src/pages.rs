@@ -3697,6 +3697,7 @@ impl App {
         let mut dl = None;
         let mut copy_links = None;
         let mut related: Option<Vec<model::Hash>> = None;
+        let mut comments = None;
         let mut stats_page: Option<String> = None;
         let stats_site = (
             self.settings.stats_site_name.clone(),
@@ -3779,6 +3780,18 @@ impl App {
                     );
                     ui.close_menu();
                 }
+                // `MP_GETCOMMENTS`: what others say of it.
+                if ui
+                    .add_enabled(
+                        !r.comments.is_empty(),
+                        egui::Button::new("Show all comments"),
+                    )
+                    .on_disabled_hover_text("Nobody has commented on it")
+                    .clicked()
+                {
+                    comments = Some(crate::details::result_comments(r));
+                    ui.close_menu();
+                }
                 ui.separator();
                 // `OnRelatedSearch`: the files like these, asked of the
                 // server we are on, when it answers such searches.
@@ -3799,6 +3812,9 @@ impl App {
             },
             |r| r.parent.map(u64::from),
         );
+        if comments.is_some() {
+            self.details = comments;
+        }
         if let Some((ids, open)) = expand {
             for id in ids {
                 if open {

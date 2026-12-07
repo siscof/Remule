@@ -2591,6 +2591,9 @@ pub struct SearchResult {
     pub client_port: u16,
     /// How many children (other names of the same file) it has.
     pub child_count: u32,
+    /// What others say of it: the sources' comments and the Kad notes
+    /// found (`EC_TAG_PARTFILE_COMMENTS`, `GetRatingAndComments`).
+    pub comments: Vec<FileComment>,
     /// Its media metadata, as the server or Kad told it (`FT_MEDIA_*`).
     pub media_length: u64,
     pub media_bitrate: u64,
@@ -2646,6 +2649,7 @@ impl SearchResult {
             client_id: t.child_int(EC_TAG_SEARCHFILE_CLIENT_ID) as u32,
             client_port: t.child_int(EC_TAG_SEARCHFILE_CLIENT_PORT) as u16,
             child_count: 0,
+            comments: comments_of(t),
             media_length: t.child_int(EC_TAG_KNOWNFILE_MEDIA_LENGTH),
             media_bitrate: t.child_int(EC_TAG_KNOWNFILE_MEDIA_BITRATE),
             media_codec: t.child_str(EC_TAG_KNOWNFILE_MEDIA_CODEC),

@@ -341,6 +341,24 @@ pub fn server(s: &Server) -> Details {
     (format!("Server: {}", s.name), rows)
 }
 
+/// A search result's comments (`CSearchListCtrl`'s Show all comments,
+/// `CCommentDialogLst`): who wrote each, the rating, the name they have
+/// it under and what they said.
+pub fn result_comments(r: &model::SearchResult) -> Details {
+    let rows = r
+        .comments
+        .iter()
+        .map(|c| {
+            let mut v = format!("{}: {} — {}", c.user, c.rating_text(), c.comment);
+            if !c.file_name.is_empty() && c.file_name != r.name {
+                v += &format!(" (as {})", c.file_name);
+            }
+            ("Comment", v)
+        })
+        .collect();
+    (format!("Comments: {}", r.name), rows)
+}
+
 /// A friend (`FriendListCtrl`'s Show Details): who it is and where, its
 /// slot, and, while the daemon sees it as a client, that client's
 /// details after.
@@ -409,6 +427,27 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A result's comments, a row each, its other name told.
+    #[test]
+    fn a_results_comments() {
+        let r = model::SearchResult {
+            name: "a.iso".into(),
+            comments: vec![model::FileComment {
+                user: "bob".into(),
+                file_name: "b.iso".into(),
+                rating: 5,
+                comment: "fine".into(),
+            }],
+            ..Default::default()
+        };
+        let (title, rows) = result_comments(&r);
+        assert_eq!(title, "Comments: a.iso");
+        assert!(
+            rows[0].1.starts_with("bob: ") && rows[0].1.ends_with("fine (as b.iso)"),
+            "{rows:?}"
+        );
+    }
 
     /// A friend's details, with its client's when there is one.
     #[test]

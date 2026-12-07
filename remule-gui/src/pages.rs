@@ -2101,6 +2101,7 @@ impl App {
         let mut details = None;
         let mut open_local: Option<std::path::PathBuf> = None;
         let mut export: Option<Vec<String>> = None;
+        let mut add_collection: Option<std::path::PathBuf> = None;
         let nick = self.nick.clone();
         let mut stats_page: Option<String> = None;
         let stats_site = (
@@ -2151,6 +2152,21 @@ impl App {
                     }
                     if let Some(u) = stats_site_item(ui, &stats_site, Some(f.hash)) {
                         stats_page = Some(u);
+                    }
+                    // `MP_ADDCOLLECTION`: a shared collection's files
+                    // downloaded, read where the daemon keeps it (so only
+                    // with a daemon on this machine).
+                    if crate::collection::is_collection_name(&f.name) {
+                        let at = std::path::Path::new(&f.path).join(&f.name);
+                        let readable = here && !f.path.is_empty() && at.exists();
+                        if ui
+                            .add_enabled(readable, egui::Button::new("Add files in collection to transfer list"))
+                            .on_disabled_hover_text("Only with a daemon on this machine")
+                            .clicked()
+                        {
+                            add_collection = Some(at);
+                            ui.close_menu();
+                        }
                     }
                     if ui.button("Export selected files to an emulecollection…").clicked() {
                         let links: Vec<String> = shared
@@ -2309,6 +2325,23 @@ impl App {
             self.export = Some((dir.join(name).display().to_string(), links, false));
         }
         self.export_dialog(ui.ctx());
+        if let Some(at) = add_collection {
+            let links = std::fs::read(&at)
+                .map_err(|e| format!("{}: {e}", at.display()))
+                .and_then(|b| {
+                    crate::collection::links_of(&b)
+                        .filter(|l| !l.is_empty())
+                        .ok_or_else(|| format!("{}: no files remule can read in it", at.display()))
+                });
+            match links {
+                Ok(links) => {
+                    let n = links.len();
+                    self.worker
+                        .job(move |c| c.add_links(&links).map(|()| format!("Added {n} link(s)")));
+                }
+                Err(e) => self.notify(false, e),
+            }
+        }
         if let Some((hash, name)) = rename {
             self.rename_edit = Some((hash, name.clone(), name));
         }

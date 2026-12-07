@@ -115,6 +115,22 @@ pub fn links(data: &[u8]) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// The links of a collection in either form (`OpenBuffer`): a binary one
+/// as [`links`] reads it, never searched as text; a text one's links, a
+/// byte-order mark skipped. None for a binary one that does not parse.
+pub fn links_of(data: &[u8]) -> Option<Vec<String>> {
+    if is_binary(data) {
+        return links(data);
+    }
+    let text = String::from_utf8_lossy(data);
+    Some(crate::app::links_in(text.trim_start_matches('\u{feff}')))
+}
+
+/// Whether a file is named as a collection (`.emulecollection`).
+pub fn is_collection_name(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".emulecollection")
+}
+
 /// `OnExportCollection`'s file: a text collection, the links a line
 /// each, UTF-8 without a byte-order mark (eMule would read the mark into
 /// the first link).

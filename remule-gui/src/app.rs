@@ -1278,19 +1278,13 @@ impl App {
                 (None, None) => continue,
             };
             // A binary emulecollection read as one, never searched as text.
-            if crate::collection::is_binary(&bytes) {
-                match crate::collection::links(&bytes) {
-                    Some(l) => links.extend(l),
-                    None => self.notify(
-                        false,
-                        format!("{}: not a collection remule can read", f.name),
-                    ),
-                }
-                continue;
+            match crate::collection::links_of(&bytes) {
+                Some(l) => links.extend(l),
+                None => self.notify(
+                    false,
+                    format!("{}: not a collection remule can read", f.name),
+                ),
             }
-            let text = String::from_utf8_lossy(&bytes);
-            // A text collection saved with a byte-order mark.
-            links.extend(links_in(text.trim_start_matches('\u{feff}')));
         }
         if links.is_empty() {
             self.notify(false, "No ed2k or magnet links in what was dropped");

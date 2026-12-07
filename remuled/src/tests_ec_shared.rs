@@ -70,6 +70,7 @@ fn base() -> SharedBase {
         },
         others: Vec::new(),
         kad_comment_searching: false,
+        part_frequency: Vec::new(),
     }
 }
 

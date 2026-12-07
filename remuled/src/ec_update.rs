@@ -96,6 +96,19 @@ impl FileEncoder {
         }
     }
 
+    /// `CKnownFile_Encoder::Encode`: a shared file's part availability,
+    /// once it has parts, only when it changed.
+    pub fn encode_shared(&mut self, s: &SharedBase, parent: &mut Tag) {
+        if !s.part_frequency.is_empty() {
+            let (enc, changed) = self.parts.encode_u16(&s.part_frequency);
+            if changed {
+                parent
+                    .children
+                    .push(Tag::custom(EC_TAG_PARTFILE_PART_STATUS, enc));
+            }
+        }
+    }
+
     /// The source names (`EC_TAG_PARTFILE_SOURCE_NAMES`): a name gone is
     /// told by its ID with a count of 0, a changed count by its ID and the
     /// count, a new name by a new ID with the name and its count. `None`
@@ -244,13 +257,20 @@ impl UpdateState {
                         .encode_download(d, &mut t);
                     t
                 }
-                // A shared file's availability comes from the peers that
-                // ask for it, which is not kept yet: no bar.
-                Obj::Shared(s) => map.filter(crate::ec_shared::shared_tag(
-                    EC_TAG_KNOWNFILE,
-                    s,
-                    EC_DETAIL_INC_UPDATE,
-                )),
+                // A shared file's availability, from the peers that ask
+                // for it.
+                Obj::Shared(s) => {
+                    let mut t = map.filter(crate::ec_shared::shared_tag(
+                        EC_TAG_KNOWNFILE,
+                        s,
+                        EC_DETAIL_INC_UPDATE,
+                    ));
+                    self.encoders
+                        .get_mut(id)
+                        .expect("made above")
+                        .encode_shared(s, &mut t);
+                    t
+                }
             };
             if partial && t.children.is_empty() {
                 continue;

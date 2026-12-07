@@ -580,6 +580,26 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     println!("ok: a new file shared after a reload, its priority set");
     update_like_shared(&mut c, &mut u)?;
     println!("ok: the shared files read from the incremental update as listed");
+    // Each with its availability, a count per part, as its parts bar
+    // shows it (`CKnownFile_Encoder`), on a connection of its own so the
+    // first update carries it whole.
+    let mut fresh = Client::connect(&opts).map_err(e)?;
+    let mut fu = Updates::default();
+    let v = fresh.update(&mut fu).map_err(e)?;
+    let f = v
+        .shared
+        .iter()
+        .find(|f| f.name == name)
+        .ok_or("the new file not in a fresh update")?;
+    let parts = f
+        .availability
+        .as_ref()
+        .ok_or("no availability for the shared file")?;
+    check(!parts.is_empty(), "an empty availability")?;
+    println!(
+        "ok: the shared file's availability over {} part(s)",
+        parts.len()
+    );
 
     // Verified (answered at once; its result told with the file once the
     // check is done), then renamed on disk.

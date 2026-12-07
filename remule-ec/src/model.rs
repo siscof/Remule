@@ -341,7 +341,9 @@ pub fn part_status_text(status: u64, stopped: bool, sources_xfer: u64) -> &'stat
     }
 }
 
+pub const PS_READY: u64 = 0;
 pub const PS_PAUSED: u64 = 7;
+pub const PS_COMPLETING: u64 = 8;
 pub const PS_COMPLETE: u64 = 9;
 
 /// Download priority (`PR_*`); the daemon adds 10 when it is automatic.
@@ -401,6 +403,23 @@ pub struct PartFile {
     pub comments: Vec<FileComment>,
     /// A Kad notes search for it is running.
     pub kad_comment_searching: bool,
+    /// Its parts bar, from the incremental update (`m_PartFileEncoderData`);
+    /// None until the daemon sent one.
+    pub bars: Option<PartBars>,
+    /// The parts hashed so far while it is being checked
+    /// (`EC_TAG_PARTFILE_HASHED_PART_COUNT`, `GetHashingProgress`).
+    pub hashed_parts: u64,
+}
+
+/// What a download's bar is drawn from, as amulegui keeps it in its
+/// `CPartFile`: how many sources have each part (`m_SrcpartFrequency`), the
+/// ranges still missing (`m_gaplist`) and the blocks being asked for
+/// (`m_requestedblocks_list`), each range's ends inclusive.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PartBars {
+    pub part_frequency: Vec<u8>,
+    pub gaps: Vec<(u64, u64)>,
+    pub requested: Vec<(u64, u64)>,
 }
 
 /// The core settings the preferences dialog edits: the general page's
@@ -1429,6 +1448,8 @@ impl PartFile {
             ed2k_link: t.child_str(EC_TAG_PARTFILE_ED2K_LINK),
             comments: comments_of(t),
             kad_comment_searching: t.child_int(EC_TAG_PARTFILE_KAD_COMMENT_SEARCHING) != 0,
+            bars: None,
+            hashed_parts: t.child_int(EC_TAG_PARTFILE_HASHED_PART_COUNT),
         }
     }
 

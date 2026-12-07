@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::client::Client;
 use crate::codes::*;
-use crate::model::{Hash, PartFile, SharedFile};
+use crate::model::{Hash, PartBars, PartFile, SharedFile};
+use crate::rle::RleData;
 use crate::tag::{Packet, Tag};
 use crate::Error;
 
@@ -20,6 +21,51 @@ use crate::Error;
 #[derive(Debug, Default)]
 pub struct Updates {
     objects: HashMap<(u16, u64), BTreeMap<u16, Tag>>,
+    /// Each download's bars, sent as changes to what this connection
+    /// decoded before (`PartFileEncoderData`), by ECID.
+    bars: HashMap<u64, BarDecoder>,
+}
+
+/// `PartFileEncoderData`, the decoding side: one per download per
+/// connection.
+#[derive(Debug)]
+struct BarDecoder {
+    parts: RleData,
+    gaps: RleData,
+    reqs: RleData,
+    bars: PartBars,
+}
+
+impl Default for BarDecoder {
+    fn default() -> Self {
+        BarDecoder {
+            parts: RleData::new(true),
+            gaps: RleData::new(true),
+            reqs: RleData::new(true),
+            bars: PartBars::default(),
+        }
+    }
+}
+
+/// Pairs of offsets, as the gaps and requested blocks are sent.
+fn ranges(v: Vec<u64>) -> Vec<(u64, u64)> {
+    v.as_chunks::<2>().0.iter().map(|&[s, e]| (s, e)).collect()
+}
+
+impl BarDecoder {
+    /// `CPartFile` update in `CDownQueueRem::ProcessItemUpdate`: each bar
+    /// sent is applied to what was decoded before.
+    fn apply(&mut self, t: &Tag) {
+        if let Some(g) = t.child(EC_TAG_PARTFILE_GAP_STATUS) {
+            self.bars.gaps = ranges(self.gaps.decode_u64(&g.data));
+        }
+        if let Some(p) = t.child(EC_TAG_PARTFILE_PART_STATUS) {
+            self.bars.part_frequency = self.parts.decode(&p.data).to_vec();
+        }
+        if let Some(r) = t.child(EC_TAG_PARTFILE_REQ_STATUS) {
+            self.bars.requested = ranges(self.reqs.decode_u64(&r.data));
+        }
+    }
 }
 
 /// A friend, as the friend list shows it (`CEC_Friend_Tag`).
@@ -226,6 +272,20 @@ impl Updates {
 
     /// Read an update reply.
     pub fn read(&mut self, p: &Packet) -> UpdateView {
+        // The bars first: each is a change to the last one decoded.
+        let bar_tags = [
+            EC_TAG_PARTFILE_GAP_STATUS,
+            EC_TAG_PARTFILE_PART_STATUS,
+            EC_TAG_PARTFILE_REQ_STATUS,
+        ];
+        let sent: std::collections::HashSet<u64> =
+            p.tags_named(EC_TAG_PARTFILE).map(Tag::as_int).collect();
+        self.bars.retain(|id, _| sent.contains(id));
+        for t in p.tags_named(EC_TAG_PARTFILE) {
+            if bar_tags.iter().any(|&n| t.child(n).is_some()) {
+                self.bars.entry(t.as_int()).or_default().apply(t);
+            }
+        }
         let parts = self.top(p, EC_TAG_PARTFILE);
         // Shared: the known files, and the downloads shared already (with
         // a part complete), as amulegui's shared list takes them.
@@ -240,7 +300,14 @@ impl Updates {
             .map(SharedFile::from_tag)
             .collect();
         UpdateView {
-            downloads: parts.iter().map(PartFile::from_tag).collect(),
+            downloads: parts
+                .iter()
+                .map(|t| {
+                    let mut f = PartFile::from_tag(t);
+                    f.bars = self.bars.get(&t.as_int()).map(|d| d.bars.clone());
+                    f
+                })
+                .collect(),
             shared,
             friends: self
                 .container(p, EC_TAG_FRIEND)
@@ -542,5 +609,46 @@ mod tests {
         let mut q = p.clone();
         q.upload_state = upload_state::ON_QUEUE;
         assert_eq!(q.upload_state_text(), "On Queue");
+    }
+
+    /// A download's bars are changes to the last ones decoded on this
+    /// connection, as `CPartFile_Encoder` sends them: decoded once each,
+    /// kept while nothing changes, started over once the file is gone.
+    #[test]
+    fn bars_decoded_as_changes() {
+        let mut enc = (RleData::new(true), RleData::new(true), RleData::new(true));
+        let mut send = |gaps: &[u64], parts: &[u16], reqs: &[u64]| {
+            let mut d = Tag::int(EC_TAG_PARTFILE, 4);
+            let (g, gc) = enc.0.encode_u64(gaps);
+            let (p, pc) = enc.1.encode_u16(parts);
+            let (r, rc) = enc.2.encode_u64(reqs);
+            for (name, data, changed) in [
+                (EC_TAG_PARTFILE_GAP_STATUS, g, gc),
+                (EC_TAG_PARTFILE_PART_STATUS, p, pc),
+                (EC_TAG_PARTFILE_REQ_STATUS, r, rc),
+            ] {
+                if changed {
+                    d.children.push(Tag::custom(name, data));
+                }
+            }
+            Packet::new(EC_OP_SHARED_FILES).with(d)
+        };
+        let mut u = Updates::default();
+        let v = u.read(&send(&[0, 99, 200, 299], &[1, 0, 3], &[0, 9]));
+        let b = v.downloads[0].bars.clone().unwrap();
+        assert_eq!(b.gaps, [(0, 99), (200, 299)]);
+        assert_eq!(b.part_frequency, [1, 0, 3]);
+        assert_eq!(b.requested, [(0, 9)]);
+        // Only the gaps changed (a diff against the last ones).
+        let v = u.read(&send(&[50, 99, 200, 299], &[1, 0, 3], &[0, 9]));
+        let b = v.downloads[0].bars.clone().unwrap();
+        assert_eq!(b.gaps, [(50, 99), (200, 299)]);
+        assert_eq!((b.part_frequency.len(), b.requested.len()), (3, 1));
+        // Nothing sent: the same bars.
+        let v = u.read(&Packet::new(EC_OP_SHARED_FILES).with(Tag::int(EC_TAG_PARTFILE, 4)));
+        assert_eq!(v.downloads[0].bars, Some(b));
+        // Gone: the decoder is dropped.
+        u.read(&Packet::new(EC_OP_SHARED_FILES));
+        assert!(u.bars.is_empty());
     }
 }

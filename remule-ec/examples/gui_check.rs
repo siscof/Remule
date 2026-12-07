@@ -360,6 +360,20 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     let mut u = Updates::default();
     update_like_queue(&mut c, &mut u)?;
     println!("ok: the downloads read from the incremental update as listed");
+    // Its bar: nothing downloaded, so one gap over the whole file.
+    let bars = c
+        .update(&mut u)
+        .map_err(e)?
+        .downloads
+        .into_iter()
+        .find(|d| d.ecid == f.ecid)
+        .and_then(|d| d.bars)
+        .ok_or("no bars for the link's download")?;
+    check(
+        bars.gaps == [(0, 4_999_999)],
+        format!("its gaps: {:?}", bars.gaps),
+    )?;
+    println!("ok: its parts bar: one gap over the whole file");
 
     // Renamed, then its A4AF sources: the auto swap flipped on and off,
     // and swapped both ways.

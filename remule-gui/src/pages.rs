@@ -146,18 +146,7 @@ fn download_cols() -> Vec<Col<PartFile>> {
             title: "Progress",
             width: Column::initial(150.0),
             cmp: |a, b| a.progress().total_cmp(&b.progress()),
-            show: |ui, f| {
-                let color = if f.stopped || f.status == model::PS_PAUSED {
-                    Color32::GRAY
-                } else {
-                    Color32::from_rgb(70, 140, 220)
-                };
-                ui.add(
-                    egui::ProgressBar::new(f.progress())
-                        .fill(color)
-                        .text(format!("{:.1}%", f.progress() * 100.0)),
-                );
-            },
+            show: crate::bars::download_cell,
         },
         Col {
             title: "Sources",

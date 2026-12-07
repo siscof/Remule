@@ -451,6 +451,8 @@ pub struct App {
     pub kad_distribution: Option<Option<remule_ec::model::KadDistribution>>,
     /// The Kad buddy diagnostics window, while open.
     pub kad_buddy: Option<Option<Vec<remule_ec::model::BuddyCounter>>>,
+    /// Asking whether to shut the daemon down.
+    pub confirm_shutdown: bool,
     /// The About window is open.
     pub about: bool,
     /// Shared files to delete from disk, once confirmed.
@@ -601,6 +603,7 @@ impl App {
             kad_lookups: None,
             kad_distribution: None,
             kad_buddy: None,
+            confirm_shutdown: false,
             about: false,
             confirm_delete: None,
             confirm: None,
@@ -1032,6 +1035,13 @@ impl App {
                         "Daemon {}:{}, aMule {}\nEncrypted with {} (X25519 key exchange, SRP login)",
                         self.settings.host, self.settings.port, info.version, info.cipher
                     );
+                    if ui
+                        .small_button("⏻")
+                        .on_hover_text("Shut the daemon down…")
+                        .clicked()
+                    {
+                        self.confirm_shutdown = true;
+                    }
                     if ui.small_button("⏏ Daemon").on_hover_text(format!("{detail}\n\nClick to disconnect from the daemon")).clicked() {
                         self.worker.disconnect();
                         self.forget_session();
@@ -1295,6 +1305,55 @@ impl App {
         });
     }
 
+    /// Shutting the daemon down, once confirmed: it exits, and the GUI
+    /// does not log in again (as after its own disconnect).
+    fn shutdown_dialog(&mut self, ctx: &egui::Context) {
+        if !self.confirm_shutdown {
+            return;
+        }
+        let mut close = false;
+        let mut shut = false;
+        egui::Window::new("Shut the daemon down?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Shut down the daemon at {}:{}? Its downloads and uploads stop until it is started again, which this GUI cannot do.",
+                    self.settings.host, self.settings.port
+                ));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(RichText::new("Shut down").color(Color32::from_rgb(220, 80, 80)))
+                        .clicked()
+                    {
+                        shut = true;
+                        close = true;
+                    }
+                    if ui.button("Keep it running").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if shut {
+            self.worker.job(|c| {
+                c.shutdown()
+                    .map(|()| "The daemon is shutting down".to_owned())
+            });
+            // After the request, in order: the session is let go.
+            self.worker.disconnect();
+            self.forget_session();
+            self.conn = Conn::Disconnected {
+                error: Some("The daemon was shut down".into()),
+            };
+            self.stats = None;
+        }
+        if close {
+            self.confirm_shutdown = false;
+        }
+    }
+
     fn connect_dialog(&mut self, ctx: &egui::Context) {
         let connecting = matches!(self.conn, Conn::Connecting);
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -1484,6 +1543,7 @@ impl eframe::App for App {
             Page::Messages => self.messages_page(ui),
         });
         self.cancel_dialog(ctx);
+        self.shutdown_dialog(ctx);
         self.kad_lookups_window(ctx);
         self.kad_distribution_window(ctx);
         self.kad_buddy_window(ctx);

@@ -25,7 +25,7 @@ use remule_ec::model::{
     priority_text, PartFile, PartFileCmd, SearchKind, SearchParams, SharedFile,
 };
 use remule_ec::updates::Updates;
-use remule_ec::{srp, Client, ConnectOptions, Packet};
+use remule_ec::{srp, Client, ConnectOptions};
 
 /// What `fake_ed2k_server.py` finds for every search.
 /// The one server `server.met` lists, `fake_ed2k_server.py`.
@@ -635,11 +635,8 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     );
 
     if shutdown {
-        let reply = c.request(&Packet::new(EC_OP_SHUTDOWN)).map_err(e)?;
-        check(
-            reply.opcode == EC_OP_NOOP,
-            format!("shutdown: {:#x}", reply.opcode),
-        )?;
+        // As the GUI's ⏻ asks it.
+        c.shutdown().map_err(e)?;
         println!("ok: shutdown acknowledged");
     }
     Ok(())

@@ -2598,6 +2598,12 @@ impl Client {
         Ok(Stats::from_packet(&reply))
     }
 
+    /// `EC_OP_SHUTDOWN`: the daemon exits (amulecmd's `shutdown`); the
+    /// connection goes with it. Refused once it is already shutting down.
+    pub fn shutdown(&mut self) -> Result<(), Error> {
+        check(self.request(&Packet::new(EC_OP_SHUTDOWN))?).map(drop)
+    }
+
     /// `MakeKadBuddyTag`'s counters (`EC_TAG_KAD_BUDDY` in a statistics
     /// request, at `EC_DETAIL_CMD`); None when the daemon does not tell
     /// them.

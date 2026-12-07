@@ -42,6 +42,25 @@ pub fn eta(remaining: u64, speed: u64) -> String {
     }
 }
 
+/// A time (Unix seconds) as a UTC date and time, "" for 0 (never).
+pub fn date(secs: u64) -> String {
+    if secs == 0 {
+        return String::new();
+    }
+    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+    let days = (secs / 86_400) as i64 + 719_468;
+    let era = days.div_euclid(146_097);
+    let doe = days - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    let t = secs % 86_400;
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", t / 3600, t % 3600 / 60)
+}
+
 /// Parse a size typed in MB ("" means no limit).
 pub fn parse_mb(s: &str) -> Option<u64> {
     let s = s.trim();
@@ -70,5 +89,8 @@ mod tests {
         assert_eq!(parse_mb("1.5"), Some(1_572_864));
         assert_eq!(parse_mb(""), Some(0));
         assert_eq!(parse_mb("x"), None);
+        assert_eq!(date(0), "");
+        assert_eq!(date(951_782_400 + 3_660), "2000-02-29 01:01");
+        assert_eq!(date(1_796_601_600), "2026-12-07 00:00");
     }
 }

@@ -1585,10 +1585,46 @@ impl App {
                 },
             },
             Col {
-                title: "Sources",
-                width: Column::initial(60.0),
-                cmp: |a, b| a.complete_sources.cmp(&b.complete_sources),
-                show: |ui, f| right(ui, f.complete_sources.to_string()),
+                title: "Complete sources",
+                width: Column::initial(70.0),
+                cmp: |a, b| {
+                    (a.complete_sources_low, a.complete_sources_high)
+                        .cmp(&(b.complete_sources_low, b.complete_sources_high))
+                },
+                show: |ui, f| right(ui, f.complete_sources_text()),
+            },
+            Col {
+                title: "Speed",
+                width: Column::initial(80.0),
+                cmp: |a, b| a.upload_speed.cmp(&b.upload_speed),
+                show: |ui, f| {
+                    // Blank under 1 kB/s, as aMule shows it.
+                    let text = if f.upload_speed >= 1024 {
+                        fmt::speed(f.upload_speed)
+                    } else {
+                        String::new()
+                    };
+                    let hint = format!("Uploading to {}, {} queued", f.uploading, f.on_queue);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(text).on_hover_text(hint);
+                    });
+                },
+            },
+            Col {
+                title: "Shared since",
+                width: Column::initial(120.0),
+                cmp: |a, b| a.shared_since.cmp(&b.shared_since),
+                show: |ui, f| {
+                    ui.label(fmt::date(f.shared_since)).on_hover_text("UTC");
+                },
+            },
+            Col {
+                title: "Last upload",
+                width: Column::initial(120.0),
+                cmp: |a, b| a.last_upload.cmp(&b.last_upload),
+                show: |ui, f| {
+                    ui.label(fmt::date(f.last_upload)).on_hover_text("UTC");
+                },
             },
             Col {
                 title: "Folder",

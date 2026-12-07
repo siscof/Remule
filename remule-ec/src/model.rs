@@ -1505,8 +1505,17 @@ pub struct SharedFile {
     pub accepts_all: u64,
     pub priority: u64,
     pub complete_sources: u64,
+    /// The range the complete sources are guessed to be in
+    /// (`m_nCompleteSourcesCountLo`, `_Hi`).
+    pub complete_sources_low: u64,
+    pub complete_sources_high: u64,
     pub on_queue: u64,
     pub upload_speed: u64,
+    /// The peers it is being sent to now (`GetTransferringClientCount`).
+    pub uploading: u64,
+    /// When it was last sent from and first shared (Unix seconds, 0 never).
+    pub last_upload: u64,
+    pub shared_since: u64,
     pub ed2k_link: String,
     /// Our comment and rating of it (0 to 5), told to its downloaders and
     /// published on Kad.
@@ -1518,6 +1527,23 @@ pub struct SharedFile {
 }
 
 impl SharedFile {
+    /// The Complete Sources column (`CSharedFilesCtrl`): the range the
+    /// count is guessed in, "< hi" when it may be none.
+    pub fn complete_sources_text(&self) -> String {
+        let (lo, hi) = (self.complete_sources_low, self.complete_sources_high);
+        if lo == 0 {
+            if hi > 0 {
+                format!("< {hi}")
+            } else {
+                "0".into()
+            }
+        } else if lo == hi {
+            lo.to_string()
+        } else {
+            format!("{lo} - {hi}")
+        }
+    }
+
     pub(crate) fn from_tag(t: &Tag) -> Self {
         SharedFile {
             ecid: t.as_int() as u32,
@@ -1536,8 +1562,13 @@ impl SharedFile {
             accepts_all: t.child_int(EC_TAG_KNOWNFILE_ACCEPT_COUNT_ALL),
             priority: t.child_int(EC_TAG_KNOWNFILE_PRIO),
             complete_sources: t.child_int(EC_TAG_KNOWNFILE_COMPLETE_SOURCES),
+            complete_sources_low: t.child_int(EC_TAG_KNOWNFILE_COMPLETE_SOURCES_LOW),
+            complete_sources_high: t.child_int(EC_TAG_KNOWNFILE_COMPLETE_SOURCES_HIGH),
             on_queue: t.child_int(EC_TAG_KNOWNFILE_ON_QUEUE),
             upload_speed: t.child_int(EC_TAG_KNOWNFILE_UPLOAD_SPEED),
+            uploading: t.child_int(EC_TAG_KNOWNFILE_UPLOADING_COUNT),
+            last_upload: t.child_int(EC_TAG_KNOWNFILE_LAST_UPLOAD),
+            shared_since: t.child_int(EC_TAG_KNOWNFILE_SHARED_SINCE),
             ed2k_link: t.child_str(EC_TAG_PARTFILE_ED2K_LINK),
             comment: t.child_str(EC_TAG_KNOWNFILE_COMMENT),
             rating: t.child_int(EC_TAG_KNOWNFILE_RATING).min(5) as u8,
@@ -2621,6 +2652,20 @@ mod tests {
         assert!(f.kad_comment_searching);
     }
     use super::*;
+
+    /// `CSharedFilesCtrl`'s Complete Sources: a range, a count, or "< hi".
+    #[test]
+    fn complete_sources_as_a_range() {
+        let f = |lo, hi| SharedFile {
+            complete_sources_low: lo,
+            complete_sources_high: hi,
+            ..Default::default()
+        };
+        assert_eq!(f(0, 0).complete_sources_text(), "0");
+        assert_eq!(f(0, 4).complete_sources_text(), "< 4");
+        assert_eq!(f(3, 3).complete_sources_text(), "3");
+        assert_eq!(f(2, 9).complete_sources_text(), "2 - 9");
+    }
 
     #[test]
     fn partfile_reads_the_tags_the_daemon_writes() {

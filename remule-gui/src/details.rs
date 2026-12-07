@@ -79,6 +79,15 @@ pub fn share_ratio(f: &SharedFile) -> f64 {
     }
 }
 
+/// A date, or "never" for none.
+fn or_never(d: String) -> String {
+    if d.is_empty() {
+        "never".into()
+    } else {
+        format!("{d} UTC")
+    }
+}
+
 /// A shared file's details.
 pub fn shared(f: &SharedFile) -> Details {
     let ratio = share_ratio(f);
@@ -103,7 +112,18 @@ pub fn shared(f: &SharedFile) -> Details {
                 fmt::bytes(f.transferred_all)
             ),
         ),
-        ("Complete sources", f.complete_sources.to_string()),
+        ("Complete sources", f.complete_sources_text()),
+        (
+            "Uploading",
+            format!(
+                "to {} at {}, {} on the queue",
+                f.uploading,
+                fmt::speed(f.upload_speed),
+                f.on_queue
+            ),
+        ),
+        ("Shared since", or_never(fmt::date(f.shared_since))),
+        ("Last upload", or_never(fmt::date(f.last_upload))),
         ("Comment", f.comment.clone()),
         ("Rating", "★".repeat(usize::from(f.rating))),
         ("Hash", model::hash_hex(&f.hash)),
@@ -241,10 +261,17 @@ mod tests {
         let f = SharedFile {
             size: 1000,
             transferred_all: 2500,
+            complete_sources_low: 2,
+            complete_sources_high: 5,
+            shared_since: 1_796_601_600,
             ..Default::default()
         };
         let (_, rows) = shared(&f);
-        let t = &rows.iter().find(|r| r.0 == "Transferred").unwrap().1;
+        let get = |k: &str| rows.iter().find(|r| r.0 == k).unwrap().1.clone();
+        let t = get("Transferred");
         assert!(t.ends_with("ratio 2.50)"), "{t}");
+        assert_eq!(get("Complete sources"), "2 - 5");
+        assert_eq!(get("Shared since"), "2026-12-07 00:00 UTC");
+        assert_eq!(get("Last upload"), "never");
     }
 }

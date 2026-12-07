@@ -1433,6 +1433,20 @@ async fn remule_gui_s_preferences_against_a_running_daemon() {
         sec2.paranoid = !sec.paranoid;
         c.set_security_prefs(&sec2).unwrap();
         assert_eq!(c.security_prefs().unwrap(), sec2);
+        // The Messages page: aMule's defaults (remuled has the advanced
+        // filter and captchas), then changed and read back.
+        let m = c.message_prefs().unwrap();
+        assert!(m.filter && m.secure_only && m.show_in_log && !m.filter_all);
+        assert_eq!((m.advanced_spam, m.captcha), (Some(true), Some(true)));
+        let mut m2 = m.clone();
+        m2.friends_only = true;
+        m2.by_keyword = true;
+        m2.keywords = "spam|ads".into();
+        m2.filter_comments = true;
+        m2.comment_keywords = "fake".into();
+        m2.captcha = Some(false);
+        c.set_message_prefs(&m2).unwrap();
+        assert_eq!(c.message_prefs().unwrap(), m2);
         // The network settings: no binding, no proxy, at first; the proxy
         // set (its password sent, never read back) and UPnP's port.
         let net = c.network_prefs().unwrap();

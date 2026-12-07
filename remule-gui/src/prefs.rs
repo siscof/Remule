@@ -7,8 +7,8 @@
 
 use eframe::egui::{self, Ui};
 use remule_ec::model::{
-    shared_dir_refusal, CorePrefs, DirPrefs, FilePrefs, NetworkPrefs, SecurityPrefs, ServerPrefs,
-    SharedDir, PROXY_TYPES, SEE_SHARES,
+    shared_dir_refusal, CorePrefs, DirPrefs, FilePrefs, MessagePrefs, NetworkPrefs, SecurityPrefs,
+    ServerPrefs, SharedDir, PROXY_TYPES, SEE_SHARES,
 };
 
 /// The dialog's pages.
@@ -20,6 +20,7 @@ pub enum PrefsPage {
     Folders,
     Servers,
     Security,
+    Messages,
 }
 
 /// What the dialog edits: the three pages' settings, and the page shown.
@@ -33,6 +34,7 @@ pub struct PrefsEdit {
     pub servers: ServerPrefs,
     pub security: SecurityPrefs,
     pub dirs: DirPrefs,
+    pub messages: MessagePrefs,
     /// The shared folders as read, and as edited.
     pub shared_read: Vec<SharedDir>,
     pub shared: Vec<SharedDir>,
@@ -270,6 +272,46 @@ pub fn refused_text(refused: &[(String, u64)]) -> String {
         .iter()
         .map(|(dir, code)| format!("\n{dir} ({})", shared_dir_refusal(*code)))
         .collect()
+}
+
+/// The Messages page's fields: which messages and comments are dropped.
+pub fn message_fields(ui: &mut Ui, m: &mut MessagePrefs) {
+    ui.checkbox(&mut m.filter, "Filter incoming messages");
+    ui.add_enabled_ui(m.filter, |ui| {
+        ui.checkbox(&mut m.filter_all, "Drop every message");
+        ui.add_enabled_ui(!m.filter_all, |ui| {
+            ui.checkbox(&mut m.friends_only, "…but my friends'");
+            ui.checkbox(
+                &mut m.secure_only,
+                "Drop those from clients not securely identified",
+            );
+            ui.checkbox(&mut m.by_keyword, "Drop those with any of these words:");
+            ui.add_enabled(
+                m.by_keyword,
+                egui::TextEdit::singleline(&mut m.keywords)
+                    .hint_text("word1|word2")
+                    .desired_width(360.0),
+            );
+        });
+        ui.checkbox(&mut m.show_in_log, "Log the messages dropped");
+    });
+    if let Some(on) = m.advanced_spam.as_mut() {
+        ui.checkbox(on, "Advanced spam filter");
+    }
+    if let Some(on) = m.captcha.as_mut() {
+        ui.checkbox(on, "Ask unknown clients to solve a captcha first");
+    }
+    ui.separator();
+    ui.checkbox(
+        &mut m.filter_comments,
+        "Hide comments with any of these words:",
+    );
+    ui.add_enabled(
+        m.filter_comments,
+        egui::TextEdit::singleline(&mut m.comment_keywords)
+            .hint_text("word1|word2")
+            .desired_width(360.0),
+    );
 }
 
 /// The Security page's fields.
@@ -592,6 +634,7 @@ impl App {
                             (PrefsPage::Folders, "Folders"),
                             (PrefsPage::Servers, "Server list"),
                             (PrefsPage::Security, "Security"),
+                            (PrefsPage::Messages, "Messages"),
                         ] {
                             ui.selectable_value(&mut p.page, page, label);
                         }
@@ -606,6 +649,7 @@ impl App {
                         PrefsPage::Folders => folder_fields(ui, p),
                         PrefsPage::Servers => server_fields(ui, &mut p.servers),
                         PrefsPage::Security => security_fields(ui, &mut p.security),
+                        PrefsPage::Messages => message_fields(ui, &mut p.messages),
                     }
                     ui.separator();
                     ui.horizontal(|ui| {
@@ -631,6 +675,7 @@ impl App {
                     c.set_network_prefs(&p.network)?;
                     c.set_file_and_server_prefs(&p.files, &p.servers)?;
                     c.set_security_prefs(&p.security)?;
+                    c.set_message_prefs(&p.messages)?;
                     let mut told = String::new();
                     if p.shared != p.shared_read {
                         let refused = c.set_shared_dirs(&p.shared)?;

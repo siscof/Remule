@@ -682,6 +682,75 @@ pub fn shared_dir_refusal(code: u64) -> &'static str {
     }
 }
 
+/// The Messages page (`PrefsUnifiedDlg`'s Messages and Comments): which
+/// chat messages and comments are dropped.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MessagePrefs {
+    pub filter: bool,
+    /// Drop every message; or all but friends'; or those from clients not
+    /// identified securely.
+    pub filter_all: bool,
+    pub friends_only: bool,
+    pub secure_only: bool,
+    /// Drop those with any of these words (`|`-separated).
+    pub by_keyword: bool,
+    pub keywords: String,
+    pub show_in_log: bool,
+    /// Hide comments with any of these words.
+    pub filter_comments: bool,
+    pub comment_keywords: String,
+    /// The advanced spam filter and chat captchas; `None` when the daemon
+    /// has neither (not told, not sent).
+    pub advanced_spam: Option<bool>,
+    pub captcha: Option<bool>,
+}
+
+impl MessagePrefs {
+    fn from_packet(p: &Packet) -> MessagePrefs {
+        let page = page_of(p, EC_TAG_PREFS_MESSAGEFILTER);
+        let flag = |t: u16| page.is_some_and(|c| c.child(t).is_some());
+        let text = |t: u16| page.map(|c| c.child_str(t)).unwrap_or_default();
+        let value = |t: u16| page.and_then(|c| c.child(t)).map(|v| v.as_int() != 0);
+        MessagePrefs {
+            filter: flag(EC_TAG_MSGFILTER_ENABLED),
+            filter_all: flag(EC_TAG_MSGFILTER_ALL),
+            friends_only: flag(EC_TAG_MSGFILTER_FRIENDS),
+            secure_only: flag(EC_TAG_MSGFILTER_SECURE),
+            by_keyword: flag(EC_TAG_MSGFILTER_BY_KEYWORD),
+            keywords: text(EC_TAG_MSGFILTER_KEYWORDS),
+            show_in_log: flag(EC_TAG_MSGFILTER_SHOW_IN_LOG),
+            filter_comments: flag(EC_TAG_MSGFILTER_FILTER_COMMENTS),
+            comment_keywords: text(EC_TAG_MSGFILTER_COMMENT_KEYWORDS),
+            advanced_spam: value(EC_TAG_MSGFILTER_ADVANCED),
+            captcha: value(EC_TAG_MSGFILTER_CAPTCHA),
+        }
+    }
+
+    fn to_tag(&self) -> Tag {
+        let flag = |t: u16, on: bool| Tag::int(t, on.into());
+        let mut t = Tag::empty(EC_TAG_PREFS_MESSAGEFILTER)
+            .with(flag(EC_TAG_MSGFILTER_ENABLED, self.filter))
+            .with(flag(EC_TAG_MSGFILTER_ALL, self.filter_all))
+            .with(flag(EC_TAG_MSGFILTER_FRIENDS, self.friends_only))
+            .with(flag(EC_TAG_MSGFILTER_SECURE, self.secure_only))
+            .with(flag(EC_TAG_MSGFILTER_BY_KEYWORD, self.by_keyword))
+            .with(Tag::string(EC_TAG_MSGFILTER_KEYWORDS, &self.keywords))
+            .with(flag(EC_TAG_MSGFILTER_SHOW_IN_LOG, self.show_in_log))
+            .with(flag(EC_TAG_MSGFILTER_FILTER_COMMENTS, self.filter_comments))
+            .with(Tag::string(
+                EC_TAG_MSGFILTER_COMMENT_KEYWORDS,
+                &self.comment_keywords,
+            ));
+        if let Some(on) = self.advanced_spam {
+            t = t.with(flag(EC_TAG_MSGFILTER_ADVANCED, on));
+        }
+        if let Some(on) = self.captcha {
+            t = t.with(flag(EC_TAG_MSGFILTER_CAPTCHA, on));
+        }
+        t
+    }
+}
+
 /// A download category (`Category_Struct`): 0 is the default, "all".
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Category {
@@ -1468,6 +1537,17 @@ impl Client {
         Ok(NetworkPrefs::from_packet(
             &self.prefs_pages(EC_PREFS_GENERAL | EC_PREFS_CONNECTIONS)?,
         ))
+    }
+
+    /// The Messages page.
+    pub fn message_prefs(&mut self) -> Result<MessagePrefs, Error> {
+        Ok(MessagePrefs::from_packet(
+            &self.prefs_pages(EC_PREFS_MESSAGEFILTER)?,
+        ))
+    }
+
+    pub fn set_message_prefs(&mut self, m: &MessagePrefs) -> Result<(), Error> {
+        self.set_prefs_pages(vec![m.to_tag()])
     }
 
     /// The Folders page.

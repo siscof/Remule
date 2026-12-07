@@ -732,10 +732,9 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     // A line written into it, then read back there.
     let note = format!("remule gui_check note {}", std::process::id());
     c.add_log_line(&note, false, true).map_err(e)?;
-    check(
-        c.log().map_err(e)?.contains(&note),
-        "the line written into the log",
-    )?;
+    until(&mut c, 10, "the line written into the log", &|c| {
+        Ok(c.log().map_err(e)?.contains(&note))
+    })?;
     c.add_log_line(&note, true, false).map_err(e)?;
     println!("ok: a line written into the log and read back, one into the debug log");
 

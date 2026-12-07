@@ -446,6 +446,9 @@ pub struct App {
     /// The Kad lookup diagnostics window (`CKadLookupView`): its text, when
     /// open.
     pub kad_lookups: Option<String>,
+    /// The Kad contact distribution window, while open: what the daemon
+    /// last told (None: not yet, or it does not tell it).
+    pub kad_distribution: Option<Option<remule_ec::model::KadDistribution>>,
     /// The About window is open.
     pub about: bool,
     /// Shared files to delete from disk, once confirmed.
@@ -594,6 +597,7 @@ impl App {
             downloads_state: crate::pages::StateFilter::All,
             confirm_cancel: None,
             kad_lookups: None,
+            kad_distribution: None,
             about: false,
             confirm_delete: None,
             confirm: None,
@@ -817,6 +821,12 @@ impl App {
                     }
                 }
                 Update::KadLookups(text) => self.kad_lookups = Some(text),
+                Update::KadDistribution(d) => {
+                    // Only while its window is open.
+                    if self.kad_distribution.is_some() {
+                        self.kad_distribution = Some(d);
+                    }
+                }
                 Update::Graphs(points) => add_points(&mut self.history, points),
                 Update::Stats(s) => {
                     for l in &s.new_log_lines {
@@ -1458,6 +1468,7 @@ impl eframe::App for App {
         });
         self.cancel_dialog(ctx);
         self.kad_lookups_window(ctx);
+        self.kad_distribution_window(ctx);
         self.about_window(ctx);
         self.delete_dialog(ctx);
         self.confirm_dialog(ctx);

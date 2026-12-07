@@ -470,6 +470,19 @@ impl RoutingTable {
         })
     }
 
+    /// `CRoutingZone::GetContactDistribution`: every contact by the most
+    /// significant word of its ID, the subnets held
+    /// (`GetGlobalSubnetCount`) and our own ID's word.
+    pub fn distribution(&self) -> crate::distribution::Distribution {
+        let mut d = crate::distribution::Distribution::default();
+        for c in self.contacts() {
+            d.add(c.id.chunk(0), c.ip_verified);
+        }
+        d.subnets = self.subnets.len() as u32;
+        d.local_id = Some(self.me.chunk(0));
+        d
+    }
+
     /// Every contact, leaf by leaf (`GetAllEntries`).
     pub fn contacts(&self) -> impl Iterator<Item = &Contact> {
         self.leaves()

@@ -633,6 +633,7 @@ fn ec_status(i: EcInputs<'_>) -> Status {
                 snap.index.notes,
                 snap.index.loads,
             ]),
+            distribution: Some(snap.distribution.encode()),
         },
         None => KadStatus {
             id,

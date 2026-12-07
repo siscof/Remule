@@ -78,6 +78,9 @@ pub struct KadStatus {
     /// What our index holds (`CIndexed`'s totals): sources, keywords,
     /// notes and load entries; None until the node runs.
     pub indexed: Option<[u32; 4]>,
+    /// The routing table's contacts over the ID space, encoded as
+    /// `EC_TAG_STATS_KAD_DISTRIBUTION` carries them; None until it runs.
+    pub distribution: Option<Vec<u8>>,
 }
 
 impl Default for KadStatus {
@@ -93,6 +96,7 @@ impl Default for KadStatus {
             nodes: 0,
             since: None,
             indexed: None,
+            distribution: None,
         }
     }
 }
@@ -1834,6 +1838,16 @@ pub async fn answer(
         EC_OP_STAT_REQ => {
             let d = detail(req);
             let mut p = stats_reply(s, d);
+            // The contacts over the ID space, when asked for: empty while
+            // Kad does not run (`GetKadContactDistribution`).
+            if d != EC_DETAIL_UPDATE && req.tag(EC_TAG_STATS_KAD_DISTRIBUTION).is_some() {
+                let wire = s
+                    .kad
+                    .as_ref()
+                    .and_then(|k| k.distribution.clone())
+                    .unwrap_or_else(|| ed2k_kad::distribution::Distribution::default().encode());
+                p = p.with(Tag::custom(EC_TAG_STATS_KAD_DISTRIBUTION, wire));
+            }
             // `MakeKadBuddyTag`, when asked for.
             if d != EC_DETAIL_UPDATE && req.tag(EC_TAG_KAD_BUDDY).is_some() {
                 let at = p.tags.len().saturating_sub(1);

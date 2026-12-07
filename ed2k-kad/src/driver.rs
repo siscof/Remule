@@ -42,6 +42,8 @@ pub struct Snapshot {
     pub udp_verified: bool,
     pub stats: Stats,
     pub index: IndexStats,
+    /// The contacts over the ID space (`EC_TAG_STATS_KAD_DISTRIBUTION`).
+    pub distribution: crate::distribution::Distribution,
 }
 
 /// The three index files (`load_index.dat`, `key_index.dat`, `src_index.dat`).
@@ -409,6 +411,7 @@ pub(crate) fn snapshot(kad: &mut Kad, now: u64) -> Snapshot {
         udp_verified: kad.udp_firewall.peek().1,
         stats: kad.stats.clone(),
         index: kad.index.stats(),
+        distribution: kad.routing.distribution(),
     }
 }
 

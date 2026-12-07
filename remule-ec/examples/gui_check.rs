@@ -199,6 +199,16 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     )?;
     let lookups = c.kad_lookups().map_err(e)?;
     println!("ok: {} Kad lookups reported", lookups.len());
+    // The Kad contact distribution: told, and read as aMule reads it.
+    let dist = c
+        .kad_distribution()
+        .map_err(e)?
+        .ok_or("no EC_TAG_STATS_KAD_DISTRIBUTION in the statistics")?;
+    println!(
+        "ok: the Kad contact distribution: {} contacts in {} bins",
+        dist.total(),
+        dist.bins.len()
+    );
 
     // Chat: offered as asked; the sessions listed; a peer with no route
     // cannot be written to, a session not had cannot be closed or read.

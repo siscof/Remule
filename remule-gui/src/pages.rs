@@ -12,7 +12,7 @@
 
 use eframe::egui::{self, Color32, RichText, Ui};
 use egui_extras::Column;
-use egui_plot::{Legend, Line, Plot, PlotPoints};
+use egui_plot::{Bar, BarChart, Legend, Line, Plot, PlotPoints, VLine};
 use remule_ec::model::{
     self, PartFile, PartFileCmd, SearchKind, SearchParams, SearchResult, Server, SharedFile,
     FILE_TYPES,
@@ -1405,6 +1405,85 @@ impl App {
         }
     }
 
+    /// `KadDlg`'s contact distribution: how the routing table's contacts
+    /// spread over the ID space (by the twelve most significant ID bits,
+    /// here in 64 groups), the verified ones darker, our own ID marked.
+    pub fn kad_distribution_window(&mut self, ctx: &egui::Context) {
+        let Some(dist) = &self.kad_distribution else {
+            return;
+        };
+        let mut open = true;
+        let mut refresh = false;
+        egui::Window::new("Kad contact distribution")
+            .open(&mut open)
+            .default_size([640.0, 360.0])
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    refresh = ui.button("⟳ Refresh").clicked();
+                    if let Some(d) = dist {
+                        ui.label(format!(
+                            "{} contacts, {} verified, {} subnets",
+                            d.total(),
+                            d.verified(),
+                            d.subnets
+                        ));
+                    }
+                });
+                let Some(d) = dist else {
+                    ui.label("Loading… (a daemon that does not tell it shows nothing)");
+                    return;
+                };
+                const GROUPS: usize = 64;
+                let width = 4096.0 / GROUPS as f64;
+                let groups = d.grouped(GROUPS);
+                let bar = |i: usize, n: u64| {
+                    Bar::new((i as f64 + 0.5) * width, n as f64).width(width * 0.9)
+                };
+                let verified = BarChart::new(
+                    groups
+                        .iter()
+                        .enumerate()
+                        .map(|(i, g)| bar(i, g.1))
+                        .collect(),
+                )
+                .name("Verified")
+                .color(Color32::from_rgb(13, 59, 102));
+                let others = BarChart::new(
+                    groups
+                        .iter()
+                        .enumerate()
+                        .map(|(i, g)| bar(i, g.0 - g.1))
+                        .collect(),
+                )
+                .name("Not verified")
+                .color(Color32::from_rgb(166, 212, 238))
+                .stack_on(&[&verified]);
+                Plot::new("kad_distribution")
+                    .legend(Legend::default())
+                    .allow_drag(false)
+                    .allow_zoom(false)
+                    .allow_scroll(false)
+                    .include_x(0.0)
+                    .include_x(4096.0)
+                    .include_y(0.0)
+                    .x_axis_label("Kad ID (most significant 12 bits)")
+                    .show(ui, |p| {
+                        p.bar_chart(verified);
+                        p.bar_chart(others);
+                        if let Some(id) = d.local_id {
+                            p.vline(VLine::new(f64::from(id >> 20)).name("Our ID"));
+                        }
+                    });
+            });
+        if refresh {
+            self.worker.kad_distribution();
+        }
+        if !open {
+            self.kad_distribution = None;
+        }
+    }
+
     /// aMule asks before cancelling: the partial data is deleted.
     pub fn cancel_dialog(&mut self, ctx: &egui::Context) {
         let Some(files) = &self.confirm_cancel else {
@@ -2396,6 +2475,14 @@ impl App {
                 if b.clicked() {
                     self.kad_lookups = Some("Requesting Kad lookup diagnostics...".into());
                     self.worker.kad_lookups();
+                }
+                if ui
+                    .button("Distribution…")
+                    .on_hover_text("How the known Kad contacts spread over the ID space")
+                    .clicked()
+                {
+                    self.kad_distribution = Some(None);
+                    self.worker.kad_distribution();
                 }
                 if conn.kad_running() {
                     if ui.button("Stop Kad").clicked() {

@@ -194,6 +194,7 @@ fn busy() -> Status {
             nodes: 147,
             since: Some(1_700_000_010),
             indexed: Some([11, 22, 3, 4]),
+            distribution: None,
         }),
         ul_speed: 2048,
         dl_speed: 4096,
@@ -476,6 +477,24 @@ async fn requests_are_answered_as_process_request2_does() {
     )
     .await;
     assert_eq!(r.tag(EC_TAG_KAD_BUDDY).unwrap().children.len(), 41);
+    // The contact distribution, only when asked for: empty before the
+    // routing table is told, then as encoded.
+    assert!(r.tag(EC_TAG_STATS_KAD_DISTRIBUTION).is_none());
+    let dist = || Packet::new(EC_OP_STAT_REQ).with(Tag::empty(EC_TAG_STATS_KAD_DISTRIBUTION));
+    let (r, ..) = ask(dist(), &s, false).await;
+    assert_eq!(
+        r.tag(EC_TAG_STATS_KAD_DISTRIBUTION).unwrap().data,
+        ed2k_kad::distribution::Distribution::default().encode()
+    );
+    let mut d = ed2k_kad::distribution::Distribution::default();
+    d.add(0x8000_0000, true);
+    d.subnets = 1;
+    d.local_id = Some(7);
+    let mut told = busy();
+    told.kad.as_mut().unwrap().distribution = Some(d.encode());
+    let (r, ..) = ask(dist(), &told, false).await;
+    let got = &r.tag(EC_TAG_STATS_KAD_DISTRIBUTION).unwrap().data;
+    assert_eq!(ed2k_kad::distribution::Distribution::decode(got), Some(d));
     // The IP filter: reloaded; updated from the URL given, or from the
     // configured one (none here: nothing to fetch).
     let (r, _, seen) = ask(Packet::new(EC_OP_IPFILTER_RELOAD), &s, false).await;

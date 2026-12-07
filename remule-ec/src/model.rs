@@ -113,6 +113,76 @@ pub struct KadInfo {
     pub served_limit: u64,
 }
 
+/// The routing table's contacts over the ID space, as
+/// `ContactDistribution::Decode` reads `EC_TAG_STATS_KAD_DISTRIBUTION`:
+/// per bin of the twelve most significant ID bits, the contacts and those
+/// verified; the subnets; our own ID's most significant word.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KadDistribution {
+    /// The bins used: (bin, contacts, verified), in order.
+    pub bins: Vec<(u16, u32, u32)>,
+    pub subnets: u32,
+    pub local_id: Option<u32>,
+}
+
+impl KadDistribution {
+    pub const BIN_COUNT: usize = 4096;
+
+    /// `Decode`, refusing what it refuses.
+    pub fn decode(w: &[u8]) -> Option<KadDistribution> {
+        if w.len() < 12 || w[0] != 2 || w[1] > 1 {
+            return None;
+        }
+        let be32 = |o: usize| u32::from_be_bytes([w[o], w[o + 1], w[o + 2], w[o + 3]]);
+        let entries = usize::from(u16::from_be_bytes([w[10], w[11]]));
+        if entries > Self::BIN_COUNT || w.len() != 12 + entries * 10 {
+            return None;
+        }
+        let mut d = KadDistribution {
+            bins: Vec::with_capacity(entries),
+            subnets: be32(6),
+            local_id: (w[1] != 0).then(|| be32(2)),
+        };
+        let mut total = 0u64;
+        for e in 0..entries {
+            let o = 12 + e * 10;
+            let bin = u16::from_be_bytes([w[o], w[o + 1]]);
+            let (contacts, verified) = (be32(o + 2), be32(o + 6));
+            if usize::from(bin) >= Self::BIN_COUNT
+                || d.bins.last().is_some_and(|l| bin <= l.0)
+                || contacts == 0
+                || verified > contacts
+            {
+                return None;
+            }
+            d.bins.push((bin, contacts, verified));
+            total += u64::from(contacts);
+        }
+        (total <= u64::from(u32::MAX) && u64::from(d.subnets) <= total).then_some(d)
+    }
+
+    pub fn total(&self) -> u64 {
+        self.bins.iter().map(|b| u64::from(b.1)).sum()
+    }
+
+    pub fn verified(&self) -> u64 {
+        self.bins.iter().map(|b| u64::from(b.2)).sum()
+    }
+
+    /// The contacts and verified ones in `groups` equal spans of the ID
+    /// space, for a histogram narrower than 4096 bars.
+    pub fn grouped(&self, groups: usize) -> Vec<(u64, u64)> {
+        let groups = groups.clamp(1, Self::BIN_COUNT);
+        let mut out = vec![(0, 0); groups];
+        for &(bin, c, v) in &self.bins {
+            let g = usize::from(bin) * groups / Self::BIN_COUNT;
+            out[g].0 += u64::from(c);
+            out[g].1 += u64::from(v);
+        }
+        out
+    }
+}
+
 /// The index's totals: sources, keywords, notes and load
 /// (`EC_TAG_STATS_KAD_INDEXED_*`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2234,6 +2304,24 @@ impl Client {
         Ok(Stats::from_packet(&reply))
     }
 
+    /// The routing table's contacts over the ID space, as amulegui asks
+    /// for them (`EC_TAG_STATS_KAD_DISTRIBUTION` in a statistics request,
+    /// here at `EC_DETAIL_CMD` so no log lines are taken). None when the
+    /// daemon does not tell it (`ContactDistributionState::Unsupported`);
+    /// an error when it cannot be read (`Invalid`).
+    pub fn kad_distribution(&mut self) -> Result<Option<KadDistribution>, Error> {
+        let req = Packet::new(EC_OP_STAT_REQ)
+            .with_detail(EC_DETAIL_CMD)
+            .with(Tag::empty(EC_TAG_STATS_KAD_DISTRIBUTION));
+        let reply = check(self.request(&req)?)?;
+        match reply.tag(EC_TAG_STATS_KAD_DISTRIBUTION) {
+            None => Ok(None),
+            Some(t) => KadDistribution::decode(&t.data).map(Some).ok_or_else(|| {
+                Error::Failed("The Kad contact distribution could not be read".into())
+            }),
+        }
+    }
+
     /// One source, by ECID, asked for this download from now on
     /// (`EC_OP_CLIENT_SWAP_TO_ANOTHER_FILE`, "Swap to this file"); the
     /// daemon says why when it cannot.
@@ -3104,6 +3192,26 @@ mod tests {
         assert_eq!(f(0, 4).complete_sources_text(), "< 4");
         assert_eq!(f(3, 3).complete_sources_text(), "3");
         assert_eq!(f(2, 9).complete_sources_text(), "2 - 9");
+    }
+
+    /// The distribution as `ContactDistribution::Encode` writes it: read,
+    /// grouped; what `Decode` refuses refused.
+    #[test]
+    fn kad_distribution_read() {
+        let w = [
+            2, 1, 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 2, 0, 2, // header
+            0, 1, 0, 0, 0, 2, 0, 0, 0, 1, // bin 1
+            0x0F, 0xFF, 0, 0, 0, 1, 0, 0, 0, 1, // bin 4095
+        ];
+        let d = KadDistribution::decode(&w).unwrap();
+        assert_eq!(d.bins, [(1, 2, 1), (4095, 1, 1)]);
+        assert_eq!((d.subnets, d.local_id), (2, Some(0x1234_5678)));
+        assert_eq!((d.total(), d.verified()), (3, 2));
+        assert_eq!(d.grouped(2), [(2, 1), (1, 1)]);
+        let mut bad = w;
+        bad[12..14].copy_from_slice(&[0x0F, 0xFF]); // out of order
+        assert!(KadDistribution::decode(&bad).is_none());
+        assert!(KadDistribution::decode(&w[..20]).is_none());
     }
 
     /// The buddy's line, as `UpdateKadInfo` words it.

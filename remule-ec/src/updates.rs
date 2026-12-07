@@ -50,10 +50,96 @@ impl Friend {
     }
 }
 
+/// `EUploadState`, as `EC_TAG_CLIENT_UPLOAD_STATE` gives it.
+pub mod upload_state {
+    pub const UPLOADING: u8 = 0;
+    pub const ON_QUEUE: u8 = 1;
+    pub const BANNED: u8 = 6;
+    pub const NONE: u8 = 8;
+}
+
+/// A client (a peer we upload to, one waiting in our queue, a source), as
+/// the client lists show it (`CEC_UpDownClient_Tag`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Peer {
+    pub ecid: u32,
+    pub name: String,
+    pub hash: Hash,
+    pub ip: [u8; 4],
+    pub port: u16,
+    /// `SO_*`, and the version as the client tells it.
+    pub software: u8,
+    pub version: String,
+    pub upload_state: u8,
+    pub download_state: u8,
+    /// Bytes a second we send it.
+    pub up_speed: u64,
+    /// KiB a second it sends us.
+    pub down_speed: f64,
+    /// This session, and all sessions each way.
+    pub session_up: u64,
+    pub uploaded_total: u64,
+    pub downloaded_total: u64,
+    /// Its place in our upload queue (1 first), its score.
+    pub waiting_position: u64,
+    pub score: u64,
+    /// Our place in its queue.
+    pub remote_rank: u64,
+    /// The file it asks of us.
+    pub upload_file: String,
+    pub country: String,
+    pub is_friend: bool,
+    pub connected: bool,
+}
+
+impl Peer {
+    pub fn address(&self) -> String {
+        format!(
+            "{}.{}.{}.{}:{}",
+            self.ip[0], self.ip[1], self.ip[2], self.ip[3], self.port
+        )
+    }
+
+    /// `GetClientSoftware` with its version, as the lists show them.
+    pub fn software_text(&self) -> String {
+        let name = match self.software {
+            0 => "eMule",
+            1 => "cDonkey",
+            2 => "xMule",
+            3 => "aMule",
+            4 | 0x28 | 0x44 => "Shareaza",
+            5 => "eMule Plus",
+            6 => "Hydranode",
+            0x0a | 0x34 | 0x98 => "MLdonkey",
+            0x14 => "lphant",
+            0x32 => "eDonkeyHybrid",
+            0x33 => "eDonkey",
+            0x35 => "Old eMule",
+            _ => "Unknown",
+        };
+        if self.version.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{name} {}", self.version)
+        }
+    }
+
+    /// `GetUploadStateDisplayString`, the states the lists tell apart.
+    pub fn upload_state_text(&self) -> &'static str {
+        match self.upload_state {
+            upload_state::UPLOADING => "Uploading",
+            upload_state::ON_QUEUE => "On Queue",
+            upload_state::BANNED => "Banned",
+            _ => "",
+        }
+    }
+}
+
 /// One update, read whole.
 #[derive(Clone, Debug, Default)]
 pub struct UpdateView {
     pub friends: Vec<Friend>,
+    pub clients: Vec<Peer>,
 }
 
 impl Updates {
@@ -92,6 +178,11 @@ impl Updates {
                 .iter()
                 .map(friend_of)
                 .collect(),
+            clients: self
+                .container(p, EC_TAG_CLIENT)
+                .iter()
+                .map(peer_of)
+                .collect(),
         }
     }
 }
@@ -111,6 +202,39 @@ fn friend_of(t: &Tag) -> Friend {
         client: t.child_int(EC_TAG_FRIEND_CLIENT) as u32,
         connected: t.child_int(EC_TAG_CLIENT_CONNECTED) != 0,
         friend_slot: t.child_int(EC_TAG_FRIEND_FRIENDSLOT) != 0,
+    }
+}
+
+fn peer_of(t: &Tag) -> Peer {
+    let ip = t.child_int(EC_TAG_CLIENT_USER_IP) as u32;
+    Peer {
+        ecid: t.as_int() as u32,
+        name: t.child_str(EC_TAG_CLIENT_NAME),
+        hash: t
+            .child(EC_TAG_CLIENT_HASH)
+            .and_then(Tag::as_hash)
+            .unwrap_or_default(),
+        ip: ip.to_le_bytes(),
+        port: t.child_int(EC_TAG_CLIENT_USER_PORT) as u16,
+        software: t.child_int(EC_TAG_CLIENT_SOFTWARE) as u8,
+        version: t.child_str(EC_TAG_CLIENT_SOFT_VER_STR),
+        // A missing state reads as none, not as uploading (0).
+        upload_state: t
+            .child(EC_TAG_CLIENT_UPLOAD_STATE)
+            .map_or(upload_state::NONE, |s| s.as_int() as u8),
+        download_state: t.child_int(EC_TAG_CLIENT_DOWNLOAD_STATE) as u8,
+        up_speed: t.child_int(EC_TAG_CLIENT_UP_SPEED),
+        down_speed: t.child_double(EC_TAG_CLIENT_DOWN_SPEED),
+        session_up: t.child_int(EC_TAG_CLIENT_UPLOAD_SESSION),
+        uploaded_total: t.child_int(EC_TAG_CLIENT_UPLOAD_TOTAL),
+        downloaded_total: t.child_int(EC_TAG_CLIENT_DOWNLOAD_TOTAL),
+        waiting_position: t.child_int(EC_TAG_CLIENT_WAITING_POSITION),
+        score: t.child_int(EC_TAG_CLIENT_SCORE),
+        remote_rank: t.child_int(EC_TAG_CLIENT_REMOTE_QUEUE_RANK),
+        upload_file: t.child_str(EC_TAG_PARTFILE_NAME),
+        country: t.child_str(EC_TAG_CLIENT_COUNTRY),
+        is_friend: t.child_int(EC_TAG_CLIENT_IS_FRIEND) != 0,
+        connected: t.child_int(EC_TAG_CLIENT_CONNECTED) != 0,
     }
 }
 
@@ -143,6 +267,26 @@ impl Client {
                 .with(Tag::string(EC_TAG_FRIEND_NAME, name)),
         );
         check(self.request(&p)?).map(drop)
+    }
+
+    /// `EC_TAG_FRIEND_ADD` with `EC_TAG_CLIENT`: a client of the lists
+    /// made a friend (`AddFriend(client)`).
+    pub fn friend_add_client(&mut self, client: u32) -> Result<(), Error> {
+        let p = Packet::new(EC_OP_FRIEND)
+            .with(Tag::empty(EC_TAG_FRIEND_ADD).with(Tag::int(EC_TAG_CLIENT, client.into())));
+        check(self.request(&p)?).map(drop)
+    }
+
+    /// `EC_TAG_FRIEND_SHARED` with `EC_TAG_CLIENT` ("View files" on a
+    /// client): the browse search's ID when the daemon tells it, else 0.
+    pub fn client_browse(&mut self, client: u32) -> Result<u32, Error> {
+        let p = Packet::new(EC_OP_FRIEND)
+            .with(Tag::empty(EC_TAG_FRIEND_SHARED).with(Tag::int(EC_TAG_CLIENT, client.into())));
+        let r = check(self.request(&p)?)?;
+        Ok(r.tags
+            .iter()
+            .find(|t| t.name == EC_TAG_SEARCH_ID)
+            .map_or(0, |t| t.as_int() as u32))
     }
 
     /// `EC_TAG_FRIEND_REMOVE`
@@ -223,5 +367,34 @@ mod tests {
         assert!(v.friends.is_empty());
         let v = u.read(&update(vec![friend(7, vec![])]));
         assert_eq!(v.friends[0].name, "");
+    }
+
+    /// A client's software, state and address as the lists show them; a
+    /// client with no state told is none, not uploading.
+    #[test]
+    fn clients_read_as_the_lists_show_them() {
+        let mut u = Updates::default();
+        let mut c = Tag::int(EC_TAG_CLIENT, 3);
+        c.children = vec![
+            Tag::string(EC_TAG_CLIENT_NAME, "peer"),
+            Tag::int(EC_TAG_CLIENT_SOFTWARE, 3),
+            Tag::string(EC_TAG_CLIENT_SOFT_VER_STR, "v2.3.3"),
+            Tag::int(
+                EC_TAG_CLIENT_USER_IP,
+                u32::from_le_bytes([10, 0, 0, 9]).into(),
+            ),
+            Tag::int(EC_TAG_CLIENT_USER_PORT, 4662),
+        ];
+        let mut list = Tag::empty(EC_TAG_CLIENT);
+        list.children = vec![c];
+        let v = u.read(&Packet::new(EC_OP_SHARED_FILES).with(list));
+        let p = &v.clients[0];
+        assert_eq!(p.software_text(), "aMule v2.3.3");
+        assert_eq!(p.address(), "10.0.0.9:4662");
+        assert_eq!(p.upload_state, upload_state::NONE);
+        assert_eq!(p.upload_state_text(), "");
+        let mut q = p.clone();
+        q.upload_state = upload_state::ON_QUEUE;
+        assert_eq!(q.upload_state_text(), "On Queue");
     }
 }

@@ -1240,6 +1240,52 @@ async fn remule_gui_s_friends_against_a_running_daemon() {
         .unwrap();
 }
 
+/// remule-gui's client lists against a running remuled: a link with a
+/// source (in TEST-NET-3: never reached, never filtered as LAN) gives a
+/// download source, which the incremental update lists as a client, whole,
+/// with its address and no upload state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remule_gui_s_clients_against_a_running_daemon() {
+    use remule_ec::updates::{upload_state, Updates};
+    let (_d, ec_port, daemon) = searching_daemon("gui-clients", Vec::new()).await;
+    tokio::task::spawn_blocking(move || {
+        let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        let link = format!(
+            "ed2k://|file|With%20Source.iso|5000000|{}|/|sources,203.0.113.5:4662|/",
+            "CD".repeat(16)
+        );
+        c.add_links(&[link]).unwrap();
+        let mut u = Updates::default();
+        let mut clients = Vec::new();
+        for _ in 0..100 {
+            clients = c.update(&mut u).unwrap().clients;
+            if !clients.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!clients.is_empty(), "the source is listed as a client");
+        let p = &clients[0];
+        assert_eq!(p.address(), "203.0.113.5:4662");
+        assert_ne!(p.upload_state, upload_state::UPLOADING);
+        // Read again: still whole, though nothing may have changed.
+        let again = c.update(&mut u).unwrap().clients;
+        let same = again
+            .iter()
+            .find(|x| x.ecid == p.ecid)
+            .expect("still listed");
+        assert_eq!(same.address(), p.address());
+        let _ = c.request(&Packet::new(EC_OP_SHUTDOWN));
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
+}
+
 /// A server reached only over UDP that answers source requests: each file
 /// asked about gets two sources, the answers packed in one datagram. The
 /// requests (opcode, then payload) are told on `asked`.

@@ -218,61 +218,67 @@ impl App {
         let mut cancel = false;
         let mut copy_links: Option<String> = None;
         let downloads = &self.downloads;
-        let dbl = table::show(
-            ui,
-            "downloads",
-            &mut self.downloads_table,
-            downloads,
-            pf_id,
-            &cols,
-            |ui, _f, sel| {
-                let targets: Vec<(model::Hash, u32)> = downloads
-                    .iter()
-                    .filter(|f| sel.contains(&pf_id(f)))
-                    .map(|f| (f.hash, f.ecid))
-                    .collect();
-                for (label, cmd) in [
-                    ("Pause", PartFileCmd::Pause),
-                    ("Resume", PartFileCmd::Resume),
-                    ("Stop", PartFileCmd::Stop),
-                ] {
-                    if ui.button(label).clicked() {
-                        action = Some((cmd, targets.clone()));
-                        ui.close_menu();
-                    }
-                }
-                ui.menu_button("Priority", |ui| {
-                    for (label, p) in [
-                        ("Low", model::PR_LOW),
-                        ("Normal", model::PR_NORMAL),
-                        ("High", model::PR_HIGH),
-                        ("Auto", model::PR_AUTO),
-                    ] {
-                        if ui.button(label).clicked() {
-                            prio = Some(p);
-                            ui.close_menu();
-                        }
-                    }
-                });
-                ui.separator();
-                if ui.button("Copy ed2k link").clicked() {
-                    copy_links = Some(
-                        downloads
+        // The downloads above, the clients below (aMule's transfer window).
+        let list_height = (ui.available_height() * 0.62).max(160.0);
+        let dbl = ui
+            .allocate_ui(egui::vec2(ui.available_width(), list_height), |ui| {
+                table::show(
+                    ui,
+                    "downloads",
+                    &mut self.downloads_table,
+                    downloads,
+                    pf_id,
+                    &cols,
+                    |ui, _f, sel| {
+                        let targets: Vec<(model::Hash, u32)> = downloads
                             .iter()
                             .filter(|f| sel.contains(&pf_id(f)))
-                            .map(|f| f.ed2k_link.clone())
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                    );
-                    ui.close_menu();
-                }
-                ui.separator();
-                if ui.button("Cancel…").clicked() {
-                    cancel = true;
-                    ui.close_menu();
-                }
-            },
-        );
+                            .map(|f| (f.hash, f.ecid))
+                            .collect();
+                        for (label, cmd) in [
+                            ("Pause", PartFileCmd::Pause),
+                            ("Resume", PartFileCmd::Resume),
+                            ("Stop", PartFileCmd::Stop),
+                        ] {
+                            if ui.button(label).clicked() {
+                                action = Some((cmd, targets.clone()));
+                                ui.close_menu();
+                            }
+                        }
+                        ui.menu_button("Priority", |ui| {
+                            for (label, p) in [
+                                ("Low", model::PR_LOW),
+                                ("Normal", model::PR_NORMAL),
+                                ("High", model::PR_HIGH),
+                                ("Auto", model::PR_AUTO),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    prio = Some(p);
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        ui.separator();
+                        if ui.button("Copy ed2k link").clicked() {
+                            copy_links = Some(
+                                downloads
+                                    .iter()
+                                    .filter(|f| sel.contains(&pf_id(f)))
+                                    .map(|f| f.ed2k_link.clone())
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            );
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Cancel…").clicked() {
+                            cancel = true;
+                            ui.close_menu();
+                        }
+                    },
+                )
+            })
+            .inner;
         if let Some(i) = dbl {
             // Double-click toggles pause, like the download list's default action.
             let f = &self.downloads[i];
@@ -298,6 +304,156 @@ impl App {
         if let Some(text) = copy_links {
             copy(ui, text);
             self.notify(true, "ed2k link copied");
+        }
+        ui.separator();
+        self.clients_panel(ui);
+    }
+
+    /// The tabs under the downloads: the upload slots, the upload queue,
+    /// and every client known (aMule's `UploadListCtrl`, `QueueListCtrl`,
+    /// `ClientListCtrl`).
+    fn clients_panel(&mut self, ui: &mut Ui) {
+        use crate::app::ClientsTab;
+        use remule_ec::updates::{upload_state, Peer};
+        let count = |s: u8| self.clients.iter().filter(|c| c.upload_state == s).count();
+        let (up, queue, all) = (
+            count(upload_state::UPLOADING),
+            count(upload_state::ON_QUEUE),
+            self.clients.len(),
+        );
+        ui.horizontal(|ui| {
+            for (tab, label) in [
+                (ClientsTab::Uploads, format!("Uploads ({up})")),
+                (ClientsTab::Queue, format!("Queue ({queue})")),
+                (ClientsTab::Clients, format!("Clients ({all})")),
+            ] {
+                if ui
+                    .selectable_label(self.clients_tab == tab, label)
+                    .clicked()
+                {
+                    self.clients_tab = tab;
+                }
+            }
+        });
+        let shown: Vec<Peer> = self
+            .clients
+            .iter()
+            .filter(|c| match self.clients_tab {
+                ClientsTab::Uploads => c.upload_state == upload_state::UPLOADING,
+                ClientsTab::Queue => c.upload_state == upload_state::ON_QUEUE,
+                ClientsTab::Clients => true,
+            })
+            .cloned()
+            .collect();
+        let cols: Vec<Col<Peer>> = vec![
+            Col {
+                title: "User name",
+                width: Column::initial(150.0).clip(true),
+                cmp: |a, b| by_name(&a.name, &b.name),
+                show: |ui, c| {
+                    let name = if c.is_friend {
+                        format!("★ {}", c.name)
+                    } else {
+                        c.name.clone()
+                    };
+                    ui.label(name).on_hover_text(c.address());
+                },
+            },
+            Col {
+                title: "Client software",
+                width: Column::initial(130.0).clip(true),
+                cmp: |a, b| (a.software, &a.version).cmp(&(b.software, &b.version)),
+                show: |ui, c| {
+                    ui.label(c.software_text());
+                },
+            },
+            Col {
+                title: "File",
+                width: Column::remainder().at_least(120.0).clip(true),
+                cmp: |a, b| by_name(&a.upload_file, &b.upload_file),
+                show: |ui, c| {
+                    ui.label(&c.upload_file);
+                },
+            },
+            Col {
+                title: "Speed",
+                width: Column::initial(80.0),
+                cmp: |a, b| a.up_speed.cmp(&b.up_speed),
+                show: |ui, c| right(ui, fmt::speed(c.up_speed)),
+            },
+            Col {
+                title: "Transferred",
+                width: Column::initial(90.0),
+                cmp: |a, b| a.session_up.cmp(&b.session_up),
+                show: |ui, c| right(ui, fmt::bytes(c.session_up)),
+            },
+            Col {
+                title: "Queue",
+                width: Column::initial(60.0),
+                cmp: |a, b| a.waiting_position.cmp(&b.waiting_position),
+                show: |ui, c| {
+                    right(
+                        ui,
+                        if c.waiting_position > 0 {
+                            c.waiting_position.to_string()
+                        } else {
+                            String::new()
+                        },
+                    )
+                },
+            },
+            Col {
+                title: "Status",
+                width: Column::initial(80.0),
+                cmp: |a, b| a.upload_state.cmp(&b.upload_state),
+                show: |ui, c| {
+                    ui.label(c.upload_state_text());
+                },
+            },
+            Col {
+                title: "Address",
+                width: Column::initial(140.0),
+                cmp: |a, b| (a.ip, a.port).cmp(&(b.ip, b.port)),
+                show: |ui, c| {
+                    ui.label(c.address());
+                },
+            },
+        ];
+        let mut browse = None;
+        let mut befriend = None;
+        table::show(
+            ui,
+            "clients",
+            &mut self.clients_table,
+            &shown,
+            |c| u64::from(c.ecid),
+            &cols,
+            |ui, c, _sel| {
+                if ui.button("View files").clicked() {
+                    browse = Some(c.ecid);
+                    ui.close_menu();
+                }
+                if !c.is_friend && ui.button("Add to friends").clicked() {
+                    befriend = Some(c.ecid);
+                    ui.close_menu();
+                }
+                if ui.button("Copy address").clicked() {
+                    copy(ui, c.address());
+                    ui.close_menu();
+                }
+            },
+        );
+        if let Some(ecid) = browse {
+            self.worker.job(move |c| {
+                c.client_browse(ecid)
+                    .map(|_| "Asked for the client's files: they come as a search".to_owned())
+            });
+        }
+        if let Some(ecid) = befriend {
+            self.worker.job(move |c| {
+                c.friend_add_client(ecid)
+                    .map(|()| "Added to friends".to_owned())
+            });
         }
     }
 

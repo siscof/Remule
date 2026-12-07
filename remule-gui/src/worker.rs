@@ -54,6 +54,8 @@ pub enum Update {
     Servers(Vec<Server>),
     Search(Vec<SearchResult>, SearchProgress),
     Friends(Vec<remule_ec::updates::Friend>),
+    /// The upload slots, the queue and the sources' peers.
+    Clients(Vec<remule_ec::updates::Peer>),
     /// The outcome of a user command, for the notice area.
     Notice {
         ok: bool,
@@ -298,11 +300,13 @@ impl Loop {
             self.due.servers = Some(Instant::now());
             let _ = self.out.send(Update::Servers(s));
         }
-        // The incremental update: the friends, for their page.
-        if page == Page::Messages && stale(self.due.update, secs(2)) {
+        // The incremental update: the friends and the clients, for the
+        // pages that show them.
+        if matches!(page, Page::Messages | Page::Transfers) && stale(self.due.update, secs(2)) {
             let v = c.update(&mut self.updates)?;
             self.due.update = Some(Instant::now());
             let _ = self.out.send(Update::Friends(v.friends));
+            let _ = self.out.send(Update::Clients(v.clients));
         }
         // The shared list can be large; fetch it only for its own page.
         if page == Page::Shared && stale(self.due.shared, secs(10)) {

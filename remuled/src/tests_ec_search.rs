@@ -1240,6 +1240,57 @@ async fn remule_gui_s_friends_against_a_running_daemon() {
         .unwrap();
 }
 
+/// remule-gui's comment dialog against a running remuled: a shared file
+/// commented and rated, read back with the shared list; cleared again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remule_gui_s_shared_comments_against_a_running_daemon() {
+    let (d, ec_port, daemon) = searching_daemon("gui-comment", Vec::new()).await;
+    std::fs::write(d.0.join("Incoming").join("shared note.txt"), b"commented").unwrap();
+    tokio::task::spawn_blocking(move || {
+        let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        c.shared_reload().unwrap();
+        let mut file = None;
+        for _ in 0..100 {
+            file = c
+                .shared_files()
+                .unwrap()
+                .into_iter()
+                .find(|f| f.name == "shared note.txt");
+            if file.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let f = file.expect("the file is shared");
+        assert_eq!((f.comment.as_str(), f.rating), ("", 0));
+        c.set_shared_comment(f.hash, "very good", 4).unwrap();
+        let g = c
+            .shared_files()
+            .unwrap()
+            .into_iter()
+            .find(|x| x.hash == f.hash)
+            .unwrap();
+        assert_eq!((g.comment.as_str(), g.rating), ("very good", 4));
+        assert!(g.others.is_empty());
+        c.set_shared_comment(f.hash, "", 0).unwrap();
+        let h = c
+            .shared_files()
+            .unwrap()
+            .into_iter()
+            .find(|x| x.hash == f.hash)
+            .unwrap();
+        assert_eq!((h.comment.as_str(), h.rating), ("", 0));
+        let _ = c.request(&Packet::new(EC_OP_SHUTDOWN));
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
+}
+
 /// remule-gui's preferences dialog against a running remuled: the
 /// general and connection settings read, changed (the nick, the limits,
 /// the sources per file, Kad off) and read back as set; the ports left.

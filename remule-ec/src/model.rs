@@ -464,6 +464,13 @@ pub struct SharedFile {
     pub on_queue: u64,
     pub upload_speed: u64,
     pub ed2k_link: String,
+    /// Our comment and rating of it (0 to 5), told to its downloaders and
+    /// published on Kad.
+    pub comment: String,
+    pub rating: u8,
+    /// Others' (the Kad notes found).
+    pub others: Vec<FileComment>,
+    pub kad_comment_searching: bool,
 }
 
 impl SharedFile {
@@ -488,6 +495,10 @@ impl SharedFile {
             on_queue: t.child_int(EC_TAG_KNOWNFILE_ON_QUEUE),
             upload_speed: t.child_int(EC_TAG_KNOWNFILE_UPLOAD_SPEED),
             ed2k_link: t.child_str(EC_TAG_PARTFILE_ED2K_LINK),
+            comment: t.child_str(EC_TAG_KNOWNFILE_COMMENT),
+            rating: t.child_int(EC_TAG_KNOWNFILE_RATING).min(5) as u8,
+            others: comments_of(t),
+            kad_comment_searching: t.child_int(EC_TAG_PARTFILE_KAD_COMMENT_SEARCHING) != 0,
         }
     }
 }
@@ -902,6 +913,21 @@ impl Client {
         } else {
             cats
         })
+    }
+
+    /// `EC_OP_SHARED_FILE_SET_COMMENT`: our comment and rating of a shared
+    /// file (neither: none).
+    pub fn set_shared_comment(
+        &mut self,
+        hash: Hash,
+        comment: &str,
+        rating: u8,
+    ) -> Result<(), Error> {
+        let p = Packet::new(EC_OP_SHARED_FILE_SET_COMMENT)
+            .with(Tag::hash(EC_TAG_KNOWNFILE, hash))
+            .with(Tag::string(EC_TAG_KNOWNFILE_COMMENT, comment))
+            .with(Tag::int(EC_TAG_KNOWNFILE_RATING, rating.min(5).into()));
+        check(self.request(&p)?).map(drop)
     }
 
     /// The general and connection preferences (`EC_OP_GET_PREFERENCES`).

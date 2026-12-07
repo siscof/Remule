@@ -96,6 +96,9 @@ pub struct App {
     pub prefs_open: bool,
     /// The category being edited, in its dialog.
     pub category_edit: Option<remule_ec::model::Category>,
+    /// A shared file's comment and rating being edited: its hash and name,
+    /// the comment, the rating.
+    pub comment_edit: Option<(remule_ec::model::Hash, String, String, u8)>,
     pub prefs_edit: Option<remule_ec::model::CorePrefs>,
     /// The download categories, the one shown (0: all), a new one's title.
     pub categories: Vec<remule_ec::model::Category>,
@@ -169,6 +172,7 @@ impl App {
             stats_tree: None,
             prefs_open: false,
             category_edit: None,
+            comment_edit: None,
             prefs_edit: None,
             categories: Vec::new(),
             category_shown: 0,
@@ -578,6 +582,7 @@ impl eframe::App for App {
         self.cancel_dialog(ctx);
         self.prefs_dialog(ctx);
         self.category_dialog(ctx);
+        self.comment_dialog(ctx);
         self.notices(ctx);
     }
 

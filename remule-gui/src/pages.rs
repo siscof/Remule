@@ -2601,8 +2601,9 @@ impl App {
         let table_height = ui.available_height() - log_height - 40.0;
         let mut connect_to = None;
         let mut remove = None;
-        let mut set_static: Option<(u32, bool)> = None;
-        let mut set_prio: Option<(u32, u32)> = None;
+        let mut set_static: Option<(Vec<u32>, bool)> = None;
+        let mut set_prio: Option<(Vec<u32>, u32)> = None;
+        let mut remove_all = false;
         let mut server_details = None;
         let server_ids = &self.server_ids;
         let servers_shown: Vec<Server> = self
@@ -2648,31 +2649,70 @@ impl App {
                         ui.close_menu();
                     }
                     ui.separator();
-                    // By its ECID, as amulegui addresses it; known once the
-                    // incremental update has told it.
-                    let ecid = server_ids
+                    // Every server selected, as `CServerListCtrl` acts on
+                    // them, each by its ECID as amulegui addresses it
+                    // (known once the incremental update has told it).
+                    let chosen: Vec<&Server> = servers
                         .iter()
-                        .find(|i| i.ip == s.ip && i.port == s.port)
-                        .map(|i| i.ecid);
-                    ui.add_enabled_ui(ecid.is_some(), |ui| {
-                        let mut on = s.is_static;
-                        if ui.checkbox(&mut on, "Static server").clicked() {
-                            set_static = ecid.map(|e| (e, on));
+                        .filter(|x| sel.contains(&server_id(x)))
+                        .collect();
+                    let n = chosen.len();
+                    let ecids: Vec<u32> = chosen
+                        .iter()
+                        .filter_map(|x| {
+                            server_ids
+                                .iter()
+                                .find(|i| i.ip == x.ip && i.port == x.port)
+                                .map(|i| i.ecid)
+                        })
+                        .collect();
+                    let plural = |one: &str, many: &str| {
+                        if n > 1 {
+                            many.to_owned()
+                        } else {
+                            one.to_owned()
+                        }
+                    };
+                    ui.add_enabled_ui(!ecids.is_empty(), |ui| {
+                        if ui
+                            .button(plural("Mark server as static", "Mark servers as static"))
+                            .clicked()
+                        {
+                            set_static = Some((ecids.clone(), true));
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button(plural(
+                                "Mark server as non-static",
+                                "Mark servers as non-static",
+                            ))
+                            .clicked()
+                        {
+                            set_static = Some((ecids.clone(), false));
                             ui.close_menu();
                         }
                         ui.menu_button("Priority", |ui| {
                             // SRV_PR_*: 2 low, 0 normal, 1 high.
                             for (label, p) in [("Low", 2), ("Normal", 0), ("High", 1)] {
-                                if ui.radio(u64::from(p) == s.priority, label).clicked() {
-                                    set_prio = ecid.map(|e| (e, p));
+                                let all = chosen.iter().all(|x| x.priority == u64::from(p));
+                                if ui.radio(all, label).clicked() {
+                                    set_prio = Some((ecids.clone(), p));
                                     ui.close_menu();
                                 }
                             }
                         });
                     });
                     ui.separator();
-                    if ui.button("Remove server").clicked() {
-                        remove = Some((s.ip, s.port));
+                    if ui
+                        .button(plural("Remove server", "Remove servers"))
+                        .clicked()
+                    {
+                        remove = Some(chosen.iter().map(|x| (x.ip, x.port)).collect::<Vec<_>>());
+                        ui.close_menu();
+                    }
+                    // `MP_REMOVEALL`, once confirmed.
+                    if ui.button("Remove all servers").clicked() {
+                        remove_all = true;
                         ui.close_menu();
                     }
                 },
@@ -2690,17 +2730,44 @@ impl App {
         if server_details.is_some() {
             self.details = server_details;
         }
-        if let Some((ecid, on)) = set_static {
-            self.worker
-                .job(move |c| c.server_set_static(ecid, on).map(|()| String::new()));
+        if let Some((ecids, on)) = set_static {
+            self.worker.job(move |c| {
+                for e in &ecids {
+                    c.server_set_static(*e, on)?;
+                }
+                Ok(String::new())
+            });
         }
-        if let Some((ecid, p)) = set_prio {
-            self.worker
-                .job(move |c| c.server_set_priority(ecid, p).map(|()| String::new()));
+        if let Some((ecids, p)) = set_prio {
+            self.worker.job(move |c| {
+                for e in &ecids {
+                    c.server_set_priority(*e, p)?;
+                }
+                Ok(String::new())
+            });
         }
-        if let Some((ip, port)) = remove {
-            self.worker
-                .job(move |c| c.server_remove(ip, port).map(|()| String::new()));
+        if let Some(addrs) = remove {
+            self.worker.job(move |c| {
+                for (ip, port) in &addrs {
+                    c.server_remove(*ip, *port)?;
+                }
+                Ok(String::new())
+            });
+        }
+        if remove_all && !self.servers.is_empty() {
+            let addrs: Vec<([u8; 4], u16)> = self.servers.iter().map(|s| (s.ip, s.port)).collect();
+            self.confirm = Some(Confirm {
+                title: "Remove all servers?",
+                question: format!("Remove every server ({}) from the list?", addrs.len()),
+                names: Vec::new(),
+                button: "Remove all servers",
+                job: Box::new(move |c| {
+                    for (ip, port) in &addrs {
+                        c.server_remove(*ip, *port)?;
+                    }
+                    Ok(format!("Removed {} server(s)", addrs.len()))
+                }),
+            });
         }
         let gone: Vec<&Server> = servers_shown
             .iter()

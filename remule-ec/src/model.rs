@@ -368,6 +368,11 @@ pub struct Stats {
     pub shared_files: u64,
     pub uptime_secs: u64,
     pub active_connections: u64,
+    /// The daemon's own CPU time and resident memory, where it can tell
+    /// them (`EC_TAG_STATS_CPU_MILLISECONDS`,
+    /// `EC_TAG_STATS_RESIDENT_MEMORY_BYTES`).
+    pub cpu_ms: Option<u64>,
+    pub resident_bytes: Option<u64>,
     pub temp_free: Option<u64>,
     pub incoming_free: Option<u64>,
     /// The daemon's last version check, once one has finished.
@@ -393,6 +398,26 @@ pub struct VersionCheck {
 }
 
 impl Stats {
+    /// The daemon's CPU time and its average share of one core since it
+    /// started: "1m 2s (3.4%)"; None when it does not tell it.
+    pub fn cpu_text(&self) -> Option<String> {
+        let ms = self.cpu_ms?;
+        let mut t = if ms < 60_000 {
+            format!("{:.1} s", ms as f64 / 1000.0)
+        } else {
+            let s = ms / 1000;
+            if s < 3600 {
+                format!("{}m {}s", s / 60, s % 60)
+            } else {
+                format!("{}h {}m", s / 3600, s % 3600 / 60)
+            }
+        };
+        if self.uptime_secs > 0 {
+            t += &format!(" ({:.1}%)", ms as f64 / 10.0 / self.uptime_secs as f64);
+        }
+        Some(t)
+    }
+
     fn from_packet(p: &Packet) -> Self {
         let g = |n| p.tag(n).map_or(0, Tag::as_int);
         Stats {
@@ -417,6 +442,8 @@ impl Stats {
             shared_files: g(EC_TAG_STATS_SHARED_FILE_COUNT),
             uptime_secs: g(EC_TAG_STATS_UPTIME_SECONDS),
             active_connections: g(EC_TAG_STATS_ACTIVE_CONNECTIONS),
+            cpu_ms: p.tag(EC_TAG_STATS_CPU_MILLISECONDS).map(Tag::as_int),
+            resident_bytes: p.tag(EC_TAG_STATS_RESIDENT_MEMORY_BYTES).map(Tag::as_int),
             temp_free: p.tag(EC_TAG_STATS_TEMP_FREE_SPACE).map(Tag::as_int),
             incoming_free: p.tag(EC_TAG_STATS_INCOMING_FREE_SPACE).map(Tag::as_int),
             version_check: p
@@ -3212,6 +3239,18 @@ mod tests {
         bad[12..14].copy_from_slice(&[0x0F, 0xFF]); // out of order
         assert!(KadDistribution::decode(&bad).is_none());
         assert!(KadDistribution::decode(&w[..20]).is_none());
+    }
+
+    /// The daemon's CPU time, with its average share since it started.
+    #[test]
+    fn cpu_told() {
+        let mut s = Stats::default();
+        assert_eq!(s.cpu_text(), None);
+        s.cpu_ms = Some(1500);
+        assert_eq!(s.cpu_text().unwrap(), "1.5 s");
+        s.cpu_ms = Some(90_000);
+        s.uptime_secs = 3600;
+        assert_eq!(s.cpu_text().unwrap(), "1m 30s (2.5%)");
     }
 
     /// The buddy's line, as `UpdateKadInfo` words it.

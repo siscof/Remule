@@ -3284,6 +3284,13 @@ impl App {
                         "Incoming free space",
                         s.incoming_free.map_or("—".into(), fmt::bytes),
                     );
+                    // The daemon's own load, when it tells it.
+                    if let Some(cpu) = s.cpu_text() {
+                        row(ui, "Daemon CPU time", cpu);
+                    }
+                    if let Some(rss) = s.resident_bytes {
+                        row(ui, "Daemon memory", fmt::bytes(rss));
+                    }
                 });
         });
         // aMule's statistics tree (`StatisticsDlg`'s tree), as the daemon

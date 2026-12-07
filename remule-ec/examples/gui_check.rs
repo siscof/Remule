@@ -149,6 +149,15 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         format!("connected since {:?}", s.conn.ed2k_since),
     )?;
     println!("ok: connected since {:?}", s.conn.ed2k_since);
+    // The daemon's own load (both run on Linux in CI).
+    check(
+        s.cpu_ms.is_some() && s.resident_bytes.is_some_and(|b| b > 0),
+        format!("CPU {:?}, memory {:?}", s.cpu_ms, s.resident_bytes),
+    )?;
+    println!(
+        "ok: the daemon's CPU time {:?} ms, memory {:?} bytes",
+        s.cpu_ms, s.resident_bytes
+    );
 
     // Networks: the server list.
     let servers = c.servers().map_err(e)?;

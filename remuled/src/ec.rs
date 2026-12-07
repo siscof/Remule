@@ -960,6 +960,13 @@ pub fn stats_reply(s: &Status, detail: u8) -> Packet {
             .with(int(EC_TAG_STATS_TOTAL_SENT_BYTES, s.total_sent))
             .with(int(EC_TAG_STATS_TOTAL_RECEIVED_BYTES, s.total_received))
             .with(int(EC_TAG_STATS_SHARED_FILE_COUNT, s.shared_files.into()));
+        // The daemon's own CPU time and memory, where they can be told.
+        if let Some(cpu) = crate::process_usage::cpu_milliseconds() {
+            p = p.with(int(EC_TAG_STATS_CPU_MILLISECONDS, cpu));
+        }
+        if let Some(rss) = crate::process_usage::resident_bytes() {
+            p = p.with(int(EC_TAG_STATS_RESIDENT_MEMORY_BYTES, rss));
+        }
         // The Downloads and Shared Files panels' disk space.
         for (tag, free) in [
             (EC_TAG_STATS_TEMP_FREE_SPACE, s.temp_free),

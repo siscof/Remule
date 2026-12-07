@@ -48,6 +48,7 @@ pub mod http;
 pub mod kad;
 pub mod onlinesig;
 pub mod prefs;
+pub mod process_usage;
 pub mod server_conn;
 pub mod server_stats;
 pub mod server_udp;

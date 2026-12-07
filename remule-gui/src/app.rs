@@ -771,6 +771,12 @@ impl App {
         // files among them.
         o.capabilities
             .push(remule_ec::codes::EC_TAG_CAN_MULTI_SEARCH);
+        // The daemon's searches listed and its shared folders set, each
+        // sent only once it echoes that it serves them.
+        o.capabilities.extend([
+            remule_ec::codes::EC_TAG_CAN_SEARCH_LIST,
+            remule_ec::codes::EC_TAG_CAN_SHAREDDIRS_CONFIG,
+        ]);
         self.reconnect = None;
         self.session = Some(o.clone());
         self.worker.connect(o);

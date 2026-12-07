@@ -69,6 +69,9 @@ pub struct PrefsEdit {
     pub remote: RemotePrefs,
     /// "Update now" pressed: fetched once applied.
     pub geoip_fetch: bool,
+    /// Whether the daemon lets its shared folders be read and set
+    /// (`EC_TAG_CAN_SHAREDDIRS_CONFIG` echoed); else they are neither.
+    pub shared_config: bool,
     /// The shared folders as read, and as edited.
     pub shared_read: Vec<SharedDir>,
     pub shared: Vec<SharedDir>,
@@ -422,6 +425,46 @@ pub fn folder_fields(ui: &mut Ui, p: &mut PrefsEdit) {
     );
     ui.separator();
     ui.strong("Shared folders");
+    // As amulegui: only with a daemon that serves them.
+    if !p.shared_config {
+        ui.label(
+            egui::RichText::new("This daemon does not let its shared folders be set from here.")
+                .weak(),
+        );
+    } else {
+        shared_folders(ui, p);
+    }
+    ui.separator();
+    let d = &mut p.dirs;
+    ui.checkbox(&mut d.share_hidden, "Share hidden files");
+    ui.checkbox(
+        &mut d.auto_rescan,
+        "Rescan the shared folders when they change",
+    );
+    ui.add_enabled(
+        false,
+        egui::Checkbox::new(
+            &mut d.follow_symlinks,
+            "Follow symbolic links (set on the daemon)",
+        ),
+    );
+    // Where remote folder settings may point (the daemon's own).
+    if !d.allowed_roots.is_empty() {
+        ui.label(
+            egui::RichText::new(format!(
+                "Folders set from here must be under: {}",
+                d.allowed_roots.join(", ")
+            ))
+            .weak(),
+        );
+    }
+    ui.label("Leave out of sharing (separated by ;):");
+    ui.add(egui::TextEdit::singleline(&mut d.exclude_patterns).desired_width(360.0));
+    ui.checkbox(&mut d.exclude_regex, "The patterns are regular expressions");
+}
+
+/// The shared folders listed, added and removed.
+fn shared_folders(ui: &mut Ui, p: &mut PrefsEdit) {
     let mut remove = None;
     egui::ScrollArea::vertical()
         .max_height(140.0)
@@ -457,33 +500,6 @@ pub fn folder_fields(ui: &mut Ui, p: &mut PrefsEdit) {
             p.shared.push(f);
         }
     });
-    ui.separator();
-    let d = &mut p.dirs;
-    ui.checkbox(&mut d.share_hidden, "Share hidden files");
-    ui.checkbox(
-        &mut d.auto_rescan,
-        "Rescan the shared folders when they change",
-    );
-    ui.add_enabled(
-        false,
-        egui::Checkbox::new(
-            &mut d.follow_symlinks,
-            "Follow symbolic links (set on the daemon)",
-        ),
-    );
-    // Where remote folder settings may point (the daemon's own).
-    if !d.allowed_roots.is_empty() {
-        ui.label(
-            egui::RichText::new(format!(
-                "Folders set from here must be under: {}",
-                d.allowed_roots.join(", ")
-            ))
-            .weak(),
-        );
-    }
-    ui.label("Leave out of sharing (separated by ;):");
-    ui.add(egui::TextEdit::singleline(&mut d.exclude_patterns).desired_width(360.0));
-    ui.checkbox(&mut d.exclude_regex, "The patterns are regular expressions");
 }
 
 /// What applying the shared folders told: the ones refused and why.
@@ -1281,7 +1297,7 @@ impl App {
                         c.geoip_update_now()?;
                     }
                     let mut told = String::new();
-                    if ch.shared {
+                    if ch.shared && p.shared_config {
                         let refused = c.set_shared_dirs(&p.shared)?;
                         if !refused.is_empty() {
                             told = format!("Not shared:{}", refused_text(&refused));
@@ -1412,6 +1428,7 @@ mod tests {
             servers: Default::default(),
             security: Default::default(),
             dirs: Default::default(),
+            shared_config: true,
             shared_read: Vec::new(),
             shared: Vec::new(),
             new_shared: Default::default(),

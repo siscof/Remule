@@ -118,9 +118,22 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     // As the GUI connects: its own name, and the chat it keeps.
     let mut opts = ConnectOptions::new(host, port, srp::password_digest(password));
     opts.client_name = "remule-gui".into();
-    opts.capabilities = vec![EC_TAG_CAN_CHAT_SESSIONS, EC_TAG_CAN_CHAT_PEER_HASH];
+    opts.capabilities = vec![
+        EC_TAG_CAN_CHAT_SESSIONS,
+        EC_TAG_CAN_CHAT_PEER_HASH,
+        EC_TAG_CAN_SEARCH_LIST,
+        EC_TAG_CAN_SHAREDDIRS_CONFIG,
+    ];
     let mut c = Client::connect(&opts).map_err(e)?;
     println!("ok: logged in to {}", c.info().version);
+    // The requests the GUI sends only once echoed: both daemons serve them.
+    for (cap, what) in [
+        (EC_TAG_CAN_SEARCH_LIST, "the search list"),
+        (EC_TAG_CAN_SHAREDDIRS_CONFIG, "the shared folders' settings"),
+    ] {
+        check(c.info().echoed(cap), format!("{what} not echoed"))?;
+    }
+    println!("ok: the search list and shared folders' settings echoed");
 
     // The status bar: connected to the server, with a HighID.
     until(&mut c, 60, "connected to the server", &|c| {

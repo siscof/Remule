@@ -1847,6 +1847,19 @@ pub struct SearchResult {
     /// `CSearchFile::DownloadStatus`; see [`SearchResult::status_text`].
     pub status: u64,
     pub parent: Option<u32>,
+    /// Its sources by network, when the daemon tells them
+    /// (`EC_TAG_SEARCHFILE_ED2K_SOURCES`, `_KAD_SOURCES`).
+    pub ed2k_sources: Option<u64>,
+    pub kad_sources: Option<u64>,
+    /// The folder a browsed peer keeps it in (`EC_TAG_SEARCHFILE_DIRECTORY`).
+    pub directory: String,
+    /// Its media metadata, as the server or Kad told it (`FT_MEDIA_*`).
+    pub media_length: u64,
+    pub media_bitrate: u64,
+    pub media_codec: String,
+    pub media_artist: String,
+    pub media_album: String,
+    pub media_title: String,
 }
 
 impl SearchResult {
@@ -1863,7 +1876,65 @@ impl SearchResult {
             complete_sources: t.child_int(EC_TAG_PARTFILE_SOURCE_COUNT_XFER),
             status: t.child_int(EC_TAG_PARTFILE_STATUS),
             parent: t.child(EC_TAG_SEARCH_PARENT).map(|p| p.as_int() as u32),
+            ed2k_sources: t.child(EC_TAG_SEARCHFILE_ED2K_SOURCES).map(Tag::as_int),
+            kad_sources: t.child(EC_TAG_SEARCHFILE_KAD_SOURCES).map(Tag::as_int),
+            directory: t.child_str(EC_TAG_SEARCHFILE_DIRECTORY),
+            media_length: t.child_int(EC_TAG_KNOWNFILE_MEDIA_LENGTH),
+            media_bitrate: t.child_int(EC_TAG_KNOWNFILE_MEDIA_BITRATE),
+            media_codec: t.child_str(EC_TAG_KNOWNFILE_MEDIA_CODEC),
+            media_artist: t.child_str(EC_TAG_KNOWNFILE_MEDIA_ARTIST),
+            media_album: t.child_str(EC_TAG_KNOWNFILE_MEDIA_ALBUM),
+            media_title: t.child_str(EC_TAG_KNOWNFILE_MEDIA_TITLE),
         }
+    }
+
+    /// The networks told, as `CSearchSourceCount` keeps them: None when
+    /// the daemon told neither.
+    fn networks(&self) -> Option<(u64, u64)> {
+        (self.ed2k_sources.is_some() || self.kad_sources.is_some()).then(|| {
+            (
+                self.ed2k_sources.unwrap_or(0),
+                self.kad_sources.unwrap_or(0),
+            )
+        })
+    }
+
+    /// `FormatSearchSources`: "E:n K:m" by network, or the total.
+    pub fn sources_text(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some((e, k)) = self.networks() {
+            if e > 0 {
+                parts.push(format!("E:{e}"));
+            }
+            if k > 0 {
+                parts.push(format!("K:{k}"));
+            }
+        }
+        if parts.is_empty() {
+            self.sources.to_string()
+        } else {
+            parts.join(" ")
+        }
+    }
+
+    /// `FormatSearchSourcesTooltip`.
+    pub fn sources_tooltip(&self) -> String {
+        let mut t = format!("Estimated availability: {}", self.sources);
+        match self.networks() {
+            Some((e, k)) => {
+                if e > 0 {
+                    t += &format!("\neD2k sources: {e}");
+                }
+                if k > 0 {
+                    t += &format!("\nKad sources: {k}");
+                }
+                if e > 0 && k > 0 {
+                    t += "\nNetwork counts may overlap; they are not added together.";
+                }
+            }
+            None => t += "\nNetwork breakdown unavailable.",
+        }
+        t + &format!("\nComplete sources: {}", self.complete_sources)
     }
 
     pub fn status_text(&self) -> &'static str {
@@ -2909,6 +2980,37 @@ mod tests {
         assert_eq!(f(0, 4).complete_sources_text(), "< 4");
         assert_eq!(f(3, 3).complete_sources_text(), "3");
         assert_eq!(f(2, 9).complete_sources_text(), "2 - 9");
+    }
+
+    /// A result's sources by network, as `FormatSearchSources` puts them.
+    #[test]
+    fn search_sources_by_network() {
+        let r = SearchResult {
+            sources: 7,
+            complete_sources: 2,
+            ..Default::default()
+        };
+        assert_eq!(r.sources_text(), "7");
+        assert!(r
+            .sources_tooltip()
+            .contains("Network breakdown unavailable."));
+        let r = SearchResult {
+            ed2k_sources: Some(5),
+            kad_sources: Some(3),
+            ..r
+        };
+        assert_eq!(r.sources_text(), "E:5 K:3");
+        assert_eq!(
+            r.sources_tooltip(),
+            "Estimated availability: 7\neD2k sources: 5\nKad sources: 3\n\
+             Network counts may overlap; they are not added together.\nComplete sources: 2"
+        );
+        let r = SearchResult {
+            ed2k_sources: Some(0),
+            kad_sources: Some(0),
+            ..r
+        };
+        assert_eq!(r.sources_text(), "7");
     }
 
     /// Codec ids named as aMule names them.

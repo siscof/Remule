@@ -2736,8 +2736,10 @@ impl App {
                 width: Column::initial(90.0),
                 cmp: |a, b| a.sources.cmp(&b.sources),
                 show: |ui, r| {
-                    let t = format!("{} ({})", r.sources, r.complete_sources);
-                    right(ui, RichText::new(t).color(result_colour(r, ui)))
+                    let t = RichText::new(r.sources_text()).color(result_colour(r, ui));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(t).on_hover_text(r.sources_tooltip());
+                    });
                 },
             },
             Col {
@@ -2759,6 +2761,65 @@ impl App {
                             .weak()
                             .size(11.0),
                     );
+                },
+            },
+            Col {
+                title: "Length",
+                width: Column::initial(80.0),
+                cmp: |a, b| a.media_length.cmp(&b.media_length),
+                show: |ui, r| {
+                    ui.label(fmt::media_length(r.media_length));
+                },
+            },
+            Col {
+                title: "Bitrate",
+                width: Column::initial(70.0),
+                cmp: |a, b| a.media_bitrate.cmp(&b.media_bitrate),
+                show: |ui, r| {
+                    if r.media_bitrate > 0 {
+                        ui.label(format!("{} kbps", r.media_bitrate));
+                    }
+                },
+            },
+            Col {
+                title: "Codec",
+                width: Column::initial(70.0),
+                cmp: |a, b| a.media_codec.cmp(&b.media_codec),
+                show: |ui, r| {
+                    ui.label(model::media_codec_label(&r.media_codec));
+                },
+            },
+            Col {
+                title: "Artist",
+                width: Column::initial(120.0).clip(true),
+                cmp: |a, b| by_name(&a.media_artist, &b.media_artist),
+                show: |ui, r| {
+                    ui.label(&r.media_artist);
+                },
+            },
+            Col {
+                title: "Album",
+                width: Column::initial(120.0).clip(true),
+                cmp: |a, b| by_name(&a.media_album, &b.media_album),
+                show: |ui, r| {
+                    ui.label(&r.media_album);
+                },
+            },
+            Col {
+                title: "Title",
+                width: Column::initial(140.0).clip(true),
+                cmp: |a, b| by_name(&a.media_title, &b.media_title),
+                show: |ui, r| {
+                    ui.label(&r.media_title);
+                },
+            },
+            // Filled only for a browse of a peer's files.
+            Col {
+                title: "Folder",
+                width: Column::initial(200.0).clip(true),
+                cmp: |a, b| a.directory.cmp(&b.directory),
+                show: |ui, r| {
+                    ui.label(RichText::new(&r.directory).weak());
                 },
             },
         ];

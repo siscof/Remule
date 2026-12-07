@@ -6,7 +6,7 @@
 //! (a low upload limit caps the download one, a port must be free...).
 
 use eframe::egui::{self, Ui};
-use remule_ec::model::{CorePrefs, FilePrefs, ServerPrefs};
+use remule_ec::model::{CorePrefs, FilePrefs, SecurityPrefs, ServerPrefs, SEE_SHARES};
 
 /// The dialog's pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,6 +14,7 @@ pub enum PrefsPage {
     General,
     Files,
     Servers,
+    Security,
 }
 
 /// What the dialog edits: the three pages' settings, and the page shown.
@@ -22,6 +23,7 @@ pub struct PrefsEdit {
     pub core: CorePrefs,
     pub files: FilePrefs,
     pub servers: ServerPrefs,
+    pub security: SecurityPrefs,
     pub page: PrefsPage,
 }
 
@@ -106,6 +108,60 @@ pub fn server_fields(ui: &mut Ui, s: &mut ServerPrefs) {
         .show(ui, |ui| {
             number(ui, "…after", &mut s.dead_retries, 100, "failed tries");
         });
+}
+
+/// The Security page's fields.
+pub fn security_fields(ui: &mut Ui, s: &mut SecurityPrefs) {
+    ui.strong("IP filter");
+    ui.checkbox(&mut s.filter_clients, "Filter clients");
+    ui.checkbox(&mut s.filter_servers, "Filter servers");
+    egui::Grid::new("prefs_security")
+        .num_columns(3)
+        .show(ui, |ui| {
+            number(
+                ui,
+                "Filter level",
+                &mut s.filter_level,
+                255,
+                "ranges at or below it are blocked",
+            );
+        });
+    ui.checkbox(
+        &mut s.filter_auto_update,
+        "Update the filter at start from:",
+    );
+    ui.add(egui::TextEdit::singleline(&mut s.filter_url).desired_width(360.0));
+    ui.checkbox(&mut s.filter_lan, "Filter LAN addresses");
+    ui.checkbox(&mut s.paranoid, "Paranoid: block when unsure");
+    ui.checkbox(&mut s.filter_system, "Also use the system-wide filter");
+    ui.separator();
+    ui.strong("Protocol obfuscation");
+    ui.checkbox(&mut s.obfuscation_supported, "Support obfuscation");
+    ui.add_enabled_ui(s.obfuscation_supported, |ui| {
+        ui.checkbox(&mut s.obfuscation_requested, "Ask for obfuscation");
+        ui.add_enabled_ui(s.obfuscation_requested, |ui| {
+            ui.checkbox(
+                &mut s.obfuscation_required,
+                "Accept only obfuscated connections",
+            );
+        });
+    });
+    ui.separator();
+    ui.checkbox(&mut s.secure_ident, "Secure user identification");
+    ui.horizontal(|ui| {
+        ui.label("Who can see my shared files:");
+        let shown = SEE_SHARES
+            .get(s.can_see_shares as usize)
+            .copied()
+            .unwrap_or("?");
+        egui::ComboBox::from_id_salt("see_shares")
+            .selected_text(shown)
+            .show_ui(ui, |ui| {
+                for (i, name) in SEE_SHARES.iter().enumerate() {
+                    ui.selectable_value(&mut s.can_see_shares, i as u32, *name);
+                }
+            });
+    });
 }
 
 use crate::app::App;
@@ -371,6 +427,7 @@ impl App {
                             (PrefsPage::General, "General"),
                             (PrefsPage::Files, "Files"),
                             (PrefsPage::Servers, "Server list"),
+                            (PrefsPage::Security, "Security"),
                         ] {
                             ui.selectable_value(&mut p.page, page, label);
                         }
@@ -380,6 +437,7 @@ impl App {
                         PrefsPage::General => fields(ui, &mut p.core),
                         PrefsPage::Files => file_fields(ui, &mut p.files),
                         PrefsPage::Servers => server_fields(ui, &mut p.servers),
+                        PrefsPage::Security => security_fields(ui, &mut p.security),
                     }
                     ui.separator();
                     ui.horizontal(|ui| {
@@ -399,7 +457,8 @@ impl App {
             if let Some(p) = self.prefs_edit.clone() {
                 self.worker.job(move |c| {
                     c.set_core_prefs(&p.core)?;
-                    c.set_file_and_server_prefs(&p.files, &p.servers)
+                    c.set_file_and_server_prefs(&p.files, &p.servers)?;
+                    c.set_security_prefs(&p.security)
                         .map(|()| "Preferences applied".to_owned())
                 });
                 self.prefs_open = false;

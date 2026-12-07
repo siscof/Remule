@@ -302,10 +302,12 @@ impl Loop {
                 let read = |c: &mut Client| {
                     let core = c.core_prefs()?;
                     let (files, servers) = c.file_and_server_prefs()?;
+                    let security = c.security_prefs()?;
                     Ok(crate::prefs::PrefsEdit {
                         core,
                         files,
                         servers,
+                        security,
                         page: crate::prefs::PrefsPage::General,
                     })
                 };

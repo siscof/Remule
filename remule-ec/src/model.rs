@@ -458,6 +458,92 @@ impl ServerPrefs {
     }
 }
 
+/// Who may see the shared files (`EC_TAG_SECURITY_CAN_SEE_SHARES`), as
+/// `PrefsUnifiedDlg` lists them.
+pub const SEE_SHARES: [&str; 3] = ["Everybody", "Friends only", "Nobody"];
+
+/// The Security page (`PrefsUnifiedDlg`'s Security): the IP filter,
+/// protocol obfuscation, who sees the shared files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SecurityPrefs {
+    /// 0 everybody, 1 friends, 2 nobody ([`SEE_SHARES`]).
+    pub can_see_shares: u32,
+    /// Filter clients and servers by `ipfilter.dat`.
+    pub filter_clients: bool,
+    pub filter_servers: bool,
+    /// Ranges at or below this level are blocked (0..=255).
+    pub filter_level: u32,
+    /// Fetch the filter from `filter_url` at start.
+    pub filter_auto_update: bool,
+    pub filter_url: String,
+    pub filter_lan: bool,
+    /// Block when unsure whether an address is filtered.
+    pub paranoid: bool,
+    /// Also read the system-wide filter.
+    pub filter_system: bool,
+    /// Secure user identification.
+    pub secure_ident: bool,
+    /// Protocol obfuscation: supported, asked for, required.
+    pub obfuscation_supported: bool,
+    pub obfuscation_requested: bool,
+    pub obfuscation_required: bool,
+}
+
+impl SecurityPrefs {
+    fn from_packet(p: &Packet) -> SecurityPrefs {
+        let page = page_of(p, EC_TAG_PREFS_SECURITY);
+        let flag = |t: u16| page.is_some_and(|c| c.child(t).is_some());
+        let int = |t: u16| page.map_or(0, |c| c.child_int(t)) as u32;
+        SecurityPrefs {
+            can_see_shares: int(EC_TAG_SECURITY_CAN_SEE_SHARES),
+            filter_clients: flag(EC_TAG_IPFILTER_CLIENTS),
+            filter_servers: flag(EC_TAG_IPFILTER_SERVERS),
+            filter_level: int(EC_TAG_IPFILTER_LEVEL),
+            filter_auto_update: flag(EC_TAG_IPFILTER_AUTO_UPDATE),
+            filter_url: page
+                .map(|c| c.child_str(EC_TAG_IPFILTER_UPDATE_URL))
+                .unwrap_or_default(),
+            filter_lan: flag(EC_TAG_IPFILTER_FILTER_LAN),
+            paranoid: flag(EC_TAG_IPFILTER_PARANOID),
+            filter_system: flag(EC_TAG_IPFILTER_SYSTEM),
+            secure_ident: flag(EC_TAG_SECURITY_USE_SECIDENT),
+            obfuscation_supported: flag(EC_TAG_SECURITY_OBFUSCATION_SUPPORTED),
+            obfuscation_requested: flag(EC_TAG_SECURITY_OBFUSCATION_REQUESTED),
+            obfuscation_required: flag(EC_TAG_SECURITY_OBFUSCATION_REQUIRED),
+        }
+    }
+
+    fn to_tag(&self) -> Tag {
+        let flag = |t: u16, on: bool| Tag::int(t, on.into());
+        Tag::empty(EC_TAG_PREFS_SECURITY)
+            .with(Tag::int(
+                EC_TAG_SECURITY_CAN_SEE_SHARES,
+                self.can_see_shares.into(),
+            ))
+            .with(flag(EC_TAG_IPFILTER_CLIENTS, self.filter_clients))
+            .with(flag(EC_TAG_IPFILTER_SERVERS, self.filter_servers))
+            .with(flag(EC_TAG_IPFILTER_AUTO_UPDATE, self.filter_auto_update))
+            .with(Tag::string(EC_TAG_IPFILTER_UPDATE_URL, &self.filter_url))
+            .with(Tag::int(EC_TAG_IPFILTER_LEVEL, self.filter_level.into()))
+            .with(flag(EC_TAG_IPFILTER_FILTER_LAN, self.filter_lan))
+            .with(flag(EC_TAG_SECURITY_USE_SECIDENT, self.secure_ident))
+            .with(flag(
+                EC_TAG_SECURITY_OBFUSCATION_SUPPORTED,
+                self.obfuscation_supported,
+            ))
+            .with(flag(
+                EC_TAG_SECURITY_OBFUSCATION_REQUESTED,
+                self.obfuscation_requested,
+            ))
+            .with(flag(
+                EC_TAG_SECURITY_OBFUSCATION_REQUIRED,
+                self.obfuscation_required,
+            ))
+            .with(flag(EC_TAG_IPFILTER_PARANOID, self.paranoid))
+            .with(flag(EC_TAG_IPFILTER_SYSTEM, self.filter_system))
+    }
+}
+
 /// A download category (`Category_Struct`): 0 is the default, "all".
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Category {
@@ -1206,6 +1292,37 @@ impl Client {
             .with(f.to_tag())
             .with(s.to_tag());
         check(self.request(&p)?).map(drop)
+    }
+
+    /// The pages `selection` (`EC_PREFS_*`) picks, at full detail.
+    fn prefs_pages(&mut self, selection: u32) -> Result<Packet, Error> {
+        check(
+            self.request(
+                &Packet::new(EC_OP_GET_PREFERENCES)
+                    .with_detail(EC_DETAIL_FULL)
+                    .with(Tag::int(EC_TAG_SELECT_PREFS, selection.into())),
+            )?,
+        )
+    }
+
+    /// Pages set at full detail (every flag by value).
+    fn set_prefs_pages(&mut self, pages: Vec<Tag>) -> Result<(), Error> {
+        let mut p = Packet::new(EC_OP_SET_PREFERENCES).with_detail(EC_DETAIL_FULL);
+        for t in pages {
+            p = p.with(t);
+        }
+        check(self.request(&p)?).map(drop)
+    }
+
+    /// The Security page.
+    pub fn security_prefs(&mut self) -> Result<SecurityPrefs, Error> {
+        Ok(SecurityPrefs::from_packet(
+            &self.prefs_pages(EC_PREFS_SECURITY)?,
+        ))
+    }
+
+    pub fn set_security_prefs(&mut self, s: &SecurityPrefs) -> Result<(), Error> {
+        self.set_prefs_pages(vec![s.to_tag()])
     }
 
     /// The daemon's incoming folder (`EC_PREFS_DIRECTORIES`): a new

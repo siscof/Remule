@@ -1379,6 +1379,14 @@ impl App {
                 });
                 // aMule's "Register aMule for ed2k:// links" and the like.
                 ui.menu_button("Desktop", |ui| {
+                    // `AutostartManager`'s "Start aMule automatically when I
+                    // log in".
+                    let mut at_login = crate::desktop::starts_at_login();
+                    if ui.checkbox(&mut at_login, "Start remule-gui when I log in").changed() {
+                        if let Err(e) = crate::desktop::set_start_at_login(at_login) {
+                            self.notify(false, e);
+                        }
+                    }
                     for (t, label) in DESKTOP_TARGETS {
                         let mut on = crate::desktop::is_handler(t);
                         if ui.checkbox(&mut on, label).changed() {

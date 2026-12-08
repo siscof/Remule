@@ -204,6 +204,41 @@ fn write_collection_type(data: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The entry that starts us at login (`AutostartManager`): the program
+/// alone, no link.
+pub fn autostart_entry(exe: &str) -> String {
+    format!(
+        "[Desktop Entry]\nType=Application\nName=remule-gui\n\
+         Comment=Remote control for aMule and remuled\n\
+         Exec=\"{}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+        exe.replace('\\', "\\\\").replace('"', "\\\"")
+    )
+}
+
+/// Whether we start at login: our entry in the autostart folder.
+pub fn starts_at_login() -> bool {
+    xdg().is_ok_and(|(config, _)| config.join("autostart").join(DESKTOP_ID).exists())
+}
+
+/// Start at login, or not ("Start aMule automatically when I log in").
+pub fn set_start_at_login(on: bool) -> Result<(), String> {
+    let (config, _) = xdg()?;
+    let dir = config.join("autostart");
+    let path = dir.join(DESKTOP_ID);
+    if !on {
+        return match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("Could not remove {}: {e}", path.display()))
+            }
+            _ => Ok(()),
+        };
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("Where is remule-gui? {e}"))?;
+    std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::write(&path, autostart_entry(&exe.display().to_string())))
+        .map_err(|e| format!("Could not write {}: {e}", path.display()))
+}
+
 /// Our desktop entry, written for the program running now.
 fn write_entry(data: &std::path::Path) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("Where is remule-gui? {e}"))?;
@@ -226,6 +261,14 @@ mod tests {
         assert!(e.contains(
             "MimeType=x-scheme-handler/ed2k;x-scheme-handler/magnet;application/x-emule-collection;"
         ));
+    }
+
+    /// Started at login: the program alone, quoted.
+    #[test]
+    fn the_autostart_entry_runs_the_program() {
+        let e = autostart_entry("/opt/my remule/remule-gui");
+        assert!(e.contains("Exec=\"/opt/my remule/remule-gui\"\n"));
+        assert!(!e.contains("%u"));
     }
 
     /// Set in place, added to the section, the section added; taken out;

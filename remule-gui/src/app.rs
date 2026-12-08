@@ -127,6 +127,28 @@ pub fn links_in(text: &str) -> Vec<String> {
     out
 }
 
+/// The ed2k links of the rows selected on `page`: the downloads on
+/// Transfers, the shared files on Shared, none elsewhere.
+fn selected_links(app: &App, page: Page) -> Vec<String> {
+    match page {
+        Page::Transfers => app
+            .downloads
+            .iter()
+            .filter(|f| app.downloads_table.selected.contains(&u64::from(f.ecid)))
+            .map(|f| f.ed2k_link.clone())
+            .filter(|l| !l.is_empty())
+            .collect(),
+        Page::Shared => app
+            .shared
+            .iter()
+            .filter(|f| app.shared_table.selected.contains(&u64::from(f.ecid)))
+            .map(|f| f.ed2k_link.clone())
+            .filter(|l| !l.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// The downloads complete now that were known and not complete before.
 pub fn newly_completed(before: &[PartFile], now: &[PartFile]) -> Vec<String> {
     now.iter()
@@ -1009,6 +1031,41 @@ impl App {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.wants_keyboard_input() {
             return;
+        }
+        // Ctrl+C: the selected downloads' (or shared files') ed2k links;
+        // Ctrl+V: the links in what is pasted added, as when dropped.
+        let (copy, pasted) = ctx.input(|i| {
+            let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
+            let pasted: Vec<String> = i
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Paste(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .collect();
+            (copy, pasted)
+        });
+        if copy {
+            let page = self.settings.page;
+            let links = selected_links(self, page);
+            if !links.is_empty() {
+                let n = links.len();
+                ctx.copy_text(links.join("\n"));
+                self.notify(true, format!("Copied {n} link(s)"));
+            }
+        }
+        if !pasted.is_empty() {
+            let links: Vec<String> = pasted.iter().flat_map(|t| links_in(t)).collect();
+            if links.is_empty() {
+                if self.settings.page == Page::Transfers {
+                    self.notify(false, "No ed2k or magnet links in what was pasted");
+                }
+            } else {
+                let n = links.len();
+                self.worker
+                    .job(move |c| c.add_links(&links).map(|()| format!("Added {n} link(s)")));
+            }
         }
         let pressed = ctx.input(|i| {
             Shortcut::ALL

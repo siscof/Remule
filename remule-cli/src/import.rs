@@ -87,15 +87,14 @@ pub fn next_free_number(temp: &Path) -> u32 {
 /// hashed again. The new met's path.
 pub fn import_one(f: &Found, temp: &Path) -> Result<PathBuf, String> {
     let (layout, file) = f.read.as_ref().map_err(|e| e.clone())?;
-    if *layout == Layout::Splitted {
-        return Err("split eDonkey downloads are not imported yet".into());
-    }
     let from = f.met.parent().unwrap_or(Path::new("."));
     let n = next_free_number(temp);
     let data = temp.join(format!("{n:03}.part"));
     let met = temp.join(format!("{n:03}.part.met"));
     let old = from.join(format!("{}.part", f.index));
-    let copied = if old.exists() {
+    let copied = if *layout == Layout::Splitted {
+        assemble(from, &f.index, file.size, &data)
+    } else if old.exists() {
         std::fs::copy(&old, &data).map(drop)
     } else {
         std::fs::File::create(&data).map(drop)
@@ -105,6 +104,41 @@ pub fn import_one(f: &Found, temp: &Path) -> Result<PathBuf, String> {
         let _ = std::fs::remove_file(&data);
     })?;
     Ok(met)
+}
+
+/// eDonkey's split layout put together: each `INDEX.K.part` (K from 1) is
+/// part K, written at `(K - 1) × PARTSIZE` of one file as long as the
+/// last part there, the file's size at most (`PMT_SPLITTED`).
+pub fn assemble(dir: &Path, index: &str, size: u64, out: &Path) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    const PARTSIZE: u64 = ed2k_types::ed2k::PARTSIZE;
+    let prefix = format!("{index}.");
+    let mut chunks: Vec<(u64, PathBuf)> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter_map(|p| {
+            let name = p.file_name()?.to_str()?.to_owned();
+            let k: u64 = name
+                .strip_prefix(&prefix)?
+                .strip_suffix(".part")?
+                .parse()
+                .ok()?;
+            (k > 0).then_some((k, p))
+        })
+        .collect();
+    chunks.sort();
+    let last = chunks.last().map_or(0, |(k, _)| *k);
+    let mut w = std::fs::File::create(out)?;
+    w.set_len((last * PARTSIZE).min(size))?;
+    let mut buf = Vec::new();
+    for (k, path) in chunks {
+        buf.clear();
+        std::fs::File::open(&path)?
+            .take(PARTSIZE)
+            .read_to_end(&mut buf)?;
+        w.seek(SeekFrom::Start((k - 1) * PARTSIZE))?;
+        w.write_all(&buf)?;
+    }
+    Ok(())
 }
 
 /// The met written in aMule's layout, its date the data file's mtime.
@@ -221,6 +255,24 @@ mod tests {
         assert_eq!(back.date, mtime, "dated by its data, not hashed again");
         // The source is left as it was.
         assert!(from.0.join("007.part").exists());
+    }
+
+    /// A split download's parts put back together at their places.
+    #[test]
+    fn a_split_download_is_put_together() {
+        const P: u64 = ed2k_types::ed2k::PARTSIZE;
+        let from = Dir::new("split");
+        std::fs::write(from.0.join("004.1.part"), vec![1u8; 8]).unwrap();
+        std::fs::write(from.0.join("004.3.part"), vec![3u8; 8]).unwrap();
+        std::fs::write(from.0.join("004.0.part"), vec![9u8; 8]).unwrap();
+        std::fs::write(from.0.join("0045.1.part"), vec![7u8; 8]).unwrap();
+        let out = from.0.join("out.part");
+        assemble(&from.0, "004", 3 * P, &out).unwrap();
+        let data = std::fs::read(&out).unwrap();
+        assert_eq!(data.len() as u64, 3 * P);
+        assert_eq!(&data[..8], &[1; 8]);
+        assert_eq!(&data[(2 * P) as usize..(2 * P) as usize + 8], &[3; 8]);
+        assert_eq!(data[P as usize], 0, "part 2 not there: a hole");
     }
 
     /// The mets of a folder are read, a broken one said so.

@@ -329,59 +329,129 @@ pub enum Action {
 pub struct Shortcut {
     pub key: egui::Key,
     pub command: bool,
+    /// With Alt (aMule's Alt+letter page keys).
+    pub alt: bool,
     pub action: Action,
 }
 
 impl Shortcut {
     /// Ctrl+1 to Ctrl+6 the pages in the toolbar's order, Ctrl+P the
     /// preferences, F5 everything fetched again, Ctrl+Q quits.
-    pub const ALL: [Shortcut; 9] = [
+    pub const ALL: [Shortcut; 17] = [
         Shortcut {
             key: egui::Key::Num1,
             command: true,
+            alt: false,
             action: Action::Page(Page::Networks),
         },
         Shortcut {
             key: egui::Key::Num2,
             command: true,
+            alt: false,
             action: Action::Page(Page::Searches),
         },
         Shortcut {
             key: egui::Key::Num3,
             command: true,
+            alt: false,
             action: Action::Page(Page::Transfers),
         },
         Shortcut {
             key: egui::Key::Num4,
             command: true,
+            alt: false,
             action: Action::Page(Page::Shared),
         },
         Shortcut {
             key: egui::Key::Num5,
             command: true,
+            alt: false,
             action: Action::Page(Page::Statistics),
         },
         Shortcut {
             key: egui::Key::Num6,
             command: true,
+            alt: false,
             action: Action::Page(Page::Messages),
         },
         Shortcut {
             key: egui::Key::P,
             command: true,
+            alt: false,
             action: Action::Prefs,
         },
         Shortcut {
             key: egui::Key::F5,
             command: false,
+            alt: false,
             action: Action::Refresh,
         },
         Shortcut {
             key: egui::Key::Q,
             command: true,
+            alt: false,
             action: Action::Quit,
         },
+        // amuleDlg's Alt+letter keys: Networks, Searches, Transfers, shared
+        // Files, Messages, Clients (under the transfers here), Graphs,
+        // Preferences.
+        Shortcut {
+            key: egui::Key::N,
+            command: false,
+            alt: true,
+            action: Action::Page(Page::Networks),
+        },
+        Shortcut {
+            key: egui::Key::S,
+            command: false,
+            alt: true,
+            action: Action::Page(Page::Searches),
+        },
+        Shortcut {
+            key: egui::Key::T,
+            command: false,
+            alt: true,
+            action: Action::Page(Page::Transfers),
+        },
+        Shortcut {
+            key: egui::Key::F,
+            command: false,
+            alt: true,
+            action: Action::Page(Page::Shared),
+        },
+        Shortcut {
+            key: egui::Key::M,
+            command: false,
+            alt: true,
+            action: Action::Page(Page::Messages),
+        },
+        Shortcut {
+            key: egui::Key::C,
+            command: false,
+            alt: true,
+            action: Action::Page(Page::Transfers),
+        },
+        Shortcut {
+            key: egui::Key::G,
+            command: false,
+            alt: true,
+            action: Action::Page(Page::Statistics),
+        },
+        Shortcut {
+            key: egui::Key::P,
+            command: false,
+            alt: true,
+            action: Action::Prefs,
+        },
     ];
+}
+
+/// A page's Alt key, as the tooltips tell it.
+fn alt_key(page: Page) -> String {
+    Shortcut::ALL
+        .iter()
+        .find(|s| s.alt && s.action == Action::Page(page))
+        .map_or_else(String::new, |s| format!("Alt+{}", s.key.name()))
 }
 
 /// The tabs under the downloads, as aMule's transfer window has them.
@@ -1316,7 +1386,7 @@ impl App {
                 };
                 if ui
                     .selectable_label(self.settings.page == page, RichText::new(label).size(15.0))
-                    .on_hover_text(format!("Ctrl+{}", page as u8 + 1))
+                    .on_hover_text(format!("Ctrl+{} or {}", page as u8 + 1, alt_key(page)))
                     .clicked()
                 {
                     self.show_page(page);
@@ -1586,7 +1656,11 @@ impl App {
         let pressed = ctx.input(|i| {
             Shortcut::ALL
                 .iter()
-                .find(|s| i.key_pressed(s.key) && i.modifiers.command == s.command)
+                .find(|s| {
+                    i.key_pressed(s.key)
+                        && i.modifiers.command == s.command
+                        && i.modifiers.alt == s.alt
+                })
                 .map(|s| s.action)
         });
         match pressed {
@@ -2452,17 +2526,24 @@ mod shortcut_tests {
             eframe::egui::Key::Num5,
             eframe::egui::Key::Num6,
         ];
-        for s in &Shortcut::ALL {
+        for s in Shortcut::ALL.iter().filter(|s| s.command) {
             if let Action::Page(p) = s.action {
                 assert_eq!(s.key, keys[p as usize], "{p:?}");
-                assert!(s.command);
             }
         }
         for (i, a) in Shortcut::ALL.iter().enumerate() {
             for b in &Shortcut::ALL[i + 1..] {
-                assert!(a.key != b.key || a.command != b.command, "{:?}", a.key);
+                assert!(
+                    a.key != b.key || a.command != b.command || a.alt != b.alt,
+                    "{:?}",
+                    a.key
+                );
             }
         }
+        // Alt+G the graphs, as in aMule.
+        assert!(Shortcut::ALL.iter().any(|s| s.alt
+            && s.key == eframe::egui::Key::G
+            && s.action == Action::Page(Page::Statistics)));
         assert!(Shortcut::ALL
             .iter()
             .any(|s| s.action == Action::Page(Page::Messages)));

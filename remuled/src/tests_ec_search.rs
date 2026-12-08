@@ -1642,6 +1642,48 @@ async fn remule_gui_s_folders_against_a_running_daemon() {
         .unwrap();
 }
 
+/// remule-gui's Networks page actions against a running remuled: a
+/// server list URL checked, Kad's start refused while Kad is off, a
+/// nodes.dat URL remembered, the IP filter reloaded and its URL
+/// remembered, the log emptied. Nothing is fetched from outside: the URLs
+/// given point at a closed local port.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remule_gui_s_network_actions_against_a_running_daemon() {
+    let (_d, ec_port, daemon) = searching_daemon("gui-netacts", Vec::new()).await;
+    tokio::task::spawn_blocking(move || {
+        let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        let e = c.server_list_update("not a url").unwrap_err().to_string();
+        assert!(e.contains("Invalid URL"), "{e}");
+        let e = c.server_list_update("").unwrap_err().to_string();
+        assert!(e.contains("No server list sources"), "{e}");
+
+        let e = c.kad_bootstrap([127, 0, 0, 1], 1).unwrap_err().to_string();
+        assert!(e.contains("Kad is disabled"), "{e}");
+        let nodes = "http://127.0.0.1:1/nodes.dat";
+        c.kad_nodes_update(nodes).unwrap();
+        assert_eq!(c.kad_geo_prefs().unwrap().kad_nodes_url, nodes);
+
+        c.ipfilter_reload().unwrap();
+        let filter = "http://127.0.0.1:1/ipfilter.dat";
+        c.ipfilter_update(filter).unwrap();
+        assert_eq!(c.security_prefs().unwrap().filter_url, filter);
+
+        let marker = "gui-netacts: a line to clear";
+        crate::applog::global().push(tracing::Level::INFO, marker);
+        assert!(c.log().unwrap().contains(marker));
+        c.reset_log().unwrap();
+        assert!(!c.log().unwrap().contains(marker));
+        let _ = c.request(&Packet::new(EC_OP_SHUTDOWN));
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
+}
+
 /// remule-gui's categories against a running remuled: the default one
 /// alone at first; one created (its folder the incoming one), a download
 /// put in it, renamed, then deleted and the download back in the default.

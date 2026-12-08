@@ -1154,6 +1154,21 @@ impl App {
                 self.new_server_name.clear();
             }
         });
+        ui.horizontal(|ui| {
+            ui.label("Update the list from:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.server_met_url)
+                    .hint_text("server.met URL (empty: the ones configured)")
+                    .desired_width(320.0),
+            );
+            if ui.button("Update").clicked() {
+                let url = self.server_met_url.trim().to_owned();
+                self.worker.job(move |c| {
+                    c.server_list_update(&url)
+                        .map(|()| "Updating the server list…".to_owned())
+                });
+            }
+        });
         ui.separator();
 
         let current = conn
@@ -1336,8 +1351,81 @@ impl App {
                 }
             });
         });
+        ui.add_enabled_ui(conn.kad_enabled, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Start from a node:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.kad_node)
+                        .hint_text("ip:port")
+                        .desired_width(150.0),
+                );
+                let node = parse_peer(&self.kad_node);
+                if ui
+                    .add_enabled(node.is_some(), egui::Button::new("Bootstrap"))
+                    .clicked()
+                {
+                    if let Some((ip, port)) = node {
+                        self.worker.job(move |c| {
+                            c.kad_bootstrap(ip, port)
+                                .map(|()| "Bootstrapping Kad…".to_owned())
+                        });
+                    }
+                }
+                ui.separator();
+                ui.label("or from nodes.dat at:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.nodes_url)
+                        .hint_text("URL")
+                        .desired_width(220.0),
+                );
+                if ui
+                    .add_enabled(
+                        !self.nodes_url.trim().is_empty(),
+                        egui::Button::new("Update"),
+                    )
+                    .clicked()
+                {
+                    let url = self.nodes_url.trim().to_owned();
+                    self.worker.job(move |c| {
+                        c.kad_nodes_update(&url)
+                            .map(|()| "Fetching nodes.dat…".to_owned())
+                    });
+                }
+            });
+        });
         ui.separator();
-        ui.strong("aMule log");
+        ui.horizontal(|ui| {
+            ui.strong("aMule log");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Clear log").clicked() {
+                    self.log.clear();
+                    self.worker.job(|c| c.reset_log().map(|()| String::new()));
+                }
+                ui.separator();
+                if ui
+                    .button("Update IP filter")
+                    .on_hover_text("From the URL given, or the one in Preferences ▸ Security")
+                    .clicked()
+                {
+                    let url = self.ipfilter_url.trim().to_owned();
+                    self.worker.job(move |c| {
+                        c.ipfilter_update(&url)
+                            .map(|()| "Updating the IP filter…".to_owned())
+                    });
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.ipfilter_url)
+                        .hint_text("IP filter URL (optional)")
+                        .desired_width(200.0),
+                );
+                if ui.button("Reload IP filter").clicked() {
+                    self.worker.job(|c| {
+                        c.ipfilter_reload()
+                            .map(|()| "IP filter reloaded".to_owned())
+                    });
+                }
+            });
+        });
         egui::ScrollArea::vertical()
             .id_salt("log")
             .auto_shrink([false, false])

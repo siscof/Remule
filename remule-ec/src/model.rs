@@ -1816,6 +1816,49 @@ impl Client {
         self.set_prefs_pages(r.to_tags())
     }
 
+    /// `server.met` fetched and merged (`EC_OP_SERVER_UPDATE_FROM_URL`):
+    /// from `url`, or from the configured sources when it is empty.
+    pub fn server_list_update(&mut self, url: &str) -> Result<(), Error> {
+        let mut p = Packet::new(EC_OP_SERVER_UPDATE_FROM_URL);
+        if !url.is_empty() {
+            p = p.with(Tag::string(EC_TAG_SERVERS_UPDATE_URL, url));
+        }
+        check(self.request(&p)?).map(drop)
+    }
+
+    /// `nodes.dat` fetched from `url` (remembered) and Kad started from it.
+    pub fn kad_nodes_update(&mut self, url: &str) -> Result<(), Error> {
+        let p = Packet::new(EC_OP_KAD_UPDATE_FROM_URL)
+            .with(Tag::string(EC_TAG_KADEMLIA_UPDATE_URL, url));
+        check(self.request(&p)?).map(drop)
+    }
+
+    /// Kad started from one known node (`EC_OP_KAD_BOOTSTRAP_FROM_IP`).
+    pub fn kad_bootstrap(&mut self, ip: [u8; 4], port: u16) -> Result<(), Error> {
+        let p = Packet::new(EC_OP_KAD_BOOTSTRAP_FROM_IP)
+            // As amulegui sends it: the first octet most significant.
+            .with(Tag::int(EC_TAG_BOOTSTRAP_IP, u32::from_be_bytes(ip).into()))
+            .with(Tag::int(EC_TAG_BOOTSTRAP_PORT, port.into()));
+        check(self.request(&p)?).map(drop)
+    }
+
+    /// `ipfilter.dat` read again.
+    pub fn ipfilter_reload(&mut self) -> Result<(), Error> {
+        check(self.request(&Packet::new(EC_OP_IPFILTER_RELOAD))?).map(drop)
+    }
+
+    /// The IP filter fetched from `url` (remembered), or from the one set
+    /// when empty.
+    pub fn ipfilter_update(&mut self, url: &str) -> Result<(), Error> {
+        let p = Packet::new(EC_OP_IPFILTER_UPDATE).with(Tag::string(EC_TAG_STRING, url));
+        check(self.request(&p)?).map(drop)
+    }
+
+    /// The daemon's log emptied (`EC_OP_RESET_LOG`).
+    pub fn reset_log(&mut self) -> Result<(), Error> {
+        check(self.request(&Packet::new(EC_OP_RESET_LOG))?).map(drop)
+    }
+
     /// The Folders page.
     pub fn dir_prefs(&mut self) -> Result<DirPrefs, Error> {
         Ok(DirPrefs::from_packet(

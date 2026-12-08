@@ -21,7 +21,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use remule_ec::codes::*;
-use remule_ec::model::{priority_text, PartFile, PartFileCmd, SearchKind, SearchParams};
+use remule_ec::model::{
+    priority_text, PartFile, PartFileCmd, SearchKind, SearchParams, SharedFile,
+};
 use remule_ec::updates::Updates;
 use remule_ec::{srp, Client, ConnectOptions, Packet};
 
@@ -88,6 +90,28 @@ fn update_like_queue(c: &mut Client, u: &mut Updates) -> R<()> {
         std::thread::sleep(Duration::from_millis(500));
     }
     Err(format!("the update's downloads differ: {last}"))
+}
+
+/// The shared files the incremental update tells against `shared_files`,
+/// as `update_like_queue` compares the downloads.
+fn update_like_shared(c: &mut Client, u: &mut Updates) -> R<()> {
+    let key = |f: &SharedFile| {
+        let link = f.ed2k_link.clone();
+        (f.hash, f.ecid, f.name.clone(), f.size, link, f.priority)
+    };
+    let mut last = String::new();
+    for _ in 0..20 {
+        let mut a: Vec<_> = c.update(u).map_err(e)?.shared.iter().map(key).collect();
+        let mut b: Vec<_> = c.shared_files().map_err(e)?.iter().map(key).collect();
+        a.sort();
+        b.sort();
+        if a == b {
+            return Ok(());
+        }
+        last = format!("update {a:?}, list {b:?}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Err(format!("the update's shared files differ: {last}"))
 }
 
 fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -> R<()> {
@@ -423,6 +447,8 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         Ok(shared(c)?.is_some_and(|f| f.priority == 3))
     })?;
     println!("ok: a new file shared after a reload, its priority set");
+    update_like_shared(&mut c, &mut u)?;
+    println!("ok: the shared files read from the incremental update as listed");
 
     // Verified (answered at once), then renamed on disk.
     c.verify_local_data(sf.hash).map_err(e)?;
@@ -439,6 +465,7 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         "not renamed on disk",
     )?;
     println!("ok: the shared file verified and renamed on disk");
+    update_like_shared(&mut c, &mut u)?;
 
     // A server made static and given a priority, by its ECID; then as it
     // was.

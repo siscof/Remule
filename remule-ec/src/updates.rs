@@ -226,7 +226,22 @@ impl Updates {
 
     /// Read an update reply.
     pub fn read(&mut self, p: &Packet) -> UpdateView {
+        let parts = self.top(p, EC_TAG_PARTFILE);
+        // Shared: the known files, and the downloads shared already (with
+        // a part complete), as amulegui's shared list takes them.
+        let shared = self
+            .top(p, EC_TAG_KNOWNFILE)
+            .iter()
+            .chain(
+                parts
+                    .iter()
+                    .filter(|t| t.child_int(EC_TAG_PARTFILE_SHARED) != 0),
+            )
+            .map(SharedFile::from_tag)
+            .collect();
         UpdateView {
+            downloads: parts.iter().map(PartFile::from_tag).collect(),
+            shared,
             friends: self
                 .container(p, EC_TAG_FRIEND)
                 .iter()
@@ -246,16 +261,6 @@ impl Updates {
                     ip: (t.child_int(EC_TAG_SERVER_IP) as u32).to_le_bytes(),
                     port: t.child_int(EC_TAG_SERVER_PORT) as u16,
                 })
-                .collect(),
-            downloads: self
-                .top(p, EC_TAG_PARTFILE)
-                .iter()
-                .map(PartFile::from_tag)
-                .collect(),
-            shared: self
-                .top(p, EC_TAG_KNOWNFILE)
-                .iter()
-                .map(SharedFile::from_tag)
                 .collect(),
         }
     }
@@ -481,6 +486,7 @@ mod tests {
         k.children = vec![Tag::string(EC_TAG_PARTFILE_NAME, "b.txt")];
         let v = u.read(&Packet::new(EC_OP_SHARED_FILES).with(d).with(k.clone()));
         assert_eq!((v.downloads[0].ecid, v.downloads[0].completed), (4, 10));
+        assert_eq!(v.shared.len(), 1);
         assert_eq!(v.shared[0].name, "b.txt");
         // Only the progress changed; the shared file is a bare ECID.
         let mut d = Tag::int(EC_TAG_PARTFILE, 4);
@@ -493,6 +499,16 @@ mod tests {
         assert_eq!(v.downloads[0].name, "a.iso");
         assert_eq!(v.downloads[0].progress(), 0.5);
         assert_eq!(v.shared[0].name, "b.txt");
+        // A part complete: the download is shared too.
+        let mut d = Tag::int(EC_TAG_PARTFILE, 4);
+        d.children = vec![Tag::int(EC_TAG_PARTFILE_SHARED, 1)];
+        let v = u.read(
+            &Packet::new(EC_OP_SHARED_FILES)
+                .with(d)
+                .with(Tag::int(EC_TAG_KNOWNFILE, 5)),
+        );
+        let names: Vec<&str> = v.shared.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["b.txt", "a.iso"]);
         // The download is gone.
         let v = u.read(&Packet::new(EC_OP_SHARED_FILES).with(Tag::int(EC_TAG_KNOWNFILE, 5)));
         assert!(v.downloads.is_empty());

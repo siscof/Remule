@@ -208,7 +208,6 @@ impl Worker {
 struct Due {
     stats: Option<Instant>,
     servers: Option<Instant>,
-    shared: Option<Instant>,
     search: Option<Instant>,
     update: Option<Instant>,
     tree: Option<Instant>,
@@ -396,7 +395,7 @@ impl Loop {
                     }
                 }
             }
-            Cmd::RefreshShared => self.due.shared = None,
+            Cmd::RefreshShared => self.due.update = None,
             Cmd::RefreshAll => self.due = Due::default(),
             Cmd::SearchTab(id) => {
                 self.search_tab = id;
@@ -499,13 +498,13 @@ impl Loop {
                 let _ = self.out.send(Update::Graphs(g.points));
             }
         }
-        // The incremental update, as amulegui polls it: the downloads (each
-        // file sent with only what changed), the friends, the clients and
-        // the servers' ECIDs in one reply. Often on the pages that show
+        // The incremental update, as amulegui polls it: the downloads and
+        // the shared files (each sent with only what changed), the friends,
+        // the clients and the servers' ECIDs in one reply. Often on the pages that show
         // them, now and then elsewhere for the downloads' totals.
         let update_every = match page {
             Page::Transfers => secs(1),
-            Page::Messages | Page::Networks => secs(2),
+            Page::Messages | Page::Networks | Page::Shared => secs(2),
             _ => secs(4),
         };
         if stale(self.due.update, update_every) {
@@ -515,6 +514,10 @@ impl Loop {
             let _ = self.out.send(Update::Friends(v.friends));
             let _ = self.out.send(Update::Clients(v.clients));
             let _ = self.out.send(Update::ServerIds(v.servers));
+            // The shared list can be large: handed over for its page only.
+            if page == Page::Shared {
+                let _ = self.out.send(Update::Shared(v.shared));
+            }
         }
         let srv_every = if page == Page::Networks {
             secs(5)
@@ -579,12 +582,6 @@ impl Loop {
             self.due.chat = Some(Instant::now());
             self.chat_cursor = self.chat_cursor.max(s.last_msg_id);
             let _ = self.out.send(Update::Chat(s));
-        }
-        // The shared list can be large; fetch it only for its own page.
-        if page == Page::Shared && stale(self.due.shared, secs(10)) {
-            let s = c.shared_files()?;
-            self.due.shared = Some(Instant::now());
-            let _ = self.out.send(Update::Shared(s));
         }
         let search_every = if page == Page::Searches {
             secs(1)

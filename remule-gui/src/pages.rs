@@ -708,6 +708,15 @@ fn server_cols() -> Vec<Col<Server>> {
                 ui.label(&s.description);
             },
         },
+        // `COLUMN_SERVER_STATIC`: kept in the static list.
+        Col {
+            title: "Static",
+            width: Column::initial(50.0),
+            cmp: |a, b| a.is_static.cmp(&b.is_static),
+            show: |ui, s| {
+                ui.label(if s.is_static { "Yes" } else { "No" });
+            },
+        },
     ]
 }
 

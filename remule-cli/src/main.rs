@@ -17,7 +17,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use ed2k_types::tags::FileType;
 use remule_cli::inspect::{self, Outcome};
-use remule_cli::{download, kad, server, share};
+use remule_cli::{download, import, kad, server, share};
 
 #[derive(Parser)]
 #[command(
@@ -236,6 +236,15 @@ enum Command {
         #[arg(long)]
         links: bool,
     },
+    /// Bring another client's downloads (aMule, eMule, eDonkey) into a temp
+    /// folder, as aMule's part file importer does.
+    Import {
+        /// The folder holding the other client's .part.met files.
+        from: PathBuf,
+        /// Only list what is there.
+        #[arg(long)]
+        list: bool,
+    },
     /// List a peer's shared files ("View Files"), folder by folder when it
     /// shares by folder.
     Browse {
@@ -453,6 +462,13 @@ fn main() -> ExitCode {
             reask,
             show_shares,
         })),
+        Command::Import { from, list } => match import::run(import::ImportArgs { from, list }) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("remule: {e}");
+                ExitCode::from(1)
+            }
+        },
         Command::Share {
             dirs,
             config,

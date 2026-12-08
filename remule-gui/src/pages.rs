@@ -3487,16 +3487,20 @@ impl App {
                         .hint_text("ip:port")
                         .desired_width(150.0),
                 );
-                let node = parse_peer(&self.kad_node);
                 if ui
-                    .add_enabled(node.is_some(), egui::Button::new("Bootstrap"))
+                    .add_enabled(
+                        !self.kad_node.trim().is_empty(),
+                        egui::Button::new("Bootstrap"),
+                    )
                     .clicked()
                 {
-                    if let Some((ip, port)) = node {
-                        self.worker.job(move |c| {
+                    // `OnBnClickedBootstrapClient`: what is wrong, said.
+                    match kad_node_check(&self.kad_node) {
+                        Ok((ip, port)) => self.worker.job(move |c| {
                             c.kad_bootstrap(ip, port)
                                 .map(|()| "Bootstrapping Kad…".to_owned())
-                        });
+                        }),
+                        Err(why) => self.notify(false, why),
                     }
                 }
                 ui.separator();
@@ -4993,6 +4997,26 @@ pub fn log_file_name(now: u64) -> String {
     format!("remule-log-{day}-{time}{:02}.txt", now % 60)
 }
 
+/// A Kad node to start from, checked as `CKadDlg::OnBnClickedBootstrapClient`
+/// checks it: a dotted IPv4 address (not 0.0.0.0) and a port.
+pub fn kad_node_check(s: &str) -> Result<([u8; 4], u16), &'static str> {
+    let s = s.trim();
+    let (ip, port) = s.rsplit_once(':').unwrap_or((s, ""));
+    let ip: std::net::Ipv4Addr = ip
+        .trim()
+        .parse()
+        .ok()
+        .filter(|ip: &std::net::Ipv4Addr| !ip.is_unspecified())
+        .ok_or("Invalid ip to bootstrap")?;
+    let port: u16 = port
+        .trim()
+        .parse()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or("Invalid port to bootstrap")?;
+    Ok((ip.octets(), port))
+}
+
 /// A server to add, checked as `CServerWnd::OnBnClickedAddserver` checks
 /// it: a host or address, and a port from 1 to 65535.
 pub fn server_addr_check(addr: &str) -> Result<(), &'static str> {
@@ -5685,6 +5709,27 @@ mod state_tests {
             .collect();
         let out = super::completed_shared(&[&done, &going, &gone], &shared);
         assert_eq!(out.iter().map(|s| s.ecid).collect::<Vec<_>>(), [1]);
+    }
+
+    /// A node needs an address and a port, each so told.
+    #[test]
+    fn a_kad_node_is_checked() {
+        assert_eq!(
+            super::kad_node_check(" 10.0.0.1:4672 "),
+            Ok(([10, 0, 0, 1], 4672))
+        );
+        assert_eq!(
+            super::kad_node_check("0.0.0.0:4672"),
+            Err("Invalid ip to bootstrap")
+        );
+        assert_eq!(
+            super::kad_node_check("host:4672"),
+            Err("Invalid ip to bootstrap")
+        );
+        assert_eq!(
+            super::kad_node_check("10.0.0.1:x"),
+            Err("Invalid port to bootstrap")
+        );
     }
 
     /// A server needs a host and a port, as aMule's form checks.

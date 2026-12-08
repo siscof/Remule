@@ -355,11 +355,8 @@ fn download_cols() -> Vec<Col<PartFile>> {
                 if f.is_complete() || f.status == model::PS_COMPLETING {
                     return;
                 }
-                let left = f.size.saturating_sub(f.completed);
-                let text = f.time_remaining().map_or_else(String::new, fmt::duration);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(text)
-                        .on_hover_text(format!("{} left", fmt::bytes(left)));
+                    ui.label(time_left_text(f));
                 });
             },
         },
@@ -398,6 +395,16 @@ fn download_cols() -> Vec<Col<PartFile>> {
             show: |ui, f| right(ui, fmt::bytes(f.transferred)),
         },
     ]
+}
+
+/// `COLUMN_DL_TIMEREMAINING`: the time left, or Unknown while nothing
+/// comes, then what is left to get ("1h 5m (230.0 MB)").
+pub fn time_left_text(f: &PartFile) -> String {
+    let left = f.size.saturating_sub(f.completed);
+    let time = f
+        .time_remaining()
+        .map_or_else(|| "Unknown".to_owned(), fmt::duration);
+    format!("{time} ({})", fmt::bytes(left))
 }
 
 /// `COLUMN_DL_PART`: the `.part.met` number, while it downloads.
@@ -6139,6 +6146,20 @@ mod state_tests {
             "Films (1/2)"
         );
         assert_eq!(super::category_tab_text("Films", &[&a, &b], false), "Films");
+    }
+
+    /// The time left with what is left, Unknown while nothing comes.
+    #[test]
+    fn the_time_left_says_what_is_left() {
+        let f = PartFile {
+            size: 2048,
+            completed: 1024,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::time_left_text(&f),
+            format!("Unknown ({})", crate::fmt::bytes(1024))
+        );
     }
 
     /// Another name stands out; case and no name do not.

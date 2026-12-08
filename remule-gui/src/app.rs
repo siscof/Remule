@@ -390,6 +390,13 @@ pub struct App {
     pub downloads_filter: String,
     pub shared_filter: String,
     pub results_filter: String,
+    /// The filter's sense reversed, and known files hidden (aMule's
+    /// `CSearchListCtrl::SetFilter`).
+    pub results_invert: bool,
+    pub results_hide_known: bool,
+    /// The results queued from the list since the filter was last set:
+    /// still shown while known files are hidden, as aMule keeps them.
+    pub queued_here: std::collections::HashSet<remule_ec::model::Hash>,
     /// The category search results are downloaded into.
     pub search_category: u32,
     pub servers_filter: String,
@@ -536,6 +543,9 @@ impl App {
             downloads_filter: String::new(),
             shared_filter: String::new(),
             results_filter: String::new(),
+            results_invert: false,
+            results_hide_known: false,
+            queued_here: Default::default(),
             search_category: 0,
             servers_filter: String::new(),
             log_filter: String::new(),

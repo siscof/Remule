@@ -2383,6 +2383,7 @@ impl App {
                         &self.search.text,
                     );
                     self.search_results.clear();
+                    self.queued_here.clear();
                     self.search.running = true;
                     self.search_tab = 0;
                     self.more_exhausted.remove(&0);
@@ -2462,7 +2463,7 @@ impl App {
             let shown = self
                 .search_results
                 .iter()
-                .filter(|r| table::matches(&self.results_filter, &r.name))
+                .filter(|r| self.result_shown(r))
                 .count();
             table::filter_box(
                 ui,
@@ -2471,6 +2472,15 @@ impl App {
                 shown,
                 self.search_results.len(),
             );
+            let invert = ui
+                .checkbox(&mut self.results_invert, "Invert")
+                .on_hover_text("Show the results the filter does not match");
+            let known = ui
+                .checkbox(&mut self.results_hide_known, "Hide known files")
+                .on_hover_text("Hide the files already downloaded, downloading or cancelled");
+            if invert.changed() || known.changed() {
+                self.queued_here.clear();
+            }
         });
         ui.separator();
 
@@ -2537,7 +2547,7 @@ impl App {
         let results_shown: Vec<SearchResult> = self
             .search_results
             .iter()
-            .filter(|r| table::matches(&self.results_filter, &r.name))
+            .filter(|r| self.result_shown(r))
             .cloned()
             .collect();
         let results = &results_shown;
@@ -2596,7 +2606,18 @@ impl App {
         }
     }
 
+    /// Whether a search result passes the list's filter and its options.
+    fn result_shown(&self, r: &SearchResult) -> bool {
+        result_passes(
+            &self.results_filter,
+            self.results_invert,
+            self.results_hide_known && !self.queued_here.contains(&r.hash),
+            r,
+        )
+    }
+
     fn download(&mut self, hashes: Vec<model::Hash>) {
+        self.queued_here.extend(hashes.iter().copied());
         let n = hashes.len();
         // The category chosen, while it still exists.
         let cat = self
@@ -2849,6 +2870,14 @@ pub struct Confirm {
     pub names: Vec<String>,
     pub button: &'static str,
     pub job: crate::worker::Job,
+}
+
+/// `CSearchListCtrl::IsFiltered`: the name matches the filter (or, with
+/// `invert`, does not; an empty filter is no filter either way), and with
+/// `hide_known` the file is new to us.
+fn result_passes(filter: &str, invert: bool, hide_known: bool, r: &SearchResult) -> bool {
+    let matched = filter.trim().is_empty() || table::matches(filter, &r.name) != invert;
+    matched && (!hide_known || r.status == 0)
 }
 
 /// A search result's colour, as aMule's search list has it: green for a
@@ -3211,5 +3240,33 @@ mod result_colour_tests {
         assert_eq!(result_palette(0, 10, false), rgb(0, 0, 50));
         assert_eq!(result_palette(0, 1000, false), rgb(0, 0, 180));
         assert_eq!(result_palette(0, 10, true), rgb(205, 205, 255));
+    }
+}
+
+#[cfg(test)]
+mod result_filter_tests {
+    use super::result_passes;
+    use remule_ec::model::SearchResult;
+
+    /// The filter, its inverse, and known files hidden.
+    #[test]
+    fn results_filtered_as_amule_filters_them() {
+        let r = |name: &str, status| SearchResult {
+            name: name.into(),
+            status,
+            ..Default::default()
+        };
+        let iso = r("Debian 12.iso", 0);
+        let known = r("Debian 11.iso", 1);
+        assert!(result_passes("debian", false, false, &iso));
+        assert!(!result_passes("debian", true, false, &iso));
+        assert!(result_passes("ubuntu", true, false, &iso));
+        assert!(
+            result_passes("", true, false, &iso),
+            "no filter, nothing inverted"
+        );
+        assert!(result_passes("debian", false, false, &known));
+        assert!(!result_passes("debian", false, true, &known));
+        assert!(result_passes("debian", false, true, &iso));
     }
 }

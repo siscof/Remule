@@ -217,7 +217,7 @@ jobs:
         if: matrix.part == 'clients'
         run: |
           cargo build --release -p remuled -p remulecmd -p remule-gui -p remule-cli
-          cargo build --release -p remule-ec --example gui_check
+          cargo build --release -p remule-ec --example gui_check --example chat_check
       - name: Build remuled
         if: matrix.part == 'amuleapi'
         run: cargo build --release -p remuled
@@ -255,6 +255,13 @@ jobs:
         run: xvfb-run -a -s '-screen 0 1400x900x24' bash scripts/interop/remule-gui-on-daemon.sh
         env:
           DAEMON: /opt/amulecmd/amuled
+      # MIGRATION_PLAN.md 13: remuled and amuled chat, each writing first,
+      # driven over EC as remule-gui drives them.
+      - name: remuled and amuled chat
+        if: matrix.part == 'clients'
+        run: bash scripts/interop/chat-with-amule.sh
+        env:
+          AMULED: /opt/amulecmd/amuled
       # MIGRATION_PLAN.md 12.1: the unmodified amuleapi in front of remuled,
       # tested with aMule's own curl suite.
       - name: amuleapi's curl suite against remuled

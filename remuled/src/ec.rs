@@ -818,8 +818,19 @@ pub enum Control {
         multi: bool,
         reply: oneshot::Sender<Packet>,
     },
+    /// A chat request (`EC_OP_GET_CHAT_SESSIONS`, `EC_OP_GET_CHAT_MESSAGES`,
+    /// `EC_OP_CHAT_SEND`, `EC_OP_CHAT_CLOSE_SESSION`), from a client that
+    /// is told the peers' hashes or not; answered whole.
+    Chat {
+        req: Packet,
+        hash_cap: bool,
+        reply: oneshot::Sender<Packet>,
+    },
     /// The credit history (`EC_OP_GET_CLIENT_HISTORY`).
     ClientHistory(oneshot::Sender<Vec<remule_core::credits::HistoryEntry>>),
+    /// The Kad lookups running and ended lately (`EC_OP_GET_KAD_LOOKUPS`);
+    /// none while Kad is off.
+    KadLookups(oneshot::Sender<Vec<ed2k_kad::lookups::LookupReport>>),
     /// `ResetCatParts`: a category was deleted; answered once applied.
     CategoryRemoved(u32, oneshot::Sender<()>),
     /// `NotifyAlways_IPFilter_Reload`: the IP filter read again.
@@ -1154,6 +1165,68 @@ pub fn format_client_version(soft: u8, packed: u32) -> String {
     }
 }
 
+/// `AddLookupDiagnosticsTags`: one `EC_TAG_KAD_LOOKUP` a lookup, its
+/// nodes and referrals within.
+pub fn kad_lookups_reply(reports: &[ed2k_kad::lookups::LookupReport]) -> Packet {
+    let int = |n: u16, v: u64| Tag::int(n, v);
+    let id = |n: u16, v: UInt128| Tag::custom(n, v.to_be_bytes().to_vec());
+    let mut p = Packet::new(EC_OP_GET_KAD_LOOKUPS);
+    for r in reports {
+        let mut t = Tag::empty(EC_TAG_KAD_LOOKUP)
+            .with(Tag::string(EC_TAG_KAD_LOOKUP_TARGET, &r.target))
+            .with(int(EC_TAG_KAD_LOOKUP_TYPE, r.kind.into()))
+            .with(Tag::string(EC_TAG_KAD_LOOKUP_KEYWORD, &r.keyword))
+            .with(int(EC_TAG_KAD_LOOKUP_ACTIVE, r.active.into()))
+            .with(int(EC_TAG_KAD_LOOKUP_OVERDUE, r.overdue.into()))
+            .with(int(EC_TAG_KAD_LOOKUP_OMITTED_PEERS, r.omitted_peers.into()))
+            .with(int(
+                EC_TAG_KAD_LOOKUP_EVICTED_REFERRALS,
+                r.evicted_referrals.into(),
+            ));
+        for x in &r.peers {
+            let q = &x.peer;
+            t = t.with(
+                Tag::empty(EC_TAG_KAD_LOOKUP_PEER)
+                    .with(int(EC_TAG_KAD_LOOKUP_PEER_IP, x.address.0.into()))
+                    .with(int(EC_TAG_KAD_LOOKUP_PEER_PORT, x.address.1.into()))
+                    .with(id(EC_TAG_KAD_LOOKUP_PEER_ID, q.id))
+                    .with(id(EC_TAG_KAD_LOOKUP_PEER_DISTANCE, q.distance))
+                    .with(int(EC_TAG_KAD_LOOKUP_PEER_VERSION, q.version.into()))
+                    .with(int(EC_TAG_KAD_LOOKUP_PEER_REQUESTS, q.requests.into()))
+                    .with(int(EC_TAG_KAD_LOOKUP_PEER_REPLIES, q.replies.into()))
+                    .with(int(EC_TAG_KAD_LOOKUP_PEER_RTT, q.round_trip))
+                    .with(int(
+                        EC_TAG_KAD_LOOKUP_PEER_ITEM_REQUESTS,
+                        q.item_requests.into(),
+                    ))
+                    .with(int(
+                        EC_TAG_KAD_LOOKUP_PEER_ITEM_REPLIES,
+                        q.item_replies.into(),
+                    ))
+                    .with(int(EC_TAG_KAD_LOOKUP_PEER_RESULTS, q.results.into()))
+                    .with(int(EC_TAG_KAD_LOOKUP_PEER_PENDING, q.pending.into())),
+            );
+        }
+        for f in &r.referrals {
+            t = t.with(
+                Tag::empty(EC_TAG_KAD_LOOKUP_REFERRAL)
+                    .with(int(EC_TAG_KAD_LOOKUP_REFERRAL_SOURCE_IP, f.source.0.into()))
+                    .with(int(
+                        EC_TAG_KAD_LOOKUP_REFERRAL_SOURCE_PORT,
+                        f.source.1.into(),
+                    ))
+                    .with(int(EC_TAG_KAD_LOOKUP_REFERRAL_PEER_IP, f.peer.0.into()))
+                    .with(int(EC_TAG_KAD_LOOKUP_REFERRAL_PEER_PORT, f.peer.1.into()))
+                    .with(int(EC_TAG_KAD_LOOKUP_REFERRAL_ELAPSED, f.elapsed))
+                    .with(id(EC_TAG_KAD_LOOKUP_REFERRAL_DISTANCE, f.distance))
+                    .with(int(EC_TAG_KAD_LOOKUP_REFERRAL_CLOSER, f.closer.into())),
+            );
+        }
+        p = p.with(t);
+    }
+    p
+}
+
 /// `Get_EC_Response_ClientHistory`: one tag per peer with credits, its
 /// totals, ratio and last-seen date, and what the metadata block remembers
 /// of it when it has any.
@@ -1371,6 +1444,38 @@ async fn add_links(req: &Packet, control: &mpsc::UnboundedSender<Control>) -> Pa
 
 /// `Get_EC_Response_PartFile_Cmd`: the command on each download named, in
 /// order, stopping at the first that is not one.
+/// `EC_OP_CLIENT_SWAP_TO_ANOTHER_FILE`: a peer, by ECID, asked for another
+/// download it is a source of; what happened told, as aMule tells it.
+async fn swap_client(req: &Packet, s: &Status, control: &mpsc::UnboundedSender<Control>) -> Packet {
+    let id = req.tag(EC_TAG_CLIENT).map_or(0, Tag::as_int);
+    let Some(c) = s
+        .uploads
+        .iter()
+        .chain(&s.waiting_clients)
+        .chain(&s.source_clients)
+        .find(|c| u64::from(c.ecid) == id)
+    else {
+        return failed("Client not found.");
+    };
+    let Some(file) = req
+        .tag(EC_TAG_PARTFILE)
+        .and_then(Tag::as_hash)
+        .map(Md4Hash)
+        .filter(|f| s.downloads.iter().any(|d| d.hash == *f))
+    else {
+        return failed("File not found.");
+    };
+    let (reply, rx) = oneshot::channel();
+    let op = FileOp::SwapPeer(SocketAddrV4::new(Ipv4Addr::from(c.ip), c.port));
+    if control.send(Control::File { file, op, reply }).is_err() {
+        return failed("Already shutting down.");
+    }
+    match rx.await {
+        Ok(Ok(())) => Packet::new(EC_OP_NOOP),
+        _ => failed("Client could not be swapped to that file."),
+    }
+}
+
 async fn partfile_cmd(
     req: &Packet,
     s: &Status,
@@ -1647,6 +1752,32 @@ pub async fn answer(
             };
             (p, false)
         }
+        EC_OP_GET_CHAT_SESSIONS
+        | EC_OP_GET_CHAT_MESSAGES
+        | EC_OP_CHAT_SEND
+        | EC_OP_CHAT_CLOSE_SESSION => {
+            let (reply, rx) = oneshot::channel();
+            let p = match control.send(Control::Chat {
+                req: req.clone(),
+                hash_cap: conn.chat_hash,
+                reply,
+            }) {
+                Ok(()) => rx
+                    .await
+                    .unwrap_or_else(|_| failed("Already shutting down.")),
+                Err(_) => failed("Already shutting down."),
+            };
+            (p, false)
+        }
+        EC_OP_GET_KAD_LOOKUPS => {
+            let (reply, rx) = oneshot::channel();
+            let reports = match control.send(Control::KadLookups(reply)) {
+                Ok(()) => rx.await.unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
+            (kad_lookups_reply(&reports), false)
+        }
+        EC_OP_CLIENT_SWAP_TO_ANOTHER_FILE => (swap_client(req, s, control).await, false),
         EC_OP_GET_CLIENT_HISTORY => {
             let (reply, rx) = oneshot::channel();
             let entries = match control.send(Control::ClientHistory(reply)) {
@@ -1716,8 +1847,28 @@ pub async fn answer(
                 .with(Tag::string(EC_TAG_STRING, &crate::applog::global().text())),
             false,
         ),
-        EC_OP_RESET_LOG => {
+        // `GetDebugLog` is `GetLog`: the debug lines are in the one log.
+        EC_OP_GET_DEBUGLOG => (
+            Packet::new(EC_OP_DEBUGLOG)
+                .with(Tag::string(EC_TAG_STRING, &crate::applog::global().text())),
+            false,
+        ),
+        EC_OP_RESET_LOG | EC_OP_RESET_DEBUGLOG => {
             crate::applog::global().reset();
+            (Packet::new(EC_OP_NOOP), false)
+        }
+        // `AddDebugLogLine(logGeneral, ...)`: kept as aMule keeps a debug
+        // line, only when verbose with General on.
+        EC_OP_ADDDEBUGLOGLINE => {
+            if crate::applog::debug_logged("General") {
+                let level = if req.tag(EC_TAG_LOG_TO_STATUS).is_some() {
+                    tracing::Level::WARN
+                } else {
+                    tracing::Level::DEBUG
+                };
+                let line = req.tag(EC_TAG_STRING).map(Tag::as_str).unwrap_or_default();
+                crate::applog::global().push(level, &line);
+            }
             (Packet::new(EC_OP_NOOP), false)
         }
         EC_OP_GET_LAST_LOG_ENTRY => {
@@ -1979,6 +2130,7 @@ fn changes_downloads(opcode: u8) -> bool {
             | EC_OP_DELETE_CATEGORY
             | EC_OP_DOWNLOAD_SEARCH_RESULT
             | EC_OP_RENAME_FILE
+            | EC_OP_CLIENT_SWAP_TO_ANOTHER_FILE
     )
 }
 
@@ -2012,6 +2164,8 @@ pub struct ConnView<'a> {
     pub log: crate::applog::Cursor,
     /// It speaks the partial-update protocol.
     pub partial: bool,
+    /// It is told chat peers' hashes (`EC_TAG_CAN_CHAT_PEER_HASH`).
+    pub chat_hash: bool,
     /// How it searches, and the last search it started.
     pub search: crate::ec_search::Ctx,
     /// What it was sent of each object, for incremental updates.
@@ -2035,6 +2189,7 @@ async fn connection(
     let mut cv = ConnView {
         log: crate::applog::global().cursor(),
         partial: false,
+        chat_hash: false,
         search: Default::default(),
         update: Default::default(),
         prefs: sh.prefs,
@@ -2068,6 +2223,7 @@ async fn connection(
                 let down = sh.shutting_down.load(Ordering::SeqCst);
                 let view = status.borrow_and_update().clone();
                 cv.partial = conn.partial_update();
+                cv.chat_hash = conn.chat_peer_hash();
                 cv.search.multi = conn.multi_search();
                 cv.search.union = conn.progress_union();
                 let (reply, stops) = answer(&req, &view, down, &control, &mut cv).await;

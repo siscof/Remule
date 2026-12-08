@@ -1737,6 +1737,35 @@ fn a4af_sources_are_counted_and_swapped() {
     assert!(!q.swap_a4af_to(&Md4Hash([9; 16]), now));
 }
 
+/// One peer swapped to another file it is a source of ("Swap to this
+/// file"); not to a file it is no source of, nor to one not here.
+#[test]
+fn one_peer_is_swapped_to_another_file() {
+    let (dir, _d, h, _) = setup("q-swap-peer");
+    let mut q = DownloadQueue::new(config(&dir));
+    let (a, b) = (h.ed2k, Md4Hash([0x42; 16]));
+    q.add_file(PartFile::create(&dir.temp(), "a", a, SIZE).unwrap());
+    q.add_file(PartFile::create(&dir.temp(), "b", b, 1000).unwrap());
+    let now = Instant::now();
+    let addr = SocketAddrV4::new(Ipv4Addr::new(20, 0, 0, 1), 4662);
+    let ep = Endpoint::new(addr);
+    q.add_source(a, ep, Origin::Kad, now);
+    q.add_source(b, ep, Origin::Kad, now);
+    let a4af = |q: &DownloadQueue| {
+        let p = q.progress();
+        let of = |f: Md4Hash| p.iter().find(|x| x.hash == f).unwrap().a4af;
+        (of(a), of(b))
+    };
+    q.tick(now);
+    let first = if a4af(&q) == (0, 1) { a } else { b };
+    let other = if first == a { b } else { a };
+    assert_eq!(q.swap_peer_to(addr, &other, now), Some(true));
+    assert_eq!(a4af(&q), if other == a { (0, 1) } else { (1, 0) });
+    let stranger = SocketAddrV4::new(Ipv4Addr::new(20, 0, 0, 2), 4662);
+    assert_eq!(q.swap_peer_to(stranger, &first, now), Some(false));
+    assert_eq!(q.swap_peer_to(addr, &Md4Hash([9; 16]), now), None);
+}
+
 /// The sources' peers as the client list shows them: one per peer, with
 /// its hello, the file it is asked for, its state, its rank in the
 /// peer's queue, its parts of the file and what it calls the file.

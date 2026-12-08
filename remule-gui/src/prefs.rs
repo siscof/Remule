@@ -277,6 +277,28 @@ fn port(ui: &mut Ui, label: &str, v: &mut u16, hint: &str) {
 }
 
 /// A text field in a grid row.
+/// A new password: typed hidden, what is set now said beside it.
+fn new_password(ui: &mut Ui, label: &str, v: &mut String, set: bool) {
+    ui.label(label);
+    ui.add(
+        egui::TextEdit::singleline(v)
+            .password(true)
+            .hint_text(if set { "unchanged" } else { "none set" })
+            .desired_width(200.0),
+    );
+    ui.label(egui::RichText::new(password_state(set, v)).weak());
+    ui.end_row();
+}
+
+/// What a password field says: kept, replaced, or none.
+fn password_state(set: bool, typed: &str) -> &'static str {
+    match (set, typed.is_empty()) {
+        (_, false) => "set when applied",
+        (true, true) => "a password is set",
+        (false, true) => "",
+    }
+}
+
 fn text(ui: &mut Ui, label: &str, v: &mut String, hint: &str) {
     ui.label(label);
     ui.add(egui::TextEdit::singleline(v).desired_width(200.0));
@@ -636,15 +658,44 @@ pub fn remote_fields(ui: &mut Ui, r: &mut RemotePrefs) {
             "seconds",
         );
         text(ui, "Template", &mut r.web_template, "a name, not a path");
+        new_password(ui, "Password", &mut r.new_web_password, r.web_password_set);
     });
     ui.checkbox(&mut r.web_gzip, "Compress pages (gzip)");
+    ui.checkbox(&mut r.web_guest, "Let guests in (read only)");
+    ui.add_enabled_ui(r.web_guest, |ui| {
+        egui::Grid::new("prefs_web_guest")
+            .num_columns(3)
+            .show(ui, |ui| {
+                new_password(
+                    ui,
+                    "Guest password",
+                    &mut r.new_web_guest_password,
+                    r.web_guest_password_set,
+                );
+            });
+    });
     ui.separator();
     ui.strong("amuleapi (REST)");
     ui.checkbox(&mut r.api_enabled, "Run amuleapi with the daemon");
     egui::Grid::new("prefs_api").num_columns(3).show(ui, |ui| {
         port(ui, "Port", &mut r.api_port, "");
         text(ui, "Address", &mut r.api_bind, "to listen on");
+        new_password(ui, "Password", &mut r.new_api_password, r.api_password_set);
     });
+    ui.checkbox(&mut r.api_guest, "Let guests in (read only)");
+    ui.add_enabled_ui(r.api_guest, |ui| {
+        egui::Grid::new("prefs_api_guest")
+            .num_columns(3)
+            .show(ui, |ui| {
+                new_password(ui, "Guest password", &mut r.new_api_guest_password, false);
+            });
+    });
+    ui.label(
+        egui::RichText::new(
+            "amuleapi keeps its passwords salted and stretched; an admin password              can be replaced here, not removed.",
+        )
+        .weak(),
+    );
     ui.separator();
     ui.strong("External connections (this link)");
     ui.label(listener_text(r));
@@ -1207,6 +1258,14 @@ mod tests {
         );
         r.ec_enabled = false;
         assert_eq!(super::listener_text(&r), "Off");
+    }
+
+    /// A password field says what will happen to it.
+    #[test]
+    fn password_fields_say_what_happens() {
+        assert_eq!(super::password_state(true, ""), "a password is set");
+        assert_eq!(super::password_state(false, "x"), "set when applied");
+        assert_eq!(super::password_state(false, ""), "");
     }
 
     /// Server list sources as the daemon takes them.

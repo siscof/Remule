@@ -90,6 +90,139 @@ impl ConnState {
     }
 }
 
+/// One point of the daemon's graph history, as `CStatGraphRem::HandlePacket`
+/// reads it: speeds in bytes a second.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GraphPoint {
+    /// Seconds of the daemon's uptime.
+    pub timestamp: f64,
+    pub dl_speed: u32,
+    pub ul_speed: u32,
+    pub connections: u32,
+    pub kad_nodes: u32,
+    pub uploads: u32,
+    pub downloads: u32,
+}
+
+/// `EC_OP_STATSGRAPHS`: the points newer than asked for, oldest first.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Graphs {
+    /// The newest point's timestamp: what to ask from next time.
+    pub last: f64,
+    /// How many points a reply can hold at the scale asked
+    /// (`EC_TAG_STATSGRAPH_DEPTH`), when the daemon says.
+    pub depth: Option<u16>,
+    pub points: Vec<GraphPoint>,
+}
+
+impl Graphs {
+    /// Four big-endian `u32`s a point (down, up, connections, Kad nodes),
+    /// and, when sent, two more (uploads, downloads); `scale` seconds apart.
+    pub fn from_packet(p: &Packet, scale: u16) -> Option<Graphs> {
+        if p.opcode != EC_OP_STATSGRAPHS {
+            return None;
+        }
+        let data = &p.tag(EC_TAG_STATSGRAPH_DATA)?.data;
+        let last = p.tag(EC_TAG_STATSGRAPH_LAST)?.as_double();
+        let words = |b: &[u8]| -> Vec<u32> {
+            b.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| u32::from_be_bytes(*w))
+                .collect()
+        };
+        let main = words(data);
+        let conn = p
+            .tag(EC_TAG_STATSGRAPH_DATA_CONN)
+            .map_or_else(Vec::new, |t| words(&t.data));
+        let n = main.len() / 4;
+        let points = (0..n)
+            .map(|i| GraphPoint {
+                timestamp: last - (n - 1 - i) as f64 * f64::from(scale.max(1)),
+                dl_speed: main[i * 4],
+                ul_speed: main[i * 4 + 1],
+                connections: main[i * 4 + 2],
+                kad_nodes: main[i * 4 + 3],
+                uploads: conn.get(i * 2).copied().unwrap_or(0),
+                downloads: conn.get(i * 2 + 1).copied().unwrap_or(0),
+            })
+            .collect();
+        Some(Graphs {
+            last,
+            depth: p
+                .tag(EC_TAG_STATSGRAPH_DEPTH)
+                .map(|t| (t.as_int() as u16).max(1)),
+            points,
+        })
+    }
+}
+
+/// A peer the credit store knows (`EC_OP_CLIENT_HISTORY`), as
+/// `CClientsWnd::CHistoryHandler` reads it. What the store remembers
+/// beyond the totals (`first_seen` on) is absent for older records.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KnownClient {
+    pub hash: Hash,
+    pub uploaded: u64,
+    pub downloaded: u64,
+    pub ratio: Option<f64>,
+    /// Unix seconds.
+    pub last_seen: u64,
+    pub first_seen: Option<u64>,
+    pub sessions: u64,
+    pub name: String,
+    pub ip: [u8; 4],
+    pub port: u16,
+    pub software: Option<u8>,
+    pub version: String,
+    pub mod_version: String,
+}
+
+impl KnownClient {
+    pub fn from_tag(t: &Tag) -> KnownClient {
+        let has = |n| t.child(n).is_some();
+        KnownClient {
+            hash: t.as_hash().unwrap_or_default(),
+            uploaded: t.child_int(EC_TAG_CLIENT_UPLOAD_TOTAL),
+            downloaded: t.child_int(EC_TAG_CLIENT_DOWNLOAD_TOTAL),
+            ratio: t.child(EC_TAG_CLIENT_SCORE_RATIO).map(Tag::as_double),
+            last_seen: t.child_int(EC_TAG_CLIENT_LAST_SEEN),
+            first_seen: has(EC_TAG_CLIENT_FIRST_SEEN)
+                .then(|| t.child_int(EC_TAG_CLIENT_FIRST_SEEN)),
+            sessions: t.child_int(EC_TAG_CLIENT_SESSIONS),
+            name: t.child_str(EC_TAG_CLIENT_NAME),
+            ip: (t.child_int(EC_TAG_CLIENT_USER_IP) as u32).to_le_bytes(),
+            port: t.child_int(EC_TAG_CLIENT_USER_PORT) as u16,
+            software: has(EC_TAG_CLIENT_SOFTWARE)
+                .then(|| t.child_int(EC_TAG_CLIENT_SOFTWARE) as u8),
+            version: t.child_str(EC_TAG_CLIENT_SOFT_VER_STR),
+            mod_version: t.child_str(EC_TAG_CLIENT_MOD_VERSION),
+        }
+    }
+
+    /// The software and its version, blank when the store has none.
+    pub fn software_text(&self) -> String {
+        let Some(s) = self.software else {
+            return String::new();
+        };
+        let name = crate::updates::software_name(s);
+        match (self.version.as_str(), self.mod_version.as_str()) {
+            ("", _) => name.to_owned(),
+            (v, "") => format!("{name} {v}"),
+            (v, m) => format!("{name} {v} [{m}]"),
+        }
+    }
+
+    /// The last address, blank when unknown.
+    pub fn address(&self) -> String {
+        if self.ip == [0; 4] {
+            return String::new();
+        }
+        let [a, b, c, d] = self.ip;
+        format!("{a}.{b}.{c}.{d}:{}", self.port)
+    }
+}
+
 /// `EC_OP_STATS`, requested at `EC_DETAIL_FULL`.
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
@@ -116,10 +249,23 @@ pub struct Stats {
     pub active_connections: u64,
     pub temp_free: Option<u64>,
     pub incoming_free: Option<u64>,
+    /// The daemon's last version check, once one has finished.
+    pub version_check: Option<VersionCheck>,
     pub conn: ConnState,
     /// New log lines since the previous FULL stats request on this
     /// connection. The daemon keeps the cursor per connection.
     pub new_log_lines: Vec<String>,
+}
+
+/// The outcome of the daemon's version check, as the statistics relay it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VersionCheck {
+    /// The newest release.
+    pub latest: String,
+    /// When it was checked, Unix seconds.
+    pub at: u64,
+    /// Whether the daemon is older than it.
+    pub outdated: bool,
 }
 
 impl Stats {
@@ -149,6 +295,13 @@ impl Stats {
             active_connections: g(EC_TAG_STATS_ACTIVE_CONNECTIONS),
             temp_free: p.tag(EC_TAG_STATS_TEMP_FREE_SPACE).map(Tag::as_int),
             incoming_free: p.tag(EC_TAG_STATS_INCOMING_FREE_SPACE).map(Tag::as_int),
+            version_check: p
+                .tag(EC_TAG_GENERAL_VERSION_CHECK_LATEST)
+                .map(|t| VersionCheck {
+                    latest: t.as_str(),
+                    at: g(EC_TAG_GENERAL_VERSION_CHECK_TIMESTAMP),
+                    outdated: p.tag(EC_TAG_GENERAL_VERSION_CHECK_OUTDATED).is_some(),
+                }),
             conn: p
                 .tag(EC_TAG_CONNSTATE)
                 .map(ConnState::from_tag)
@@ -236,6 +389,9 @@ pub struct PartFile {
     /// Sources asked for another file swapped to this one when they can
     /// be (`EC_TAG_PARTFILE_A4AFAUTO`).
     pub a4af_auto: bool,
+    /// The ECIDs of its sources asked for another file
+    /// (`EC_TAG_PARTFILE_A4AF_SOURCES`, sent at full detail).
+    pub a4af_ids: Vec<u32>,
     pub available_parts: u64,
     pub last_seen_complete: u64,
     pub last_received: u64,
@@ -1019,9 +1175,23 @@ pub struct RemotePrefs {
     pub web_refresh: u32,
     /// A template's bare name (a path is refused).
     pub web_template: String,
+    /// The web server's passwords: whether set (told), whether guests may
+    /// log in, and new ones typed (sent as their MD5; empty: unchanged).
+    pub web_password_set: bool,
+    pub web_guest: bool,
+    pub web_guest_password_set: bool,
+    pub new_web_password: String,
+    pub new_web_guest_password: String,
     pub api_enabled: bool,
     pub api_port: u16,
     pub api_bind: String,
+    /// amuleapi's: whether an admin password is set and guests are let in
+    /// (told), and new ones typed. An admin password cannot be removed
+    /// over EC, as in aMule.
+    pub api_password_set: bool,
+    pub api_guest: bool,
+    pub new_api_password: String,
+    pub new_api_guest_password: String,
     pub ec_enabled: bool,
     pub ec_address: String,
     pub ec_interface: String,
@@ -1048,9 +1218,20 @@ impl RemotePrefs {
             web_gzip: flag(EC_TAG_WEBSERVER_USEGZIP),
             web_refresh: int(EC_TAG_WEBSERVER_REFRESH) as u32,
             web_template: text(EC_TAG_WEBSERVER_TEMPLATE),
+            web_password_set: flag(EC_TAG_PASSWD_HASH),
+            web_guest: flag(EC_TAG_WEBSERVER_GUEST),
+            web_guest_password_set: rc
+                .and_then(|c| c.child(EC_TAG_WEBSERVER_GUEST))
+                .is_some_and(|g| g.child(EC_TAG_PASSWD_HASH).is_some()),
+            new_web_password: String::new(),
+            new_web_guest_password: String::new(),
             api_enabled: flag(EC_TAG_AMULEAPI_AUTORUN),
             api_port: int(EC_TAG_AMULEAPI_PORT) as u16,
             api_bind: text(EC_TAG_AMULEAPI_BIND),
+            api_password_set: flag(EC_TAG_AMULEAPI_PASSWD),
+            api_guest: flag(EC_TAG_AMULEAPI_GUEST_PASSWD),
+            new_api_password: String::new(),
+            new_api_guest_password: String::new(),
             ec_enabled: int(EC_TAG_EXTERNALCONN_ENABLED) != 0,
             ec_address: text(EC_TAG_EXTERNALCONN_ADDRESS),
             ec_interface: text(EC_TAG_EXTERNALCONN_INTERFACE),
@@ -1069,9 +1250,39 @@ impl RemotePrefs {
     /// daemon's, never sent.
     fn to_tags(&self) -> Vec<Tag> {
         let b = |t: u16, on: bool| Tag::int(t, on.into());
+        // A new password as `CMD4Hash` of its MD5, as amulegui sends it.
+        let md5 = |pw: &str| -> Option<Tag> {
+            if pw.is_empty() {
+                return None;
+            }
+            let hex = crate::srp::password_digest(pw);
+            let mut h = [0u8; 16];
+            for (i, b) in h.iter_mut().enumerate() {
+                *b = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
+            }
+            Some(Tag::hash(EC_TAG_PASSWD_HASH, h))
+        };
+        let with = |t: Tag, child: Option<Tag>| match child {
+            Some(c) => t.with(c),
+            None => t,
+        };
+        let mut rc = Tag::empty(EC_TAG_PREFS_REMOTECTRL);
+        rc.children.extend(md5(&self.new_web_password));
+        rc.children.push(with(
+            b(EC_TAG_WEBSERVER_GUEST, self.web_guest),
+            md5(&self.new_web_guest_password).filter(|_| self.web_guest),
+        ));
+        // The admin password only when a new one is typed: absent leaves
+        // it as it is.
+        if let Some(h) = md5(&self.new_api_password) {
+            rc.children.push(Tag::empty(EC_TAG_AMULEAPI_PASSWD).with(h));
+        }
+        rc.children.push(with(
+            b(EC_TAG_AMULEAPI_GUEST_PASSWD, self.api_guest),
+            md5(&self.new_api_guest_password).filter(|_| self.api_guest),
+        ));
         vec![
-            Tag::empty(EC_TAG_PREFS_REMOTECTRL)
-                .with(b(EC_TAG_WEBSERVER_AUTORUN, self.web_enabled))
+            rc.with(b(EC_TAG_WEBSERVER_AUTORUN, self.web_enabled))
                 .with(Tag::int(EC_TAG_WEBSERVER_PORT, self.web_port.into()))
                 .with(b(EC_TAG_WEBSERVER_USEGZIP, self.web_gzip))
                 .with(Tag::int(EC_TAG_WEBSERVER_REFRESH, self.web_refresh.into()))
@@ -1181,7 +1392,7 @@ fn comments_of(t: &Tag) -> Vec<FileComment> {
 }
 
 impl PartFile {
-    fn from_tag(t: &Tag) -> Self {
+    pub(crate) fn from_tag(t: &Tag) -> Self {
         PartFile {
             ecid: t.as_int() as u32,
             hash: t
@@ -1203,6 +1414,15 @@ impl PartFile {
             sources_xfer: t.child_int(EC_TAG_PARTFILE_SOURCE_COUNT_XFER),
             sources_a4af: t.child_int(EC_TAG_PARTFILE_SOURCE_COUNT_A4AF),
             a4af_auto: t.child_int(EC_TAG_PARTFILE_A4AFAUTO) != 0,
+            a4af_ids: t
+                .child(EC_TAG_PARTFILE_A4AF_SOURCES)
+                .map_or_else(Vec::new, |a| {
+                    a.children
+                        .iter()
+                        .filter(|c| c.name == EC_TAG_ECID)
+                        .map(|c| c.as_int() as u32)
+                        .collect()
+                }),
             available_parts: t.child_int(EC_TAG_PARTFILE_AVAILABLE_PARTS),
             last_seen_complete: t.child_int(EC_TAG_PARTFILE_LAST_SEEN_COMP),
             last_received: t.child_int(EC_TAG_PARTFILE_LAST_RECV),
@@ -1258,7 +1478,7 @@ pub struct SharedFile {
 }
 
 impl SharedFile {
-    fn from_tag(t: &Tag) -> Self {
+    pub(crate) fn from_tag(t: &Tag) -> Self {
         SharedFile {
             ecid: t.as_int() as u32,
             hash: t
@@ -1395,6 +1615,11 @@ pub enum SearchKind {
 }
 
 impl SearchKind {
+    /// `HasKadComponent`: Kad is asked, so "More" can widen it.
+    pub fn has_kad(self) -> bool {
+        matches!(self, SearchKind::Kad | SearchKind::All)
+    }
+
     pub const ALL: [SearchKind; 4] = [
         SearchKind::Local,
         SearchKind::Global,
@@ -1460,6 +1685,11 @@ pub struct SearchTab {
 }
 
 impl SearchTab {
+    /// `HasKadComponent`: a Kad search, or one of every network.
+    pub fn has_kad(&self) -> bool {
+        self.kind == EC_SEARCH_KAD || self.kind == EC_SEARCH_ALL
+    }
+
     /// A browse of a peer's files ("View Files").
     pub fn is_browse(&self) -> bool {
         self.kind == 4
@@ -1510,6 +1740,129 @@ impl Client {
         Ok(Stats::from_packet(&reply))
     }
 
+    /// One source, by ECID, asked for this download from now on
+    /// (`EC_OP_CLIENT_SWAP_TO_ANOTHER_FILE`, "Swap to this file"); the
+    /// daemon says why when it cannot.
+    pub fn swap_client_to(&mut self, ecid: u32, file: Hash) -> Result<(), Error> {
+        let p = Packet::new(EC_OP_CLIENT_SWAP_TO_ANOTHER_FILE)
+            .with(Tag::int(EC_TAG_CLIENT, ecid.into()))
+            .with(Tag::hash(EC_TAG_PARTFILE, file));
+        check(self.request(&p)?).map(drop)
+    }
+
+    /// The Kad lookups running and ended lately (`EC_OP_GET_KAD_LOOKUPS`),
+    /// for a daemon that echoed `EC_TAG_CAN_KAD_LOOKUPS` at login.
+    pub fn kad_lookups(&mut self) -> Result<Vec<crate::lookups::Lookup>, Error> {
+        let reply = check(self.request(&Packet::new(EC_OP_GET_KAD_LOOKUPS))?)?;
+        crate::lookups::from_packet(&reply)
+            .ok_or_else(|| Error::Failed("Unexpected reply to the Kad lookups request".into()))
+    }
+
+    /// The chat sessions, each with its messages newer than `cursor`
+    /// (`EC_OP_GET_CHAT_SESSIONS`), for a daemon that echoed
+    /// `EC_TAG_CAN_CHAT_SESSIONS` at login. Ask next with the
+    /// `last_msg_id` it gives.
+    pub fn chat_sessions(&mut self, cursor: u32) -> Result<crate::chat::ChatSessions, Error> {
+        self.chat_sessions_knowing(cursor, &[])
+    }
+
+    /// The same, naming the captchas whose images the client already has,
+    /// so the daemon does not send them again.
+    pub fn chat_sessions_knowing(
+        &mut self,
+        cursor: u32,
+        captchas: &[u32],
+    ) -> Result<crate::chat::ChatSessions, Error> {
+        let mut p =
+            Packet::new(EC_OP_GET_CHAT_SESSIONS).with(Tag::int(EC_TAG_CHAT_MSG_ID, cursor.into()));
+        for &id in captchas {
+            p = p.with(Tag::int(EC_TAG_CHAT_CAPTCHA_ID, id.into()));
+        }
+        Ok(crate::chat::ChatSessions::from_packet(&check(
+            self.request(&p)?,
+        )?))
+    }
+
+    /// One session's messages newer than `cursor` (`EC_OP_GET_CHAT_MESSAGES`).
+    pub fn chat_messages(
+        &mut self,
+        target: crate::chat::ChatTarget,
+        cursor: u32,
+    ) -> Result<crate::chat::ChatSession, Error> {
+        let p = target.add_to(
+            Packet::new(EC_OP_GET_CHAT_MESSAGES).with(Tag::int(EC_TAG_CHAT_MSG_ID, cursor.into())),
+        );
+        let reply = check(self.request(&p)?)?;
+        crate::chat::ChatSessions::from_packet(&reply)
+            .sessions
+            .pop()
+            .ok_or_else(|| Error::Failed("Unexpected reply to the chat messages request".into()))
+    }
+
+    /// Say `text` to a peer (`EC_OP_CHAT_SEND`): sent, or waiting for it to
+    /// answer the connection the daemon opened. The session's route.
+    pub fn chat_send(&mut self, target: crate::chat::ChatTarget, text: &str) -> Result<u64, Error> {
+        let p = target.add_to(Packet::new(EC_OP_CHAT_SEND).with(Tag::string(EC_TAG_CHAT, text)));
+        let reply = check(self.request(&p)?)?;
+        Ok(reply.tag(EC_TAG_CHAT_CLIENT_ID).map_or(0, Tag::as_int))
+    }
+
+    /// The answer to the captcha `id` a peer sent (`EC_OP_CHAT_SEND` with
+    /// `EC_TAG_CHAT_CAPTCHA_ID`): refused once it is no longer pending.
+    pub fn chat_answer_captcha(
+        &mut self,
+        target: crate::chat::ChatTarget,
+        id: u32,
+        text: &str,
+    ) -> Result<(), Error> {
+        let p = target.add_to(
+            Packet::new(EC_OP_CHAT_SEND)
+                .with(Tag::string(EC_TAG_CHAT, text))
+                .with(Tag::int(EC_TAG_CHAT_CAPTCHA_ID, id.into())),
+        );
+        check(self.request(&p)?).map(drop)
+    }
+
+    /// Forget a chat session (`EC_OP_CHAT_CLOSE_SESSION`).
+    pub fn chat_close(&mut self, target: crate::chat::ChatTarget) -> Result<(), Error> {
+        check(self.request(&target.add_to(Packet::new(EC_OP_CHAT_CLOSE_SESSION)))?).map(drop)
+    }
+
+    /// Ask the daemon to look for a newer release now
+    /// (`EC_OP_VERSION_CHECK`); the outcome comes with the statistics.
+    pub fn version_check(&mut self) -> Result<(), Error> {
+        check(self.request(&Packet::new(EC_OP_VERSION_CHECK))?).map(drop)
+    }
+
+    /// Every peer the credit store knows (`EC_OP_GET_CLIENT_HISTORY`), for
+    /// a daemon that echoed `EC_TAG_CAN_CLIENT_HISTORY` at login.
+    pub fn client_history(&mut self) -> Result<Vec<KnownClient>, Error> {
+        let reply = check(self.request(&Packet::new(EC_OP_GET_CLIENT_HISTORY))?)?;
+        Ok(reply
+            .tags
+            .iter()
+            .filter(|t| t.name == EC_TAG_CLIENT)
+            .map(KnownClient::from_tag)
+            .collect())
+    }
+
+    /// The graph history newer than `last` (0: all the daemon has), up to
+    /// `width` points `scale` seconds apart, as `CStatGraphRem::DoRequery`
+    /// asks; `None` when there is nothing new ("No points for graph.").
+    pub fn stats_graphs(
+        &mut self,
+        last: f64,
+        scale: u16,
+        width: u16,
+    ) -> Result<Option<Graphs>, Error> {
+        let p = Packet::new(EC_OP_GET_STATSGRAPHS)
+            .with_detail(EC_DETAIL_FULL)
+            .with(Tag::double(EC_TAG_STATSGRAPH_LAST, last))
+            .with(Tag::int(EC_TAG_STATSGRAPH_SCALE, scale.into()))
+            .with(Tag::int(EC_TAG_STATSGRAPH_WIDTH, width.into()));
+        Ok(Graphs::from_packet(&self.request(&p)?, scale))
+    }
+
     pub fn download_queue(&mut self) -> Result<Vec<PartFile>, Error> {
         let reply =
             check(self.request(&Packet::new(EC_OP_GET_DLOAD_QUEUE).with_detail(EC_DETAIL_FULL))?)?;
@@ -1541,6 +1894,24 @@ impl Client {
     pub fn log(&mut self) -> Result<String, Error> {
         let reply = check(self.request(&Packet::new(EC_OP_GET_LOG))?)?;
         Ok(reply.message().unwrap_or_default())
+    }
+
+    /// The debug log (`EC_OP_GET_DEBUGLOG`): in aMule, the same log, with
+    /// the debug lines verbose logging lets in.
+    pub fn debug_log(&mut self) -> Result<String, Error> {
+        let reply = check(self.request(&Packet::new(EC_OP_GET_DEBUGLOG))?)?;
+        if reply.opcode != EC_OP_DEBUGLOG {
+            return Err(Error::Failed(format!(
+                "Unexpected reply to the debug log request: {:#x}",
+                reply.opcode
+            )));
+        }
+        Ok(reply.message().unwrap_or_default())
+    }
+
+    /// The debug log cleared (`EC_OP_RESET_DEBUGLOG`).
+    pub fn reset_debug_log(&mut self) -> Result<(), Error> {
+        check(self.request(&Packet::new(EC_OP_RESET_DEBUGLOG))?).map(drop)
     }
 
     pub fn add_links(&mut self, links: &[String]) -> Result<(), Error> {
@@ -1724,6 +2095,22 @@ impl Client {
                 browse_peer: t.child_int(EC_TAG_CLIENT) as u32,
             })
             .collect())
+    }
+
+    /// `EC_OP_SEARCH_REQUEST_MORE`, as amulegui's `RequestMoreResults`
+    /// sends it: Kad asked to widen the search by this ID (the current one
+    /// when `None`). `Some(false)` when it cannot be widened any more
+    /// (`EC_TAG_SEARCH_MORE_REASKABLE`), `None` when the daemon does not
+    /// tell.
+    pub fn search_more(&mut self, id: Option<u32>) -> Result<Option<bool>, Error> {
+        let mut p = Packet::new(EC_OP_SEARCH_REQUEST_MORE);
+        if let Some(id) = id {
+            p = p.with(Tag::int(EC_TAG_SEARCH_ID, id.into()));
+        }
+        let reply = check(self.request(&p)?)?;
+        Ok(reply
+            .tag(EC_TAG_SEARCH_MORE_REASKABLE)
+            .map(|t| t.as_int() != 0))
     }
 
     /// Close a search's tab: stopped, its results freed.
@@ -2232,5 +2619,172 @@ mod tests {
             (s.address(), s.name.as_str()),
             ("10.0.0.1:4661".to_string(), "srv")
         );
+    }
+}
+
+#[cfg(test)]
+mod graph_tests {
+    use super::*;
+
+    /// The version check's outcome, when the statistics carry one.
+    #[test]
+    fn the_version_check_comes_with_the_statistics() {
+        let p = Packet::new(EC_OP_STATS)
+            .with(Tag::string(EC_TAG_GENERAL_VERSION_CHECK_LATEST, "3.0.1"))
+            .with(Tag::int(
+                EC_TAG_GENERAL_VERSION_CHECK_TIMESTAMP,
+                1_700_000_000,
+            ))
+            .with(Tag::empty(EC_TAG_GENERAL_VERSION_CHECK_OUTDATED));
+        assert_eq!(
+            Stats::from_packet(&p).version_check,
+            Some(VersionCheck {
+                latest: "3.0.1".into(),
+                at: 1_700_000_000,
+                outdated: true,
+            })
+        );
+        assert!(Stats::from_packet(&Packet::new(EC_OP_STATS))
+            .version_check
+            .is_none());
+    }
+
+    /// Points spaced by the scale back from the newest; the connection
+    /// breakdown read when sent, zero when not.
+    #[test]
+    fn graph_points_are_read_as_amulegui_reads_them() {
+        let be = |v: &[u32]| v.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
+        let p = Packet::new(EC_OP_STATSGRAPHS)
+            .with(Tag::custom(
+                EC_TAG_STATSGRAPH_DATA,
+                be(&[100, 200, 3, 40, 101, 201, 4, 41]),
+            ))
+            .with(Tag::custom(EC_TAG_STATSGRAPH_DATA_CONN, be(&[1, 2, 5, 6])))
+            .with(Tag::int(EC_TAG_STATSGRAPH_DEPTH, 1800))
+            .with(Tag::double(EC_TAG_STATSGRAPH_LAST, 50.0));
+        let g = Graphs::from_packet(&p, 2).unwrap();
+        assert_eq!((g.last, g.depth), (50.0, Some(1800)));
+        assert_eq!(
+            g.points,
+            [
+                GraphPoint {
+                    timestamp: 48.0,
+                    dl_speed: 100,
+                    ul_speed: 200,
+                    connections: 3,
+                    kad_nodes: 40,
+                    uploads: 1,
+                    downloads: 2,
+                },
+                GraphPoint {
+                    timestamp: 50.0,
+                    dl_speed: 101,
+                    ul_speed: 201,
+                    connections: 4,
+                    kad_nodes: 41,
+                    uploads: 5,
+                    downloads: 6,
+                },
+            ]
+        );
+        let mut old = p.clone();
+        old.tags.retain(|t| t.name != EC_TAG_STATSGRAPH_DATA_CONN);
+        assert_eq!(Graphs::from_packet(&old, 2).unwrap().points[1].uploads, 0);
+        let none =
+            Packet::new(EC_OP_FAILED).with(Tag::string(EC_TAG_STRING, "No points for graph."));
+        assert!(Graphs::from_packet(&none, 2).is_none());
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    /// The A4AF sources' ECIDs, at full detail.
+    #[test]
+    fn a_download_lists_its_a4af_sources() {
+        let t = Tag::hash(EC_TAG_PARTFILE, [1; 16]).with(
+            Tag::empty(EC_TAG_PARTFILE_A4AF_SOURCES)
+                .with(Tag::int(EC_TAG_ECID, 5))
+                .with(Tag::int(EC_TAG_ECID, 6)),
+        );
+        assert_eq!(PartFile::from_tag(&t).a4af_ids, [5, 6]);
+        let bare = Tag::hash(EC_TAG_PARTFILE, [1; 16]);
+        assert!(PartFile::from_tag(&bare).a4af_ids.is_empty());
+    }
+
+    /// A full record and one from before the store kept metadata.
+    #[test]
+    fn known_clients_are_read_as_amulegui_reads_them() {
+        let full = Tag::hash(EC_TAG_CLIENT, [7; 16])
+            .with(Tag::int(EC_TAG_CLIENT_UPLOAD_TOTAL, 1000))
+            .with(Tag::int(EC_TAG_CLIENT_DOWNLOAD_TOTAL, 2000))
+            .with(Tag::double(EC_TAG_CLIENT_SCORE_RATIO, 1.5))
+            .with(Tag::int(EC_TAG_CLIENT_LAST_SEEN, 1_700_000_000))
+            .with(Tag::int(EC_TAG_CLIENT_FIRST_SEEN, 1_600_000_000))
+            .with(Tag::int(EC_TAG_CLIENT_SESSIONS, 3))
+            .with(Tag::string(EC_TAG_CLIENT_NAME, "peer"))
+            .with(Tag::int(
+                EC_TAG_CLIENT_USER_IP,
+                u32::from_le_bytes([10, 0, 0, 9]).into(),
+            ))
+            .with(Tag::int(EC_TAG_CLIENT_USER_PORT, 4662))
+            .with(Tag::int(EC_TAG_CLIENT_SOFTWARE, 3))
+            .with(Tag::string(EC_TAG_CLIENT_SOFT_VER_STR, "2.3.3"));
+        let k = KnownClient::from_tag(&full);
+        assert_eq!(k.hash, [7; 16]);
+        assert_eq!((k.uploaded, k.downloaded, k.ratio), (1000, 2000, Some(1.5)));
+        assert_eq!((k.first_seen, k.sessions), (Some(1_600_000_000), 3));
+        assert_eq!(k.address(), "10.0.0.9:4662");
+        assert_eq!(k.software_text(), "aMule 2.3.3");
+        let old = Tag::hash(EC_TAG_CLIENT, [8; 16])
+            .with(Tag::int(EC_TAG_CLIENT_UPLOAD_TOTAL, 5))
+            .with(Tag::int(EC_TAG_CLIENT_LAST_SEEN, 9));
+        let k = KnownClient::from_tag(&old);
+        assert_eq!((k.first_seen, k.software, k.ratio), (None, None, None));
+        assert_eq!(
+            (k.address(), k.software_text()),
+            (String::new(), String::new())
+        );
+    }
+}
+
+#[cfg(test)]
+mod remote_password_tests {
+    use super::*;
+
+    /// Told: whether each is set. Sent: a new one as its MD5, guests on or
+    /// off by value, the admin password of amuleapi only when typed.
+    #[test]
+    fn remote_passwords_go_as_amulegui_sends_them() {
+        let told = Packet::new(EC_OP_SET_PREFERENCES).with(
+            Tag::empty(EC_TAG_PREFS_REMOTECTRL)
+                .with(Tag::hash(EC_TAG_PASSWD_HASH, [1; 16]))
+                .with(Tag::empty(EC_TAG_WEBSERVER_GUEST))
+                .with(Tag::empty(EC_TAG_AMULEAPI_PASSWD)),
+        );
+        let mut r = RemotePrefs::from_packet(&told);
+        assert!(r.web_password_set && r.web_guest && !r.web_guest_password_set);
+        assert!(r.api_password_set && !r.api_guest);
+        let rc = |r: &RemotePrefs| r.to_tags().remove(0);
+        let t = rc(&r);
+        assert!(t.child(EC_TAG_PASSWD_HASH).is_none(), "unchanged");
+        assert!(t.child(EC_TAG_AMULEAPI_PASSWD).is_none(), "left alone");
+        assert_eq!(t.child_int(EC_TAG_AMULEAPI_GUEST_PASSWD), 0);
+        r.new_web_password = "a".into();
+        r.new_api_password = "a".into();
+        r.api_guest = true;
+        r.new_api_guest_password = "b".into();
+        let t = rc(&r);
+        let a: [u8; 16] = [
+            0x0c, 0xc1, 0x75, 0xb9, 0xc0, 0xf1, 0xb6, 0xa8, 0x31, 0xc3, 0x99, 0xe2, 0x69, 0x77,
+            0x26, 0x61,
+        ];
+        assert_eq!(t.child(EC_TAG_PASSWD_HASH).unwrap().as_hash(), Some(a));
+        let admin = t.child(EC_TAG_AMULEAPI_PASSWD).unwrap();
+        assert_eq!(admin.child(EC_TAG_PASSWD_HASH).unwrap().as_hash(), Some(a));
+        let g = t.child(EC_TAG_AMULEAPI_GUEST_PASSWD).unwrap();
+        assert_eq!(g.as_int(), 1);
+        assert!(g.child(EC_TAG_PASSWD_HASH).is_some());
     }
 }

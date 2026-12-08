@@ -445,6 +445,25 @@ pub enum Report {
         id: u32,
         why: String,
     },
+    /// A chat message that got through the filters (`ProcessChatMessage`).
+    ChatMessage {
+        user: Md4Hash,
+        name: String,
+        addr: SocketAddrV4,
+        text: String,
+    },
+    /// A peer we wrote to sent a captcha to solve (`AddCaptchaChallenge`):
+    /// the BMP.
+    ChatCaptcha {
+        user: Md4Hash,
+        image: Vec<u8>,
+    },
+    /// And told how our answer went (`AddCaptchaResult`): 0 solved, 1
+    /// wrong, 2 wrong and no more tries.
+    ChatCaptchaResult {
+        user: Md4Hash,
+        status: u8,
+    },
     /// A shared file is due to be checked again (`MaybeScheduleVerification`,
     /// `SharedFileReverifyDays`): the application runs "Verify Local Data".
     VerifyDue(Md4Hash),
@@ -1172,6 +1191,19 @@ impl DownloadQueue {
         }
         self.asked_file.insert(addr, to);
         true
+    }
+
+    /// `SwapToAnotherFile` asked for one peer (the GUI's "Swap to this
+    /// file"): `None` if the file is not here, else whether it was swapped.
+    pub fn swap_peer_to(
+        &mut self,
+        addr: SocketAddrV4,
+        file: &Md4Hash,
+        now: Instant,
+    ) -> Option<bool> {
+        self.files
+            .contains_key(file)
+            .then(|| self.swap(addr, *file, now))
     }
 
     /// `PartFile_Swap_A4AF`: the file's A4AF sources swapped to it. False
@@ -2513,6 +2545,18 @@ impl DownloadQueue {
     /// The hello of the peer on `conn`, once it said it.
     pub fn peer_hello(&self, conn: ConnId) -> Option<&Hello> {
         self.conns.get(&conn)?.session.as_ref()?.peer()
+    }
+
+    /// A connection to the peer with this user hash that has said hello,
+    /// and whether its strings are UTF-8.
+    pub fn conn_of_user(&self, user: Md4Hash) -> Option<(ConnId, bool)> {
+        if user == Md4Hash([0; 16]) {
+            return None;
+        }
+        self.conns.iter().find_map(|(&c, x)| {
+            let h = x.session.as_ref()?.peer()?;
+            (h.user_hash == user).then(|| (c, h.misc1.is_some_and(|m| m.unicode)))
+        })
     }
 
     /// Hand an unmatched incoming connection over to someone else (the

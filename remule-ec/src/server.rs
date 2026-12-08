@@ -175,6 +175,8 @@ pub struct ServerConn {
     partial_update: bool,
     multi_search: bool,
     progress_union: bool,
+    chat_sessions: bool,
+    chat_peer_hash: bool,
     client: Option<(String, String)>,
     log: Vec<String>,
 }
@@ -258,6 +260,8 @@ impl ServerConn {
             partial_update: false,
             multi_search: false,
             progress_union: false,
+            chat_sessions: false,
+            chat_peer_hash: false,
             client: None,
             log: Vec::new(),
         }
@@ -291,6 +295,16 @@ impl ServerConn {
     /// daemon-allocated `EC_TAG_SEARCH_ID` (`m_multiSearchActive`).
     pub fn multi_search(&self) -> bool {
         self.multi_search
+    }
+
+    /// The client keeps chat sessions (`EC_TAG_CAN_CHAT_SESSIONS`).
+    pub fn chat_sessions(&self) -> bool {
+        self.chat_sessions
+    }
+
+    /// And is told the peers' user hashes (`EC_TAG_CAN_CHAT_PEER_HASH`).
+    pub fn chat_peer_hash(&self) -> bool {
+        self.chat_peer_hash
     }
 
     /// And reads an id-less progress request as every search
@@ -495,6 +509,8 @@ impl ServerConn {
         self.partial_update = req.tag(EC_TAG_CAN_PARTIAL_UPDATE).is_some();
         self.multi_search = req.tag(EC_TAG_CAN_MULTI_SEARCH).is_some();
         self.progress_union = req.tag(EC_TAG_CAN_SEARCH_PROGRESS_UNION).is_some();
+        self.chat_sessions = req.tag(EC_TAG_CAN_CHAT_SESSIONS).is_some();
+        self.chat_peer_hash = req.tag(EC_TAG_CAN_CHAT_PEER_HASH).is_some();
         response
     }
 
@@ -583,13 +599,22 @@ impl ServerConn {
                     ok = ok.with(Tag::empty(EC_TAG_CAN_SEARCH_PROGRESS_UNION));
                 }
             }
+            // Chat sessions, and the peers' hashes in them: as asked.
+            if self.chat_sessions {
+                ok = ok.with(Tag::empty(EC_TAG_CAN_CHAT_SESSIONS));
+            }
+            if self.chat_peer_hash {
+                ok = ok.with(Tag::empty(EC_TAG_CAN_CHAT_PEER_HASH));
+            }
             // Served unconditionally: the client history, deleting
-            // complete files, the shared folders' configuration, and the
-            // search list. The other capabilities that advertise requests
-            // (chat, Kad lookups, search-all, metadata) are echoed once
-            // those requests are served: a client that sees one sends them.
+            // complete files, the shared folders' configuration, the
+            // search list and the Kad lookups. The other capabilities that
+            // advertise requests (chat, search-all, metadata) are echoed
+            // once those requests are served: a client that sees one sends
+            // them.
             return ok
                 .with(Tag::empty(EC_TAG_CAN_SEARCH_LIST))
+                .with(Tag::empty(EC_TAG_CAN_KAD_LOOKUPS))
                 .with(Tag::empty(EC_TAG_CAN_CLIENT_HISTORY))
                 .with(Tag::empty(EC_TAG_CAN_DELETE_COMPLETE))
                 .with(Tag::empty(EC_TAG_CAN_SHAREDDIRS_CONFIG));

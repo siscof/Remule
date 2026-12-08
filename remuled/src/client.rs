@@ -324,7 +324,10 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         | Report::Queued { rank: None, .. }
         | Report::KadFirewallAck { .. }
         | Report::UdpCheckEnded { .. }
-        | Report::UdpCheckRequested { .. } => return,
+        | Report::UdpCheckRequested { .. }
+        | Report::ChatMessage { .. }
+        | Report::ChatCaptcha { .. }
+        | Report::ChatCaptchaResult { .. } => return,
         Report::Queued {
             addr,
             rank: Some(n),
@@ -1468,6 +1471,8 @@ pub async fn run(
         searches.set_comment_filter(e.prefs.tuning().comment_filter);
     }
     let mut friends = crate::friends::FriendList::load(&c.config);
+    // `CChatSessionStore`: what the GUIs chat, in memory only.
+    let chats = std::sync::Arc::new(std::sync::Mutex::new(crate::chat_store::Store::default()));
     friend_set.set(friends.shared());
     // The servers' ECIDs, kept while they are listed.
     let mut server_ids = ServerIds::default();
@@ -1788,6 +1793,16 @@ pub async fn run(
                 match &r {
                     Report::Browsed { id, addr, files, .. } => searches.browse_results(*id, files.0.clone(), *addr),
                     Report::BrowseFailed { id, .. } => searches.browse_failed(*id),
+                    // `AddIncoming`: for the GUIs' chat.
+                    Report::ChatMessage { user, name, addr, text } => {
+                        lock_chats(&chats).add_incoming(Some(*user), name, Some(*addr), text, unix_now());
+                    }
+                    Report::ChatCaptcha { user, image } => {
+                        lock_chats(&chats).add_captcha_challenge(*user, image, unix_now());
+                    }
+                    Report::ChatCaptchaResult { user, status } => {
+                        lock_chats(&chats).add_captcha_result(*user, *status, unix_now());
+                    }
                     _ => {}
                 }
                 if let Report::PeerServer(a) = &r {
@@ -2140,6 +2155,7 @@ pub async fn run(
                                 FileOp::SwapA4afHere => info!("[{t:>5}s] {name}: A4AF sources swapped to it"),
                                 FileOp::SwapA4afOthers => info!("[{t:>5}s] {name}: sources swapped to other files"),
                                 FileOp::A4afAuto(_) => {}
+                                FileOp::SwapPeer(a) => info!("[{t:>5}s] {name}: {a} swapped to it"),
                                 FileOp::Rename(new) => {
                                     info!("[{t:>5}s] {name}: renamed to '{new}'");
                                     names.insert(file, new);
@@ -2277,6 +2293,62 @@ pub async fn run(
                             }
                         }
                         tick.reset_immediately();
+                    }
+                    Some(Control::KadLookups(reply)) => {
+                        let r = match &kad_node {
+                            Some(k) => k.handle.lookups().await.unwrap_or_default(),
+                            None => Vec::new(),
+                        };
+                        let _ = reply.send(r);
+                    }
+                    Some(Control::Chat { req, hash_cap, reply }) => {
+                        let clients: Vec<_> = ec_view.as_ref().map(|v| {
+                            let s = v.borrow();
+                            s.uploads.iter().chain(&s.waiting_clients).chain(&s.source_clients).cloned().collect()
+                        }).unwrap_or_default();
+                        let friend_view = friends.view();
+                        let links = |h: Option<Md4Hash>| match h {
+                            Some(h) => crate::chat_store::Links {
+                                client: clients.iter().find(|c| c.user_hash == h).map(|c| (c.ecid, c.connected)),
+                                friend: friend_view.iter().find(|f| f.user_hash == h.0).map(|f| f.ecid),
+                            },
+                            None => Default::default(),
+                        };
+                        let mut store = lock_chats(&chats);
+                        match req.opcode {
+                            remule_ec::codes::EC_OP_GET_CHAT_SESSIONS => {
+                                let _ = reply.send(crate::chat_store::sessions_reply(&store, &req, hash_cap, &links));
+                            }
+                            remule_ec::codes::EC_OP_GET_CHAT_MESSAGES => {
+                                let _ = reply.send(crate::chat_store::messages_reply(&store, &req, hash_cap, &links));
+                            }
+                            remule_ec::codes::EC_OP_CHAT_CLOSE_SESSION => {
+                                let _ = reply.send(crate::chat_store::close_reply(&mut store, &req));
+                            }
+                            _ => {
+                                let client_at = |a: std::net::SocketAddrV4| {
+                                    clients.iter().find(|c| (c.ip, c.port) == (a.ip().octets(), a.port())).map(|c| c.user_hash)
+                                };
+                                match crate::chat_store::send_target(&store, &req, &client_at) {
+                                    Err(p) => {
+                                        let _ = reply.send(p);
+                                    }
+                                    Ok(s) => {
+                                        let (tx, rx) = oneshot::channel();
+                                        // `WantsStreamObfuscation`: a peer known to take it.
+                                        let supports = clients.iter().any(|x| Some(x.user_hash) == s.hash && matches!(x.obfuscation, 1 | 2));
+                                        let obfuscate = supports && c.obfuscation.requested();
+                                        let sent = cmd.send(Command::Chat { user: s.hash.unwrap_or(Md4Hash([0; 16])), addr: s.addr, obfuscate, text: s.text.clone(), reply: tx }).is_ok();
+                                        let chats = chats.clone();
+                                        tokio::spawn(async move {
+                                            let went = sent && rx.await.unwrap_or(false);
+                                            let p = crate::chat_store::sent(&mut lock_chats(&chats), &s, went, hash_cap, unix_now());
+                                            let _ = reply.send(p);
+                                        });
+                                    }
+                                }
+                            }
+                        }
                     }
                     Some(Control::ClientHistory(reply)) => {
                         let (tx, rx) = oneshot::channel();
@@ -3263,4 +3335,10 @@ async fn start_kad(port: Option<&UdpPort>, a: &KadStart) -> Result<kad::KadNode,
         Some(p) => kad::start_on(a, p).await,
         None => kad::start(a).await,
     }
+}
+
+fn lock_chats(
+    m: &std::sync::Mutex<crate::chat_store::Store>,
+) -> std::sync::MutexGuard<'_, crate::chat_store::Store> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }

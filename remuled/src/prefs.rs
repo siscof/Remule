@@ -108,6 +108,9 @@ const CONN: u16 = EC_TAG_PREFS_CONNECTIONS;
 const MSG: u16 = EC_TAG_PREFS_MESSAGEFILTER;
 const REMOTE: u16 = EC_TAG_PREFS_REMOTECTRL;
 const OSIG: u16 = EC_TAG_PREFS_ONLINESIG;
+/// Where the web server's guest password is kept: no EC tag of its own (it
+/// travels as the guest tag's `EC_TAG_PASSWD_HASH`).
+const WEB_LOW_PASSWORD: u16 = 0xFFF0;
 const SERVERS: u16 = EC_TAG_PREFS_SERVERS;
 const FILES: u16 = EC_TAG_PREFS_FILES;
 const DIRS: u16 = EC_TAG_PREFS_DIRECTORIES;
@@ -432,6 +435,32 @@ const ROWS: &[Row] = &[
         "/WebServer/Enabled",
         I(0),
         Rw,
+    ),
+    // The web server's passwords: MD5s in hex, as `Cfg_Str_Encrypted`
+    // keeps them; sent and told as `EC_TAG_PASSWD_HASH` (see `page`).
+    row(
+        REMOTE,
+        EC_TAG_PASSWD_HASH,
+        Str,
+        "/WebServer/Password",
+        S(""),
+        WriteOnly,
+    ),
+    row(
+        REMOTE,
+        EC_TAG_WEBSERVER_GUEST,
+        Flag,
+        "/WebServer/UseLowRightsUser",
+        I(0),
+        Rw,
+    ),
+    row(
+        REMOTE,
+        WEB_LOW_PASSWORD,
+        Str,
+        "/WebServer/PasswordLow",
+        S(""),
+        WriteOnly,
     ),
     row(
         REMOTE,
@@ -1794,6 +1823,33 @@ impl PrefStore {
             t.children.extend(tag);
             // What aMule adds after a row.
             match r.tag {
+                // The web server's password, when one is set.
+                EC_TAG_WEBSERVER_AUTORUN => {
+                    if let Some(h) = md5_bytes(&self.text(EC_TAG_PASSWD_HASH)) {
+                        t.children.push(Tag::hash(EC_TAG_PASSWD_HASH, h));
+                    }
+                }
+                // The guest's, within the guest tag.
+                EC_TAG_WEBSERVER_GUEST => {
+                    if let (Some(g), Some(h)) = (
+                        t.children
+                            .last_mut()
+                            .filter(|g| g.name == EC_TAG_WEBSERVER_GUEST),
+                        md5_bytes(&self.text(WEB_LOW_PASSWORD)),
+                    ) {
+                        g.children.push(Tag::hash(EC_TAG_PASSWD_HASH, h));
+                    }
+                }
+                // amuleapi's passwords: only whether each is set.
+                EC_TAG_AMULEAPI_BIND if !self.config.as_os_str().is_empty() => {
+                    let (admin, guest) = crate::api_credentials::state(&self.config);
+                    if admin {
+                        t.children.push(Tag::empty(EC_TAG_AMULEAPI_PASSWD));
+                    }
+                    if guest {
+                        t.children.push(Tag::empty(EC_TAG_AMULEAPI_GUEST_PASSWD));
+                    }
+                }
                 EC_TAG_USER_NICK => t.children.push(Tag::hash(EC_TAG_USER_HASH, self.user_hash)),
                 // The resolver's live status, after its settings.
                 EC_TAG_IP2COUNTRY_AUTO_UPDATE => {
@@ -1958,8 +2014,15 @@ impl PrefStore {
                     }
                 }
             }
+            if page.name == REMOTE {
+                self.apply_passwords(page, full, &mut changed);
+            }
             for r in rows_of(page.name) {
                 if !matches!(r.access, Rw | WriteOnly) {
+                    continue;
+                }
+                // Hashes, applied above.
+                if matches!(r.tag, EC_TAG_PASSWD_HASH | WEB_LOW_PASSWORD) {
                     continue;
                 }
                 let v = match (r.enc, page.child(r.tag)) {
@@ -2121,6 +2184,50 @@ impl PrefStore {
     }
 
     /// The changed preferences written to `amule.conf`.
+    /// The passwords a remote-control page carries, as `Apply` and
+    /// `AmuleApiCredentials::ApplyPrefs` take them: the web server's kept
+    /// as MD5s; amuleapi's stretched into `amuleapi-passwords` (an admin
+    /// password only set, never cleared; the guest's on, off or left).
+    fn apply_passwords(&mut self, page: &Tag, full: bool, changed: &mut Vec<u16>) {
+        let md5 = |t: &Tag| {
+            t.child(EC_TAG_PASSWD_HASH)
+                .and_then(Tag::as_hash)
+                .map(|h| remule_ec::model::hash_hex(&h))
+        };
+        let web = [
+            (EC_TAG_PASSWD_HASH, md5(page)),
+            (
+                WEB_LOW_PASSWORD,
+                page.child(EC_TAG_WEBSERVER_GUEST).and_then(md5),
+            ),
+        ];
+        for (tag, v) in web {
+            if let Some(v) = v.map(Val::S) {
+                if self.values.get(&tag) != Some(&v) {
+                    self.values.insert(tag, v);
+                    changed.push(tag);
+                }
+            }
+        }
+        if self.config.as_os_str().is_empty() {
+            return;
+        }
+        let guest = page.child(EC_TAG_AMULEAPI_GUEST_PASSWD);
+        let change = crate::api_credentials::Change {
+            admin_md5: page.child(EC_TAG_AMULEAPI_PASSWD).and_then(md5),
+            guest_enabled: match guest {
+                Some(t) => !t.is_int() || t.as_int() != 0,
+                // Left alone by a request that names only what changes.
+                None if full => crate::api_credentials::state(&self.config).1,
+                None => false,
+            },
+            guest_md5: guest.and_then(md5),
+        };
+        if let Err(e) = crate::api_credentials::apply(&self.config, &change) {
+            warn!("Could not save the amuleapi password: {e}");
+        }
+    }
+
     fn save(&self, changed: &[u16]) {
         // A store not read from a config directory keeps its changes.
         if changed.is_empty() || self.config.as_os_str().is_empty() {
@@ -2327,4 +2434,16 @@ fn read_lines(path: &Path) -> Vec<String> {
 /// line, blank lines and `#` comments left out.
 pub fn allowed_remote_dirs(dir: &Path) -> Vec<String> {
     read_lines(&dir.join("allowed-remote-dirs.dat"))
+}
+
+/// A password MD5 kept in hex, as the 16 bytes EC carries.
+fn md5_bytes(hex: &str) -> Option<[u8; 16]> {
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
 }

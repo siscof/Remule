@@ -92,6 +92,11 @@ fn copy(ui: &Ui, text: String) {
 
 // ------------------------------------------------------------- Transfers ---
 
+/// Whether a download is in category `cat`: any is, in 0 ("All").
+fn in_category(f: &PartFile, cat: u32) -> bool {
+    cat == 0 || f.category == u64::from(cat)
+}
+
 fn sf_id(f: &SharedFile) -> u64 {
     u64::from(f.ecid)
 }
@@ -231,7 +236,7 @@ impl App {
             let edit = ui.add(
                 egui::TextEdit::singleline(&mut self.link_input)
                     .hint_text(
-                        "ed2k://|file|…|/ or magnet:?xt=urn:ed2k:…   (several: space-separated)",
+                        "ed2k://|file|…|/, ed2k://|server|…|/ or magnet:?xt=urn:ed2k:…   (several: space-separated; Ctrl+V anywhere)",
                     )
                     .desired_width(ui.available_width() - 70.0),
             );
@@ -256,6 +261,9 @@ impl App {
                 .into_iter()
                 .map(|f| (f.hash, f.ecid, f.name.clone()))
                 .collect();
+        if !sel.is_empty() && table::delete_pressed(ui) {
+            self.confirm_cancel = Some(sel.clone());
+        }
         ui.horizontal(|ui| {
             ui.add_enabled_ui(!sel.is_empty(), |ui| {
                 self.partfile_buttons(ui, &sel);
@@ -324,11 +332,10 @@ impl App {
         let mut details: Option<PartFile> = None;
         let mut set_cat: Option<(Vec<(model::Hash, u32)>, u32)> = None;
         // The category tab shown: its downloads only (0, "All": every one).
-        let shown_cat = u64::from(self.category_shown);
         let shown: Vec<PartFile> = self
             .downloads
             .iter()
-            .filter(|f| shown_cat == 0 || f.category == shown_cat)
+            .filter(|f| in_category(f, self.category_shown))
             .filter(|f| table::matches(&self.downloads_filter, &f.name))
             .filter(|f| self.downloads_state.passes(f))
             .cloned()
@@ -548,6 +555,7 @@ impl App {
     fn category_tabs(&mut self, ui: &mut Ui) {
         let mut delete = None;
         let mut edit = None;
+        let mut all: Option<(PartFileCmd, u32)> = None;
         ui.horizontal(|ui| {
             for c in &self.categories {
                 let (name, color) = if c.index == 0 {
@@ -559,7 +567,7 @@ impl App {
                 let n = self
                     .downloads
                     .iter()
-                    .filter(|f| c.index == 0 || f.category == u64::from(c.index))
+                    .filter(|f| in_category(f, c.index))
                     .count();
                 let mut text = RichText::new(format!("{name} ({n})"));
                 if let Some(col) = color.filter(|_| c.color != 0) {
@@ -575,8 +583,21 @@ impl App {
                 if r.clicked() {
                     self.category_shown = c.index;
                 }
-                if c.index != 0 {
-                    r.context_menu(|ui| {
+                r.context_menu(|ui| {
+                    // `CTransferWnd::OnSetCatStatus`: every download of
+                    // the category, of the list for "All".
+                    for (label, cmd) in [
+                        ("Pause all", PartFileCmd::Pause),
+                        ("Stop all", PartFileCmd::Stop),
+                        ("Resume all", PartFileCmd::Resume),
+                    ] {
+                        if ui.add_enabled(n > 0, egui::Button::new(label)).clicked() {
+                            all = Some((cmd, c.index));
+                            ui.close_menu();
+                        }
+                    }
+                    if c.index != 0 {
+                        ui.separator();
                         if ui.button("Edit…").clicked() {
                             edit = Some(c.clone());
                             ui.close_menu();
@@ -585,8 +606,8 @@ impl App {
                             delete = Some((c.index, c.title.clone()));
                             ui.close_menu();
                         }
-                    });
-                }
+                    }
+                });
             }
             ui.separator();
             ui.add(
@@ -615,6 +636,16 @@ impl App {
         if edit.is_some() {
             self.category_edit = edit;
         }
+        if let Some((cmd, cat)) = all {
+            let t: Vec<_> = self
+                .downloads
+                .iter()
+                .filter(|f| in_category(f, cat))
+                .map(|f| (f.hash, f.ecid))
+                .collect();
+            self.worker
+                .job(move |c| c.partfile_cmd(cmd, &t).map(|()| String::new()));
+        }
         if let Some((index, title)) = delete {
             if self.category_shown == index {
                 self.category_shown = 0;
@@ -634,47 +665,68 @@ impl App {
             ui.label("Select a download to see its sources.");
             return;
         };
+        // Its sources, then those asked for another file (A4AF).
         let shown: Vec<Peer> = self
             .clients
             .iter()
             .filter(|c| c.request_file == f.ecid)
+            .chain(
+                self.clients
+                    .iter()
+                    .filter(|c| c.request_file != f.ecid && f.a4af_ids.contains(&c.ecid)),
+            )
             .cloned()
+            .collect();
+        // An A4AF row says which file the peer is asked for instead.
+        let shown: Vec<(Peer, Option<String>)> = shown
+            .into_iter()
+            .map(|c| {
+                let other = (c.request_file != f.ecid).then(|| {
+                    self.downloads
+                        .iter()
+                        .find(|d| d.ecid == c.request_file)
+                        .map_or_else(String::new, |d| d.name.clone())
+                });
+                (c, other)
+            })
             .collect();
         if shown.is_empty() {
             ui.label(format!("No sources of {} known yet.", f.name));
             return;
         }
-        let cols: Vec<Col<Peer>> = vec![
+        let cols: Vec<Col<(Peer, Option<String>)>> = vec![
             Col {
                 title: "User name",
                 width: Column::initial(150.0).clip(true),
-                cmp: |a, b| by_name(&a.name, &b.name),
-                show: |ui, c| {
+                cmp: |(a, _), (b, _)| by_name(&a.name, &b.name),
+                show: |ui, (c, _)| {
                     ui.label(&c.name).on_hover_text(c.address());
                 },
             },
             Col {
                 title: "Client software",
                 width: Column::initial(130.0).clip(true),
-                cmp: |a, b| (a.software, &a.version).cmp(&(b.software, &b.version)),
-                show: |ui, c| {
+                cmp: |(a, _), (b, _)| (a.software, &a.version).cmp(&(b.software, &b.version)),
+                show: |ui, (c, _)| {
                     ui.label(c.software_text());
                 },
             },
             Col {
                 title: "Their file name",
                 width: Column::remainder().at_least(120.0).clip(true),
-                cmp: |a, b| by_name(&a.remote_filename, &b.remote_filename),
-                show: |ui, c| {
+                cmp: |(a, _), (b, _)| by_name(&a.remote_filename, &b.remote_filename),
+                show: |ui, (c, _)| {
                     ui.label(&c.remote_filename);
                 },
             },
             Col {
                 title: "Status",
                 width: Column::initial(150.0),
-                cmp: |a, b| a.download_state.cmp(&b.download_state),
-                show: |ui, c| {
-                    let text = if c.download_state == 1 && c.remote_rank > 0 {
+                cmp: |(a, x), (b, y)| (x, a.download_state).cmp(&(y, b.download_state)),
+                show: |ui, (c, other)| {
+                    let text = if let Some(other) = other {
+                        format!("A4AF: {other}")
+                    } else if c.download_state == 1 && c.remote_rank > 0 {
                         format!("On Queue: {}", c.remote_rank)
                     } else {
                         c.download_state_text().to_owned()
@@ -685,40 +737,54 @@ impl App {
             Col {
                 title: "Speed",
                 width: Column::initial(80.0),
-                cmp: |a, b| a.down_speed.total_cmp(&b.down_speed),
-                show: |ui, c| right(ui, fmt::speed((c.down_speed * 1024.0) as u64)),
+                cmp: |(a, _), (b, _)| a.down_speed.total_cmp(&b.down_speed),
+                show: |ui, (c, _)| right(ui, fmt::speed((c.down_speed * 1024.0) as u64)),
             },
             Col {
                 title: "Address",
                 width: Column::initial(140.0),
-                cmp: |a, b| (a.ip, a.port).cmp(&(b.ip, b.port)),
-                show: |ui, c| {
+                cmp: |(a, _), (b, _)| (a.ip, a.port).cmp(&(b.ip, b.port)),
+                show: |ui, (c, _)| {
                     ui.label(c.address());
                 },
             },
             Col {
                 title: "Country",
                 width: Column::initial(60.0),
-                cmp: |a, b| a.country.cmp(&b.country),
-                show: |ui, c| {
+                cmp: |(a, _), (b, _)| a.country.cmp(&b.country),
+                show: |ui, (c, _)| {
                     ui.label(&c.country);
                 },
             },
         ];
+        let mut swap = None;
         table::show(
             ui,
             "sources",
             &mut self.clients_table,
             &shown,
-            |c| u64::from(c.ecid),
+            |(c, _)| u64::from(c.ecid),
             &cols,
-            |ui, c, _sel| {
+            |ui, (c, other), _sel| {
+                // `GenericClientListCtrl`'s "Swap to this file", for a
+                // source asked for another file.
+                if other.is_some() && ui.button("Swap to this file").clicked() {
+                    swap = Some(c.ecid);
+                    ui.close_menu();
+                }
                 if ui.button("Copy address").clicked() {
                     copy(ui, c.address());
                     ui.close_menu();
                 }
             },
         );
+        if let Some(ecid) = swap {
+            let (hash, name) = (f.hash, f.name.clone());
+            self.worker.job(move |c| {
+                c.swap_client_to(ecid, hash)
+                    .map(|()| format!("Source swapped to {name}"))
+            });
+        }
     }
 
     /// The selected download's comments (`CommentDialogLst`): its sources'
@@ -797,18 +863,29 @@ impl App {
                 .count()
         });
         let comments = file.as_ref().map_or(0, |f| f.comments.len());
+        // Only offered by a daemon that answers it, as in aMule.
+        let history = matches!(&self.conn, crate::app::Conn::Connected(i)
+            if i.echoed(remule_ec::codes::EC_TAG_CAN_CLIENT_HISTORY));
         ui.horizontal(|ui| {
-            for (tab, label) in [
+            let mut tabs = vec![
                 (ClientsTab::Uploads, format!("Uploads ({up})")),
                 (ClientsTab::Queue, format!("Queue ({queue})")),
                 (ClientsTab::Clients, format!("Clients ({all})")),
                 (ClientsTab::Sources, format!("Sources ({sources})")),
                 (ClientsTab::Comments, format!("Comments ({comments})")),
-            ] {
+            ];
+            if history {
+                tabs.push((ClientsTab::Known, "Known".to_owned()));
+            }
+            for (tab, label) in tabs {
                 if ui
                     .selectable_label(self.clients_tab == tab, label)
                     .clicked()
                 {
+                    // Asked anew each time, so the totals are current.
+                    if tab == ClientsTab::Known {
+                        self.worker.client_history();
+                    }
                     self.clients_tab = tab;
                 }
             }
@@ -816,6 +893,8 @@ impl App {
         match self.clients_tab {
             ClientsTab::Comments => return self.comments_tab(ui, file.as_ref()),
             ClientsTab::Sources => return self.sources_tab(ui, file.as_ref()),
+            ClientsTab::Known if history => return self.known_tab(ui),
+            ClientsTab::Known => self.clients_tab = ClientsTab::Clients,
             _ => {}
         }
         let shown: Vec<Peer> = self
@@ -913,6 +992,8 @@ impl App {
         let mut browse = None;
         let mut befriend = None;
         let mut details = None;
+        let mut write = None;
+        let chat = self.chat_enabled;
         table::show(
             ui,
             "clients",
@@ -927,6 +1008,13 @@ impl App {
                 }
                 if ui.button("View files").clicked() {
                     browse = Some(c.ecid);
+                    ui.close_menu();
+                }
+                if chat && ui.button("Send message").clicked() {
+                    write = Some((
+                        remule_ec::chat::ChatTarget::new(Some(c.hash), c.ip, c.port),
+                        c.name.clone(),
+                    ));
                     ui.close_menu();
                 }
                 if !c.is_friend && ui.button("Add to friends").clicked() {
@@ -954,6 +1042,144 @@ impl App {
         if details.is_some() {
             self.details = details;
         }
+        if let Some((to, name)) = write {
+            self.write_to(to, &name);
+        }
+    }
+
+    /// The credit store's peers: totals, ratio, when seen, whether online.
+    fn known_tab(&mut self, ui: &mut Ui) {
+        use remule_ec::model::KnownClient;
+        ui.horizontal(|ui| {
+            ui.label(format!("{} known clients", self.known_clients.len()));
+            if ui.button("⟳ Refresh").clicked() {
+                self.worker.client_history();
+            }
+        });
+        let online: std::collections::HashSet<model::Hash> =
+            self.clients.iter().map(|c| c.hash).collect();
+        let shown: Vec<(KnownClient, bool)> = self
+            .known_clients
+            .iter()
+            .map(|k| (k.clone(), online.contains(&k.hash)))
+            .collect();
+        let cols: Vec<Col<(KnownClient, bool)>> = vec![
+            Col {
+                title: "User name",
+                width: Column::initial(150.0).clip(true),
+                cmp: |a, b| by_name(&a.0.name, &b.0.name),
+                show: |ui, (k, on)| {
+                    let name = if k.name.is_empty() {
+                        model::hash_hex(&k.hash)
+                    } else {
+                        k.name.clone()
+                    };
+                    let text = if *on { format!("● {name}") } else { name };
+                    ui.label(text)
+                        .on_hover_text(if *on { "Connected now" } else { "" });
+                },
+            },
+            Col {
+                title: "Client software",
+                width: Column::initial(130.0).clip(true),
+                cmp: |a, b| a.0.software_text().cmp(&b.0.software_text()),
+                show: |ui, (k, _)| {
+                    ui.label(k.software_text());
+                },
+            },
+            Col {
+                title: "Uploaded",
+                width: Column::initial(90.0),
+                cmp: |a, b| a.0.uploaded.cmp(&b.0.uploaded),
+                show: |ui, (k, _)| right(ui, fmt::bytes(k.uploaded)),
+            },
+            Col {
+                title: "Downloaded",
+                width: Column::initial(90.0),
+                cmp: |a, b| a.0.downloaded.cmp(&b.0.downloaded),
+                show: |ui, (k, _)| right(ui, fmt::bytes(k.downloaded)),
+            },
+            Col {
+                title: "Ratio",
+                width: Column::initial(60.0),
+                cmp: |a, b| {
+                    a.0.ratio
+                        .partial_cmp(&b.0.ratio)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                },
+                show: |ui, (k, _)| right(ui, k.ratio.map_or(String::new(), |r| format!("{r:.1}"))),
+            },
+            Col {
+                title: "Sessions",
+                width: Column::initial(60.0),
+                cmp: |a, b| a.0.sessions.cmp(&b.0.sessions),
+                show: |ui, (k, _)| {
+                    right(
+                        ui,
+                        if k.first_seen.is_some() {
+                            k.sessions.to_string()
+                        } else {
+                            String::new()
+                        },
+                    )
+                },
+            },
+            Col {
+                title: "Last seen",
+                width: Column::initial(100.0),
+                cmp: |a, b| a.0.last_seen.cmp(&b.0.last_seen),
+                show: |ui, (k, _)| {
+                    ui.label(crate::details::ago(k.last_seen, crate::details::now()));
+                },
+            },
+            Col {
+                title: "Address",
+                width: Column::remainder().at_least(120.0),
+                cmp: |a, b| (a.0.ip, a.0.port).cmp(&(b.0.ip, b.0.port)),
+                show: |ui, (k, _)| {
+                    ui.label(k.address());
+                },
+            },
+        ];
+        let mut copy_hash = None;
+        let mut write = None;
+        table::show(
+            ui,
+            "known",
+            &mut self.known_table,
+            &shown,
+            |(k, _)| u64::from_le_bytes(k.hash[..8].try_into().expect("8 bytes")),
+            &cols,
+            |ui, (k, _), _sel| {
+                if self.chat_enabled && ui.button("Send message").clicked() {
+                    write = Some((
+                        remule_ec::chat::ChatTarget::new(Some(k.hash), k.ip, k.port),
+                        k.name.clone(),
+                    ));
+                    ui.close_menu();
+                }
+                if ui.button("Copy user hash").clicked() {
+                    copy_hash = Some(model::hash_hex(&k.hash));
+                    ui.close_menu();
+                }
+                if !k.address().is_empty() && ui.button("Copy address").clicked() {
+                    copy(ui, k.address());
+                    ui.close_menu();
+                }
+            },
+        );
+        if let Some(h) = copy_hash {
+            copy(ui, h);
+        }
+        if let Some((to, name)) = write {
+            self.write_to(to, &name);
+        }
+    }
+
+    /// "Send message": the peer's conversation opened on the Messages page.
+    pub fn write_to(&mut self, to: remule_ec::chat::ChatTarget, name: &str) {
+        self.chat.open_with(to, name);
+        self.show_page(crate::worker::Page::Messages);
     }
 
     fn partfile_buttons(&mut self, ui: &mut Ui, sel: &[(model::Hash, u32, String)]) {
@@ -988,6 +1214,100 @@ impl App {
                     }
                 }
             });
+    }
+
+    /// `CAboutDialog`: this program's version and the daemon's, the
+    /// credits, and the daemon's check for a newer release.
+    pub fn about_window(&mut self, ctx: &egui::Context) {
+        if !self.about {
+            return;
+        }
+        let mut open = true;
+        let mut check = false;
+        let daemon = match &self.conn {
+            crate::app::Conn::Connected(i) => Some(i.version.clone()),
+            _ => None,
+        };
+        let outcome = self.stats.as_ref().and_then(|s| s.version_check.clone());
+        egui::Window::new("About remule-gui")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.heading(format!("remule-gui {}", env!("CARGO_PKG_VERSION")));
+                ui.label("A remote control for aMule and remuled, after aMule's own (amulegui).");
+                ui.add_space(6.0);
+                match &daemon {
+                    Some(v) => ui.label(format!("Connected to aMule {v}")),
+                    None => ui.label(RichText::new("Not connected to a daemon").weak()),
+                };
+                ui.add_space(6.0);
+                ui.label(
+                    "'All-Platform' p2p client based on eMule. Part of aMule is based on                      Kademlia: Peer-to-peer routing based on the XOR metric,                      Copyright (c) 2002-2011 Petar Maymounkov.",
+                );
+                ui.label("Released under the GNU General Public License, version 2 or later.");
+                ui.hyperlink_to("aMule's website", "https://amule-org.github.io");
+                ui.separator();
+                ui.horizontal(|ui| {
+                    check = ui
+                        .add_enabled(daemon.is_some(), egui::Button::new("Check for updates"))
+                        .on_hover_text("The daemon asks for the newest aMule release")
+                        .clicked();
+                    let text = match &outcome {
+                        None => "Click to check for a newer version.".to_owned(),
+                        Some(v) if v.outdated => {
+                            format!("A new version ({}) is available.", v.latest)
+                        }
+                        Some(_) => "You are running the latest version.".to_owned(),
+                    };
+                    ui.label(text);
+                });
+                if outcome.as_ref().is_some_and(|v| v.outdated) {
+                    ui.hyperlink_to(
+                        "The latest release",
+                        "https://github.com/amule-org/amule/releases/latest",
+                    );
+                }
+            });
+        if check {
+            self.worker.job(|c| {
+                c.version_check()
+                    .map(|()| "Checking for updates...".to_owned())
+            });
+        }
+        if !open {
+            self.about = false;
+        }
+    }
+
+    /// `CKadLookupView`: the lookup diagnostics, refreshed on request.
+    pub fn kad_lookups_window(&mut self, ctx: &egui::Context) {
+        let Some(text) = &self.kad_lookups else {
+            return;
+        };
+        let mut open = true;
+        let mut refresh = false;
+        egui::Window::new("Kad lookup diagnostics")
+            .open(&mut open)
+            .default_size([720.0, 420.0])
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    refresh = ui.button("⟳ Refresh").clicked();
+                    if ui.button("Copy").clicked() {
+                        copy(ui, text.clone());
+                    }
+                });
+                egui::ScrollArea::both().show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(text).monospace()).extend());
+                });
+            });
+        if refresh {
+            self.worker.kad_lookups();
+        }
+        if !open {
+            self.kad_lookups = None;
+        }
     }
 
     /// aMule asks before cancelling: the partial data is deleted.
@@ -1033,6 +1353,46 @@ impl App {
             });
         if close {
             self.confirm_cancel = None;
+        }
+    }
+
+    /// Asked before what `confirm` holds is done.
+    pub fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(c) = &self.confirm else {
+            return;
+        };
+        let (mut close, mut go) = (false, false);
+        egui::Window::new(c.title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(&c.question);
+                for name in c.names.iter().take(8) {
+                    ui.label(RichText::new(name).weak());
+                }
+                if c.names.len() > 8 {
+                    ui.label(RichText::new(format!("… and {} more", c.names.len() - 8)).weak());
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(RichText::new(c.button).color(Color32::from_rgb(220, 80, 80)))
+                        .clicked()
+                    {
+                        go = true;
+                    }
+                    if ui.button("Keep them").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if go {
+            if let Some(c) = self.confirm.take() {
+                self.worker.job(c.job);
+            }
+        } else if close {
+            self.confirm = None;
         }
     }
 
@@ -1336,6 +1696,15 @@ impl App {
         if let Some((hash, name)) = rename {
             self.rename_edit = Some((hash, name.clone(), name));
         }
+        if delete.is_none() && can_delete && table::delete_pressed(ui) {
+            delete = Some(
+                shared_shown
+                    .iter()
+                    .filter(|f| self.shared_table.selected.contains(&sf_id(f)))
+                    .cloned()
+                    .collect(),
+            );
+        }
         if let Some(files) = delete.filter(|f| !f.is_empty()) {
             self.confirm_delete = Some(files);
         }
@@ -1628,7 +1997,7 @@ impl App {
                 servers,
                 server_id,
                 &cols,
-                |ui, s, _sel| {
+                |ui, s, sel| {
                     if ui.button("Details…").clicked() {
                         server_details = Some(crate::details::server(s));
                         ui.close_menu();
@@ -1638,14 +2007,13 @@ impl App {
                         ui.close_menu();
                     }
                     if ui.button("Copy ed2k link").clicked() {
-                        copy(
-                            ui,
-                            format!(
-                                "ed2k://|server|{}|{}|/",
-                                s.address().split(':').next().unwrap_or(""),
-                                s.port
-                            ),
-                        );
+                        // Every server selected, as aMule copies them.
+                        let links: Vec<String> = servers
+                            .iter()
+                            .filter(|s| sel.contains(&server_id(s)))
+                            .map(server_link)
+                            .collect();
+                        copy(ui, links.join("\n"));
                         ui.close_menu();
                     }
                     ui.separator();
@@ -1703,6 +2071,28 @@ impl App {
             self.worker
                 .job(move |c| c.server_remove(ip, port).map(|()| String::new()));
         }
+        let gone: Vec<&Server> = servers_shown
+            .iter()
+            .filter(|s| self.servers_table.selected.contains(&server_id(s)))
+            .collect();
+        if !gone.is_empty() && table::delete_pressed(ui) {
+            let addrs: Vec<([u8; 4], u16)> = gone.iter().map(|s| (s.ip, s.port)).collect();
+            self.confirm = Some(Confirm {
+                title: "Remove servers?",
+                question: format!("Remove {} server(s) from the list?", gone.len()),
+                names: gone
+                    .iter()
+                    .map(|s| format!("{} ({})", s.name, s.address()))
+                    .collect(),
+                button: "Remove servers",
+                job: Box::new(move |c| {
+                    for (ip, port) in &addrs {
+                        c.server_remove(*ip, *port)?;
+                    }
+                    Ok(format!("Removed {} server(s)", addrs.len()))
+                }),
+            });
+        }
 
         ui.separator();
         ui.horizontal(|ui| {
@@ -1734,6 +2124,19 @@ impl App {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // `KadDlg`'s lookup diagnostics, from a daemon that serves them.
+                let lookups = matches!(&self.conn, crate::app::Conn::Connected(i)
+                    if i.echoed(remule_ec::codes::EC_TAG_CAN_KAD_LOOKUPS));
+                let b = ui
+                    .add_enabled(lookups, egui::Button::new("Lookups…"))
+                    .on_hover_text("What the recent Kad lookups asked and heard")
+                    .on_disabled_hover_text(
+                        "The connected core does not support Kad lookup diagnostics.",
+                    );
+                if b.clicked() {
+                    self.kad_lookups = Some("Requesting Kad lookup diagnostics...".into());
+                    self.worker.kad_lookups();
+                }
                 if conn.kad_running() {
                     if ui.button("Stop Kad").clicked() {
                         self.worker.job(|c| c.kad_stop().map(|()| String::new()));
@@ -1979,8 +2382,10 @@ impl App {
                         &self.search.text,
                     );
                     self.search_results.clear();
+                    self.queued_here.clear();
                     self.search.running = true;
                     self.search_tab = 0;
+                    self.more_exhausted.remove(&0);
                     self.worker.search(self.search.kind, params);
                 }
                 _ => self.notify(false, "Sizes and sources must be numbers"),
@@ -1988,6 +2393,25 @@ impl App {
         }
 
         self.search_tab_row(ui);
+        // "More" (`MoreAllowed`): the search shown asks Kad and can still
+        // be widened.
+        let kad = if self.search_tab == 0 {
+            self.search.kind.has_kad()
+        } else {
+            self.search_tabs
+                .iter()
+                .any(|t| t.id == self.search_tab && t.has_kad())
+        };
+        if kad {
+            let allowed = !self.more_exhausted.contains(&self.search_tab);
+            if ui
+                .add_enabled(allowed, egui::Button::new("➕ More"))
+                .on_hover_text("Ask Kad's nodes for more results of this search")
+                .clicked()
+            {
+                self.worker.search_more(self.search_tab);
+            }
+        }
         let percent = self.search_progress.percent;
         ui.horizontal(|ui| {
             let frac = percent.map_or(0.0, |v| f32::from(v) / 100.0);
@@ -2038,7 +2462,7 @@ impl App {
             let shown = self
                 .search_results
                 .iter()
-                .filter(|r| table::matches(&self.results_filter, &r.name))
+                .filter(|r| self.result_shown(r))
                 .count();
             table::filter_box(
                 ui,
@@ -2047,6 +2471,15 @@ impl App {
                 shown,
                 self.search_results.len(),
             );
+            let invert = ui
+                .checkbox(&mut self.results_invert, "Invert")
+                .on_hover_text("Show the results the filter does not match");
+            let known = ui
+                .checkbox(&mut self.results_hide_known, "Hide known files")
+                .on_hover_text("Hide the files already downloaded, downloading or cancelled");
+            if invert.changed() || known.changed() {
+                self.queued_here.clear();
+            }
         });
         ui.separator();
 
@@ -2059,15 +2492,7 @@ impl App {
                 width: Column::remainder().at_least(240.0).clip(true),
                 cmp: |a, b| by_name(&a.name, &b.name),
                 show: |ui, r| {
-                    let mut t = RichText::new(&r.name);
-                    if r.status != 0 {
-                        // aMule colours known and downloading results.
-                        t = t.color(if r.status == 3 {
-                            Color32::from_rgb(200, 70, 70)
-                        } else {
-                            Color32::from_rgb(70, 140, 220)
-                        });
-                    }
+                    let mut t = RichText::new(&r.name).color(result_colour(r, ui));
                     if r.parent.is_some() {
                         t = t.italics();
                     }
@@ -2078,20 +2503,28 @@ impl App {
                 title: "Size",
                 width: Column::initial(90.0),
                 cmp: |a, b| a.size.cmp(&b.size),
-                show: |ui, r| right(ui, fmt::bytes(r.size)),
+                show: |ui, r| {
+                    right(
+                        ui,
+                        RichText::new(fmt::bytes(r.size)).color(result_colour(r, ui)),
+                    )
+                },
             },
             Col {
                 title: "Sources",
                 width: Column::initial(90.0),
                 cmp: |a, b| a.sources.cmp(&b.sources),
-                show: |ui, r| right(ui, format!("{} ({})", r.sources, r.complete_sources)),
+                show: |ui, r| {
+                    let t = format!("{} ({})", r.sources, r.complete_sources);
+                    right(ui, RichText::new(t).color(result_colour(r, ui)))
+                },
             },
             Col {
                 title: "Status",
                 width: Column::initial(140.0),
                 cmp: |a, b| a.status.cmp(&b.status),
                 show: |ui, r| {
-                    ui.label(r.status_text());
+                    ui.label(RichText::new(r.status_text()).color(result_colour(r, ui)));
                 },
             },
             Col {
@@ -2113,7 +2546,7 @@ impl App {
         let results_shown: Vec<SearchResult> = self
             .search_results
             .iter()
-            .filter(|r| table::matches(&self.results_filter, &r.name))
+            .filter(|r| self.result_shown(r))
             .cloned()
             .collect();
         let results = &results_shown;
@@ -2135,14 +2568,7 @@ impl App {
                     copy_links = Some(
                         chosen
                             .iter()
-                            .map(|r| {
-                                format!(
-                                    "ed2k://|file|{}|{}|{}|/",
-                                    r.name.replace('|', "_"),
-                                    r.size,
-                                    model::hash_hex(&r.hash)
-                                )
-                            })
+                            .map(|r| result_link(r))
                             .collect::<Vec<_>>()
                             .join("\n"),
                     );
@@ -2163,6 +2589,17 @@ impl App {
         if let Some(i) = dbl {
             dl = Some(vec![results[i].hash]);
         }
+        // Enter: the selected results downloaded, as a double-click does.
+        if dl.is_none() && self.keys_free && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            let chosen: Vec<model::Hash> = results
+                .iter()
+                .filter(|r| self.search_table.selected.contains(&sr_id(r)))
+                .map(|r| r.hash)
+                .collect();
+            if !chosen.is_empty() {
+                dl = Some(chosen);
+            }
+        }
         if let Some(h) = dl {
             self.download(h);
         }
@@ -2172,7 +2609,18 @@ impl App {
         }
     }
 
+    /// Whether a search result passes the list's filter and its options.
+    fn result_shown(&self, r: &SearchResult) -> bool {
+        result_passes(
+            &self.results_filter,
+            self.results_invert,
+            self.results_hide_known && !self.queued_here.contains(&r.hash),
+            r,
+        )
+    }
+
     fn download(&mut self, hashes: Vec<model::Hash>) {
+        self.queued_here.extend(hashes.iter().copied());
         let n = hashes.len();
         // The category chosen, while it still exists.
         let cat = self
@@ -2195,7 +2643,11 @@ impl App {
         };
         let graph_h = (ui.available_height() * 0.5).max(180.0);
         ui.horizontal(|ui| {
-            ui.strong("Transfer rates over the last");
+            for k in crate::app::GraphKind::ALL {
+                ui.selectable_value(&mut self.graph_kind, k, k.label());
+            }
+            ui.separator();
+            ui.label("over the last");
             let span = self.graph_span;
             egui::ComboBox::from_id_salt("graph_span")
                 .selected_text(
@@ -2211,16 +2663,20 @@ impl App {
                 });
         });
         let shown = crate::app::in_span(&self.history, self.graph_span);
-        let down: PlotPoints = shown.iter().map(|&(t, d, _)| [t, d]).collect();
-        let up: PlotPoints = shown.iter().map(|&(t, _, u)| [t, u]).collect();
-        Plot::new("speeds")
+        let kind = self.graph_kind;
+        const COLORS: [Color32; 3] = [
+            Color32::from_rgb(70, 140, 220),
+            Color32::from_rgb(220, 120, 50),
+            Color32::from_rgb(90, 170, 90),
+        ];
+        Plot::new(("graph", kind.label()))
             .height(graph_h)
             .legend(Legend::default())
             .allow_drag(false)
             .allow_zoom(false)
             .allow_scroll(false)
             .include_y(0.0)
-            .y_axis_label("kB/s")
+            .y_axis_label(kind.unit())
             .x_axis_formatter(|m, _| {
                 let s = m.value.max(0.0) as u64;
                 if s >= 3600 {
@@ -2230,18 +2686,16 @@ impl App {
                 }
             })
             .show(ui, |p| {
-                p.line(
-                    Line::new(down)
-                        .name("Download")
-                        .color(Color32::from_rgb(70, 140, 220))
-                        .width(2.0_f32),
-                );
-                p.line(
-                    Line::new(up)
-                        .name("Upload")
-                        .color(Color32::from_rgb(220, 120, 50))
-                        .width(2.0_f32),
-                );
+                for (i, (name, value)) in kind.lines().iter().enumerate() {
+                    let points: PlotPoints =
+                        shown.iter().map(|g| [g.timestamp, value(g)]).collect();
+                    p.line(
+                        Line::new(points)
+                            .name(*name)
+                            .color(COLORS[i % COLORS.len()])
+                            .width(2.0_f32),
+                    );
+                }
             });
         ui.add_space(8.0);
 
@@ -2411,22 +2865,121 @@ fn stat_node(ui: &mut Ui, n: &remule_ec::stattree::StatNode, path: &str, depth: 
         });
 }
 
+/// What is asked before it is done: a window titled `title` asks
+/// `question` over the `names` concerned; `button` does `job`.
+pub struct Confirm {
+    pub title: &'static str,
+    pub question: String,
+    pub names: Vec<String>,
+    pub button: &'static str,
+    pub job: crate::worker::Job,
+}
+
+/// A server's ed2k link, as `CServerListCtrl` copies it.
+pub fn server_link(s: &Server) -> String {
+    let ip = std::net::Ipv4Addr::from(s.ip);
+    format!("ed2k://|server|{ip}|{}|/", s.port)
+}
+
+/// A search result's ed2k link.
+pub fn result_link(r: &SearchResult) -> String {
+    format!(
+        "ed2k://|file|{}|{}|{}|/",
+        r.name.replace('|', "_"),
+        r.size,
+        model::hash_hex(&r.hash)
+    )
+}
+
+/// `CSearchListCtrl::IsFiltered`: the name matches the filter (or, with
+/// `invert`, does not; an empty filter is no filter either way), and with
+/// `hide_known` the file is new to us.
+fn result_passes(filter: &str, invert: bool, hide_known: bool, r: &SearchResult) -> bool {
+    let matched = filter.trim().is_empty() || table::matches(filter, &r.name) != invert;
+    matched && (!hide_known || r.status == 0)
+}
+
+/// A search result's colour, as aMule's search list has it: green for a
+/// file we have, red for one downloading, purple for one cancelled; the
+/// rest bluer the more sources they have.
+fn result_colour(r: &SearchResult, ui: &Ui) -> Color32 {
+    result_palette(r.status, r.sources, ui.visuals().dark_mode)
+}
+
+/// `CSearchListModel`'s palette: by `CSearchFile::DownloadStatus` and the
+/// sources, on a dark list or a light one.
+fn result_palette(status: u64, sources: u64, dark: bool) -> Color32 {
+    let rgb = Color32::from_rgb;
+    match (status, dark) {
+        // DOWNLOADED
+        (1, true) => rgb(80, 220, 80),
+        (1, false) => rgb(0, 160, 0),
+        // QUEUED, QUEUEDCANCELED
+        (2 | 4, true) => rgb(255, 100, 100),
+        (2 | 4, false) => rgb(220, 0, 0),
+        // CANCELED
+        (3, true) => rgb(255, 120, 200),
+        (3, false) => rgb(180, 0, 180),
+        _ => {
+            let shift = sources.saturating_mul(5).min(180) as u8;
+            if dark {
+                rgb(255 - shift, 255 - shift, 255)
+            } else {
+                rgb(0, 0, shift)
+            }
+        }
+    }
+}
+
 fn friend_id(f: &remule_ec::updates::Friend) -> u64 {
     u64::from(f.ecid)
 }
 
 /// "a.b.c.d:port" as the four bytes and the port.
-fn parse_peer(s: &str) -> Option<([u8; 4], u16)> {
+pub(crate) fn parse_peer(s: &str) -> Option<([u8; 4], u16)> {
     let a: std::net::SocketAddrV4 = s.trim().parse().ok()?;
     Some((a.ip().octets(), a.port()))
 }
 
 impl App {
-    /// aMule's Messages window, its friend list (`FriendListCtrl`): add a
-    /// friend by address, remove one, give it the friend slot, view its
-    /// files.
+    /// aMule's Messages window: the conversations (`CChatWnd`) above, the
+    /// friend list (`FriendListCtrl`) below: add a friend by address,
+    /// remove one, give it the friend slot, view its files, write to it.
     pub fn messages_page(&mut self, ui: &mut Ui) {
         use remule_ec::updates::Friend;
+        let height = (ui.available_height() * 0.55).max(160.0);
+        let width = ui.available_width();
+        let action = ui
+            .allocate_ui(egui::vec2(width, height), |ui| {
+                ui.set_min_height(height);
+                crate::chat::panel(ui, &mut self.chat, self.chat_enabled)
+            })
+            .inner;
+        match action {
+            Some(crate::chat::ChatAction::Send(to, text)) => self.worker.chat_send(to, text),
+            Some(crate::chat::ChatAction::Close(to)) => self.worker.chat_close(to),
+            Some(crate::chat::ChatAction::Browse { client, friend }) => {
+                self.worker.job(move |c| {
+                    match (client, friend) {
+                        (Some(ecid), _) => c.client_browse(ecid),
+                        (None, Some(ecid)) => c.friend_browse(ecid),
+                        (None, None) => return Ok(String::new()),
+                    }
+                    .map(|_| "Asked for the peer's files: they come as a search".to_owned())
+                });
+            }
+            Some(crate::chat::ChatAction::Captcha(to, id, text)) => {
+                self.worker.chat_captcha(to, id, text)
+            }
+            Some(crate::chat::ChatAction::Befriend(ecid)) => {
+                self.worker.job(move |c| {
+                    c.friend_add_client(ecid)
+                        .map(|()| "Added to friends".to_owned())
+                });
+            }
+            None => {}
+        }
+        ui.separator();
         ui.horizontal(|ui| {
             ui.strong("Friends");
             ui.separator();
@@ -2508,6 +3061,8 @@ impl App {
         let mut remove = None;
         let mut slot = None;
         let mut browse = None;
+        let mut write = None;
+        let chat = self.chat_enabled;
         let friends = &self.friends;
         if friends.is_empty() {
             ui.label("No friends yet. Add one by address, as ip:port.");
@@ -2520,6 +3075,13 @@ impl App {
             friend_id,
             &cols,
             |ui, f, _sel| {
+                if chat && ui.button("Send message").clicked() {
+                    write = Some((
+                        remule_ec::chat::ChatTarget::new(f.hash, f.ip, f.port),
+                        f.name.clone(),
+                    ));
+                    ui.close_menu();
+                }
                 if ui.button("View files").clicked() {
                     browse = Some(f.ecid);
                     ui.close_menu();
@@ -2557,6 +3119,38 @@ impl App {
         if let Some(ecid) = remove {
             self.worker
                 .job(move |c| c.friend_remove(ecid).map(|()| "Friend removed".to_owned()));
+        }
+        let gone: Vec<&remule_ec::updates::Friend> = self
+            .friends
+            .iter()
+            .filter(|f| self.friends_table.selected.contains(&friend_id(f)))
+            .collect();
+        if !gone.is_empty() && table::delete_pressed(ui) {
+            let ids: Vec<u32> = gone.iter().map(|f| f.ecid).collect();
+            self.confirm = Some(Confirm {
+                title: "Remove friends?",
+                question: format!("Remove {} friend(s)?", gone.len()),
+                names: gone
+                    .iter()
+                    .map(|f| {
+                        if f.name.is_empty() {
+                            f.address()
+                        } else {
+                            f.name.clone()
+                        }
+                    })
+                    .collect(),
+                button: "Remove friends",
+                job: Box::new(move |c| {
+                    for id in &ids {
+                        c.friend_remove(*id)?;
+                    }
+                    Ok(format!("Removed {} friend(s)", ids.len()))
+                }),
+            });
+        }
+        if let Some((to, name)) = write {
+            self.write_to(to, &name);
         }
     }
 }
@@ -2645,5 +3239,80 @@ mod friend_tests {
         );
         assert_eq!(super::parse_peer("host:4662"), None);
         assert_eq!(super::parse_peer("203.0.113.42"), None);
+    }
+}
+
+#[cfg(test)]
+mod result_colour_tests {
+    use super::result_palette;
+    use eframe::egui::Color32;
+
+    /// aMule's colours by status; the rest bluer with more sources, up to
+    /// a limit.
+    #[test]
+    fn results_coloured_as_amule_colours_them() {
+        let rgb = Color32::from_rgb;
+        assert_eq!(result_palette(1, 0, false), rgb(0, 160, 0));
+        assert_eq!(result_palette(2, 0, false), rgb(220, 0, 0));
+        assert_eq!(result_palette(4, 0, true), rgb(255, 100, 100));
+        assert_eq!(result_palette(3, 0, true), rgb(255, 120, 200));
+        assert_eq!(result_palette(0, 10, false), rgb(0, 0, 50));
+        assert_eq!(result_palette(0, 1000, false), rgb(0, 0, 180));
+        assert_eq!(result_palette(0, 10, true), rgb(205, 205, 255));
+    }
+}
+
+#[cfg(test)]
+mod result_filter_tests {
+    use super::result_passes;
+    use remule_ec::model::SearchResult;
+
+    /// The filter, its inverse, and known files hidden.
+    #[test]
+    fn results_filtered_as_amule_filters_them() {
+        let r = |name: &str, status| SearchResult {
+            name: name.into(),
+            status,
+            ..Default::default()
+        };
+        let iso = r("Debian 12.iso", 0);
+        let known = r("Debian 11.iso", 1);
+        assert!(result_passes("debian", false, false, &iso));
+        assert!(!result_passes("debian", true, false, &iso));
+        assert!(result_passes("ubuntu", true, false, &iso));
+        assert!(
+            result_passes("", true, false, &iso),
+            "no filter, nothing inverted"
+        );
+        assert!(result_passes("debian", false, false, &known));
+        assert!(!result_passes("debian", false, true, &known));
+        assert!(result_passes("debian", false, true, &iso));
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use remule_ec::model::{SearchResult, Server};
+
+    /// A server's link as aMule copies it; a result's with its name made
+    /// safe for the link.
+    #[test]
+    fn links_copied_as_amule_copies_them() {
+        let s = Server {
+            ip: [10, 0, 0, 1],
+            port: 4661,
+            ..Default::default()
+        };
+        assert_eq!(super::server_link(&s), "ed2k://|server|10.0.0.1|4661|/");
+        let r = SearchResult {
+            name: "a|b.iso".into(),
+            size: 5,
+            hash: [0xAB; 16],
+            ..Default::default()
+        };
+        assert_eq!(
+            super::result_link(&r),
+            format!("ed2k://|file|a_b.iso|5|{}|/", "AB".repeat(16))
+        );
     }
 }

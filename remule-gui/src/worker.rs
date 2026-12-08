@@ -26,7 +26,7 @@ pub enum Page {
     Transfers = 2,
     Shared = 3,
     Statistics = 4,
-    /// aMule's Messages window: the friend list (chat is not here yet).
+    /// aMule's Messages window: the chats and the friend list.
     Messages = 5,
 }
 
@@ -44,6 +44,8 @@ impl Page {
 }
 
 pub enum Update {
+    /// Graph points newer than those sent before, oldest first.
+    Graphs(Vec<remule_ec::model::GraphPoint>),
     Connected(ServerInfo),
     /// The login failed: why, and whether the daemon refused the password
     /// (then trying again cannot help).
@@ -66,6 +68,18 @@ pub enum Update {
     ServerIds(Vec<remule_ec::updates::ServerId>),
     /// The servers' messages, whole.
     ServerInfo(String),
+    /// "More" asked of a search (0: the current one): whether it can be
+    /// widened again, when the daemon tells.
+    SearchMore {
+        id: u32,
+        reaskable: Option<bool>,
+    },
+    /// The Kad lookup diagnostics, as text.
+    KadLookups(String),
+    /// The chat sessions, with the messages new since the last ones.
+    Chat(remule_ec::chat::ChatSessions),
+    /// The peers the daemon's credit store knows.
+    KnownClients(Vec<remule_ec::model::KnownClient>),
     /// The outcome of a user command, for the notice area.
     Notice {
         ok: bool,
@@ -82,12 +96,19 @@ enum Cmd {
     Job(Job),
     Search(SearchKind, SearchParams),
     SearchStop,
+    /// Kad asked for more results of a search (0: the current one).
+    SearchMore(u32),
     RefreshShared,
     /// Everything fetched again at the next poll.
     RefreshAll,
     LoadPrefs,
+    ClientHistory,
+    KadLookups,
     /// Show this search's results (0: the current search's).
     SearchTab(u32),
+    ChatSend(remule_ec::chat::ChatTarget, String),
+    ChatClose(remule_ec::chat::ChatTarget),
+    ChatCaptcha(remule_ec::chat::ChatTarget, u32, String),
 }
 
 pub struct Worker {
@@ -133,6 +154,11 @@ impl Worker {
         let _ = self.tx.send(Cmd::SearchStop);
     }
 
+    /// "More": the search by this ID widened (0: the current one).
+    pub fn search_more(&self, id: u32) {
+        let _ = self.tx.send(Cmd::SearchMore(id));
+    }
+
     pub fn refresh_shared(&self) {
         let _ = self.tx.send(Cmd::RefreshShared);
     }
@@ -150,21 +176,46 @@ impl Worker {
     pub fn load_prefs(&self) {
         let _ = self.tx.send(Cmd::LoadPrefs);
     }
+
+    /// The Kad lookup diagnostics, sent as [`Update::KadLookups`].
+    pub fn kad_lookups(&self) {
+        let _ = self.tx.send(Cmd::KadLookups);
+    }
+
+    /// The credit store's peers, sent as [`Update::KnownClients`].
+    pub fn client_history(&self) {
+        let _ = self.tx.send(Cmd::ClientHistory);
+    }
+
+    /// Say `text` to a peer; the sessions asked again after.
+    pub fn chat_send(&self, to: remule_ec::chat::ChatTarget, text: String) {
+        let _ = self.tx.send(Cmd::ChatSend(to, text));
+    }
+
+    /// The answer to a peer's captcha.
+    pub fn chat_captcha(&self, to: remule_ec::chat::ChatTarget, id: u32, text: String) {
+        let _ = self.tx.send(Cmd::ChatCaptcha(to, id, text));
+    }
+
+    /// Forget a conversation.
+    pub fn chat_close(&self, to: remule_ec::chat::ChatTarget) {
+        let _ = self.tx.send(Cmd::ChatClose(to));
+    }
 }
 
 /// When each kind of data was last fetched.
 #[derive(Default)]
 struct Due {
     stats: Option<Instant>,
-    downloads: Option<Instant>,
     servers: Option<Instant>,
-    shared: Option<Instant>,
     search: Option<Instant>,
     update: Option<Instant>,
     tree: Option<Instant>,
     categories: Option<Instant>,
     search_tabs: Option<Instant>,
     server_info: Option<Instant>,
+    graphs: Option<Instant>,
+    chat: Option<Instant>,
 }
 
 fn stale(last: Option<Instant>, every: Duration) -> bool {
@@ -184,7 +235,21 @@ struct Loop {
     updates: remule_ec::updates::Updates,
     /// The search tab shown: its results are polled (0: the current).
     search_tab: u32,
+    /// The newest graph point had (0: none yet, so all the daemon has).
+    graphs_last: f64,
+    /// How many points to ask for: what the daemon says it can answer,
+    /// at most [`GRAPH_WIDTH`].
+    graph_width: u16,
+    /// The daemon keeps chat sessions for us (`EC_TAG_CAN_CHAT_SESSIONS`).
+    chat: bool,
+    /// The newest chat message had.
+    chat_cursor: u32,
+    /// The captchas whose images were told, not to be sent again.
+    chat_captchas: Vec<u32>,
 }
+
+/// amulegui's `kMaxHistoryPoints`: the daemon's 1-second range.
+const GRAPH_WIDTH: u16 = 1800;
 
 impl Loop {
     fn new(
@@ -203,6 +268,11 @@ impl Loop {
             search_active: false,
             updates: Default::default(),
             search_tab: 0,
+            graphs_last: 0.0,
+            graph_width: GRAPH_WIDTH,
+            chat: false,
+            chat_cursor: 0,
+            chat_captchas: Vec::new(),
         }
     }
 
@@ -270,6 +340,10 @@ impl Loop {
                         self.due = Due::default();
                         // A new connection: the daemon sends everything anew.
                         self.updates = Default::default();
+                        self.graphs_last = 0.0;
+                        self.chat = info.echoed(remule_ec::codes::EC_TAG_CAN_CHAT_SESSIONS);
+                        self.chat_cursor = 0;
+                        self.chat_captchas.clear();
                         self.send(Update::Connected(info));
                     }
                     Err(e) => {
@@ -286,7 +360,6 @@ impl Loop {
                 if let Some(r) = self.with_client(f) {
                     self.notice(r);
                     // Show the effect of the command at once.
-                    self.due.downloads = None;
                     self.due.servers = None;
                     self.due.stats = None;
                     self.due.update = None;
@@ -308,11 +381,59 @@ impl Loop {
                     self.due.search = None;
                 }
             }
-            Cmd::RefreshShared => self.due.shared = None,
+            Cmd::SearchMore(id) => {
+                let tab = (id != 0).then_some(id);
+                if let Some(r) = self.with_client(|c| c.search_more(tab)) {
+                    match r {
+                        Ok(reaskable) => {
+                            // Results are polled again while it widens.
+                            self.search_active = true;
+                            self.due.search = None;
+                            self.send(Update::SearchMore { id, reaskable });
+                        }
+                        Err(e) => self.notice(Err(e)),
+                    }
+                }
+            }
+            Cmd::RefreshShared => self.due.update = None,
             Cmd::RefreshAll => self.due = Due::default(),
             Cmd::SearchTab(id) => {
                 self.search_tab = id;
                 self.due.search = None;
+            }
+            Cmd::KadLookups => {
+                if let Some(r) = self.with_client(Client::kad_lookups) {
+                    match r {
+                        Ok(l) => self.send(Update::KadLookups(remule_ec::lookups::format(&l))),
+                        Err(e) => self.notice(Err(e)),
+                    }
+                }
+            }
+            Cmd::ClientHistory => {
+                if let Some(r) = self.with_client(Client::client_history) {
+                    match r {
+                        Ok(k) => self.send(Update::KnownClients(k)),
+                        Err(e) => self.notice(Err(e)),
+                    }
+                }
+            }
+            Cmd::ChatSend(to, text) => {
+                if let Some(r) = self.with_client(|c| c.chat_send(to, &text)) {
+                    self.notice(r.map(|_| String::new()));
+                    self.due.chat = None;
+                }
+            }
+            Cmd::ChatCaptcha(to, id, text) => {
+                if let Some(r) = self.with_client(|c| c.chat_answer_captcha(to, id, &text)) {
+                    self.notice(r.map(|()| String::new()));
+                    self.due.chat = None;
+                }
+            }
+            Cmd::ChatClose(to) => {
+                if let Some(r) = self.with_client(|c| c.chat_close(to)) {
+                    self.notice(r.map(|()| String::new()));
+                    self.due.chat = None;
+                }
             }
             Cmd::LoadPrefs => {
                 let read = |c: &mut Client| {
@@ -366,15 +487,37 @@ impl Loop {
             self.due.stats = Some(Instant::now());
             let _ = self.out.send(Update::Stats(Box::new(s)));
         }
-        let dl_every = if page == Page::Transfers {
-            secs(1)
-        } else {
-            secs(4)
+        if stale(self.due.graphs, secs(1)) {
+            let g = c.stats_graphs(self.graphs_last, 1, self.graph_width)?;
+            self.due.graphs = Some(Instant::now());
+            if let Some(g) = g {
+                self.graphs_last = g.last;
+                if let Some(d) = g.depth {
+                    self.graph_width = d.min(GRAPH_WIDTH);
+                }
+                let _ = self.out.send(Update::Graphs(g.points));
+            }
+        }
+        // The incremental update, as amulegui polls it: the downloads and
+        // the shared files (each sent with only what changed), the friends,
+        // the clients and the servers' ECIDs in one reply. Often on the pages that show
+        // them, now and then elsewhere for the downloads' totals.
+        let update_every = match page {
+            Page::Transfers => secs(1),
+            Page::Messages | Page::Networks | Page::Shared => secs(2),
+            _ => secs(4),
         };
-        if stale(self.due.downloads, dl_every) {
-            let d = c.download_queue()?;
-            self.due.downloads = Some(Instant::now());
-            let _ = self.out.send(Update::Downloads(d));
+        if stale(self.due.update, update_every) {
+            let v = c.update(&mut self.updates)?;
+            self.due.update = Some(Instant::now());
+            let _ = self.out.send(Update::Downloads(v.downloads));
+            let _ = self.out.send(Update::Friends(v.friends));
+            let _ = self.out.send(Update::Clients(v.clients));
+            let _ = self.out.send(Update::ServerIds(v.servers));
+            // The shared list can be large: handed over for its page only.
+            if page == Page::Shared {
+                let _ = self.out.send(Update::Shared(v.shared));
+            }
         }
         let srv_every = if page == Page::Networks {
             secs(5)
@@ -392,7 +535,6 @@ impl Loop {
             self.due.search_tabs = Some(Instant::now());
             let _ = self.out.send(Update::SearchTabs(t));
         }
-        // The categories, for the downloads' tabs.
         // The categories, for the downloads' tabs and for where search
         // results go.
         if matches!(page, Page::Transfers | Page::Searches) && stale(self.due.categories, secs(10))
@@ -407,8 +549,6 @@ impl Loop {
             self.due.tree = Some(Instant::now());
             let _ = self.out.send(Update::StatsTree(Box::new(t)));
         }
-        // The incremental update: the friends and the clients, for the
-        // pages that show them.
         // The servers' messages, while the Networks page shows them (as
         // amulegui asks while its server window is up).
         if page == Page::Networks && stale(self.due.server_info, secs(3)) {
@@ -416,22 +556,32 @@ impl Loop {
             self.due.server_info = Some(Instant::now());
             let _ = self.out.send(Update::ServerInfo(text));
         }
-        // The servers' ECIDs too, for the Networks page's static and
-        // priority.
-        if matches!(page, Page::Messages | Page::Transfers | Page::Networks)
-            && stale(self.due.update, secs(2))
-        {
-            let v = c.update(&mut self.updates)?;
-            self.due.update = Some(Instant::now());
-            let _ = self.out.send(Update::Friends(v.friends));
-            let _ = self.out.send(Update::Clients(v.clients));
-            let _ = self.out.send(Update::ServerIds(v.servers));
-        }
-        // The shared list can be large; fetch it only for its own page.
-        if page == Page::Shared && stale(self.due.shared, secs(10)) {
-            let s = c.shared_files()?;
-            self.due.shared = Some(Instant::now());
-            let _ = self.out.send(Update::Shared(s));
+        // Chat: often while its page shows, now and then otherwise, so a
+        // message is noticed anywhere.
+        let chat_every = if page == Page::Messages {
+            secs(1)
+        } else {
+            secs(3)
+        };
+        if self.chat && stale(self.due.chat, chat_every) {
+            let s = c.chat_sessions_knowing(self.chat_cursor, &self.chat_captchas)?;
+            // Pending ones only; their images, once had.
+            self.chat_captchas = s
+                .sessions
+                .iter()
+                .filter(|x| {
+                    x.captcha_id != 0
+                        && (x.captcha_image.is_some()
+                            || self.chat_captchas.contains(&x.captcha_id)
+                            || x.messages
+                                .iter()
+                                .any(|m| m.id == x.captcha_id && m.captcha.is_some()))
+                })
+                .map(|x| x.captcha_id)
+                .collect();
+            self.due.chat = Some(Instant::now());
+            self.chat_cursor = self.chat_cursor.max(s.last_msg_id);
+            let _ = self.out.send(Update::Chat(s));
         }
         let search_every = if page == Page::Searches {
             secs(1)

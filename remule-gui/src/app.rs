@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use eframe::egui::{self, Color32, RichText};
 use remule_ec::model::{
-    PartFile, SearchKind, SearchProgress, SearchResult, Server, SharedFile, Stats,
+    GraphPoint, PartFile, SearchKind, SearchProgress, SearchResult, Server, SharedFile, Stats,
 };
 use remule_ec::{srp, ConnectOptions, ServerInfo};
 
@@ -35,9 +35,14 @@ pub struct Settings {
     /// The look: light, dark or as the system has it; the text's size.
     pub theme: Theme,
     pub zoom: f32,
+    /// The transfer rates in the window title (aMule's
+    /// `ShowRatesOnTitle`): 0 not, 1 after the name, 2 before it.
+    pub rates_in_title: u8,
     /// Each list's sorting: its column and whether reversed, by the
     /// list's name.
     pub sorting: std::collections::BTreeMap<String, (usize, bool)>,
+    /// Each list's hidden columns, by the list's name.
+    pub hidden_columns: std::collections::BTreeMap<String, Vec<usize>>,
     /// The last searches, newest first.
     pub search_history: Vec<String>,
 }
@@ -102,7 +107,9 @@ impl Default for Settings {
             profiles: Vec::new(),
             theme: Theme::System,
             zoom: 1.0,
+            rates_in_title: 0,
             sorting: Default::default(),
+            hidden_columns: Default::default(),
             search_history: Vec::new(),
         }
     }
@@ -122,6 +129,45 @@ pub fn links_in(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The ed2k links of the rows selected on `page`: the downloads on
+/// Transfers, the shared files on Shared, the results on Searches, the
+/// servers on Networks.
+fn selected_links(app: &App, page: Page) -> Vec<String> {
+    match page {
+        Page::Transfers => app
+            .downloads
+            .iter()
+            .filter(|f| app.downloads_table.selected.contains(&u64::from(f.ecid)))
+            .map(|f| f.ed2k_link.clone())
+            .filter(|l| !l.is_empty())
+            .collect(),
+        Page::Shared => app
+            .shared
+            .iter()
+            .filter(|f| app.shared_table.selected.contains(&u64::from(f.ecid)))
+            .map(|f| f.ed2k_link.clone())
+            .filter(|l| !l.is_empty())
+            .collect(),
+        Page::Searches => app
+            .search_results
+            .iter()
+            .filter(|r| app.search_table.selected.contains(&u64::from(r.ecid)))
+            .map(crate::pages::result_link)
+            .collect(),
+        Page::Networks => app
+            .servers
+            .iter()
+            .filter(|s| {
+                app.servers_table
+                    .selected
+                    .contains(&crate::pages::server_id(s))
+            })
+            .map(crate::pages::server_link)
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// The downloads complete now that were known and not complete before.
@@ -244,6 +290,8 @@ pub enum ClientsTab {
     Sources,
     /// The selected download's comments and Kad notes.
     Comments,
+    /// Every peer the daemon's credit store knows (`ClientsWnd`'s Known).
+    Known,
 }
 
 pub enum Conn {
@@ -252,9 +300,73 @@ pub enum Conn {
     Connected(ServerInfo),
 }
 
-/// Speed history for the statistics graph: (seconds since start, down,
-/// up), a sample a second: an hour of them.
+/// The daemon's graph history (`EC_OP_GET_STATSGRAPHS`), a point a
+/// second: an hour of them.
 pub const HISTORY_LEN: usize = 3600;
+
+/// A graph's line: its name and its value at a point.
+pub type GraphLine = (&'static str, fn(&GraphPoint) -> f64);
+
+/// What the statistics graph plots, as aMule's three scopes do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum GraphKind {
+    #[default]
+    Rates,
+    Connections,
+    KadNodes,
+}
+
+impl GraphKind {
+    pub const ALL: [GraphKind; 3] = [
+        GraphKind::Rates,
+        GraphKind::Connections,
+        GraphKind::KadNodes,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GraphKind::Rates => "Transfer rates",
+            GraphKind::Connections => "Connections",
+            GraphKind::KadNodes => "Kad nodes",
+        }
+    }
+
+    /// Its lines: name and value at a point.
+    pub fn lines(self) -> &'static [GraphLine] {
+        match self {
+            GraphKind::Rates => &[
+                ("Download", |p| f64::from(p.dl_speed) / 1024.0),
+                ("Upload", |p| f64::from(p.ul_speed) / 1024.0),
+            ],
+            GraphKind::Connections => &[
+                ("Active connections", |p| f64::from(p.connections)),
+                ("Active uploads", |p| f64::from(p.uploads)),
+                ("Active downloads", |p| f64::from(p.downloads)),
+            ],
+            GraphKind::KadNodes => &[("Kad nodes", |p| f64::from(p.kad_nodes))],
+        }
+    }
+
+    pub fn unit(self) -> &'static str {
+        match self {
+            GraphKind::Rates => "kB/s",
+            GraphKind::Connections => "connections",
+            GraphKind::KadNodes => "nodes",
+        }
+    }
+}
+
+/// Points added to the history: newer ones only, an hour kept.
+pub fn add_points(history: &mut VecDeque<GraphPoint>, points: Vec<GraphPoint>) {
+    for p in points {
+        if history.back().is_none_or(|b| p.timestamp > b.timestamp) {
+            history.push_back(p);
+        }
+    }
+    while history.len() > HISTORY_LEN {
+        history.pop_front();
+    }
+}
 
 /// The spans the graph offers, seconds, and their names.
 pub const GRAPH_SPANS: [(u64, &str); 5] = [
@@ -266,12 +378,16 @@ pub const GRAPH_SPANS: [(u64, &str); 5] = [
 ];
 
 /// The samples within `span` seconds of the newest.
-pub fn in_span(history: &VecDeque<(f64, f64, f64)>, span: u64) -> Vec<(f64, f64, f64)> {
-    let Some(&(newest, _, _)) = history.back() else {
+pub fn in_span(history: &VecDeque<GraphPoint>, span: u64) -> Vec<GraphPoint> {
+    let Some(newest) = history.back() else {
         return Vec::new();
     };
-    let from = newest - span as f64;
-    history.iter().filter(|s| s.0 >= from).copied().collect()
+    let from = newest.timestamp - span as f64;
+    history
+        .iter()
+        .filter(|s| s.timestamp >= from)
+        .copied()
+        .collect()
 }
 
 pub struct App {
@@ -279,12 +395,12 @@ pub struct App {
     pub worker: Worker,
     pub conn: Conn,
     pub password: String,
-    pub started: Instant,
 
     pub stats: Option<Stats>,
-    pub history: VecDeque<(f64, f64, f64)>,
+    pub history: VecDeque<GraphPoint>,
     /// How much of it the graph shows, seconds.
     pub graph_span: u64,
+    pub graph_kind: GraphKind,
     pub log: VecDeque<String>,
     pub notices: VecDeque<(Instant, bool, String)>,
 
@@ -295,6 +411,17 @@ pub struct App {
     pub downloads_filter: String,
     pub shared_filter: String,
     pub results_filter: String,
+    /// The filter's sense reversed, and known files hidden (aMule's
+    /// `CSearchListCtrl::SetFilter`).
+    pub results_invert: bool,
+    pub results_hide_known: bool,
+    /// The results queued from the list since the filter was last set:
+    /// still shown while known files are hidden, as aMule keeps them.
+    pub queued_here: std::collections::HashSet<remule_ec::model::Hash>,
+    /// No text field had the keys when this frame began: a key pressed is
+    /// for the lists (Enter in the search box both searches and lets go of
+    /// the keys in the same frame).
+    pub keys_free: bool,
     /// The category search results are downloaded into.
     pub search_category: u32,
     pub servers_filter: String,
@@ -314,8 +441,16 @@ pub struct App {
     /// Which downloads the list shows, by state.
     pub downloads_state: crate::pages::StateFilter,
     pub confirm_cancel: Option<Vec<(remule_ec::model::Hash, u32, String)>>,
+    /// The Kad lookup diagnostics window (`CKadLookupView`): its text, when
+    /// open.
+    pub kad_lookups: Option<String>,
+    /// The About window is open.
+    pub about: bool,
     /// Shared files to delete from disk, once confirmed.
     pub confirm_delete: Option<Vec<remule_ec::model::SharedFile>>,
+    /// Anything else asked before it is done (servers or friends removed
+    /// with the Delete key).
+    pub confirm: Option<crate::pages::Confirm>,
 
     pub shared: Vec<SharedFile>,
     pub shared_table: TableState,
@@ -335,6 +470,9 @@ pub struct App {
     /// The searches the daemon keeps, and the tab shown (0: the current).
     pub search_tabs: Vec<remule_ec::model::SearchTab>,
     pub search_tab: u32,
+    /// The searches "More" can no longer widen (`m_moreExhausted`; 0 the
+    /// current one, cleared by a new search).
+    pub more_exhausted: std::collections::HashSet<u32>,
     /// The preferences dialog: open, and the settings being edited (none
     /// until read).
     pub prefs_open: bool,
@@ -363,9 +501,16 @@ pub struct App {
     pub show_server_info: bool,
     pub clients_table: TableState,
     pub clients_tab: ClientsTab,
+    pub known_clients: Vec<remule_ec::model::KnownClient>,
+    pub known_table: TableState,
 
     pub friends: Vec<remule_ec::updates::Friend>,
     pub friends_table: TableState,
+    /// The conversations, and whether the daemon keeps them for us.
+    pub chat: crate::chat::ChatState,
+    pub chat_enabled: bool,
+    /// The window title set last.
+    pub title: String,
     pub new_friend_addr: String,
     pub new_friend_name: String,
 
@@ -411,10 +556,10 @@ impl App {
             worker,
             conn: Conn::Disconnected { error: None },
             password: String::new(),
-            started: Instant::now(),
             stats: None,
             history: VecDeque::with_capacity(HISTORY_LEN),
             graph_span: 600,
+            graph_kind: GraphKind::default(),
             log: VecDeque::new(),
             notices: VecDeque::new(),
             downloads: Vec::new(),
@@ -423,6 +568,10 @@ impl App {
             downloads_filter: String::new(),
             shared_filter: String::new(),
             results_filter: String::new(),
+            results_invert: false,
+            results_hide_known: false,
+            queued_here: Default::default(),
+            keys_free: true,
             search_category: 0,
             servers_filter: String::new(),
             log_filter: String::new(),
@@ -433,7 +582,10 @@ impl App {
             details: None,
             downloads_state: crate::pages::StateFilter::All,
             confirm_cancel: None,
+            kad_lookups: None,
+            about: false,
             confirm_delete: None,
+            confirm: None,
             shared: Vec::new(),
             shared_table: TableState::sorted_by(0, false),
             servers: Vec::new(),
@@ -447,6 +599,7 @@ impl App {
             stats_tree: None,
             search_tabs: Vec::new(),
             search_tab: 0,
+            more_exhausted: Default::default(),
             prefs_open: false,
             category_edit: None,
             comment_edit: None,
@@ -462,9 +615,14 @@ impl App {
             server_info: String::new(),
             show_server_info: false,
             clients_table: TableState::default(),
+            known_clients: Vec::new(),
+            known_table: TableState::default(),
             clients_tab: ClientsTab::Uploads,
             friends: Vec::new(),
             friends_table: TableState::default(),
+            chat: Default::default(),
+            chat_enabled: false,
+            title: window_title(0, 0, None),
             new_friend_addr: String::new(),
             new_friend_name: String::new(),
             search_results: Vec::new(),
@@ -489,22 +647,27 @@ impl App {
             app.connect();
         }
         let sorting = app.settings.sorting.clone();
+        let hidden = app.settings.hidden_columns.clone();
         for (name, t) in app.tables() {
             if let Some(&(col, desc)) = sorting.get(name) {
                 t.sort_col = col;
                 t.descending = desc;
             }
+            if let Some(h) = hidden.get(name) {
+                t.hidden = h.iter().copied().collect();
+            }
         }
         app
     }
 
-    /// The lists whose sorting is kept, by name.
-    fn tables(&mut self) -> [(&'static str, &mut TableState); 6] {
+    /// The lists whose sorting and hidden columns are kept, by name.
+    fn tables(&mut self) -> [(&'static str, &mut TableState); 7] {
         [
             ("downloads", &mut self.downloads_table),
             ("shared", &mut self.shared_table),
             ("servers", &mut self.servers_table),
             ("clients", &mut self.clients_table),
+            ("known", &mut self.known_table),
             ("friends", &mut self.friends_table),
             ("results", &mut self.search_table),
         ]
@@ -573,6 +736,10 @@ impl App {
             match u {
                 Update::Connected(info) => {
                     self.downloads_seen = false;
+                    self.chat.reset();
+                    self.chat_enabled = info.echoed(remule_ec::codes::EC_TAG_CAN_CHAT_SESSIONS);
+                    // Another daemon, or the same one restarted: its own clock.
+                    self.history.clear();
                     self.reconnect = None;
                     if !self.pending_links.is_empty() {
                         let links = std::mem::take(&mut self.pending_links);
@@ -613,16 +780,18 @@ impl App {
                         self.reconnect = Some((0, Instant::now() + reconnect_wait(0)));
                     }
                 }
-                Update::Stats(s) => {
-                    let t = self.started.elapsed().as_secs_f64();
-                    self.history.push_back((
-                        t,
-                        s.dl_speed as f64 / 1024.0,
-                        s.ul_speed as f64 / 1024.0,
-                    ));
-                    while self.history.len() > HISTORY_LEN {
-                        self.history.pop_front();
+                Update::KnownClients(k) => self.known_clients = k,
+                Update::Chat(s) => {
+                    let here = self.settings.page == Page::Messages;
+                    for m in self.chat.merge(s, here) {
+                        if !here {
+                            self.notify(true, format!("New message from {}: {}", m.from, m.text));
+                        }
                     }
+                }
+                Update::KadLookups(text) => self.kad_lookups = Some(text),
+                Update::Graphs(points) => add_points(&mut self.history, points),
+                Update::Stats(s) => {
                     for l in &s.new_log_lines {
                         self.log.extend(l.lines().map(str::to_owned));
                     }
@@ -697,6 +866,17 @@ impl App {
                     self.search_results = r;
                     self.search_progress = p;
                 }
+                Update::SearchMore { id, reaskable } => {
+                    if reaskable == Some(false) {
+                        self.more_exhausted.insert(id);
+                        self.notify(
+                            true,
+                            "Asked Kad for more; this search cannot be widened again",
+                        );
+                    } else {
+                        self.notify(true, "Asked Kad for more results");
+                    }
+                }
                 Update::Notice { ok, text } => self.notify(ok, text),
             }
         }
@@ -749,6 +929,12 @@ impl App {
                 (Page::Statistics, "📊 Statistics"),
                 (Page::Messages, "💬 Messages"),
             ] {
+                let unread = self.chat.unread();
+                let label = if page == Page::Messages && unread > 0 {
+                    format!("{label} ({unread})")
+                } else {
+                    label.to_owned()
+                };
                 if ui
                     .selectable_label(self.settings.page == page, RichText::new(label).size(15.0))
                     .on_hover_text(format!("Ctrl+{}", page as u8 + 1))
@@ -773,6 +959,16 @@ impl App {
                     (Theme::Dark, "Dark"),
                 ] {
                     ui.radio_value(&mut self.settings.theme, t, label);
+                }
+                ui.separator();
+                ui.label(RichText::new("Rates in the title").strong());
+                for (m, label) in [(0, "Not shown"), (1, "After the name"), (2, "Before the name")] {
+                    ui.radio_value(&mut self.settings.rates_in_title, m, label);
+                }
+                ui.separator();
+                if ui.button("About remule-gui…").clicked() {
+                    self.about = true;
+                    ui.close_menu();
                 }
                 ui.separator();
                 ui.label(RichText::new("Text size").strong());
@@ -876,6 +1072,41 @@ impl App {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.wants_keyboard_input() {
             return;
+        }
+        // Ctrl+C: the selected downloads' (or shared files') ed2k links;
+        // Ctrl+V: the links in what is pasted added, as when dropped.
+        let (copy, pasted) = ctx.input(|i| {
+            let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
+            let pasted: Vec<String> = i
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Paste(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .collect();
+            (copy, pasted)
+        });
+        if copy {
+            let page = self.settings.page;
+            let links = selected_links(self, page);
+            if !links.is_empty() {
+                let n = links.len();
+                ctx.copy_text(links.join("\n"));
+                self.notify(true, format!("Copied {n} link(s)"));
+            }
+        }
+        if !pasted.is_empty() {
+            let links: Vec<String> = pasted.iter().flat_map(|t| links_in(t)).collect();
+            if links.is_empty() {
+                if self.settings.page == Page::Transfers {
+                    self.notify(false, "No ed2k or magnet links in what was pasted");
+                }
+            } else {
+                let n = links.len();
+                self.worker
+                    .job(move |c| c.add_links(&links).map(|()| format!("Added {n} link(s)")));
+            }
         }
         let pressed = ctx.input(|i| {
             Shortcut::ALL
@@ -1154,6 +1385,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.keys_free = !ctx.wants_keyboard_input();
         ctx.set_theme(match self.settings.theme {
             Theme::System => egui::ThemePreference::System,
             Theme::Light => egui::ThemePreference::Light,
@@ -1164,6 +1396,18 @@ impl eframe::App for App {
             ctx.set_zoom_factor(zoom);
         }
         self.drain_updates();
+        // Messages waiting, in the window title (the taskbar shows it).
+        // The rates too, when asked for.
+        let rates = self
+            .stats
+            .as_ref()
+            .filter(|_| self.connected())
+            .map(|s| title_rates(s.ul_speed, s.dl_speed));
+        let title = window_title(self.chat.unread(), self.settings.rates_in_title, rates);
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
         self.reconnect_if_due(ctx);
         if !self.connected() {
             self.connect_dialog(ctx);
@@ -1186,7 +1430,10 @@ impl eframe::App for App {
             Page::Messages => self.messages_page(ui),
         });
         self.cancel_dialog(ctx);
+        self.kad_lookups_window(ctx);
+        self.about_window(ctx);
         self.delete_dialog(ctx);
+        self.confirm_dialog(ctx);
         self.prefs_dialog(ctx);
         self.category_dialog(ctx);
         self.comment_dialog(ctx);
@@ -1205,8 +1452,47 @@ impl eframe::App for App {
             .map(|(name, t)| (name.to_owned(), (t.sort_col, t.descending)))
             .collect();
         self.settings.sorting = sorting;
+        let hidden = self
+            .tables()
+            .into_iter()
+            .filter(|(_, t)| !t.hidden.is_empty())
+            .map(|(name, t)| (name.to_owned(), t.hidden.iter().copied().collect()))
+            .collect();
+        self.settings.hidden_columns = hidden;
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
     }
+}
+
+/// The window title: the messages waiting, when there are some; the
+/// rates after the name (`rates_at` 1) or before it (2), as aMule's
+/// `ShowRatesOnTitle` puts them.
+fn window_title(unread: usize, rates_at: u8, rates: Option<String>) -> String {
+    let name = match unread {
+        0 => "remule".to_owned(),
+        1 => "remule (1 new message)".to_owned(),
+        n => format!("remule ({n} new messages)"),
+    };
+    match (rates_at, rates) {
+        (1, Some(r)) => format!("{name} -- {r}"),
+        (2, Some(r)) => format!("{r} -- {name}"),
+        _ => name,
+    }
+}
+
+/// The rates (bytes a second) as aMule's title shows them: KiB/s, MiB/s
+/// from 1 MiB/s, no unit for nothing.
+fn title_rates(up: u64, down: u64) -> String {
+    let one = |b: u64| {
+        let k = b as f64 / 1024.0;
+        if k >= 1024.0 {
+            format!("{:.1} MiB/s", k / 1024.0)
+        } else if k > 0.0 {
+            format!("{k:.1} KiB/s")
+        } else {
+            "0.0".to_owned()
+        }
+    };
+    format!("Up: {} | Down: {}", one(up), one(down))
 }
 
 #[cfg(test)]
@@ -1223,6 +1509,7 @@ mod settings_tests {
         assert!(s.profiles.is_empty());
         assert_eq!((s.theme, s.zoom), (super::Theme::System, 1.0), "defaults");
         assert!(s.sorting.is_empty());
+        assert!(s.hidden_columns.is_empty());
         let back: Settings = ron::from_str(&ron::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.host, "nas.local");
     }
@@ -1246,18 +1533,42 @@ mod settings_tests {
 mod graph_tests {
     use std::collections::VecDeque;
 
+    use remule_ec::model::GraphPoint;
+
+    fn at(t: u32) -> GraphPoint {
+        GraphPoint {
+            timestamp: f64::from(t),
+            dl_speed: 2048,
+            ..Default::default()
+        }
+    }
+
     /// Only the samples within the span of the newest; none, none.
     #[test]
     fn the_graph_shows_its_span() {
-        let h: VecDeque<_> = (0..100).map(|t| (f64::from(t), 1.0, 2.0)).collect();
+        let h: VecDeque<_> = (0..100).map(at).collect();
         let s = super::in_span(&h, 10);
         assert_eq!(s.len(), 11);
-        assert_eq!(s[0].0, 89.0);
+        assert_eq!(s[0].timestamp, 89.0);
         assert!(super::in_span(&VecDeque::new(), 10).is_empty());
         assert_eq!(
             super::GRAPH_SPANS.last().unwrap().0 as usize,
             super::HISTORY_LEN
         );
+    }
+
+    /// Points the history already has are not added twice; an hour kept.
+    #[test]
+    fn graph_points_are_added_once() {
+        let mut h = VecDeque::new();
+        super::add_points(&mut h, (0..10).map(at).collect());
+        super::add_points(&mut h, (5..12).map(at).collect());
+        assert_eq!(h.len(), 12);
+        super::add_points(&mut h, (12..5000).map(at).collect());
+        assert_eq!(h.len(), super::HISTORY_LEN);
+        assert_eq!(h.back().unwrap().timestamp, 4999.0);
+        let rates = super::GraphKind::Rates.lines();
+        assert_eq!((rates[0].1)(&h[0]), 2.0);
     }
 }
 
@@ -1387,5 +1698,27 @@ mod shortcut_tests {
         assert!(Shortcut::ALL
             .iter()
             .any(|s| s.action == Action::Page(Page::Messages)));
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    #[test]
+    fn the_title_counts_the_messages_waiting() {
+        assert_eq!(super::window_title(0, 0, None), "remule");
+        assert_eq!(super::window_title(1, 0, None), "remule (1 new message)");
+        assert_eq!(super::window_title(3, 0, None), "remule (3 new messages)");
+        let r = super::title_rates(2048, 3 * 1024 * 1024);
+        assert_eq!(r, "Up: 2.0 KiB/s | Down: 3.0 MiB/s");
+        assert_eq!(super::title_rates(0, 0), "Up: 0.0 | Down: 0.0");
+        assert_eq!(
+            super::window_title(0, 1, Some(r.clone())),
+            format!("remule -- {r}")
+        );
+        assert_eq!(
+            super::window_title(1, 2, Some(r.clone())),
+            format!("{r} -- remule (1 new message)")
+        );
+        assert_eq!(super::window_title(0, 0, Some(r)), "remule");
     }
 }

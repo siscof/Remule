@@ -391,9 +391,17 @@ async fn ask(req: Packet, s: &Status, shutting_down: bool) -> (Packet, bool, Vec
                 Control::Limits { up_kbps, down_kbps } => {
                     seen.push(format!("limits {up_kbps}/{down_kbps}"))
                 }
+                Control::KadLookups(reply) => {
+                    let _ = reply.send(Vec::new());
+                    seen.push("kad lookups".to_string());
+                }
                 Control::ClientHistory(reply) => {
                     let _ = reply.send(Vec::new());
                     seen.push("client history".to_string());
+                }
+                Control::Chat { req, reply, .. } => {
+                    let _ = reply.send(Packet::new(EC_OP_NOOP));
+                    seen.push(format!("chat {:#x}", req.opcode));
                 }
                 Control::Friend { req, reply, .. } => {
                     let _ = reply.send(Packet::new(EC_OP_NOOP));
@@ -414,6 +422,7 @@ async fn ask(req: Packet, s: &Status, shutting_down: bool) -> (Packet, bool, Vec
     let mut cv = ec::ConnView {
         log: crate::applog::global().cursor(),
         partial: false,
+        chat_hash: false,
         search: Default::default(),
         update: Default::default(),
         prefs: &prefs,
@@ -479,7 +488,13 @@ async fn requests_are_answered_as_process_request2_does() {
     )
     .await;
     assert!(seen.is_empty());
-    let (r, ..) = ask(Packet::new(EC_OP_GET_CHAT_SESSIONS), &s, false).await;
+    // Chat goes to the client, which keeps the sessions.
+    let (r, _, seen) = ask(Packet::new(EC_OP_GET_CHAT_SESSIONS), &s, false).await;
+    assert_eq!(
+        (r.opcode, seen),
+        (EC_OP_NOOP, vec!["chat 0x63".to_string()])
+    );
+    let (r, ..) = ask(Packet::new(0x7F), &s, false).await;
     assert_eq!(r.opcode, EC_OP_FAILED);
     assert_eq!(
         r.message().unwrap(),
@@ -1169,6 +1184,7 @@ async fn the_log_is_read_as_amules_is() {
     let mut cv = ec::ConnView {
         log: log.cursor(),
         partial: false,
+        chat_hash: false,
         search: Default::default(),
         update: Default::default(),
         prefs: &prefs,
@@ -1217,6 +1233,18 @@ async fn the_log_is_read_as_amules_is() {
     assert_eq!(r.opcode, EC_OP_NOOP);
     assert!(log.text().contains("!") && log.text().contains("WARN  from a client"));
 
+    // The debug log is the one log, as `GetDebugLog` reads it.
+    let (r, ..) = ask(Packet::new(EC_OP_GET_DEBUGLOG), &s, false).await;
+    assert_eq!(r.opcode, EC_OP_DEBUGLOG);
+    assert!(r.message().unwrap().contains("an EC log test line\n"));
+    let (r, ..) = ask(
+        Packet::new(EC_OP_ADDDEBUGLOGLINE).with(Tag::string(EC_TAG_STRING, "a debug line")),
+        &s,
+        false,
+    )
+    .await;
+    assert_eq!(r.opcode, EC_OP_NOOP);
+
     log.server_message("hello from the server");
     let (r, ..) = ask(Packet::new(EC_OP_GET_SERVERINFO), &s, false).await;
     assert_eq!(r.opcode, EC_OP_SERVERINFO);
@@ -1232,11 +1260,131 @@ async fn the_log_is_read_as_amules_is() {
     let (r, _) = ec::answer(&stats(), &s, false, &tx, &mut cv).await;
     let lines = r.tag(EC_TAG_STATS_LOGGER_MESSAGE).unwrap();
     assert!(lines.children[0].as_str().ends_with("Log has been reset\n"));
+    let (r, ..) = ask(Packet::new(EC_OP_RESET_DEBUGLOG), &s, false).await;
+    assert_eq!(r.opcode, EC_OP_NOOP);
+    let (r, ..) = ask(Packet::new(EC_OP_GET_DEBUGLOG), &s, false).await;
+    assert!(!r.message().unwrap().contains("an EC log test line"));
 }
 
 /// `EC_OP_GET_ULOAD_QUEUE` (amulecmd's `show ul`): each peer with an
 /// upload slot as `CEC_UpDownClient_Tag`, its ECID the tag's value, with
 /// what amulecmd prints (name, file name, transferred, speed); the file
+/// The Kad lookups, as `AddLookupDiagnosticsTags` writes them: asked of
+/// the Kad node; none while it is off.
+#[tokio::test]
+async fn kad_lookups_are_told_as_amule_tells_them() {
+    use ed2k_kad::lookups::{LookupReport, ReportPeer, ReportReferral, TracePeer};
+    let (r, _, seen) = ask(
+        Packet::new(EC_OP_GET_KAD_LOOKUPS),
+        &Status::default(),
+        false,
+    )
+    .await;
+    assert_eq!((r.opcode, r.tags.len()), (EC_OP_GET_KAD_LOOKUPS, 0));
+    assert_eq!(seen, ["kad lookups"]);
+    let report = LookupReport {
+        kind: 3,
+        target: format!("{:032X}", 0xAB),
+        keyword: "ubuntu".into(),
+        active: true,
+        overdue: 1,
+        omitted_peers: 0,
+        evicted_referrals: 2,
+        peers: vec![ReportPeer {
+            address: (0x0A00_0001, 4672),
+            peer: TracePeer {
+                id: UInt128::new(5),
+                distance: UInt128::new(6),
+                version: 9,
+                requests: 2,
+                replies: 1,
+                item_requests: 1,
+                item_replies: 1,
+                results: 3,
+                round_trip: 1000,
+                ..Default::default()
+            },
+        }],
+        referrals: vec![ReportReferral {
+            source: (0x0A00_0001, 4672),
+            peer: (0x0A00_0002, 4672),
+            elapsed: 2000,
+            distance: UInt128::new(7),
+            closer: true,
+        }],
+    };
+    let p = ec::kad_lookups_reply(&[report]);
+    let t = &p.tags[0];
+    assert_eq!(t.name, EC_TAG_KAD_LOOKUP);
+    assert_eq!(t.child_str(EC_TAG_KAD_LOOKUP_KEYWORD), "ubuntu");
+    assert_eq!(
+        t.child_str(EC_TAG_KAD_LOOKUP_TARGET),
+        format!("{:032X}", 0xAB)
+    );
+    assert_eq!(
+        (
+            t.child_int(EC_TAG_KAD_LOOKUP_TYPE),
+            t.child_int(EC_TAG_KAD_LOOKUP_ACTIVE),
+            t.child_int(EC_TAG_KAD_LOOKUP_OVERDUE),
+            t.child_int(EC_TAG_KAD_LOOKUP_EVICTED_REFERRALS)
+        ),
+        (3, 1, 1, 2)
+    );
+    let peer = t.child(EC_TAG_KAD_LOOKUP_PEER).unwrap();
+    assert_eq!(peer.child_int(EC_TAG_KAD_LOOKUP_PEER_IP), 0x0A00_0001);
+    assert_eq!(peer.child_int(EC_TAG_KAD_LOOKUP_PEER_RESULTS), 3);
+    assert_eq!(peer.child_int(EC_TAG_KAD_LOOKUP_PEER_RTT), 1000);
+    assert_eq!(
+        peer.child(EC_TAG_KAD_LOOKUP_PEER_ID).unwrap().data,
+        UInt128::new(5).to_be_bytes()
+    );
+    let referral = t.child(EC_TAG_KAD_LOOKUP_REFERRAL).unwrap();
+    assert_eq!(
+        referral.child_int(EC_TAG_KAD_LOOKUP_REFERRAL_PEER_IP),
+        0x0A00_0002
+    );
+    assert_eq!(referral.child_int(EC_TAG_KAD_LOOKUP_REFERRAL_CLOSER), 1);
+}
+
+/// A source swapped to another download, by ECID and hash; what went
+/// wrong told as aMule tells it.
+#[tokio::test]
+async fn a_client_is_swapped_to_another_file() {
+    let s = Status {
+        downloads: vec![
+            download(1, 1, ec::ps::READY),
+            download(3, 0xEE, ec::ps::READY),
+        ],
+        source_clients: vec![ec::Client {
+            ecid: 9,
+            ip: [10, 0, 0, 9],
+            port: 4662,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let swap = |ecid: u64, file: u8| {
+        Packet::new(EC_OP_CLIENT_SWAP_TO_ANOTHER_FILE)
+            .with(Tag::int(EC_TAG_CLIENT, ecid))
+            .with(Tag::hash(EC_TAG_PARTFILE, [file; 16]))
+    };
+    let (r, _, seen) = ask(swap(9, 1), &s, false).await;
+    assert_eq!(r.opcode, EC_OP_NOOP);
+    assert_eq!(
+        seen,
+        [format!("SwapPeer(10.0.0.9:4662) {}", "01".repeat(16))]
+    );
+    for (req, why) in [
+        (swap(8, 1), "Client not found."),
+        (swap(9, 2), "File not found."),
+        (swap(9, 0xEE), "Client could not be swapped to that file."),
+    ] {
+        let (r, ..) = ask(req, &s, false).await;
+        assert_eq!(r.opcode, EC_OP_FAILED);
+        assert_eq!(r.message().as_deref(), Some(why));
+    }
+}
+
 /// left out at the update detail level; only the ECIDs asked for, when
 /// some are.
 #[tokio::test]
@@ -1524,6 +1672,7 @@ async fn a_download_is_not_verified() {
     let mut cv = ec::ConnView {
         log: log.cursor(),
         partial: false,
+        chat_hash: false,
         search: Default::default(),
         update: Default::default(),
         prefs: &prefs,

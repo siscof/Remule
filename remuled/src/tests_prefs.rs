@@ -465,6 +465,7 @@ async fn changed_limits_reach_the_client() {
     let mut cv = ec::ConnView {
         log: crate::applog::global().cursor(),
         partial: false,
+        chat_hash: false,
         search: Default::default(),
         update: Default::default(),
         prefs: &prefs,
@@ -498,6 +499,7 @@ async fn changed_settings_reach_the_client() {
     let mut cv = ec::ConnView {
         log: crate::applog::global().cursor(),
         partial: false,
+        chat_hash: false,
         search: Default::default(),
         update: Default::default(),
         prefs: &prefs,
@@ -669,6 +671,7 @@ async fn changed_tuning_reaches_the_client() {
     let mut cv = ec::ConnView {
         log: crate::applog::global().cursor(),
         partial: false,
+        chat_hash: false,
         search: Default::default(),
         update: Default::default(),
         prefs: &prefs,
@@ -872,6 +875,7 @@ async fn a_changed_incoming_folder_reaches_the_client() {
     let mut cv = ec::ConnView {
         log: crate::applog::global().cursor(),
         partial: false,
+        chat_hash: false,
         search: Default::default(),
         update: Default::default(),
         prefs: &prefs,
@@ -929,6 +933,7 @@ async fn changed_ip_filter_settings_reach_the_client() {
     let mut cv = ec::ConnView {
         log: crate::applog::global().cursor(),
         partial: false,
+        chat_hash: false,
         search: Default::default(),
         update: Default::default(),
         prefs: &prefs,
@@ -1133,4 +1138,72 @@ fn server_list_sources_are_checked_as_amule_checks_them() {
     assert_eq!(server_url_list(&bad), None);
     let not_a_string = Tag::empty(EC_TAG_SERVERS_URL_LIST).with(Tag::int(EC_TAG_STRING, 1));
     assert_eq!(server_url_list(&not_a_string), None);
+}
+
+/// The web server's passwords kept as MD5s and told as hashes; amuleapi's
+/// stretched into `amuleapi-passwords`, only whether each is set told; the
+/// guest turned off by value; an admin password never cleared.
+#[test]
+fn remote_passwords_are_kept_as_amule_keeps_them() {
+    let d = TempDir::new("passwords");
+    let mut s = store(&d.0, "");
+    let (web, low, admin, guest) = ([1u8; 16], [2u8; 16], [3u8; 16], [4u8; 16]);
+    let hash = |h: [u8; 16]| Tag::hash(EC_TAG_PASSWD_HASH, h);
+    let r = set(
+        &mut s,
+        Tag::empty(EC_TAG_PREFS_REMOTECTRL)
+            .with(hash(web))
+            .with(Tag::int(EC_TAG_WEBSERVER_GUEST, 1).with(hash(low)))
+            .with(Tag::empty(EC_TAG_AMULEAPI_PASSWD).with(hash(admin)))
+            .with(Tag::int(EC_TAG_AMULEAPI_GUEST_PASSWD, 1).with(hash(guest))),
+    );
+    assert_eq!(r.opcode, EC_OP_NOOP);
+    let f = conf(&d.0);
+    assert_eq!(f.get("/WebServer/Password"), Some("01".repeat(16).as_str()));
+    assert_eq!(
+        f.get("/WebServer/PasswordLow"),
+        Some("02".repeat(16).as_str())
+    );
+    assert_eq!(f.get("/WebServer/UseLowRightsUser"), Some("1"));
+    let creds = crate::api_credentials::load(&d.0).unwrap();
+    assert!(crate::api_credentials::verify(
+        &"03".repeat(16),
+        &creds.admin
+    ));
+    assert!(crate::api_credentials::verify(
+        &"04".repeat(16),
+        &creds.guest
+    ));
+
+    let told = |s: &PrefStore| {
+        get(s, EC_PREFS_REMOTECONTROLS)
+            .tag(EC_TAG_PREFS_REMOTECTRL)
+            .unwrap()
+            .clone()
+    };
+    let t = told(&s);
+    assert_eq!(t.child(EC_TAG_PASSWD_HASH).unwrap().as_hash(), Some(web));
+    let g = t.child(EC_TAG_WEBSERVER_GUEST).unwrap();
+    assert_eq!(g.child(EC_TAG_PASSWD_HASH).unwrap().as_hash(), Some(low));
+    let a = t.child(EC_TAG_AMULEAPI_PASSWD).unwrap();
+    assert!(a.children.is_empty(), "set, not told");
+    assert!(t
+        .child(EC_TAG_AMULEAPI_GUEST_PASSWD)
+        .unwrap()
+        .children
+        .is_empty());
+
+    // Guests off by value; the admin password stays.
+    set(
+        &mut s,
+        Tag::empty(EC_TAG_PREFS_REMOTECTRL)
+            .with(Tag::int(EC_TAG_WEBSERVER_GUEST, 0))
+            .with(Tag::int(EC_TAG_AMULEAPI_GUEST_PASSWD, 0)),
+    );
+    let t = told(&s);
+    assert!(t.child(EC_TAG_WEBSERVER_GUEST).is_none());
+    assert!(t.child(EC_TAG_AMULEAPI_GUEST_PASSWD).is_none());
+    assert!(t.child(EC_TAG_AMULEAPI_PASSWD).is_some());
+    assert_eq!(t.child(EC_TAG_PASSWD_HASH).unwrap().as_hash(), Some(web));
+    assert_eq!(crate::api_credentials::state(&d.0), (true, false));
 }

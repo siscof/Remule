@@ -357,6 +357,10 @@ pub struct Kad {
     pub(crate) cfg: Config,
     pub routing: RoutingTable,
     searches: BTreeMap<u32, Search>,
+    /// The lookups that ended lately, for the lookup reports.
+    recent_lookups: crate::lookups::Recent,
+    /// The time of the last tick, seconds: when a lookup stopped ended.
+    last_now: u64,
     by_target: HashMap<UInt128, u32>,
     next_search: u32,
     tracked: Vec<(u32, u8, u64)>,
@@ -437,6 +441,8 @@ impl Kad {
             cfg,
             routing,
             searches: BTreeMap::new(),
+            recent_lookups: Default::default(),
+            last_now: 0,
             by_target: HashMap::new(),
             next_search: 1,
             tracked: Vec::new(),
@@ -582,6 +588,7 @@ impl Kad {
         match self.searches.remove(&id) {
             Some(s) => {
                 self.by_target.remove(&s.target);
+                self.recent_lookups.ended(&s, self.last_now);
                 true
             }
             None => false,
@@ -599,6 +606,7 @@ impl Kad {
         for id in ids {
             if let Some(s) = self.searches.remove(&id) {
                 self.by_target.remove(&s.target);
+                self.recent_lookups.ended(&s, now);
             }
         }
         let target = UInt128::new(self.rng.gen());
@@ -740,6 +748,12 @@ impl Kad {
 
     pub fn searches(&self) -> impl Iterator<Item = &Search> {
         self.searches.values()
+    }
+
+    /// `GetLookupSnapshots`: the lookups running and those ended lately,
+    /// as `EC_OP_GET_KAD_LOOKUPS` tells them.
+    pub fn lookups(&self, now: u64) -> Vec<crate::lookups::LookupReport> {
+        self.recent_lookups.reports(self.searches.values(), now)
     }
 
     // ------------------------------------------------------------ firewall
@@ -1187,6 +1201,9 @@ impl Kad {
         let (id, out) = self
             .start(SearchKind::Keyword { terms }, target, now)
             .ok_or(SearchError::AlreadySearching)?;
+        if let Some(s) = self.searches.get_mut(&id) {
+            s.keyword = word.clone();
+        }
         Ok((id, word, out))
     }
 
@@ -1282,6 +1299,7 @@ impl Kad {
     /// Run the timers; call it about once a second.
     pub fn tick(&mut self, now: u64) -> Output {
         let mut out = Output::default();
+        self.last_now = now;
         self.account_buddy_time(now);
         if self.last_contact != 0 && !self.is_connected(now) && !self.lost_told {
             self.lost_told = true;
@@ -1362,6 +1380,7 @@ impl Kad {
                 if done {
                     let s = self.searches.remove(&id).expect("present");
                     self.by_target.remove(&s.target);
+                    self.recent_lookups.ended(&s, now);
                     // Lookups and publishes report how they went; for a
                     // publish, answers are the nodes that took it.
                     if !matches!(
@@ -1793,6 +1812,7 @@ impl Kad {
                     return;
                 };
                 let protocol10 = self.protocol10;
+                s.item_reply(ip, from.port());
                 for r in results {
                     if let Some(found) =
                         s.process_result(r.answer, &r.tags, ip, from.port(), protocol10)

@@ -14,11 +14,13 @@
 //! * [`model`]: typed views of the replies a GUI needs.
 //! * [`rle`]: the differential run-length encoding of a download's bars.
 
+pub mod chat;
 pub mod client;
 pub mod codes;
 pub mod crypt;
 #[cfg(any(test, feature = "fake-daemon"))]
 pub mod fake;
+pub mod lookups;
 pub mod model;
 pub mod rle;
 pub mod server;

@@ -70,6 +70,16 @@ pub enum Command {
         user: Option<Md4Hash>,
         obfuscate: bool,
     },
+    /// `SendChatMessage`: a chat message to the peer with this user hash,
+    /// on a connection we have with it or one opened to `addr`; whether it
+    /// went (or waits for the peer's hello).
+    Chat {
+        user: Md4Hash,
+        addr: Option<std::net::SocketAddrV4>,
+        obfuscate: bool,
+        text: String,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
     /// `AddNote`: a Kad note of a download.
     KadNote {
         file: Md4Hash,
@@ -207,6 +217,9 @@ pub enum FileOp {
     /// `RenameFile`: the download's name, saved in its met. Refused while
     /// it completes.
     Rename(String),
+    /// `SwapToAnotherFile`: the peer at this address asked for the file
+    /// from now on, if it has it and is not sending us data.
+    SwapPeer(std::net::SocketAddrV4),
 }
 
 /// The queues' settings a client can change while they run, as aMule
@@ -646,6 +659,25 @@ pub async fn run_with(
                         Vec::new()
                     }
                     NetEvent::Packet(c, p) if udp_checks.owns(c) => udp_checks.packet(c, p, now),
+                    // A peer we wrote to: its captcha, or how our answer went.
+                    NetEvent::Packet(c, p) if crate::chat::is_captcha(&p) => {
+                        let user = uploader
+                            .as_ref()
+                            .and_then(|u| u.peer_hello(c))
+                            .or_else(|| queue.peer_hello(c))
+                            .map(|h| h.user_hash);
+                        match user.and_then(|u| Some((u, chat.captcha(u, &p)?))) {
+                            Some((user, crate::chat::CaptchaIn::Challenge(image))) => {
+                                let _ = reports.send(Report::ChatCaptcha { user, image });
+                            }
+                            Some((user, crate::chat::CaptchaIn::Result(status))) => {
+                                let _ = reports.send(Report::ChatCaptchaResult { user, status });
+                            }
+                            // Unexpected (aMule logs and drops it).
+                            None => {}
+                        }
+                        Vec::new()
+                    }
                     // `OP_MESSAGE`: chat, on any connection with a peer.
                     NetEvent::Packet(c, p) if crate::chat::is_message(&p) => {
                         let hello = uploader
@@ -670,6 +702,14 @@ pub async fn run_with(
                                 let o = chat.message(from, text);
                                 for line in o.log {
                                     let _ = reports.send(Report::Chat(line));
+                                }
+                                if let Some(text) = o.delivered {
+                                    let _ = reports.send(Report::ChatMessage {
+                                        user: h.user_hash,
+                                        name: h.name.clone().unwrap_or_default(),
+                                        addr: SocketAddrV4::new(ip, h.port),
+                                        text,
+                                    });
                                 }
                                 if o.ban {
                                     queue.config().bans.ban(ip, now);
@@ -806,6 +846,24 @@ pub async fn run_with(
                             why: "not uploading, so no connections of that kind".into(),
                         })],
                     },
+                    Some(Command::Chat { user, addr, obfuscate, text, reply }) => {
+                        if user != Md4Hash([0; 16]) {
+                            chat.sending(user);
+                        }
+                        if let Some((conn, unicode)) = queue.conn_of_user(user) {
+                            let _ = reply.send(true);
+                            vec![Action::Send {
+                                conn,
+                                packets: vec![crate::chat::message_packet(&text, unicode)],
+                            }]
+                        } else {
+                            let sent = uploader.as_mut().and_then(|up| {
+                                up.chat(user, addr, obfuscate, &text, now, &mut || queue.new_conn_id())
+                            });
+                            let _ = reply.send(sent.is_some());
+                            sent.unwrap_or_default()
+                        }
+                    }
                     Some(Command::KadNote { file, note }) => {
                         queue.add_kad_note(file, note);
                         Vec::new()
@@ -1051,6 +1109,11 @@ pub async fn run_with(
                             FileOp::Category(c) => found(queue.set_file(&file, |f| f.set_category(c))),
                             FileOp::SwapA4afHere => found(queue.swap_a4af_to(&file, now)),
                             FileOp::SwapA4afOthers => found(queue.swap_a4af_others(&file, now)),
+                            FileOp::SwapPeer(addr) => match queue.swap_peer_to(addr, &file, now) {
+                                None => missing(),
+                                Some(true) => Ok(()),
+                                Some(false) => Err("Client could not be swapped to that file.".into()),
+                            },
                             FileOp::A4afAuto(on) => {
                                 let on = on.unwrap_or_else(|| !queue.a4af_auto(&file).unwrap_or(false));
                                 found(queue.set_a4af_auto(&file, on))

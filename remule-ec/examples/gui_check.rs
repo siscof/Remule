@@ -21,7 +21,10 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use remule_ec::codes::*;
-use remule_ec::model::{priority_text, PartFileCmd, SearchKind, SearchParams};
+use remule_ec::model::{
+    priority_text, PartFile, PartFileCmd, SearchKind, SearchParams, SharedFile,
+};
+use remule_ec::updates::Updates;
 use remule_ec::{srp, Client, ConnectOptions, Packet};
 
 /// What `fake_ed2k_server.py` finds for every search.
@@ -56,10 +59,66 @@ fn check(cond: bool, what: impl Into<String>) -> R<()> {
     }
 }
 
+/// The downloads the incremental update tells, read as the GUI reads them,
+/// against `download_queue`: the same files, names, sizes, links,
+/// priorities and categories. Asked again for a while, as a file can
+/// change between the two.
+fn update_like_queue(c: &mut Client, u: &mut Updates) -> R<()> {
+    let key = |f: &PartFile| {
+        let link = f.ed2k_link.clone();
+        (
+            f.hash,
+            f.ecid,
+            f.name.clone(),
+            f.size,
+            link,
+            f.priority,
+            f.category,
+            f.stopped,
+        )
+    };
+    let mut last = String::new();
+    for _ in 0..20 {
+        let mut a: Vec<_> = c.update(u).map_err(e)?.downloads.iter().map(key).collect();
+        let mut b: Vec<_> = c.download_queue().map_err(e)?.iter().map(key).collect();
+        a.sort();
+        b.sort();
+        if a == b {
+            return Ok(());
+        }
+        last = format!("update {a:?}, queue {b:?}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Err(format!("the update's downloads differ: {last}"))
+}
+
+/// The shared files the incremental update tells against `shared_files`,
+/// as `update_like_queue` compares the downloads.
+fn update_like_shared(c: &mut Client, u: &mut Updates) -> R<()> {
+    let key = |f: &SharedFile| {
+        let link = f.ed2k_link.clone();
+        (f.hash, f.ecid, f.name.clone(), f.size, link, f.priority)
+    };
+    let mut last = String::new();
+    for _ in 0..20 {
+        let mut a: Vec<_> = c.update(u).map_err(e)?.shared.iter().map(key).collect();
+        let mut b: Vec<_> = c.shared_files().map_err(e)?.iter().map(key).collect();
+        a.sort();
+        b.sort();
+        if a == b {
+            return Ok(());
+        }
+        last = format!("update {a:?}, list {b:?}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Err(format!("the update's shared files differ: {last}"))
+}
+
 fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -> R<()> {
-    // As the GUI connects: its own name, nothing more advertised.
+    // As the GUI connects: its own name, and the chat it keeps.
     let mut opts = ConnectOptions::new(host, port, srp::password_digest(password));
     opts.client_name = "remule-gui".into();
+    opts.capabilities = vec![EC_TAG_CAN_CHAT_SESSIONS, EC_TAG_CAN_CHAT_PEER_HASH];
     let mut c = Client::connect(&opts).map_err(e)?;
     println!("ok: logged in to {}", c.info().version);
 
@@ -94,6 +153,113 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     )?;
     println!("ok: the server list: {}", servers[0].name);
 
+    // The graphs: the daemon's history, then only what is newer.
+    until(&mut c, 15, "graph history", &|c| {
+        Ok(c.stats_graphs(0.0, 1, 1800).map_err(e)?.is_some())
+    })?;
+    let g = c
+        .stats_graphs(0.0, 1, 1800)
+        .map_err(e)?
+        .ok_or("no graph history")?;
+    check(
+        !g.points.is_empty() && g.points.last().unwrap().timestamp == g.last,
+        format!("{} points to {}", g.points.len(), g.last),
+    )?;
+    // The lower bound is inclusive in both daemons: the newest point may
+    // come again (the GUI keeps only points newer than its own).
+    let newer = c.stats_graphs(g.last, 1, 1800).map_err(e)?;
+    check(
+        newer.as_ref().is_none_or(|n| n.last >= g.last),
+        format!("{:?} after {}", newer.map(|n| n.last), g.last),
+    )?;
+    println!(
+        "ok: {} graph points, the newest at {}s",
+        g.points.len(),
+        g.last
+    );
+
+    // The known clients: offered at login, and answered.
+    check(
+        c.info().echoed(EC_TAG_CAN_CLIENT_HISTORY),
+        "no EC_TAG_CAN_CLIENT_HISTORY at login",
+    )?;
+    let known = c.client_history().map_err(e)?;
+    println!("ok: {} known clients", known.len());
+
+    // The Kad lookup diagnostics: offered at login, and answered.
+    check(
+        c.info().echoed(EC_TAG_CAN_KAD_LOOKUPS),
+        "no EC_TAG_CAN_KAD_LOOKUPS at login",
+    )?;
+    let lookups = c.kad_lookups().map_err(e)?;
+    println!("ok: {} Kad lookups reported", lookups.len());
+
+    // Chat: offered as asked; the sessions listed; a peer with no route
+    // cannot be written to, a session not had cannot be closed or read.
+    check(
+        c.info().echoed(EC_TAG_CAN_CHAT_SESSIONS) && c.info().echoed(EC_TAG_CAN_CHAT_PEER_HASH),
+        "no chat capabilities at login",
+    )?;
+    let chats = c.chat_sessions(0).map_err(e)?;
+    println!(
+        "ok: {} chat sessions, the last message {}",
+        chats.sessions.len(),
+        chats.last_msg_id
+    );
+    let nobody = remule_ec::chat::ChatTarget {
+        hash: Some([0x5A; 16]),
+        gui_id: 0,
+    };
+    let refused = |r: Result<(), remule_ec::Error>, want: &str| -> R<()> {
+        match r {
+            Err(remule_ec::Error::Failed(m)) if m == want => Ok(()),
+            other => Err(format!("{other:?}, not {want:?}")),
+        }
+    };
+    refused(
+        c.chat_send(nobody, "hello").map(drop),
+        "Chat unavailable: peer identity or route is not available",
+    )?;
+    refused(c.chat_close(nobody), "No such chat session")?;
+    refused(c.chat_messages(nobody, 0).map(drop), "No such chat session")?;
+    refused(
+        c.chat_send(remule_ec::chat::ChatTarget::default(), "hello")
+            .map(drop),
+        "Unknown chat target",
+    )?;
+    refused(
+        c.chat_answer_captcha(nobody, 5, "ABCD"),
+        "CAPTCHA challenge is no longer pending",
+    )?;
+    println!("ok: chat to an unknown peer refused as aMule refuses it");
+    // By address only (TEST-NET-3, never reached): a provisional session,
+    // no hash told, the message kept; then closed.
+    let route = remule_ec::chat::ChatTarget::new(None, [203, 0, 113, 42], 4662);
+    let id = c.chat_send(route, "gui_check hello").map_err(e)?;
+    check(
+        id == route.gui_id,
+        format!("sent to {id:#x}, not {:#x}", route.gui_id),
+    )?;
+    let s = c.chat_messages(route, 0).map_err(e)?;
+    check(
+        s.peer_hash.is_none()
+            && s.messages
+                .iter()
+                .any(|m| m.outgoing && m.text == "gui_check hello"),
+        format!("the provisional session: {s:?}"),
+    )?;
+    c.chat_close(route).map_err(e)?;
+    refused(c.chat_close(route), "No such chat session")?;
+    println!("ok: a conversation by address opened, kept and closed");
+
+    // The About window's update check: started, or refused with a reason
+    // (throttled, or a daemon built without it).
+    match c.version_check() {
+        Ok(()) => println!("ok: the version check started"),
+        Err(remule_ec::Error::Failed(m)) => println!("ok: the version check refused: {m}"),
+        Err(x) => return Err(format!("version check: {x}")),
+    }
+
     // Searches: a local search, its progress until done, its result.
     let note = c
         .search_start(
@@ -126,6 +292,10 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     // Nothing shown for a file not had yet, as in aMule's list.
     check(found.status_text().is_empty(), found.status_text())?;
     println!("ok: the search finished with {RESULT_NAME}");
+    // "More" on a server search: answered, and never to be widened again.
+    let more = c.search_more(None).map_err(e)?;
+    check(more == Some(false), format!("more results: {more:?}"))?;
+    println!("ok: asking for more says the search cannot widen");
 
     // Downloaded: in the transfers list, and the result says so.
     c.download_search_results(&[found.hash], 0).map_err(e)?;
@@ -142,6 +312,12 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
             .any(|r| r.hash == found.hash && r.status_text() == "Downloading"))
     })?;
     println!("ok: the result is downloading");
+    // A source swapped to it: refused for a client the daemon has not.
+    match c.swap_client_to(0xFFFF_FFF0, found.hash) {
+        Err(remule_ec::Error::Failed(m)) if m == "Client not found." => {}
+        r => return Err(format!("swapping an unknown client: {r:?}")),
+    }
+    println!("ok: swapping an unknown client is refused");
 
     // Transfers: a link added, paused, resumed, set to high and cancelled.
     let link = format!(
@@ -179,6 +355,11 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         Ok(file(c)?.is_some_and(|f| priority_text(f.priority) == "High"))
     })?;
     println!("ok: a link added, paused, resumed and set to high");
+    // One reader for the connection: after the first update the daemon
+    // sends only what changed.
+    let mut u = Updates::default();
+    update_like_queue(&mut c, &mut u)?;
+    println!("ok: the downloads read from the incremental update as listed");
 
     // Renamed, then its A4AF sources: the auto swap flipped on and off,
     // and swapped both ways.
@@ -196,6 +377,7 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         "a path taken as a new name",
     )?;
     println!("ok: the download renamed, a path refused");
+    update_like_queue(&mut c, &mut u)?;
     let auto = renamed(&mut c)?.map(|f| f.a4af_auto).unwrap_or_default();
     c.partfile_cmd(PartFileCmd::SwapA4afAuto, &target)
         .map_err(e)?;
@@ -265,6 +447,8 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         Ok(shared(c)?.is_some_and(|f| f.priority == 3))
     })?;
     println!("ok: a new file shared after a reload, its priority set");
+    update_like_shared(&mut c, &mut u)?;
+    println!("ok: the shared files read from the incremental update as listed");
 
     // Verified (answered at once), then renamed on disk.
     c.verify_local_data(sf.hash).map_err(e)?;
@@ -281,12 +465,10 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         "not renamed on disk",
     )?;
     println!("ok: the shared file verified and renamed on disk");
+    update_like_shared(&mut c, &mut u)?;
 
     // A server made static and given a priority, by its ECID; then as it
     // was.
-    // One reader for the connection: after the first update the daemon
-    // sends only what changed.
-    let mut u = remule_ec::updates::Updates::default();
     let srv = c.servers().map_err(e)?.remove(0);
     let mut id = None;
     for _ in 0..40 {
@@ -312,6 +494,25 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         .map_err(e)?;
     println!("ok: the server made static and high by its ECID, then as it was");
 
+    // A server link pasted, as the GUI adds it (`EC_OP_ADD_LINK`): the
+    // server listed, then removed. TEST-NET-3, never reached, and not
+    // among the ranges aMule's `IsGoodIP` refuses (192.0.2.0/24 is).
+    const LINKED: [u8; 4] = [203, 0, 113, 10];
+    c.add_links(&["ed2k://|server|203.0.113.10|4665|/".to_owned()])
+        .map_err(e)?;
+    let listed = |c: &mut Client| -> R<bool> {
+        Ok(c.servers()
+            .map_err(e)?
+            .iter()
+            .any(|s| s.ip == LINKED && s.port == 4665))
+    };
+    until(&mut c, 10, "the linked server listed", &|c| listed(c))?;
+    c.server_remove(LINKED, 4665).map_err(e)?;
+    until(&mut c, 10, "the linked server removed", &|c| {
+        Ok(!listed(c)?)
+    })?;
+    println!("ok: a server link added the server, then it was removed");
+
     // The servers' messages, read and cleared.
     c.server_info().map_err(e)?;
     c.clear_server_info().map_err(e)?;
@@ -323,6 +524,24 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     let log = c.log().map_err(e)?;
     check(!log.trim().is_empty(), "an empty log")?;
     println!("ok: the log ({} lines)", log.lines().count());
+
+    // The debug log: aMule's is its log; read, then cleared.
+    let debug = c.debug_log().map_err(e)?;
+    check(!debug.trim().is_empty(), "an empty debug log")?;
+    c.reset_debug_log().map_err(e)?;
+    let after = c.debug_log().map_err(e)?;
+    check(
+        after.len() < debug.len(),
+        format!(
+            "{} bytes after the reset, {} before",
+            after.len(),
+            debug.len()
+        ),
+    )?;
+    println!(
+        "ok: the debug log ({} lines) read and cleared",
+        debug.lines().count()
+    );
 
     if shutdown {
         let reply = c.request(&Packet::new(EC_OP_SHUTDOWN)).map_err(e)?;
@@ -411,6 +630,34 @@ fn prefs_round_trip(c: &mut Client) -> R<()> {
     let rc = c.remote_prefs().map_err(e)?;
     c.set_remote_prefs(&rc).map_err(e)?;
     same("remote controls", &rc, &c.remote_prefs().map_err(e)?)?;
+    // The passwords: set, then told only as set; guests let in, then out.
+    let mut pw = rc.clone();
+    pw.new_web_password = "interop-web".into();
+    pw.web_guest = true;
+    pw.new_web_guest_password = "interop-guest".into();
+    pw.new_api_password = "interop-api".into();
+    pw.api_guest = true;
+    pw.new_api_guest_password = "interop-api-guest".into();
+    c.set_remote_prefs(&pw).map_err(e)?;
+    let told = c.remote_prefs().map_err(e)?;
+    check(
+        told.web_password_set
+            && told.web_guest
+            && told.web_guest_password_set
+            && told.api_password_set
+            && told.api_guest,
+        format!("passwords told as {told:?}"),
+    )?;
+    let mut off = told.clone();
+    off.web_guest = false;
+    off.api_guest = false;
+    c.set_remote_prefs(&off).map_err(e)?;
+    let told = c.remote_prefs().map_err(e)?;
+    check(
+        !told.web_guest && !told.api_guest && told.web_password_set && told.api_password_set,
+        format!("guests off told as {told:?}"),
+    )?;
+    println!("ok: the web server's and amuleapi's passwords set, guests let in and out");
 
     let dirs = c.dir_prefs().map_err(e)?;
     c.set_dir_prefs(&dirs).map_err(e)?;

@@ -699,6 +699,15 @@ fn server_cols() -> Vec<Col<Server>> {
                 );
             },
         },
+        // `COLUMN_SERVER_DESC`: what the server says of itself.
+        Col {
+            title: "Description",
+            width: Column::initial(180.0).clip(true),
+            cmp: |a, b| table::by_name(&a.description, &b.description),
+            show: |ui, s| {
+                ui.label(&s.description);
+            },
+        },
     ]
 }
 

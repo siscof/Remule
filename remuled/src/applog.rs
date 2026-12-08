@@ -337,6 +337,17 @@ pub fn shown(meta: &tracing::Metadata<'_>) -> bool {
             .contains(&category_of(meta.target()))
 }
 
+/// `AddDebugLogLine` in `category`: whether it reaches the log External
+/// Connections read (verbose, the category on, not to the log file only).
+pub fn debug_logged(category: &str) -> bool {
+    VERBOSE.load(std::sync::atomic::Ordering::Relaxed)
+        && !VERBOSE_LOGFILE.load(std::sync::atomic::Ordering::Relaxed)
+        && ENABLED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&category)
+}
+
 impl<S: Subscriber> Layer<S> for EcLogLayer {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
         let level = *event.metadata().level();

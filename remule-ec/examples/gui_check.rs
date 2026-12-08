@@ -419,6 +419,24 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     check(!log.trim().is_empty(), "an empty log")?;
     println!("ok: the log ({} lines)", log.lines().count());
 
+    // The debug log: aMule's is its log; read, then cleared.
+    let debug = c.debug_log().map_err(e)?;
+    check(!debug.trim().is_empty(), "an empty debug log")?;
+    c.reset_debug_log().map_err(e)?;
+    let after = c.debug_log().map_err(e)?;
+    check(
+        after.len() < debug.len(),
+        format!(
+            "{} bytes after the reset, {} before",
+            after.len(),
+            debug.len()
+        ),
+    )?;
+    println!(
+        "ok: the debug log ({} lines) read and cleared",
+        debug.lines().count()
+    );
+
     if shutdown {
         let reply = c.request(&Packet::new(EC_OP_SHUTDOWN)).map_err(e)?;
         check(

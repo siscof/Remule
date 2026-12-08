@@ -1847,8 +1847,28 @@ pub async fn answer(
                 .with(Tag::string(EC_TAG_STRING, &crate::applog::global().text())),
             false,
         ),
-        EC_OP_RESET_LOG => {
+        // `GetDebugLog` is `GetLog`: the debug lines are in the one log.
+        EC_OP_GET_DEBUGLOG => (
+            Packet::new(EC_OP_DEBUGLOG)
+                .with(Tag::string(EC_TAG_STRING, &crate::applog::global().text())),
+            false,
+        ),
+        EC_OP_RESET_LOG | EC_OP_RESET_DEBUGLOG => {
             crate::applog::global().reset();
+            (Packet::new(EC_OP_NOOP), false)
+        }
+        // `AddDebugLogLine(logGeneral, ...)`: kept as aMule keeps a debug
+        // line, only when verbose with General on.
+        EC_OP_ADDDEBUGLOGLINE => {
+            if crate::applog::debug_logged("General") {
+                let level = if req.tag(EC_TAG_LOG_TO_STATUS).is_some() {
+                    tracing::Level::WARN
+                } else {
+                    tracing::Level::DEBUG
+                };
+                let line = req.tag(EC_TAG_STRING).map(Tag::as_str).unwrap_or_default();
+                crate::applog::global().push(level, &line);
+            }
             (Packet::new(EC_OP_NOOP), false)
         }
         EC_OP_GET_LAST_LOG_ENTRY => {

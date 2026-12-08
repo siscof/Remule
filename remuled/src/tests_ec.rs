@@ -1233,6 +1233,18 @@ async fn the_log_is_read_as_amules_is() {
     assert_eq!(r.opcode, EC_OP_NOOP);
     assert!(log.text().contains("!") && log.text().contains("WARN  from a client"));
 
+    // The debug log is the one log, as `GetDebugLog` reads it.
+    let (r, ..) = ask(Packet::new(EC_OP_GET_DEBUGLOG), &s, false).await;
+    assert_eq!(r.opcode, EC_OP_DEBUGLOG);
+    assert!(r.message().unwrap().contains("an EC log test line\n"));
+    let (r, ..) = ask(
+        Packet::new(EC_OP_ADDDEBUGLOGLINE).with(Tag::string(EC_TAG_STRING, "a debug line")),
+        &s,
+        false,
+    )
+    .await;
+    assert_eq!(r.opcode, EC_OP_NOOP);
+
     log.server_message("hello from the server");
     let (r, ..) = ask(Packet::new(EC_OP_GET_SERVERINFO), &s, false).await;
     assert_eq!(r.opcode, EC_OP_SERVERINFO);
@@ -1248,6 +1260,10 @@ async fn the_log_is_read_as_amules_is() {
     let (r, _) = ec::answer(&stats(), &s, false, &tx, &mut cv).await;
     let lines = r.tag(EC_TAG_STATS_LOGGER_MESSAGE).unwrap();
     assert!(lines.children[0].as_str().ends_with("Log has been reset\n"));
+    let (r, ..) = ask(Packet::new(EC_OP_RESET_DEBUGLOG), &s, false).await;
+    assert_eq!(r.opcode, EC_OP_NOOP);
+    let (r, ..) = ask(Packet::new(EC_OP_GET_DEBUGLOG), &s, false).await;
+    assert!(!r.message().unwrap().contains("an EC log test line"));
 }
 
 /// `EC_OP_GET_ULOAD_QUEUE` (amulecmd's `show ul`): each peer with an

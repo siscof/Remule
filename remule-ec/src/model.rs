@@ -1867,6 +1867,24 @@ impl Client {
         Ok(reply.message().unwrap_or_default())
     }
 
+    /// The debug log (`EC_OP_GET_DEBUGLOG`): in aMule, the same log, with
+    /// the debug lines verbose logging lets in.
+    pub fn debug_log(&mut self) -> Result<String, Error> {
+        let reply = check(self.request(&Packet::new(EC_OP_GET_DEBUGLOG))?)?;
+        if reply.opcode != EC_OP_DEBUGLOG {
+            return Err(Error::Failed(format!(
+                "Unexpected reply to the debug log request: {:#x}",
+                reply.opcode
+            )));
+        }
+        Ok(reply.message().unwrap_or_default())
+    }
+
+    /// The debug log cleared (`EC_OP_RESET_DEBUGLOG`).
+    pub fn reset_debug_log(&mut self) -> Result<(), Error> {
+        check(self.request(&Packet::new(EC_OP_RESET_DEBUGLOG))?).map(drop)
+    }
+
     pub fn add_links(&mut self, links: &[String]) -> Result<(), Error> {
         let mut p = Packet::new(EC_OP_ADD_LINK);
         for l in links {

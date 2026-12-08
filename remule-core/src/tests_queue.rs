@@ -1293,6 +1293,28 @@ fn a_deleted_category_moves_its_downloads_to_the_default_one() {
     assert_eq!((cat(1), cat(2), cat(3), cat(4)), (0, 1, 0, 2));
 }
 
+/// `LoadPartFile`: a download in a category that does not exist (one
+/// imported, say) is put back in none once the categories are known.
+#[test]
+fn a_download_in_no_such_category_is_put_in_none() {
+    let dir = TempDir::new("queue-no-category");
+    let mut q = DownloadQueue::new(config(&dir));
+    for (h, cat) in [(1u8, 1u32), (2, 5)] {
+        let mut f = PartFile::create(&dir.temp(), "x", Md4Hash([h; 16]), 100).unwrap();
+        f.set_category(cat);
+        q.add_file(f);
+    }
+    q.set_category_dirs(vec![std::path::PathBuf::new(), std::path::PathBuf::new()]);
+    let cat = |h: u8| {
+        q.files()
+            .find(|f| f.hash() == Md4Hash([h; 16]))
+            .unwrap()
+            .info()
+            .category
+    };
+    assert_eq!((cat(1), cat(2)), (1, 0));
+}
+
 /// `CPartFile::Process` for a queued source, `UDPReaskForDownload` and the
 /// answers to it: the reask goes out over UDP (obfuscated, laid out for the
 /// source's UDP version) 20 s before the TCP one is due, once; an answer

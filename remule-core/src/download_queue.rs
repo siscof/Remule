@@ -1002,6 +1002,19 @@ impl DownloadQueue {
     /// Each category's folder, by index (`GetCatPath`, read at each
     /// completion).
     pub fn set_category_dirs(&mut self, dirs: Vec<PathBuf>) {
+        // `LoadPartFile`: a download in a category there is no such category
+        // for (`m_category > GetCatCount() - 1`) is put back in none.
+        let count = dirs.len() as u32;
+        if count > 0 {
+            for e in self.files.values_mut() {
+                if e.file.info().category >= count {
+                    e.file.set_category(0);
+                    if !e.done {
+                        let _ = e.file.save();
+                    }
+                }
+            }
+        }
         self.config.category_dirs = dirs;
     }
 

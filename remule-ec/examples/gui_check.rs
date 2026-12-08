@@ -918,6 +918,20 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     c.ipfilter_reload().map_err(e)?;
     println!("ok: the IP filter reloaded");
 
+    // The log cleared, as the Networks page's Clear does: shorter after.
+    let full = c.log().map_err(e)?;
+    c.reset_log().map_err(e)?;
+    let cleared = c.log().map_err(e)?;
+    check(
+        cleared.len() < full.len(),
+        format!(
+            "{} bytes after clearing, {} before",
+            cleared.len(),
+            full.len()
+        ),
+    )?;
+    println!("ok: the log cleared");
+
     if shutdown {
         // As the GUI's ⏻ asks it.
         c.shutdown().map_err(e)?;

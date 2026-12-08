@@ -105,10 +105,16 @@ pub struct Settings {
 }
 
 /// What the Desktop menu offers to open with remule-gui.
-const DESKTOP_TARGETS: [(crate::desktop::Target, &str); 1] = [(
-    crate::desktop::Target::Ed2k,
-    "Open ed2k:// links with remule-gui",
-)];
+const DESKTOP_TARGETS: [(crate::desktop::Target, &str); 2] = [
+    (
+        crate::desktop::Target::Ed2k,
+        "Open ed2k:// links with remule-gui",
+    ),
+    (
+        crate::desktop::Target::Magnet,
+        "Open magnet: links with remule-gui",
+    ),
+];
 
 /// The graphs' line colours to start with.
 pub const GRAPH_COLOURS: [[u8; 3]; 3] = [[70, 140, 220], [220, 120, 50], [90, 170, 90]];

@@ -543,6 +543,9 @@ pub struct App {
     /// An export of shared files to a collection being saved: where, the
     /// links, and whether a file there may be replaced.
     pub export: Option<(String, Vec<String>, bool)>,
+    /// The log being saved: where, its text, and whether to replace a file
+    /// there.
+    pub log_save: Option<(String, String, bool)>,
     /// The daemon's user nick, read at login.
     pub nick: String,
     /// What our links name us by, read at login.
@@ -803,6 +806,7 @@ impl App {
             nick: String::new(),
             identity: Default::default(),
             export: None,
+            log_save: None,
             notices: VecDeque::new(),
             downloads: Vec::new(),
             downloads_table: TableState::sorted_by(0, false),
@@ -1940,6 +1944,7 @@ impl eframe::App for App {
         self.cancel_dialog(ctx);
         self.shutdown_dialog(ctx);
         self.quit_dialog(ctx);
+        self.log_save_dialog(ctx);
         self.kad_lookups_window(ctx);
         self.kad_distribution_window(ctx);
         self.kad_buddy_window(ctx);

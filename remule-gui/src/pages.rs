@@ -3510,6 +3510,23 @@ impl App {
                 copy(ui, lines.join("\n"));
                 self.notify(true, format!("{} line(s) copied", lines.len()));
             }
+            // The lines shown, to a text file (in the home folder to start).
+            if ui
+                .add_enabled(!lines.is_empty(), egui::Button::new("Save…"))
+                .on_hover_text("Save the lines shown to a text file")
+                .clicked()
+            {
+                let dir = std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_default();
+                let name = log_file_name(crate::details::now());
+                self.log_save = Some((
+                    dir.join(name).display().to_string(),
+                    lines.join("\n") + "\n",
+                    false,
+                ));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Clear").clicked() {
                     if self.show_server_info {
@@ -3615,6 +3632,60 @@ impl App {
     }
 
     // ------------------------------------------------------- Searches ---
+
+    /// Where the log's lines go: a file there replaced only when told to.
+    pub fn log_save_dialog(&mut self, ctx: &egui::Context) {
+        let Some((path, text, overwrite)) = &mut self.log_save else {
+            return;
+        };
+        let mut done = None;
+        let mut close = false;
+        egui::Window::new("Save the log")
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(format!("{} line(s).", text.lines().count()));
+                ui.horizontal(|ui| {
+                    ui.label("Save as");
+                    ui.add(egui::TextEdit::singleline(path).desired_width(360.0));
+                });
+                let target = std::path::PathBuf::from(path.trim());
+                let exists = target.exists();
+                if exists {
+                    ui.checkbox(overwrite, format!("Replace '{}'", target.display()));
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !path.trim().is_empty() && (!exists || *overwrite),
+                            egui::Button::new("Save"),
+                        )
+                        .clicked()
+                    {
+                        done = Some(
+                            std::fs::write(&target, text.as_bytes())
+                                .map(|()| format!("The log was saved to {}", target.display()))
+                                .map_err(|e| format!("Could not save {}: {e}", target.display())),
+                        );
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if let Some(r) = done {
+            match r {
+                Ok(t) => {
+                    self.notify(true, t);
+                    close = true;
+                }
+                Err(e) => self.notify(false, e),
+            }
+        }
+        if close {
+            self.log_save = None;
+        }
+    }
 
     /// `OnExportCollection`'s dialog: where the selected shared files'
     /// links go, as a text collection; a file there replaced only when
@@ -4859,6 +4930,17 @@ pub fn preview_label(f: &PartFile) -> String {
     format!("Preview [{part}]")
 }
 
+/// The name a saved log is offered under: timestamped (UTC), so saves
+/// sit side by side.
+pub fn log_file_name(now: u64) -> String {
+    let stamp: String = crate::fmt::date(now)
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect();
+    let (day, time) = stamp.split_at(stamp.len().min(8));
+    format!("remule-log-{day}-{time}{:02}.txt", now % 60)
+}
+
 /// The completed downloads among `files`, as the shared files they
 /// became (by hash): what deleting them from disk addresses.
 pub fn completed_shared(files: &[&PartFile], shared: &[SharedFile]) -> Vec<SharedFile> {
@@ -5527,6 +5609,15 @@ mod state_tests {
             .collect();
         let out = super::completed_shared(&[&done, &going, &gone], &shared);
         assert_eq!(out.iter().map(|s| s.ecid).collect::<Vec<_>>(), [1]);
+    }
+
+    /// A saved log is named by when it was saved.
+    #[test]
+    fn a_saved_log_is_named_by_its_time() {
+        assert_eq!(
+            super::log_file_name(86_400 + 3_661),
+            "remule-log-19700102-010101.txt"
+        );
     }
 
     /// A user hash is 32 hex digits, or left out.

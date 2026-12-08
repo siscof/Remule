@@ -787,6 +787,10 @@ pub struct App {
     pub server_info: String,
     pub show_server_info: bool,
     pub clients_table: TableState,
+    /// Under the shared files: the selected file's peers rather than its
+    /// comments (`SharedFilePeersListCtrl`).
+    pub shared_peers: bool,
+    pub shared_peers_table: TableState,
     pub clients_tab: ClientsTab,
     pub known_clients: Vec<remule_ec::model::KnownClient>,
     pub known_table: TableState,
@@ -995,6 +999,8 @@ impl App {
             server_info: String::new(),
             show_server_info: false,
             clients_table: TableState::default(),
+            shared_peers: false,
+            shared_peers_table: TableState::default(),
             known_clients: Vec::new(),
             known_table: TableState::default(),
             clients_tab: ClientsTab::Uploads,

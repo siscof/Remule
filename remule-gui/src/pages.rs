@@ -397,6 +397,18 @@ fn download_cols() -> Vec<Col<PartFile>> {
     ]
 }
 
+/// `ColumnUserQueueRankLocal`: where a peer stands for our upload: its
+/// place in the queue, waiting for a slot, uploading, or none.
+pub fn upload_status_text(c: &remule_ec::updates::Peer) -> String {
+    use remule_ec::updates::upload_state;
+    match c.upload_state {
+        upload_state::ON_QUEUE if c.waiting_position == 0 => "Waiting for upload slot".into(),
+        upload_state::ON_QUEUE => format!("On Queue: {}", c.waiting_position),
+        upload_state::UPLOADING => "Uploading".into(),
+        _ => "None".into(),
+    }
+}
+
 /// `COLUMN_DL_TIMEREMAINING`: the time left, or Unknown while nothing
 /// comes, then what is left to get ("1h 5m (230.0 MB)").
 pub fn time_left_text(f: &PartFile) -> String {
@@ -3224,7 +3236,92 @@ impl App {
             });
         }
         ui.separator();
-        self.shared_comments(ui);
+        // `CSharedFilesWnd`'s two views of the file chosen.
+        let peers = selected(&self.shared, &self.shared_table.selected, sf_id)
+            .first()
+            .map_or(0, |f| {
+                self.clients
+                    .iter()
+                    .filter(|c| c.upload_file_id == f.ecid)
+                    .count()
+            });
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.shared_peers, false, "Comments");
+            ui.selectable_value(&mut self.shared_peers, true, format!("Peers ({peers})"));
+        });
+        if self.shared_peers {
+            self.shared_file_peers(ui);
+        } else {
+            self.shared_comments(ui);
+        }
+    }
+
+    /// `SharedFilePeersListCtrl`: the peers asking for the selected shared
+    /// file, uploading it or waiting for it.
+    fn shared_file_peers(&mut self, ui: &mut Ui) {
+        use remule_ec::updates::Peer;
+        let Some(f) = selected(&self.shared, &self.shared_table.selected, sf_id)
+            .first()
+            .map(|f| (*f).clone())
+        else {
+            ui.label("Select a file to see who asks for it.");
+            return;
+        };
+        let shown: Vec<(Peer, crate::bars::Bar)> = self
+            .clients
+            .iter()
+            .filter(|c| c.upload_file_id == f.ecid)
+            .map(|c| (c.clone(), crate::bars::peer_spans(c, f.size)))
+            .collect();
+        let cols: Vec<Col<(Peer, crate::bars::Bar)>> = vec![
+            Col {
+                title: "User name",
+                width: Column::initial(150.0).clip(true),
+                cmp: |(a, _), (b, _)| by_name(&a.name, &b.name),
+                show: |ui, (c, _)| {
+                    ui.label(&c.name).on_hover_text(c.address());
+                },
+            },
+            Col {
+                title: "Upload status",
+                width: Column::initial(140.0),
+                cmp: |(a, _), (b, _)| {
+                    (a.upload_state, a.waiting_position).cmp(&(b.upload_state, b.waiting_position))
+                },
+                show: |ui, (c, _)| {
+                    ui.label(upload_status_text(c));
+                },
+            },
+            Col {
+                title: "Upload speed",
+                width: Column::initial(85.0),
+                cmp: |(a, _), (b, _)| a.up_speed.cmp(&b.up_speed),
+                show: |ui, (c, _)| {
+                    if c.up_speed >= 1024 {
+                        right(ui, fmt::speed(c.up_speed));
+                    }
+                },
+            },
+            Col {
+                title: "Uploaded",
+                width: Column::initial(80.0),
+                cmp: |(a, _), (b, _)| a.session_up.cmp(&b.session_up),
+                show: |ui, (c, _)| {
+                    if c.session_up > 0 {
+                        right(ui, fmt::bytes(c.session_up));
+                    }
+                },
+            },
+        ];
+        table::show(
+            ui,
+            "shared_peers",
+            &mut self.shared_peers_table,
+            &shown,
+            |(c, _)| u64::from(c.ecid),
+            &cols,
+            |_ui, _p, _sel| {},
+        );
     }
 
     /// The selected shared file's comments: ours, and others' Kad notes,
@@ -6146,6 +6243,30 @@ mod state_tests {
             "Films (1/2)"
         );
         assert_eq!(super::category_tab_text("Films", &[&a, &b], false), "Films");
+    }
+
+    /// A peer's place for our upload, as aMule words it.
+    #[test]
+    fn a_peers_upload_status() {
+        use remule_ec::updates::{upload_state, Peer};
+        let p = |state, pos| Peer {
+            upload_state: state,
+            waiting_position: pos,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::upload_status_text(&p(upload_state::ON_QUEUE, 3)),
+            "On Queue: 3"
+        );
+        assert_eq!(
+            super::upload_status_text(&p(upload_state::ON_QUEUE, 0)),
+            "Waiting for upload slot"
+        );
+        assert_eq!(
+            super::upload_status_text(&p(upload_state::UPLOADING, 0)),
+            "Uploading"
+        );
+        assert_eq!(super::upload_status_text(&p(upload_state::NONE, 0)), "None");
     }
 
     /// The time left with what is left, Unknown while nothing comes.

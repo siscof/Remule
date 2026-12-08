@@ -75,6 +75,9 @@ pub struct Settings {
     pub show_percent: bool,
     /// The progress bars on the downloads and clients (`ShowProgBar`).
     pub show_bars: bool,
+    /// The category tabs count their downloads, receiving and all
+    /// (aMule's `ShowCatTabInfos`).
+    pub category_infos: bool,
 }
 
 /// How many searches are remembered.
@@ -150,6 +153,7 @@ impl Default for Settings {
             show_overhead: false,
             show_percent: true,
             show_bars: true,
+            category_infos: true,
             sorting: Default::default(),
             hidden_columns: Default::default(),
             search_history: Vec::new(),
@@ -1221,6 +1225,8 @@ impl App {
                 ui.add_enabled_ui(self.settings.show_bars, |ui| {
                     ui.checkbox(&mut self.settings.show_percent, "Percentage on the progress bars");
                 });
+                ui.checkbox(&mut self.settings.category_infos, "Counts on the category tabs")
+                    .on_hover_text("Downloads receiving / all, after each category's name");
                 ui.checkbox(&mut self.settings.show_overhead, "Overhead in the status bar")
                     .on_hover_text("The protocol's own traffic, KiB/s, after each rate");
                 ui.separator();

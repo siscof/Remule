@@ -135,6 +135,16 @@ impl DownloadGates {
 }
 
 /// A category as a choice: the default one is "All (none)".
+/// A category tab's text: with `ShowCatTabInfos`, how many of its
+/// downloads are receiving and how many it has ("Films (2/5)").
+pub fn category_tab_text(name: &str, files: &[&PartFile], infos: bool) -> String {
+    if !infos {
+        return name.to_owned();
+    }
+    let receiving = files.iter().filter(|f| f.sources_xfer > 0).count();
+    format!("{name} ({receiving}/{})", files.len())
+}
+
 fn category_label(c: &model::Category) -> String {
     if c.index == 0 {
         "All (none)".to_owned()
@@ -1307,12 +1317,17 @@ impl App {
                     let [_, r, g, b] = c.color.to_be_bytes();
                     (c.title.clone(), Some(Color32::from_rgb(r, g, b)))
                 };
-                let n = self
+                let files: Vec<&PartFile> = self
                     .downloads
                     .iter()
                     .filter(|f| in_category(f, c.index))
-                    .count();
-                let mut text = RichText::new(format!("{name} ({n})"));
+                    .collect();
+                let n = files.len();
+                let mut text = RichText::new(category_tab_text(
+                    &name,
+                    &files,
+                    self.settings.category_infos,
+                ));
                 if let Some(col) = color.filter(|_| c.color != 0) {
                     text = text.color(col);
                 }
@@ -5410,6 +5425,21 @@ mod state_tests {
             .collect();
         let out = super::completed_shared(&[&done, &going, &gone], &shared);
         assert_eq!(out.iter().map(|s| s.ecid).collect::<Vec<_>>(), [1]);
+    }
+
+    /// A tab counts its receiving downloads and all of them, when asked.
+    #[test]
+    fn category_tabs_count_as_amule_counts() {
+        let a = PartFile {
+            sources_xfer: 2,
+            ..Default::default()
+        };
+        let b = PartFile::default();
+        assert_eq!(
+            super::category_tab_text("Films", &[&a, &b], true),
+            "Films (1/2)"
+        );
+        assert_eq!(super::category_tab_text("Films", &[&a, &b], false), "Films");
     }
 
     /// The part number as aMule shows it, none once complete.

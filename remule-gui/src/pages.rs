@@ -3892,10 +3892,12 @@ impl App {
                         max_size,
                         availability,
                     };
-                    crate::app::remember_search(
-                        &mut self.settings.search_history,
-                        &self.search.text,
-                    );
+                    if self.settings.keep_search_history {
+                        crate::app::remember_search(
+                            &mut self.settings.search_history,
+                            &self.search.text,
+                        );
+                    }
                     self.search_results.clear();
                     self.queued_here.clear();
                     self.search.running = true;

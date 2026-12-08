@@ -78,6 +78,9 @@ pub struct Settings {
     /// The category tabs count their downloads, receiving and all
     /// (aMule's `ShowCatTabInfos`).
     pub category_infos: bool,
+    /// The searches remembered at all (aMule's "Remember search
+    /// history"); turned off, the list is forgotten.
+    pub keep_search_history: bool,
 }
 
 /// How many searches are remembered.
@@ -154,6 +157,7 @@ impl Default for Settings {
             show_percent: true,
             show_bars: true,
             category_infos: true,
+            keep_search_history: true,
             sorting: Default::default(),
             hidden_columns: Default::default(),
             search_history: Vec::new(),
@@ -1225,6 +1229,13 @@ impl App {
                 ui.add_enabled_ui(self.settings.show_bars, |ui| {
                     ui.checkbox(&mut self.settings.show_percent, "Percentage on the progress bars");
                 });
+                if ui
+                    .checkbox(&mut self.settings.keep_search_history, "Remember searches")
+                    .changed()
+                    && !self.settings.keep_search_history
+                {
+                    self.settings.search_history.clear();
+                }
                 ui.checkbox(&mut self.settings.category_infos, "Counts on the category tabs")
                     .on_hover_text("Downloads receiving / all, after each category's name");
                 ui.checkbox(&mut self.settings.show_overhead, "Overhead in the status bar")

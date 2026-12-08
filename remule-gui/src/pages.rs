@@ -5107,6 +5107,23 @@ fn friend_id(f: &remule_ec::updates::Friend) -> u64 {
 }
 
 /// "a.b.c.d:port" as the four bytes and the port.
+/// A user hash typed: 32 hex digits, or none (all zero, as an unknown
+/// one is sent); None for anything else.
+pub(crate) fn parse_user_hash(s: &str) -> Option<model::Hash> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Some([0; 16]);
+    }
+    if s.len() != 32 || !s.is_ascii() {
+        return None;
+    }
+    let mut h = [0u8; 16];
+    for (i, b) in h.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(h)
+}
+
 pub(crate) fn parse_peer(s: &str) -> Option<([u8; 4], u16)> {
     let a: std::net::SocketAddrV4 = s.trim().parse().ok()?;
     Some((a.ip().octets(), a.port()))
@@ -5184,20 +5201,34 @@ impl App {
                     .hint_text("name (optional)")
                     .desired_width(130.0),
             );
+            // `CAddFriend`'s user hash: optional, 32 hex digits.
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_friend_hash)
+                    .hint_text("user hash (optional)")
+                    .desired_width(150.0),
+            );
             let peer = parse_peer(&self.new_friend_addr);
+            let hash = parse_user_hash(&self.new_friend_hash);
             if ui
-                .add_enabled(peer.is_some(), egui::Button::new("Add friend"))
+                .add_enabled(
+                    peer.is_some() && hash.is_some(),
+                    egui::Button::new("Add friend"),
+                )
+                .on_disabled_hover_text(
+                    "An address as ip:port, and a user hash of 32 hex digits or none",
+                )
                 .clicked()
             {
-                if let Some((ip, port)) = peer {
+                if let (Some((ip, port)), Some(hash)) = (peer, hash) {
                     let name = self.new_friend_name.trim().to_owned();
                     self.worker.job(move |c| {
-                        c.friend_add(ip, port, &name)
+                        c.friend_add_peer(hash, ip, port, &name)
                             .map(|()| "Friend added".to_owned())
                     });
                 }
                 self.new_friend_addr.clear();
                 self.new_friend_name.clear();
+                self.new_friend_hash.clear();
             }
         });
         ui.separator();
@@ -5487,6 +5518,15 @@ mod state_tests {
             .collect();
         let out = super::completed_shared(&[&done, &going, &gone], &shared);
         assert_eq!(out.iter().map(|s| s.ecid).collect::<Vec<_>>(), [1]);
+    }
+
+    /// A user hash is 32 hex digits, or left out.
+    #[test]
+    fn a_friends_hash_is_read() {
+        assert_eq!(super::parse_user_hash(""), Some([0; 16]));
+        assert_eq!(super::parse_user_hash(&"aB".repeat(16)), Some([0xab; 16]));
+        assert_eq!(super::parse_user_hash("abc"), None);
+        assert_eq!(super::parse_user_hash(&"zz".repeat(16)), None);
     }
 
     /// A tab counts its receiving downloads and all of them, when asked.

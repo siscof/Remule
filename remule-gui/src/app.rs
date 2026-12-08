@@ -683,6 +683,7 @@ pub struct App {
     /// "Add a friend" chosen: the address field takes the keys.
     pub add_friend_asked: bool,
     pub new_friend_name: String,
+    pub new_friend_hash: String,
 
     pub search_results: Vec<SearchResult>,
     pub search_progress: SearchProgress,
@@ -838,6 +839,7 @@ impl App {
             new_friend_addr: String::new(),
             add_friend_asked: false,
             new_friend_name: String::new(),
+            new_friend_hash: String::new(),
             search_results: Vec::new(),
             search_progress: SearchProgress::default(),
             search_table: TableState::sorted_by(2, true),

@@ -68,6 +68,9 @@ pub struct Settings {
     pub prompt_on_exit: bool,
     /// Start with the window minimized (aMule's `StartMinimized`).
     pub start_minimized: bool,
+    /// The protocol overhead after each rate in the status bar (aMule's
+    /// `ShowOverhead`).
+    pub show_overhead: bool,
 }
 
 /// How many searches are remembered.
@@ -140,6 +143,7 @@ impl Default for Settings {
             version_in_title: false,
             prompt_on_exit: false,
             start_minimized: false,
+            show_overhead: false,
             sorting: Default::default(),
             hidden_columns: Default::default(),
             search_history: Vec::new(),
@@ -1207,6 +1211,8 @@ impl App {
                 ui.checkbox(&mut self.settings.version_in_title, "Version in the title");
                 ui.checkbox(&mut self.settings.prompt_on_exit, "Ask before quitting");
                 ui.checkbox(&mut self.settings.start_minimized, "Start minimized");
+                ui.checkbox(&mut self.settings.show_overhead, "Overhead in the status bar")
+                    .on_hover_text("The protocol's own traffic, KiB/s, after each rate");
                 ui.separator();
                 ui.checkbox(&mut self.settings.tray, "Tray icon").on_hover_text(
                     if self.tray.running() || !self.settings.tray {
@@ -1471,12 +1477,15 @@ impl App {
                 };
                 dot(ui, c.ed2k_connected(), c.low_id(), &ed2k, c.ed2k_since);
                 ui.separator();
+                let overhead = self.settings.show_overhead;
                 ui.menu_button(
                     format!(
-                        "Up: {}{}  Down: {}{}",
+                        "Up: {}{}{}  Down: {}{}{}",
                         crate::fmt::speed(s.ul_speed),
+                        overhead_suffix(overhead, s.ul_overhead),
                         limit_suffix(s.ul_limit),
                         crate::fmt::speed(s.dl_speed),
+                        overhead_suffix(overhead, s.dl_overhead),
                         limit_suffix(s.dl_limit)
                     ),
                     |ui| {
@@ -1881,6 +1890,16 @@ fn apply_hidden_columns<'a>(
     }
 }
 
+/// The overhead after a rate, as aMule's status bar shows it with
+/// `ShowOverhead`: its KiB/s in brackets; nothing when not asked for.
+fn overhead_suffix(shown: bool, bytes_per_sec: u64) -> String {
+    if shown {
+        format!(" ({:.1})", bytes_per_sec as f64 / 1024.0)
+    } else {
+        String::new()
+    }
+}
+
 /// Whether the window starts minimized: when asked to, unless the run was
 /// told what to show.
 fn starts_minimized(asked: bool, told_what_to_show: bool) -> bool {
@@ -1933,6 +1952,13 @@ fn title_rates(up: u64, down: u64) -> String {
 mod settings_tests {
     use super::{add_profile, can_save_profile, Settings};
     use crate::table::TableState;
+
+    /// The overhead in brackets, in KiB/s, only when asked for.
+    #[test]
+    fn the_overhead_follows_the_rates() {
+        assert_eq!(super::overhead_suffix(true, 1536), " (1.5)");
+        assert_eq!(super::overhead_suffix(false, 1536), "");
+    }
 
     /// Closing asks only when asked to, and once answered goes on.
     #[test]

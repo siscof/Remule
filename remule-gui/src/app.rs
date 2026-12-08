@@ -623,6 +623,8 @@ pub struct App {
     /// Anything else asked before it is done (servers or friends removed
     /// with the Delete key).
     pub confirm: Option<crate::pages::Confirm>,
+    /// "Clear search history" asked, not yet answered.
+    pub confirm_clear_history: bool,
 
     pub shared: Vec<SharedFile>,
     pub shared_table: TableState,
@@ -851,6 +853,7 @@ impl App {
             about: false,
             confirm_delete: None,
             confirm: None,
+            confirm_clear_history: false,
             shared: Vec::new(),
             // The media columns hidden until asked for, as aMule has them.
             shared_table: TableState::sorted_by(0, false).with_hidden(14..20),
@@ -2006,6 +2009,7 @@ impl eframe::App for App {
         self.about_window(ctx);
         self.delete_dialog(ctx);
         self.confirm_dialog(ctx);
+        self.clear_history_dialog(ctx);
         self.prefs_dialog(ctx);
         self.category_dialog(ctx);
         self.comment_dialog(ctx);

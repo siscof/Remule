@@ -2490,6 +2490,32 @@ impl App {
         }
     }
 
+    /// "Clear the saved search history? This cannot be undone."
+    pub fn clear_history_dialog(&mut self, ctx: &egui::Context) {
+        if !self.confirm_clear_history {
+            return;
+        }
+        let (mut go, mut close) = (false, false);
+        egui::Window::new("Clear Search History")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("Clear the saved search history? This cannot be undone.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    go = ui.button("Clear").clicked();
+                    close = ui.button("Keep it").clicked();
+                });
+            });
+        if go {
+            self.settings.search_history.clear();
+        }
+        if go || close {
+            self.confirm_clear_history = false;
+        }
+    }
+
     /// Asked before deleting shared files from disk: it cannot be undone.
     pub fn delete_dialog(&mut self, ctx: &egui::Context) {
         let Some(files) = &self.confirm_delete else {
@@ -3812,8 +3838,9 @@ impl App {
                 if let Some(h) = again {
                     self.search.text = h;
                 }
+                // Asked first, as `CSearchDlg` asks.
                 if clear {
-                    self.settings.search_history.clear();
+                    self.confirm_clear_history = true;
                 }
             }
             egui::ComboBox::from_id_salt("kind")

@@ -50,7 +50,12 @@ pub fn download(f: &PartFile, now: u64) -> Details {
                 f.sources, f.sources_xfer, f.sources_not_current, f.sources_a4af
             ),
         ),
-        ("Parts available", f.available_parts.to_string()),
+        // "Filepart-Count" and "Available": the parts some source has,
+        // of all the file's parts.
+        (
+            "Parts available",
+            format!("{} of {}", f.available_parts, part_count(f.size)),
+        ),
         ("Last seen complete", ago(f.last_seen_complete, now)),
         ("Last received", ago(f.last_received, now)),
         // FileDetailDialog's statistics.
@@ -68,6 +73,11 @@ pub fn download(f: &PartFile, now: u64) -> Details {
     }
     rows.push(("ed2k link", crate::links::plain(&f.ed2k_link).to_owned()));
     (format!("Download: {}", f.name), rows)
+}
+
+/// A file's part count (`GetPartCount`): 9500 kB parts, at least one.
+pub fn part_count(size: u64) -> u64 {
+    size.div_ceil(crate::bars::PARTSIZE).max(1)
 }
 
 /// What a shared file has sent in all, over its size.
@@ -436,6 +446,14 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Parts as aMule counts them: 9500 kB each, at least one.
+    #[test]
+    fn parts_are_counted_as_amule_counts_them() {
+        assert_eq!(super::part_count(0), 1);
+        assert_eq!(super::part_count(9_728_000), 1);
+        assert_eq!(super::part_count(9_728_001), 2);
+    }
 
     /// A result's comments, a row each, its other name told.
     #[test]

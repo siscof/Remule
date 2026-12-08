@@ -339,6 +339,13 @@ fn download_cols() -> Vec<Col<PartFile>> {
             cmp: |a, b| a.part_met_id.cmp(&b.part_met_id),
             show: |ui, f| right(ui, part_text(f)),
         },
+        // `COLUMN_DL_TRANSFERRED`: what came in, corrupt data included.
+        Col {
+            title: "Transferred",
+            width: Column::initial(90.0),
+            cmp: |a, b| a.transferred.cmp(&b.transferred),
+            show: |ui, f| right(ui, fmt::bytes(f.transferred)),
+        },
     ]
 }
 

@@ -495,9 +495,10 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     println!("ok: the server made static and high by its ECID, then as it was");
 
     // A server link pasted, as the GUI adds it (`EC_OP_ADD_LINK`): the
-    // server listed, then removed. TEST-NET, never reached.
-    const LINKED: [u8; 4] = [192, 0, 2, 10];
-    c.add_links(&["ed2k://|server|192.0.2.10|4665|/".to_owned()])
+    // server listed, then removed. TEST-NET-3, never reached, and not
+    // among the ranges aMule's `IsGoodIP` refuses (192.0.2.0/24 is).
+    const LINKED: [u8; 4] = [203, 0, 113, 10];
+    c.add_links(&["ed2k://|server|203.0.113.10|4665|/".to_owned()])
         .map_err(e)?;
     let listed = |c: &mut Client| -> R<bool> {
         Ok(c.servers()

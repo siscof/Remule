@@ -325,7 +325,9 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         | Report::KadFirewallAck { .. }
         | Report::UdpCheckEnded { .. }
         | Report::UdpCheckRequested { .. }
-        | Report::ChatMessage { .. } => return,
+        | Report::ChatMessage { .. }
+        | Report::ChatCaptcha { .. }
+        | Report::ChatCaptchaResult { .. } => return,
         Report::Queued {
             addr,
             rank: Some(n),
@@ -1794,6 +1796,12 @@ pub async fn run(
                     // `AddIncoming`: for the GUIs' chat.
                     Report::ChatMessage { user, name, addr, text } => {
                         lock_chats(&chats).add_incoming(Some(*user), name, Some(*addr), text, unix_now());
+                    }
+                    Report::ChatCaptcha { user, image } => {
+                        lock_chats(&chats).add_captcha_challenge(*user, image, unix_now());
+                    }
+                    Report::ChatCaptchaResult { user, status } => {
+                        lock_chats(&chats).add_captcha_result(*user, *status, unix_now());
                     }
                     _ => {}
                 }

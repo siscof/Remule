@@ -21,7 +21,10 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use remule_ec::codes::*;
-use remule_ec::model::{priority_text, PartFileCmd, SearchKind, SearchParams};
+use remule_ec::model::{
+    priority_text, PartFile, PartFileCmd, SearchKind, SearchParams, SharedFile,
+};
+use remule_ec::updates::Updates;
 use remule_ec::{srp, Client, ConnectOptions, Packet};
 
 /// What `fake_ed2k_server.py` finds for every search.
@@ -54,6 +57,61 @@ fn check(cond: bool, what: impl Into<String>) -> R<()> {
     } else {
         Err(what.into())
     }
+}
+
+/// The downloads the incremental update tells, read as the GUI reads them,
+/// against `download_queue`: the same files, names, sizes, links,
+/// priorities and categories. Asked again for a while, as a file can
+/// change between the two.
+fn update_like_queue(c: &mut Client, u: &mut Updates) -> R<()> {
+    let key = |f: &PartFile| {
+        let link = f.ed2k_link.clone();
+        (
+            f.hash,
+            f.ecid,
+            f.name.clone(),
+            f.size,
+            link,
+            f.priority,
+            f.category,
+            f.stopped,
+        )
+    };
+    let mut last = String::new();
+    for _ in 0..20 {
+        let mut a: Vec<_> = c.update(u).map_err(e)?.downloads.iter().map(key).collect();
+        let mut b: Vec<_> = c.download_queue().map_err(e)?.iter().map(key).collect();
+        a.sort();
+        b.sort();
+        if a == b {
+            return Ok(());
+        }
+        last = format!("update {a:?}, queue {b:?}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Err(format!("the update's downloads differ: {last}"))
+}
+
+/// The shared files the incremental update tells against `shared_files`,
+/// as `update_like_queue` compares the downloads.
+fn update_like_shared(c: &mut Client, u: &mut Updates) -> R<()> {
+    let key = |f: &SharedFile| {
+        let link = f.ed2k_link.clone();
+        (f.hash, f.ecid, f.name.clone(), f.size, link, f.priority)
+    };
+    let mut last = String::new();
+    for _ in 0..20 {
+        let mut a: Vec<_> = c.update(u).map_err(e)?.shared.iter().map(key).collect();
+        let mut b: Vec<_> = c.shared_files().map_err(e)?.iter().map(key).collect();
+        a.sort();
+        b.sort();
+        if a == b {
+            return Ok(());
+        }
+        last = format!("update {a:?}, list {b:?}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Err(format!("the update's shared files differ: {last}"))
 }
 
 fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -> R<()> {
@@ -168,6 +226,10 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         c.chat_send(remule_ec::chat::ChatTarget::default(), "hello")
             .map(drop),
         "Unknown chat target",
+    )?;
+    refused(
+        c.chat_answer_captcha(nobody, 5, "ABCD"),
+        "CAPTCHA challenge is no longer pending",
     )?;
     println!("ok: chat to an unknown peer refused as aMule refuses it");
     // By address only (TEST-NET-3, never reached): a provisional session,
@@ -293,6 +355,11 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         Ok(file(c)?.is_some_and(|f| priority_text(f.priority) == "High"))
     })?;
     println!("ok: a link added, paused, resumed and set to high");
+    // One reader for the connection: after the first update the daemon
+    // sends only what changed.
+    let mut u = Updates::default();
+    update_like_queue(&mut c, &mut u)?;
+    println!("ok: the downloads read from the incremental update as listed");
 
     // Renamed, then its A4AF sources: the auto swap flipped on and off,
     // and swapped both ways.
@@ -310,6 +377,7 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         "a path taken as a new name",
     )?;
     println!("ok: the download renamed, a path refused");
+    update_like_queue(&mut c, &mut u)?;
     let auto = renamed(&mut c)?.map(|f| f.a4af_auto).unwrap_or_default();
     c.partfile_cmd(PartFileCmd::SwapA4afAuto, &target)
         .map_err(e)?;
@@ -379,6 +447,8 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         Ok(shared(c)?.is_some_and(|f| f.priority == 3))
     })?;
     println!("ok: a new file shared after a reload, its priority set");
+    update_like_shared(&mut c, &mut u)?;
+    println!("ok: the shared files read from the incremental update as listed");
 
     // Verified (answered at once), then renamed on disk.
     c.verify_local_data(sf.hash).map_err(e)?;
@@ -395,12 +465,10 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         "not renamed on disk",
     )?;
     println!("ok: the shared file verified and renamed on disk");
+    update_like_shared(&mut c, &mut u)?;
 
     // A server made static and given a priority, by its ECID; then as it
     // was.
-    // One reader for the connection: after the first update the daemon
-    // sends only what changed.
-    let mut u = remule_ec::updates::Updates::default();
     let srv = c.servers().map_err(e)?.remove(0);
     let mut id = None;
     for _ in 0..40 {
@@ -425,6 +493,25 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     c.server_set_priority(ecid, srv.priority as u32)
         .map_err(e)?;
     println!("ok: the server made static and high by its ECID, then as it was");
+
+    // A server link pasted, as the GUI adds it (`EC_OP_ADD_LINK`): the
+    // server listed, then removed. TEST-NET-3, never reached, and not
+    // among the ranges aMule's `IsGoodIP` refuses (192.0.2.0/24 is).
+    const LINKED: [u8; 4] = [203, 0, 113, 10];
+    c.add_links(&["ed2k://|server|203.0.113.10|4665|/".to_owned()])
+        .map_err(e)?;
+    let listed = |c: &mut Client| -> R<bool> {
+        Ok(c.servers()
+            .map_err(e)?
+            .iter()
+            .any(|s| s.ip == LINKED && s.port == 4665))
+    };
+    until(&mut c, 10, "the linked server listed", &|c| listed(c))?;
+    c.server_remove(LINKED, 4665).map_err(e)?;
+    until(&mut c, 10, "the linked server removed", &|c| {
+        Ok(!listed(c)?)
+    })?;
+    println!("ok: a server link added the server, then it was removed");
 
     // The servers' messages, read and cleared.
     c.server_info().map_err(e)?;

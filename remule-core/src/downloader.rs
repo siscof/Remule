@@ -659,6 +659,25 @@ pub async fn run_with(
                         Vec::new()
                     }
                     NetEvent::Packet(c, p) if udp_checks.owns(c) => udp_checks.packet(c, p, now),
+                    // A peer we wrote to: its captcha, or how our answer went.
+                    NetEvent::Packet(c, p) if crate::chat::is_captcha(&p) => {
+                        let user = uploader
+                            .as_ref()
+                            .and_then(|u| u.peer_hello(c))
+                            .or_else(|| queue.peer_hello(c))
+                            .map(|h| h.user_hash);
+                        match user.and_then(|u| Some((u, chat.captcha(u, &p)?))) {
+                            Some((user, crate::chat::CaptchaIn::Challenge(image))) => {
+                                let _ = reports.send(Report::ChatCaptcha { user, image });
+                            }
+                            Some((user, crate::chat::CaptchaIn::Result(status))) => {
+                                let _ = reports.send(Report::ChatCaptchaResult { user, status });
+                            }
+                            // Unexpected (aMule logs and drops it).
+                            None => {}
+                        }
+                        Vec::new()
+                    }
                     // `OP_MESSAGE`: chat, on any connection with a peer.
                     NetEvent::Packet(c, p) if crate::chat::is_message(&p) => {
                         let hello = uploader
@@ -828,6 +847,9 @@ pub async fn run_with(
                         })],
                     },
                     Some(Command::Chat { user, addr, obfuscate, text, reply }) => {
+                        if user != Md4Hash([0; 16]) {
+                            chat.sending(user);
+                        }
                         if let Some((conn, unicode)) = queue.conn_of_user(user) {
                             let _ = reply.send(true);
                             vec![Action::Send {

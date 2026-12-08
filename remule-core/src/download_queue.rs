@@ -452,6 +452,18 @@ pub enum Report {
         addr: SocketAddrV4,
         text: String,
     },
+    /// A peer we wrote to sent a captcha to solve (`AddCaptchaChallenge`):
+    /// the BMP.
+    ChatCaptcha {
+        user: Md4Hash,
+        image: Vec<u8>,
+    },
+    /// And told how our answer went (`AddCaptchaResult`): 0 solved, 1
+    /// wrong, 2 wrong and no more tries.
+    ChatCaptchaResult {
+        user: Md4Hash,
+        status: u8,
+    },
     /// A shared file is due to be checked again (`MaybeScheduleVerification`,
     /// `SharedFileReverifyDays`): the application runs "Verify Local Data".
     VerifyDue(Md4Hash),

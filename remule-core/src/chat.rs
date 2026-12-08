@@ -147,6 +147,22 @@ struct PeerChat {
     challenge: String,
     /// `m_strCaptchaPendingMsg`: the message held until it is solved.
     pending: String,
+    /// Where we stand with a captcha it sends us.
+    ours: OurCaptcha,
+}
+
+/// `m_nChatCaptchaState` as the side that writes: a captcha is taken only
+/// after we wrote, a result only after we answered.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum OurCaptcha {
+    #[default]
+    None,
+    /// `CA_ACCEPTING`: we wrote; it may answer with a captcha.
+    Accepting,
+    /// `CA_CAPTCHARECV`
+    Received,
+    /// `CA_SOLUTIONSENT`
+    SolutionSent,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -189,6 +205,64 @@ pub struct Chat {
     peers: HashMap<Md4Hash, PeerChat>,
 }
 
+/// Whether `p` is an `OP_CHATCAPTCHAREQ` or `OP_CHATCAPTCHARES`.
+pub fn is_captcha(p: &Packet) -> bool {
+    p.protocol == Protocol::Emule as u8
+        && (p.opcode == Extended::ChatCaptchaReq as u8
+            || p.opcode == Extended::ChatCaptchaRes as u8)
+}
+
+/// `IsValidChatCaptcha`: a BMP of a captcha's size and shape, as aMule
+/// takes one (and draws it).
+pub fn is_valid_captcha(data: &[u8]) -> bool {
+    if data.len() <= 128 || data.len() >= 4096 || data[0] != b'B' || data[1] != b'M' {
+        return false;
+    }
+    let r16 = |p: usize| u32::from(u16::from_le_bytes([data[p], data[p + 1]]));
+    let r32 = |p: usize| u32::from_le_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]);
+    let size = data.len() as u32;
+    let (header, offset, width) = (r32(14), r32(10), r32(18));
+    let encoded = r32(22);
+    let height = if encoded & 0x8000_0000 != 0 {
+        encoded.wrapping_neg()
+    } else {
+        encoded
+    };
+    let bits = r16(28);
+    if header < 40
+        || header > size - 14
+        || offset < 14 + header
+        || offset > size
+        || r32(2) != size
+        || width <= 10
+        || width >= 150
+        || height <= 10
+        || height >= 50
+        || r16(26) != 1
+        || r32(30) != 0
+        || ![1, 4, 8, 16, 24, 32].contains(&bits)
+    {
+        return false;
+    }
+    if bits <= 8 {
+        let colors = if r32(46) != 0 { r32(46) } else { 1 << bits };
+        if colors > (1 << bits) || colors * 4 > offset - (14 + header) {
+            return false;
+        }
+    }
+    let stride = (width * bits).div_ceil(32) * 4;
+    u64::from(stride) * u64::from(height) <= u64::from(size - offset)
+}
+
+/// What came of a captcha packet from a peer we write to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptchaIn {
+    /// `ProcessCaptchaRequest`: a captcha to solve, the BMP.
+    Challenge(Vec<u8>),
+    /// `ProcessCaptchaReqRes`: 0 solved, 1 wrong, 2 wrong and no more tries.
+    Result(u8),
+}
+
 /// Whether `p` is an `OP_MESSAGE`.
 pub fn is_message(p: &Packet) -> bool {
     p.protocol == Protocol::Edonkey as u8 && p.opcode == Standard::Message as u8
@@ -229,6 +303,42 @@ impl Chat {
     /// The preferences from now on.
     pub fn set_prefs(&mut self, prefs: ChatPrefs) {
         self.prefs = prefs;
+    }
+
+    /// `SendChatMessage`'s captcha step: a message we write to the peer is
+    /// the answer to the captcha it sent, else what lets it send one.
+    pub fn sending(&mut self, user: Md4Hash) {
+        let p = self.peer(user);
+        p.ours = match p.ours {
+            OurCaptcha::Received | OurCaptcha::SolutionSent => OurCaptcha::SolutionSent,
+            _ => OurCaptcha::Accepting,
+        };
+    }
+
+    /// A captcha request or result from a peer: taken only when it is
+    /// the answer to what we wrote; `None` otherwise (aMule logs and drops
+    /// it), and for a captcha no captcha could be.
+    pub fn captcha(&mut self, user: Md4Hash, p: &Packet) -> Option<CaptchaIn> {
+        let peer = self.peers.get_mut(&user)?;
+        if p.opcode == Extended::ChatCaptchaReq as u8 {
+            if peer.ours != OurCaptcha::Accepting {
+                return None;
+            }
+            // The tags before the bitmap: none is defined, none is sent.
+            let (&count, image) = p.payload.split_first()?;
+            if count != 0 || !is_valid_captcha(image) {
+                return None;
+            }
+            peer.ours = OurCaptcha::Received;
+            Some(CaptchaIn::Challenge(image.to_vec()))
+        } else {
+            let status = *p.payload.first()?;
+            if peer.ours != OurCaptcha::SolutionSent || status > 2 {
+                return None;
+            }
+            peer.ours = OurCaptcha::None;
+            Some(CaptchaIn::Result(status))
+        }
     }
 
     fn peer(&mut self, hash: Md4Hash) -> &mut PeerChat {
@@ -599,5 +709,35 @@ mod tests {
         let o = c.message(alice, "see www.example.org".into());
         assert!(o.send.is_empty() && !o.ban, "{o:?}");
         assert_eq!(o.log.len(), 1);
+    }
+
+    /// The side that writes: a captcha taken only after we wrote, valid,
+    /// a result only after we answered it.
+    #[test]
+    fn a_captcha_sent_to_us_is_taken_as_amule_takes_it() {
+        let mut c = Chat::new(plain());
+        let user = Md4Hash([7; 16]);
+        let image = crate::captcha::Captcha::generate(4, &mut rand::thread_rng()).image;
+        assert!(is_valid_captcha(&image));
+        assert!(!is_valid_captcha(&image[..100]));
+        let req = |image: &[u8]| {
+            let mut b = vec![0];
+            b.extend_from_slice(image);
+            Packet::new(Protocol::Emule, Extended::ChatCaptchaReq, b)
+        };
+        let res = |s| Packet::new(Protocol::Emule, Extended::ChatCaptchaRes, vec![s]);
+        assert!(is_captcha(&req(&image)) && is_captcha(&res(0)));
+        assert_eq!(c.captcha(user, &req(&image)), None, "we never wrote");
+        c.sending(user);
+        assert_eq!(c.captcha(user, &res(0)), None, "no answer sent yet");
+        assert_eq!(
+            c.captcha(user, &req(&image)),
+            Some(CaptchaIn::Challenge(image.clone()))
+        );
+        assert_eq!(c.captcha(user, &req(&image)), None, "one at a time");
+        c.sending(user); // the answer
+        assert_eq!(c.captcha(user, &res(3)), None, "no such status");
+        assert_eq!(c.captcha(user, &res(1)), Some(CaptchaIn::Result(1)));
+        assert_eq!(c.captcha(user, &res(0)), None, "told once");
     }
 }

@@ -25,6 +25,11 @@ pub const MAX_SESSIONS: usize = 50;
 pub const DIR_IN: u8 = 0;
 pub const DIR_OUT: u8 = 1;
 
+/// `MessageKind`: `TEXT`, `CAPTCHA_CHALLENGE`, `CAPTCHA_RESULT`.
+pub const TEXT: u8 = 0;
+pub const CAPTCHA_CHALLENGE: u8 = 1;
+pub const CAPTCHA_RESULT: u8 = 2;
+
 /// `CChatSessionStore::Message`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
@@ -33,6 +38,12 @@ pub struct Message {
     /// Unix seconds.
     pub timestamp: u32,
     pub text: String,
+    /// [`TEXT`], [`CAPTCHA_CHALLENGE`] or [`CAPTCHA_RESULT`].
+    pub kind: u8,
+    /// A challenge's BMP, base64.
+    pub captcha_image: String,
+    /// A result: 0 solved, 1 wrong, 2 wrong and no more tries.
+    pub captcha_status: u8,
 }
 
 /// `CChatSessionStore::Session`.
@@ -45,6 +56,10 @@ pub struct Session {
     pub addr: Option<SocketAddrV4>,
     pub last_activity: u32,
     pub messages: VecDeque<Message>,
+    /// The captcha waiting for our answer, by its message id (0: none),
+    /// and its image, kept when its message is evicted.
+    pub captcha_id: u32,
+    pub captcha_image: String,
 }
 
 impl Session {
@@ -161,6 +176,8 @@ impl Store {
                 addr: None,
                 last_activity: now,
                 messages: VecDeque::new(),
+                captcha_id: 0,
+                captcha_image: String::new(),
             },
         };
         if hash.is_some() {
@@ -179,6 +196,9 @@ impl Store {
             direction,
             timestamp: now,
             text: text.to_owned(),
+            kind: TEXT,
+            captcha_image: String::new(),
+            captcha_status: 0,
         });
         while s.messages.len() > MAX_MESSAGES_PER_SESSION {
             s.messages.pop_front();
@@ -187,6 +207,52 @@ impl Store {
         // `EvictSessionsIfNeeded`: the least recently active go.
         self.sessions.truncate(MAX_SESSIONS);
         self.last_id
+    }
+
+    /// `AddCaptchaChallenge`: a captcha the peer sent us, in its session
+    /// (none: not taken), pending until answered.
+    pub fn add_captcha_challenge(&mut self, hash: Md4Hash, image: &[u8], now: u32) -> bool {
+        let Some(s) = self.find(hash) else {
+            return false;
+        };
+        let (name, addr) = (s.name.clone(), s.addr);
+        self.add(
+            Some(hash),
+            &name,
+            addr,
+            DIR_IN,
+            "*** Solve the CAPTCHA and send its text as a message.",
+            now,
+        );
+        let s = &mut self.sessions[0];
+        let id = s.last_msg_id();
+        let m = s.messages.back_mut().expect("just added");
+        m.kind = CAPTCHA_CHALLENGE;
+        m.captcha_image = remule_ec::chat::base64_encode(image);
+        s.captcha_id = id;
+        s.captcha_image = m.captcha_image.clone();
+        true
+    }
+
+    /// `AddCaptchaResult`: how our answer went; nothing pending after.
+    pub fn add_captcha_result(&mut self, hash: Md4Hash, status: u8, now: u32) -> bool {
+        let Some(s) = self.find(hash).filter(|_| status <= 2) else {
+            return false;
+        };
+        let (name, addr) = (s.name.clone(), s.addr);
+        let text = match status {
+            0 => "*** CAPTCHA passed; your message was delivered.",
+            1 => "*** CAPTCHA failed; send another message to try again.",
+            _ => "*** CAPTCHA failed; no attempts remain.",
+        };
+        self.add(Some(hash), &name, addr, DIR_IN, text, now);
+        let s = &mut self.sessions[0];
+        let m = s.messages.back_mut().expect("just added");
+        m.kind = CAPTCHA_RESULT;
+        m.captcha_status = status;
+        s.captcha_id = 0;
+        s.captcha_image.clear();
+        true
     }
 
     /// `CloseSession`: whether there was one.
@@ -215,7 +281,13 @@ pub struct Links {
 }
 
 /// `EncodeChatSession`: the session, and its messages newer than `cursor`.
-pub fn encode_session(s: &Session, cursor: u32, hash_cap: bool, links: Links) -> Tag {
+pub fn encode_session(
+    s: &Session,
+    cursor: u32,
+    hash_cap: bool,
+    links: Links,
+    known_captchas: &[u64],
+) -> Tag {
     let int = |name, v: u64| Tag::int(name, v);
     let mut t = Tag::int(EC_TAG_CHAT_SESSION, s.gui_id())
         .with(Tag::string(EC_TAG_CHAT_PEER_NAME, &s.name))
@@ -231,23 +303,58 @@ pub fn encode_session(s: &Session, cursor: u32, hash_cap: bool, links: Links) ->
     }
     let connected = links.client.is_some_and(|(_, c)| c);
     t = t.with(int(EC_TAG_CLIENT_CONNECTED, connected.into()));
-    t = t.with(int(EC_TAG_CHAT_CAPTCHA_ID, 0));
+    // The captcha waiting for an answer, its image too unless the client
+    // has it (it names it, or gets it in this reply's history): it must
+    // stay answerable after a reconnect or once its message is evicted.
+    t = t.with(int(EC_TAG_CHAT_CAPTCHA_ID, s.captcha_id.into()));
+    let in_history = s
+        .messages
+        .iter()
+        .any(|m| m.id == s.captcha_id && m.id > cursor);
+    if s.captcha_id != 0
+        && !known_captchas.contains(&u64::from(s.captcha_id))
+        && !in_history
+        && !s.captcha_image.is_empty()
+    {
+        t = t.with(Tag::string(EC_TAG_CHAT_CAPTCHA_IMAGE, &s.captcha_image));
+    }
     if let Some(f) = links.friend {
         t = t.with(int(EC_TAG_FRIEND, f.into()));
     }
     for m in s.messages.iter().filter(|m| m.id > cursor) {
-        t = t.with(
-            Tag::string(EC_TAG_CHAT_MESSAGE, &m.text)
-                .with(int(EC_TAG_CHAT_MSG_ID, m.id.into()))
-                .with(int(EC_TAG_CHAT_DIRECTION, m.direction.into()))
-                .with(int(EC_TAG_CHAT_TIMESTAMP, m.timestamp.into())),
-        );
+        let mut mt = Tag::string(EC_TAG_CHAT_MESSAGE, &m.text)
+            .with(int(EC_TAG_CHAT_MSG_ID, m.id.into()))
+            .with(int(EC_TAG_CHAT_DIRECTION, m.direction.into()))
+            .with(int(EC_TAG_CHAT_TIMESTAMP, m.timestamp.into()));
+        match m.kind {
+            CAPTCHA_CHALLENGE => {
+                mt = mt
+                    .with(int(EC_TAG_CHAT_MESSAGE_KIND, m.kind.into()))
+                    .with(Tag::string(EC_TAG_CHAT_CAPTCHA_IMAGE, &m.captcha_image));
+            }
+            CAPTCHA_RESULT => {
+                mt = mt
+                    .with(int(EC_TAG_CHAT_MESSAGE_KIND, m.kind.into()))
+                    .with(int(EC_TAG_CHAT_CAPTCHA_STATUS, m.captcha_status.into()));
+            }
+            _ => {}
+        }
+        t = t.with(mt);
     }
     t
 }
 
 fn failed(why: &str) -> Packet {
     Packet::new(EC_OP_FAILED).with(Tag::string(EC_TAG_STRING, why))
+}
+
+/// The captchas a request says the client has (`EC_TAG_CHAT_CAPTCHA_ID`s).
+fn known_captchas(req: &Packet) -> Vec<u64> {
+    req.tags
+        .iter()
+        .filter(|t| t.name == EC_TAG_CHAT_CAPTCHA_ID)
+        .map(Tag::as_int)
+        .collect()
 }
 
 /// `ChatCursorFrom`.
@@ -285,6 +392,7 @@ pub fn sessions_reply(
     links: &dyn Fn(Option<Md4Hash>) -> Links,
 ) -> Packet {
     let c = cursor(req);
+    let known = known_captchas(req);
     let mut p = Packet::new(EC_OP_CHAT_SESSIONS)
         .with(Tag::int(EC_TAG_CHAT_MSG_ID, store.last_msg_id().into()));
     for s in store.sessions() {
@@ -295,7 +403,7 @@ pub fn sessions_reply(
         {
             continue;
         }
-        p = p.with(encode_session(s, c, hash_cap, links(s.hash)));
+        p = p.with(encode_session(s, c, hash_cap, links(s.hash), &known));
     }
     p
 }
@@ -313,7 +421,13 @@ pub fn messages_reply(
     match session_target(store, req) {
         Some(s) => Packet::new(EC_OP_CHAT_MESSAGES)
             .with(Tag::int(EC_TAG_CHAT_MSG_ID, store.last_msg_id().into()))
-            .with(encode_session(s, cursor(req), hash_cap, links(s.hash))),
+            .with(encode_session(
+                s,
+                cursor(req),
+                hash_cap,
+                links(s.hash),
+                &known_captchas(req),
+            )),
         None => failed("No such chat session"),
     }
 }
@@ -342,6 +456,8 @@ pub struct Send {
     pub hash: Option<Md4Hash>,
     pub addr: Option<SocketAddrV4>,
     pub text: String,
+    /// The answer to the captcha pending in the peer's session.
+    pub answer: bool,
 }
 
 /// `EC_OP_CHAT_SEND`'s request read (`ResolveChatSendTarget`): a hash,
@@ -357,6 +473,18 @@ pub fn send_target(
     let text = req.tag(EC_TAG_CHAT).map(Tag::as_str).unwrap_or_default();
     if text.is_empty() {
         return Err(failed("Empty chat message"));
+    }
+    // The answer to a captcha: to an existing session, the one pending.
+    if let Some(id) = req.tag(EC_TAG_CHAT_CAPTCHA_ID).map(Tag::as_int) {
+        return match session_target(store, req) {
+            Some(s) if id != 0 && u64::from(s.captcha_id) == id => Ok(Send {
+                hash: s.hash,
+                addr: s.addr,
+                text: text.to_owned(),
+                answer: true,
+            }),
+            _ => Err(failed("CAPTCHA challenge is no longer pending")),
+        };
     }
     let gui = target_gui_id(req);
     let hint = from_gui_id(gui);
@@ -374,6 +502,7 @@ pub fn send_target(
         hash,
         addr,
         text: text.to_owned(),
+        answer: false,
     })
 }
 
@@ -384,6 +513,15 @@ pub fn sent(store: &mut Store, s: &Send, went: bool, hash_cap: bool, now: u32) -
         return failed("Chat unavailable: peer identity or route is not available");
     }
     store.add_outgoing(s.hash, s.addr, &s.text, now);
+    // Answered: no longer pending (the result comes as a message).
+    if s.answer {
+        if let Some(x) = store
+            .position(s.hash, s.addr)
+            .and_then(|i| store.sessions.get_mut(i))
+        {
+            x.captcha_id = 0;
+        }
+    }
     let id = store
         .position(s.hash, s.addr)
         .and_then(|i| store.sessions.get(i))
@@ -450,6 +588,7 @@ mod tests {
             hash: None,
             addr: Some(at(9)),
             text: "hello".into(),
+            answer: false,
         };
         let p = sent(&mut s, &to, true, true, 5);
         assert_eq!(
@@ -599,6 +738,100 @@ mod tests {
         assert_eq!(
             p.tag(EC_TAG_STRING).unwrap().as_str(),
             "No such chat session"
+        );
+    }
+
+    /// A captcha sent to us: in its session only, pending with its image
+    /// (told until the client names it), cleared by the result.
+    #[test]
+    fn captchas_are_kept_as_amules() {
+        let mut s = Store::default();
+        assert!(!s.add_captcha_challenge(A, b"BM..", 1), "no session");
+        s.add_outgoing(Some(A), Some(at(1)), "hi", 1);
+        assert!(s.add_captcha_challenge(A, b"BM..", 2));
+        let x = s.find(A).unwrap();
+        assert_eq!((x.captcha_id, x.messages.len()), (2, 2));
+        let m = &x.messages[1];
+        assert_eq!((m.kind, m.direction), (CAPTCHA_CHALLENGE, DIR_IN));
+        let req = |cursor: u64, known: Option<u64>| {
+            let mut p =
+                Packet::new(EC_OP_GET_CHAT_SESSIONS).with(Tag::int(EC_TAG_CHAT_MSG_ID, cursor));
+            if let Some(k) = known {
+                p = p.with(Tag::int(EC_TAG_CHAT_CAPTCHA_ID, k));
+            }
+            p
+        };
+        let session = |p: &Packet| p.tag(EC_TAG_CHAT_SESSION).unwrap().clone();
+        // In the history: told there, not again on the session.
+        let t = session(&sessions_reply(&s, &req(0, None), true, &none));
+        assert_eq!(t.child(EC_TAG_CHAT_CAPTCHA_ID).unwrap().as_int(), 2);
+        assert!(t.child(EC_TAG_CHAT_CAPTCHA_IMAGE).is_none());
+        let m = t
+            .children
+            .iter()
+            .find(|m| m.name == EC_TAG_CHAT_MESSAGE && m.child_int(EC_TAG_CHAT_MSG_ID) == 2)
+            .unwrap();
+        assert_eq!(m.child_int(EC_TAG_CHAT_MESSAGE_KIND), 1);
+        assert_eq!(
+            remule_ec::chat::base64_decode(&m.child(EC_TAG_CHAT_CAPTCHA_IMAGE).unwrap().as_str())
+                .unwrap(),
+            b"BM.."
+        );
+        // Past the cursor: on the session, unless the client has it.
+        let t = session(&sessions_reply(&s, &req(2, None), true, &none));
+        assert!(t.child(EC_TAG_CHAT_CAPTCHA_IMAGE).is_some());
+        let t = session(&sessions_reply(&s, &req(2, Some(2)), true, &none));
+        assert!(t.child(EC_TAG_CHAT_CAPTCHA_IMAGE).is_none());
+        assert!(!s.add_captcha_result(A, 3, 3));
+        assert!(s.add_captcha_result(A, 1, 3));
+        let x = s.find(A).unwrap();
+        assert_eq!(
+            (
+                x.captcha_id,
+                x.messages[2].kind,
+                x.messages[2].captcha_status
+            ),
+            (0, CAPTCHA_RESULT, 1)
+        );
+        let t = session(&sessions_reply(&s, &req(2, None), true, &none));
+        let m = t
+            .children
+            .iter()
+            .find(|m| m.name == EC_TAG_CHAT_MESSAGE)
+            .unwrap();
+        assert_eq!(m.child_int(EC_TAG_CHAT_CAPTCHA_STATUS), 1);
+        assert!(m.as_str().contains("send another message"));
+    }
+
+    /// An answer goes only to the captcha pending, once.
+    #[test]
+    fn a_captcha_is_answered_while_pending() {
+        let mut s = Store::default();
+        s.add_outgoing(Some(A), Some(at(1)), "hi", 1);
+        s.add_captcha_challenge(A, b"BM..", 2);
+        let answer = |id: u64| {
+            Packet::new(EC_OP_CHAT_SEND)
+                .with(Tag::string(EC_TAG_CHAT, "ABCD"))
+                .with(Tag::hash(EC_TAG_CHAT_PEER_HASH, A.0))
+                .with(Tag::int(EC_TAG_CHAT_CAPTCHA_ID, id))
+        };
+        let nobody = |_| None;
+        let refused = |r: Result<Send, Packet>| r.unwrap_err().tag(EC_TAG_STRING).unwrap().as_str();
+        assert_eq!(
+            refused(send_target(&s, &answer(1), &nobody)),
+            "CAPTCHA challenge is no longer pending"
+        );
+        assert_eq!(
+            refused(send_target(&s, &answer(0), &nobody)),
+            "CAPTCHA challenge is no longer pending"
+        );
+        let a = send_target(&s, &answer(2), &nobody).unwrap();
+        assert!(a.answer && a.hash == Some(A));
+        sent(&mut s, &a, true, true, 3);
+        assert_eq!(s.find(A).unwrap().captcha_id, 0);
+        assert_eq!(
+            refused(send_target(&s, &answer(2), &nobody)),
+            "CAPTCHA challenge is no longer pending"
         );
     }
 }

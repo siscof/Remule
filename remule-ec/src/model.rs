@@ -1392,7 +1392,7 @@ fn comments_of(t: &Tag) -> Vec<FileComment> {
 }
 
 impl PartFile {
-    fn from_tag(t: &Tag) -> Self {
+    pub(crate) fn from_tag(t: &Tag) -> Self {
         PartFile {
             ecid: t.as_int() as u32,
             hash: t
@@ -1478,7 +1478,7 @@ pub struct SharedFile {
 }
 
 impl SharedFile {
-    fn from_tag(t: &Tag) -> Self {
+    pub(crate) fn from_tag(t: &Tag) -> Self {
         SharedFile {
             ecid: t.as_int() as u32,
             hash: t
@@ -1763,8 +1763,21 @@ impl Client {
     /// `EC_TAG_CAN_CHAT_SESSIONS` at login. Ask next with the
     /// `last_msg_id` it gives.
     pub fn chat_sessions(&mut self, cursor: u32) -> Result<crate::chat::ChatSessions, Error> {
-        let p =
+        self.chat_sessions_knowing(cursor, &[])
+    }
+
+    /// The same, naming the captchas whose images the client already has,
+    /// so the daemon does not send them again.
+    pub fn chat_sessions_knowing(
+        &mut self,
+        cursor: u32,
+        captchas: &[u32],
+    ) -> Result<crate::chat::ChatSessions, Error> {
+        let mut p =
             Packet::new(EC_OP_GET_CHAT_SESSIONS).with(Tag::int(EC_TAG_CHAT_MSG_ID, cursor.into()));
+        for &id in captchas {
+            p = p.with(Tag::int(EC_TAG_CHAT_CAPTCHA_ID, id.into()));
+        }
         Ok(crate::chat::ChatSessions::from_packet(&check(
             self.request(&p)?,
         )?))
@@ -1792,6 +1805,22 @@ impl Client {
         let p = target.add_to(Packet::new(EC_OP_CHAT_SEND).with(Tag::string(EC_TAG_CHAT, text)));
         let reply = check(self.request(&p)?)?;
         Ok(reply.tag(EC_TAG_CHAT_CLIENT_ID).map_or(0, Tag::as_int))
+    }
+
+    /// The answer to the captcha `id` a peer sent (`EC_OP_CHAT_SEND` with
+    /// `EC_TAG_CHAT_CAPTCHA_ID`): refused once it is no longer pending.
+    pub fn chat_answer_captcha(
+        &mut self,
+        target: crate::chat::ChatTarget,
+        id: u32,
+        text: &str,
+    ) -> Result<(), Error> {
+        let p = target.add_to(
+            Packet::new(EC_OP_CHAT_SEND)
+                .with(Tag::string(EC_TAG_CHAT, text))
+                .with(Tag::int(EC_TAG_CHAT_CAPTCHA_ID, id.into())),
+        );
+        check(self.request(&p)?).map(drop)
     }
 
     /// Forget a chat session (`EC_OP_CHAT_CLOSE_SESSION`).

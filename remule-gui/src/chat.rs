@@ -21,6 +21,9 @@ pub struct Chat {
     pub unread: usize,
     /// Opened here, not yet known to the daemon (nothing said yet).
     pub local: bool,
+    /// The captcha the peer wants solved (0: none), and its BMP once told.
+    pub captcha_id: u32,
+    pub captcha: Option<Vec<u8>>,
 }
 
 impl Chat {
@@ -48,6 +51,10 @@ pub struct ChatState {
     pub new_peer: String,
     /// The cursor to ask the daemon with: its newest message id seen.
     pub cursor: u32,
+    /// The answer being written to the captcha shown.
+    pub captcha_input: String,
+    /// The captchas' images, made into textures once.
+    pub textures: std::collections::HashMap<u32, egui::TextureHandle>,
 }
 
 /// A message come in: from whom, and what.
@@ -73,6 +80,22 @@ impl ChatState {
                 None => Chat::default(),
             };
             update(&mut c, x);
+            // The captcha pending: its image from the session, or from its
+            // challenge among the messages.
+            if let Some(img) = x.captcha_image.clone().or_else(|| {
+                x.messages
+                    .iter()
+                    .find(|m| m.id == x.captcha_id)
+                    .and_then(|m| m.captcha.clone())
+            }) {
+                c.captcha = Some(img);
+            }
+            if c.captcha_id != x.captcha_id {
+                if x.captcha_id == 0 {
+                    c.captcha = None;
+                }
+                c.captcha_id = x.captcha_id;
+            }
             let seen = on_screen && open.is_some_and(|t| t.is(x));
             for m in &x.messages {
                 if c.messages.iter().any(|o| o.id == m.id) {
@@ -100,6 +123,8 @@ impl ChatState {
                 .position(|c| c.target == t || t.is_same(c))
         });
         self.cursor = self.cursor.max(s.last_msg_id);
+        let pending: Vec<u32> = self.chats.iter().map(|c| c.captcha_id).collect();
+        self.textures.retain(|id, _| pending.contains(id));
         arrived
     }
 
@@ -182,6 +207,8 @@ pub enum ChatAction {
     },
     /// "Add to friends": the live client.
     Befriend(u32),
+    /// The answer to the captcha `id`.
+    Captcha(ChatTarget, u32, String),
 }
 
 /// The chat panel: the tabs, the transcript shown, the line to write.
@@ -279,6 +306,50 @@ pub fn panel(ui: &mut Ui, st: &mut ChatState, enabled: bool) -> Option<ChatActio
             }
         });
     });
+    // `CCaptchaDialog`: the captcha the peer sent, to answer before
+    // writing to it.
+    if c.captcha_id != 0 {
+        let id = c.captcha_id;
+        let target = c.target;
+        let image = c.captcha.clone();
+        ui.group(|ui| {
+            ui.label("This peer wants a captcha solved before it takes your messages:");
+            match image.as_deref().and_then(crate::bmp::decode) {
+                Some((w, h, px)) => {
+                    let tex = st.textures.entry(id).or_insert_with(|| {
+                        ui.ctx().load_texture(
+                            format!("captcha-{id}"),
+                            egui::ColorImage::from_rgba_unmultiplied([w, h], &px),
+                            egui::TextureOptions::NEAREST,
+                        )
+                    });
+                    ui.add(
+                        egui::Image::new(&*tex)
+                            .fit_to_exact_size(egui::vec2(w as f32 * 2.0, h as f32 * 2.0)),
+                    );
+                }
+                None => {
+                    ui.weak("(the image has not come yet)");
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut st.captcha_input)
+                        .hint_text("the letters shown")
+                        .desired_width(120.0),
+                );
+                let text = st.captcha_input.trim().to_owned();
+                if ui
+                    .add_enabled(!text.is_empty(), egui::Button::new("Answer"))
+                    .clicked()
+                {
+                    action = Some(ChatAction::Captcha(target, id, text));
+                    st.captcha_input.clear();
+                }
+            });
+        });
+    }
+    let c = &st.chats[i];
     let input_height = 34.0;
     egui::ScrollArea::vertical()
         .id_salt("chat-transcript")
@@ -338,6 +409,7 @@ mod tests {
             outgoing,
             timestamp: 0,
             text: text.into(),
+            ..Default::default()
         }
     }
 
@@ -463,5 +535,50 @@ mod tests {
         assert_eq!(st.chats.len(), 1);
         assert!(!st.chats[0].local);
         assert_eq!((st.open, st.chats[0].messages.len()), (Some(0), 1));
+    }
+
+    /// A captcha pending: its image from its challenge, kept while the
+    /// daemon says it is pending, dropped once it says not.
+    #[test]
+    fn a_pending_captcha_is_kept_until_answered() {
+        let mut st = ChatState::default();
+        let mut x = session(4, vec![msg(1, true, "hi")]);
+        let mut challenge = msg(2, false, "*** Solve the CAPTCHA");
+        challenge.captcha = Some(b"BM".to_vec());
+        x.messages.push(challenge);
+        x.captcha_id = 2;
+        st.merge(
+            ChatSessions {
+                last_msg_id: 2,
+                sessions: vec![x.clone()],
+            },
+            true,
+        );
+        assert_eq!(
+            (st.chats[0].captcha_id, st.chats[0].captcha.as_deref()),
+            (2, Some(&b"BM"[..]))
+        );
+        // Polled again past it: still pending, the image kept.
+        x.messages.clear();
+        st.merge(
+            ChatSessions {
+                last_msg_id: 2,
+                sessions: vec![x.clone()],
+            },
+            true,
+        );
+        assert_eq!(st.chats[0].captcha.as_deref(), Some(&b"BM"[..]));
+        x.captcha_id = 0;
+        st.merge(
+            ChatSessions {
+                last_msg_id: 3,
+                sessions: vec![x],
+            },
+            true,
+        );
+        assert_eq!(
+            (st.chats[0].captcha_id, st.chats[0].captcha.as_deref()),
+            (0, None)
+        );
     }
 }

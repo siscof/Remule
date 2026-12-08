@@ -9,6 +9,14 @@ use crate::tag::{Packet, Tag};
 
 /// `DIR_OUT`.
 const DIR_OUT: u64 = 1;
+/// `CAPTCHA_CHALLENGE`, `CAPTCHA_RESULT`.
+const KIND_CHALLENGE: u64 = 1;
+const KIND_RESULT: u64 = 2;
+
+/// A tag's `EC_TAG_CHAT_CAPTCHA_IMAGE`, decoded.
+fn image(t: &Tag) -> Option<Vec<u8>> {
+    base64_decode(&t.child(EC_TAG_CHAT_CAPTCHA_IMAGE)?.as_str())
+}
 
 /// One message of a session.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -20,6 +28,10 @@ pub struct ChatMessage {
     /// Unix seconds.
     pub timestamp: u32,
     pub text: String,
+    /// A captcha the peer sent: the BMP to solve.
+    pub captcha: Option<Vec<u8>>,
+    /// How our answer to one went: 0 solved, 1 wrong, 2 no more tries.
+    pub captcha_result: Option<u8>,
 }
 
 /// A peer we chat with.
@@ -38,6 +50,10 @@ pub struct ChatSession {
     pub friend: Option<u32>,
     /// The messages newer than the cursor asked with.
     pub messages: Vec<ChatMessage>,
+    /// The captcha waiting for our answer, by id (0: none), and its image
+    /// when the daemon tells it here rather than in a message.
+    pub captcha_id: u32,
+    pub captcha_image: Option<Vec<u8>>,
 }
 
 impl ChatSession {
@@ -54,6 +70,8 @@ impl ChatSession {
             client: t.child(EC_TAG_CLIENT).map(|c| c.as_int() as u32),
             connected: t.child_int(EC_TAG_CLIENT_CONNECTED) != 0,
             friend: t.child(EC_TAG_FRIEND).map(|c| c.as_int() as u32),
+            captcha_id: t.child_int(EC_TAG_CHAT_CAPTCHA_ID) as u32,
+            captcha_image: image(t),
             messages: t
                 .children
                 .iter()
@@ -63,6 +81,11 @@ impl ChatSession {
                     outgoing: m.child_int(EC_TAG_CHAT_DIRECTION) == DIR_OUT,
                     timestamp: m.child_int(EC_TAG_CHAT_TIMESTAMP) as u32,
                     text: m.as_str().to_owned(),
+                    captcha: (m.child_int(EC_TAG_CHAT_MESSAGE_KIND) == KIND_CHALLENGE)
+                        .then(|| image(m))
+                        .flatten(),
+                    captcha_result: (m.child_int(EC_TAG_CHAT_MESSAGE_KIND) == KIND_RESULT)
+                        .then(|| m.child_int(EC_TAG_CHAT_CAPTCHA_STATUS) as u8),
                 })
                 .collect(),
         }
@@ -148,6 +171,59 @@ pub fn route(gui_id: u64) -> ([u8; 4], u16) {
     )
 }
 
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// `wxBase64Encode`: how a captcha's image crosses EC.
+pub fn base64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for (k, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            if k <= chunk.len() {
+                out.push(char::from(B64[(n >> shift) as usize & 63]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// `wxBase64Decode`; `None` for what is not base64.
+pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let text: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !text.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    for quad in text.chunks(4) {
+        let mut n = 0u32;
+        let mut pad = 0;
+        for &c in quad {
+            let v = match c {
+                b'=' => {
+                    pad += 1;
+                    0
+                }
+                _ if pad > 0 => return None,
+                _ => B64.iter().position(|&x| x == c)? as u32,
+            };
+            n = (n << 6) | v;
+        }
+        if pad > 2 {
+            return None;
+        }
+        let bytes = n.to_be_bytes();
+        out.extend_from_slice(&bytes[1..4 - pad]);
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,12 +267,69 @@ mod tests {
                 id: 8,
                 outgoing: true,
                 timestamp: 100,
-                text: "hi".into()
+                text: "hi".into(),
+                ..Default::default()
             }]
         );
         let t = ChatTarget::new(Some([1; 16]), [10, 0, 0, 9], 1);
         assert!(t.is(x), "by hash, whatever the route");
         assert!(ChatTarget::new(None, [10, 0, 0, 1], 4662).is(x));
         assert!(!ChatTarget::new(Some([2; 16]), [10, 0, 0, 1], 4662).is(x));
+    }
+
+    #[test]
+    fn base64_is_wxs() {
+        for (raw, enc) in [
+            (&b""[..], ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64_encode(raw), enc);
+            assert_eq!(base64_decode(enc).as_deref(), Some(raw));
+        }
+        assert_eq!(base64_decode("Zm9"), None);
+        assert_eq!(base64_decode("Z=9v"), None);
+    }
+
+    /// A captcha challenge and a result, and the session's pending one.
+    #[test]
+    fn captchas_are_read_as_sent() {
+        let t = Tag::int(EC_TAG_CHAT_SESSION, 1)
+            .with(Tag::int(EC_TAG_CHAT_CAPTCHA_ID, 5))
+            .with(Tag::string(
+                EC_TAG_CHAT_CAPTCHA_IMAGE,
+                &base64_encode(b"BMx"),
+            ))
+            .with(
+                Tag::string(EC_TAG_CHAT_MESSAGE, "*** Solve")
+                    .with(Tag::int(EC_TAG_CHAT_MSG_ID, 5))
+                    .with(Tag::int(EC_TAG_CHAT_MESSAGE_KIND, 1))
+                    .with(Tag::string(
+                        EC_TAG_CHAT_CAPTCHA_IMAGE,
+                        &base64_encode(b"BMy"),
+                    )),
+            )
+            .with(
+                Tag::string(EC_TAG_CHAT_MESSAGE, "*** failed")
+                    .with(Tag::int(EC_TAG_CHAT_MSG_ID, 6))
+                    .with(Tag::int(EC_TAG_CHAT_MESSAGE_KIND, 2))
+                    .with(Tag::int(EC_TAG_CHAT_CAPTCHA_STATUS, 1)),
+            );
+        let s = ChatSession::from_tag(&t);
+        assert_eq!(
+            (s.captcha_id, s.captcha_image.as_deref()),
+            (5, Some(&b"BMx"[..]))
+        );
+        assert_eq!(s.messages[0].captcha.as_deref(), Some(&b"BMy"[..]));
+        assert_eq!(s.messages[0].captcha_result, None);
+        assert_eq!(
+            (
+                s.messages[1].captcha.as_deref(),
+                s.messages[1].captcha_result
+            ),
+            (None, Some(1))
+        );
     }
 }

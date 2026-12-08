@@ -108,6 +108,7 @@ enum Cmd {
     SearchTab(u32),
     ChatSend(remule_ec::chat::ChatTarget, String),
     ChatClose(remule_ec::chat::ChatTarget),
+    ChatCaptcha(remule_ec::chat::ChatTarget, u32, String),
 }
 
 pub struct Worker {
@@ -191,6 +192,11 @@ impl Worker {
         let _ = self.tx.send(Cmd::ChatSend(to, text));
     }
 
+    /// The answer to a peer's captcha.
+    pub fn chat_captcha(&self, to: remule_ec::chat::ChatTarget, id: u32, text: String) {
+        let _ = self.tx.send(Cmd::ChatCaptcha(to, id, text));
+    }
+
     /// Forget a conversation.
     pub fn chat_close(&self, to: remule_ec::chat::ChatTarget) {
         let _ = self.tx.send(Cmd::ChatClose(to));
@@ -201,9 +207,7 @@ impl Worker {
 #[derive(Default)]
 struct Due {
     stats: Option<Instant>,
-    downloads: Option<Instant>,
     servers: Option<Instant>,
-    shared: Option<Instant>,
     search: Option<Instant>,
     update: Option<Instant>,
     tree: Option<Instant>,
@@ -240,6 +244,8 @@ struct Loop {
     chat: bool,
     /// The newest chat message had.
     chat_cursor: u32,
+    /// The captchas whose images were told, not to be sent again.
+    chat_captchas: Vec<u32>,
 }
 
 /// amulegui's `kMaxHistoryPoints`: the daemon's 1-second range.
@@ -266,6 +272,7 @@ impl Loop {
             graph_width: GRAPH_WIDTH,
             chat: false,
             chat_cursor: 0,
+            chat_captchas: Vec::new(),
         }
     }
 
@@ -336,6 +343,7 @@ impl Loop {
                         self.graphs_last = 0.0;
                         self.chat = info.echoed(remule_ec::codes::EC_TAG_CAN_CHAT_SESSIONS);
                         self.chat_cursor = 0;
+                        self.chat_captchas.clear();
                         self.send(Update::Connected(info));
                     }
                     Err(e) => {
@@ -352,7 +360,6 @@ impl Loop {
                 if let Some(r) = self.with_client(f) {
                     self.notice(r);
                     // Show the effect of the command at once.
-                    self.due.downloads = None;
                     self.due.servers = None;
                     self.due.stats = None;
                     self.due.update = None;
@@ -388,7 +395,7 @@ impl Loop {
                     }
                 }
             }
-            Cmd::RefreshShared => self.due.shared = None,
+            Cmd::RefreshShared => self.due.update = None,
             Cmd::RefreshAll => self.due = Due::default(),
             Cmd::SearchTab(id) => {
                 self.search_tab = id;
@@ -413,6 +420,12 @@ impl Loop {
             Cmd::ChatSend(to, text) => {
                 if let Some(r) = self.with_client(|c| c.chat_send(to, &text)) {
                     self.notice(r.map(|_| String::new()));
+                    self.due.chat = None;
+                }
+            }
+            Cmd::ChatCaptcha(to, id, text) => {
+                if let Some(r) = self.with_client(|c| c.chat_answer_captcha(to, id, &text)) {
+                    self.notice(r.map(|()| String::new()));
                     self.due.chat = None;
                 }
             }
@@ -485,15 +498,26 @@ impl Loop {
                 let _ = self.out.send(Update::Graphs(g.points));
             }
         }
-        let dl_every = if page == Page::Transfers {
-            secs(1)
-        } else {
-            secs(4)
+        // The incremental update, as amulegui polls it: the downloads and
+        // the shared files (each sent with only what changed), the friends,
+        // the clients and the servers' ECIDs in one reply. Often on the pages that show
+        // them, now and then elsewhere for the downloads' totals.
+        let update_every = match page {
+            Page::Transfers => secs(1),
+            Page::Messages | Page::Networks | Page::Shared => secs(2),
+            _ => secs(4),
         };
-        if stale(self.due.downloads, dl_every) {
-            let d = c.download_queue()?;
-            self.due.downloads = Some(Instant::now());
-            let _ = self.out.send(Update::Downloads(d));
+        if stale(self.due.update, update_every) {
+            let v = c.update(&mut self.updates)?;
+            self.due.update = Some(Instant::now());
+            let _ = self.out.send(Update::Downloads(v.downloads));
+            let _ = self.out.send(Update::Friends(v.friends));
+            let _ = self.out.send(Update::Clients(v.clients));
+            let _ = self.out.send(Update::ServerIds(v.servers));
+            // The shared list can be large: handed over for its page only.
+            if page == Page::Shared {
+                let _ = self.out.send(Update::Shared(v.shared));
+            }
         }
         let srv_every = if page == Page::Networks {
             secs(5)
@@ -511,7 +535,6 @@ impl Loop {
             self.due.search_tabs = Some(Instant::now());
             let _ = self.out.send(Update::SearchTabs(t));
         }
-        // The categories, for the downloads' tabs.
         // The categories, for the downloads' tabs and for where search
         // results go.
         if matches!(page, Page::Transfers | Page::Searches) && stale(self.due.categories, secs(10))
@@ -526,25 +549,12 @@ impl Loop {
             self.due.tree = Some(Instant::now());
             let _ = self.out.send(Update::StatsTree(Box::new(t)));
         }
-        // The incremental update: the friends and the clients, for the
-        // pages that show them.
         // The servers' messages, while the Networks page shows them (as
         // amulegui asks while its server window is up).
         if page == Page::Networks && stale(self.due.server_info, secs(3)) {
             let text = c.server_info()?;
             self.due.server_info = Some(Instant::now());
             let _ = self.out.send(Update::ServerInfo(text));
-        }
-        // The servers' ECIDs too, for the Networks page's static and
-        // priority.
-        if matches!(page, Page::Messages | Page::Transfers | Page::Networks)
-            && stale(self.due.update, secs(2))
-        {
-            let v = c.update(&mut self.updates)?;
-            self.due.update = Some(Instant::now());
-            let _ = self.out.send(Update::Friends(v.friends));
-            let _ = self.out.send(Update::Clients(v.clients));
-            let _ = self.out.send(Update::ServerIds(v.servers));
         }
         // Chat: often while its page shows, now and then otherwise, so a
         // message is noticed anywhere.
@@ -554,16 +564,24 @@ impl Loop {
             secs(3)
         };
         if self.chat && stale(self.due.chat, chat_every) {
-            let s = c.chat_sessions(self.chat_cursor)?;
+            let s = c.chat_sessions_knowing(self.chat_cursor, &self.chat_captchas)?;
+            // Pending ones only; their images, once had.
+            self.chat_captchas = s
+                .sessions
+                .iter()
+                .filter(|x| {
+                    x.captcha_id != 0
+                        && (x.captcha_image.is_some()
+                            || self.chat_captchas.contains(&x.captcha_id)
+                            || x.messages
+                                .iter()
+                                .any(|m| m.id == x.captcha_id && m.captcha.is_some()))
+                })
+                .map(|x| x.captcha_id)
+                .collect();
             self.due.chat = Some(Instant::now());
             self.chat_cursor = self.chat_cursor.max(s.last_msg_id);
             let _ = self.out.send(Update::Chat(s));
-        }
-        // The shared list can be large; fetch it only for its own page.
-        if page == Page::Shared && stale(self.due.shared, secs(10)) {
-            let s = c.shared_files()?;
-            self.due.shared = Some(Instant::now());
-            let _ = self.out.send(Update::Shared(s));
         }
         let search_every = if page == Page::Searches {
             secs(1)

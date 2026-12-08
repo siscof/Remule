@@ -101,6 +101,20 @@ pub fn next_free_number(temp: &Path) -> u32 {
 pub fn import_one(f: &Found, temp: &Path, remove_source: bool) -> Result<PathBuf, String> {
     let (layout, file) = f.read.as_ref().map_err(|e| e.clone())?;
     let from = f.met.parent().unwrap_or(Path::new("."));
+    // `CONV_OUTOFDISKSPACE`: what it takes checked against what the temp
+    // folder's disk has.
+    let needed = space_needed(
+        *layout,
+        file.size,
+        &from.join(format!("{}.part", f.index)),
+        remove_source,
+    );
+    if !enough_space(remuled::disk::free_space(temp), needed) {
+        return Err(format!(
+            "not enough free space in {} ({needed} bytes needed)",
+            temp.display()
+        ));
+    }
     let n = next_free_number(temp);
     let data = temp.join(format!("{n:03}.part"));
     let met = temp.join(format!("{n:03}.part.met"));
@@ -139,6 +153,21 @@ fn remove_source_files(dir: &Path, index: &str) {
             }
         }
     }
+}
+
+/// The space an import takes: a split download up to its size, a single
+/// data file its length (nothing when it is moved).
+pub fn space_needed(layout: Layout, size: u64, data: &Path, moved: bool) -> u64 {
+    match layout {
+        Layout::Splitted => size,
+        _ if moved => 0,
+        _ => std::fs::metadata(data).map_or(0, |m| m.len()),
+    }
+}
+
+/// Whether the space is there; when the disk cannot tell, it is tried.
+pub fn enough_space(free: Option<u64>, needed: u64) -> bool {
+    free.is_none_or(|f| f >= needed)
 }
 
 /// eDonkey's split layout put together: each `INDEX.K.part` (K from 1) is
@@ -338,6 +367,19 @@ mod tests {
         assert_eq!(hashes.len(), 2, "b.iso added, a.iso not twice");
         assert!(temp.0.join("001.part.met").exists());
         assert!(!temp.0.join("002.part.met").exists());
+    }
+
+    /// Space is asked for what is copied or put together, not for a move.
+    #[test]
+    fn the_space_needed_is_checked() {
+        let d = Dir::new("space");
+        std::fs::write(d.0.join("x.part"), vec![0u8; 100]).unwrap();
+        let data = d.0.join("x.part");
+        assert_eq!(space_needed(Layout::Amule, 500, &data, false), 100);
+        assert_eq!(space_needed(Layout::Amule, 500, &data, true), 0);
+        assert_eq!(space_needed(Layout::Splitted, 500, &data, true), 500);
+        assert!(enough_space(Some(100), 100) && !enough_space(Some(99), 100));
+        assert!(enough_space(None, u64::MAX), "unknown: tried");
     }
 
     /// A split download's parts put back together at their places.

@@ -71,6 +71,8 @@ pub struct Settings {
     /// The protocol overhead after each rate in the status bar (aMule's
     /// `ShowOverhead`).
     pub show_overhead: bool,
+    /// The percentage on the downloads' bars (aMule's `ShowPercent`).
+    pub show_percent: bool,
 }
 
 /// How many searches are remembered.
@@ -144,6 +146,7 @@ impl Default for Settings {
             prompt_on_exit: false,
             start_minimized: false,
             show_overhead: false,
+            show_percent: true,
             sorting: Default::default(),
             hidden_columns: Default::default(),
             search_history: Vec::new(),
@@ -1211,6 +1214,7 @@ impl App {
                 ui.checkbox(&mut self.settings.version_in_title, "Version in the title");
                 ui.checkbox(&mut self.settings.prompt_on_exit, "Ask before quitting");
                 ui.checkbox(&mut self.settings.start_minimized, "Start minimized");
+                ui.checkbox(&mut self.settings.show_percent, "Percentage on the progress bars");
                 ui.checkbox(&mut self.settings.show_overhead, "Overhead in the status bar")
                     .on_hover_text("The protocol's own traffic, KiB/s, after each rate");
                 ui.separator();
@@ -1771,6 +1775,10 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.keys_free = !ctx.wants_keyboard_input();
+        crate::bars::SHOW_PERCENT.store(
+            self.settings.show_percent,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         ctx.set_theme(match self.settings.theme {
             Theme::System => egui::ThemePreference::System,
             Theme::Light => egui::ThemePreference::Light,

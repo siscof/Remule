@@ -321,6 +321,8 @@ pub enum Action {
     Page(Page),
     Prefs,
     Refresh,
+    /// amuleDlg's Ctrl+Q: the window closed (asked first when so set).
+    Quit,
 }
 
 /// A key, with Ctrl (Cmd on macOS) or not, and what it does.
@@ -332,8 +334,8 @@ pub struct Shortcut {
 
 impl Shortcut {
     /// Ctrl+1 to Ctrl+6 the pages in the toolbar's order, Ctrl+P the
-    /// preferences, F5 everything fetched again.
-    pub const ALL: [Shortcut; 8] = [
+    /// preferences, F5 everything fetched again, Ctrl+Q quits.
+    pub const ALL: [Shortcut; 9] = [
         Shortcut {
             key: egui::Key::Num1,
             command: true,
@@ -373,6 +375,11 @@ impl Shortcut {
             key: egui::Key::F5,
             command: false,
             action: Action::Refresh,
+        },
+        Shortcut {
+            key: egui::Key::Q,
+            command: true,
+            action: Action::Quit,
         },
     ];
 }
@@ -1589,6 +1596,7 @@ impl App {
                 self.worker.refresh_all();
                 self.notify(true, "Refreshing");
             }
+            Some(Action::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             None => {}
         }
     }
@@ -2458,6 +2466,9 @@ mod shortcut_tests {
         assert!(Shortcut::ALL
             .iter()
             .any(|s| s.action == Action::Page(Page::Messages)));
+        assert!(Shortcut::ALL
+            .iter()
+            .any(|s| s.action == Action::Quit && s.key == eframe::egui::Key::Q && s.command));
     }
 }
 

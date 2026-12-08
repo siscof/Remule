@@ -1147,14 +1147,13 @@ impl App {
             })
             .inner;
         if let Some(i) = dbl {
-            // Double-click toggles pause, like the download list's default action.
+            // `CDownloadListCtrl::OnItemActivated`: the file opened (or
+            // previewed) when it can be, its details otherwise.
             let f = &shown[i];
-            let cmd = if f.status == model::PS_PAUSED || f.stopped {
-                PartFileCmd::Resume
-            } else {
-                PartFileCmd::Pause
-            };
-            action = Some((cmd, vec![(f.hash, f.ecid)]));
+            match openable_download(f, here) {
+                Some(p) => preview = Some(p),
+                None => details = Some(f.clone()),
+            }
         }
         if let Some((cmd, t)) = action {
             self.worker
@@ -5048,6 +5047,23 @@ fn friend_filter_text(f: &remule_ec::updates::Friend) -> String {
 
 /// The downloads shown, summed: how many, their size and what is done of
 /// it, the speed, the sources and those transferring.
+/// What double-clicking a download opens: the completed file, or the
+/// `.part` of one aMule would preview, when the daemon is this machine and
+/// the file is there.
+pub fn openable_download(f: &PartFile, here: bool) -> Option<std::path::PathBuf> {
+    if !here {
+        return None;
+    }
+    let path = if f.is_complete() {
+        crate::local::completed_file(true, &f.path, &f.name)
+    } else {
+        crate::local::preview_available(&f.name, f.size, f.bars.as_ref().map(|b| b.gaps.as_slice()))
+            .ok()
+            .and_then(|()| crate::local::part_file(&f.path, &f.file_name, f.part_met_id))
+    }?;
+    path.exists().then_some(path)
+}
+
 /// The Preview entry's label, as `CDownloadListCtrl` sets it: the `.part`
 /// file named ("Preview [001.part]"), or "Open the file" once complete.
 pub fn preview_label(f: &PartFile) -> String {
@@ -5801,6 +5817,29 @@ mod state_tests {
             .collect();
         let out = super::completed_shared(&[&done, &going, &gone], &shared);
         assert_eq!(out.iter().map(|s| s.ecid).collect::<Vec<_>>(), [1]);
+    }
+
+    /// Nothing opens without a daemon here, or a file that is not there.
+    #[test]
+    fn a_download_opens_only_when_it_can() {
+        let f = PartFile {
+            status: PS_COMPLETE,
+            path: "/nowhere".into(),
+            name: "a.iso".into(),
+            ..Default::default()
+        };
+        assert_eq!(super::openable_download(&f, false), None);
+        assert_eq!(super::openable_download(&f, true), None);
+        let dir = std::env::temp_dir();
+        let name = format!("remule-gui-open-{}.iso", std::process::id());
+        std::fs::write(dir.join(&name), b"x").unwrap();
+        let here = PartFile {
+            path: dir.display().to_string(),
+            name: name.clone(),
+            ..f
+        };
+        assert_eq!(super::openable_download(&here, true), Some(dir.join(&name)));
+        std::fs::remove_file(dir.join(&name)).unwrap();
     }
 
     /// Add until there is something to edit.

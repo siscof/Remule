@@ -3055,6 +3055,12 @@ impl App {
                 Err(e) => self.notify(false, e),
             }
         }
+        // `CSharedFilesCtrl::OnListKey`'s F2: one shared file renamed.
+        if rename.is_none() && table::key_free(ui, egui::Key::F2) {
+            if let [f] = selected(shared, &self.shared_table.selected, sf_id).as_slice() {
+                rename = Some((f.hash, f.name.clone()));
+            }
+        }
         if let Some((hash, name)) = rename {
             self.rename_edit = Some((hash, name.clone(), name));
         }

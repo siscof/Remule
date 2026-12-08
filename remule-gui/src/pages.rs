@@ -2455,15 +2455,7 @@ impl App {
                 width: Column::remainder().at_least(240.0).clip(true),
                 cmp: |a, b| by_name(&a.name, &b.name),
                 show: |ui, r| {
-                    let mut t = RichText::new(&r.name);
-                    if r.status != 0 {
-                        // aMule colours known and downloading results.
-                        t = t.color(if r.status == 3 {
-                            Color32::from_rgb(200, 70, 70)
-                        } else {
-                            Color32::from_rgb(70, 140, 220)
-                        });
-                    }
+                    let mut t = RichText::new(&r.name).color(result_colour(r, ui));
                     if r.parent.is_some() {
                         t = t.italics();
                     }
@@ -2474,20 +2466,28 @@ impl App {
                 title: "Size",
                 width: Column::initial(90.0),
                 cmp: |a, b| a.size.cmp(&b.size),
-                show: |ui, r| right(ui, fmt::bytes(r.size)),
+                show: |ui, r| {
+                    right(
+                        ui,
+                        RichText::new(fmt::bytes(r.size)).color(result_colour(r, ui)),
+                    )
+                },
             },
             Col {
                 title: "Sources",
                 width: Column::initial(90.0),
                 cmp: |a, b| a.sources.cmp(&b.sources),
-                show: |ui, r| right(ui, format!("{} ({})", r.sources, r.complete_sources)),
+                show: |ui, r| {
+                    let t = format!("{} ({})", r.sources, r.complete_sources);
+                    right(ui, RichText::new(t).color(result_colour(r, ui)))
+                },
             },
             Col {
                 title: "Status",
                 width: Column::initial(140.0),
                 cmp: |a, b| a.status.cmp(&b.status),
                 show: |ui, r| {
-                    ui.label(r.status_text());
+                    ui.label(RichText::new(r.status_text()).color(result_colour(r, ui)));
                 },
             },
             Col {
@@ -2823,6 +2823,38 @@ pub struct Confirm {
     pub job: crate::worker::Job,
 }
 
+/// A search result's colour, as aMule's search list has it: green for a
+/// file we have, red for one downloading, purple for one cancelled; the
+/// rest bluer the more sources they have.
+fn result_colour(r: &SearchResult, ui: &Ui) -> Color32 {
+    result_palette(r.status, r.sources, ui.visuals().dark_mode)
+}
+
+/// `CSearchListModel`'s palette: by `CSearchFile::DownloadStatus` and the
+/// sources, on a dark list or a light one.
+fn result_palette(status: u64, sources: u64, dark: bool) -> Color32 {
+    let rgb = Color32::from_rgb;
+    match (status, dark) {
+        // DOWNLOADED
+        (1, true) => rgb(80, 220, 80),
+        (1, false) => rgb(0, 160, 0),
+        // QUEUED, QUEUEDCANCELED
+        (2 | 4, true) => rgb(255, 100, 100),
+        (2 | 4, false) => rgb(220, 0, 0),
+        // CANCELED
+        (3, true) => rgb(255, 120, 200),
+        (3, false) => rgb(180, 0, 180),
+        _ => {
+            let shift = sources.saturating_mul(5).min(180) as u8;
+            if dark {
+                rgb(255 - shift, 255 - shift, 255)
+            } else {
+                rgb(0, 0, shift)
+            }
+        }
+    }
+}
+
 fn friend_id(f: &remule_ec::updates::Friend) -> u64 {
     u64::from(f.ecid)
 }
@@ -3131,5 +3163,25 @@ mod friend_tests {
         );
         assert_eq!(super::parse_peer("host:4662"), None);
         assert_eq!(super::parse_peer("203.0.113.42"), None);
+    }
+}
+
+#[cfg(test)]
+mod result_colour_tests {
+    use super::result_palette;
+    use eframe::egui::Color32;
+
+    /// aMule's colours by status; the rest bluer with more sources, up to
+    /// a limit.
+    #[test]
+    fn results_coloured_as_amule_colours_them() {
+        let rgb = Color32::from_rgb;
+        assert_eq!(result_palette(1, 0, false), rgb(0, 160, 0));
+        assert_eq!(result_palette(2, 0, false), rgb(220, 0, 0));
+        assert_eq!(result_palette(4, 0, true), rgb(255, 100, 100));
+        assert_eq!(result_palette(3, 0, true), rgb(255, 120, 200));
+        assert_eq!(result_palette(0, 10, false), rgb(0, 0, 50));
+        assert_eq!(result_palette(0, 1000, false), rgb(0, 0, 180));
+        assert_eq!(result_palette(0, 10, true), rgb(205, 205, 255));
     }
 }

@@ -346,6 +346,12 @@ pub fn delete_pressed(ui: &Ui) -> bool {
     !ui.ctx().wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Delete))
 }
 
+/// `key` pressed, without modifiers, while no text field has the keys:
+/// a list's own key (F2 to rename).
+pub fn key_free(ui: &Ui, key: egui::Key) -> bool {
+    !ui.ctx().wants_keyboard_input() && ui.input(|i| i.key_pressed(key) && i.modifiers.is_none())
+}
+
 /// A right-aligned cell, for numbers.
 pub fn right(ui: &mut Ui, text: impl Into<egui::WidgetText>) {
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

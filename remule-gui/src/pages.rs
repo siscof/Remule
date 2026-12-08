@@ -787,6 +787,17 @@ impl App {
         if !sel.is_empty() && table::delete_pressed(ui) {
             self.confirm_cancel = Some(sel.clone());
         }
+        // `CDownloadListCtrl::OnListKey`'s F2: one download still in
+        // progress renamed.
+        if let [(hash, _, name)] = sel.as_slice() {
+            let downloading = self
+                .downloads
+                .iter()
+                .any(|f| f.hash == *hash && !f.is_complete());
+            if downloading && table::key_free(ui, egui::Key::F2) {
+                self.rename_edit = Some((*hash, name.clone(), name.clone()));
+            }
+        }
         ui.horizontal(|ui| {
             ui.add_enabled_ui(!sel.is_empty(), |ui| {
                 self.partfile_buttons(ui, &sel);

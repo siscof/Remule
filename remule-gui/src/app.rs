@@ -92,6 +92,10 @@ pub struct Settings {
     pub connections_scale: u8,
     /// The graphs' line colours, first to third line.
     pub graph_colours: [[u8; 3]; 3],
+    /// A desktop notification for each download completed (aMule's
+    /// `NotifyOnDownloadComplete`, "Show notifications when finished
+    /// downloading").
+    pub desktop_notify: bool,
 }
 
 /// The graphs' line colours to start with.
@@ -176,6 +180,7 @@ impl Default for Settings {
             tree_seconds: 30,
             connections_scale: 100,
             graph_colours: GRAPH_COLOURS,
+            desktop_notify: false,
             sorting: Default::default(),
             hidden_columns: Default::default(),
             search_history: Vec::new(),
@@ -1101,6 +1106,13 @@ impl App {
                             self.log.push_back(format!("Download completed: {name}"));
                             self.notify(true, format!("Download completed: {name}"));
                             self.attention_due = true;
+                            if self.settings.desktop_notify {
+                                if let Err(e) =
+                                    crate::local::desktop_notify("Download completed", &name)
+                                {
+                                    self.log.push_back(e);
+                                }
+                            }
                         }
                     }
                     self.downloads_seen = true;
@@ -1331,6 +1343,8 @@ impl App {
                     });
                     ui.label(RichText::new("An empty name offers none.").weak());
                 });
+                ui.checkbox(&mut self.settings.desktop_notify, "Notify the desktop of completed downloads")
+                    .on_hover_text("A desktop notification for each download completed (notify-send, or macOS's notifications)");
                 ui.checkbox(&mut self.settings.attention, "Ask for attention")
                     .on_hover_text(
                         "When a download completes or a message comes while the window is behind others",

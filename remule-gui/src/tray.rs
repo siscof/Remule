@@ -27,6 +27,40 @@ pub struct TrayStatus {
     /// The window is minimized, as the backend tells it (None where it
     /// cannot tell, as on Wayland).
     pub minimized: Option<bool>,
+    /// The icon's state, as `CMuleTrayIcon`'s: disconnected, LowID, HighID.
+    pub state: IconState,
+}
+
+/// `TRAY_ICON_DISCONNECTED`, `_LOWID`, `_HIGHID`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IconState {
+    #[default]
+    Disconnected,
+    LowId,
+    HighId,
+}
+
+impl IconState {
+    /// As amuleDlg picks the tray icon: a HighID (eD2k, or Kad open), a
+    /// LowID while connected otherwise, disconnected else.
+    pub fn of(c: &remule_ec::model::ConnState) -> IconState {
+        if crate::links::reachable(c) {
+            IconState::HighId
+        } else if c.ed2k_connected() || c.kad_connected() {
+            IconState::LowId
+        } else {
+            IconState::Disconnected
+        }
+    }
+
+    /// The ring's colour for the state.
+    fn colour(self) -> [u8; 3] {
+        match self {
+            IconState::Disconnected => [150, 150, 150],
+            IconState::LowId => [230, 160, 40],
+            IconState::HighId => [70, 140, 220],
+        }
+    }
 }
 
 /// Whether the window is hidden: as the backend tells it, else as the
@@ -65,6 +99,7 @@ pub fn status(
             info: Vec::new(),
             limits: None,
             minimized: None,
+            state: IconState::Disconnected,
         };
     };
     let c = &s.conn;
@@ -91,6 +126,7 @@ pub fn status(
         "Kad: off"
     };
     TrayStatus {
+        state: IconState::of(c),
         minimized: None,
         limits: Some(((s.ul_limit / 1024) as u32, (s.dl_limit / 1024) as u32)),
         info: client_info(s, nick, me),
@@ -159,9 +195,10 @@ pub fn client_info(
     v
 }
 
-/// A 32×32 icon: a ring in remule's blue with a down arrow, ARGB32 in
-/// network byte order as the StatusNotifierItem wants it.
-pub fn icon_argb() -> (i32, i32, Vec<u8>) {
+/// A 32×32 icon: a ring with a down arrow, in the state's colour, ARGB32
+/// in network byte order as the StatusNotifierItem wants it.
+pub fn icon_argb(state: IconState) -> (i32, i32, Vec<u8>) {
+    let colour = state.colour();
     const N: i32 = 32;
     let mut data = Vec::with_capacity((N * N * 4) as usize);
     let c = (N as f32 - 1.0) / 2.0;
@@ -174,7 +211,7 @@ pub fn icon_argb() -> (i32, i32, Vec<u8>) {
             let stem = dx.abs() <= 2.0 && (-8.0..=3.0).contains(&dy);
             let head = (3.0..=9.0).contains(&dy) && dx.abs() <= 9.0 - dy;
             let (a, rgb) = if ring || stem || head {
-                (255, [70, 140, 220])
+                (255, colour)
             } else if r < 12.0 {
                 (255, [255, 255, 255])
             } else {
@@ -239,7 +276,7 @@ mod imp {
         }
 
         fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-            let (width, height, data) = icon_argb();
+            let (width, height, data) = icon_argb(self.status.state);
             vec![ksni::Icon {
                 width,
                 height,
@@ -551,10 +588,36 @@ mod tests {
         assert!(!window_hidden(None, false));
     }
 
+    /// The icon follows the connection: grey, amber for a LowID, blue for
+    /// a HighID.
+    #[test]
+    fn the_icon_follows_the_connection() {
+        use remule_ec::model::ConnState;
+        assert_eq!(
+            IconState::of(&ConnState::default()),
+            IconState::Disconnected
+        );
+        let low = ConnState {
+            bits: 0x01,
+            ed2k_id: 5,
+            ..Default::default()
+        };
+        assert_eq!(IconState::of(&low), IconState::LowId);
+        let high = ConnState {
+            ed2k_id: 0x0A00_0001,
+            ..low
+        };
+        assert_eq!(IconState::of(&high), IconState::HighId);
+        // The ring's pixel takes the state's colour.
+        let (_, _, d) = icon_argb(IconState::LowId);
+        let ring = ((16 * 32 + 2) * 4) as usize;
+        assert_eq!(&d[ring..ring + 4], &[255, 230, 160, 40]);
+    }
+
     /// The icon is 32×32 ARGB, its corner clear, its middle drawn.
     #[test]
     fn the_icon_is_argb() {
-        let (w, h, d) = icon_argb();
+        let (w, h, d) = icon_argb(IconState::HighId);
         assert_eq!((w, h, d.len()), (32, 32, 32 * 32 * 4));
         assert_eq!(d[0], 0);
         let mid = ((16 * 32 + 16) * 4) as usize;

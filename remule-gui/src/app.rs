@@ -96,6 +96,9 @@ pub struct Settings {
     /// `NotifyOnDownloadComplete`, "Show notifications when finished
     /// downloading").
     pub desktop_notify: bool,
+    /// Replies compressed even from a daemon on this machine or the LAN
+    /// (amulegui's "Force ZLIB compression", `/EC/ForceZLIB`).
+    pub force_zlib: bool,
 }
 
 /// The graphs' line colours to start with.
@@ -181,6 +184,7 @@ impl Default for Settings {
             connections_scale: 100,
             graph_colours: GRAPH_COLOURS,
             desktop_notify: false,
+            force_zlib: false,
             sorting: Default::default(),
             hidden_columns: Default::default(),
             search_history: Vec::new(),
@@ -960,6 +964,7 @@ impl App {
         self.password.clear();
         self.conn = Conn::Connecting;
         let mut o = ConnectOptions::new(self.settings.host.trim(), self.settings.port, digest);
+        o.force_zlib = self.settings.force_zlib;
         // Searches by ID, as amulegui: tabs, and the browses of peers'
         // files among them.
         o.capabilities
@@ -1819,6 +1824,8 @@ impl App {
                     }
                     ui.end_row();
                     ui.label("");
+                    ui.checkbox(&mut self.settings.force_zlib, "Force compression")
+                        .on_hover_text("Compressed replies even from a daemon on this machine or the LAN");
                     ui.checkbox(&mut self.settings.remember_password, "Remember password")
                         .on_hover_text("Stores the password's MD5 digest, which is enough to log in, in remule's settings.");
                     ui.end_row();

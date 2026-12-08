@@ -126,6 +126,10 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     // Nothing shown for a file not had yet, as in aMule's list.
     check(found.status_text().is_empty(), found.status_text())?;
     println!("ok: the search finished with {RESULT_NAME}");
+    // "More" on a server search: answered, and never to be widened again.
+    let more = c.search_more(None).map_err(e)?;
+    check(more == Some(false), format!("more results: {more:?}"))?;
+    println!("ok: asking for more says the search cannot widen");
 
     // Downloaded: in the transfers list, and the result says so.
     c.download_search_results(&[found.hash], 0).map_err(e)?;

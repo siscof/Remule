@@ -335,6 +335,9 @@ pub struct App {
     /// The searches the daemon keeps, and the tab shown (0: the current).
     pub search_tabs: Vec<remule_ec::model::SearchTab>,
     pub search_tab: u32,
+    /// The searches "More" can no longer widen (`m_moreExhausted`; 0 the
+    /// current one, cleared by a new search).
+    pub more_exhausted: std::collections::HashSet<u32>,
     /// The preferences dialog: open, and the settings being edited (none
     /// until read).
     pub prefs_open: bool,
@@ -447,6 +450,7 @@ impl App {
             stats_tree: None,
             search_tabs: Vec::new(),
             search_tab: 0,
+            more_exhausted: Default::default(),
             prefs_open: false,
             category_edit: None,
             comment_edit: None,
@@ -696,6 +700,17 @@ impl App {
                         .retain(|id| r.iter().any(|x| u64::from(x.ecid) == id));
                     self.search_results = r;
                     self.search_progress = p;
+                }
+                Update::SearchMore { id, reaskable } => {
+                    if reaskable == Some(false) {
+                        self.more_exhausted.insert(id);
+                        self.notify(
+                            true,
+                            "Asked Kad for more; this search cannot be widened again",
+                        );
+                    } else {
+                        self.notify(true, "Asked Kad for more results");
+                    }
                 }
                 Update::Notice { ok, text } => self.notify(ok, text),
             }

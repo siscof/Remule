@@ -66,6 +66,12 @@ pub enum Update {
     ServerIds(Vec<remule_ec::updates::ServerId>),
     /// The servers' messages, whole.
     ServerInfo(String),
+    /// "More" asked of a search (0: the current one): whether it can be
+    /// widened again, when the daemon tells.
+    SearchMore {
+        id: u32,
+        reaskable: Option<bool>,
+    },
     /// The outcome of a user command, for the notice area.
     Notice {
         ok: bool,
@@ -82,6 +88,8 @@ enum Cmd {
     Job(Job),
     Search(SearchKind, SearchParams),
     SearchStop,
+    /// Kad asked for more results of a search (0: the current one).
+    SearchMore(u32),
     RefreshShared,
     /// Everything fetched again at the next poll.
     RefreshAll,
@@ -131,6 +139,11 @@ impl Worker {
 
     pub fn search_stop(&self) {
         let _ = self.tx.send(Cmd::SearchStop);
+    }
+
+    /// "More": the search by this ID widened (0: the current one).
+    pub fn search_more(&self, id: u32) {
+        let _ = self.tx.send(Cmd::SearchMore(id));
     }
 
     pub fn refresh_shared(&self) {
@@ -306,6 +319,20 @@ impl Loop {
                 if let Some(r) = self.with_client(Client::search_stop) {
                     self.notice(r.map(|()| String::new()));
                     self.due.search = None;
+                }
+            }
+            Cmd::SearchMore(id) => {
+                let tab = (id != 0).then_some(id);
+                if let Some(r) = self.with_client(|c| c.search_more(tab)) {
+                    match r {
+                        Ok(reaskable) => {
+                            // Results are polled again while it widens.
+                            self.search_active = true;
+                            self.due.search = None;
+                            self.send(Update::SearchMore { id, reaskable });
+                        }
+                        Err(e) => self.notice(Err(e)),
+                    }
                 }
             }
             Cmd::RefreshShared => self.due.shared = None,

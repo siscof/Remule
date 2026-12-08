@@ -1395,6 +1395,11 @@ pub enum SearchKind {
 }
 
 impl SearchKind {
+    /// `HasKadComponent`: Kad is asked, so "More" can widen it.
+    pub fn has_kad(self) -> bool {
+        matches!(self, SearchKind::Kad | SearchKind::All)
+    }
+
     pub const ALL: [SearchKind; 4] = [
         SearchKind::Local,
         SearchKind::Global,
@@ -1460,6 +1465,11 @@ pub struct SearchTab {
 }
 
 impl SearchTab {
+    /// `HasKadComponent`: a Kad search, or one of every network.
+    pub fn has_kad(&self) -> bool {
+        self.kind == EC_SEARCH_KAD || self.kind == EC_SEARCH_ALL
+    }
+
     /// A browse of a peer's files ("View Files").
     pub fn is_browse(&self) -> bool {
         self.kind == 4
@@ -1724,6 +1734,22 @@ impl Client {
                 browse_peer: t.child_int(EC_TAG_CLIENT) as u32,
             })
             .collect())
+    }
+
+    /// `EC_OP_SEARCH_REQUEST_MORE`, as amulegui's `RequestMoreResults`
+    /// sends it: Kad asked to widen the search by this ID (the current one
+    /// when `None`). `Some(false)` when it cannot be widened any more
+    /// (`EC_TAG_SEARCH_MORE_REASKABLE`), `None` when the daemon does not
+    /// tell.
+    pub fn search_more(&mut self, id: Option<u32>) -> Result<Option<bool>, Error> {
+        let mut p = Packet::new(EC_OP_SEARCH_REQUEST_MORE);
+        if let Some(id) = id {
+            p = p.with(Tag::int(EC_TAG_SEARCH_ID, id.into()));
+        }
+        let reply = check(self.request(&p)?)?;
+        Ok(reply
+            .tag(EC_TAG_SEARCH_MORE_REASKABLE)
+            .map(|t| t.as_int() != 0))
     }
 
     /// Close a search's tab: stopped, its results freed.

@@ -1981,6 +1981,7 @@ impl App {
                     self.search_results.clear();
                     self.search.running = true;
                     self.search_tab = 0;
+                    self.more_exhausted.remove(&0);
                     self.worker.search(self.search.kind, params);
                 }
                 _ => self.notify(false, "Sizes and sources must be numbers"),
@@ -1988,6 +1989,25 @@ impl App {
         }
 
         self.search_tab_row(ui);
+        // "More" (`MoreAllowed`): the search shown asks Kad and can still
+        // be widened.
+        let kad = if self.search_tab == 0 {
+            self.search.kind.has_kad()
+        } else {
+            self.search_tabs
+                .iter()
+                .any(|t| t.id == self.search_tab && t.has_kad())
+        };
+        if kad {
+            let allowed = !self.more_exhausted.contains(&self.search_tab);
+            if ui
+                .add_enabled(allowed, egui::Button::new("➕ More"))
+                .on_hover_text("Ask Kad's nodes for more results of this search")
+                .clicked()
+            {
+                self.worker.search_more(self.search_tab);
+            }
+        }
         let percent = self.search_progress.percent;
         ui.horizontal(|ui| {
             let frac = percent.map_or(0.0, |v| f32::from(v) / 100.0);

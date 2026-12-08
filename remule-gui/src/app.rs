@@ -35,6 +35,9 @@ pub struct Settings {
     /// The look: light, dark or as the system has it; the text's size.
     pub theme: Theme,
     pub zoom: f32,
+    /// The transfer rates in the window title (aMule's
+    /// `ShowRatesOnTitle`): 0 not, 1 after the name, 2 before it.
+    pub rates_in_title: u8,
     /// Each list's sorting: its column and whether reversed, by the
     /// list's name.
     pub sorting: std::collections::BTreeMap<String, (usize, bool)>,
@@ -104,6 +107,7 @@ impl Default for Settings {
             profiles: Vec::new(),
             theme: Theme::System,
             zoom: 1.0,
+            rates_in_title: 0,
             sorting: Default::default(),
             hidden_columns: Default::default(),
             search_history: Vec::new(),
@@ -596,7 +600,7 @@ impl App {
             friends_table: TableState::default(),
             chat: Default::default(),
             chat_enabled: false,
-            title: window_title(0),
+            title: window_title(0, 0, None),
             new_friend_addr: String::new(),
             new_friend_name: String::new(),
             search_results: Vec::new(),
@@ -933,6 +937,11 @@ impl App {
                     (Theme::Dark, "Dark"),
                 ] {
                     ui.radio_value(&mut self.settings.theme, t, label);
+                }
+                ui.separator();
+                ui.label(RichText::new("Rates in the title").strong());
+                for (m, label) in [(0, "Not shown"), (1, "After the name"), (2, "Before the name")] {
+                    ui.radio_value(&mut self.settings.rates_in_title, m, label);
                 }
                 ui.separator();
                 if ui.button("About remule-gui…").clicked() {
@@ -1365,7 +1374,13 @@ impl eframe::App for App {
         }
         self.drain_updates();
         // Messages waiting, in the window title (the taskbar shows it).
-        let title = window_title(self.chat.unread());
+        // The rates too, when asked for.
+        let rates = self
+            .stats
+            .as_ref()
+            .filter(|_| self.connected())
+            .map(|s| title_rates(s.ul_speed, s.dl_speed));
+        let title = window_title(self.chat.unread(), self.settings.rates_in_title, rates);
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
@@ -1425,13 +1440,36 @@ impl eframe::App for App {
     }
 }
 
-/// The window title: the messages waiting, when there are some.
-fn window_title(unread: usize) -> String {
-    match unread {
+/// The window title: the messages waiting, when there are some; the
+/// rates after the name (`rates_at` 1) or before it (2), as aMule's
+/// `ShowRatesOnTitle` puts them.
+fn window_title(unread: usize, rates_at: u8, rates: Option<String>) -> String {
+    let name = match unread {
         0 => "remule".to_owned(),
         1 => "remule (1 new message)".to_owned(),
         n => format!("remule ({n} new messages)"),
+    };
+    match (rates_at, rates) {
+        (1, Some(r)) => format!("{name} -- {r}"),
+        (2, Some(r)) => format!("{r} -- {name}"),
+        _ => name,
     }
+}
+
+/// The rates (bytes a second) as aMule's title shows them: KiB/s, MiB/s
+/// from 1 MiB/s, no unit for nothing.
+fn title_rates(up: u64, down: u64) -> String {
+    let one = |b: u64| {
+        let k = b as f64 / 1024.0;
+        if k >= 1024.0 {
+            format!("{:.1} MiB/s", k / 1024.0)
+        } else if k > 0.0 {
+            format!("{k:.1} KiB/s")
+        } else {
+            "0.0".to_owned()
+        }
+    };
+    format!("Up: {} | Down: {}", one(up), one(down))
 }
 
 #[cfg(test)]
@@ -1644,8 +1682,20 @@ mod shortcut_tests {
 mod title_tests {
     #[test]
     fn the_title_counts_the_messages_waiting() {
-        assert_eq!(super::window_title(0), "remule");
-        assert_eq!(super::window_title(1), "remule (1 new message)");
-        assert_eq!(super::window_title(3), "remule (3 new messages)");
+        assert_eq!(super::window_title(0, 0, None), "remule");
+        assert_eq!(super::window_title(1, 0, None), "remule (1 new message)");
+        assert_eq!(super::window_title(3, 0, None), "remule (3 new messages)");
+        let r = super::title_rates(2048, 3 * 1024 * 1024);
+        assert_eq!(r, "Up: 2.0 KiB/s | Down: 3.0 MiB/s");
+        assert_eq!(super::title_rates(0, 0), "Up: 0.0 | Down: 0.0");
+        assert_eq!(
+            super::window_title(0, 1, Some(r.clone())),
+            format!("remule -- {r}")
+        );
+        assert_eq!(
+            super::window_title(1, 2, Some(r.clone())),
+            format!("{r} -- remule (1 new message)")
+        );
+        assert_eq!(super::window_title(0, 0, Some(r)), "remule");
     }
 }

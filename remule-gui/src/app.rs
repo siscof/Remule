@@ -449,6 +449,8 @@ pub struct App {
     /// The conversations, and whether the daemon keeps them for us.
     pub chat: crate::chat::ChatState,
     pub chat_enabled: bool,
+    /// The window title set last.
+    pub title: String,
     pub new_friend_addr: String,
     pub new_friend_name: String,
 
@@ -555,6 +557,7 @@ impl App {
             friends_table: TableState::default(),
             chat: Default::default(),
             chat_enabled: false,
+            title: window_title(0),
             new_friend_addr: String::new(),
             new_friend_name: String::new(),
             search_results: Vec::new(),
@@ -1283,6 +1286,12 @@ impl eframe::App for App {
             ctx.set_zoom_factor(zoom);
         }
         self.drain_updates();
+        // Messages waiting, in the window title (the taskbar shows it).
+        let title = window_title(self.chat.unread());
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
         self.reconnect_if_due(ctx);
         if !self.connected() {
             self.connect_dialog(ctx);
@@ -1327,6 +1336,15 @@ impl eframe::App for App {
             .collect();
         self.settings.sorting = sorting;
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
+    }
+}
+
+/// The window title: the messages waiting, when there are some.
+fn window_title(unread: usize) -> String {
+    match unread {
+        0 => "remule".to_owned(),
+        1 => "remule (1 new message)".to_owned(),
+        n => format!("remule ({n} new messages)"),
     }
 }
 
@@ -1532,5 +1550,15 @@ mod shortcut_tests {
         assert!(Shortcut::ALL
             .iter()
             .any(|s| s.action == Action::Page(Page::Messages)));
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    #[test]
+    fn the_title_counts_the_messages_waiting() {
+        assert_eq!(super::window_title(0), "remule");
+        assert_eq!(super::window_title(1), "remule (1 new message)");
+        assert_eq!(super::window_title(3), "remule (3 new messages)");
     }
 }

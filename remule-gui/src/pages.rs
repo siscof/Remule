@@ -1993,7 +1993,7 @@ impl App {
                 total,
             );
         });
-        table::show(
+        let dbl = table::show(
             ui,
             "clients",
             &mut self.clients_table,
@@ -2033,6 +2033,10 @@ impl App {
                 }
             },
         );
+        // `CGenericClientListCtrl::OnItemActivated`: its details.
+        if let Some((c, _)) = dbl.and_then(|i| shown.get(i)) {
+            details = Some(crate::details::client(c));
+        }
         if let Some(ecid) = browse {
             self.worker.job(move |c| {
                 c.client_browse(ecid)

@@ -1268,6 +1268,10 @@ impl App {
                     Some(h) => r.on_hover_text(h),
                     None => r,
                 };
+                // `CMuleNotebook`: a middle click closes the tab.
+                if r.middle_clicked() {
+                    close = Some(vec![t.id]);
+                }
                 if r.clicked() {
                     pick = Some(t.id);
                 }

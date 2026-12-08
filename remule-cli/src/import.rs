@@ -67,6 +67,9 @@ pub struct ImportArgs {
     pub list: bool,
     /// The temp folder to bring them into (remuled's, or aMule's).
     pub temp: Option<PathBuf>,
+    /// Move the downloads rather than copy them, and remove what is left
+    /// of each (`removeSource`).
+    pub remove_source: bool,
 }
 
 /// `CPartFile::CreatePartFile`'s number: the first from 1 whose
@@ -85,7 +88,7 @@ pub fn next_free_number(temp: &Path) -> u32 {
 /// empty one when there is none, as aMule makes it) and the met written
 /// beside it in aMule's layout, dated with the copy's time so it is not
 /// hashed again. The new met's path.
-pub fn import_one(f: &Found, temp: &Path) -> Result<PathBuf, String> {
+pub fn import_one(f: &Found, temp: &Path, remove_source: bool) -> Result<PathBuf, String> {
     let (layout, file) = f.read.as_ref().map_err(|e| e.clone())?;
     let from = f.met.parent().unwrap_or(Path::new("."));
     let n = next_free_number(temp);
@@ -94,6 +97,9 @@ pub fn import_one(f: &Found, temp: &Path) -> Result<PathBuf, String> {
     let old = from.join(format!("{}.part", f.index));
     let copied = if *layout == Layout::Splitted {
         assemble(from, &f.index, file.size, &data)
+    } else if old.exists() && remove_source {
+        // Moved when it can be (the same disk), copied otherwise.
+        std::fs::rename(&old, &data).or_else(|_| std::fs::copy(&old, &data).map(drop))
     } else if old.exists() {
         std::fs::copy(&old, &data).map(drop)
     } else {
@@ -103,7 +109,26 @@ pub fn import_one(f: &Found, temp: &Path) -> Result<PathBuf, String> {
     write_met(file, &data, &met).inspect_err(|_| {
         let _ = std::fs::remove_file(&data);
     })?;
+    if remove_source {
+        remove_source_files(from, &f.index);
+    }
     Ok(met)
+}
+
+/// What is left of an imported download in its folder: every
+/// `INDEX.*` file (its met, its data, a split one's parts, backups).
+fn remove_source_files(dir: &Path, index: &str) {
+    let prefix = format!("{index}.");
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for p in entries.filter_map(|e| e.ok().map(|e| e.path())) {
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&prefix))
+            {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
 }
 
 /// eDonkey's split layout put together: each `INDEX.K.part` (K from 1) is
@@ -180,7 +205,7 @@ pub fn run(a: ImportArgs) -> Result<(), String> {
     std::fs::create_dir_all(&temp).map_err(|e| format!("{}: {e}", temp.display()))?;
     let mut ok = 0;
     for f in &found {
-        match import_one(f, &temp) {
+        match import_one(f, &temp, a.remove_source) {
             Ok(met) => {
                 ok += 1;
                 println!("{}  imported as {}", f.index, met.display());
@@ -239,7 +264,7 @@ mod tests {
         std::fs::write(from.0.join("007.part"), b"0123456789").unwrap();
         std::fs::write(temp.0.join("001.part.met"), b"taken").unwrap();
         let found = scan(&from.0).unwrap();
-        let met = import_one(&found[0], &temp.0).unwrap();
+        let met = import_one(&found[0], &temp.0, false).unwrap();
         assert_eq!(met, temp.0.join("002.part.met"));
         assert_eq!(
             std::fs::read(temp.0.join("002.part")).unwrap(),
@@ -255,6 +280,24 @@ mod tests {
         assert_eq!(back.date, mtime, "dated by its data, not hashed again");
         // The source is left as it was.
         assert!(from.0.join("007.part").exists());
+    }
+
+    /// Moved, not copied: nothing of it is left where it was, the other
+    /// downloads untouched.
+    #[test]
+    fn a_download_is_moved_when_asked() {
+        let from = Dir::new("move");
+        let temp = Dir::new("movetemp");
+        std::fs::write(from.0.join("003.part.met"), met_bytes("c.iso", 4, 3)).unwrap();
+        std::fs::write(from.0.join("003.part"), b"abcd").unwrap();
+        std::fs::write(from.0.join("003.part.met.bak"), b"old").unwrap();
+        std::fs::write(from.0.join("0031.part"), b"other").unwrap();
+        let found = scan(&from.0).unwrap();
+        import_one(&found[0], &temp.0, true).unwrap();
+        assert_eq!(std::fs::read(temp.0.join("001.part")).unwrap(), b"abcd");
+        assert!(!from.0.join("003.part").exists() && !from.0.join("003.part.met").exists());
+        assert!(!from.0.join("003.part.met.bak").exists());
+        assert!(from.0.join("0031.part").exists());
     }
 
     /// A split download's parts put back together at their places.

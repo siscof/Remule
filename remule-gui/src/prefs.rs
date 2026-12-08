@@ -7,8 +7,8 @@
 
 use eframe::egui::{self, Ui};
 use remule_ec::model::{
-    shared_dir_refusal, CorePrefs, DirPrefs, FilePrefs, MessagePrefs, NetworkPrefs, SecurityPrefs,
-    ServerPrefs, SharedDir, TweakPrefs, PROXY_TYPES, SEE_SHARES,
+    shared_dir_refusal, CorePrefs, DirPrefs, FilePrefs, KadGeoPrefs, MessagePrefs, NetworkPrefs,
+    SecurityPrefs, ServerPrefs, SharedDir, TweakPrefs, GEOIP_SOURCES, PROXY_TYPES, SEE_SHARES,
 };
 
 /// The dialog's pages.
@@ -22,6 +22,7 @@ pub enum PrefsPage {
     Security,
     Messages,
     Tweaks,
+    KadGeo,
 }
 
 /// What the dialog edits: the three pages' settings, and the page shown.
@@ -37,6 +38,9 @@ pub struct PrefsEdit {
     pub dirs: DirPrefs,
     pub messages: MessagePrefs,
     pub tweaks: TweakPrefs,
+    pub kad_geo: KadGeoPrefs,
+    /// "Update now" pressed: fetched once applied.
+    pub geoip_fetch: bool,
     /// The shared folders as read, and as edited.
     pub shared_read: Vec<SharedDir>,
     pub shared: Vec<SharedDir>,
@@ -392,6 +396,76 @@ pub fn tweak_fields(ui: &mut Ui, t: &mut TweakPrefs) {
     ui.checkbox(&mut t.verbose, "Verbose log");
 }
 
+/// The Kad and GeoIP page's fields.
+pub fn kad_geo_fields(ui: &mut Ui, k: &mut KadGeoPrefs, fetch: &mut bool) {
+    ui.strong("Kad");
+    ui.label("Nodes list (nodes.dat) to start from:");
+    ui.add(egui::TextEdit::singleline(&mut k.kad_nodes_url).desired_width(360.0));
+    ui.checkbox(&mut k.kad_protocol10, "Use Kad protocol version 10");
+    ui.checkbox(
+        &mut k.kad_strict_aich,
+        "Trust only AICH hashes several publishers agree on",
+    );
+    ui.separator();
+    ui.strong("Countries (GeoIP)");
+    if !k.geoip_supported {
+        ui.label(egui::RichText::new("The daemon was built without GeoIP.").weak());
+        return;
+    }
+    ui.checkbox(
+        &mut k.geoip_enabled,
+        "Show the countries of clients and servers",
+    );
+    ui.add_enabled_ui(k.geoip_enabled, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Database from");
+            let shown = GEOIP_SOURCES
+                .get(k.geoip_source as usize)
+                .copied()
+                .unwrap_or("?");
+            egui::ComboBox::from_id_salt("geoip_source")
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    for (i, name) in GEOIP_SOURCES.iter().enumerate() {
+                        ui.selectable_value(&mut k.geoip_source, i as u32, *name);
+                    }
+                });
+        });
+        match k.geoip_source {
+            1 => {
+                ui.label("MaxMind licence key:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut k.geoip_maxmind_license)
+                        .password(true)
+                        .desired_width(360.0),
+                );
+            }
+            2 => {
+                ui.label("URL:");
+                ui.add(egui::TextEdit::singleline(&mut k.geoip_custom_url).desired_width(360.0));
+            }
+            _ => {}
+        }
+        ui.checkbox(&mut k.geoip_auto_update, "Keep the database up to date");
+        let state = if k.geoip_downloading {
+            "downloading…".to_owned()
+        } else if k.geoip_loaded {
+            format!("loaded ({})", k.geoip_loaded_source)
+        } else {
+            "not loaded".to_owned()
+        };
+        ui.horizontal(|ui| {
+            ui.label(format!("Database: {state}"));
+            ui.add_enabled_ui(!k.geoip_downloading, |ui| {
+                ui.checkbox(fetch, "Update it when applied");
+            });
+        });
+        if !k.geoip_last_result.is_empty() {
+            ui.label(egui::RichText::new(format!("Last update: {}", k.geoip_last_result)).weak());
+        }
+    });
+}
+
 /// The Security page's fields.
 pub fn security_fields(ui: &mut Ui, s: &mut SecurityPrefs) {
     ui.strong("IP filter");
@@ -704,7 +778,7 @@ impl App {
                     ui.label("Reading the settings…");
                 }
                 Some(p) => {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         for (page, label) in [
                             (PrefsPage::General, "General"),
                             (PrefsPage::Network, "Network"),
@@ -714,6 +788,7 @@ impl App {
                             (PrefsPage::Security, "Security"),
                             (PrefsPage::Messages, "Messages"),
                             (PrefsPage::Tweaks, "Core tweaks"),
+                            (PrefsPage::KadGeo, "Kad and GeoIP"),
                         ] {
                             ui.selectable_value(&mut p.page, page, label);
                         }
@@ -730,6 +805,7 @@ impl App {
                         PrefsPage::Security => security_fields(ui, &mut p.security),
                         PrefsPage::Messages => message_fields(ui, &mut p.messages),
                         PrefsPage::Tweaks => tweak_fields(ui, &mut p.tweaks),
+                        PrefsPage::KadGeo => kad_geo_fields(ui, &mut p.kad_geo, &mut p.geoip_fetch),
                     }
                     ui.separator();
                     ui.horizontal(|ui| {
@@ -757,6 +833,10 @@ impl App {
                     c.set_security_prefs(&p.security)?;
                     c.set_message_prefs(&p.messages)?;
                     c.set_tweak_prefs(&p.tweaks)?;
+                    c.set_kad_geo_prefs(&p.kad_geo)?;
+                    if p.geoip_fetch {
+                        c.geoip_update_now()?;
+                    }
                     let mut told = String::new();
                     if p.shared != p.shared_read {
                         let refused = c.set_shared_dirs(&p.shared)?;

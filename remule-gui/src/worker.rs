@@ -307,6 +307,7 @@ impl Loop {
                     let dirs = c.dir_prefs()?;
                     let messages = c.message_prefs()?;
                     let tweaks = c.tweak_prefs()?;
+                    let kad_geo = c.kad_geo_prefs()?;
                     let shared = c.shared_dirs()?;
                     Ok(crate::prefs::PrefsEdit {
                         core,
@@ -318,6 +319,8 @@ impl Loop {
                         dirs,
                         messages,
                         tweaks,
+                        kad_geo,
+                        geoip_fetch: false,
                         shared_read: shared.clone(),
                         shared,
                         new_shared: Default::default(),

@@ -814,6 +814,87 @@ impl TweakPrefs {
     }
 }
 
+/// Where the country database comes from (`GeoIPSource`'s order).
+pub const GEOIP_SOURCES: [&str; 3] = ["DB-IP", "MaxMind", "Custom URL"];
+
+/// The Kad and GeoIP pages: where Kad's nodes come from and how it
+/// talks, and the country database's settings and state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KadGeoPrefs {
+    /// `nodes.dat`'s URL, for a Kad start without contacts.
+    pub kad_nodes_url: String,
+    pub kad_protocol10: bool,
+    /// Trust only AICH hashes published by several sources.
+    pub kad_strict_aich: bool,
+    /// Whether the daemon has a GeoIP resolver at all (told only).
+    pub geoip_supported: bool,
+    pub geoip_enabled: bool,
+    /// [`GEOIP_SOURCES`]' index.
+    pub geoip_source: u32,
+    pub geoip_custom_url: String,
+    pub geoip_maxmind_license: String,
+    pub geoip_auto_update: bool,
+    /// The database's state, told only: loaded, a download running, the
+    /// last update's outcome, where the loaded one came from.
+    pub geoip_loaded: bool,
+    pub geoip_downloading: bool,
+    pub geoip_last_result: String,
+    pub geoip_loaded_source: String,
+}
+
+impl KadGeoPrefs {
+    fn from_packet(p: &Packet) -> KadGeoPrefs {
+        let kad = page_of(p, EC_TAG_PREFS_KADEMLIA);
+        let geo = page_of(p, EC_TAG_PREFS_IP2COUNTRY);
+        let kint = |t: u16| kad.map_or(0, |c| c.child_int(t));
+        let gint = |t: u16| geo.map_or(0, |c| c.child_int(t));
+        let gtext = |t: u16| geo.map(|c| c.child_str(t)).unwrap_or_default();
+        KadGeoPrefs {
+            kad_nodes_url: kad
+                .map(|c| c.child_str(EC_TAG_KADEMLIA_UPDATE_URL))
+                .unwrap_or_default(),
+            kad_protocol10: kint(EC_TAG_KADEMLIA_PROTOCOL10) != 0,
+            kad_strict_aich: kint(EC_TAG_KADEMLIA_STRICT_AICH_PUBLISHERS) != 0,
+            geoip_supported: gint(EC_TAG_IP2COUNTRY_SUPPORTED) != 0,
+            geoip_enabled: gint(EC_TAG_IP2COUNTRY_ENABLED) != 0,
+            geoip_source: gint(EC_TAG_IP2COUNTRY_SOURCE) as u32,
+            geoip_custom_url: gtext(EC_TAG_IP2COUNTRY_CUSTOM_URL),
+            geoip_maxmind_license: gtext(EC_TAG_IP2COUNTRY_MAXMIND_LICENSE),
+            geoip_auto_update: gint(EC_TAG_IP2COUNTRY_AUTO_UPDATE) != 0,
+            geoip_loaded: gint(EC_TAG_IP2COUNTRY_DB_LOADED) != 0,
+            geoip_downloading: gint(EC_TAG_IP2COUNTRY_DOWNLOADING) != 0,
+            geoip_last_result: gtext(EC_TAG_IP2COUNTRY_LAST_RESULT),
+            geoip_loaded_source: gtext(EC_TAG_IP2COUNTRY_LOADED_SOURCE),
+        }
+    }
+
+    /// The settings; the state and `SUPPORTED` flow from the daemon only.
+    fn to_tags(&self) -> Vec<Tag> {
+        let b = |t: u16, on: bool| Tag::int(t, on.into());
+        vec![
+            Tag::empty(EC_TAG_PREFS_KADEMLIA)
+                .with(Tag::string(EC_TAG_KADEMLIA_UPDATE_URL, &self.kad_nodes_url))
+                .with(b(EC_TAG_KADEMLIA_PROTOCOL10, self.kad_protocol10))
+                .with(b(
+                    EC_TAG_KADEMLIA_STRICT_AICH_PUBLISHERS,
+                    self.kad_strict_aich,
+                )),
+            Tag::empty(EC_TAG_PREFS_IP2COUNTRY)
+                .with(b(EC_TAG_IP2COUNTRY_ENABLED, self.geoip_enabled))
+                .with(Tag::int(EC_TAG_IP2COUNTRY_SOURCE, self.geoip_source.into()))
+                .with(Tag::string(
+                    EC_TAG_IP2COUNTRY_CUSTOM_URL,
+                    &self.geoip_custom_url,
+                ))
+                .with(Tag::string(
+                    EC_TAG_IP2COUNTRY_MAXMIND_LICENSE,
+                    &self.geoip_maxmind_license,
+                ))
+                .with(b(EC_TAG_IP2COUNTRY_AUTO_UPDATE, self.geoip_auto_update)),
+        ]
+    }
+}
+
 /// A download category (`Category_Struct`): 0 is the default, "all".
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Category {
@@ -1624,6 +1705,25 @@ impl Client {
     /// 60 minutes...).
     pub fn set_tweak_prefs(&mut self, t: &TweakPrefs) -> Result<(), Error> {
         self.set_prefs_pages(vec![t.to_tag()])
+    }
+
+    /// The Kad and GeoIP pages.
+    pub fn kad_geo_prefs(&mut self) -> Result<KadGeoPrefs, Error> {
+        Ok(KadGeoPrefs::from_packet(
+            &self.prefs_pages(EC_PREFS_KADEMLIA | EC_PREFS_IP2COUNTRY)?,
+        ))
+    }
+
+    pub fn set_kad_geo_prefs(&mut self, k: &KadGeoPrefs) -> Result<(), Error> {
+        self.set_prefs_pages(k.to_tags())
+    }
+
+    /// Fetch the country database now, from the source set
+    /// (`EC_TAG_IP2COUNTRY_UPDATE_NOW`); its outcome shows in the state.
+    pub fn geoip_update_now(&mut self) -> Result<(), Error> {
+        self.set_prefs_pages(vec![
+            Tag::empty(EC_TAG_PREFS_IP2COUNTRY).with(Tag::int(EC_TAG_IP2COUNTRY_UPDATE_NOW, 1))
+        ])
     }
 
     /// The Folders page.

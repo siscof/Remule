@@ -1863,6 +1863,13 @@ impl App {
                     }
                 },
             },
+            // `COLUMN_CLIENTS_SESSION_DOWN`: what it sent us this session.
+            Col {
+                title: "Downloaded",
+                width: Column::initial(85.0),
+                cmp: |(a, _), (b, _)| a.transferred_down.cmp(&b.transferred_down),
+                show: |ui, (c, _)| right(ui, fmt::bytes(c.transferred_down)),
+            },
         ];
         let mut browse = None;
         let mut befriend = None;

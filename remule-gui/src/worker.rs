@@ -45,7 +45,9 @@ impl Page {
 
 pub enum Update {
     Connected(ServerInfo),
-    ConnectFailed(String),
+    /// The login failed: why, and whether the daemon refused the password
+    /// (then trying again cannot help).
+    ConnectFailed(String, bool),
     /// The connection died after login.
     Lost(String),
     Stats(Box<Stats>),
@@ -81,6 +83,8 @@ enum Cmd {
     Search(SearchKind, SearchParams),
     SearchStop,
     RefreshShared,
+    /// Everything fetched again at the next poll.
+    RefreshAll,
     LoadPrefs,
     /// Show this search's results (0: the current search's).
     SearchTab(u32),
@@ -131,6 +135,10 @@ impl Worker {
 
     pub fn refresh_shared(&self) {
         let _ = self.tx.send(Cmd::RefreshShared);
+    }
+
+    pub fn refresh_all(&self) {
+        let _ = self.tx.send(Cmd::RefreshAll);
     }
 
     /// The search tab shown (0: the current search).
@@ -264,7 +272,10 @@ impl Loop {
                         self.updates = Default::default();
                         self.send(Update::Connected(info));
                     }
-                    Err(e) => self.send(Update::ConnectFailed(e.to_string())),
+                    Err(e) => {
+                        let auth = matches!(e, Error::Auth(_));
+                        self.send(Update::ConnectFailed(e.to_string(), auth))
+                    }
                 }
             }
             Cmd::Disconnect => {
@@ -298,6 +309,7 @@ impl Loop {
                 }
             }
             Cmd::RefreshShared => self.due.shared = None,
+            Cmd::RefreshAll => self.due = Due::default(),
             Cmd::SearchTab(id) => {
                 self.search_tab = id;
                 self.due.search = None;
@@ -381,7 +393,10 @@ impl Loop {
             let _ = self.out.send(Update::SearchTabs(t));
         }
         // The categories, for the downloads' tabs.
-        if page == Page::Transfers && stale(self.due.categories, secs(10)) {
+        // The categories, for the downloads' tabs and for where search
+        // results go.
+        if matches!(page, Page::Transfers | Page::Searches) && stale(self.due.categories, secs(10))
+        {
             let cats = c.categories()?;
             self.due.categories = Some(Instant::now());
             let _ = self.out.send(Update::Categories(cats));

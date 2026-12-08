@@ -2071,14 +2071,20 @@ pub async fn run(
                         info!("[{:>5}s] shutdown requested over an external connection: saving", start.elapsed().as_secs());
                         break;
                     }
-                    Some(Control::AddLink { link, category: _, reply }) => {
+                    Some(Control::AddLink { link, category, reply }) => {
                         let taken = match add_link(&link, &c, &wanted, shares.as_ref()) {
                             Some(LinkAction::Download(add)) => {
+                                let hash = add.hash;
                                 take_download(*add, Starting {
                                     names: &mut names, paused: &mut paused, wanted: &mut wanted,
                                     kad_searches: &mut kad_searches, kad_max: c.kad_max_searches, cmd: &cmd, server: server.as_ref(),
                                     kad: kad_node.as_ref().filter(|_| kad_connected.is_some()).map(|k| &k.handle),
                                 }).await;
+                                // `AddLink(link, category)`: into it.
+                                if category != 0 {
+                                    let (tx, _) = oneshot::channel();
+                                    let _ = cmd.send(Command::File { file: hash, op: FileOp::Category(category), reply: tx });
+                                }
                                 true
                             }
                             // AddServer(fromUser), named after its IP.
@@ -2158,6 +2164,7 @@ pub async fn run(
                         let (packet, todo, started_id) = ec_search::serve(&req, &mut searches, ctx, net, &status).await;
                         let started = !todo.is_empty();
                         for d in todo {
+                            let (hash, category) = (d.hash, d.category);
                             let add = new_download(&c, &wanted, shares.as_ref(), NewDownload {
                                 name: &d.name, hash: d.hash, size: d.size, aich: None, kad_aich: d.kad_aich,
                                 sources: d.sources.into_iter().map(Endpoint::new).collect(),
@@ -2169,6 +2176,12 @@ pub async fn run(
                                     kad_searches: &mut kad_searches, kad_max: c.kad_max_searches, cmd: &cmd, server: server.as_ref(),
                                     kad: kad_node.as_ref().filter(|_| kad_connected.is_some()).map(|k| &k.handle),
                                 }).await;
+                                // `AddFileToDownloadByHash(hash, category)`:
+                                // into the category asked for.
+                                if category != 0 {
+                                    let (tx, _) = oneshot::channel();
+                                    let _ = cmd.send(Command::File { file: hash, op: FileOp::Category(category), reply: tx });
+                                }
                             }
                         }
                         download_changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

@@ -30,6 +30,65 @@ pub struct Settings {
     /// login credential, the same thing amulegui keeps in remote.conf.
     pub password_digest: Option<String>,
     pub page: Page,
+    /// Daemons saved to pick from: a name, host and port.
+    pub profiles: Vec<Profile>,
+    /// The look: light, dark or as the system has it; the text's size.
+    pub theme: Theme,
+    pub zoom: f32,
+    /// Each list's sorting: its column and whether reversed, by the
+    /// list's name.
+    pub sorting: std::collections::BTreeMap<String, (usize, bool)>,
+    /// The last searches, newest first.
+    pub search_history: Vec<String>,
+}
+
+/// How many searches are remembered.
+pub const SEARCH_HISTORY: usize = 10;
+
+/// A search remembered: first, once, the oldest dropped past the limit.
+pub fn remember_search(history: &mut Vec<String>, text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    history.retain(|h| h != text);
+    history.insert(0, text.to_owned());
+    history.truncate(SEARCH_HISTORY);
+}
+
+/// The GUI's colours.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// The text sizes offered, as zoom factors.
+pub const ZOOMS: [(f32, &str); 5] = [
+    (0.85, "Small"),
+    (1.0, "Normal"),
+    (1.15, "Large"),
+    (1.3, "Larger"),
+    (1.5, "Largest"),
+];
+
+/// A zoom factor kept within those offered (a hand-edited setting).
+pub fn clamp_zoom(z: f32) -> f32 {
+    if z.is_finite() {
+        z.clamp(ZOOMS[0].0, ZOOMS[ZOOMS.len() - 1].0)
+    } else {
+        1.0
+    }
+}
+
+/// A daemon saved on the connect screen.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Profile {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
 }
 
 impl Default for Settings {
@@ -40,8 +99,139 @@ impl Default for Settings {
             remember_password: false,
             password_digest: None,
             page: Page::Transfers,
+            profiles: Vec::new(),
+            theme: Theme::System,
+            zoom: 1.0,
+            sorting: Default::default(),
+            search_history: Vec::new(),
         }
     }
+}
+
+/// The ed2k and magnet links in a text, each once, in order: words that
+/// start with `ed2k://` or `magnet:` (any case).
+pub fn links_in(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in text.split_whitespace() {
+        let w = w.trim_matches(|c| c == '"' || c == '\'' || c == '<' || c == '>');
+        let lower = w.to_ascii_lowercase();
+        if (lower.starts_with("ed2k://") || lower.starts_with("magnet:"))
+            && !out.iter().any(|x| x == w)
+        {
+            out.push(w.to_owned());
+        }
+    }
+    out
+}
+
+/// The downloads complete now that were known and not complete before.
+pub fn newly_completed(before: &[PartFile], now: &[PartFile]) -> Vec<String> {
+    now.iter()
+        .filter(|f| f.is_complete())
+        .filter(|f| before.iter().any(|b| b.hash == f.hash && !b.is_complete()))
+        .map(|f| f.name.clone())
+        .collect()
+}
+
+/// How long to wait before reconnecting, after `tries` failed: 5 seconds,
+/// doubling, at most 2 minutes.
+pub fn reconnect_wait(tries: u32) -> std::time::Duration {
+    std::time::Duration::from_secs((5u64 << tries.min(5)).min(120))
+}
+
+/// Whether `host:port` can be saved: not empty, not saved already.
+pub fn can_save_profile(list: &[Profile], host: &str, port: u16) -> bool {
+    !host.is_empty() && !list.iter().any(|p| p.host == host && p.port == port)
+}
+
+/// `host:port` saved, named after its host (and port when not the
+/// default).
+pub fn add_profile(list: &mut Vec<Profile>, host: &str, port: u16) {
+    if can_save_profile(list, host, port) {
+        list.push(Profile {
+            name: if port == 4712 {
+                host.to_owned()
+            } else {
+                format!("{host}:{port}")
+            },
+            host: host.to_owned(),
+            port,
+        });
+    }
+}
+
+/// The limits the status bar offers, KiB/s (0: none).
+const LIMIT_PRESETS: [u32; 8] = [0, 10, 25, 50, 100, 250, 500, 1000];
+
+/// A speed's limit as the status bar adds it: none, or " (max N)".
+fn limit_suffix(bytes_per_sec: u64) -> String {
+    if bytes_per_sec == 0 {
+        String::new()
+    } else {
+        format!(" (max {})", crate::fmt::speed(bytes_per_sec))
+    }
+}
+
+/// What a shortcut does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Page(Page),
+    Prefs,
+    Refresh,
+}
+
+/// A key, with Ctrl (Cmd on macOS) or not, and what it does.
+pub struct Shortcut {
+    pub key: egui::Key,
+    pub command: bool,
+    pub action: Action,
+}
+
+impl Shortcut {
+    /// Ctrl+1 to Ctrl+6 the pages in the toolbar's order, Ctrl+P the
+    /// preferences, F5 everything fetched again.
+    pub const ALL: [Shortcut; 8] = [
+        Shortcut {
+            key: egui::Key::Num1,
+            command: true,
+            action: Action::Page(Page::Networks),
+        },
+        Shortcut {
+            key: egui::Key::Num2,
+            command: true,
+            action: Action::Page(Page::Searches),
+        },
+        Shortcut {
+            key: egui::Key::Num3,
+            command: true,
+            action: Action::Page(Page::Transfers),
+        },
+        Shortcut {
+            key: egui::Key::Num4,
+            command: true,
+            action: Action::Page(Page::Shared),
+        },
+        Shortcut {
+            key: egui::Key::Num5,
+            command: true,
+            action: Action::Page(Page::Statistics),
+        },
+        Shortcut {
+            key: egui::Key::Num6,
+            command: true,
+            action: Action::Page(Page::Messages),
+        },
+        Shortcut {
+            key: egui::Key::P,
+            command: true,
+            action: Action::Prefs,
+        },
+        Shortcut {
+            key: egui::Key::F5,
+            command: false,
+            action: Action::Refresh,
+        },
+    ];
 }
 
 /// The tabs under the downloads, as aMule's transfer window has them.
@@ -62,8 +252,27 @@ pub enum Conn {
     Connected(ServerInfo),
 }
 
-/// Speed history for the statistics graph: (seconds since start, down, up).
-pub const HISTORY_LEN: usize = 600;
+/// Speed history for the statistics graph: (seconds since start, down,
+/// up), a sample a second: an hour of them.
+pub const HISTORY_LEN: usize = 3600;
+
+/// The spans the graph offers, seconds, and their names.
+pub const GRAPH_SPANS: [(u64, &str); 5] = [
+    (60, "1 minute"),
+    (300, "5 minutes"),
+    (600, "10 minutes"),
+    (1800, "30 minutes"),
+    (3600, "1 hour"),
+];
+
+/// The samples within `span` seconds of the newest.
+pub fn in_span(history: &VecDeque<(f64, f64, f64)>, span: u64) -> Vec<(f64, f64, f64)> {
+    let Some(&(newest, _, _)) = history.back() else {
+        return Vec::new();
+    };
+    let from = newest - span as f64;
+    history.iter().filter(|s| s.0 >= from).copied().collect()
+}
 
 pub struct App {
     pub settings: Settings,
@@ -74,12 +283,36 @@ pub struct App {
 
     pub stats: Option<Stats>,
     pub history: VecDeque<(f64, f64, f64)>,
+    /// How much of it the graph shows, seconds.
+    pub graph_span: u64,
     pub log: VecDeque<String>,
     pub notices: VecDeque<(Instant, bool, String)>,
 
     pub downloads: Vec<PartFile>,
     pub downloads_table: TableState,
     pub link_input: String,
+    /// The lists' filters (`table::filter_box`).
+    pub downloads_filter: String,
+    pub shared_filter: String,
+    pub results_filter: String,
+    /// The category search results are downloaded into.
+    pub search_category: u32,
+    pub servers_filter: String,
+    pub log_filter: String,
+    /// The options of the session last established, to log in again with
+    /// when it is lost; none once the user disconnects.
+    pub session: Option<ConnectOptions>,
+    /// A reconnection under way: tries so far, and when the next is due.
+    pub reconnect: Option<(u32, Instant)>,
+    /// Links from the command line, added once logged in.
+    pub pending_links: Vec<String>,
+    /// Whether a downloads list has come since logging in: the first
+    /// tells no completions (they were complete before).
+    pub downloads_seen: bool,
+    /// The details window open, if any.
+    pub details: Option<crate::details::Details>,
+    /// Which downloads the list shows, by state.
+    pub downloads_state: crate::pages::StateFilter,
     pub confirm_cancel: Option<Vec<(remule_ec::model::Hash, u32, String)>>,
     /// Shared files to delete from disk, once confirmed.
     pub confirm_delete: Option<Vec<remule_ec::model::SharedFile>>,
@@ -181,11 +414,24 @@ impl App {
             started: Instant::now(),
             stats: None,
             history: VecDeque::with_capacity(HISTORY_LEN),
+            graph_span: 600,
             log: VecDeque::new(),
             notices: VecDeque::new(),
             downloads: Vec::new(),
             downloads_table: TableState::sorted_by(0, false),
             link_input: String::new(),
+            downloads_filter: String::new(),
+            shared_filter: String::new(),
+            results_filter: String::new(),
+            search_category: 0,
+            servers_filter: String::new(),
+            log_filter: String::new(),
+            session: None,
+            reconnect: None,
+            pending_links: args.links.clone(),
+            downloads_seen: false,
+            details: None,
+            downloads_state: crate::pages::StateFilter::All,
             confirm_cancel: None,
             confirm_delete: None,
             shared: Vec::new(),
@@ -242,7 +488,26 @@ impl App {
         } else if app.settings.remember_password && app.settings.password_digest.is_some() {
             app.connect();
         }
+        let sorting = app.settings.sorting.clone();
+        for (name, t) in app.tables() {
+            if let Some(&(col, desc)) = sorting.get(name) {
+                t.sort_col = col;
+                t.descending = desc;
+            }
+        }
         app
+    }
+
+    /// The lists whose sorting is kept, by name.
+    fn tables(&mut self) -> [(&'static str, &mut TableState); 6] {
+        [
+            ("downloads", &mut self.downloads_table),
+            ("shared", &mut self.shared_table),
+            ("servers", &mut self.servers_table),
+            ("clients", &mut self.clients_table),
+            ("friends", &mut self.friends_table),
+            ("results", &mut self.search_table),
+        ]
     }
 
     fn connect(&mut self) {
@@ -262,7 +527,38 @@ impl App {
         // files among them.
         o.capabilities
             .push(remule_ec::codes::EC_TAG_CAN_MULTI_SEARCH);
+        self.reconnect = None;
+        self.session = Some(o.clone());
         self.worker.connect(o);
+    }
+
+    /// After a session is lost: log in again with its options, after a
+    /// wait that grows with each try. Never for a login that never
+    /// succeeded, nor once the user disconnected.
+    fn reconnect_if_due(&mut self, ctx: &egui::Context) {
+        let Some((tries, at)) = self.reconnect else {
+            return;
+        };
+        if !matches!(self.conn, Conn::Disconnected { .. }) {
+            return;
+        }
+        let Some(o) = self.session.clone() else {
+            self.reconnect = None;
+            return;
+        };
+        if Instant::now() >= at {
+            self.conn = Conn::Connecting;
+            self.reconnect = Some((tries + 1, at));
+            self.worker.connect(o);
+        } else {
+            ctx.request_repaint_after(at - Instant::now());
+        }
+    }
+
+    /// The user's own disconnect: no reconnecting after it.
+    pub fn forget_session(&mut self) {
+        self.session = None;
+        self.reconnect = None;
     }
 
     pub fn notify(&mut self, ok: bool, text: impl Into<String>) {
@@ -276,6 +572,15 @@ impl App {
         while let Ok(u) = self.worker.rx.try_recv() {
             match u {
                 Update::Connected(info) => {
+                    self.downloads_seen = false;
+                    self.reconnect = None;
+                    if !self.pending_links.is_empty() {
+                        let links = std::mem::take(&mut self.pending_links);
+                        let n = links.len();
+                        self.worker.job(move |c| {
+                            c.add_links(&links).map(|()| format!("Added {n} link(s)"))
+                        });
+                    }
                     self.log.push_back(format!(
                         "Connected to aMule {} ({})",
                         info.version, info.cipher
@@ -285,12 +590,28 @@ impl App {
                         self.open_prefs();
                     }
                 }
-                Update::ConnectFailed(e) => self.conn = Conn::Disconnected { error: Some(e) },
+                Update::ConnectFailed(e, auth) => {
+                    // Reconnecting: try again later, unless the password
+                    // was refused (retrying could lock it out).
+                    self.reconnect = match self.reconnect {
+                        Some((tries, _)) if !auth && self.session.is_some() => {
+                            Some((tries, Instant::now() + reconnect_wait(tries)))
+                        }
+                        _ => None,
+                    };
+                    if auth {
+                        self.session = None;
+                    }
+                    self.conn = Conn::Disconnected { error: Some(e) };
+                }
                 Update::Lost(e) => {
                     self.conn = Conn::Disconnected {
                         error: Some(format!("Connection lost: {e}")),
                     };
                     self.stats = None;
+                    if self.session.is_some() {
+                        self.reconnect = Some((0, Instant::now() + reconnect_wait(0)));
+                    }
                 }
                 Update::Stats(s) => {
                     let t = self.started.elapsed().as_secs_f64();
@@ -313,6 +634,13 @@ impl App {
                 Update::Downloads(d) => {
                     self.downloads_table
                         .retain(|id| d.iter().any(|f| u64::from(f.ecid) == id));
+                    if self.downloads_seen {
+                        for name in newly_completed(&self.downloads, &d) {
+                            self.log.push_back(format!("Download completed: {name}"));
+                            self.notify(true, format!("Download completed: {name}"));
+                        }
+                    }
+                    self.downloads_seen = true;
                     self.downloads = d;
                 }
                 Update::Shared(s) => {
@@ -423,22 +751,40 @@ impl App {
             ] {
                 if ui
                     .selectable_label(self.settings.page == page, RichText::new(label).size(15.0))
+                    .on_hover_text(format!("Ctrl+{}", page as u8 + 1))
                     .clicked()
                 {
-                    self.settings.page = page;
-                    self.worker.set_page(page);
-                    if page == Page::Shared {
-                        self.worker.refresh_shared();
-                    }
+                    self.show_page(page);
                 }
             }
             ui.separator();
             if ui
                 .button(RichText::new("⚙ Preferences").size(15.0))
+                .on_hover_text("Ctrl+P")
                 .clicked()
             {
                 self.open_prefs();
             }
+            ui.menu_button(RichText::new("View").size(15.0), |ui| {
+                ui.label(RichText::new("Colours").strong());
+                for (t, label) in [
+                    (Theme::System, "As the system"),
+                    (Theme::Light, "Light"),
+                    (Theme::Dark, "Dark"),
+                ] {
+                    ui.radio_value(&mut self.settings.theme, t, label);
+                }
+                ui.separator();
+                ui.label(RichText::new("Text size").strong());
+                for (z, label) in ZOOMS {
+                    if ui
+                        .radio((self.settings.zoom - z).abs() < 0.01, label)
+                        .clicked()
+                    {
+                        self.settings.zoom = z;
+                    }
+                }
+            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Conn::Connected(info) = &self.conn {
                     let detail = format!(
@@ -447,6 +793,7 @@ impl App {
                     );
                     if ui.small_button("⏏ Daemon").on_hover_text(format!("{detail}\n\nClick to disconnect from the daemon")).clicked() {
                         self.worker.disconnect();
+                        self.forget_session();
                         self.conn = Conn::Disconnected { error: None };
                         self.stats = None;
                         return;
@@ -455,6 +802,96 @@ impl App {
                 }
             });
         });
+    }
+
+    /// An upload or download limit set (KiB/s, 0 for none): the core
+    /// settings read afresh, only that limit changed, and the limits the
+    /// daemon then has told (a low upload limit caps the download one).
+    fn set_limit(&self, up: bool, kib: u32) {
+        self.worker.job(move |c| {
+            let mut p = c.core_prefs()?;
+            if up {
+                p.max_upload = kib;
+            } else {
+                p.max_download = kib;
+            }
+            c.set_core_prefs(&p)?;
+            let now = c.core_prefs()?;
+            let show = |v: u32| {
+                if v == 0 {
+                    "unlimited".to_owned()
+                } else {
+                    format!("{v} kB/s")
+                }
+            };
+            Ok(format!(
+                "Limits: upload {}, download {}",
+                show(now.max_upload),
+                show(now.max_download)
+            ))
+        });
+    }
+
+    /// A page shown, its data asked for.
+    pub fn show_page(&mut self, page: Page) {
+        self.settings.page = page;
+        self.worker.set_page(page);
+        if page == Page::Shared {
+            self.worker.refresh_shared();
+        }
+    }
+
+    /// Files dropped on the window: the ed2k and magnet links in them
+    /// added (a text emulecollection, a list saved from a page...).
+    fn dropped_links(&mut self, ctx: &egui::Context) {
+        let files = ctx.input(|i| i.raw.dropped_files.clone());
+        if files.is_empty() {
+            return;
+        }
+        let mut links = Vec::new();
+        for f in &files {
+            let text = match (&f.bytes, &f.path) {
+                (Some(b), _) => String::from_utf8_lossy(b).into_owned(),
+                (None, Some(p)) => match std::fs::read(p) {
+                    Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+                    Err(e) => {
+                        self.notify(false, format!("{}: {e}", p.display()));
+                        continue;
+                    }
+                },
+                (None, None) => continue,
+            };
+            links.extend(links_in(&text));
+        }
+        if links.is_empty() {
+            self.notify(false, "No ed2k or magnet links in what was dropped");
+            return;
+        }
+        let n = links.len();
+        self.worker
+            .job(move |c| c.add_links(&links).map(|()| format!("Added {n} link(s)")));
+    }
+
+    /// The keyboard shortcuts, unless a text field has the keys.
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let pressed = ctx.input(|i| {
+            Shortcut::ALL
+                .iter()
+                .find(|s| i.key_pressed(s.key) && i.modifiers.command == s.command)
+                .map(|s| s.action)
+        });
+        match pressed {
+            Some(Action::Page(p)) => self.show_page(p),
+            Some(Action::Prefs) => self.open_prefs(),
+            Some(Action::Refresh) => {
+                self.worker.refresh_all();
+                self.notify(true, "Refreshing");
+            }
+            None => {}
+        }
     }
 
     fn status_bar(&self, ui: &mut egui::Ui) {
@@ -513,16 +950,55 @@ impl App {
                 };
                 dot(ui, c.ed2k_connected(), c.low_id(), &ed2k);
                 ui.separator();
-                ui.label(format!(
-                    "Up: {}  Down: {}",
-                    crate::fmt::speed(s.ul_speed),
-                    crate::fmt::speed(s.dl_speed)
-                ));
+                ui.menu_button(
+                    format!(
+                        "Up: {}{}  Down: {}{}",
+                        crate::fmt::speed(s.ul_speed),
+                        limit_suffix(s.ul_limit),
+                        crate::fmt::speed(s.dl_speed),
+                        limit_suffix(s.dl_limit)
+                    ),
+                    |ui| {
+                        for (label, up) in [("Upload limit", true), ("Download limit", false)] {
+                            ui.menu_button(label, |ui| {
+                                for kib in LIMIT_PRESETS {
+                                    let text = if kib == 0 {
+                                        "Unlimited".to_owned()
+                                    } else {
+                                        format!("{kib} kB/s")
+                                    };
+                                    if ui.button(text).clicked() {
+                                        self.set_limit(up, kib);
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        }
+                    },
+                )
+                .response
+                .on_hover_text("Speeds; click to set the limits");
                 ui.separator();
                 ui.label(format!(
                     "Users: {}  Files: {}",
                     s.ed2k_users + s.kad_users,
                     s.ed2k_files + s.kad_files
+                ))
+                .on_hover_text(format!(
+                    "eD2k: {} users, {} files\nKad: {} users, {} files, {} nodes",
+                    s.ed2k_users, s.ed2k_files, s.kad_users, s.kad_files, s.kad_nodes
+                ));
+                ui.separator();
+                ui.label(format!(
+                    "Session: ↑ {} ↓ {}",
+                    crate::fmt::bytes(s.session_sent),
+                    crate::fmt::bytes(s.session_received)
+                ))
+                .on_hover_text(format!(
+                    "In all: sent {}, received {}\nUp for {}",
+                    crate::fmt::bytes(s.total_sent),
+                    crate::fmt::bytes(s.total_received),
+                    crate::fmt::duration(s.uptime_secs)
                 ));
                 ui.separator();
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -551,6 +1027,38 @@ impl App {
             egui::Frame::group(ui.style()).inner_margin(16.0).show(ui, |ui| {
                 ui.set_width(FORM_WIDTH - 32.0);
                 egui::Grid::new("connect").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                    if !self.settings.profiles.is_empty() {
+                        ui.label("Saved");
+                        let mut pick = None;
+                        let mut forget = None;
+                        ui.add_enabled_ui(!connecting, |ui| {
+                            egui::ComboBox::from_id_salt("profiles")
+                                .selected_text("Pick a daemon…")
+                                .show_ui(ui, |ui| {
+                                    for (i, p) in self.settings.profiles.iter().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .selectable_label(false, format!("{} ({}:{})", p.name, p.host, p.port))
+                                                .clicked()
+                                            {
+                                                pick = Some(p.clone());
+                                            }
+                                            if ui.small_button("✖").on_hover_text("Forget it").clicked() {
+                                                forget = Some(i);
+                                            }
+                                        });
+                                    }
+                                });
+                        });
+                        if let Some(p) = pick {
+                            self.settings.host = p.host;
+                            self.settings.port = p.port;
+                        }
+                        if let Some(i) = forget {
+                            self.settings.profiles.remove(i);
+                        }
+                        ui.end_row();
+                    }
                     ui.label("Host");
                     ui.add_enabled(!connecting, egui::TextEdit::singleline(&mut self.settings.host).desired_width(240.0));
                     ui.end_row();
@@ -577,10 +1085,33 @@ impl App {
                     if connecting {
                         ui.spinner();
                         ui.label("Connecting and authenticating…");
-                    } else if ui.button(RichText::new("Connect").size(15.0)).clicked() {
-                        self.connect();
+                    } else {
+                        if ui.button(RichText::new("Connect").size(15.0)).clicked() {
+                            self.connect();
+                        }
+                        let host = self.settings.host.trim().to_owned();
+                        let port = self.settings.port;
+                        if ui
+                            .add_enabled(
+                                can_save_profile(&self.settings.profiles, &host, port),
+                                egui::Button::new("Save this daemon"),
+                            )
+                            .on_hover_text("Keep its host and port to pick later (not its password)")
+                            .clicked()
+                        {
+                            add_profile(&mut self.settings.profiles, &host, port);
+                        }
                     }
                 });
+                if let Some((tries, at)) = self.reconnect.filter(|_| !connecting) {
+                    ui.horizontal(|ui| {
+                        let secs = at.saturating_duration_since(Instant::now()).as_secs();
+                        ui.label(format!("Reconnecting in {secs}s (try {})", tries + 1));
+                        if ui.button("Stop").clicked() {
+                            self.forget_session();
+                        }
+                    });
+                }
                 if let Conn::Disconnected { error: Some(e) } = &self.conn {
                     ui.add_space(8.0);
                     ui.colored_label(Color32::from_rgb(210, 70, 70), e);
@@ -623,11 +1154,23 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        ctx.set_theme(match self.settings.theme {
+            Theme::System => egui::ThemePreference::System,
+            Theme::Light => egui::ThemePreference::Light,
+            Theme::Dark => egui::ThemePreference::Dark,
+        });
+        let zoom = clamp_zoom(self.settings.zoom);
+        if (ctx.zoom_factor() - zoom).abs() > f32::EPSILON {
+            ctx.set_zoom_factor(zoom);
+        }
         self.drain_updates();
+        self.reconnect_if_due(ctx);
         if !self.connected() {
             self.connect_dialog(ctx);
             return;
         }
+        self.shortcuts(ctx);
+        self.dropped_links(ctx);
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.add_space(4.0);
             self.toolbar(ui);
@@ -648,6 +1191,7 @@ impl eframe::App for App {
         self.category_dialog(ctx);
         self.comment_dialog(ctx);
         self.rename_dialog(ctx);
+        self.details_dialog(ctx);
         self.notices(ctx);
     }
 
@@ -655,6 +1199,193 @@ impl eframe::App for App {
         if !self.settings.remember_password {
             self.settings.password_digest = None;
         }
+        let sorting: std::collections::BTreeMap<String, (usize, bool)> = self
+            .tables()
+            .into_iter()
+            .map(|(name, t)| (name.to_owned(), (t.sort_col, t.descending)))
+            .collect();
+        self.settings.sorting = sorting;
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::{add_profile, can_save_profile, Settings};
+
+    /// Settings saved before the saved daemons existed still load, as
+    /// they were; the new list starts empty.
+    #[test]
+    fn older_settings_still_load() {
+        let old = r#"(host:"nas.local",port:4713,remember_password:false,password_digest:None,page:Shared)"#;
+        let s: Settings = ron::from_str(old).unwrap();
+        assert_eq!((s.host.as_str(), s.port), ("nas.local", 4713));
+        assert!(s.profiles.is_empty());
+        assert_eq!((s.theme, s.zoom), (super::Theme::System, 1.0), "defaults");
+        assert!(s.sorting.is_empty());
+        let back: Settings = ron::from_str(&ron::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.host, "nas.local");
+    }
+
+    /// A daemon is saved once, named after its host (and port when not
+    /// the default).
+    #[test]
+    fn a_daemon_is_saved_once() {
+        let mut l = Vec::new();
+        add_profile(&mut l, "nas.local", 4712);
+        add_profile(&mut l, "nas.local", 4712);
+        add_profile(&mut l, "nas.local", 5000);
+        add_profile(&mut l, "", 4712);
+        let names: Vec<&str> = l.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["nas.local", "nas.local:5000"]);
+        assert!(!can_save_profile(&l, "nas.local", 5000));
+    }
+}
+
+#[cfg(test)]
+mod graph_tests {
+    use std::collections::VecDeque;
+
+    /// Only the samples within the span of the newest; none, none.
+    #[test]
+    fn the_graph_shows_its_span() {
+        let h: VecDeque<_> = (0..100).map(|t| (f64::from(t), 1.0, 2.0)).collect();
+        let s = super::in_span(&h, 10);
+        assert_eq!(s.len(), 11);
+        assert_eq!(s[0].0, 89.0);
+        assert!(super::in_span(&VecDeque::new(), 10).is_empty());
+        assert_eq!(
+            super::GRAPH_SPANS.last().unwrap().0 as usize,
+            super::HISTORY_LEN
+        );
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    /// Newest first, each once, at most ten; blanks not kept.
+    #[test]
+    fn searches_are_remembered_newest_first() {
+        let mut h = Vec::new();
+        for t in ["a", "b", " a ", ""] {
+            super::remember_search(&mut h, t);
+        }
+        assert_eq!(h, ["a", "b"]);
+        for i in 0..20 {
+            super::remember_search(&mut h, &i.to_string());
+        }
+        assert_eq!(h.len(), super::SEARCH_HISTORY);
+        assert_eq!(h[0], "19");
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    /// A zoom outside those offered is brought within them.
+    #[test]
+    fn the_zoom_stays_within_those_offered() {
+        assert_eq!(super::clamp_zoom(1.15), 1.15);
+        assert_eq!(super::clamp_zoom(9.0), 1.5);
+        assert_eq!(super::clamp_zoom(0.1), 0.85);
+        assert_eq!(super::clamp_zoom(f32::NAN), 1.0);
+    }
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    /// 5 s, doubling, capped at 2 minutes.
+    #[test]
+    fn reconnecting_waits_longer_each_time() {
+        let w: Vec<u64> = (0..8).map(|t| super::reconnect_wait(t).as_secs()).collect();
+        assert_eq!(w, [5, 10, 20, 40, 80, 120, 120, 120]);
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use remule_ec::model::{PartFile, PS_COMPLETE};
+
+    fn file(hash: u8, complete: bool) -> PartFile {
+        PartFile {
+            hash: [hash; 16],
+            name: format!("f{hash}"),
+            status: if complete { PS_COMPLETE } else { 0 },
+            ..Default::default()
+        }
+    }
+
+    /// Only a download that went from not complete to complete; one new
+    /// and already complete, or complete before too, is not told.
+    #[test]
+    fn a_completion_is_a_change() {
+        let before = [file(1, false), file(2, true), file(3, false)];
+        let now = [file(1, true), file(2, true), file(3, false), file(4, true)];
+        assert_eq!(super::newly_completed(&before, &now), ["f1"]);
+        assert!(super::newly_completed(&now, &now).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod drop_tests {
+    /// The links in a dropped file, each once; the rest left out.
+    #[test]
+    fn links_are_found_in_a_text() {
+        let text = "My list\n\
+                    ed2k://|file|a.iso|10|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/\n\
+                    see <MAGNET:?xt=urn:ed2k:aa&xl=1> too\n\
+                    ed2k://|file|a.iso|10|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/\n\
+                    http://example.org/not-a-link";
+        assert_eq!(
+            super::links_in(text),
+            [
+                "ed2k://|file|a.iso|10|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/",
+                "MAGNET:?xt=urn:ed2k:aa&xl=1",
+            ]
+        );
+        assert!(super::links_in("nothing here").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    /// No limit adds nothing; a limit is told in kB/s.
+    #[test]
+    fn limits_are_told_after_the_speed() {
+        assert_eq!(super::limit_suffix(0), "");
+        assert_eq!(super::limit_suffix(50 * 1024), " (max 50.0 kB/s)");
+        assert_eq!(super::LIMIT_PRESETS[0], 0, "unlimited first");
+    }
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::{Action, Shortcut};
+    use crate::worker::Page;
+
+    /// Ctrl+N is the toolbar's Nth page, no key is used twice.
+    #[test]
+    fn shortcuts_follow_the_toolbar() {
+        let keys = [
+            eframe::egui::Key::Num1,
+            eframe::egui::Key::Num2,
+            eframe::egui::Key::Num3,
+            eframe::egui::Key::Num4,
+            eframe::egui::Key::Num5,
+            eframe::egui::Key::Num6,
+        ];
+        for s in &Shortcut::ALL {
+            if let Action::Page(p) = s.action {
+                assert_eq!(s.key, keys[p as usize], "{p:?}");
+                assert!(s.command);
+            }
+        }
+        for (i, a) in Shortcut::ALL.iter().enumerate() {
+            for b in &Shortcut::ALL[i + 1..] {
+                assert!(a.key != b.key || a.command != b.command, "{:?}", a.key);
+            }
+        }
+        assert!(Shortcut::ALL
+            .iter()
+            .any(|s| s.action == Action::Page(Page::Messages)));
     }
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! A sortable, multi-select list: the role of aMule's `CMuleListCtrl`
 //! (click a header to sort, click again to reverse; Ctrl-click to extend the
-//! selection; right-click for the row menu; double-click for the default
+//! selection, Ctrl+A to select every row; right-click for the row menu; double-click for the default
 //! action).
 
 use std::cmp::Ordering;
@@ -62,6 +62,15 @@ pub fn show<T>(
     }
     let ctrl = ui.input(|i| i.modifiers.command);
     let mut double = None;
+
+    // Ctrl+A over the list selects every row, unless a text field has the
+    // keys.
+    if ui.ui_contains_pointer()
+        && !ui.ctx().wants_keyboard_input()
+        && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A))
+    {
+        state.selected = items.iter().map(id_of).collect();
+    }
 
     ui.push_id(salt, |ui| {
         let mut tb = TableBuilder::new(ui)
@@ -141,4 +150,51 @@ pub fn right(ui: &mut Ui, text: impl Into<egui::WidgetText>) {
 /// Case-insensitive name order, as the aMule lists sort names.
 pub fn by_name(a: &str, b: &str) -> Ordering {
     a.to_lowercase().cmp(&b.to_lowercase())
+}
+
+/// Whether `text` passes a list's filter: every word typed appears in it,
+/// whatever the case. An empty filter passes everything.
+pub fn matches(filter: &str, text: &str) -> bool {
+    let text = text.to_lowercase();
+    filter
+        .split_whitespace()
+        .all(|w| text.contains(&w.to_lowercase()))
+}
+
+/// A list's filter box: what is typed, a ✖ to clear it. `shown` of
+/// `total` rows pass.
+pub fn filter_box(ui: &mut Ui, salt: &str, filter: &mut String, shown: usize, total: usize) {
+    ui.push_id(salt, |ui| {
+        ui.label("🔎");
+        ui.add(
+            egui::TextEdit::singleline(filter)
+                .hint_text("filter")
+                .desired_width(160.0),
+        );
+        if !filter.is_empty() {
+            if ui
+                .small_button("✖")
+                .on_hover_text("Clear the filter")
+                .clicked()
+            {
+                filter.clear();
+            }
+            ui.label(RichText::new(format!("{shown} of {total}")).weak());
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every word, in any case, anywhere in the text.
+    #[test]
+    fn a_filter_needs_every_word() {
+        use super::matches;
+        assert!(matches("", "anything"));
+        assert!(matches("  ", "anything"));
+        assert!(matches("ubuntu", "Ubuntu 24.04 Desktop.iso"));
+        assert!(matches("iso UBUNTU", "Ubuntu 24.04 Desktop.iso"));
+        assert!(!matches("ubuntu debian", "Ubuntu 24.04 Desktop.iso"));
+        assert!(matches("24.04", "Ubuntu 24.04 Desktop.iso"));
+    }
 }

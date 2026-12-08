@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! The details windows (aMule's `FileDetailDialog`, `ClientDetailDialog`,
+//! a server's tooltip): a download's, a shared file's, a client's or a
+//! server's fields, label and value, as they were when opened.
+
+use eframe::egui::{self, RichText};
+use remule_ec::model::{self, PartFile, Server, SharedFile};
+use remule_ec::updates::Peer;
+
+use crate::app::App;
+use crate::fmt;
+
+/// A details window's title and rows.
+pub type Details = (String, Vec<(&'static str, String)>);
+
+/// How long ago a time (Unix seconds) was, as of `now`; 0 is never.
+pub fn ago(when: u64, now: u64) -> String {
+    if when == 0 {
+        "never".into()
+    } else if when >= now {
+        "now".into()
+    } else {
+        format!("{} ago", fmt::duration(now - when))
+    }
+}
+
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// A download's details.
+pub fn download(f: &PartFile, now: u64) -> Details {
+    let rows = vec![
+        ("Name", f.name.clone()),
+        ("Size", fmt::bytes(f.size)),
+        (
+            "Completed",
+            format!("{} ({:.1}%)", fmt::bytes(f.completed), f.progress() * 100.0),
+        ),
+        ("Transferred", fmt::bytes(f.transferred)),
+        ("Status", f.status_text().to_owned()),
+        ("Priority", model::priority_text(f.priority).to_owned()),
+        ("Speed", fmt::speed(f.speed)),
+        (
+            "Sources",
+            format!(
+                "{} ({} transferring, {} not current, {} A4AF)",
+                f.sources, f.sources_xfer, f.sources_not_current, f.sources_a4af
+            ),
+        ),
+        ("Parts available", f.available_parts.to_string()),
+        ("Last seen complete", ago(f.last_seen_complete, now)),
+        ("Last received", ago(f.last_received, now)),
+        ("Hash", model::hash_hex(&f.hash)),
+        ("Folder", f.path.clone()),
+        ("ed2k link", f.ed2k_link.clone()),
+    ];
+    (format!("Download: {}", f.name), rows)
+}
+
+/// What a shared file has sent in all, over its size.
+pub fn share_ratio(f: &SharedFile) -> f64 {
+    if f.size == 0 {
+        0.0
+    } else {
+        f.transferred_all as f64 / f.size as f64
+    }
+}
+
+/// A shared file's details.
+pub fn shared(f: &SharedFile) -> Details {
+    let ratio = share_ratio(f);
+    let rows = vec![
+        ("Name", f.name.clone()),
+        ("Size", fmt::bytes(f.size)),
+        ("Folder", f.path.clone()),
+        ("Priority", model::priority_text(f.priority).to_owned()),
+        (
+            "Requests",
+            format!("{} ({} in all)", f.requests, f.requests_all),
+        ),
+        (
+            "Accepted",
+            format!("{} ({} in all)", f.accepts, f.accepts_all),
+        ),
+        (
+            "Transferred",
+            format!(
+                "{} ({} in all, ratio {ratio:.2})",
+                fmt::bytes(f.transferred),
+                fmt::bytes(f.transferred_all)
+            ),
+        ),
+        ("Complete sources", f.complete_sources.to_string()),
+        ("Comment", f.comment.clone()),
+        ("Rating", "★".repeat(usize::from(f.rating))),
+        ("Hash", model::hash_hex(&f.hash)),
+        ("ed2k link", f.ed2k_link.clone()),
+    ];
+    (format!("Shared file: {}", f.name), rows)
+}
+
+/// A client's details.
+pub fn client(c: &Peer) -> Details {
+    let rows = vec![
+        ("User name", c.name.clone()),
+        ("User hash", model::hash_hex(&c.hash)),
+        ("Software", c.software_text()),
+        ("Address", c.address()),
+        ("Country", c.country.clone()),
+        ("Upload", c.upload_state_text().to_owned()),
+        ("Download", c.download_state_text().to_owned()),
+        ("File asked for", c.upload_file.clone()),
+        ("Their file name", c.remote_filename.clone()),
+        ("Queue place", c.waiting_position.to_string()),
+        ("Score", c.score.to_string()),
+        ("Their queue rank", c.remote_rank.to_string()),
+        (
+            "Sent to them",
+            format!(
+                "{} this session, {} in all",
+                fmt::bytes(c.session_up),
+                fmt::bytes(c.uploaded_total)
+            ),
+        ),
+        ("Received from them", fmt::bytes(c.downloaded_total)),
+        ("Friend", if c.is_friend { "yes" } else { "no" }.into()),
+        ("Connected", if c.connected { "yes" } else { "no" }.into()),
+    ];
+    (format!("Client: {}", c.name), rows)
+}
+
+/// A server's details.
+pub fn server(s: &Server) -> Details {
+    let rows = vec![
+        ("Name", s.name.clone()),
+        ("Address", s.address()),
+        ("Country", s.country.clone()),
+        ("Description", s.description.clone()),
+        ("Version", s.version.clone()),
+        ("Users", format!("{} of at most {}", s.users, s.max_users)),
+        ("Files", s.files.to_string()),
+        ("Ping", format!("{} ms", s.ping)),
+        ("Priority", s.priority_text().to_owned()),
+        ("Failed tries", s.failed.to_string()),
+        ("Static", if s.is_static { "yes" } else { "no" }.into()),
+    ];
+    (format!("Server: {}", s.name), rows)
+}
+
+impl App {
+    pub fn show_download(&mut self, f: &PartFile) {
+        self.details = Some(download(f, now()));
+    }
+
+    /// The details window, while one is open: its rows, each value
+    /// selectable for copying.
+    pub fn details_dialog(&mut self, ctx: &egui::Context) {
+        let Some((title, rows)) = &self.details else {
+            return;
+        };
+        let mut open = true;
+        egui::Window::new(title.as_str())
+            .id(egui::Id::new("details"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                egui::Grid::new("details_rows")
+                    .num_columns(2)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (label, value) in rows {
+                            ui.label(RichText::new(*label).strong());
+                            ui.add(egui::Label::new(value.as_str()).selectable(true).wrap());
+                            ui.end_row();
+                        }
+                    });
+            });
+        if !open {
+            self.details = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Never, now, or how long ago.
+    #[test]
+    fn times_are_told_as_how_long_ago() {
+        assert_eq!(ago(0, 1000), "never");
+        assert_eq!(ago(1000, 1000), "now");
+        assert_eq!(ago(10_000 - 3725, 10_000), "1h 2m ago");
+    }
+
+    /// A download's rows: its sources broken down, its times told.
+    #[test]
+    fn a_download_is_detailed() {
+        let f = PartFile {
+            name: "a.iso".into(),
+            size: 2048,
+            completed: 1024,
+            sources: 5,
+            sources_xfer: 2,
+            last_seen_complete: 940,
+            ..Default::default()
+        };
+        let (title, rows) = download(&f, 1000);
+        assert_eq!(title, "Download: a.iso");
+        let get = |k: &str| rows.iter().find(|r| r.0 == k).unwrap().1.clone();
+        assert_eq!(get("Completed"), "1.00 kB (50.0%)");
+        assert!(get("Sources").starts_with("5 (2 transferring"));
+        assert_eq!(get("Last seen complete"), "1m 0s ago");
+        assert_eq!(get("Last received"), "never");
+    }
+
+    /// A shared file's ratio: all it sent over its size.
+    #[test]
+    fn a_shared_file_tells_its_ratio() {
+        let f = SharedFile {
+            size: 1000,
+            transferred_all: 2500,
+            ..Default::default()
+        };
+        let (_, rows) = shared(&f);
+        let t = &rows.iter().find(|r| r.0 == "Transferred").unwrap().1;
+        assert!(t.ends_with("ratio 2.50)"), "{t}");
+    }
+}

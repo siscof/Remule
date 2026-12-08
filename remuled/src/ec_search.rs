@@ -930,6 +930,9 @@ pub struct ToDownload {
     pub sources: Vec<SocketAddrV4>,
     /// The Kad AICH root candidate, and the node that told it.
     pub kad_aich: Option<(ed2k_types::AichHash, std::net::Ipv4Addr)>,
+    /// The category asked for (`EC_TAG_PARTFILE_CAT`, read by name as
+    /// `Get_EC_Response_Search_Results_Download` reads it); 0 the default.
+    pub category: u32,
 }
 
 /// `EC_TAG_SEARCH_FILE_TYPE` to a server file type; "Any" or nothing is
@@ -1100,6 +1103,7 @@ fn downloads(req: &Packet, list: &Searches) -> (Packet, Vec<ToDownload>) {
     let mut out = Vec::new();
     let mut all_found = true;
     for t in &req.tags {
+        let category = t.child(EC_TAG_PARTFILE_CAT).map_or(0, |c| c.as_int() as u8);
         let found = match t.child(EC_TAG_SEARCHFILE) {
             Some(id) => list.find_for_download(Some(id.as_int() as u32), None),
             None => list.find_for_download(None, t.as_hash().map(Md4Hash)),
@@ -1111,6 +1115,7 @@ fn downloads(req: &Packet, list: &Searches) -> (Packet, Vec<ToDownload>) {
                 size: f.size,
                 sources: f.clients.clone(),
                 kad_aich: f.kad_aich,
+                category: category.into(),
             }),
             None => all_found = false,
         }

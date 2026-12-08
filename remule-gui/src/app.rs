@@ -99,6 +99,9 @@ pub struct Settings {
     /// Replies compressed even from a daemon on this machine or the LAN
     /// (amulegui's "Force ZLIB compression", `/EC/ForceZLIB`).
     pub force_zlib: bool,
+    /// Rows re-sorted as their values change (aMule's "Live column
+    /// sorting"); off, they stay put until a header is clicked.
+    pub live_sort: bool,
 }
 
 /// The graphs' line colours to start with.
@@ -185,6 +188,7 @@ impl Default for Settings {
             graph_colours: GRAPH_COLOURS,
             desktop_notify: false,
             force_zlib: false,
+            live_sort: true,
             sorting: Default::default(),
             hidden_columns: Default::default(),
             search_history: Vec::new(),
@@ -1313,6 +1317,8 @@ impl App {
                 ui.checkbox(&mut self.settings.version_in_title, "Version in the title");
                 ui.checkbox(&mut self.settings.prompt_on_exit, "Ask before quitting");
                 ui.checkbox(&mut self.settings.start_minimized, "Start minimized");
+                ui.checkbox(&mut self.settings.live_sort, "Live sorting")
+                    .on_hover_text("Rows move as their values change; off, they stay put until a header is clicked");
                 ui.checkbox(&mut self.settings.show_bars, "Progress bars");
                 ui.add_enabled_ui(self.settings.show_bars, |ui| {
                     ui.checkbox(&mut self.settings.show_percent, "Percentage on the progress bars");

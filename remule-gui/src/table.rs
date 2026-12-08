@@ -30,6 +30,34 @@ pub struct TableState {
     pub reset_widths: bool,
     /// The columns sized to their contents when next drawn.
     pub fit_widths: bool,
+    /// Without live sorting: the rows' order as last sorted, and the
+    /// sorting it was for.
+    pub held: Vec<u64>,
+    pub held_for: Option<(usize, bool)>,
+}
+
+/// Rows re-sorted as their values change (aMule's live column sorting);
+/// off, they keep their places until a header is clicked. Set from the
+/// settings each frame.
+pub static LIVE_SORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// The rows in the order held, those gone left out, new ones after them in
+/// the sorted order; `sorted` alone when the sorting changed. The ids, to
+/// hold next.
+pub fn held_order(
+    held: &[u64],
+    same_sort: bool,
+    sorted: Vec<usize>,
+    id: impl Fn(usize) -> u64,
+) -> Vec<usize> {
+    if !same_sort || held.is_empty() {
+        return sorted;
+    }
+    let place: std::collections::HashMap<u64, usize> = sorted.iter().map(|&i| (id(i), i)).collect();
+    let mut out: Vec<usize> = held.iter().filter_map(|h| place.get(h).copied()).collect();
+    let kept: BTreeSet<u64> = held.iter().copied().collect();
+    out.extend(sorted.into_iter().filter(|&i| !kept.contains(&id(i))));
+    out
 }
 
 impl TableState {
@@ -42,6 +70,8 @@ impl TableState {
             default_hidden: BTreeSet::new(),
             reset_widths: false,
             fit_widths: false,
+            held: Vec::new(),
+            held_for: None,
         }
     }
 
@@ -175,7 +205,20 @@ fn show_in<T>(
     mut menu: impl FnMut(&mut Ui, &T, &BTreeSet<u64>),
     parent_of: Option<fn(&T) -> Option<u64>>,
 ) -> Option<usize> {
-    let order = order(state, items, id_of, cols, parent_of);
+    let mut order = order(state, items, id_of, cols, parent_of);
+    // Not live: the rows where they were, until the sorting changes. (A
+    // list of rows and their children is always sorted afresh.)
+    if parent_of.is_none() && !LIVE_SORT.load(std::sync::atomic::Ordering::Relaxed) {
+        let key = Some((state.sort_col, state.descending));
+        order = held_order(&state.held, state.held_for == key, order, |i| {
+            id_of(&items[i])
+        });
+        state.held = order.iter().map(|&i| id_of(&items[i])).collect();
+        state.held_for = key;
+    } else {
+        state.held.clear();
+        state.held_for = None;
+    }
     let ctrl = ui.input(|i| i.modifiers.command);
     let mut double = None;
 
@@ -359,6 +402,24 @@ pub fn filter_box(ui: &mut Ui, salt: &str, filter: &mut String, shown: usize, to
 #[cfg(test)]
 mod tests {
     use super::TableState;
+
+    /// Held rows keep their places; gone ones drop out; new ones follow;
+    /// a new sorting starts afresh.
+    #[test]
+    fn rows_are_held_without_live_sorting() {
+        let id = |i: usize| [10u64, 20, 30, 40][i];
+        // Sorted now: 30, 10, 40 (20 gone); held: 10, 20, 30.
+        let sorted = vec![2, 0, 3];
+        assert_eq!(
+            super::held_order(&[10, 20, 30], true, sorted.clone(), id),
+            [0, 2, 3]
+        );
+        assert_eq!(
+            super::held_order(&[10, 20, 30], false, sorted.clone(), id),
+            sorted
+        );
+        assert_eq!(super::held_order(&[], true, sorted.clone(), id), sorted);
+    }
 
     /// Restored, a list hides what it started hiding, and its widths are
     /// forgotten once.

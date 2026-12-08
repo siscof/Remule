@@ -1987,6 +1987,19 @@ impl RemotePrefs {
     }
 }
 
+/// The remote-control page's tags with the new EC password's digest added
+/// to its group; the other pages as they are.
+pub fn with_ec_password(mut pages: Vec<Tag>, digest: [u8; 16]) -> Vec<Tag> {
+    for p in pages
+        .iter_mut()
+        .filter(|p| p.name == EC_TAG_PREFS_REMOTECTRL)
+    {
+        p.children
+            .push(Tag::hash(EC_TAG_EXTERNALCONN_PASSWD, digest));
+    }
+    pages
+}
+
 /// A download category (`Category_Struct`): 0 is the default, "all".
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Category {
@@ -3662,13 +3675,16 @@ impl Client {
     }
 
     /// The EC password changed (`EC_TAG_EXTERNALCONN_PASSWD`, the MD5 of
-    /// the new one as a hash, alone in the remote-control group): the next
-    /// login needs it. Only a session that logged in with the password may.
+    /// the new one as a hash): the next login needs it. Only a session that
+    /// logged in with the password may.
+    ///
+    /// Sent inside the remote-control page as just read, as amulegui sends
+    /// it: at full detail a flag left out reads as off, so a group holding
+    /// the password alone would also stop the web server and amuleapi.
     pub fn set_ec_password(&mut self, digest: &str) -> Result<(), Error> {
         let h = crate::srp::unhex_digest(digest)?;
-        self.set_prefs_pages(vec![
-            Tag::empty(EC_TAG_PREFS_REMOTECTRL).with(Tag::hash(EC_TAG_EXTERNALCONN_PASSWD, h))
-        ])
+        let page = self.remote_prefs()?;
+        self.set_prefs_pages(with_ec_password(page.to_tags(), h))
     }
 
     /// `server.met` fetched and merged (`EC_OP_SERVER_UPDATE_FROM_URL`):
@@ -4400,6 +4416,33 @@ mod search_progress_tests {
             assert_eq!(SearchKind::from_code(k.code()), Some(k));
         }
         assert_eq!(SearchKind::from_code(200), None);
+    }
+
+    /// The new EC password rides in the remote-control page as read, its
+    /// other settings kept.
+    #[test]
+    fn the_ec_password_goes_with_the_page_as_read() {
+        let r = RemotePrefs {
+            web_enabled: true,
+            api_enabled: true,
+            ..Default::default()
+        };
+        let pages = with_ec_password(r.to_tags(), [7; 16]);
+        let rc = pages
+            .iter()
+            .find(|p| p.name == EC_TAG_PREFS_REMOTECTRL)
+            .unwrap();
+        assert_eq!(
+            rc.child(EC_TAG_EXTERNALCONN_PASSWD).and_then(Tag::as_hash),
+            Some([7; 16])
+        );
+        assert_eq!(
+            rc.child_int(EC_TAG_WEBSERVER_AUTORUN),
+            1,
+            "the web server left running"
+        );
+        assert_eq!(rc.child_int(EC_TAG_AMULEAPI_AUTORUN), 1);
+        assert!(pages.iter().any(|p| p.name == EC_TAG_PREFS_ONLINESIG));
     }
 
     /// A result's rating as its sources give it, in aMule's words.

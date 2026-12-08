@@ -1172,6 +1172,10 @@ impl App {
                 // The next login needs the new one: kept as the saved one
                 // when a password is kept.
                 Update::EcPassword(d) => {
+                    // A reconnect logs in with the new one too.
+                    if let Some(o) = &mut self.session {
+                        o.password_digest = d.clone();
+                    }
                     if self.settings.remember_password {
                         self.settings.password_digest = Some(d);
                     }

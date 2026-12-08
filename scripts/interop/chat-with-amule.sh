@@ -10,7 +10,10 @@
 # OP_MESSAGE, kept in its chat sessions) and answers; the first sees the
 # answer. Then the other way round: who opens the connection changes. The
 # message filters that would hold a stranger's first message (captchas,
-# secure identification) are off on both.
+# secure identification) are off on both. Then, each time from a fresh
+# start of both, with captchas asked of strangers: the one that writes
+# first is sent a captcha, answers it wrong, is told so, and its message
+# is never shown; once each way.
 #
 # Usage: scripts/interop/chat-with-amule.sh
 # Environment:
@@ -64,9 +67,10 @@ fail() {
 }
 
 # An aMule config directory: no network, the EC listener, the chat filters
-# off.
+# off but the captchas when `captchas` is 1.
 config() {
-	local dir=$1 nick=$2 tcp=$3 ec=$4
+	local dir=$1 nick=$2 tcp=$3 ec=$4 captchas=$5
+	rm -rf "$dir"
 	mkdir -p "$dir/Temp" "$dir/Incoming" "$dir/share"
 	cat >"$dir/amule.conf" <<EOF
 [eMule]
@@ -88,8 +92,8 @@ NewVersionCheck=0
 FilterMessages=1
 MessagesFromFriendsOnly=0
 MessageFromValidSourcesOnly=0
-AdvancedSpamFilter=0
-MessageUseCaptchas=0
+AdvancedSpamFilter=$captchas
+MessageUseCaptchas=$captchas
 [ExternalConnect]
 AcceptExternalConnections=1
 ECAddress=127.0.0.1
@@ -100,25 +104,47 @@ EOF
 	printf '%s\n' "$dir/share" >"$dir/shareddir.dat"
 }
 
-config "$WORK/remuled" remuled-chat "$R_TCP" "$R_EC"
-config "$WORK/amuled" amuled-chat "$A_TCP" "$A_EC"
-"$REMULED" --config-dir "$WORK/remuled" >"$WORK/remuled.log" 2>&1 &
-PIDS+=($!)
-"$AMULED" --config-dir "$WORK/amuled" --log-stdout >"$WORK/amuled.log" 2>&1 &
-PIDS+=($!)
-
-# Up once each answers EC.
-for port in "$R_EC" "$A_EC"; do
-	for _ in $(seq 60); do
-		(exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break
-		sleep 1
+# Both daemons, fresh; up once each answers EC.
+start() {
+	local captchas=$1
+	config "$WORK/remuled" remuled-chat "$R_TCP" "$R_EC" "$captchas"
+	config "$WORK/amuled" amuled-chat "$A_TCP" "$A_EC" "$captchas"
+	"$REMULED" --config-dir "$WORK/remuled" >"$WORK/remuled.log" 2>&1 &
+	PIDS+=($!)
+	"$AMULED" --config-dir "$WORK/amuled" --log-stdout >"$WORK/amuled.log" 2>&1 &
+	PIDS+=($!)
+	for port in "$R_EC" "$A_EC"; do
+		for _ in $(seq 60); do
+			(exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break
+			sleep 1
+		done
 	done
-done
-sleep 2
+	sleep 2
+}
 
+stop() {
+	for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
+	for p in "${PIDS[@]}"; do
+		for _ in $(seq 20); do kill -0 "$p" 2>/dev/null || break; sleep 0.5; done
+		kill -9 "$p" 2>/dev/null || true
+	done
+	PIDS=()
+}
+
+start 0
 echo "--- remuled writes first ---"
 "$CHAT_CHECK" "$IP" "$R_EC" "$PASS" "$R_TCP" "$A_EC" "$PASS" "$A_TCP" || fail "remuled to amuled"
 echo "--- amuled writes first ---"
 # remuled kept its session (amuled closed its own): its new messages join it.
 "$CHAT_CHECK" "$IP" "$A_EC" "$PASS" "$A_TCP" "$R_EC" "$PASS" "$R_TCP" || fail "amuled to remuled"
-echo "PASS: remuled and amuled chatted, each writing first"
+stop
+
+echo "--- captchas: remuled writes first ---"
+start 1
+"$CHAT_CHECK" "$IP" "$R_EC" "$PASS" "$R_TCP" "$A_EC" "$PASS" "$A_TCP" captcha || fail "remuled solving amuled's captcha"
+stop
+echo "--- captchas: amuled writes first ---"
+start 1
+"$CHAT_CHECK" "$IP" "$A_EC" "$PASS" "$A_TCP" "$R_EC" "$PASS" "$R_TCP" captcha || fail "amuled solving remuled's captcha"
+stop
+echo "PASS: remuled and amuled chatted, each writing first, and asked each other captchas"

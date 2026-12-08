@@ -70,8 +70,9 @@ mod tests {
         b[22..26].copy_from_slice(&2u32.to_le_bytes());
         b[26] = 1;
         b[28] = 1;
-        b[54..58].copy_from_slice(&[255, 255, 255, 0]); // 0: white
-                                                        // Bottom row: black, white; top row: white, black.
+        // Entry 0 white, entry 1 black.
+        b[54..58].copy_from_slice(&[255, 255, 255, 0]);
+        // Bottom row: black, white; top row: white, black.
         b[62] = 0b1000_0000;
         b[66] = 0b0100_0000;
         let (w, h, px) = super::decode(&b).unwrap();

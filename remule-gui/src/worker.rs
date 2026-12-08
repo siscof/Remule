@@ -326,6 +326,7 @@ impl Loop {
                         shared_read: shared.clone(),
                         shared,
                         new_shared: Default::default(),
+                        new_server_url: String::new(),
                         page: crate::prefs::PrefsPage::General,
                     })
                 };

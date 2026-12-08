@@ -1108,3 +1108,26 @@ fn a_web_template_is_a_bare_name() {
         assert!(!is_bare_file_name(bad), "{bad}");
     }
 }
+
+/// `EC_TAG_SERVERS_URL_LIST` as aMule's `Apply` takes it: an empty
+/// container or a matching count, string children each a valid URL, kept
+/// once each; anything else refused.
+#[test]
+fn server_list_sources_are_checked_as_amule_checks_them() {
+    use crate::prefs::server_url_list;
+    let s = |u: &str| Tag::string(EC_TAG_STRING, u);
+    let (a, b) = ("http://example.org/a.met", "https://example.org/b.met");
+    let empty = Tag::empty(EC_TAG_SERVERS_URL_LIST)
+        .with(s(a))
+        .with(s(b))
+        .with(s(a));
+    assert_eq!(server_url_list(&empty), Some(vec![a.into(), b.into()]));
+    let counted = Tag::int(EC_TAG_SERVERS_URL_LIST, 1).with(s(a));
+    assert_eq!(server_url_list(&counted), Some(vec![a.into()]));
+    let miscounted = Tag::int(EC_TAG_SERVERS_URL_LIST, 2).with(s(a));
+    assert_eq!(server_url_list(&miscounted), None);
+    let bad = Tag::empty(EC_TAG_SERVERS_URL_LIST).with(s("ftp://example.org/x"));
+    assert_eq!(server_url_list(&bad), None);
+    let not_a_string = Tag::empty(EC_TAG_SERVERS_URL_LIST).with(Tag::int(EC_TAG_STRING, 1));
+    assert_eq!(server_url_list(&not_a_string), None);
+}

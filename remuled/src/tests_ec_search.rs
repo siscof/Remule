@@ -1416,6 +1416,29 @@ async fn remule_gui_s_preferences_against_a_running_daemon() {
         let (f3, s3) = c.file_and_server_prefs().unwrap();
         assert_eq!(f3, f2);
         assert_eq!(s3, s2);
+        // The server list's sources: kept once each, in order, and saved
+        // to addresses.dat; one not valid fails the request, nothing
+        // applied.
+        assert!(s3.urls.is_empty());
+        let mut s4 = s3.clone();
+        s4.urls = vec![
+            "http://127.0.0.1:1/a.met".into(),
+            "https://127.0.0.1:1/b.met".into(),
+            "http://127.0.0.1:1/a.met".into(),
+        ];
+        c.set_file_and_server_prefs(&f3, &s4).unwrap();
+        let (_, s5) = c.file_and_server_prefs().unwrap();
+        assert_eq!(s5.urls, s4.urls[..2]);
+        let mut s6 = s5.clone();
+        s6.urls.push("ftp://127.0.0.1/c.met".into());
+        s6.safe_connect = !s5.safe_connect;
+        let e = c
+            .set_file_and_server_prefs(&f3, &s6)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("Could not save server list sources"), "{e}");
+        let (_, s7) = c.file_and_server_prefs().unwrap();
+        assert_eq!(s7, s5, "nothing applied");
         // The Security page: aMule's defaults, then changed and read back.
         let sec = c.security_prefs().unwrap();
         assert_eq!(sec.can_see_shares, 2, "nobody");
@@ -1548,6 +1571,11 @@ async fn remule_gui_s_preferences_against_a_running_daemon() {
     // The password reached the config, though never read back.
     let conf = std::fs::read_to_string(d.0.join("amule.conf")).unwrap();
     assert!(conf.contains("ProxyPassword=secret"), "{conf}");
+    let sources = std::fs::read_to_string(d.0.join("addresses.dat")).unwrap();
+    assert_eq!(
+        sources,
+        "http://127.0.0.1:1/a.met\nhttps://127.0.0.1:1/b.met\n"
+    );
 }
 
 /// remule-gui's Folders page against a running remuled: the folders and

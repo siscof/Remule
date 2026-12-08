@@ -415,6 +415,8 @@ pub struct ServerPrefs {
     /// priority.
     pub autoconnect_static_only: bool,
     pub manual_high_prio: bool,
+    /// Where the list is updated from (`addresses.dat`), in order.
+    pub urls: Vec<String>,
 }
 
 impl ServerPrefs {
@@ -433,6 +435,16 @@ impl ServerPrefs {
             safe_connect: flag(EC_TAG_SERVERS_SAFE_SERVER_CONNECT),
             autoconnect_static_only: flag(EC_TAG_SERVERS_AUTOCONN_STATIC_ONLY),
             manual_high_prio: flag(EC_TAG_SERVERS_MANUAL_HIGH_PRIO),
+            urls: page
+                .and_then(|c| c.child(EC_TAG_SERVERS_URL_LIST))
+                .map(|l| {
+                    l.children
+                        .iter()
+                        .filter(|t| t.name == EC_TAG_STRING)
+                        .map(Tag::as_str)
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 
@@ -455,6 +467,11 @@ impl ServerPrefs {
                 self.autoconnect_static_only,
             ))
             .with(flag(EC_TAG_SERVERS_MANUAL_HIGH_PRIO, self.manual_high_prio))
+            .with(self.urls.iter().fold(
+                // An empty container: the daemon takes the list as it is.
+                Tag::empty(EC_TAG_SERVERS_URL_LIST),
+                |l, u| l.with(Tag::string(EC_TAG_STRING, u)),
+            ))
     }
 }
 

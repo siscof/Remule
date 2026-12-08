@@ -72,6 +72,16 @@ pub struct ImportArgs {
     pub remove_source: bool,
 }
 
+/// The hashes of the downloads already in `temp` (`GetFileByID`): one of
+/// them is not imported again.
+pub fn hashes_in(temp: &Path) -> Vec<ed2k_types::Md4Hash> {
+    scan(temp)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|f| f.read.ok().map(|(_, p)| p.hash))
+        .collect()
+}
+
 /// `CPartFile::CreatePartFile`'s number: the first from 1 whose
 /// `%03u.part.met` and `.part` are both free in `temp`.
 pub fn next_free_number(temp: &Path) -> u32 {
@@ -204,7 +214,16 @@ pub fn run(a: ImportArgs) -> Result<(), String> {
         .ok_or("--temp TEMP is needed to import (or --list to look)")?;
     std::fs::create_dir_all(&temp).map_err(|e| format!("{}: {e}", temp.display()))?;
     let mut ok = 0;
+    let mut have = hashes_in(&temp);
     for f in &found {
+        // `CONV_ALREADYEXISTS`: one the temp folder has is left alone.
+        if let Ok((_, p)) = &f.read {
+            if have.contains(&p.hash) {
+                println!("{}  not imported: already a download there", f.index);
+                continue;
+            }
+            have.push(p.hash);
+        }
         match import_one(f, &temp, a.remove_source) {
             Ok(met) => {
                 ok += 1;
@@ -298,6 +317,27 @@ mod tests {
         assert!(!from.0.join("003.part").exists() && !from.0.join("003.part.met").exists());
         assert!(!from.0.join("003.part.met.bak").exists());
         assert!(from.0.join("0031.part").exists());
+    }
+
+    /// A download the temp folder has is not brought in twice.
+    #[test]
+    fn a_download_there_already_is_skipped() {
+        let from = Dir::new("dupfrom");
+        let temp = Dir::new("duptemp");
+        std::fs::write(from.0.join("001.part.met"), met_bytes("a.iso", 4, 9)).unwrap();
+        std::fs::write(from.0.join("002.part.met"), met_bytes("b.iso", 4, 8)).unwrap();
+        std::fs::write(temp.0.join("005.part.met"), met_bytes("a.iso", 4, 9)).unwrap();
+        run(ImportArgs {
+            from: from.0.clone(),
+            list: false,
+            temp: Some(temp.0.clone()),
+            remove_source: false,
+        })
+        .unwrap();
+        let hashes = hashes_in(&temp.0);
+        assert_eq!(hashes.len(), 2, "b.iso added, a.iso not twice");
+        assert!(temp.0.join("001.part.met").exists());
+        assert!(!temp.0.join("002.part.met").exists());
     }
 
     /// A split download's parts put back together at their places.

@@ -849,6 +849,55 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     c.delete_category(index).map_err(e)?;
     println!("ok: a download put into a category and back");
 
+    // A friend added with its user hash, as the friends' form adds one,
+    // given the friend slot and back, then removed.
+    let fhash = [0x3Cu8; 16];
+    c.friend_add_peer(fhash, [198, 51, 100, 23], 4662, "GUI check friend")
+        .map_err(e)?;
+    let mut fu = Updates::default();
+    let friend = |c: &mut Client, fu: &mut Updates| -> R<Option<remule_ec::updates::Friend>> {
+        Ok(c.update(fu)
+            .map_err(e)?
+            .friends
+            .into_iter()
+            .find(|f| f.name == "GUI check friend"))
+    };
+    let mut found = None;
+    for _ in 0..40 {
+        found = friend(&mut c, &mut fu)?;
+        if found.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let f = found.ok_or("never: the friend listed")?;
+    check(
+        f.hash == Some(fhash),
+        format!("the friend's hash {:?}", f.hash),
+    )?;
+    c.friend_slot(f.ecid, true).map_err(e)?;
+    let mut slotted = false;
+    for _ in 0..40 {
+        if friend(&mut c, &mut fu)?.is_some_and(|f| f.friend_slot) {
+            slotted = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    check(slotted, "never: the friend slot given")?;
+    c.friend_slot(f.ecid, false).map_err(e)?;
+    c.friend_remove(f.ecid).map_err(e)?;
+    let mut gone = false;
+    for _ in 0..40 {
+        if friend(&mut c, &mut fu)?.is_none() {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    check(gone, "never: the friend removed")?;
+    println!("ok: a friend added with its hash, given the slot, removed");
+
     if shutdown {
         // As the GUI's ⏻ asks it.
         c.shutdown().map_err(e)?;

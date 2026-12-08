@@ -5617,7 +5617,7 @@ impl App {
             .cloned()
             .collect();
         let friends = &friends;
-        table::show(
+        let dbl = table::show(
             ui,
             "friends",
             &mut self.friends_table,
@@ -5663,6 +5663,13 @@ impl App {
                 }
             },
         );
+        // `CFriendListCtrl::OnItemActivated`: a message to the friend.
+        if let Some(f) = dbl.and_then(|i| friends.get(i)).filter(|_| chat) {
+            write = Some((
+                remule_ec::chat::ChatTarget::new(f.hash, f.ip, f.port),
+                f.name.clone(),
+            ));
+        }
         if friend_details.is_some() {
             self.details = friend_details;
         }

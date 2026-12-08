@@ -1389,7 +1389,11 @@ async fn remule_gui_s_preferences_against_a_running_daemon() {
         assert_ne!(before.tcp_port, 0);
         assert!(before.ed2k);
         let mut p = before.clone();
+        assert!(before.user_hash.is_some(), "our user hash told");
+        assert!(before.version_check_available && before.check_new_version);
         p.nick = "gui nick".into();
+        p.hostname = "me.example".into();
+        p.check_new_version = false;
         p.max_upload = 50;
         p.max_download = 200;
         p.max_sources_per_file = 123;
@@ -1486,6 +1490,10 @@ async fn remule_gui_s_preferences_against_a_running_daemon() {
         t2.write_buffer_limit_mib = Some(64);
         c.set_tweak_prefs(&t2).unwrap();
         assert_eq!(c.tweak_prefs().unwrap(), t2);
+        // The debug categories are told (changing them is checked by
+        // gui_check, in a daemon of its own: here they are the test
+        // process's, shared by every daemon in it).
+        assert!(!t.debug_categories.is_empty(), "remuled tells them");
         let mut t3 = t2.clone();
         t3.source_reask_ms = 60000;
         c.set_tweak_prefs(&t3).unwrap();
@@ -1673,13 +1681,29 @@ async fn remule_gui_s_folders_against_a_running_daemon() {
 /// remule-gui's Networks page actions against a running remuled: a
 /// server list URL checked, Kad's start refused while Kad is off, a
 /// nodes.dat URL remembered, the IP filter reloaded and its URL
-/// remembered, the log emptied. Nothing is fetched from outside: the URLs
+/// remembered, the log emptied; a server made static and given a
+/// priority, by the ECID the update tells; the servers' messages read
+/// and cleared. Nothing is fetched from outside: the URLs
 /// given point at a closed local port.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remule_gui_s_network_actions_against_a_running_daemon() {
     let (_d, ec_port, daemon) = searching_daemon("gui-netacts", Vec::new()).await;
     tokio::task::spawn_blocking(move || {
         let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        let mut u = remule_ec::updates::Updates::default();
+        let ids = c.update(&mut u).unwrap().servers;
+        let srv = c.servers().unwrap().remove(0);
+        let id = ids
+            .iter()
+            .find(|i| i.ip == srv.ip && i.port == srv.port)
+            .expect("the server by its address");
+        assert!(!srv.is_static);
+        c.server_set_static(id.ecid, true).unwrap();
+        c.server_set_priority(id.ecid, 1).unwrap();
+        let after = c.servers().unwrap().remove(0);
+        assert!(after.is_static, "static");
+        assert_eq!(after.priority, 1, "high");
+
         let e = c.server_list_update("not a url").unwrap_err().to_string();
         assert!(e.contains("Invalid URL"), "{e}");
         let e = c.server_list_update("").unwrap_err().to_string();
@@ -1696,11 +1720,104 @@ async fn remule_gui_s_network_actions_against_a_running_daemon() {
         c.ipfilter_update(filter).unwrap();
         assert_eq!(c.security_prefs().unwrap().filter_url, filter);
 
+        let said = "gui-netacts: a server said this";
+        crate::applog::global().server_message(said);
+        assert!(c.server_info().unwrap().contains(said));
+        c.clear_server_info().unwrap();
+        assert!(!c.server_info().unwrap().contains(said));
+
         let marker = "gui-netacts: a line to clear";
         crate::applog::global().push(tracing::Level::INFO, marker);
         assert!(c.log().unwrap().contains(marker));
         c.reset_log().unwrap();
         assert!(!c.log().unwrap().contains(marker));
+        let _ = c.request(&Packet::new(EC_OP_SHUTDOWN));
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
+}
+
+/// remule-gui's file and server actions against a running remuled: a
+/// download renamed (a path refused); a shared file renamed on disk and
+/// verified; another deleted from disk (a stale request refused first);
+/// a download's A4AF sources swapped, and its auto swap flipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remule_gui_s_file_actions_against_a_running_daemon() {
+    let (d, ec_port, daemon) = searching_daemon("gui-fileacts", Vec::new()).await;
+    let incoming = d.0.join("Incoming");
+    std::fs::write(incoming.join("share me.txt"), b"some shared bytes").unwrap();
+    std::fs::write(incoming.join("delete me.txt"), b"bytes to delete").unwrap();
+    tokio::task::spawn_blocking(move || {
+        let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        let link = format!("ed2k://|file|Old%20Name.iso|5000000|{}|/", "AB".repeat(16));
+        c.add_links(&[link]).unwrap();
+        let find = |c: &mut Client, name: &str| {
+            c.download_queue()
+                .unwrap()
+                .into_iter()
+                .find(|f| f.name == name)
+        };
+        let f = find(&mut c, "Old Name.iso").expect("added");
+        c.rename_file(f.hash, "New Name.iso").unwrap();
+        assert!(find(&mut c, "New Name.iso").is_some(), "renamed");
+        assert!(c.rename_file(f.hash, "../escape.iso").is_err(), "a path");
+        assert!(find(&mut c, "New Name.iso").is_some(), "kept");
+
+        use remule_ec::model::PartFileCmd;
+        let target = [(f.hash, f.ecid)];
+        assert!(!f.a4af_auto);
+        c.partfile_cmd(PartFileCmd::SwapA4afAuto, &target).unwrap();
+        assert!(
+            find(&mut c, "New Name.iso").unwrap().a4af_auto,
+            "flipped on"
+        );
+        c.partfile_cmd(PartFileCmd::SwapA4afAuto, &target).unwrap();
+        assert!(!find(&mut c, "New Name.iso").unwrap().a4af_auto, "and off");
+        c.partfile_cmd(PartFileCmd::SwapA4afHere, &target).unwrap();
+        c.partfile_cmd(PartFileCmd::SwapA4afOthers, &target)
+            .unwrap();
+
+        c.shared_reload().unwrap();
+        let shared = |c: &mut Client, name: &str| {
+            for _ in 0..100 {
+                if let Some(f) = c
+                    .shared_files()
+                    .unwrap()
+                    .into_iter()
+                    .find(|f| f.name == name)
+                {
+                    return Some(f);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            None
+        };
+        let f = shared(&mut c, "share me.txt").expect("the file is shared");
+        c.verify_local_data(f.hash).unwrap();
+        c.rename_file(f.hash, "renamed.txt").unwrap();
+        assert!(
+            shared(&mut c, "renamed.txt").is_some(),
+            "renamed in the list"
+        );
+        assert!(incoming.join("renamed.txt").exists(), "renamed on disk");
+        assert!(!incoming.join("share me.txt").exists());
+
+        assert!(c
+            .info()
+            .echoed(remule_ec::codes::EC_TAG_CAN_DELETE_COMPLETE));
+        let g = shared(&mut c, "delete me.txt").expect("shared");
+        let mut stale = g.clone();
+        stale.name = "another name.txt".into();
+        assert!(c.delete_from_disk(&stale).is_err(), "not what was told");
+        assert!(incoming.join("delete me.txt").exists(), "kept");
+        c.delete_from_disk(&g).unwrap();
+        assert!(!incoming.join("delete me.txt").exists(), "deleted");
+        assert!(!c.shared_files().unwrap().iter().any(|f| f.hash == g.hash));
         let _ = c.request(&Packet::new(EC_OP_SHUTDOWN));
     })
     .await

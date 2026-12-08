@@ -213,6 +213,9 @@ pub struct PartFile {
     pub sources_not_current: u64,
     pub sources_xfer: u64,
     pub sources_a4af: u64,
+    /// Sources asked for another file swapped to this one when they can
+    /// be (`EC_TAG_PARTFILE_A4AFAUTO`).
+    pub a4af_auto: bool,
     pub available_parts: u64,
     pub last_seen_complete: u64,
     pub last_received: u64,
@@ -229,6 +232,14 @@ pub struct PartFile {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CorePrefs {
     pub nick: String,
+    /// The host name told to others (`YourHostname`).
+    pub hostname: String,
+    /// Look for a newer aMule at start; whether the daemon can at all
+    /// (told only; an old daemon says nothing: taken as able).
+    pub check_new_version: bool,
+    pub version_check_available: bool,
+    /// Our user hash, told only.
+    pub user_hash: Option<Hash>,
     pub tcp_port: u16,
     pub udp_port: u16,
     pub udp_disabled: bool,
@@ -258,6 +269,17 @@ impl CorePrefs {
             nick: general
                 .map(|g| g.child_str(EC_TAG_USER_NICK))
                 .unwrap_or_default(),
+            hostname: general
+                .map(|g| g.child_str(EC_TAG_USER_HOST))
+                .unwrap_or_default(),
+            check_new_version: general
+                .is_some_and(|g| g.child_int(EC_TAG_GENERAL_CHECK_NEW_VERSION) != 0),
+            version_check_available: general
+                .and_then(|g| g.child(EC_TAG_GENERAL_VERSION_CHECK_AVAILABLE))
+                .is_none_or(|t| t.as_int() != 0),
+            user_hash: general
+                .and_then(|g| g.child(EC_TAG_USER_HASH))
+                .and_then(Tag::as_hash),
             tcp_port: int(EC_TAG_CONN_TCP_PORT) as u16,
             udp_port: int(EC_TAG_CONN_UDP_PORT) as u16,
             udp_disabled: flag(EC_TAG_CONN_UDP_DISABLE),
@@ -280,7 +302,15 @@ impl CorePrefs {
         let flag = |t: u16, on: bool| Tag::int(t, on.into());
         Packet::new(EC_OP_SET_PREFERENCES)
             .with_detail(EC_DETAIL_FULL)
-            .with(Tag::empty(EC_TAG_PREFS_GENERAL).with(Tag::string(EC_TAG_USER_NICK, &self.nick)))
+            .with(
+                Tag::empty(EC_TAG_PREFS_GENERAL)
+                    .with(Tag::string(EC_TAG_USER_NICK, &self.nick))
+                    .with(Tag::string(EC_TAG_USER_HOST, &self.hostname))
+                    .with(Tag::int(
+                        EC_TAG_GENERAL_CHECK_NEW_VERSION,
+                        self.check_new_version.into(),
+                    )),
+            )
             .with(
                 Tag::empty(EC_TAG_PREFS_CONNECTIONS)
                     .with(Tag::int(EC_TAG_CONN_TCP_PORT, self.tcp_port.into()))
@@ -789,6 +819,11 @@ pub struct TweakPrefs {
     /// Milliseconds before asking Kad, and a source, again.
     pub kad_reask_ms: u32,
     pub source_reask_ms: u32,
+    /// The daemon's debug log categories, each on or off, and whether
+    /// verbose lines go to the logfile only; empty when it tells none
+    /// (an older daemon: then nothing of them is sent).
+    pub debug_categories: Vec<(String, bool)>,
+    pub verbose_logfile_only: bool,
 }
 
 impl TweakPrefs {
@@ -807,6 +842,28 @@ impl TweakPrefs {
             kad_max_searches: int(EC_TAG_CORETW_KAD_MAX_SEARCHES),
             kad_reask_ms: int(EC_TAG_CORETW_KAD_REASK_MS),
             source_reask_ms: int(EC_TAG_CORETW_SOURCE_REASK_MS),
+            debug_categories: {
+                let list = |t: u16| -> Vec<String> {
+                    page.and_then(|c| c.child(t))
+                        .map(|l| {
+                            l.children
+                                .iter()
+                                .filter(|c| c.name == EC_TAG_STRING)
+                                .map(Tag::as_str)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let on = list(EC_TAG_CORETW_DEBUG_CATEGORIES_ENABLED);
+                list(EC_TAG_CORETW_DEBUG_CATEGORIES)
+                    .into_iter()
+                    .map(|n| {
+                        let enabled = on.contains(&n);
+                        (n, enabled)
+                    })
+                    .collect()
+            },
+            verbose_logfile_only: int(EC_TAG_CORETW_VERBOSE_LOGFILE) != 0,
         }
     }
 
@@ -826,6 +883,24 @@ impl TweakPrefs {
             .with(int(EC_TAG_CORETW_SOURCE_REASK_MS, self.source_reask_ms));
         if let Some(mib) = self.write_buffer_limit_mib {
             t = t.with(int(EC_TAG_CORETW_WRITE_BUFFER_LIMIT_MIB, mib));
+        }
+        // `ApplyDebugSettingsTags`: those listed on, the rest off; as
+        // `MakeStringListTag` makes it, a count of strings.
+        if !self.debug_categories.is_empty() {
+            let on: Vec<&String> = self
+                .debug_categories
+                .iter()
+                .filter(|(_, e)| *e)
+                .map(|(n, _)| n)
+                .collect();
+            let mut list = Tag::int(EC_TAG_CORETW_DEBUG_CATEGORIES_ENABLED, on.len() as u64);
+            list.children = on.iter().map(|n| Tag::string(EC_TAG_STRING, n)).collect();
+            t = t
+                .with(Tag::int(
+                    EC_TAG_CORETW_VERBOSE_LOGFILE,
+                    self.verbose_logfile_only.into(),
+                ))
+                .with(list);
         }
         t
     }
@@ -1107,6 +1182,7 @@ impl PartFile {
             sources_not_current: t.child_int(EC_TAG_PARTFILE_SOURCE_COUNT_NOT_CURRENT),
             sources_xfer: t.child_int(EC_TAG_PARTFILE_SOURCE_COUNT_XFER),
             sources_a4af: t.child_int(EC_TAG_PARTFILE_SOURCE_COUNT_A4AF),
+            a4af_auto: t.child_int(EC_TAG_PARTFILE_A4AFAUTO) != 0,
             available_parts: t.child_int(EC_TAG_PARTFILE_AVAILABLE_PARTS),
             last_seen_complete: t.child_int(EC_TAG_PARTFILE_LAST_SEEN_COMP),
             last_received: t.child_int(EC_TAG_PARTFILE_LAST_RECV),
@@ -1398,6 +1474,11 @@ pub enum PartFileCmd {
     Resume,
     Stop,
     Cancel,
+    /// Every source asked for another file (A4AF) swapped to this one
+    /// now; to the others; swapped automatically from now on, or not.
+    SwapA4afHere,
+    SwapA4afOthers,
+    SwapA4afAuto,
 }
 
 impl Client {
@@ -1453,6 +1534,10 @@ impl Client {
             PartFileCmd::Resume => EC_OP_PARTFILE_RESUME,
             PartFileCmd::Stop => EC_OP_PARTFILE_STOP,
             PartFileCmd::Cancel => EC_OP_PARTFILE_DELETE,
+            PartFileCmd::SwapA4afHere => EC_OP_PARTFILE_SWAP_A4AF_THIS,
+            PartFileCmd::SwapA4afOthers => EC_OP_PARTFILE_SWAP_A4AF_OTHERS,
+            // Flips it, as amulegui's checked menu item does.
+            PartFileCmd::SwapA4afAuto => EC_OP_PARTFILE_SWAP_A4AF_THIS_AUTO,
         };
         let mut p = Packet::new(op);
         for &(h, id) in files {
@@ -1874,6 +1959,48 @@ impl Client {
     /// The daemon's log emptied (`EC_OP_RESET_LOG`).
     pub fn reset_log(&mut self) -> Result<(), Error> {
         check(self.request(&Packet::new(EC_OP_RESET_LOG))?).map(drop)
+    }
+
+    /// A file renamed (`EC_OP_RENAME_FILE`, as amulegui's `RenameFile`
+    /// sends it): a download in progress, or a complete shared file on
+    /// disk. The name must be a plain file name.
+    pub fn rename_file(&mut self, hash: Hash, name: &str) -> Result<(), Error> {
+        let p = Packet::new(EC_OP_RENAME_FILE)
+            .with(Tag::hash(EC_TAG_KNOWNFILE, hash))
+            .with(Tag::string(EC_TAG_PARTFILE_NAME, name));
+        check(self.request(&p)?).map(drop)
+    }
+
+    /// A shared file checked against its hashes (`EC_OP_VERIFY_LOCAL_DATA`):
+    /// answered at once, the outcome logged by the daemon.
+    pub fn verify_local_data(&mut self, hash: Hash) -> Result<(), Error> {
+        let p = Packet::new(EC_OP_VERIFY_LOCAL_DATA).with(Tag::hash(EC_TAG_KNOWNFILE, hash));
+        check(self.request(&p)?).map(drop)
+    }
+
+    /// A complete shared file deleted from disk (`EC_OP_KNOWNFILE_DELETE`,
+    /// as amulegui's `DeleteFileFromDisk` sends it): the daemon deletes it
+    /// only if its hash, ECID, folder and name still match what it told.
+    /// Only for a daemon that echoed `EC_TAG_CAN_DELETE_COMPLETE`.
+    pub fn delete_from_disk(&mut self, f: &SharedFile) -> Result<(), Error> {
+        let p = Packet::new(EC_OP_KNOWNFILE_DELETE)
+            .with(Tag::hash(EC_TAG_KNOWNFILE, f.hash))
+            .with(Tag::int(EC_TAG_ECID, f.ecid.into()))
+            .with(Tag::string(EC_TAG_KNOWNFILE_PATH, &f.path))
+            .with(Tag::string(EC_TAG_PARTFILE_NAME, &f.name));
+        check(self.request(&p)?).map(drop)
+    }
+
+    /// The servers' messages so far (`EC_OP_GET_SERVERINFO`): the whole
+    /// text, as amuled keeps it.
+    pub fn server_info(&mut self) -> Result<String, Error> {
+        let reply = check(self.request(&Packet::new(EC_OP_GET_SERVERINFO))?)?;
+        Ok(reply.tags.first().map(Tag::as_str).unwrap_or_default())
+    }
+
+    /// The servers' messages emptied (`EC_OP_CLEAR_SERVERINFO`).
+    pub fn clear_server_info(&mut self) -> Result<(), Error> {
+        check(self.request(&Packet::new(EC_OP_CLEAR_SERVERINFO))?).map(drop)
     }
 
     /// The Folders page.

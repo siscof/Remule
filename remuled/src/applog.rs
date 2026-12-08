@@ -258,6 +258,11 @@ pub const CATEGORIES: &[&str] = &[
     "Verify Local Data",
 ];
 
+/// Held by each test that changes the categories enabled: they are the
+/// process's, and tests run side by side.
+#[cfg(test)]
+pub static CATEGORIES_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The categories enabled (`/Debug/Cat_<name>`, all off by default).
 static ENABLED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
 

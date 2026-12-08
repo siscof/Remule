@@ -222,6 +222,7 @@ impl App {
         let mut prio: Option<u8> = None;
         let mut cancel = false;
         let mut copy_links: Option<String> = None;
+        let mut rename: Option<(model::Hash, String)> = None;
         let mut set_cat: Option<(Vec<(model::Hash, u32)>, u32)> = None;
         // The category tab shown: its downloads only (0, "All": every one).
         let shown_cat = u64::from(self.category_shown);
@@ -244,7 +245,7 @@ impl App {
                     downloads,
                     pf_id,
                     &cols,
-                    |ui, _f, sel| {
+                    |ui, f, sel| {
                         let targets: Vec<(model::Hash, u32)> = downloads
                             .iter()
                             .filter(|f| sel.contains(&pf_id(f)))
@@ -273,6 +274,26 @@ impl App {
                                 }
                             }
                         });
+                        // aMule's extended options: sources asked for
+                        // another file (A4AF).
+                        ui.menu_button("A4AF sources", |ui| {
+                            if ui.button("Swap every A4AF to this file now").clicked() {
+                                action = Some((PartFileCmd::SwapA4afHere, targets.clone()));
+                                ui.close_menu();
+                            }
+                            let mut auto = f.a4af_auto;
+                            if ui
+                                .checkbox(&mut auto, "Swap every A4AF to this file (Auto)")
+                                .clicked()
+                            {
+                                action = Some((PartFileCmd::SwapA4afAuto, targets.clone()));
+                                ui.close_menu();
+                            }
+                            if ui.button("Swap every A4AF to any other file now").clicked() {
+                                action = Some((PartFileCmd::SwapA4afOthers, targets.clone()));
+                                ui.close_menu();
+                            }
+                        });
                         if categories.len() > 1 {
                             ui.menu_button("Set category", |ui| {
                                 for c in &categories {
@@ -289,6 +310,17 @@ impl App {
                             });
                         }
                         ui.separator();
+                        let one = downloads
+                            .iter()
+                            .filter(|f| sel.contains(&pf_id(f)))
+                            .collect::<Vec<_>>();
+                        if ui
+                            .add_enabled(one.len() == 1, egui::Button::new("Rename…"))
+                            .clicked()
+                        {
+                            rename = one.first().map(|f| (f.hash, f.name.clone()));
+                            ui.close_menu();
+                        }
                         if ui.button("Copy ed2k link").clicked() {
                             copy_links = Some(
                                 downloads
@@ -338,6 +370,9 @@ impl App {
         if let Some((t, cat)) = set_cat {
             self.worker
                 .job(move |c| c.set_download_category(&t, cat).map(|()| String::new()));
+        }
+        if let Some((hash, name)) = rename {
+            self.rename_edit = Some((hash, name.clone(), name));
         }
         ui.separator();
         self.clients_panel(ui);
@@ -858,6 +893,53 @@ impl App {
         }
     }
 
+    /// Asked before deleting shared files from disk: it cannot be undone.
+    pub fn delete_dialog(&mut self, ctx: &egui::Context) {
+        let Some(files) = &self.confirm_delete else {
+            return;
+        };
+        let mut close = false;
+        egui::Window::new("Delete from disk?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Delete {} file(s) from the daemon's disk? This cannot be undone.",
+                    files.len()
+                ));
+                for f in files.iter().take(8) {
+                    ui.label(RichText::new(&f.name).weak());
+                }
+                if files.len() > 8 {
+                    ui.label(RichText::new(format!("… and {} more", files.len() - 8)).weak());
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(RichText::new("Delete").color(Color32::from_rgb(220, 80, 80)))
+                        .clicked()
+                    {
+                        let files = files.clone();
+                        self.worker.job(move |c| {
+                            for f in &files {
+                                c.delete_from_disk(f)?;
+                            }
+                            Ok(format!("Deleted {} file(s)", files.len()))
+                        });
+                        self.worker.refresh_shared();
+                        close = true;
+                    }
+                    if ui.button("Keep them").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close {
+            self.confirm_delete = None;
+        }
+    }
+
     // --------------------------------------------------------- Shared ---
 
     pub fn shared_page(&mut self, ui: &mut Ui) {
@@ -963,6 +1045,10 @@ impl App {
         let mut copy_links = None;
         let mut prio = None;
         let mut comment = None;
+        let mut rename: Option<(model::Hash, String)> = None;
+        let mut verify: Vec<model::Hash> = Vec::new();
+        let mut delete: Option<Vec<model::SharedFile>> = None;
+        let can_delete = self.can_delete_complete();
         let shared = &self.shared;
         // The files above, the selected one's comments below.
         let list_height = (ui.available_height() * 0.7).max(160.0);
@@ -977,6 +1063,42 @@ impl App {
                 |ui, f, sel| {
                     if ui.button("Comment and rate…").clicked() {
                         comment = Some((f.hash, f.name.clone(), f.comment.clone(), f.rating));
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(sel.len() == 1, egui::Button::new("Rename…"))
+                        .clicked()
+                    {
+                        rename = Some((f.hash, f.name.clone()));
+                        ui.close_menu();
+                    }
+                    if ui
+                        .button("Verify local data")
+                        .on_hover_text(
+                            "Check the files against their hashes; the outcome is logged",
+                        )
+                        .clicked()
+                    {
+                        verify = shared
+                            .iter()
+                            .filter(|f| sel.contains(&sf_id(f)))
+                            .map(|f| f.hash)
+                            .collect();
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(can_delete, egui::Button::new("Delete from disk…"))
+                        .on_disabled_hover_text("The daemon does not delete files")
+                        .clicked()
+                    {
+                        delete = Some(
+                            shared
+                                .iter()
+                                .filter(|f| sel.contains(&sf_id(f)))
+                                .cloned()
+                                .collect(),
+                        );
                         ui.close_menu();
                     }
                     if ui.button("Copy ed2k link").clicked() {
@@ -1024,6 +1146,21 @@ impl App {
         }
         if comment.is_some() {
             self.comment_edit = comment;
+        }
+        if let Some((hash, name)) = rename {
+            self.rename_edit = Some((hash, name.clone(), name));
+        }
+        if let Some(files) = delete.filter(|f| !f.is_empty()) {
+            self.confirm_delete = Some(files);
+        }
+        if !verify.is_empty() {
+            let n = verify.len();
+            self.worker.job(move |c| {
+                for h in &verify {
+                    c.verify_local_data(*h)?;
+                }
+                Ok(format!("Verifying {n} file(s): see the log"))
+            });
         }
         ui.separator();
         self.shared_comments(ui);
@@ -1254,6 +1391,9 @@ impl App {
         let table_height = ui.available_height() - log_height - 40.0;
         let mut connect_to = None;
         let mut remove = None;
+        let mut set_static: Option<(u32, bool)> = None;
+        let mut set_prio: Option<(u32, u32)> = None;
+        let server_ids = &self.server_ids;
         let servers = &self.servers;
         ui.allocate_ui(egui::vec2(ui.available_width(), table_height), |ui| {
             if let Some(cur) = current {
@@ -1288,6 +1428,29 @@ impl App {
                         ui.close_menu();
                     }
                     ui.separator();
+                    // By its ECID, as amulegui addresses it; known once the
+                    // incremental update has told it.
+                    let ecid = server_ids
+                        .iter()
+                        .find(|i| i.ip == s.ip && i.port == s.port)
+                        .map(|i| i.ecid);
+                    ui.add_enabled_ui(ecid.is_some(), |ui| {
+                        let mut on = s.is_static;
+                        if ui.checkbox(&mut on, "Static server").clicked() {
+                            set_static = ecid.map(|e| (e, on));
+                            ui.close_menu();
+                        }
+                        ui.menu_button("Priority", |ui| {
+                            // SRV_PR_*: 2 low, 0 normal, 1 high.
+                            for (label, p) in [("Low", 2), ("Normal", 0), ("High", 1)] {
+                                if ui.radio(u64::from(p) == s.priority, label).clicked() {
+                                    set_prio = ecid.map(|e| (e, p));
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    });
+                    ui.separator();
                     if ui.button("Remove server").clicked() {
                         remove = Some((s.ip, s.port));
                         ui.close_menu();
@@ -1303,6 +1466,14 @@ impl App {
                 c.server_connect(Some(target))
                     .map(|()| "Connecting…".to_owned())
             });
+        }
+        if let Some((ecid, on)) = set_static {
+            self.worker
+                .job(move |c| c.server_set_static(ecid, on).map(|()| String::new()));
+        }
+        if let Some((ecid, p)) = set_prio {
+            self.worker
+                .job(move |c| c.server_set_priority(ecid, p).map(|()| String::new()));
         }
         if let Some((ip, port)) = remove {
             self.worker
@@ -1395,11 +1566,18 @@ impl App {
         });
         ui.separator();
         ui.horizontal(|ui| {
-            ui.strong("aMule log");
+            ui.selectable_value(&mut self.show_server_info, false, "aMule log");
+            ui.selectable_value(&mut self.show_server_info, true, "Server info");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Clear log").clicked() {
-                    self.log.clear();
-                    self.worker.job(|c| c.reset_log().map(|()| String::new()));
+                if ui.button("Clear").clicked() {
+                    if self.show_server_info {
+                        self.server_info.clear();
+                        self.worker
+                            .job(|c| c.clear_server_info().map(|()| String::new()));
+                    } else {
+                        self.log.clear();
+                        self.worker.job(|c| c.reset_log().map(|()| String::new()));
+                    }
                 }
                 ui.separator();
                 if ui
@@ -1431,8 +1609,14 @@ impl App {
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                for l in &self.log {
-                    ui.label(RichText::new(l).monospace().size(12.0));
+                if self.show_server_info {
+                    for l in self.server_info.lines() {
+                        ui.label(RichText::new(l).monospace().size(12.0));
+                    }
+                } else {
+                    for l in &self.log {
+                        ui.label(RichText::new(l).monospace().size(12.0));
+                    }
                 }
             });
     }

@@ -138,6 +138,69 @@ pub fn file_fields(ui: &mut Ui, f: &mut FilePrefs) {
         });
 }
 
+/// Which of the dialog's requests have something to send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Changed {
+    pub core: bool,
+    pub network: bool,
+    pub files_servers: bool,
+    pub security: bool,
+    pub messages: bool,
+    pub tweaks: bool,
+    pub kad_geo: bool,
+    pub remote: bool,
+    pub shared: bool,
+    pub dirs: bool,
+}
+
+impl Changed {
+    pub const ALL: Changed = Changed {
+        core: true,
+        network: true,
+        files_servers: true,
+        security: true,
+        messages: true,
+        tweaks: true,
+        kad_geo: true,
+        remote: true,
+        shared: true,
+        dirs: true,
+    };
+
+    /// What differs between the settings read and those edited; a proxy
+    /// password typed is a change of its own.
+    pub fn between(read: &PrefsEdit, now: &PrefsEdit) -> Changed {
+        Changed {
+            core: read.core != now.core,
+            network: read.network != now.network || !now.proxy_password.is_empty(),
+            files_servers: read.files != now.files || read.servers != now.servers,
+            security: read.security != now.security,
+            messages: read.messages != now.messages,
+            tweaks: read.tweaks != now.tweaks,
+            kad_geo: read.kad_geo != now.kad_geo,
+            remote: read.remote != now.remote,
+            shared: now.shared != now.shared_read,
+            dirs: read.dirs != now.dirs,
+        }
+    }
+
+    pub fn any(&self) -> bool {
+        *self
+            != Changed {
+                core: false,
+                network: false,
+                files_servers: false,
+                security: false,
+                messages: false,
+                tweaks: false,
+                kad_geo: false,
+                remote: false,
+                shared: false,
+                dirs: false,
+            }
+    }
+}
+
 /// The Server list page's fields.
 pub fn server_fields(ui: &mut Ui, s: &mut ServerPrefs, new_url: &mut String) {
     ui.checkbox(&mut s.auto_update, "Update the server list at start");
@@ -463,6 +526,25 @@ pub fn tweak_fields(ui: &mut Ui, t: &mut TweakPrefs) {
             );
         });
     ui.checkbox(&mut t.verbose, "Verbose log");
+    if !t.debug_categories.is_empty() {
+        ui.add_enabled_ui(t.verbose, |ui| {
+            ui.checkbox(
+                &mut t.verbose_logfile_only,
+                "Verbose lines to the logfile only",
+            );
+            egui::CollapsingHeader::new("Debug categories")
+                .id_salt("debug_categories")
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(160.0)
+                        .show(ui, |ui| {
+                            for (name, on) in &mut t.debug_categories {
+                                ui.checkbox(on, name.as_str());
+                            }
+                        });
+                });
+        });
+    }
 }
 
 /// The Kad and GeoIP page's fields.
@@ -601,6 +683,13 @@ fn listener_text(r: &RemotePrefs) -> String {
     )
 }
 
+/// A name the daemon takes for a file (`IsBareFileName`): not empty, no
+/// folder in it, not `.` or `..`.
+pub fn plain_name(name: &str) -> bool {
+    let n = name.trim();
+    !n.is_empty() && n != "." && n != ".." && !n.contains(['/', '\\'])
+}
+
 /// The Security page's fields.
 pub fn security_fields(ui: &mut Ui, s: &mut SecurityPrefs) {
     ui.strong("IP filter");
@@ -684,7 +773,25 @@ pub fn fields(ui: &mut Ui, p: &mut CorePrefs) {
             ui.add(egui::TextEdit::singleline(&mut p.nick).desired_width(200.0));
             ui.label("");
             ui.end_row();
+            text(
+                ui,
+                "Host name",
+                &mut p.hostname,
+                "told to others; empty: none",
+            );
+            if let Some(h) = p.user_hash {
+                ui.label("User hash");
+                ui.label(egui::RichText::new(remule_ec::model::hash_hex(&h)).monospace());
+                ui.label("");
+                ui.end_row();
+            }
         });
+    ui.add_enabled_ui(p.version_check_available, |ui| {
+        ui.checkbox(&mut p.check_new_version, "Check for a newer aMule at start");
+    });
+    if !p.version_check_available {
+        ui.label(egui::RichText::new("The daemon was built without the version check.").weak());
+    }
     ui.separator();
     ui.strong("Connection");
     egui::Grid::new("prefs_conn").num_columns(3).show(ui, |ui| {
@@ -853,6 +960,53 @@ impl App {
         }
     }
 
+    /// The rename dialog, while a file is renamed: a download, or a
+    /// complete shared file.
+    pub fn rename_dialog(&mut self, ctx: &egui::Context) {
+        let Some((hash, old, new)) = self.rename_edit.as_mut() else {
+            return;
+        };
+        let (hash, old) = (*hash, old.clone());
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        egui::Window::new("Rename")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(format!("New name for {old}:"));
+                let r = ui.add(egui::TextEdit::singleline(new).desired_width(360.0));
+                let ok = plain_name(new);
+                if !ok && !new.trim().is_empty() {
+                    ui.label(egui::RichText::new("A plain file name, not a path.").weak());
+                }
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(ok, egui::Button::new("Rename")).clicked() || (ok && enter) {
+                        apply = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if apply {
+            if let Some((_, _, new)) = self.rename_edit.take() {
+                let new = new.trim().to_owned();
+                self.worker.job(move |c| {
+                    c.rename_file(hash, &new)
+                        .map(|()| format!("Renamed to {new}"))
+                });
+                self.worker.refresh_shared();
+            }
+        }
+        if cancel || !open {
+            self.rename_edit = None;
+        }
+    }
+
     /// The category dialog (`CatDialog`), while a category is edited.
     pub fn category_dialog(&mut self, ctx: &egui::Context) {
         if self.category_edit.is_none() {
@@ -951,31 +1105,58 @@ impl App {
         }
         if apply {
             if let Some(mut p) = self.prefs_edit.clone() {
+                // Only the pages changed since they were read: an unchanged
+                // one is not sent back (all of them, when nothing was kept).
+                let ch = self
+                    .prefs_read
+                    .as_ref()
+                    .map_or(Changed::ALL, |r| Changed::between(r, &p));
                 if !p.proxy_password.is_empty() {
                     p.network.proxy_password = Some(std::mem::take(&mut p.proxy_password));
                 }
                 self.worker.job(move |c| {
-                    c.set_core_prefs(&p.core)?;
-                    c.set_network_prefs(&p.network)?;
-                    c.set_file_and_server_prefs(&p.files, &p.servers)?;
-                    c.set_security_prefs(&p.security)?;
-                    c.set_message_prefs(&p.messages)?;
-                    c.set_tweak_prefs(&p.tweaks)?;
-                    c.set_kad_geo_prefs(&p.kad_geo)?;
-                    c.set_remote_prefs(&p.remote)?;
+                    if !ch.any() {
+                        return Ok("Nothing changed".to_owned());
+                    }
+                    if ch.core {
+                        c.set_core_prefs(&p.core)?;
+                    }
+                    if ch.network {
+                        c.set_network_prefs(&p.network)?;
+                    }
+                    if ch.files_servers {
+                        c.set_file_and_server_prefs(&p.files, &p.servers)?;
+                    }
+                    if ch.security {
+                        c.set_security_prefs(&p.security)?;
+                    }
+                    if ch.messages {
+                        c.set_message_prefs(&p.messages)?;
+                    }
+                    if ch.tweaks {
+                        c.set_tweak_prefs(&p.tweaks)?;
+                    }
+                    if ch.kad_geo {
+                        c.set_kad_geo_prefs(&p.kad_geo)?;
+                    }
+                    if ch.remote {
+                        c.set_remote_prefs(&p.remote)?;
+                    }
                     if p.geoip_fetch {
                         c.geoip_update_now()?;
                     }
                     let mut told = String::new();
-                    if p.shared != p.shared_read {
+                    if ch.shared {
                         let refused = c.set_shared_dirs(&p.shared)?;
                         if !refused.is_empty() {
                             told = format!("Not shared:{}", refused_text(&refused));
                         }
                     }
                     // Last: a refused folder fails it, the rest applied.
-                    if let Err(e) = c.set_dir_prefs(&p.dirs) {
-                        told = format!("{e}\n{told}");
+                    if ch.dirs {
+                        if let Err(e) = c.set_dir_prefs(&p.dirs) {
+                            told = format!("{e}\n{told}");
+                        }
                     }
                     if told.is_empty() {
                         Ok("Preferences applied".to_owned())
@@ -1049,6 +1230,56 @@ mod tests {
             assert_eq!(page.name(), name);
         }
         assert_eq!(PrefsPage::from_name("nope"), None);
+    }
+
+    /// A file is renamed to a plain name only.
+    #[test]
+    fn a_new_name_is_a_plain_name() {
+        assert!(super::plain_name("film (2).mkv"));
+        for bad in ["", "  ", ".", "..", "a/b", "../x", "a\\b"] {
+            assert!(!super::plain_name(bad), "{bad}");
+        }
+    }
+
+    /// Only what was edited is sent: an untouched dialog sends nothing, a
+    /// page changed is sent alone, a proxy password typed sends the
+    /// network page.
+    #[test]
+    fn only_the_pages_changed_are_sent() {
+        use super::{Changed, PrefsEdit, PrefsPage};
+        let read = PrefsEdit {
+            core: Default::default(),
+            network: Default::default(),
+            proxy_password: String::new(),
+            files: Default::default(),
+            servers: Default::default(),
+            security: Default::default(),
+            dirs: Default::default(),
+            shared_read: Vec::new(),
+            shared: Vec::new(),
+            new_shared: Default::default(),
+            new_server_url: String::new(),
+            messages: Default::default(),
+            tweaks: Default::default(),
+            kad_geo: Default::default(),
+            remote: Default::default(),
+            geoip_fetch: false,
+            page: PrefsPage::General,
+        };
+        let mut now = read.clone();
+        assert!(!Changed::between(&read, &now).any());
+        now.page = PrefsPage::Security;
+        assert!(!Changed::between(&read, &now).any(), "a page looked at");
+        now.security.filter_level = 100;
+        let ch = Changed::between(&read, &now);
+        assert!(ch.security && !ch.core && !ch.dirs && ch.any());
+        let mut pw = read.clone();
+        pw.proxy_password = "secret".into();
+        assert!(Changed::between(&read, &pw).network);
+        let mut sh = read.clone();
+        sh.shared.push(Default::default());
+        let ch = Changed::between(&read, &sh);
+        assert!(ch.shared && !ch.dirs);
     }
 
     /// A number field keeps digits only, within its maximum.

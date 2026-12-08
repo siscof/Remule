@@ -81,6 +81,8 @@ pub struct App {
     pub downloads_table: TableState,
     pub link_input: String,
     pub confirm_cancel: Option<Vec<(remule_ec::model::Hash, u32, String)>>,
+    /// Shared files to delete from disk, once confirmed.
+    pub confirm_delete: Option<Vec<remule_ec::model::SharedFile>>,
 
     pub shared: Vec<SharedFile>,
     pub shared_table: TableState,
@@ -108,7 +110,11 @@ pub struct App {
     /// A shared file's comment and rating being edited: its hash and name,
     /// the comment, the rating.
     pub comment_edit: Option<(remule_ec::model::Hash, String, String, u8)>,
+    /// A file being renamed: its hash, its name, the name typed.
+    pub rename_edit: Option<(remule_ec::model::Hash, String, String)>,
     pub prefs_edit: Option<crate::prefs::PrefsEdit>,
+    /// The settings as read, to send only what was changed.
+    pub prefs_read: Option<crate::prefs::PrefsEdit>,
     /// `--prefs`: the dialog opened on this page once logged in.
     pub prefs_at_start: Option<crate::prefs::PrefsPage>,
     /// The download categories, the one shown (0: all), a new one's title.
@@ -116,6 +122,12 @@ pub struct App {
     pub category_shown: u32,
     pub new_category: String,
     pub clients: Vec<remule_ec::updates::Peer>,
+    /// The servers' ECIDs, by address (from the incremental update).
+    pub server_ids: Vec<remule_ec::updates::ServerId>,
+    /// The servers' messages, and whether they are shown instead of the
+    /// log.
+    pub server_info: String,
+    pub show_server_info: bool,
     pub clients_table: TableState,
     pub clients_tab: ClientsTab,
 
@@ -175,6 +187,7 @@ impl App {
             downloads_table: TableState::sorted_by(0, false),
             link_input: String::new(),
             confirm_cancel: None,
+            confirm_delete: None,
             shared: Vec::new(),
             shared_table: TableState::sorted_by(0, false),
             servers: Vec::new(),
@@ -191,12 +204,17 @@ impl App {
             prefs_open: false,
             category_edit: None,
             comment_edit: None,
+            rename_edit: None,
             prefs_edit: None,
+            prefs_read: None,
             prefs_at_start,
             categories: Vec::new(),
             category_shown: 0,
             new_category: String::new(),
             clients: Vec::new(),
+            server_ids: Vec::new(),
+            server_info: String::new(),
+            show_server_info: false,
             clients_table: TableState::default(),
             clients_tab: ClientsTab::Uploads,
             friends: Vec::new(),
@@ -317,6 +335,7 @@ impl App {
                             // For scripts (the CI's GUI tour): read and shown.
                             eprintln!("remule-gui: preferences read ({})", page.name());
                         }
+                        self.prefs_read = Some((*p).clone());
                         self.prefs_edit = Some(*p);
                     }
                 }
@@ -331,6 +350,8 @@ impl App {
                         .retain(|id| c.iter().any(|x| u64::from(x.ecid) == id));
                     self.clients = c;
                 }
+                Update::ServerIds(s) => self.server_ids = s,
+                Update::ServerInfo(t) => self.server_info = t,
                 Update::Friends(f) => {
                     self.friends_table
                         .retain(|id| f.iter().any(|x| u64::from(x.ecid) == id));
@@ -355,6 +376,13 @@ impl App {
 
     pub fn connected(&self) -> bool {
         matches!(self.conn, Conn::Connected(_))
+    }
+
+    /// Whether the daemon deletes complete files from disk (it echoed
+    /// `EC_TAG_CAN_DELETE_COMPLETE` at login, as amulegui checks).
+    pub fn can_delete_complete(&self) -> bool {
+        matches!(&self.conn, Conn::Connected(i)
+            if i.echoed(remule_ec::codes::EC_TAG_CAN_DELETE_COMPLETE))
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
@@ -615,9 +643,11 @@ impl eframe::App for App {
             Page::Messages => self.messages_page(ui),
         });
         self.cancel_dialog(ctx);
+        self.delete_dialog(ctx);
         self.prefs_dialog(ctx);
         self.category_dialog(ctx);
         self.comment_dialog(ctx);
+        self.rename_dialog(ctx);
         self.notices(ctx);
     }
 

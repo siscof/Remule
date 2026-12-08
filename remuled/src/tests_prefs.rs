@@ -1021,6 +1021,9 @@ async fn changed_ip_filter_settings_reach_the_client() {
 /// turns them on and off and is kept in `amule.conf`.
 #[test]
 fn debug_categories_are_listed_and_changed() {
+    let _categories = crate::applog::CATEGORIES_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let d = TempDir::new("debug-cats");
     let mut s = store(&d.0, "");
     crate::applog::set_enabled_categories(&["Servers"]);

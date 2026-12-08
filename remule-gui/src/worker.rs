@@ -61,6 +61,9 @@ pub enum Update {
     Prefs(Box<crate::prefs::PrefsEdit>),
     /// The upload slots, the queue and the sources' peers.
     Clients(Vec<remule_ec::updates::Peer>),
+    ServerIds(Vec<remule_ec::updates::ServerId>),
+    /// The servers' messages, whole.
+    ServerInfo(String),
     /// The outcome of a user command, for the notice area.
     Notice {
         ok: bool,
@@ -153,6 +156,7 @@ struct Due {
     tree: Option<Instant>,
     categories: Option<Instant>,
     search_tabs: Option<Instant>,
+    server_info: Option<Instant>,
 }
 
 fn stale(last: Option<Instant>, every: Duration) -> bool {
@@ -390,11 +394,23 @@ impl Loop {
         }
         // The incremental update: the friends and the clients, for the
         // pages that show them.
-        if matches!(page, Page::Messages | Page::Transfers) && stale(self.due.update, secs(2)) {
+        // The servers' messages, while the Networks page shows them (as
+        // amulegui asks while its server window is up).
+        if page == Page::Networks && stale(self.due.server_info, secs(3)) {
+            let text = c.server_info()?;
+            self.due.server_info = Some(Instant::now());
+            let _ = self.out.send(Update::ServerInfo(text));
+        }
+        // The servers' ECIDs too, for the Networks page's static and
+        // priority.
+        if matches!(page, Page::Messages | Page::Transfers | Page::Networks)
+            && stale(self.due.update, secs(2))
+        {
             let v = c.update(&mut self.updates)?;
             self.due.update = Some(Instant::now());
             let _ = self.out.send(Update::Friends(v.friends));
             let _ = self.out.send(Update::Clients(v.clients));
+            let _ = self.out.send(Update::ServerIds(v.servers));
         }
         // The shared list can be large; fetch it only for its own page.
         if page == Page::Shared && stale(self.due.shared, secs(10)) {

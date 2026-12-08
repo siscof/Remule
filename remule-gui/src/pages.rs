@@ -3391,15 +3391,45 @@ impl App {
                 },
             },
         ];
-        table::show(
+        let mut details = None;
+        let mut write = None;
+        let chat = self.chat_enabled;
+        let dbl = table::show(
             ui,
             "shared_peers",
             &mut self.shared_peers_table,
             &shown,
             |(c, _)| u64::from(c.ecid),
             &cols,
-            |_ui, _p, _sel| {},
+            |ui, (c, _), _sel| {
+                if ui.button("Details…").clicked() {
+                    details = Some(crate::details::client(c));
+                    ui.close_menu();
+                }
+                if chat && ui.button("Send message").clicked() {
+                    write = Some((
+                        remule_ec::chat::ChatTarget::new(Some(c.hash), c.ip, c.port),
+                        c.name.clone(),
+                    ));
+                    ui.close_menu();
+                }
+                if ui.button("Copy address").clicked() {
+                    copy(ui, c.address());
+                    ui.close_menu();
+                }
+            },
         );
+        // As the client lists: details on a double or middle click.
+        let picked = dbl.or(self.shared_peers_table.middle_clicked);
+        if let Some((c, _)) = picked.and_then(|i| shown.get(i)) {
+            details = Some(crate::details::client(c));
+        }
+        if details.is_some() {
+            self.details = details;
+        }
+        if let Some((to, name)) = write {
+            self.write_to(to, &name);
+        }
     }
 
     /// The selected shared file's comments: ours, and others' Kad notes,

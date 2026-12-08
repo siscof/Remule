@@ -1931,8 +1931,9 @@ impl eframe::App for App {
         // The tray icon, as wanted, with the state on hover.
         let stats = self.stats.as_ref().filter(|_| self.connected());
         let host = self.settings.host.clone();
+        let (nick, me) = (&self.nick, &self.identity);
         self.tray.sync(ctx, self.settings.tray, || {
-            crate::tray::status(stats, &host)
+            crate::tray::status(stats, &host, nick, me)
         });
         for a in self.tray.take_actions() {
             self.tray_action(a);

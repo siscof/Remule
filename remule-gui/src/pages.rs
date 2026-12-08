@@ -1444,6 +1444,7 @@ impl App {
         let mut all: Option<(PartFileCmd, u32)> = None;
         let mut cancel_all: Option<u32> = None;
         let mut open_folder: Option<std::path::PathBuf> = None;
+        let mut add_asked = false;
         let here = crate::local::daemon_is_here(&self.settings.host);
         ui.horizontal(|ui| {
             for c in &self.categories {
@@ -1504,6 +1505,11 @@ impl App {
                         open_folder = Some(folder);
                         ui.close_menu();
                     }
+                    // `MP_CAT_ADD`: the new category's name to type.
+                    if ui.button("Add category…").clicked() {
+                        add_asked = true;
+                        ui.close_menu();
+                    }
                     // `OnSetCatStatus`'s MP_CANCEL, asked first.
                     if ui
                         .add_enabled(n > 0, egui::Button::new("Cancel all…"))
@@ -1526,11 +1532,14 @@ impl App {
                 });
             }
             ui.separator();
-            ui.add(
+            let field = ui.add(
                 egui::TextEdit::singleline(&mut self.new_category)
                     .hint_text("new category")
                     .desired_width(120.0),
             );
+            if add_asked {
+                field.request_focus();
+            }
             let title = self.new_category.trim().to_owned();
             // `CTransferWnd::OnAddCategory`: 99 at most.
             let full = self.categories.len() > MAX_CATEGORIES;

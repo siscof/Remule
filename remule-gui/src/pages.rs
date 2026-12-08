@@ -1684,6 +1684,17 @@ impl App {
                     }
                 },
             },
+            // `ColumnUserDownloaded`: what it sent us this session.
+            Col {
+                title: "Downloaded",
+                width: Column::initial(85.0),
+                cmp: |(a, ..), (b, ..)| a.transferred_down.cmp(&b.transferred_down),
+                show: |ui, (c, other, _)| {
+                    if other.is_none() && c.transferred_down > 0 {
+                        right(ui, fmt::bytes(c.transferred_down));
+                    }
+                },
+            },
         ];
         let mut swap = None;
         let mut details = None;

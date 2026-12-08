@@ -4429,6 +4429,20 @@ impl App {
                         ui.selectable_value(&mut self.graph_span, secs, label);
                     }
                 });
+            // The lines' colours, first, second and third line of each
+            // graph (`CStatisticsDlg`'s colour list).
+            ui.separator();
+            ui.label("colours");
+            for c in self.settings.graph_colours.iter_mut() {
+                ui.color_edit_button_srgb(c);
+            }
+            if ui
+                .small_button("↺")
+                .on_hover_text("The colours as they were")
+                .clicked()
+            {
+                self.settings.graph_colours = crate::app::GRAPH_COLOURS;
+            }
             if self.graph_kind == crate::app::GraphKind::Connections {
                 ui.separator();
                 ui.label("scale");
@@ -4482,11 +4496,9 @@ impl App {
             .graph_session
             .map(|t| kind.averages(&t))
             .unwrap_or_default();
-        const COLORS: [Color32; 3] = [
-            Color32::from_rgb(70, 140, 220),
-            Color32::from_rgb(220, 120, 50),
-            Color32::from_rgb(90, 170, 90),
-        ];
+        // The lines' colours, as chosen (aMule's graph colours).
+        let colours = self.settings.graph_colours;
+        let line_colours: [Color32; 3] = colours.map(|[r, g, b]| Color32::from_rgb(r, g, b));
         // aMule's "Connections Graph Scale" (`VariousStatisticsMaxValue`):
         // the connections graph's height at least that many.
         let top = if kind == crate::app::GraphKind::Connections {
@@ -4518,7 +4530,7 @@ impl App {
                     p.line(
                         Line::new(points)
                             .name(*name)
-                            .color(COLORS[i % COLORS.len()])
+                            .color(line_colours[i % line_colours.len()])
                             .width(2.0_f32),
                     );
                 }
@@ -4535,7 +4547,7 @@ impl App {
                         p.line(
                             Line::new(avg)
                                 .name(format!("{name} (running average)"))
-                                .color(COLORS[i % COLORS.len()].gamma_multiply(0.6))
+                                .color(line_colours[i % line_colours.len()].gamma_multiply(0.6))
                                 .width(1.0_f32),
                         );
                     }
@@ -4546,7 +4558,7 @@ impl App {
                     p.hline(
                         HLine::new(*v)
                             .name(*name)
-                            .color(COLORS[i % COLORS.len()].gamma_multiply(0.7))
+                            .color(line_colours[i % line_colours.len()].gamma_multiply(0.7))
                             .style(LineStyle::dashed_loose()),
                     );
                 }

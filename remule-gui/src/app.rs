@@ -90,7 +90,12 @@ pub struct Settings {
     /// The connections graph's top (aMule's `VariousStatisticsMaxValue`:
     /// 2 to 200, 100 by default).
     pub connections_scale: u8,
+    /// The graphs' line colours, first to third line.
+    pub graph_colours: [[u8; 3]; 3],
 }
+
+/// The graphs' line colours to start with.
+pub const GRAPH_COLOURS: [[u8; 3]; 3] = [[70, 140, 220], [220, 120, 50], [90, 170, 90]];
 
 /// How many searches are remembered.
 pub const SEARCH_HISTORY: usize = 10;
@@ -170,6 +175,7 @@ impl Default for Settings {
             graph_seconds: 3,
             tree_seconds: 30,
             connections_scale: 100,
+            graph_colours: GRAPH_COLOURS,
             sorting: Default::default(),
             hidden_columns: Default::default(),
             search_history: Vec::new(),

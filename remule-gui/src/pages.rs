@@ -227,6 +227,30 @@ fn pf_id(f: &PartFile) -> u64 {
     u64::from(f.ecid)
 }
 
+/// The categories' colours (index, `0x00RRGGBB`), set each frame for the
+/// download cells, drawn by plain functions.
+static CATEGORY_COLOURS: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// A download's colour, as `CDownloadListCtrl::GetItemAttr` gives it: its
+/// category's, for one in a category whose colour was chosen (0 is unset).
+fn category_colour(cat: u64) -> Option<Color32> {
+    colour_of(
+        &CATEGORY_COLOURS.lock().unwrap_or_else(|e| e.into_inner()),
+        cat,
+    )
+}
+
+fn colour_of(colours: &[(u32, u32)], cat: u64) -> Option<Color32> {
+    if cat == 0 {
+        return None;
+    }
+    let &(_, c) = colours
+        .iter()
+        .find(|(i, c)| u64::from(*i) == cat && *c != 0)?;
+    let [_, r, g, b] = c.to_be_bytes();
+    Some(Color32::from_rgb(r, g, b))
+}
+
 fn download_cols() -> Vec<Col<PartFile>> {
     vec![
         Col {
@@ -234,7 +258,11 @@ fn download_cols() -> Vec<Col<PartFile>> {
             width: Column::remainder().at_least(200.0).clip(true),
             cmp: |a, b| by_name(&a.name, &b.name),
             show: |ui, f| {
-                ui.label(&f.name).on_hover_text(&f.name);
+                let mut t = RichText::new(&f.name);
+                if let Some(c) = category_colour(f.category) {
+                    t = t.color(c);
+                }
+                ui.label(t).on_hover_text(&f.name);
             },
         },
         Col {
@@ -869,6 +897,8 @@ impl App {
         });
         ui.separator();
 
+        *CATEGORY_COLOURS.lock().unwrap_or_else(|e| e.into_inner()) =
+            self.categories.iter().map(|c| (c.index, c.color)).collect();
         let cols = download_cols();
         let mut action: Option<(PartFileCmd, Vec<(model::Hash, u32)>)> = None;
         let mut prio: Option<u8> = None;
@@ -6034,6 +6064,18 @@ mod state_tests {
             "Films (1/2)"
         );
         assert_eq!(super::category_tab_text("Films", &[&a, &b], false), "Films");
+    }
+
+    /// A download takes its category's colour, unless none was chosen.
+    #[test]
+    fn downloads_take_their_categorys_colour() {
+        let colours = [(1, 0x00FF_8000), (2, 0)];
+        assert_eq!(
+            super::colour_of(&colours, 1),
+            Some(eframe::egui::Color32::from_rgb(255, 128, 0))
+        );
+        assert_eq!(super::colour_of(&colours, 2), None, "unset");
+        assert_eq!(super::colour_of(&colours, 0), None, "no category");
     }
 
     /// The part number as aMule shows it, none once complete.

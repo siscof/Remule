@@ -895,6 +895,85 @@ impl KadGeoPrefs {
     }
 }
 
+/// The Remote controls and Online signature pages: the web server's and
+/// amuleapi's settings, the EC listener as it is (told only: the daemon
+/// rereads it on restart), and the online signature.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemotePrefs {
+    pub web_enabled: bool,
+    pub web_port: u16,
+    pub web_gzip: bool,
+    /// Seconds between page refreshes.
+    pub web_refresh: u32,
+    /// A template's bare name (a path is refused).
+    pub web_template: String,
+    pub api_enabled: bool,
+    pub api_port: u16,
+    pub api_bind: String,
+    pub ec_enabled: bool,
+    pub ec_address: String,
+    pub ec_interface: String,
+    pub ec_port: u16,
+    pub ec_upnp: bool,
+    pub ec_password_set: bool,
+    pub osig_enabled: bool,
+    /// Where the signature files go: the daemon's own, told only.
+    pub osig_dir: String,
+    /// Seconds between updates.
+    pub osig_update: u32,
+}
+
+impl RemotePrefs {
+    fn from_packet(p: &Packet) -> RemotePrefs {
+        let rc = page_of(p, EC_TAG_PREFS_REMOTECTRL);
+        let os = page_of(p, EC_TAG_PREFS_ONLINESIG);
+        let flag = |t: u16| rc.is_some_and(|c| c.child(t).is_some());
+        let int = |t: u16| rc.map_or(0, |c| c.child_int(t));
+        let text = |t: u16| rc.map(|c| c.child_str(t)).unwrap_or_default();
+        RemotePrefs {
+            web_enabled: flag(EC_TAG_WEBSERVER_AUTORUN),
+            web_port: int(EC_TAG_WEBSERVER_PORT) as u16,
+            web_gzip: flag(EC_TAG_WEBSERVER_USEGZIP),
+            web_refresh: int(EC_TAG_WEBSERVER_REFRESH) as u32,
+            web_template: text(EC_TAG_WEBSERVER_TEMPLATE),
+            api_enabled: flag(EC_TAG_AMULEAPI_AUTORUN),
+            api_port: int(EC_TAG_AMULEAPI_PORT) as u16,
+            api_bind: text(EC_TAG_AMULEAPI_BIND),
+            ec_enabled: int(EC_TAG_EXTERNALCONN_ENABLED) != 0,
+            ec_address: text(EC_TAG_EXTERNALCONN_ADDRESS),
+            ec_interface: text(EC_TAG_EXTERNALCONN_INTERFACE),
+            ec_port: int(EC_TAG_EXTERNALCONN_PORT) as u16,
+            ec_upnp: int(EC_TAG_EXTERNALCONN_UPNP) != 0,
+            ec_password_set: int(EC_TAG_EXTERNALCONN_PASSWD_SET) != 0,
+            osig_enabled: os.is_some_and(|c| c.child(EC_TAG_ONLINESIG_ENABLED).is_some()),
+            osig_dir: os
+                .map(|c| c.child_str(EC_TAG_ONLINESIG_DIRECTORY))
+                .unwrap_or_default(),
+            osig_update: os.map_or(0, |c| c.child_int(EC_TAG_ONLINESIG_UPDATE)) as u32,
+        }
+    }
+
+    /// The settings; the EC listener and the signature's folder are the
+    /// daemon's, never sent.
+    fn to_tags(&self) -> Vec<Tag> {
+        let b = |t: u16, on: bool| Tag::int(t, on.into());
+        vec![
+            Tag::empty(EC_TAG_PREFS_REMOTECTRL)
+                .with(b(EC_TAG_WEBSERVER_AUTORUN, self.web_enabled))
+                .with(Tag::int(EC_TAG_WEBSERVER_PORT, self.web_port.into()))
+                .with(b(EC_TAG_WEBSERVER_USEGZIP, self.web_gzip))
+                .with(Tag::int(EC_TAG_WEBSERVER_REFRESH, self.web_refresh.into()))
+                .with(Tag::string(EC_TAG_WEBSERVER_TEMPLATE, &self.web_template))
+                .with(b(EC_TAG_AMULEAPI_AUTORUN, self.api_enabled))
+                .with(Tag::int(EC_TAG_AMULEAPI_PORT, self.api_port.into()))
+                .with(Tag::string(EC_TAG_AMULEAPI_BIND, &self.api_bind)),
+            Tag::empty(EC_TAG_PREFS_ONLINESIG)
+                .with(b(EC_TAG_ONLINESIG_ENABLED, self.osig_enabled))
+                .with(Tag::int(EC_TAG_ONLINESIG_UPDATE, self.osig_update.into())),
+        ]
+    }
+}
+
 /// A download category (`Category_Struct`): 0 is the default, "all".
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Category {
@@ -1724,6 +1803,17 @@ impl Client {
         self.set_prefs_pages(vec![
             Tag::empty(EC_TAG_PREFS_IP2COUNTRY).with(Tag::int(EC_TAG_IP2COUNTRY_UPDATE_NOW, 1))
         ])
+    }
+
+    /// The Remote controls and Online signature pages.
+    pub fn remote_prefs(&mut self) -> Result<RemotePrefs, Error> {
+        Ok(RemotePrefs::from_packet(&self.prefs_pages(
+            EC_PREFS_REMOTECONTROLS | EC_PREFS_ONLINESIG,
+        )?))
+    }
+
+    pub fn set_remote_prefs(&mut self, r: &RemotePrefs) -> Result<(), Error> {
+        self.set_prefs_pages(r.to_tags())
     }
 
     /// The Folders page.

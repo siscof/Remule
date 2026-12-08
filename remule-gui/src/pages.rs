@@ -4044,6 +4044,17 @@ impl App {
                     ui.label(fmt::file_type(&r.name));
                 },
             },
+            // `COL_RATING`: what its sources rate it, blank when none do.
+            Col {
+                title: "Rating",
+                width: Column::initial(90.0),
+                cmp: |a, b| a.rating.cmp(&b.rating),
+                show: |ui, r| {
+                    if r.rating > 0 {
+                        ui.label(model::rate_string(r.rating));
+                    }
+                },
+            },
         ];
         let mut dl = None;
         let mut dl_in: Option<(Vec<model::Hash>, u32)> = None;

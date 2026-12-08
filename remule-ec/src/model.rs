@@ -2052,14 +2052,19 @@ pub struct FileComment {
 impl FileComment {
     /// `GetRateString`
     pub fn rating_text(&self) -> &'static str {
-        match self.rating {
-            1 => "Invalid / Corrupt / Fake",
-            2 => "Poor",
-            3 => "Fair",
-            4 => "Good",
-            5 => "Excellent",
-            _ => "Not rated",
-        }
+        rate_string(self.rating)
+    }
+}
+
+/// `GetRateString`: a rating, 0 to 5, in words.
+pub fn rate_string(rating: u8) -> &'static str {
+    match rating {
+        1 => "Invalid / Corrupt / Fake",
+        2 => "Poor",
+        3 => "Fair",
+        4 => "Good",
+        5 => "Excellent",
+        _ => "Not rated",
     }
 }
 
@@ -2605,6 +2610,9 @@ pub struct SearchResult {
     pub media_artist: String,
     pub media_album: String,
     pub media_title: String,
+    /// The rating its sources give it, 0 (none) to 5
+    /// (`EC_TAG_KNOWNFILE_RATING`, `UserRating`).
+    pub rating: u8,
 }
 
 /// Each result's count of children (its other names).
@@ -2660,6 +2668,7 @@ impl SearchResult {
             media_artist: t.child_str(EC_TAG_KNOWNFILE_MEDIA_ARTIST),
             media_album: t.child_str(EC_TAG_KNOWNFILE_MEDIA_ALBUM),
             media_title: t.child_str(EC_TAG_KNOWNFILE_MEDIA_TITLE),
+            rating: t.child_int(EC_TAG_KNOWNFILE_RATING).min(5) as u8,
         }
     }
 
@@ -4391,6 +4400,16 @@ mod search_progress_tests {
             assert_eq!(SearchKind::from_code(k.code()), Some(k));
         }
         assert_eq!(SearchKind::from_code(200), None);
+    }
+
+    /// A result's rating as its sources give it, in aMule's words.
+    #[test]
+    fn a_result_carries_its_rating() {
+        let r = SearchResult::from_tag(
+            &Tag::int(EC_TAG_SEARCHFILE, 1).with(Tag::int(EC_TAG_KNOWNFILE_RATING, 4)),
+        );
+        assert_eq!((r.rating, rate_string(r.rating)), (4, "Good"));
+        assert_eq!(rate_string(0), "Not rated");
     }
 
     /// A browsed result names its peer: by address for a HighID.

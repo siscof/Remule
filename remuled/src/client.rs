@@ -1793,7 +1793,7 @@ pub async fn run(
                     Report::BrowseFailed { id, .. } => searches.browse_failed(*id),
                     // `AddIncoming`: for the GUIs' chat.
                     Report::ChatMessage { user, name, addr, text } => {
-                        lock_chats(&chats).add_incoming(*user, name, Some(*addr), text, unix_now());
+                        lock_chats(&chats).add_incoming(Some(*user), name, Some(*addr), text, unix_now());
                     }
                     _ => {}
                 }
@@ -2299,9 +2299,12 @@ pub async fn run(
                             s.uploads.iter().chain(&s.waiting_clients).chain(&s.source_clients).cloned().collect()
                         }).unwrap_or_default();
                         let friend_view = friends.view();
-                        let links = |h: Md4Hash| crate::chat_store::Links {
-                            client: clients.iter().find(|c| c.user_hash == h).map(|c| (c.ecid, c.connected)),
-                            friend: friend_view.iter().find(|f| f.user_hash == h.0).map(|f| f.ecid),
+                        let links = |h: Option<Md4Hash>| match h {
+                            Some(h) => crate::chat_store::Links {
+                                client: clients.iter().find(|c| c.user_hash == h).map(|c| (c.ecid, c.connected)),
+                                friend: friend_view.iter().find(|f| f.user_hash == h.0).map(|f| f.ecid),
+                            },
+                            None => Default::default(),
                         };
                         let mut store = lock_chats(&chats);
                         match req.opcode {
@@ -2325,9 +2328,9 @@ pub async fn run(
                                     Ok(s) => {
                                         let (tx, rx) = oneshot::channel();
                                         // `WantsStreamObfuscation`: a peer known to take it.
-                                        let supports = clients.iter().any(|x| x.user_hash == s.hash && matches!(x.obfuscation, 1 | 2));
+                                        let supports = clients.iter().any(|x| Some(x.user_hash) == s.hash && matches!(x.obfuscation, 1 | 2));
                                         let obfuscate = supports && c.obfuscation.requested();
-                                        let sent = cmd.send(Command::Chat { user: s.hash, addr: s.addr, obfuscate, text: s.text.clone(), reply: tx }).is_ok();
+                                        let sent = cmd.send(Command::Chat { user: s.hash.unwrap_or(Md4Hash([0; 16])), addr: s.addr, obfuscate, text: s.text.clone(), reply: tx }).is_ok();
                                         let chats = chats.clone();
                                         tokio::spawn(async move {
                                             let went = sent && rx.await.unwrap_or(false);

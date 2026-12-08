@@ -3,7 +3,9 @@
 //! and the EC requests on them (`EC_OP_GET_CHAT_SESSIONS`,
 //! `EC_OP_GET_CHAT_MESSAGES`, `EC_OP_CHAT_SEND`, `EC_OP_CHAT_CLOSE_SESSION`).
 //!
-//! A session is a peer, by user hash: what it said and what we said to it,
+//! A session is a peer, by user hash, or by route alone until its first
+//! handshake tells the hash (a provisional session, as one a client opens
+//! by address): what it said and what we said to it,
 //! each message with an id that grows across the whole store and is never
 //! reused, so one cursor tells a client what it has not seen. Kept in
 //! memory only, and bounded as aMule bounds it.
@@ -36,7 +38,8 @@ pub struct Message {
 /// `CChatSessionStore::Session`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
-    pub hash: Md4Hash,
+    /// None while provisional.
+    pub hash: Option<Md4Hash>,
     pub name: String,
     /// Its route, when known.
     pub addr: Option<SocketAddrV4>,
@@ -89,7 +92,27 @@ impl Store {
 
     /// `Find`.
     pub fn find(&self, hash: Md4Hash) -> Option<&Session> {
-        self.sessions.iter().find(|s| s.hash == hash)
+        self.sessions.iter().find(|s| s.hash == Some(hash))
+    }
+
+    /// The session of a peer: by its hash; else the provisional one on
+    /// its route, which the hash claims (`Promote`).
+    fn position(&self, hash: Option<Md4Hash>, addr: Option<SocketAddrV4>) -> Option<usize> {
+        let by_route = || {
+            addr.and_then(|a| {
+                self.sessions
+                    .iter()
+                    .position(|s| s.hash.is_none() && s.addr == Some(a))
+            })
+        };
+        match hash {
+            Some(h) => self
+                .sessions
+                .iter()
+                .position(|s| s.hash == Some(h))
+                .or_else(by_route),
+            None => by_route(),
+        }
     }
 
     /// The session a GUI_ID names: the one on that route.
@@ -100,7 +123,7 @@ impl Store {
     /// `AddIncoming`: what the peer said; its name and route updated.
     pub fn add_incoming(
         &mut self,
-        hash: Md4Hash,
+        hash: Option<Md4Hash>,
         name: &str,
         addr: Option<SocketAddrV4>,
         text: &str,
@@ -112,7 +135,7 @@ impl Store {
     /// `AddOutgoing`: what we said to it.
     pub fn add_outgoing(
         &mut self,
-        hash: Md4Hash,
+        hash: Option<Md4Hash>,
         addr: Option<SocketAddrV4>,
         text: &str,
         now: u32,
@@ -122,7 +145,7 @@ impl Store {
 
     fn add(
         &mut self,
-        hash: Md4Hash,
+        hash: Option<Md4Hash>,
         name: &str,
         addr: Option<SocketAddrV4>,
         direction: u8,
@@ -130,7 +153,7 @@ impl Store {
         now: u32,
     ) -> u32 {
         // `Touch`: found or made, moved to the front.
-        let mut s = match self.sessions.iter().position(|s| s.hash == hash) {
+        let mut s = match self.position(hash, addr) {
             Some(i) => self.sessions.remove(i).unwrap_or_else(|| unreachable!()),
             None => Session {
                 hash,
@@ -140,6 +163,9 @@ impl Store {
                 messages: VecDeque::new(),
             },
         };
+        if hash.is_some() {
+            s.hash = hash;
+        }
         if !name.is_empty() {
             s.name = name.to_owned();
         }
@@ -165,9 +191,18 @@ impl Store {
 
     /// `CloseSession`: whether there was one.
     pub fn close(&mut self, hash: Md4Hash) -> bool {
-        let before = self.sessions.len();
-        self.sessions.retain(|s| s.hash != hash);
-        self.sessions.len() != before
+        self.close_at(self.position(Some(hash), None))
+    }
+
+    fn close_at(&mut self, i: Option<usize>) -> bool {
+        i.and_then(|i| self.sessions.remove(i)).is_some()
+    }
+
+    /// The index of the session a GUI_ID names.
+    fn position_gui_id(&self, id: u64) -> Option<usize> {
+        self.sessions
+            .iter()
+            .position(|s| id != 0 && s.gui_id() == id)
     }
 }
 
@@ -185,8 +220,9 @@ pub fn encode_session(s: &Session, cursor: u32, hash_cap: bool, links: Links) ->
     let mut t = Tag::int(EC_TAG_CHAT_SESSION, s.gui_id())
         .with(Tag::string(EC_TAG_CHAT_PEER_NAME, &s.name))
         .with(int(EC_TAG_CHAT_MSG_ID, s.last_msg_id().into()));
-    if hash_cap {
-        t = t.with(Tag::hash(EC_TAG_CHAT_PEER_HASH, s.hash.0));
+    // Not while provisional: a route is no identity to address it by.
+    if let Some(h) = s.hash.filter(|_| hash_cap) {
+        t = t.with(Tag::hash(EC_TAG_CHAT_PEER_HASH, h.0));
     }
     if let Some((ecid, connected)) = links.client {
         t = t
@@ -244,7 +280,7 @@ pub fn sessions_reply(
     store: &Store,
     req: &Packet,
     hash_cap: bool,
-    links: &dyn Fn(Md4Hash) -> Links,
+    links: &dyn Fn(Option<Md4Hash>) -> Links,
 ) -> Packet {
     let c = cursor(req);
     let mut p = Packet::new(EC_OP_CHAT_SESSIONS)
@@ -252,7 +288,9 @@ pub fn sessions_reply(
     for s in store.sessions() {
         // One a client without hashes cannot tell apart from another on the
         // same route is not shown to it.
-        if !hash_cap && store.find_gui_id(s.gui_id()).map(|o| o.hash) != Some(s.hash) {
+        if !(hash_cap && s.hash.is_some())
+            && !std::ptr::eq(store.find_gui_id(s.gui_id()).unwrap_or(s), s)
+        {
             continue;
         }
         p = p.with(encode_session(s, c, hash_cap, links(s.hash)));
@@ -265,7 +303,7 @@ pub fn messages_reply(
     store: &Store,
     req: &Packet,
     hash_cap: bool,
-    links: &dyn Fn(Md4Hash) -> Links,
+    links: &dyn Fn(Option<Md4Hash>) -> Links,
 ) -> Packet {
     if req.tag(EC_TAG_CHAT_PEER_HASH).is_none() && req.tag(EC_TAG_CHAT_CLIENT_ID).is_none() {
         return failed("Missing chat session id");
@@ -283,12 +321,14 @@ pub fn close_reply(store: &mut Store, req: &Packet) -> Packet {
     if req.tag(EC_TAG_CHAT_PEER_HASH).is_none() && req.tag(EC_TAG_CHAT_CLIENT_ID).is_none() {
         return failed("Missing chat session id");
     }
-    match session_target(store, req).map(|s| s.hash) {
-        Some(h) => {
-            store.close(h);
-            Packet::new(EC_OP_NOOP)
-        }
-        None => failed("No such chat session"),
+    let i = match target_hash(req) {
+        Some(h) => store.position(Some(h), None),
+        None => store.position_gui_id(target_gui_id(req)),
+    };
+    if store.close_at(i) {
+        Packet::new(EC_OP_NOOP)
+    } else {
+        failed("No such chat session")
     }
 }
 
@@ -296,15 +336,17 @@ pub fn close_reply(store: &mut Store, req: &Packet) -> Packet {
 /// and what.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Send {
-    pub hash: Md4Hash,
+    /// None for a peer known by route only.
+    pub hash: Option<Md4Hash>,
     pub addr: Option<SocketAddrV4>,
     pub text: String,
 }
 
 /// `EC_OP_CHAT_SEND`'s request read (`ResolveChatSendTarget`): a hash,
 /// with the GUI_ID beside it as the route to dial, or the session's;
-/// a GUI_ID alone names a session, or a peer among `clients` (hash and
-/// route). A refusal otherwise.
+/// a GUI_ID alone names a session, a peer among `clients` (hash and
+/// route), or else a route to open a provisional session on. A refusal
+/// for no target at all.
 pub fn send_target(
     store: &Store,
     req: &Packet,
@@ -317,11 +359,11 @@ pub fn send_target(
     let gui = target_gui_id(req);
     let hint = from_gui_id(gui);
     let (hash, addr) = match target_hash(req) {
-        Some(h) => (h, hint.or_else(|| store.find(h).and_then(|s| s.addr))),
+        Some(h) => (Some(h), hint.or_else(|| store.find(h).and_then(|s| s.addr))),
         None => match store.find_gui_id(gui) {
             Some(s) => (s.hash, s.addr),
-            None => match hint.and_then(|a| Some((client_at(a)?, Some(a)))) {
-                Some(x) => x,
+            None => match hint {
+                Some(a) => (client_at(a), Some(a)),
                 None => return Err(failed("Unknown chat target")),
             },
         },
@@ -340,10 +382,13 @@ pub fn sent(store: &mut Store, s: &Send, went: bool, hash_cap: bool, now: u32) -
         return failed("Chat unavailable: peer identity or route is not available");
     }
     store.add_outgoing(s.hash, s.addr, &s.text, now);
-    let id = store.find(s.hash).map_or(0, Session::gui_id);
+    let id = store
+        .position(s.hash, s.addr)
+        .and_then(|i| store.sessions.get(i))
+        .map_or(0, Session::gui_id);
     let mut p = Packet::new(EC_OP_NOOP).with(Tag::int(EC_TAG_CHAT_CLIENT_ID, id));
-    if hash_cap {
-        p = p.with(Tag::hash(EC_TAG_CHAT_PEER_HASH, s.hash.0));
+    if let Some(h) = s.hash.filter(|_| hash_cap) {
+        p = p.with(Tag::hash(EC_TAG_CHAT_PEER_HASH, h.0));
     }
     p.with(Tag::int(EC_TAG_CHAT_MSG_ID, store.last_msg_id().into()))
 }
@@ -359,7 +404,7 @@ mod tests {
         SocketAddrV4::new([10, 0, 0, last].into(), 4662)
     }
 
-    fn none(_: Md4Hash) -> Links {
+    fn none(_: Option<Md4Hash>) -> Links {
         Links::default()
     }
 
@@ -368,11 +413,11 @@ mod tests {
     #[test]
     fn the_store_keeps_sessions_as_amules() {
         let mut s = Store::default();
-        assert_eq!(s.add_incoming(A, "alice", Some(at(1)), "hi", 10), 1);
-        assert_eq!(s.add_incoming(B, "bob", Some(at(2)), "yo", 11), 2);
-        assert_eq!(s.add_outgoing(A, None, "hello", 12), 3);
+        assert_eq!(s.add_incoming(Some(A), "alice", Some(at(1)), "hi", 10), 1);
+        assert_eq!(s.add_incoming(Some(B), "bob", Some(at(2)), "yo", 11), 2);
+        assert_eq!(s.add_outgoing(Some(A), None, "hello", 12), 3);
         let order: Vec<_> = s.sessions().map(|x| x.hash).collect();
-        assert_eq!(order, [A, B]);
+        assert_eq!(order, [Some(A), Some(B)]);
         let a = s.find(A).unwrap();
         assert_eq!(
             (a.name.as_str(), a.addr, a.last_msg_id()),
@@ -380,18 +425,54 @@ mod tests {
         );
         assert_eq!(a.messages[1].direction, DIR_OUT);
         assert_eq!(from_gui_id(a.gui_id()), Some(at(1)));
-        assert_eq!(s.find_gui_id(gui_id(at(2))).unwrap().hash, B);
+        assert_eq!(s.find_gui_id(gui_id(at(2))).unwrap().hash, Some(B));
         for i in 0..MAX_MESSAGES_PER_SESSION as u32 {
-            s.add_incoming(A, "", None, "x", 20 + i);
+            s.add_incoming(Some(A), "", None, "x", 20 + i);
         }
         assert_eq!(s.find(A).unwrap().messages.len(), MAX_MESSAGES_PER_SESSION);
         assert_eq!(s.find(A).unwrap().name, "alice", "an empty name keeps it");
         for i in 0..MAX_SESSIONS as u8 - 1 {
-            s.add_incoming(Md4Hash([100 + i; 16]), "", None, "x", 500);
+            s.add_incoming(Some(Md4Hash([100 + i; 16])), "", None, "x", 500);
         }
         assert_eq!(s.sessions().count(), MAX_SESSIONS);
         assert!(s.find(B).is_none(), "the least recently active went");
         assert!(s.close(A) && !s.close(A));
+    }
+
+    /// A session opened by route: no hash told, named by its GUI_ID,
+    /// claimed by the hash of the peer that answers on that route.
+    #[test]
+    fn a_provisional_session_is_claimed_by_its_peer() {
+        let mut s = Store::default();
+        let to = Send {
+            hash: None,
+            addr: Some(at(9)),
+            text: "hello".into(),
+        };
+        let p = sent(&mut s, &to, true, true, 5);
+        assert_eq!(
+            p.tag(EC_TAG_CHAT_CLIENT_ID).unwrap().as_int(),
+            gui_id(at(9))
+        );
+        assert!(p.tag(EC_TAG_CHAT_PEER_HASH).is_none());
+        sent(&mut s, &to, true, true, 6);
+        assert_eq!(s.sessions().count(), 1, "one session for the route");
+        let req = Packet::new(EC_OP_GET_CHAT_SESSIONS);
+        let t = sessions_reply(&s, &req, true, &none);
+        let t = t.tag(EC_TAG_CHAT_SESSION).unwrap();
+        assert!(t.child(EC_TAG_CHAT_PEER_HASH).is_none());
+        assert_eq!(t.child(EC_TAG_CHAT_PEER_NAME).unwrap().as_str(), "");
+        s.add_incoming(Some(A), "alice", Some(at(9)), "hi", 7);
+        assert_eq!(s.sessions().count(), 1);
+        assert_eq!(
+            s.find(A).unwrap().messages.len(),
+            3,
+            "claimed, with its messages"
+        );
+        let close = Packet::new(EC_OP_CHAT_CLOSE_SESSION)
+            .with(Tag::int(EC_TAG_CHAT_CLIENT_ID, gui_id(at(9))));
+        assert_eq!(close_reply(&mut s, &close).opcode, EC_OP_NOOP);
+        assert_eq!(s.sessions().count(), 0);
     }
 
     /// The EC requests: sessions past a cursor, one session's messages,
@@ -399,8 +480,8 @@ mod tests {
     #[test]
     fn chat_requests_are_answered_as_amules() {
         let mut s = Store::default();
-        s.add_incoming(A, "alice", Some(at(1)), "hi", 10);
-        s.add_outgoing(A, None, "hello", 11);
+        s.add_incoming(Some(A), "alice", Some(at(1)), "hi", 10);
+        s.add_outgoing(Some(A), None, "hello", 11);
         let req = Packet::new(EC_OP_GET_CHAT_SESSIONS).with(Tag::int(EC_TAG_CHAT_MSG_ID, 1));
         let links = |_| Links {
             client: Some((7, true)),
@@ -481,7 +562,7 @@ mod tests {
             &nobody,
         )
         .unwrap();
-        assert_eq!((t.hash, t.addr), (A, Some(at(1))));
+        assert_eq!((t.hash, t.addr), (Some(A), Some(at(1))));
         // A GUI_ID of a client we see.
         let t = send_target(
             &s,
@@ -489,7 +570,7 @@ mod tests {
             &|a| (a == at(5)).then_some(B),
         )
         .unwrap();
-        assert_eq!((t.hash, t.addr), (B, Some(at(5))));
+        assert_eq!((t.hash, t.addr), (Some(B), Some(at(5))));
         let p = sent(&mut s, &t, false, true, 20);
         assert!(p
             .tag(EC_TAG_STRING)

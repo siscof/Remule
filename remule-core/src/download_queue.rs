@@ -2538,6 +2538,9 @@ impl DownloadQueue {
     /// A connection to the peer with this user hash that has said hello,
     /// and whether its strings are UTF-8.
     pub fn conn_of_user(&self, user: Md4Hash) -> Option<(ConnId, bool)> {
+        if user == Md4Hash([0; 16]) {
+            return None;
+        }
         self.conns.iter().find_map(|(&c, x)| {
             let h = x.session.as_ref()?.peer()?;
             (h.user_hash == user).then(|| (c, h.misc1.is_some_and(|m| m.unicode)))

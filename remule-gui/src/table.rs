@@ -2,7 +2,7 @@
 //! A sortable, multi-select list: the role of aMule's `CMuleListCtrl`
 //! (click a header to sort, click again to reverse; Ctrl-click to extend the
 //! selection, Ctrl+A to select every row; right-click for the row menu; double-click for the default
-//! action).
+//! action; right-click a header to hide or show columns).
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -22,6 +22,8 @@ pub struct TableState {
     pub sort_col: usize,
     pub descending: bool,
     pub selected: BTreeSet<u64>,
+    /// The columns hidden, by index.
+    pub hidden: BTreeSet<usize>,
 }
 
 impl TableState {
@@ -30,6 +32,26 @@ impl TableState {
             sort_col: col,
             descending,
             selected: BTreeSet::new(),
+            hidden: BTreeSet::new(),
+        }
+    }
+
+    /// Hide column `i` of `count`, or show it again; the last one shown
+    /// stays.
+    pub fn toggle_column(&mut self, i: usize, count: usize) {
+        if !self.hidden.remove(&i) && i < count && self.visible(count).len() > 1 {
+            self.hidden.insert(i);
+        }
+    }
+
+    /// The columns shown, by index: all of them when every one is hidden
+    /// (settings from a list that had other columns).
+    pub fn visible(&self, count: usize) -> Vec<usize> {
+        let v: Vec<usize> = (0..count).filter(|i| !self.hidden.contains(i)).collect();
+        if v.is_empty() {
+            (0..count).collect()
+        } else {
+            v
         }
     }
 
@@ -72,6 +94,7 @@ pub fn show<T>(
         state.selected = items.iter().map(id_of).collect();
     }
 
+    let visible = state.visible(cols.len());
     ui.push_id(salt, |ui| {
         let mut tb = TableBuilder::new(ui)
             .striped(true)
@@ -81,11 +104,12 @@ pub fn show<T>(
             .auto_shrink([false, false])
             .min_scrolled_height(0.0)
             .max_scroll_height(f32::INFINITY);
-        for c in cols {
-            tb = tb.column(c.width);
+        for &i in &visible {
+            tb = tb.column(cols[i].width);
         }
         tb.header(22.0, |mut header| {
-            for (i, c) in cols.iter().enumerate() {
+            for &i in &visible {
+                let c = &cols[i];
                 header.col(|ui| {
                     let arrow = match (state.sort_col == i, state.descending) {
                         (true, false) => " ⏶",
@@ -95,7 +119,8 @@ pub fn show<T>(
                     let b =
                         egui::Button::new(RichText::new(format!("{}{arrow}", c.title)).strong())
                             .frame(false);
-                    if ui.add(b).clicked() {
+                    let r = ui.add(b);
+                    if r.clicked() {
                         if state.sort_col == i {
                             state.descending = !state.descending;
                         } else {
@@ -103,6 +128,15 @@ pub fn show<T>(
                             state.descending = false;
                         }
                     }
+                    r.on_hover_text("Click to sort; right-click to hide or show columns")
+                        .context_menu(|ui| {
+                            for (j, c) in cols.iter().enumerate() {
+                                let mut shown = !state.hidden.contains(&j);
+                                if ui.checkbox(&mut shown, c.title).changed() {
+                                    state.toggle_column(j, cols.len());
+                                }
+                            }
+                        });
                 });
             }
         })
@@ -112,8 +146,8 @@ pub fn show<T>(
                 let item = &items[idx];
                 let id = id_of(item);
                 row.set_selected(state.selected.contains(&id));
-                for c in cols {
-                    row.col(|ui| (c.show)(ui, item));
+                for &i in &visible {
+                    row.col(|ui| (cols[i].show)(ui, item));
                 }
                 let resp = row.response();
                 if resp.clicked() {
@@ -186,6 +220,22 @@ pub fn filter_box(ui: &mut Ui, salt: &str, filter: &mut String, shown: usize, to
 
 #[cfg(test)]
 mod tests {
+    /// A column hidden and shown again; the last one shown cannot go;
+    /// hidden ones past the list's end show it whole.
+    #[test]
+    fn columns_hide_and_show() {
+        let mut t = super::TableState::default();
+        t.toggle_column(1, 3);
+        assert_eq!(t.visible(3), [0, 2]);
+        t.toggle_column(0, 3);
+        t.toggle_column(2, 3);
+        assert_eq!(t.visible(3), [2]);
+        t.toggle_column(1, 3);
+        assert_eq!(t.visible(3), [1, 2]);
+        t.hidden = [0, 1].into();
+        assert_eq!(t.visible(2), [0, 1]);
+    }
+
     /// Every word, in any case, anywhere in the text.
     #[test]
     fn a_filter_needs_every_word() {

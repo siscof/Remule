@@ -38,6 +38,8 @@ pub struct Settings {
     /// Each list's sorting: its column and whether reversed, by the
     /// list's name.
     pub sorting: std::collections::BTreeMap<String, (usize, bool)>,
+    /// Each list's hidden columns, by the list's name.
+    pub hidden_columns: std::collections::BTreeMap<String, Vec<usize>>,
     /// The last searches, newest first.
     pub search_history: Vec<String>,
 }
@@ -103,6 +105,7 @@ impl Default for Settings {
             theme: Theme::System,
             zoom: 1.0,
             sorting: Default::default(),
+            hidden_columns: Default::default(),
             search_history: Vec::new(),
         }
     }
@@ -582,16 +585,20 @@ impl App {
             app.connect();
         }
         let sorting = app.settings.sorting.clone();
+        let hidden = app.settings.hidden_columns.clone();
         for (name, t) in app.tables() {
             if let Some(&(col, desc)) = sorting.get(name) {
                 t.sort_col = col;
                 t.descending = desc;
             }
+            if let Some(h) = hidden.get(name) {
+                t.hidden = h.iter().copied().collect();
+            }
         }
         app
     }
 
-    /// The lists whose sorting is kept, by name.
+    /// The lists whose sorting and hidden columns are kept, by name.
     fn tables(&mut self) -> [(&'static str, &mut TableState); 7] {
         [
             ("downloads", &mut self.downloads_table),
@@ -1335,6 +1342,13 @@ impl eframe::App for App {
             .map(|(name, t)| (name.to_owned(), (t.sort_col, t.descending)))
             .collect();
         self.settings.sorting = sorting;
+        let hidden = self
+            .tables()
+            .into_iter()
+            .filter(|(_, t)| !t.hidden.is_empty())
+            .map(|(name, t)| (name.to_owned(), t.hidden.iter().copied().collect()))
+            .collect();
+        self.settings.hidden_columns = hidden;
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
     }
 }
@@ -1362,6 +1376,7 @@ mod settings_tests {
         assert!(s.profiles.is_empty());
         assert_eq!((s.theme, s.zoom), (super::Theme::System, 1.0), "defaults");
         assert!(s.sorting.is_empty());
+        assert!(s.hidden_columns.is_empty());
         let back: Settings = ron::from_str(&ron::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.host, "nas.local");
     }

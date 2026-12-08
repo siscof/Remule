@@ -443,7 +443,18 @@ pub fn paint(ui: &Ui, rect: Rect, size: u64, spans: &[Span]) {
 /// functions.
 pub static SHOW_PERCENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// The progress bars drawn at all, on the downloads and the clients
+/// (aMule's `ShowProgBar`): without them the cells stay empty.
+pub static SHOW_BARS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn bars_shown() -> bool {
+    SHOW_BARS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn download_cell(ui: &mut Ui, f: &PartFile) {
+    if !bars_shown() {
+        return;
+    }
     let show_percent = SHOW_PERCENT.load(std::sync::atomic::Ordering::Relaxed);
     let Some(spans) = download_spans(f) else {
         let color = if f.stopped || f.status == model::PS_PAUSED {

@@ -1526,7 +1526,8 @@ impl App {
                 // progress column (`GetAvailablePartCount`).
                 cmp: |(a, ..), (b, ..)| a.parts_had(u64::MAX).cmp(&b.parts_had(u64::MAX)),
                 show: |ui, (c, _, bar)| {
-                    if let Some((size, spans)) = bar {
+                    if let Some((size, spans)) = bar.as_ref().filter(|_| crate::bars::bars_shown())
+                    {
                         let parts = size.div_ceil(crate::bars::PARTSIZE).max(1);
                         let r = crate::bars::cell(ui, *size, spans);
                         if let Some(n) = c.parts_had(parts) {
@@ -1847,7 +1848,8 @@ impl App {
                     n(a).cmp(&n(b))
                 },
                 show: |ui, (_, bar)| {
-                    if let Some((size, spans)) = bar {
+                    if let Some((size, spans)) = bar.as_ref().filter(|_| crate::bars::bars_shown())
+                    {
                         crate::bars::cell(ui, *size, spans);
                     }
                 },

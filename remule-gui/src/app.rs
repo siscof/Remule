@@ -73,6 +73,8 @@ pub struct Settings {
     pub show_overhead: bool,
     /// The percentage on the downloads' bars (aMule's `ShowPercent`).
     pub show_percent: bool,
+    /// The progress bars on the downloads and clients (`ShowProgBar`).
+    pub show_bars: bool,
 }
 
 /// How many searches are remembered.
@@ -147,6 +149,7 @@ impl Default for Settings {
             start_minimized: false,
             show_overhead: false,
             show_percent: true,
+            show_bars: true,
             sorting: Default::default(),
             hidden_columns: Default::default(),
             search_history: Vec::new(),
@@ -1214,7 +1217,10 @@ impl App {
                 ui.checkbox(&mut self.settings.version_in_title, "Version in the title");
                 ui.checkbox(&mut self.settings.prompt_on_exit, "Ask before quitting");
                 ui.checkbox(&mut self.settings.start_minimized, "Start minimized");
-                ui.checkbox(&mut self.settings.show_percent, "Percentage on the progress bars");
+                ui.checkbox(&mut self.settings.show_bars, "Progress bars");
+                ui.add_enabled_ui(self.settings.show_bars, |ui| {
+                    ui.checkbox(&mut self.settings.show_percent, "Percentage on the progress bars");
+                });
                 ui.checkbox(&mut self.settings.show_overhead, "Overhead in the status bar")
                     .on_hover_text("The protocol's own traffic, KiB/s, after each rate");
                 ui.separator();
@@ -1777,6 +1783,10 @@ impl eframe::App for App {
         self.keys_free = !ctx.wants_keyboard_input();
         crate::bars::SHOW_PERCENT.store(
             self.settings.show_percent,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        crate::bars::SHOW_BARS.store(
+            self.settings.show_bars,
             std::sync::atomic::Ordering::Relaxed,
         );
         ctx.set_theme(match self.settings.theme {

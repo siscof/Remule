@@ -3312,6 +3312,36 @@ impl App {
                     }
                 },
             },
+            // The download side (`SharedFilePeersListCtrl`'s Downloaded,
+            // Download Speed and Download Status).
+            Col {
+                title: "Downloaded",
+                width: Column::initial(85.0),
+                cmp: |(a, _), (b, _)| a.transferred_down.cmp(&b.transferred_down),
+                show: |ui, (c, _)| {
+                    if c.transferred_down > 0 {
+                        right(ui, fmt::bytes(c.transferred_down));
+                    }
+                },
+            },
+            Col {
+                title: "Download speed",
+                width: Column::initial(90.0),
+                cmp: |(a, _), (b, _)| a.down_speed.total_cmp(&b.down_speed),
+                show: |ui, (c, _)| {
+                    if c.down_speed > 0.001 {
+                        right(ui, fmt::speed((c.down_speed * 1024.0) as u64));
+                    }
+                },
+            },
+            Col {
+                title: "Download status",
+                width: Column::initial(130.0),
+                cmp: |(a, _), (b, _)| a.download_state.cmp(&b.download_state),
+                show: |ui, (c, _)| {
+                    ui.label(c.download_state_text());
+                },
+            },
         ];
         table::show(
             ui,

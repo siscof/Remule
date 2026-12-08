@@ -170,6 +170,8 @@ pub struct ServerConn {
     sealing: bool,
     seal_after_next: bool,
     srp: Option<(srp::Server, u8)>,
+    /// The credential the login proved (`m_srpCredential`).
+    credential: Option<u8>,
     notify: bool,
     /// `m_partialUpdateActive`.
     partial_update: bool,
@@ -256,6 +258,7 @@ impl ServerConn {
             sealing: false,
             seal_after_next: false,
             srp: None,
+            credential: None,
             notify: false,
             partial_update: false,
             multi_search: false,
@@ -269,6 +272,12 @@ impl ServerConn {
 
     pub fn peer(&self) -> IpAddr {
         self.peer
+    }
+
+    /// Logged in with the EC password, not a token: what changing the
+    /// password requires.
+    pub fn password_login(&self) -> bool {
+        self.established() && self.credential == Some(srp::Credential::Password as u8)
     }
 
     pub fn established(&self) -> bool {
@@ -576,7 +585,13 @@ impl ServerConn {
         let present = req.tag(EC_TAG_SRP_M1).is_some();
         // Every packet after the keys is sealed, so this one was.
         let m2 = match (self.srp.take(), &proof) {
-            (Some((server, _)), Some(m1)) => server.verify(m1),
+            (Some((server, credential)), Some(m1)) => {
+                let m2 = server.verify(m1);
+                if m2.is_some() {
+                    self.credential = Some(credential);
+                }
+                m2
+            }
             _ => None,
         };
         if let Some(m2) = m2 {

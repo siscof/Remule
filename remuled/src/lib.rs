@@ -34,6 +34,7 @@ pub mod dir_watch;
 pub mod disk;
 pub mod ec;
 pub mod ec_clients;
+pub mod ec_password;
 pub mod ec_search;
 pub mod ec_servers;
 pub mod ec_shared;

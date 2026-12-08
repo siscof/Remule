@@ -1785,3 +1785,85 @@ async fn upnp_turned_on_or_off_is_passed_on() {
     let (_, _, seen) = ask(set(0), &Status::default(), false).await;
     assert!(!seen.iter().any(|s| s.starts_with("upnp")), "{seen:?}");
 }
+
+/// The EC password changed over EC, as amuled changes it: the old one no
+/// longer logs in, the new one does, and `amule.conf` keeps its verifier.
+/// Two remote-control groups, or the digest of an empty password, are
+/// refused with nothing applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_ec_password_is_changed_over_ec() {
+    let d = TempDir::new("ecpass");
+    let (port, ec_port) = (free_port(), free_port());
+    std::fs::write(
+        d.0.join("amule.conf"),
+        format!(
+            "[eMule]\nPort={port}\nConnectToKad=0\nConnectToED2K=0\n\
+             [ExternalConnect]\nAcceptExternalConnections=1\nECPort={ec_port}\n\
+             ECPassword={SECRET}\n"
+        ),
+    )
+    .unwrap();
+    let loaded = config::load(&d.0).unwrap();
+    let daemon = tokio::spawn(crate::client::run(
+        loaded.client,
+        Vec::new(),
+        Vec::new(),
+        std::future::pending(),
+    ));
+    let mut tries = 0;
+    while tokio::net::TcpStream::connect(("127.0.0.1", ec_port))
+        .await
+        .is_err()
+    {
+        tries += 1;
+        assert!(tries < 100, "the daemon never listened for EC");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let before = conf_text(&d);
+    let new = password_digest("changed");
+    let digest = remule_ec::srp::unhex_digest(&new).unwrap();
+    let empty = remule_ec::srp::unhex_digest(&password_digest("")).unwrap();
+    let set = |d: [u8; 16]| {
+        Packet::new(EC_OP_SET_PREFERENCES).with(
+            Tag::empty(EC_TAG_PREFS_REMOTECTRL).with(Tag::hash(EC_TAG_EXTERNALCONN_PASSWD, d)),
+        )
+    };
+    let (dup, bad, ok) = tokio::task::spawn_blocking(move || {
+        let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        let dup = c
+            .request(&set(digest).with(Tag::empty(EC_TAG_PREFS_REMOTECTRL)))
+            .unwrap();
+        let bad = c.request(&set(empty)).unwrap();
+        let ok = c.request(&set(digest)).unwrap();
+        (dup, bad, ok)
+    })
+    .await
+    .unwrap();
+    assert_eq!(dup.opcode, EC_OP_FAILED);
+    assert_eq!(
+        dup.tag(EC_TAG_STRING).map(Tag::as_str).as_deref(),
+        Some("Duplicate remote-control preference groups are not allowed.")
+    );
+    assert_eq!(bad.opcode, EC_OP_FAILED);
+    assert_ne!(ok.opcode, EC_OP_FAILED, "{ok:?}");
+    let after = conf_text(&d);
+    assert_ne!(before, after, "the new verifier is saved");
+    let verifier = after
+        .lines()
+        .find_map(|l| l.strip_prefix("ECPasswordVerifier="))
+        .unwrap()
+        .to_owned();
+    assert!(Verifier::decode(&verifier).unwrap().matches(&new));
+    tokio::task::spawn_blocking(move || {
+        assert!(Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).is_err());
+        let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, &new)).unwrap();
+        c.request(&Packet::new(EC_OP_SHUTDOWN)).unwrap();
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
+}

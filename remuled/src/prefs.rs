@@ -2233,6 +2233,21 @@ impl PrefStore {
         }
     }
 
+    /// A new EC password's verifier written to `amule.conf`
+    /// (`ECPasswordVerifier`); kept in memory only for a store not read
+    /// from a config directory.
+    pub fn save_ec_verifier(&self, encoded: &str) -> Result<(), String> {
+        if self.config.as_os_str().is_empty() {
+            return Ok(());
+        }
+        crate::config::update_conf(&self.config, |conf| {
+            conf.set(
+                ed2k_formats::amule_conf::keys::EC_PASSWORD_VERIFIER,
+                encoded,
+            );
+        })
+    }
+
     fn save(&self, changed: &[u16]) {
         // A store not read from a config directory keeps its changes.
         if changed.is_empty() || self.config.as_os_str().is_empty() {

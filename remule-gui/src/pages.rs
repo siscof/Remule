@@ -2766,6 +2766,22 @@ impl App {
         match action {
             Some(crate::chat::ChatAction::Send(to, text)) => self.worker.chat_send(to, text),
             Some(crate::chat::ChatAction::Close(to)) => self.worker.chat_close(to),
+            Some(crate::chat::ChatAction::Browse { client, friend }) => {
+                self.worker.job(move |c| {
+                    match (client, friend) {
+                        (Some(ecid), _) => c.client_browse(ecid),
+                        (None, Some(ecid)) => c.friend_browse(ecid),
+                        (None, None) => return Ok(String::new()),
+                    }
+                    .map(|_| "Asked for the peer's files: they come as a search".to_owned())
+                });
+            }
+            Some(crate::chat::ChatAction::Befriend(ecid)) => {
+                self.worker.job(move |c| {
+                    c.friend_add_client(ecid)
+                        .map(|()| "Added to friends".to_owned())
+                });
+            }
             None => {}
         }
         ui.separator();

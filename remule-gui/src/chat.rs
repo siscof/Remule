@@ -13,7 +13,9 @@ pub struct Chat {
     pub target: ChatTarget,
     pub name: String,
     pub connected: bool,
-    pub friend: bool,
+    /// The live client, and the friend entry, by ECID.
+    pub client: Option<u32>,
+    pub friend: Option<u32>,
     pub messages: Vec<ChatMessage>,
     /// The peer's messages not seen yet.
     pub unread: usize,
@@ -148,7 +150,8 @@ fn update(c: &mut Chat, x: &ChatSession) {
         c.name = x.name.clone();
     }
     c.connected = x.client.is_some() && x.connected;
-    c.friend = x.friend.is_some();
+    c.client = x.client;
+    c.friend = x.friend;
     c.local = false;
 }
 
@@ -170,6 +173,13 @@ impl Same for ChatTarget {
 pub enum ChatAction {
     Send(ChatTarget, String),
     Close(ChatTarget),
+    /// "View files": of the live client, else of the friend.
+    Browse {
+        client: Option<u32>,
+        friend: Option<u32>,
+    },
+    /// "Add to friends": the live client.
+    Befriend(u32),
 }
 
 /// The chat panel: the tabs, the transcript shown, the line to write.
@@ -219,7 +229,7 @@ pub fn panel(ui: &mut Ui, st: &mut ChatState, enabled: bool) -> Option<ChatActio
         } else {
             "not connected"
         });
-        if c.friend {
+        if c.friend.is_some() {
             ui.label("· friend");
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -229,6 +239,22 @@ pub fn panel(ui: &mut Ui, st: &mut ChatState, enabled: bool) -> Option<ChatActio
                 .clicked()
             {
                 action = Some(ChatAction::Close(c.target));
+            }
+            let can_browse = c.client.is_some() || c.friend.is_some();
+            if ui
+                .add_enabled(can_browse, egui::Button::new("View files"))
+                .on_disabled_hover_text("Neither a client the daemon sees nor a friend")
+                .clicked()
+            {
+                action = Some(ChatAction::Browse {
+                    client: c.client,
+                    friend: c.friend,
+                });
+            }
+            if let (Some(ecid), None) = (c.client, c.friend) {
+                if ui.button("Add to friends").clicked() {
+                    action = Some(ChatAction::Befriend(ecid));
+                }
             }
         });
     });
@@ -361,5 +387,35 @@ mod tests {
         assert_eq!(st.chats.len(), 1);
         assert!(!st.chats[0].local);
         assert_eq!(st.chats[0].name, "peer2");
+    }
+
+    /// The live client and the friend entry follow what the daemon tells,
+    /// for View files and Add to friends.
+    #[test]
+    fn the_peer_links_follow_the_daemon() {
+        let mut st = ChatState::default();
+        let mut x = session(3, vec![msg(1, false, "hi")]);
+        x.client = Some(4);
+        x.connected = true;
+        st.merge(
+            ChatSessions {
+                last_msg_id: 1,
+                sessions: vec![x.clone()],
+            },
+            false,
+        );
+        let c = &st.chats[0];
+        assert_eq!((c.client, c.friend, c.connected), (Some(4), None, true));
+        x.client = None;
+        x.friend = Some(9);
+        st.merge(
+            ChatSessions {
+                last_msg_id: 1,
+                sessions: vec![x],
+            },
+            false,
+        );
+        let c = &st.chats[0];
+        assert_eq!((c.client, c.friend, c.connected), (None, Some(9), false));
     }
 }

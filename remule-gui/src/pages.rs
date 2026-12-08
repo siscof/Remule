@@ -3362,6 +3362,34 @@ impl App {
                     }
                 },
             },
+            // Version, Origin and Shares File List.
+            Col {
+                title: "Version",
+                width: Column::initial(120.0).clip(true),
+                cmp: |(a, _), (b, _)| a.software_text().cmp(&b.software_text()),
+                show: |ui, (c, _)| {
+                    ui.label(c.software_text());
+                },
+            },
+            Col {
+                title: "Origin",
+                width: Column::initial(100.0),
+                cmp: |(a, _), (b, _)| {
+                    remule_ec::updates::source_from_text(a.source_from)
+                        .cmp(remule_ec::updates::source_from_text(b.source_from))
+                },
+                show: |ui, (c, _)| {
+                    ui.label(remule_ec::updates::source_from_text(c.source_from));
+                },
+            },
+            Col {
+                title: "Shares file list",
+                width: Column::initial(70.0),
+                cmp: |(a, _), (b, _)| a.hides_shared.cmp(&b.hides_shared),
+                show: |ui, (c, _)| {
+                    ui.label(if c.hides_shared { "No" } else { "Yes" });
+                },
+            },
         ];
         table::show(
             ui,

@@ -63,6 +63,9 @@ pub struct Settings {
     /// The version after the name in the window title (aMule's
     /// `ShowVersionOnTitle`).
     pub version_in_title: bool,
+    /// Ask before the window closes (aMule's `ConfirmExit`, "Prompt on
+    /// exit").
+    pub prompt_on_exit: bool,
 }
 
 /// How many searches are remembered.
@@ -133,6 +136,7 @@ impl Default for Settings {
             stats_site_url: "https://ed2k.shortypower.org/?hash=".into(),
             client_versions: 0,
             version_in_title: false,
+            prompt_on_exit: false,
             sorting: Default::default(),
             hidden_columns: Default::default(),
             search_history: Vec::new(),
@@ -553,6 +557,9 @@ pub struct App {
     pub kad_buddy: Option<Option<Vec<remule_ec::model::BuddyCounter>>>,
     /// Asking whether to shut the daemon down.
     pub confirm_shutdown: bool,
+    /// "Quit remule-gui?" asked; and answered yes, so the close goes on.
+    pub confirm_quit: bool,
+    pub quit_confirmed: bool,
     pub tray: crate::tray::TrayState,
     /// The About window is open.
     pub about: bool,
@@ -726,6 +733,8 @@ impl App {
             kad_distribution: None,
             kad_buddy: None,
             confirm_shutdown: false,
+            confirm_quit: false,
+            quit_confirmed: false,
             tray: Default::default(),
             about: false,
             confirm_delete: None,
@@ -1185,6 +1194,7 @@ impl App {
                     ui.radio_value(&mut self.settings.rates_in_title, m, label);
                 }
                 ui.checkbox(&mut self.settings.version_in_title, "Version in the title");
+                ui.checkbox(&mut self.settings.prompt_on_exit, "Ask before quitting");
                 ui.separator();
                 ui.checkbox(&mut self.settings.tray, "Tray icon").on_hover_text(
                     if self.tray.running() || !self.settings.tray {
@@ -1515,6 +1525,39 @@ impl App {
 
     /// Shutting the daemon down, once confirmed: it exits, and the GUI
     /// does not log in again (as after its own disconnect).
+    /// `ConfirmExit`: the window's close held until confirmed.
+    fn quit_dialog(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested())
+            && closing_asks(self.settings.prompt_on_exit, self.quit_confirmed)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_quit = true;
+        }
+        if !self.confirm_quit {
+            return;
+        }
+        let (mut quit, mut stay) = (false, false);
+        egui::Window::new("Quit remule-gui?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("The daemon keeps running; only this window closes.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    quit = ui.button("Quit").clicked();
+                    stay = ui.button("Cancel").clicked();
+                });
+            });
+        if quit {
+            self.quit_confirmed = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if quit || stay {
+            self.confirm_quit = false;
+        }
+    }
+
     fn shutdown_dialog(&mut self, ctx: &egui::Context) {
         if !self.confirm_shutdown {
             return;
@@ -1773,6 +1816,7 @@ impl eframe::App for App {
         });
         self.cancel_dialog(ctx);
         self.shutdown_dialog(ctx);
+        self.quit_dialog(ctx);
         self.kad_lookups_window(ctx);
         self.kad_distribution_window(ctx);
         self.kad_buddy_window(ctx);
@@ -1825,6 +1869,11 @@ fn apply_hidden_columns<'a>(
     }
 }
 
+/// Whether closing the window asks first: when asked to, until answered.
+fn closing_asks(prompt: bool, confirmed: bool) -> bool {
+    prompt && !confirmed
+}
+
 /// The window title: the messages waiting, when there are some; the
 /// rates after the name (`rates_at` 1) or before it (2), as aMule's
 /// `ShowRatesOnTitle` puts them.
@@ -1866,6 +1915,19 @@ fn title_rates(up: u64, down: u64) -> String {
 mod settings_tests {
     use super::{add_profile, can_save_profile, Settings};
     use crate::table::TableState;
+
+    /// Closing asks only when asked to, and once answered goes on.
+    #[test]
+    fn closing_asks_once_when_asked_to() {
+        assert!(!super::closing_asks(false, false));
+        assert!(super::closing_asks(true, false));
+        assert!(!super::closing_asks(true, true));
+        let s: Settings = ron::from_str("(host:\"h\")").unwrap();
+        assert!(
+            !s.prompt_on_exit && !s.version_in_title,
+            "off for older settings"
+        );
+    }
 
     /// The columns hidden by default are still the media and flag ones:
     /// new columns go after them.

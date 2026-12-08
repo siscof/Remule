@@ -2256,8 +2256,21 @@ impl App {
                 ui.label("A remote control for aMule and remuled, after aMule's own (amulegui).");
                 ui.add_space(6.0);
                 match &daemon {
-                    Some(v) => ui.label(format!("Connected to aMule {v}")),
-                    None => ui.label(RichText::new("Not connected to a daemon").weak()),
+                    Some(v) => {
+                        ui.label(format!("Connected to aMule {v}"));
+                        // amuleDlg's "The core and aMuleGUI are the same
+                        // (different) versions.", for remuled, built with us.
+                        if let Some(same) = same_version(v, env!("CARGO_PKG_VERSION")) {
+                            ui.label(if same {
+                                "The daemon and remule-gui are the same version."
+                            } else {
+                                "The daemon and remule-gui are different versions."
+                            });
+                        }
+                    }
+                    None => {
+                        ui.label(RichText::new("Not connected to a daemon").weak());
+                    }
                 };
                 ui.add_space(6.0);
                 ui.label(
@@ -5060,6 +5073,13 @@ pub fn log_file_name(now: u64) -> String {
     format!("remule-log-{day}-{time}{:02}.txt", now % 60)
 }
 
+/// Whether a remuled daemon is the same version as this GUI; None for
+/// another daemon (the C++ amuled has its own numbering).
+pub fn same_version(daemon: &str, ours: &str) -> Option<bool> {
+    let v = daemon.strip_prefix("remuled ")?;
+    Some(v.trim() == ours)
+}
+
 /// A Kad node to start from, checked as `CKadDlg::OnBnClickedBootstrapClient`
 /// checks it: a dotted IPv4 address (not 0.0.0.0) and a port.
 pub fn kad_node_check(s: &str) -> Result<([u8; 4], u16), &'static str> {
@@ -5791,6 +5811,14 @@ mod state_tests {
         f.rating = 3;
         assert_eq!(super::comment_menu_label(Some(&f)), "Edit comment/rating…");
         assert_eq!(super::comment_menu_label(None), "Add comment/rating…");
+    }
+
+    /// remuled's version against ours; amuled's not compared.
+    #[test]
+    fn versions_are_compared_for_remuled() {
+        assert_eq!(super::same_version("remuled 0.1.0", "0.1.0"), Some(true));
+        assert_eq!(super::same_version("remuled 0.2.0", "0.1.0"), Some(false));
+        assert_eq!(super::same_version("3.3.0", "0.1.0"), None);
     }
 
     /// A node needs an address and a port, each so told.

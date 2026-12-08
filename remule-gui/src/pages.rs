@@ -588,6 +588,21 @@ fn shared_cols() -> Vec<Col<SharedFile>> {
     ]
 }
 
+/// The server we are on, by [`server_id`] (0: none), for its row to stand
+/// out: set each frame, as the cells are drawn by plain functions.
+static CURRENT_SERVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A server's cell text, bold when it is the one we are on, as
+/// `CServerListCtrl::GetItemAttr` makes its row.
+fn on_server_text(s: &Server, text: &str) -> RichText {
+    let t = RichText::new(text);
+    if server_id(s) == CURRENT_SERVER.load(std::sync::atomic::Ordering::Relaxed) {
+        t.strong()
+    } else {
+        t
+    }
+}
+
 fn server_cols() -> Vec<Col<Server>> {
     vec![
         Col {
@@ -595,7 +610,8 @@ fn server_cols() -> Vec<Col<Server>> {
             width: Column::remainder().at_least(160.0).clip(true),
             cmp: |a, b| by_name(&a.name, &b.name),
             show: |ui, s| {
-                ui.label(&s.name).on_hover_text(&s.description);
+                ui.label(on_server_text(s, &s.name))
+                    .on_hover_text(&s.description);
             },
         },
         Col {
@@ -603,7 +619,7 @@ fn server_cols() -> Vec<Col<Server>> {
             width: Column::initial(150.0),
             cmp: |a, b| server_id(a).cmp(&server_id(b)),
             show: |ui, s| {
-                ui.label(s.address());
+                ui.label(on_server_text(s, &s.address()));
             },
         },
         Col {
@@ -3325,6 +3341,7 @@ impl App {
             .as_ref()
             .filter(|_| conn.ed2k_connected())
             .map(server_id);
+        CURRENT_SERVER.store(current.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
         let cols = server_cols();
 
         let log_height = (ui.available_height() * 0.35).max(120.0);

@@ -4692,6 +4692,20 @@ impl App {
             if r.changed() {
                 self.worker.set_tree_cap(self.settings.client_versions);
             }
+            // aMule's tree "Update delay" (`statsInterval`).
+            ui.separator();
+            ui.label("Read every");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut self.settings.tree_seconds)
+                        .range(5..=100)
+                        .suffix(" s"),
+                )
+                .on_hover_text("How often the tree is read again while it is shown")
+                .changed()
+            {
+                self.worker.set_tree_every(self.settings.tree_seconds);
+            }
         });
         match &self.stats_tree {
             None => {

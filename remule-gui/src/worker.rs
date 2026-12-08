@@ -128,6 +128,7 @@ enum Cmd {
     SearchTab(u32),
     TreeCap(u8),
     GraphEvery(u8),
+    TreeEvery(u8),
     ChatSend(remule_ec::chat::ChatTarget, String),
     ChatClose(remule_ec::chat::ChatTarget),
     ChatCaptcha(remule_ec::chat::ChatTarget, u32, String),
@@ -195,6 +196,12 @@ impl Worker {
     /// `StatGraphsInterval`; 0: not at all).
     pub fn set_graph_every(&self, secs: u8) {
         let _ = self.tx.send(Cmd::GraphEvery(secs));
+    }
+
+    /// How often the statistics tree is asked for while shown, seconds
+    /// (aMule's `statsInterval`).
+    pub fn set_tree_every(&self, secs: u8) {
+        let _ = self.tx.send(Cmd::TreeEvery(secs));
     }
 
     pub fn set_tree_cap(&self, cap: u8) {
@@ -288,6 +295,7 @@ struct Loop {
     /// The client versions each list of the statistics tree shows (0: all).
     tree_cap: u8,
     graph_every: u8,
+    tree_every: u8,
     /// The newest graph point had (0: none yet, so all the daemon has).
     graphs_last: f64,
     /// How many points to ask for: what the daemon says it can answer,
@@ -329,6 +337,7 @@ impl Loop {
             search_tab: 0,
             tree_cap: 0,
             graph_every: 3,
+            tree_every: 30,
             graphs_last: 0.0,
             graph_width: GRAPH_WIDTH,
             chat: false,
@@ -491,6 +500,9 @@ impl Loop {
             }
             Cmd::GraphEvery(secs) => {
                 self.graph_every = secs;
+            }
+            Cmd::TreeEvery(secs) => {
+                self.tree_every = secs.max(5);
             }
             Cmd::TreeCap(cap) => {
                 self.tree_cap = cap;
@@ -681,7 +693,7 @@ impl Loop {
             let _ = self.out.send(Update::Categories(cats));
         }
         // The statistics tree, for its page.
-        if page == Page::Statistics && stale(self.due.tree, secs(5)) {
+        if page == Page::Statistics && stale(self.due.tree, secs(self.tree_every.into())) {
             let t = c.stats_tree_capped(self.tree_cap)?;
             self.due.tree = Some(Instant::now());
             let _ = self.out.send(Update::StatsTree(Box::new(t)));

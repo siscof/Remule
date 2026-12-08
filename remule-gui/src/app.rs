@@ -84,6 +84,9 @@ pub struct Settings {
     /// How often the graphs take new points, seconds (aMule's
     /// `StatGraphsInterval`, 3; 0 stops them).
     pub graph_seconds: u8,
+    /// How often the statistics tree is read while shown, seconds (aMule's
+    /// `statsInterval`: 5 to 100, 30 by default).
+    pub tree_seconds: u8,
 }
 
 /// How many searches are remembered.
@@ -162,6 +165,7 @@ impl Default for Settings {
             category_infos: true,
             keep_search_history: true,
             graph_seconds: 3,
+            tree_seconds: 30,
             sorting: Default::default(),
             hidden_columns: Default::default(),
             search_history: Vec::new(),
@@ -726,6 +730,7 @@ impl App {
         worker.set_page(settings.page);
         worker.set_tree_cap(settings.client_versions);
         worker.set_graph_every(settings.graph_seconds);
+        worker.set_tree_every(settings.tree_seconds);
         let mut app = App {
             settings,
             worker,

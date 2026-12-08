@@ -1324,6 +1324,28 @@ impl App {
         ui.separator();
     }
 
+    /// `CSearchDlg::OnBnClickedClear`: the search stopped, its results
+    /// and every tab gone (the daemon told to close them).
+    fn clear_search_results(&mut self) {
+        if self.search.running {
+            self.worker.search_stop();
+            self.search.running = false;
+        }
+        let ids: Vec<u32> = self.search_tabs.iter().map(|t| t.id).collect();
+        self.search_tabs.clear();
+        self.search_results.clear();
+        self.search_tab = 0;
+        self.worker.set_search_tab(0);
+        if !ids.is_empty() {
+            self.worker.job(move |c| {
+                for id in &ids {
+                    c.search_close(*id)?;
+                }
+                Ok(String::new())
+            });
+        }
+    }
+
     /// The category tabs over the downloads (`CMuleNotebook` of
     /// categories): All, then each category in its colour; right-click a
     /// category to delete it; a field to add one.
@@ -3916,6 +3938,18 @@ impl App {
                         egui::Button::new("🔍 Start"),
                     )
                     .clicked();
+            }
+            // `OnBnClickedClear` ("Clear Search Results"): the search
+            // stopped and every tab closed.
+            if ui
+                .add_enabled(
+                    !self.search_results.is_empty() || !self.search_tabs.is_empty(),
+                    egui::Button::new("Clear results"),
+                )
+                .on_hover_text("Stop the search and close every search tab")
+                .clicked()
+            {
+                self.clear_search_results();
             }
             // `OnBnClickedReset`: the fields cleared, the search kind and
             // the category kept.

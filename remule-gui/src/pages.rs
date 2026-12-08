@@ -3773,6 +3773,15 @@ impl App {
                     )
                     .clicked();
             }
+            // `OnBnClickedReset`: the fields cleared, the search kind and
+            // the category kept.
+            if ui
+                .add_enabled(!self.search.is_reset(), egui::Button::new("Reset"))
+                .on_hover_text("Clear the name and the filters")
+                .clicked()
+            {
+                self.search.reset();
+            }
         });
         ui.collapsing("Filters", |ui| {
             ui.horizontal(|ui| {

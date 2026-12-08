@@ -691,6 +691,7 @@ pub struct App {
     pub search: SearchForm,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct SearchForm {
     pub text: String,
     pub kind: SearchKind,
@@ -709,6 +710,50 @@ pub struct SearchForm {
     pub album: String,
     pub artist: String,
     pub running: bool,
+}
+
+impl Default for SearchForm {
+    fn default() -> Self {
+        SearchForm {
+            text: String::new(),
+            kind: SearchKind::All,
+            file_type: 0,
+            extension: String::new(),
+            min_mb: String::new(),
+            max_mb: String::new(),
+            availability: String::new(),
+            min_length: String::new(),
+            length_in_seconds: false,
+            min_bitrate: String::new(),
+            codec: String::new(),
+            title: String::new(),
+            album: String::new(),
+            artist: String::new(),
+            running: false,
+        }
+    }
+}
+
+impl SearchForm {
+    /// `OnBnClickedReset`: the name, the type and every filter cleared;
+    /// the search kind kept, as the running state.
+    pub fn reset(&mut self) {
+        *self = SearchForm {
+            kind: self.kind,
+            running: self.running,
+            ..SearchForm::default()
+        };
+    }
+
+    /// Whether there is anything to reset.
+    pub fn is_reset(&self) -> bool {
+        let blank = SearchForm {
+            kind: self.kind,
+            running: self.running,
+            ..SearchForm::default()
+        };
+        *self == blank
+    }
 }
 
 const MAX_LOG: usize = 5000;
@@ -2015,6 +2060,25 @@ mod settings_tests {
     fn the_overhead_follows_the_rates() {
         assert_eq!(super::overhead_suffix(true, 1536), " (1.5)");
         assert_eq!(super::overhead_suffix(false, 1536), "");
+    }
+
+    /// Reset clears the fields and keeps the kind of search.
+    #[test]
+    fn the_search_form_is_reset_as_amule_resets_it() {
+        let mut f = super::SearchForm {
+            text: "x".into(),
+            kind: remule_ec::model::SearchKind::Kad,
+            file_type: 2,
+            min_mb: "5".into(),
+            ..Default::default()
+        };
+        assert!(!f.is_reset());
+        f.reset();
+        assert!(f.is_reset());
+        assert_eq!(
+            (f.text.as_str(), f.file_type, f.kind),
+            ("", 0, remule_ec::model::SearchKind::Kad)
+        );
     }
 
     /// Closing asks only when asked to, and once answered goes on.

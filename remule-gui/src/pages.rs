@@ -92,6 +92,11 @@ fn copy(ui: &Ui, text: String) {
 
 // ------------------------------------------------------------- Transfers ---
 
+/// Whether a download is in category `cat`: any is, in 0 ("All").
+fn in_category(f: &PartFile, cat: u32) -> bool {
+    cat == 0 || f.category == u64::from(cat)
+}
+
 fn sf_id(f: &SharedFile) -> u64 {
     u64::from(f.ecid)
 }
@@ -327,11 +332,10 @@ impl App {
         let mut details: Option<PartFile> = None;
         let mut set_cat: Option<(Vec<(model::Hash, u32)>, u32)> = None;
         // The category tab shown: its downloads only (0, "All": every one).
-        let shown_cat = u64::from(self.category_shown);
         let shown: Vec<PartFile> = self
             .downloads
             .iter()
-            .filter(|f| shown_cat == 0 || f.category == shown_cat)
+            .filter(|f| in_category(f, self.category_shown))
             .filter(|f| table::matches(&self.downloads_filter, &f.name))
             .filter(|f| self.downloads_state.passes(f))
             .cloned()
@@ -551,6 +555,7 @@ impl App {
     fn category_tabs(&mut self, ui: &mut Ui) {
         let mut delete = None;
         let mut edit = None;
+        let mut all: Option<(PartFileCmd, u32)> = None;
         ui.horizontal(|ui| {
             for c in &self.categories {
                 let (name, color) = if c.index == 0 {
@@ -562,7 +567,7 @@ impl App {
                 let n = self
                     .downloads
                     .iter()
-                    .filter(|f| c.index == 0 || f.category == u64::from(c.index))
+                    .filter(|f| in_category(f, c.index))
                     .count();
                 let mut text = RichText::new(format!("{name} ({n})"));
                 if let Some(col) = color.filter(|_| c.color != 0) {
@@ -578,8 +583,21 @@ impl App {
                 if r.clicked() {
                     self.category_shown = c.index;
                 }
-                if c.index != 0 {
-                    r.context_menu(|ui| {
+                r.context_menu(|ui| {
+                    // `CTransferWnd::OnSetCatStatus`: every download of
+                    // the category, of the list for "All".
+                    for (label, cmd) in [
+                        ("Pause all", PartFileCmd::Pause),
+                        ("Stop all", PartFileCmd::Stop),
+                        ("Resume all", PartFileCmd::Resume),
+                    ] {
+                        if ui.add_enabled(n > 0, egui::Button::new(label)).clicked() {
+                            all = Some((cmd, c.index));
+                            ui.close_menu();
+                        }
+                    }
+                    if c.index != 0 {
+                        ui.separator();
                         if ui.button("Edit…").clicked() {
                             edit = Some(c.clone());
                             ui.close_menu();
@@ -588,8 +606,8 @@ impl App {
                             delete = Some((c.index, c.title.clone()));
                             ui.close_menu();
                         }
-                    });
-                }
+                    }
+                });
             }
             ui.separator();
             ui.add(
@@ -617,6 +635,16 @@ impl App {
         });
         if edit.is_some() {
             self.category_edit = edit;
+        }
+        if let Some((cmd, cat)) = all {
+            let t: Vec<_> = self
+                .downloads
+                .iter()
+                .filter(|f| in_category(f, cat))
+                .map(|f| (f.hash, f.ecid))
+                .collect();
+            self.worker
+                .job(move |c| c.partfile_cmd(cmd, &t).map(|()| String::new()));
         }
         if let Some((index, title)) = delete {
             if self.category_shown == index {

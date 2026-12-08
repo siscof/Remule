@@ -2776,6 +2776,9 @@ impl App {
                     .map(|_| "Asked for the peer's files: they come as a search".to_owned())
                 });
             }
+            Some(crate::chat::ChatAction::Captcha(to, id, text)) => {
+                self.worker.chat_captcha(to, id, text)
+            }
             Some(crate::chat::ChatAction::Befriend(ecid)) => {
                 self.worker.job(move |c| {
                     c.friend_add_client(ecid)

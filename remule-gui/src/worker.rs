@@ -108,6 +108,7 @@ enum Cmd {
     SearchTab(u32),
     ChatSend(remule_ec::chat::ChatTarget, String),
     ChatClose(remule_ec::chat::ChatTarget),
+    ChatCaptcha(remule_ec::chat::ChatTarget, u32, String),
 }
 
 pub struct Worker {
@@ -191,6 +192,11 @@ impl Worker {
         let _ = self.tx.send(Cmd::ChatSend(to, text));
     }
 
+    /// The answer to a peer's captcha.
+    pub fn chat_captcha(&self, to: remule_ec::chat::ChatTarget, id: u32, text: String) {
+        let _ = self.tx.send(Cmd::ChatCaptcha(to, id, text));
+    }
+
     /// Forget a conversation.
     pub fn chat_close(&self, to: remule_ec::chat::ChatTarget) {
         let _ = self.tx.send(Cmd::ChatClose(to));
@@ -240,6 +246,8 @@ struct Loop {
     chat: bool,
     /// The newest chat message had.
     chat_cursor: u32,
+    /// The captchas whose images were told, not to be sent again.
+    chat_captchas: Vec<u32>,
 }
 
 /// amulegui's `kMaxHistoryPoints`: the daemon's 1-second range.
@@ -266,6 +274,7 @@ impl Loop {
             graph_width: GRAPH_WIDTH,
             chat: false,
             chat_cursor: 0,
+            chat_captchas: Vec::new(),
         }
     }
 
@@ -336,6 +345,7 @@ impl Loop {
                         self.graphs_last = 0.0;
                         self.chat = info.echoed(remule_ec::codes::EC_TAG_CAN_CHAT_SESSIONS);
                         self.chat_cursor = 0;
+                        self.chat_captchas.clear();
                         self.send(Update::Connected(info));
                     }
                     Err(e) => {
@@ -413,6 +423,12 @@ impl Loop {
             Cmd::ChatSend(to, text) => {
                 if let Some(r) = self.with_client(|c| c.chat_send(to, &text)) {
                     self.notice(r.map(|_| String::new()));
+                    self.due.chat = None;
+                }
+            }
+            Cmd::ChatCaptcha(to, id, text) => {
+                if let Some(r) = self.with_client(|c| c.chat_answer_captcha(to, id, &text)) {
+                    self.notice(r.map(|()| String::new()));
                     self.due.chat = None;
                 }
             }
@@ -554,7 +570,21 @@ impl Loop {
             secs(3)
         };
         if self.chat && stale(self.due.chat, chat_every) {
-            let s = c.chat_sessions(self.chat_cursor)?;
+            let s = c.chat_sessions_knowing(self.chat_cursor, &self.chat_captchas)?;
+            // Pending ones only; their images, once had.
+            self.chat_captchas = s
+                .sessions
+                .iter()
+                .filter(|x| {
+                    x.captcha_id != 0
+                        && (x.captcha_image.is_some()
+                            || self.chat_captchas.contains(&x.captcha_id)
+                            || x.messages
+                                .iter()
+                                .any(|m| m.id == x.captcha_id && m.captcha.is_some()))
+                })
+                .map(|x| x.captcha_id)
+                .collect();
             self.due.chat = Some(Instant::now());
             self.chat_cursor = self.chat_cursor.max(s.last_msg_id);
             let _ = self.out.send(Update::Chat(s));

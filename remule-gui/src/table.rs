@@ -174,6 +174,12 @@ pub fn show<T>(
     double
 }
 
+/// The Delete key, pressed while no text field has the keys: the page's
+/// list removes (or cancels) its selected rows, once confirmed.
+pub fn delete_pressed(ui: &Ui) -> bool {
+    !ui.ctx().wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Delete))
+}
+
 /// A right-aligned cell, for numbers.
 pub fn right(ui: &mut Ui, text: impl Into<egui::WidgetText>) {
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

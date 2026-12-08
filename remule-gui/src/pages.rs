@@ -256,6 +256,9 @@ impl App {
                 .into_iter()
                 .map(|f| (f.hash, f.ecid, f.name.clone()))
                 .collect();
+        if !sel.is_empty() && table::delete_pressed(ui) {
+            self.confirm_cancel = Some(sel.clone());
+        }
         ui.horizontal(|ui| {
             ui.add_enabled_ui(!sel.is_empty(), |ui| {
                 self.partfile_buttons(ui, &sel);
@@ -1325,6 +1328,46 @@ impl App {
         }
     }
 
+    /// Asked before what `confirm` holds is done.
+    pub fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(c) = &self.confirm else {
+            return;
+        };
+        let (mut close, mut go) = (false, false);
+        egui::Window::new(c.title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(&c.question);
+                for name in c.names.iter().take(8) {
+                    ui.label(RichText::new(name).weak());
+                }
+                if c.names.len() > 8 {
+                    ui.label(RichText::new(format!("… and {} more", c.names.len() - 8)).weak());
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(RichText::new(c.button).color(Color32::from_rgb(220, 80, 80)))
+                        .clicked()
+                    {
+                        go = true;
+                    }
+                    if ui.button("Keep them").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if go {
+            if let Some(c) = self.confirm.take() {
+                self.worker.job(c.job);
+            }
+        } else if close {
+            self.confirm = None;
+        }
+    }
+
     /// Asked before deleting shared files from disk: it cannot be undone.
     pub fn delete_dialog(&mut self, ctx: &egui::Context) {
         let Some(files) = &self.confirm_delete else {
@@ -1624,6 +1667,15 @@ impl App {
         }
         if let Some((hash, name)) = rename {
             self.rename_edit = Some((hash, name.clone(), name));
+        }
+        if delete.is_none() && can_delete && table::delete_pressed(ui) {
+            delete = Some(
+                shared_shown
+                    .iter()
+                    .filter(|f| self.shared_table.selected.contains(&sf_id(f)))
+                    .cloned()
+                    .collect(),
+            );
         }
         if let Some(files) = delete.filter(|f| !f.is_empty()) {
             self.confirm_delete = Some(files);
@@ -1991,6 +2043,28 @@ impl App {
         if let Some((ip, port)) = remove {
             self.worker
                 .job(move |c| c.server_remove(ip, port).map(|()| String::new()));
+        }
+        let gone: Vec<&Server> = servers_shown
+            .iter()
+            .filter(|s| self.servers_table.selected.contains(&server_id(s)))
+            .collect();
+        if !gone.is_empty() && table::delete_pressed(ui) {
+            let addrs: Vec<([u8; 4], u16)> = gone.iter().map(|s| (s.ip, s.port)).collect();
+            self.confirm = Some(Confirm {
+                title: "Remove servers?",
+                question: format!("Remove {} server(s) from the list?", gone.len()),
+                names: gone
+                    .iter()
+                    .map(|s| format!("{} ({})", s.name, s.address()))
+                    .collect(),
+                button: "Remove servers",
+                job: Box::new(move |c| {
+                    for (ip, port) in &addrs {
+                        c.server_remove(*ip, *port)?;
+                    }
+                    Ok(format!("Removed {} server(s)", addrs.len()))
+                }),
+            });
         }
 
         ui.separator();
@@ -2739,6 +2813,16 @@ fn stat_node(ui: &mut Ui, n: &remule_ec::stattree::StatNode, path: &str, depth: 
         });
 }
 
+/// What is asked before it is done: a window titled `title` asks
+/// `question` over the `names` concerned; `button` does `job`.
+pub struct Confirm {
+    pub title: &'static str,
+    pub question: String,
+    pub names: Vec<String>,
+    pub button: &'static str,
+    pub job: crate::worker::Job,
+}
+
 fn friend_id(f: &remule_ec::updates::Friend) -> u64 {
     u64::from(f.ecid)
 }
@@ -2927,6 +3011,35 @@ impl App {
         if let Some(ecid) = remove {
             self.worker
                 .job(move |c| c.friend_remove(ecid).map(|()| "Friend removed".to_owned()));
+        }
+        let gone: Vec<&remule_ec::updates::Friend> = self
+            .friends
+            .iter()
+            .filter(|f| self.friends_table.selected.contains(&friend_id(f)))
+            .collect();
+        if !gone.is_empty() && table::delete_pressed(ui) {
+            let ids: Vec<u32> = gone.iter().map(|f| f.ecid).collect();
+            self.confirm = Some(Confirm {
+                title: "Remove friends?",
+                question: format!("Remove {} friend(s)?", gone.len()),
+                names: gone
+                    .iter()
+                    .map(|f| {
+                        if f.name.is_empty() {
+                            f.address()
+                        } else {
+                            f.name.clone()
+                        }
+                    })
+                    .collect(),
+                button: "Remove friends",
+                job: Box::new(move |c| {
+                    for id in &ids {
+                        c.friend_remove(*id)?;
+                    }
+                    Ok(format!("Removed {} friend(s)", ids.len()))
+                }),
+            });
         }
         if let Some((to, name)) = write {
             self.write_to(to, &name);

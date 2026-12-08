@@ -394,6 +394,9 @@ pub struct App {
     pub about: bool,
     /// Shared files to delete from disk, once confirmed.
     pub confirm_delete: Option<Vec<remule_ec::model::SharedFile>>,
+    /// Anything else asked before it is done (servers or friends removed
+    /// with the Delete key).
+    pub confirm: Option<crate::pages::Confirm>,
 
     pub shared: Vec<SharedFile>,
     pub shared_table: TableState,
@@ -524,6 +527,7 @@ impl App {
             kad_lookups: None,
             about: false,
             confirm_delete: None,
+            confirm: None,
             shared: Vec::new(),
             shared_table: TableState::sorted_by(0, false),
             servers: Vec::new(),
@@ -1324,6 +1328,7 @@ impl eframe::App for App {
         self.kad_lookups_window(ctx);
         self.about_window(ctx);
         self.delete_dialog(ctx);
+        self.confirm_dialog(ctx);
         self.prefs_dialog(ctx);
         self.category_dialog(ctx);
         self.comment_dialog(ctx);

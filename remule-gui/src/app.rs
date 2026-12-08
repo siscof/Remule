@@ -66,6 +66,8 @@ pub struct Settings {
     /// Ask before the window closes (aMule's `ConfirmExit`, "Prompt on
     /// exit").
     pub prompt_on_exit: bool,
+    /// Start with the window minimized (aMule's `StartMinimized`).
+    pub start_minimized: bool,
 }
 
 /// How many searches are remembered.
@@ -137,6 +139,7 @@ impl Default for Settings {
             client_versions: 0,
             version_in_title: false,
             prompt_on_exit: false,
+            start_minimized: false,
             sorting: Default::default(),
             hidden_columns: Default::default(),
             search_history: Vec::new(),
@@ -679,6 +682,14 @@ impl App {
             .storage
             .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
             .unwrap_or_default();
+        // Not for a run told what to show (a page or the preferences).
+        if starts_minimized(
+            settings.start_minimized,
+            args.page.is_some() || args.prefs.is_some(),
+        ) {
+            cc.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
         if let Some(h) = args.host {
             settings.host = h;
         }
@@ -1195,6 +1206,7 @@ impl App {
                 }
                 ui.checkbox(&mut self.settings.version_in_title, "Version in the title");
                 ui.checkbox(&mut self.settings.prompt_on_exit, "Ask before quitting");
+                ui.checkbox(&mut self.settings.start_minimized, "Start minimized");
                 ui.separator();
                 ui.checkbox(&mut self.settings.tray, "Tray icon").on_hover_text(
                     if self.tray.running() || !self.settings.tray {
@@ -1867,6 +1879,12 @@ fn apply_hidden_columns<'a>(
             t.hidden = h.iter().copied().collect();
         }
     }
+}
+
+/// Whether the window starts minimized: when asked to, unless the run was
+/// told what to show.
+fn starts_minimized(asked: bool, told_what_to_show: bool) -> bool {
+    asked && !told_what_to_show
 }
 
 /// Whether closing the window asks first: when asked to, until answered.

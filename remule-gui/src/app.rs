@@ -1380,6 +1380,20 @@ impl App {
     /// An upload or download limit set (KiB/s, 0 for none): the core
     /// settings read afresh, only that limit changed, and the limits the
     /// daemon then has told (a low upload limit caps the download one).
+    /// What the tray's menu asked.
+    fn tray_action(&mut self, a: crate::tray::TrayAction) {
+        use crate::tray::TrayAction;
+        if !self.connected() {
+            return;
+        }
+        match a {
+            TrayAction::Connect => self.worker.job(|c| c.connect_all().map(|()| String::new())),
+            TrayAction::Disconnect => self
+                .worker
+                .job(|c| c.disconnect_all().map(|()| String::new())),
+        }
+    }
+
     fn set_limit(&self, up: bool, kib: u32) {
         self.worker.job(move |c| {
             let mut p = c.core_prefs()?;
@@ -1920,6 +1934,9 @@ impl eframe::App for App {
         self.tray.sync(ctx, self.settings.tray, || {
             crate::tray::status(stats, &host)
         });
+        for a in self.tray.take_actions() {
+            self.tray_action(a);
+        }
         self.reconnect_if_due(ctx);
         if !self.connected() {
             self.connect_dialog(ctx);

@@ -12,11 +12,21 @@
 
 use eframe::egui;
 
-/// What the tray shows: its tooltip's title and lines.
+/// What the tray shows: its tooltip's title and lines; whether the
+/// networks are on (Connect or Disconnect offered), None when no daemon.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrayStatus {
     pub title: String,
     pub lines: Vec<String>,
+    pub online: Option<bool>,
+}
+
+/// What the tray's menu asks of the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayAction {
+    /// `TRAY_MENU_CONNECT`, `TRAY_MENU_DISCONNECT`: eD2k and Kad.
+    Connect,
+    Disconnect,
 }
 
 /// The tray's tooltip for the daemon's state, as `CMuleTrayIcon::SetTrayToolTip`
@@ -26,6 +36,7 @@ pub fn status(stats: Option<&remule_ec::model::Stats>, host: &str) -> TrayStatus
         return TrayStatus {
             title: "remule-gui".into(),
             lines: vec!["Not connected to a daemon".into()],
+            online: None,
         };
     };
     let c = &s.conn;
@@ -52,6 +63,7 @@ pub fn status(stats: Option<&remule_ec::model::Stats>, host: &str) -> TrayStatus
         "Kad: off"
     };
     TrayStatus {
+        online: Some(c.ed2k_connected() || c.ed2k_connecting() || c.kad_running()),
         title: format!("remule-gui — {host}"),
         lines: vec![
             ed2k,
@@ -94,17 +106,25 @@ pub fn icon_argb() -> (i32, i32, Vec<u8>) {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{icon_argb, TrayStatus};
+    use super::{icon_argb, TrayAction, TrayStatus};
     use eframe::egui;
     use ksni::blocking::TrayMethods;
     use ksni::menu::{MenuItem, StandardItem};
+    use std::sync::mpsc::Sender;
 
     struct RemuleTray {
         ctx: egui::Context,
         status: TrayStatus,
+        actions: Sender<TrayAction>,
     }
 
     impl RemuleTray {
+        /// An action for the window, which wakes to take it.
+        fn ask(&self, a: TrayAction) {
+            let _ = self.actions.send(a);
+            self.ctx.request_repaint();
+        }
+
         fn show(&self) {
             self.ctx
                 .send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -144,7 +164,25 @@ mod imp {
         }
 
         fn menu(&self) -> Vec<MenuItem<Self>> {
-            vec![
+            let mut items: Vec<MenuItem<Self>> = Vec::new();
+            // `CMuleTrayIcon`'s Connect or Disconnect, by the networks' state.
+            if let Some(online) = self.status.online {
+                let (label, a) = if online {
+                    ("Disconnect", TrayAction::Disconnect)
+                } else {
+                    ("Connect", TrayAction::Connect)
+                };
+                items.push(
+                    StandardItem {
+                        label: label.into(),
+                        activate: Box::new(move |t: &mut Self| t.ask(a)),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+                items.push(MenuItem::Separator);
+            }
+            items.extend([
                 StandardItem {
                     label: "Show remule-gui".into(),
                     activate: Box::new(|t: &mut Self| t.show()),
@@ -171,7 +209,8 @@ mod imp {
                     ..Default::default()
                 }
                 .into(),
-            ]
+            ]);
+            items
         }
     }
 
@@ -181,10 +220,11 @@ mod imp {
     }
 
     impl Tray {
-        pub fn start(ctx: &egui::Context) -> Option<Tray> {
+        pub fn start(ctx: &egui::Context, actions: Sender<TrayAction>) -> Option<Tray> {
             let tray = RemuleTray {
                 ctx: ctx.clone(),
                 status: TrayStatus::default(),
+                actions,
             };
             tray.spawn().ok().map(|handle| Tray {
                 handle,
@@ -210,13 +250,16 @@ mod imp {
 
 #[cfg(not(target_os = "linux"))]
 mod imp {
-    use super::TrayStatus;
+    use super::{TrayAction, TrayStatus};
     use eframe::egui;
 
     pub struct Tray;
 
     impl Tray {
-        pub fn start(_ctx: &egui::Context) -> Option<Tray> {
+        pub fn start(
+            _ctx: &egui::Context,
+            _actions: std::sync::mpsc::Sender<TrayAction>,
+        ) -> Option<Tray> {
             None
         }
 
@@ -228,10 +271,24 @@ pub use imp::Tray;
 
 /// The tray as the settings want it: started once when wanted (not tried
 /// again if no tray host answered), dropped when not.
-#[derive(Default)]
 pub struct TrayState {
     tray: Option<Tray>,
     tried: bool,
+    /// What the menu asked, for the window to do.
+    actions: (
+        std::sync::mpsc::Sender<TrayAction>,
+        std::sync::mpsc::Receiver<TrayAction>,
+    ),
+}
+
+impl Default for TrayState {
+    fn default() -> Self {
+        TrayState {
+            tray: None,
+            tried: false,
+            actions: std::sync::mpsc::channel(),
+        }
+    }
 }
 
 impl TrayState {
@@ -243,11 +300,16 @@ impl TrayState {
         }
         if self.tray.is_none() && !self.tried {
             self.tried = true;
-            self.tray = Tray::start(ctx);
+            self.tray = Tray::start(ctx, self.actions.0.clone());
         }
         if let Some(t) = &mut self.tray {
             t.set(status());
         }
+    }
+
+    /// What the menu asked since the last frame.
+    pub fn take_actions(&self) -> Vec<TrayAction> {
+        self.actions.1.try_iter().collect()
     }
 
     pub fn running(&self) -> bool {
@@ -277,6 +339,9 @@ mod tests {
         assert!(t.lines[0].starts_with("eD2k: HighID"));
         assert_eq!(t.lines[1], "Kad: connected");
         assert!(t.lines[2].starts_with(&format!("Download: {}", crate::fmt::speed(2048))));
+        // Connected: Disconnect offered; no daemon: neither.
+        assert_eq!(t.online, Some(true));
+        assert_eq!(status(None, "h").online, None);
     }
 
     /// The icon is 32×32 ARGB, its corner clear, its middle drawn.

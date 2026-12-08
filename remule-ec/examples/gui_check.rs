@@ -94,6 +94,29 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     )?;
     println!("ok: the server list: {}", servers[0].name);
 
+    // The graphs: the daemon's history, then only what is newer.
+    until(&mut c, 15, "graph history", &|c| {
+        Ok(c.stats_graphs(0.0, 1, 1800).map_err(e)?.is_some())
+    })?;
+    let g = c
+        .stats_graphs(0.0, 1, 1800)
+        .map_err(e)?
+        .ok_or("no graph history")?;
+    check(
+        !g.points.is_empty() && g.points.last().unwrap().timestamp == g.last,
+        format!("{} points to {}", g.points.len(), g.last),
+    )?;
+    let newer = c.stats_graphs(g.last, 1, 1800).map_err(e)?;
+    check(
+        newer.as_ref().is_none_or(|n| n.last > g.last),
+        format!("{:?} after {}", newer.map(|n| n.last), g.last),
+    )?;
+    println!(
+        "ok: {} graph points, the newest at {}s",
+        g.points.len(),
+        g.last
+    );
+
     // Searches: a local search, its progress until done, its result.
     let note = c
         .search_start(

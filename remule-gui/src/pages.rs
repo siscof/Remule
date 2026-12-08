@@ -2215,7 +2215,11 @@ impl App {
         };
         let graph_h = (ui.available_height() * 0.5).max(180.0);
         ui.horizontal(|ui| {
-            ui.strong("Transfer rates over the last");
+            for k in crate::app::GraphKind::ALL {
+                ui.selectable_value(&mut self.graph_kind, k, k.label());
+            }
+            ui.separator();
+            ui.label("over the last");
             let span = self.graph_span;
             egui::ComboBox::from_id_salt("graph_span")
                 .selected_text(
@@ -2231,16 +2235,20 @@ impl App {
                 });
         });
         let shown = crate::app::in_span(&self.history, self.graph_span);
-        let down: PlotPoints = shown.iter().map(|&(t, d, _)| [t, d]).collect();
-        let up: PlotPoints = shown.iter().map(|&(t, _, u)| [t, u]).collect();
-        Plot::new("speeds")
+        let kind = self.graph_kind;
+        const COLORS: [Color32; 3] = [
+            Color32::from_rgb(70, 140, 220),
+            Color32::from_rgb(220, 120, 50),
+            Color32::from_rgb(90, 170, 90),
+        ];
+        Plot::new(("graph", kind.label()))
             .height(graph_h)
             .legend(Legend::default())
             .allow_drag(false)
             .allow_zoom(false)
             .allow_scroll(false)
             .include_y(0.0)
-            .y_axis_label("kB/s")
+            .y_axis_label(kind.unit())
             .x_axis_formatter(|m, _| {
                 let s = m.value.max(0.0) as u64;
                 if s >= 3600 {
@@ -2250,18 +2258,16 @@ impl App {
                 }
             })
             .show(ui, |p| {
-                p.line(
-                    Line::new(down)
-                        .name("Download")
-                        .color(Color32::from_rgb(70, 140, 220))
-                        .width(2.0_f32),
-                );
-                p.line(
-                    Line::new(up)
-                        .name("Upload")
-                        .color(Color32::from_rgb(220, 120, 50))
-                        .width(2.0_f32),
-                );
+                for (i, (name, value)) in kind.lines().iter().enumerate() {
+                    let points: PlotPoints =
+                        shown.iter().map(|g| [g.timestamp, value(g)]).collect();
+                    p.line(
+                        Line::new(points)
+                            .name(*name)
+                            .color(COLORS[i % COLORS.len()])
+                            .width(2.0_f32),
+                    );
+                }
             });
         ui.add_space(8.0);
 

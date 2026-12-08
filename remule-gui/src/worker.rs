@@ -44,6 +44,8 @@ impl Page {
 }
 
 pub enum Update {
+    /// Graph points newer than those sent before, oldest first.
+    Graphs(Vec<remule_ec::model::GraphPoint>),
     Connected(ServerInfo),
     /// The login failed: why, and whether the daemon refused the password
     /// (then trying again cannot help).
@@ -178,6 +180,7 @@ struct Due {
     categories: Option<Instant>,
     search_tabs: Option<Instant>,
     server_info: Option<Instant>,
+    graphs: Option<Instant>,
 }
 
 fn stale(last: Option<Instant>, every: Duration) -> bool {
@@ -197,7 +200,15 @@ struct Loop {
     updates: remule_ec::updates::Updates,
     /// The search tab shown: its results are polled (0: the current).
     search_tab: u32,
+    /// The newest graph point had (0: none yet, so all the daemon has).
+    graphs_last: f64,
+    /// How many points to ask for: what the daemon says it can answer,
+    /// at most [`GRAPH_WIDTH`].
+    graph_width: u16,
 }
+
+/// amulegui's `kMaxHistoryPoints`: the daemon's 1-second range.
+const GRAPH_WIDTH: u16 = 1800;
 
 impl Loop {
     fn new(
@@ -216,6 +227,8 @@ impl Loop {
             search_active: false,
             updates: Default::default(),
             search_tab: 0,
+            graphs_last: 0.0,
+            graph_width: GRAPH_WIDTH,
         }
     }
 
@@ -283,6 +296,7 @@ impl Loop {
                         self.due = Due::default();
                         // A new connection: the daemon sends everything anew.
                         self.updates = Default::default();
+                        self.graphs_last = 0.0;
                         self.send(Update::Connected(info));
                     }
                     Err(e) => {
@@ -392,6 +406,17 @@ impl Loop {
             let s = c.stats()?;
             self.due.stats = Some(Instant::now());
             let _ = self.out.send(Update::Stats(Box::new(s)));
+        }
+        if stale(self.due.graphs, secs(1)) {
+            let g = c.stats_graphs(self.graphs_last, 1, self.graph_width)?;
+            self.due.graphs = Some(Instant::now());
+            if let Some(g) = g {
+                self.graphs_last = g.last;
+                if let Some(d) = g.depth {
+                    self.graph_width = d.min(GRAPH_WIDTH);
+                }
+                let _ = self.out.send(Update::Graphs(g.points));
+            }
         }
         let dl_every = if page == Page::Transfers {
             secs(1)

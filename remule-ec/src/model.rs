@@ -90,6 +90,73 @@ impl ConnState {
     }
 }
 
+/// One point of the daemon's graph history, as `CStatGraphRem::HandlePacket`
+/// reads it: speeds in bytes a second.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GraphPoint {
+    /// Seconds of the daemon's uptime.
+    pub timestamp: f64,
+    pub dl_speed: u32,
+    pub ul_speed: u32,
+    pub connections: u32,
+    pub kad_nodes: u32,
+    pub uploads: u32,
+    pub downloads: u32,
+}
+
+/// `EC_OP_STATSGRAPHS`: the points newer than asked for, oldest first.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Graphs {
+    /// The newest point's timestamp: what to ask from next time.
+    pub last: f64,
+    /// How many points a reply can hold at the scale asked
+    /// (`EC_TAG_STATSGRAPH_DEPTH`), when the daemon says.
+    pub depth: Option<u16>,
+    pub points: Vec<GraphPoint>,
+}
+
+impl Graphs {
+    /// Four big-endian `u32`s a point (down, up, connections, Kad nodes),
+    /// and, when sent, two more (uploads, downloads); `scale` seconds apart.
+    pub fn from_packet(p: &Packet, scale: u16) -> Option<Graphs> {
+        if p.opcode != EC_OP_STATSGRAPHS {
+            return None;
+        }
+        let data = &p.tag(EC_TAG_STATSGRAPH_DATA)?.data;
+        let last = p.tag(EC_TAG_STATSGRAPH_LAST)?.as_double();
+        let words = |b: &[u8]| -> Vec<u32> {
+            b.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| u32::from_be_bytes(*w))
+                .collect()
+        };
+        let main = words(data);
+        let conn = p
+            .tag(EC_TAG_STATSGRAPH_DATA_CONN)
+            .map_or_else(Vec::new, |t| words(&t.data));
+        let n = main.len() / 4;
+        let points = (0..n)
+            .map(|i| GraphPoint {
+                timestamp: last - (n - 1 - i) as f64 * f64::from(scale.max(1)),
+                dl_speed: main[i * 4],
+                ul_speed: main[i * 4 + 1],
+                connections: main[i * 4 + 2],
+                kad_nodes: main[i * 4 + 3],
+                uploads: conn.get(i * 2).copied().unwrap_or(0),
+                downloads: conn.get(i * 2 + 1).copied().unwrap_or(0),
+            })
+            .collect();
+        Some(Graphs {
+            last,
+            depth: p
+                .tag(EC_TAG_STATSGRAPH_DEPTH)
+                .map(|t| (t.as_int() as u16).max(1)),
+            points,
+        })
+    }
+}
+
 /// `EC_OP_STATS`, requested at `EC_DETAIL_FULL`.
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
@@ -1520,6 +1587,23 @@ impl Client {
         Ok(Stats::from_packet(&reply))
     }
 
+    /// The graph history newer than `last` (0: all the daemon has), up to
+    /// `width` points `scale` seconds apart, as `CStatGraphRem::DoRequery`
+    /// asks; `None` when there is nothing new ("No points for graph.").
+    pub fn stats_graphs(
+        &mut self,
+        last: f64,
+        scale: u16,
+        width: u16,
+    ) -> Result<Option<Graphs>, Error> {
+        let p = Packet::new(EC_OP_GET_STATSGRAPHS)
+            .with_detail(EC_DETAIL_FULL)
+            .with(Tag::double(EC_TAG_STATSGRAPH_LAST, last))
+            .with(Tag::int(EC_TAG_STATSGRAPH_SCALE, scale.into()))
+            .with(Tag::int(EC_TAG_STATSGRAPH_WIDTH, width.into()));
+        Ok(Graphs::from_packet(&self.request(&p)?, scale))
+    }
+
     pub fn download_queue(&mut self) -> Result<Vec<PartFile>, Error> {
         let reply =
             check(self.request(&Packet::new(EC_OP_GET_DLOAD_QUEUE).with_detail(EC_DETAIL_FULL))?)?;
@@ -2258,5 +2342,56 @@ mod tests {
             (s.address(), s.name.as_str()),
             ("10.0.0.1:4661".to_string(), "srv")
         );
+    }
+}
+
+#[cfg(test)]
+mod graph_tests {
+    use super::*;
+
+    /// Points spaced by the scale back from the newest; the connection
+    /// breakdown read when sent, zero when not.
+    #[test]
+    fn graph_points_are_read_as_amulegui_reads_them() {
+        let be = |v: &[u32]| v.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
+        let p = Packet::new(EC_OP_STATSGRAPHS)
+            .with(Tag::custom(
+                EC_TAG_STATSGRAPH_DATA,
+                be(&[100, 200, 3, 40, 101, 201, 4, 41]),
+            ))
+            .with(Tag::custom(EC_TAG_STATSGRAPH_DATA_CONN, be(&[1, 2, 5, 6])))
+            .with(Tag::int(EC_TAG_STATSGRAPH_DEPTH, 1800))
+            .with(Tag::double(EC_TAG_STATSGRAPH_LAST, 50.0));
+        let g = Graphs::from_packet(&p, 2).unwrap();
+        assert_eq!((g.last, g.depth), (50.0, Some(1800)));
+        assert_eq!(
+            g.points,
+            [
+                GraphPoint {
+                    timestamp: 48.0,
+                    dl_speed: 100,
+                    ul_speed: 200,
+                    connections: 3,
+                    kad_nodes: 40,
+                    uploads: 1,
+                    downloads: 2,
+                },
+                GraphPoint {
+                    timestamp: 50.0,
+                    dl_speed: 101,
+                    ul_speed: 201,
+                    connections: 4,
+                    kad_nodes: 41,
+                    uploads: 5,
+                    downloads: 6,
+                },
+            ]
+        );
+        let mut old = p.clone();
+        old.tags.retain(|t| t.name != EC_TAG_STATSGRAPH_DATA_CONN);
+        assert_eq!(Graphs::from_packet(&old, 2).unwrap().points[1].uploads, 0);
+        let none =
+            Packet::new(EC_OP_FAILED).with(Tag::string(EC_TAG_STRING, "No points for graph."));
+        assert!(Graphs::from_packet(&none, 2).is_none());
     }
 }

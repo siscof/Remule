@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use eframe::egui::{self, Color32, RichText};
 use remule_ec::model::{
-    PartFile, SearchKind, SearchProgress, SearchResult, Server, SharedFile, Stats,
+    GraphPoint, PartFile, SearchKind, SearchProgress, SearchResult, Server, SharedFile, Stats,
 };
 use remule_ec::{srp, ConnectOptions, ServerInfo};
 
@@ -252,9 +252,73 @@ pub enum Conn {
     Connected(ServerInfo),
 }
 
-/// Speed history for the statistics graph: (seconds since start, down,
-/// up), a sample a second: an hour of them.
+/// The daemon's graph history (`EC_OP_GET_STATSGRAPHS`), a point a
+/// second: an hour of them.
 pub const HISTORY_LEN: usize = 3600;
+
+/// A graph's line: its name and its value at a point.
+pub type GraphLine = (&'static str, fn(&GraphPoint) -> f64);
+
+/// What the statistics graph plots, as aMule's three scopes do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum GraphKind {
+    #[default]
+    Rates,
+    Connections,
+    KadNodes,
+}
+
+impl GraphKind {
+    pub const ALL: [GraphKind; 3] = [
+        GraphKind::Rates,
+        GraphKind::Connections,
+        GraphKind::KadNodes,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GraphKind::Rates => "Transfer rates",
+            GraphKind::Connections => "Connections",
+            GraphKind::KadNodes => "Kad nodes",
+        }
+    }
+
+    /// Its lines: name and value at a point.
+    pub fn lines(self) -> &'static [GraphLine] {
+        match self {
+            GraphKind::Rates => &[
+                ("Download", |p| f64::from(p.dl_speed) / 1024.0),
+                ("Upload", |p| f64::from(p.ul_speed) / 1024.0),
+            ],
+            GraphKind::Connections => &[
+                ("Active connections", |p| f64::from(p.connections)),
+                ("Active uploads", |p| f64::from(p.uploads)),
+                ("Active downloads", |p| f64::from(p.downloads)),
+            ],
+            GraphKind::KadNodes => &[("Kad nodes", |p| f64::from(p.kad_nodes))],
+        }
+    }
+
+    pub fn unit(self) -> &'static str {
+        match self {
+            GraphKind::Rates => "kB/s",
+            GraphKind::Connections => "connections",
+            GraphKind::KadNodes => "nodes",
+        }
+    }
+}
+
+/// Points added to the history: newer ones only, an hour kept.
+pub fn add_points(history: &mut VecDeque<GraphPoint>, points: Vec<GraphPoint>) {
+    for p in points {
+        if history.back().is_none_or(|b| p.timestamp > b.timestamp) {
+            history.push_back(p);
+        }
+    }
+    while history.len() > HISTORY_LEN {
+        history.pop_front();
+    }
+}
 
 /// The spans the graph offers, seconds, and their names.
 pub const GRAPH_SPANS: [(u64, &str); 5] = [
@@ -266,12 +330,16 @@ pub const GRAPH_SPANS: [(u64, &str); 5] = [
 ];
 
 /// The samples within `span` seconds of the newest.
-pub fn in_span(history: &VecDeque<(f64, f64, f64)>, span: u64) -> Vec<(f64, f64, f64)> {
-    let Some(&(newest, _, _)) = history.back() else {
+pub fn in_span(history: &VecDeque<GraphPoint>, span: u64) -> Vec<GraphPoint> {
+    let Some(newest) = history.back() else {
         return Vec::new();
     };
-    let from = newest - span as f64;
-    history.iter().filter(|s| s.0 >= from).copied().collect()
+    let from = newest.timestamp - span as f64;
+    history
+        .iter()
+        .filter(|s| s.timestamp >= from)
+        .copied()
+        .collect()
 }
 
 pub struct App {
@@ -279,12 +347,12 @@ pub struct App {
     pub worker: Worker,
     pub conn: Conn,
     pub password: String,
-    pub started: Instant,
 
     pub stats: Option<Stats>,
-    pub history: VecDeque<(f64, f64, f64)>,
+    pub history: VecDeque<GraphPoint>,
     /// How much of it the graph shows, seconds.
     pub graph_span: u64,
+    pub graph_kind: GraphKind,
     pub log: VecDeque<String>,
     pub notices: VecDeque<(Instant, bool, String)>,
 
@@ -414,10 +482,10 @@ impl App {
             worker,
             conn: Conn::Disconnected { error: None },
             password: String::new(),
-            started: Instant::now(),
             stats: None,
             history: VecDeque::with_capacity(HISTORY_LEN),
             graph_span: 600,
+            graph_kind: GraphKind::default(),
             log: VecDeque::new(),
             notices: VecDeque::new(),
             downloads: Vec::new(),
@@ -577,6 +645,8 @@ impl App {
             match u {
                 Update::Connected(info) => {
                     self.downloads_seen = false;
+                    // Another daemon, or the same one restarted: its own clock.
+                    self.history.clear();
                     self.reconnect = None;
                     if !self.pending_links.is_empty() {
                         let links = std::mem::take(&mut self.pending_links);
@@ -617,16 +687,8 @@ impl App {
                         self.reconnect = Some((0, Instant::now() + reconnect_wait(0)));
                     }
                 }
+                Update::Graphs(points) => add_points(&mut self.history, points),
                 Update::Stats(s) => {
-                    let t = self.started.elapsed().as_secs_f64();
-                    self.history.push_back((
-                        t,
-                        s.dl_speed as f64 / 1024.0,
-                        s.ul_speed as f64 / 1024.0,
-                    ));
-                    while self.history.len() > HISTORY_LEN {
-                        self.history.pop_front();
-                    }
                     for l in &s.new_log_lines {
                         self.log.extend(l.lines().map(str::to_owned));
                     }
@@ -1261,18 +1323,42 @@ mod settings_tests {
 mod graph_tests {
     use std::collections::VecDeque;
 
+    use remule_ec::model::GraphPoint;
+
+    fn at(t: u32) -> GraphPoint {
+        GraphPoint {
+            timestamp: f64::from(t),
+            dl_speed: 2048,
+            ..Default::default()
+        }
+    }
+
     /// Only the samples within the span of the newest; none, none.
     #[test]
     fn the_graph_shows_its_span() {
-        let h: VecDeque<_> = (0..100).map(|t| (f64::from(t), 1.0, 2.0)).collect();
+        let h: VecDeque<_> = (0..100).map(at).collect();
         let s = super::in_span(&h, 10);
         assert_eq!(s.len(), 11);
-        assert_eq!(s[0].0, 89.0);
+        assert_eq!(s[0].timestamp, 89.0);
         assert!(super::in_span(&VecDeque::new(), 10).is_empty());
         assert_eq!(
             super::GRAPH_SPANS.last().unwrap().0 as usize,
             super::HISTORY_LEN
         );
+    }
+
+    /// Points the history already has are not added twice; an hour kept.
+    #[test]
+    fn graph_points_are_added_once() {
+        let mut h = VecDeque::new();
+        super::add_points(&mut h, (0..10).map(at).collect());
+        super::add_points(&mut h, (5..12).map(at).collect());
+        assert_eq!(h.len(), 12);
+        super::add_points(&mut h, (12..5000).map(at).collect());
+        assert_eq!(h.len(), super::HISTORY_LEN);
+        assert_eq!(h.back().unwrap().timestamp, 4999.0);
+        let rates = super::GraphKind::Rates.lines();
+        assert_eq!((rates[0].1)(&h[0]), 2.0);
     }
 }
 

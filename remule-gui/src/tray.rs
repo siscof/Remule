@@ -243,6 +243,22 @@ pub fn icon_argb(state: IconState, percent: u8) -> (i32, i32, Vec<u8>) {
     (N, N, data)
 }
 
+/// The window's icon: the HighID artwork without a bar, as RGBA.
+pub fn window_icon() -> egui::IconData {
+    let (width, height, argb) = icon_argb(IconState::HighId, 0);
+    let rgba = argb
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|&[a, r, g, b]| [r, g, b, a])
+        .collect();
+    egui::IconData {
+        rgba,
+        width: width as u32,
+        height: height as u32,
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use super::{icon_argb, TrayAction, TrayStatus};
@@ -644,6 +660,15 @@ mod tests {
         let px = |x: usize, y: usize| d[(y * 32 + x) * 4];
         assert_eq!(px(31, 31), 255, "bottom of the bar");
         assert_eq!(px(31, 10), 0, "above half: clear");
+    }
+
+    /// The window's icon is the same artwork in RGBA.
+    #[test]
+    fn the_window_icon_is_rgba() {
+        let i = window_icon();
+        assert_eq!((i.width, i.height, i.rgba.len()), (32, 32, 32 * 32 * 4));
+        let mid = (16 * 32 + 16) * 4;
+        assert_eq!(i.rgba[mid + 3], 255, "alpha last");
     }
 
     /// The icon is 32×32 ARGB, its corner clear, its middle drawn.

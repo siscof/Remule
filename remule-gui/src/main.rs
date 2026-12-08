@@ -160,7 +160,8 @@ fn main() -> eframe::Result {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("remule")
             .with_inner_size([1180.0, 720.0])
-            .with_min_inner_size([760.0, 420.0]),
+            .with_min_inner_size([760.0, 420.0])
+            .with_icon(std::sync::Arc::new(tray::window_icon())),
         ..Default::default()
     };
     eframe::run_native(

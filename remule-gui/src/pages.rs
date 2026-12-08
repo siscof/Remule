@@ -1443,6 +1443,8 @@ impl App {
         let mut edit = None;
         let mut all: Option<(PartFileCmd, u32)> = None;
         let mut cancel_all: Option<u32> = None;
+        let mut open_folder: Option<std::path::PathBuf> = None;
+        let here = crate::local::daemon_is_here(&self.settings.host);
         ui.horizontal(|ui| {
             for c in &self.categories {
                 let (name, color) = if c.index == 0 {
@@ -1487,6 +1489,20 @@ impl App {
                             all = Some((cmd, c.index));
                             ui.close_menu();
                         }
+                    }
+                    // `MP_SHOWINFOLDER`: the category's folder, where the
+                    // daemon is this machine.
+                    let folder = std::path::PathBuf::from(&c.path);
+                    let can = here && !c.path.is_empty() && folder.is_dir();
+                    if ui
+                        .add_enabled(can, egui::Button::new("Show in file manager"))
+                        .on_disabled_hover_text(
+                            "Only a category with a folder, with a daemon on this machine",
+                        )
+                        .clicked()
+                    {
+                        open_folder = Some(folder);
+                        ui.close_menu();
                     }
                     // `OnSetCatStatus`'s MP_CANCEL, asked first.
                     if ui
@@ -1542,6 +1558,11 @@ impl App {
         });
         if edit.is_some() {
             self.category_edit = edit;
+        }
+        if let Some(p) = open_folder {
+            if let Err(e) = crate::local::open(&p) {
+                self.notify(false, e);
+            }
         }
         if let Some(cat) = cancel_all {
             let files: Vec<&PartFile> = self

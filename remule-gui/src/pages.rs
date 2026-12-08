@@ -3116,13 +3116,18 @@ impl App {
                     .hint_text("name (optional)")
                     .desired_width(130.0),
             );
+            let check = server_addr_check(&self.new_server_addr);
             if ui
                 .add_enabled(
-                    self.new_server_addr.contains(':'),
+                    !self.new_server_addr.trim().is_empty(),
                     egui::Button::new("Add server"),
                 )
                 .clicked()
             {
+                if let Err(why) = check {
+                    self.notify(false, why);
+                    return;
+                }
                 let (addr, name) = (
                     self.new_server_addr.trim().to_owned(),
                     self.new_server_name.trim().to_owned(),
@@ -4980,6 +4985,20 @@ pub fn log_file_name(now: u64) -> String {
     format!("remule-log-{day}-{time}{:02}.txt", now % 60)
 }
 
+/// A server to add, checked as `CServerWnd::OnBnClickedAddserver` checks
+/// it: a host or address, and a port from 1 to 65535.
+pub fn server_addr_check(addr: &str) -> Result<(), &'static str> {
+    let addr = addr.trim();
+    let (host, port) = addr.rsplit_once(':').unwrap_or((addr, ""));
+    if host.trim().is_empty() {
+        return Err("Server not added: No IP or hostname specified.");
+    }
+    match port.trim().parse::<u16>() {
+        Ok(p) if p > 0 => Ok(()),
+        _ => Err("Server not added: Invalid server-port specified."),
+    }
+}
+
 /// A search's maximum size as aMule takes it: Err(0) when it is below the
 /// minimum (and not none), to be ignored with a warning.
 pub fn sizes_checked(min: u64, max: u64) -> Result<u64, u64> {
@@ -5658,6 +5677,24 @@ mod state_tests {
             .collect();
         let out = super::completed_shared(&[&done, &going, &gone], &shared);
         assert_eq!(out.iter().map(|s| s.ecid).collect::<Vec<_>>(), [1]);
+    }
+
+    /// A server needs a host and a port, as aMule's form checks.
+    #[test]
+    fn a_server_to_add_is_checked() {
+        assert_eq!(super::server_addr_check("srv.example.org:4661"), Ok(()));
+        assert!(super::server_addr_check(":4661")
+            .unwrap_err()
+            .contains("No IP"));
+        assert!(super::server_addr_check("10.0.0.1")
+            .unwrap_err()
+            .contains("port"));
+        assert!(super::server_addr_check("10.0.0.1:0")
+            .unwrap_err()
+            .contains("port"));
+        assert!(super::server_addr_check("10.0.0.1:70000")
+            .unwrap_err()
+            .contains("port"));
     }
 
     /// A maximum below the minimum is ignored; none is no limit.

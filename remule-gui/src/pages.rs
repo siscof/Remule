@@ -1852,6 +1852,17 @@ impl App {
                     }
                 },
             },
+            // `COLUMN_CLIENTS_DOWN_SPEED`: what it sends us now.
+            Col {
+                title: "Download speed",
+                width: Column::initial(90.0),
+                cmp: |(a, _), (b, _)| a.down_speed.total_cmp(&b.down_speed),
+                show: |ui, (c, _)| {
+                    if c.down_speed > 0.001 {
+                        right(ui, fmt::speed((c.down_speed * 1024.0) as u64));
+                    }
+                },
+            },
         ];
         let mut browse = None;
         let mut befriend = None;

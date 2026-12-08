@@ -6,9 +6,12 @@
 //! `remuled` once that speaks EC (MIGRATION_PLAN.md, Phase 11).
 //!
 //!     remule-gui [-h|--host HOST] [-p|--port PORT] [-P|--password PASSWORD] [--page PAGE]
+//!                [--prefs PREFS_PAGE]
 //!
 //! The options are the ones aMule's EC tools take (ExternalConnector.cpp).
-//! Given a password, the GUI connects straight away.
+//! Given a password, the GUI connects straight away. With `--prefs`, the
+//! preferences dialog opens on that page once logged in, and says on
+//! stderr when it has read the settings.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -26,6 +29,7 @@ pub struct Args {
     pub port: Option<u16>,
     pub password: Option<String>,
     pub page: Option<worker::Page>,
+    pub prefs: Option<prefs::PrefsPage>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -64,9 +68,17 @@ fn parse_args() -> Result<Args, String> {
                         .into(),
                 ),
             }),
+            "--prefs" => {
+                let v = value()?;
+                a.prefs = Some(prefs::PrefsPage::from_name(&v).ok_or_else(|| {
+                    let names: Vec<_> = prefs::PrefsPage::ALL.iter().map(|p| p.2).collect();
+                    format!("--prefs is one of {}", names.join(", "))
+                })?)
+            }
             "--help" => {
                 return Err(
-                    "usage: remule-gui [-h HOST] [-p PORT] [-P PASSWORD] [--page PAGE]".into(),
+                    "usage: remule-gui [-h HOST] [-p PORT] [-P PASSWORD] [--page PAGE] [--prefs PREFS_PAGE]"
+                        .into(),
                 )
             }
             other => return Err(format!("unknown option {other}; try --help")),

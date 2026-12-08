@@ -109,6 +109,8 @@ pub struct App {
     /// the comment, the rating.
     pub comment_edit: Option<(remule_ec::model::Hash, String, String, u8)>,
     pub prefs_edit: Option<crate::prefs::PrefsEdit>,
+    /// `--prefs`: the dialog opened on this page once logged in.
+    pub prefs_at_start: Option<crate::prefs::PrefsPage>,
     /// The download categories, the one shown (0: all), a new one's title.
     pub categories: Vec<remule_ec::model::Category>,
     pub category_shown: u32,
@@ -156,6 +158,7 @@ impl App {
         if let Some(p) = args.page {
             settings.page = p;
         }
+        let prefs_at_start = args.prefs;
         let worker = Worker::spawn(cc.egui_ctx.clone());
         worker.set_page(settings.page);
         let mut app = App {
@@ -189,6 +192,7 @@ impl App {
             category_edit: None,
             comment_edit: None,
             prefs_edit: None,
+            prefs_at_start,
             categories: Vec::new(),
             category_shown: 0,
             new_category: String::new(),
@@ -259,6 +263,9 @@ impl App {
                         info.version, info.cipher
                     ));
                     self.conn = Conn::Connected(info);
+                    if self.prefs_at_start.is_some() {
+                        self.open_prefs();
+                    }
                 }
                 Update::ConnectFailed(e) => self.conn = Conn::Disconnected { error: Some(e) },
                 Update::Lost(e) => {
@@ -303,8 +310,13 @@ impl App {
                     }
                     self.search_tabs = t;
                 }
-                Update::Prefs(p) => {
+                Update::Prefs(mut p) => {
                     if self.prefs_open {
+                        if let Some(page) = self.prefs_at_start.take() {
+                            p.page = page;
+                            // For scripts (the CI's GUI tour): read and shown.
+                            eprintln!("remule-gui: preferences read ({})", page.name());
+                        }
                         self.prefs_edit = Some(*p);
                     }
                 }

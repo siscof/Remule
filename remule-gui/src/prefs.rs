@@ -27,7 +27,32 @@ pub enum PrefsPage {
     Remote,
 }
 
-/// What the dialog edits: the three pages' settings, and the page shown.
+impl PrefsPage {
+    /// Each page: its tab's label and its name on the command line
+    /// (`--prefs`), in the dialog's order.
+    pub const ALL: [(PrefsPage, &'static str, &'static str); 10] = [
+        (PrefsPage::General, "General", "general"),
+        (PrefsPage::Network, "Network", "network"),
+        (PrefsPage::Files, "Files", "files"),
+        (PrefsPage::Folders, "Folders", "folders"),
+        (PrefsPage::Servers, "Server list", "servers"),
+        (PrefsPage::Security, "Security", "security"),
+        (PrefsPage::Messages, "Messages", "messages"),
+        (PrefsPage::Tweaks, "Core tweaks", "tweaks"),
+        (PrefsPage::KadGeo, "Kad and GeoIP", "kad"),
+        (PrefsPage::Remote, "Remote controls", "remote"),
+    ];
+
+    pub fn from_name(name: &str) -> Option<PrefsPage> {
+        Self::ALL.iter().find(|p| p.2 == name).map(|p| p.0)
+    }
+
+    pub fn name(self) -> &'static str {
+        Self::ALL.iter().find(|p| p.0 == self).map_or("", |p| p.2)
+    }
+}
+
+/// What the dialog edits: every page's settings, and the page shown.
 #[derive(Clone, Debug)]
 pub struct PrefsEdit {
     pub core: CorePrefs,
@@ -889,18 +914,7 @@ impl App {
                 }
                 Some(p) => {
                     ui.horizontal_wrapped(|ui| {
-                        for (page, label) in [
-                            (PrefsPage::General, "General"),
-                            (PrefsPage::Network, "Network"),
-                            (PrefsPage::Files, "Files"),
-                            (PrefsPage::Folders, "Folders"),
-                            (PrefsPage::Servers, "Server list"),
-                            (PrefsPage::Security, "Security"),
-                            (PrefsPage::Messages, "Messages"),
-                            (PrefsPage::Tweaks, "Core tweaks"),
-                            (PrefsPage::KadGeo, "Kad and GeoIP"),
-                            (PrefsPage::Remote, "Remote controls"),
-                        ] {
+                        for (page, label, _) in PrefsPage::ALL {
                             ui.selectable_value(&mut p.page, page, label);
                         }
                     });
@@ -1024,6 +1038,17 @@ mod tests {
         ] {
             assert!(!super::is_list_url(bad), "{bad}");
         }
+    }
+
+    /// Every page has a name on the command line, found again by it.
+    #[test]
+    fn every_page_is_named_once() {
+        use super::PrefsPage;
+        for (page, _, name) in PrefsPage::ALL {
+            assert_eq!(PrefsPage::from_name(name), Some(page));
+            assert_eq!(page.name(), name);
+        }
+        assert_eq!(PrefsPage::from_name("nope"), None);
     }
 
     /// A number field keeps digits only, within its maximum.

@@ -221,6 +221,9 @@ pub fn client(c: &Peer) -> Details {
                 fmt::bytes(c.uploaded_total)
             ),
         ),
+        // `ID_DAVUR`, `ID_DAVDR`: the rates each way now.
+        ("Upload speed", fmt::speed(c.up_speed)),
+        ("Download speed", fmt::speed((c.down_speed * 1024.0) as u64)),
         ("Received from them", fmt::bytes(c.downloaded_total)),
         ("Received this session", fmt::bytes(c.transferred_down)),
         ("Friend", if c.is_friend { "yes" } else { "no" }.into()),

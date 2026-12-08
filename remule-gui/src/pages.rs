@@ -2712,7 +2712,7 @@ impl App {
         };
         // The files above, the selected one's comments below.
         let list_height = (ui.available_height() * 0.7).max(160.0);
-        ui.allocate_ui(egui::vec2(ui.available_width(), list_height), |ui| {
+        let dbl = ui.allocate_ui(egui::vec2(ui.available_width(), list_height), |ui| {
             table::show(
                 ui,
                 "shared",
@@ -2955,8 +2955,19 @@ impl App {
                         }
                     });
                 },
-            );
-        });
+            )
+        })
+        .inner;
+        // `CSharedFilesCtrl::OnItemActivated`: the file opened when it can
+        // be, its details otherwise.
+        if let Some(f) = dbl.and_then(|i| shared.get(i)) {
+            let file = std::path::Path::new(&f.path).join(&f.name);
+            if here && !f.path.is_empty() && file.exists() {
+                open_local = Some(file);
+            } else {
+                details = Some(crate::details::shared(f));
+            }
+        }
         if let Some(text) = copy_links {
             copy(ui, text);
             self.notify(true, "Link copied");

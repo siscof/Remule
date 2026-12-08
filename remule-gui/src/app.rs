@@ -2143,7 +2143,7 @@ impl eframe::App for App {
         let stats = self.stats.as_ref().filter(|_| self.connected());
         let host = self.settings.host.clone();
         let (nick, me) = (&self.nick, &self.identity);
-        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let minimized = ctx.input(|i| i.viewport().minimized);
         self.tray
             .sync(ctx, self.settings.tray, || crate::tray::TrayStatus {
                 minimized,

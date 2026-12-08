@@ -70,6 +70,8 @@ pub struct ImportArgs {
     /// Move the downloads rather than copy them, and remove what is left
     /// of each (`removeSource`).
     pub remove_source: bool,
+    /// Added paused (aMule's `AddNewFilesPaused`), to be resumed by hand.
+    pub paused: bool,
 }
 
 /// The hashes of the downloads already in `temp` (`GetFileByID`): one of
@@ -98,8 +100,17 @@ pub fn next_free_number(temp: &Path) -> u32 {
 /// empty one when there is none, as aMule makes it) and the met written
 /// beside it in aMule's layout, dated with the copy's time so it is not
 /// hashed again. The new met's path.
-pub fn import_one(f: &Found, temp: &Path, remove_source: bool) -> Result<PathBuf, String> {
+pub fn import_one(
+    f: &Found,
+    temp: &Path,
+    remove_source: bool,
+    paused: bool,
+) -> Result<PathBuf, String> {
     let (layout, file) = f.read.as_ref().map_err(|e| e.clone())?;
+    // `AddDownload(file, AddNewFilesPaused)`: paused when asked, else as
+    // the other client left it.
+    let mut file = file.clone();
+    file.paused |= paused;
     let from = f.met.parent().unwrap_or(Path::new("."));
     // `CONV_OUTOFDISKSPACE`: what it takes checked against what the temp
     // folder's disk has.
@@ -130,7 +141,7 @@ pub fn import_one(f: &Found, temp: &Path, remove_source: bool) -> Result<PathBuf
         std::fs::File::create(&data).map(drop)
     };
     copied.map_err(|e| format!("{}: {e}", data.display()))?;
-    write_met(file, &data, &met).inspect_err(|_| {
+    write_met(&file, &data, &met).inspect_err(|_| {
         let _ = std::fs::remove_file(&data);
     })?;
     if remove_source {
@@ -253,7 +264,7 @@ pub fn run(a: ImportArgs) -> Result<(), String> {
             }
             have.push(p.hash);
         }
-        match import_one(f, &temp, a.remove_source) {
+        match import_one(f, &temp, a.remove_source, a.paused) {
             Ok(met) => {
                 ok += 1;
                 println!("{}  imported as {}", f.index, met.display());
@@ -312,7 +323,7 @@ mod tests {
         std::fs::write(from.0.join("007.part"), b"0123456789").unwrap();
         std::fs::write(temp.0.join("001.part.met"), b"taken").unwrap();
         let found = scan(&from.0).unwrap();
-        let met = import_one(&found[0], &temp.0, false).unwrap();
+        let met = import_one(&found[0], &temp.0, false, false).unwrap();
         assert_eq!(met, temp.0.join("002.part.met"));
         assert_eq!(
             std::fs::read(temp.0.join("002.part")).unwrap(),
@@ -341,7 +352,7 @@ mod tests {
         std::fs::write(from.0.join("003.part.met.bak"), b"old").unwrap();
         std::fs::write(from.0.join("0031.part"), b"other").unwrap();
         let found = scan(&from.0).unwrap();
-        import_one(&found[0], &temp.0, true).unwrap();
+        import_one(&found[0], &temp.0, true, false).unwrap();
         assert_eq!(std::fs::read(temp.0.join("001.part")).unwrap(), b"abcd");
         assert!(!from.0.join("003.part").exists() && !from.0.join("003.part.met").exists());
         assert!(!from.0.join("003.part.met.bak").exists());
@@ -361,6 +372,7 @@ mod tests {
             list: false,
             temp: Some(temp.0.clone()),
             remove_source: false,
+            paused: false,
         })
         .unwrap();
         let hashes = hashes_in(&temp.0);
@@ -380,6 +392,17 @@ mod tests {
         assert_eq!(space_needed(Layout::Splitted, 500, &data, true), 500);
         assert!(enough_space(Some(100), 100) && !enough_space(Some(99), 100));
         assert!(enough_space(None, u64::MAX), "unknown: tried");
+    }
+
+    /// Paused when asked: the met says so.
+    #[test]
+    fn a_download_is_imported_paused_when_asked() {
+        let from = Dir::new("pfrom");
+        let temp = Dir::new("ptemp");
+        std::fs::write(from.0.join("001.part.met"), met_bytes("a.iso", 4, 1)).unwrap();
+        let found = scan(&from.0).unwrap();
+        let met = import_one(&found[0], &temp.0, false, true).unwrap();
+        assert!(read_met(&met).unwrap().1.paused);
     }
 
     /// A split download's parts put back together at their places.

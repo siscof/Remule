@@ -250,6 +250,9 @@ enum Command {
         /// Move them, removing what is left of each where it was.
         #[arg(long)]
         remove_source: bool,
+        /// Add them paused, to be resumed by hand.
+        #[arg(long)]
+        paused: bool,
     },
     /// List a peer's shared files ("View Files"), folder by folder when it
     /// shares by folder.
@@ -473,12 +476,14 @@ fn main() -> ExitCode {
             list,
             temp,
             remove_source,
+            paused,
         } => {
             match import::run(import::ImportArgs {
                 from,
                 list,
                 temp,
                 remove_source,
+                paused,
             }) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {

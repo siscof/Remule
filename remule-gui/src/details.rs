@@ -173,6 +173,27 @@ pub fn sharing_rows(f: &SharedFile) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// `FileDetailDialog`'s media panel in one row: what was probed of the
+/// file, none when nothing was.
+pub fn media_row(f: &SharedFile) -> Option<(&'static str, String)> {
+    let media: Vec<String> = [
+        fmt::media_length(f.media_length),
+        if f.media_bitrate > 0 {
+            format!("{} kbps", f.media_bitrate)
+        } else {
+            String::new()
+        },
+        model::media_codec_label(&f.media_codec),
+        f.media_artist.clone(),
+        f.media_album.clone(),
+        f.media_title.clone(),
+    ]
+    .into_iter()
+    .filter(|m| !m.is_empty())
+    .collect();
+    (!media.is_empty()).then(|| ("Media", media.join(" · ")))
+}
+
 /// A shared file's details.
 pub fn shared(f: &SharedFile) -> Details {
     let rows = vec![
@@ -191,24 +212,7 @@ pub fn shared(f: &SharedFile) -> Details {
         ("Verified", verify_text(f)),
     ]);
     // Its media metadata, once probed.
-    let media: Vec<String> = [
-        fmt::media_length(f.media_length),
-        if f.media_bitrate > 0 {
-            format!("{} kbps", f.media_bitrate)
-        } else {
-            String::new()
-        },
-        model::media_codec_label(&f.media_codec),
-        f.media_artist.clone(),
-        f.media_album.clone(),
-        f.media_title.clone(),
-    ]
-    .into_iter()
-    .filter(|m| !m.is_empty())
-    .collect();
-    if !media.is_empty() {
-        rows.push(("Media", media.join(" · ")));
-    }
+    rows.extend(media_row(f));
     rows.push(("ed2k link", crate::links::plain(&f.ed2k_link).to_owned()));
     (format!("Shared file: {}", f.name), rows)
 }
@@ -427,6 +431,7 @@ impl App {
                 model::priority_text(sh.priority).to_owned(),
             ));
             d.1.extend(sharing_rows(sh));
+            d.1.extend(media_row(sh));
         }
         self.details = Some(d);
     }

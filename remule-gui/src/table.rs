@@ -28,6 +28,8 @@ pub struct TableState {
     pub default_hidden: BTreeSet<usize>,
     /// The widths dragged to be forgotten when next drawn.
     pub reset_widths: bool,
+    /// The columns sized to their contents when next drawn.
+    pub fit_widths: bool,
 }
 
 impl TableState {
@@ -39,6 +41,7 @@ impl TableState {
             hidden: BTreeSet::new(),
             default_hidden: BTreeSet::new(),
             reset_widths: false,
+            fit_widths: false,
         }
     }
 
@@ -52,6 +55,11 @@ impl TableState {
     /// `RestoreColumnLayout(false)`: every column shown, widths kept.
     pub fn show_all_columns(&mut self) {
         self.hidden.clear();
+    }
+
+    /// `FitColumnWidths(-1)`: the columns shown sized to what they hold.
+    pub fn fit_columns(&mut self) {
+        self.fit_widths = true;
     }
 
     /// `RestoreColumnLayout(true)`: the columns the list starts with, at
@@ -190,10 +198,17 @@ fn show_in<T>(
             .auto_shrink([false, false])
             .min_scrolled_height(0.0)
             .max_scroll_height(f32::INFINITY);
+        // Fitting: the widths forgotten and, for this one drawing, each
+        // column as wide as its contents; kept so afterwards.
+        let fit = std::mem::take(&mut state.fit_widths);
         for &i in &visible {
-            tb = tb.column(cols[i].width);
+            tb = tb.column(if fit {
+                Column::auto().resizable(true).clip(true)
+            } else {
+                cols[i].width
+            });
         }
-        if std::mem::take(&mut state.reset_widths) {
+        if std::mem::take(&mut state.reset_widths) || fit {
             tb.reset();
         }
         tb.header(22.0, |mut header| {
@@ -234,6 +249,10 @@ fn show_in<T>(
                                 .clicked()
                             {
                                 state.show_all_columns();
+                                ui.close_menu();
+                            }
+                            if ui.button("Fit visible columns to contents").clicked() {
+                                state.fit_columns();
                                 ui.close_menu();
                             }
                             if ui.button("Restore default columns and widths").clicked() {

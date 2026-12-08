@@ -1899,6 +1899,18 @@ impl App {
                     }
                 },
             },
+            // `COLUMN_CLIENTS_ORIGIN`: where we learnt of it.
+            Col {
+                title: "Origin",
+                width: Column::initial(100.0),
+                cmp: |(a, _), (b, _)| {
+                    remule_ec::updates::source_from_text(a.source_from)
+                        .cmp(remule_ec::updates::source_from_text(b.source_from))
+                },
+                show: |ui, (c, _)| {
+                    ui.label(remule_ec::updates::source_from_text(c.source_from));
+                },
+            },
         ];
         let mut browse = None;
         let mut befriend = None;

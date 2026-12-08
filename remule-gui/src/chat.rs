@@ -303,6 +303,10 @@ pub fn panel(ui: &mut Ui, st: &mut ChatState, enabled: bool) -> Option<ChatActio
             if r.clicked() {
                 clicked = Some(i);
             }
+            // `CMuleNotebook`: a middle click closes the tab.
+            if r.middle_clicked() {
+                action = Some(ChatAction::Close(vec![c.target]));
+            }
             // `CChatWnd`'s tab menu: Close tab, Close other tabs, Close all.
             r.context_menu(|ui| {
                 let all: Vec<ChatTarget> = st.chats.iter().map(|x| x.target).collect();

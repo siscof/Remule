@@ -2597,6 +2597,17 @@ impl App {
         if let Some(i) = dbl {
             dl = Some(vec![results[i].hash]);
         }
+        // Enter: the selected results downloaded, as a double-click does.
+        if dl.is_none() && self.keys_free && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            let chosen: Vec<model::Hash> = results
+                .iter()
+                .filter(|r| self.search_table.selected.contains(&sr_id(r)))
+                .map(|r| r.hash)
+                .collect();
+            if !chosen.is_empty() {
+                dl = Some(chosen);
+            }
+        }
         if let Some(h) = dl {
             self.download(h);
         }

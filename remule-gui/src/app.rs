@@ -401,6 +401,10 @@ pub struct App {
     /// The results queued from the list since the filter was last set:
     /// still shown while known files are hidden, as aMule keeps them.
     pub queued_here: std::collections::HashSet<remule_ec::model::Hash>,
+    /// No text field had the keys when this frame began: a key pressed is
+    /// for the lists (Enter in the search box both searches and lets go of
+    /// the keys in the same frame).
+    pub keys_free: bool,
     /// The category search results are downloaded into.
     pub search_category: u32,
     pub servers_filter: String,
@@ -550,6 +554,7 @@ impl App {
             results_invert: false,
             results_hide_known: false,
             queued_here: Default::default(),
+            keys_free: true,
             search_category: 0,
             servers_filter: String::new(),
             log_filter: String::new(),
@@ -1363,6 +1368,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.keys_free = !ctx.wants_keyboard_input();
         ctx.set_theme(match self.settings.theme {
             Theme::System => egui::ThemePreference::System,
             Theme::Light => egui::ThemePreference::Light,

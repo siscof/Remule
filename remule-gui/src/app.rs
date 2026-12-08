@@ -104,6 +104,12 @@ pub struct Settings {
     pub live_sort: bool,
 }
 
+/// What the Desktop menu offers to open with remule-gui.
+const DESKTOP_TARGETS: [(crate::desktop::Target, &str); 1] = [(
+    crate::desktop::Target::Ed2k,
+    "Open ed2k:// links with remule-gui",
+)];
+
 /// The graphs' line colours to start with.
 pub const GRAPH_COLOURS: [[u8; 3]; 3] = [[70, 140, 220], [220, 120, 50], [90, 170, 90]];
 
@@ -1360,6 +1366,18 @@ impl App {
                         ui.text_edit_singleline(&mut self.settings.stats_site_url);
                     });
                     ui.label(RichText::new("An empty name offers none.").weak());
+                });
+                // aMule's "Register aMule for ed2k:// links" and the like.
+                ui.menu_button("Desktop", |ui| {
+                    for (t, label) in DESKTOP_TARGETS {
+                        let mut on = crate::desktop::is_handler(t);
+                        if ui.checkbox(&mut on, label).changed() {
+                            match crate::desktop::set_handler(t, on) {
+                                Ok(()) => self.notify(true, format!("{label}: {}", if on { "yes" } else { "no" })),
+                                Err(e) => self.notify(false, e),
+                            }
+                        }
+                    }
                 });
                 ui.checkbox(&mut self.settings.desktop_notify, "Notify the desktop of completed downloads")
                     .on_hover_text("A desktop notification for each download completed (notify-send, or macOS's notifications)");

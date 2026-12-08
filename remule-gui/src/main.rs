@@ -22,6 +22,7 @@ mod bars;
 mod bmp;
 mod chat;
 mod collection;
+mod desktop;
 mod details;
 mod fmt;
 mod links;

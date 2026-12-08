@@ -227,6 +227,32 @@ fn pf_id(f: &PartFile) -> u64 {
     u64::from(f.ecid)
 }
 
+/// `CPartFile::UpdateFileRatingCommentAvail`: the sources' ratings
+/// averaged (whole), or a mark that some comment on it; with its words.
+pub fn rating_mark(f: &PartFile) -> Option<(String, String)> {
+    let rated: Vec<u32> = f
+        .comments
+        .iter()
+        .filter(|c| c.rating > 0)
+        .map(|c| u32::from(c.rating))
+        .collect();
+    if !rated.is_empty() {
+        let avg = (rated.iter().sum::<u32>() / rated.len() as u32) as u8;
+        return Some((
+            format!("★{avg}"),
+            format!(
+                "Rated {} by {} source(s)",
+                model::rate_string(avg),
+                rated.len()
+            ),
+        ));
+    }
+    f.comments
+        .iter()
+        .any(|c| !c.comment.is_empty())
+        .then(|| ("💬".to_owned(), "Commented on by its sources".to_owned()))
+}
+
 /// The download whose sources are shown: its name, for theirs to be
 /// told apart.
 static SOURCES_OF: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
@@ -268,6 +294,11 @@ fn download_cols() -> Vec<Col<PartFile>> {
             width: Column::remainder().at_least(200.0).clip(true),
             cmp: |a, b| by_name(&a.name, &b.name),
             show: |ui, f| {
+                // `GetItemIcon`: what its sources rate it, or that they
+                // comment on it, before its name.
+                if let Some((mark, says)) = rating_mark(f) {
+                    ui.label(mark).on_hover_text(says);
+                }
                 let mut t = RichText::new(&f.name);
                 if let Some(c) = category_colour(f.category) {
                     t = t.color(c);
@@ -6447,6 +6478,24 @@ mod state_tests {
             super::time_left_text(&f),
             format!("Unknown ({})", crate::fmt::bytes(1024))
         );
+    }
+
+    /// The sources' ratings averaged, whole; a comment alone marked.
+    #[test]
+    fn a_downloads_rating_is_marked() {
+        let c = |rating, comment: &str| remule_ec::model::FileComment {
+            rating,
+            comment: comment.into(),
+            ..Default::default()
+        };
+        let mut f = PartFile::default();
+        assert_eq!(super::rating_mark(&f), None);
+        f.comments = vec![c(0, "nice")];
+        assert_eq!(super::rating_mark(&f).unwrap().0, "💬");
+        f.comments = vec![c(5, ""), c(2, ""), c(0, "x")];
+        let (mark, says) = super::rating_mark(&f).unwrap();
+        assert_eq!(mark, "★3");
+        assert!(says.contains("Fair") && says.contains("2 source"));
     }
 
     /// Another name stands out; case and no name do not.

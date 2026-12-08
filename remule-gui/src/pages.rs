@@ -1997,7 +1997,7 @@ impl App {
                 servers,
                 server_id,
                 &cols,
-                |ui, s, _sel| {
+                |ui, s, sel| {
                     if ui.button("Details…").clicked() {
                         server_details = Some(crate::details::server(s));
                         ui.close_menu();
@@ -2007,14 +2007,13 @@ impl App {
                         ui.close_menu();
                     }
                     if ui.button("Copy ed2k link").clicked() {
-                        copy(
-                            ui,
-                            format!(
-                                "ed2k://|server|{}|{}|/",
-                                s.address().split(':').next().unwrap_or(""),
-                                s.port
-                            ),
-                        );
+                        // Every server selected, as aMule copies them.
+                        let links: Vec<String> = servers
+                            .iter()
+                            .filter(|s| sel.contains(&server_id(s)))
+                            .map(server_link)
+                            .collect();
+                        copy(ui, links.join("\n"));
                         ui.close_menu();
                     }
                     ui.separator();
@@ -2569,14 +2568,7 @@ impl App {
                     copy_links = Some(
                         chosen
                             .iter()
-                            .map(|r| {
-                                format!(
-                                    "ed2k://|file|{}|{}|{}|/",
-                                    r.name.replace('|', "_"),
-                                    r.size,
-                                    model::hash_hex(&r.hash)
-                                )
-                            })
+                            .map(|r| result_link(r))
                             .collect::<Vec<_>>()
                             .join("\n"),
                     );
@@ -2881,6 +2873,22 @@ pub struct Confirm {
     pub names: Vec<String>,
     pub button: &'static str,
     pub job: crate::worker::Job,
+}
+
+/// A server's ed2k link, as `CServerListCtrl` copies it.
+pub fn server_link(s: &Server) -> String {
+    let ip = std::net::Ipv4Addr::from(s.ip);
+    format!("ed2k://|server|{ip}|{}|/", s.port)
+}
+
+/// A search result's ed2k link.
+pub fn result_link(r: &SearchResult) -> String {
+    format!(
+        "ed2k://|file|{}|{}|{}|/",
+        r.name.replace('|', "_"),
+        r.size,
+        model::hash_hex(&r.hash)
+    )
 }
 
 /// `CSearchListCtrl::IsFiltered`: the name matches the filter (or, with
@@ -3279,5 +3287,32 @@ mod result_filter_tests {
         assert!(result_passes("debian", false, false, &known));
         assert!(!result_passes("debian", false, true, &known));
         assert!(result_passes("debian", false, true, &iso));
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use remule_ec::model::{SearchResult, Server};
+
+    /// A server's link as aMule copies it; a result's with its name made
+    /// safe for the link.
+    #[test]
+    fn links_copied_as_amule_copies_them() {
+        let s = Server {
+            ip: [10, 0, 0, 1],
+            port: 4661,
+            ..Default::default()
+        };
+        assert_eq!(super::server_link(&s), "ed2k://|server|10.0.0.1|4661|/");
+        let r = SearchResult {
+            name: "a|b.iso".into(),
+            size: 5,
+            hash: [0xAB; 16],
+            ..Default::default()
+        };
+        assert_eq!(
+            super::result_link(&r),
+            format!("ed2k://|file|a_b.iso|5|{}|/", "AB".repeat(16))
+        );
     }
 }

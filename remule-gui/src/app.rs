@@ -132,7 +132,8 @@ pub fn links_in(text: &str) -> Vec<String> {
 }
 
 /// The ed2k links of the rows selected on `page`: the downloads on
-/// Transfers, the shared files on Shared, none elsewhere.
+/// Transfers, the shared files on Shared, the results on Searches, the
+/// servers on Networks.
 fn selected_links(app: &App, page: Page) -> Vec<String> {
     match page {
         Page::Transfers => app
@@ -148,6 +149,22 @@ fn selected_links(app: &App, page: Page) -> Vec<String> {
             .filter(|f| app.shared_table.selected.contains(&u64::from(f.ecid)))
             .map(|f| f.ed2k_link.clone())
             .filter(|l| !l.is_empty())
+            .collect(),
+        Page::Searches => app
+            .search_results
+            .iter()
+            .filter(|r| app.search_table.selected.contains(&u64::from(r.ecid)))
+            .map(crate::pages::result_link)
+            .collect(),
+        Page::Networks => app
+            .servers
+            .iter()
+            .filter(|s| {
+                app.servers_table
+                    .selected
+                    .contains(&crate::pages::server_id(s))
+            })
+            .map(crate::pages::server_link)
             .collect(),
         _ => Vec::new(),
     }

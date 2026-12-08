@@ -1392,7 +1392,7 @@ fn comments_of(t: &Tag) -> Vec<FileComment> {
 }
 
 impl PartFile {
-    fn from_tag(t: &Tag) -> Self {
+    pub(crate) fn from_tag(t: &Tag) -> Self {
         PartFile {
             ecid: t.as_int() as u32,
             hash: t
@@ -1478,7 +1478,7 @@ pub struct SharedFile {
 }
 
 impl SharedFile {
-    fn from_tag(t: &Tag) -> Self {
+    pub(crate) fn from_tag(t: &Tag) -> Self {
         SharedFile {
             ecid: t.as_int() as u32,
             hash: t

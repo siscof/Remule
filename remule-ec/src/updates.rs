@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::client::Client;
 use crate::codes::*;
-use crate::model::Hash;
+use crate::model::{Hash, PartFile, SharedFile};
 use crate::tag::{Packet, Tag};
 use crate::Error;
 
@@ -173,6 +173,11 @@ pub struct UpdateView {
     /// The servers by ECID, the handle `EC_OP_SERVER_SET_STATIC_PRIO`
     /// takes: each with its address.
     pub servers: Vec<ServerId>,
+    /// The downloads and the shared files, as `download_queue` and
+    /// `shared_files` give them (`Get_EC_Response_GetUpdate` sends every
+    /// one; what is not sent is gone).
+    pub downloads: Vec<PartFile>,
+    pub shared: Vec<SharedFile>,
 }
 
 /// A server's ECID and address, from the incremental update.
@@ -211,6 +216,14 @@ impl Updates {
         present.iter().map(|t| self.merge(name, t)).collect()
     }
 
+    /// The objects sent as top-level tags named `name` (the files), each
+    /// whole; those no longer sent are forgotten.
+    fn top(&mut self, p: &Packet, name: u16) -> Vec<Tag> {
+        let mut c = Tag::empty(name);
+        c.children = p.tags_named(name).cloned().collect();
+        self.container(&Packet::new(0).with(c), name)
+    }
+
     /// Read an update reply.
     pub fn read(&mut self, p: &Packet) -> UpdateView {
         UpdateView {
@@ -233,6 +246,16 @@ impl Updates {
                     ip: (t.child_int(EC_TAG_SERVER_IP) as u32).to_le_bytes(),
                     port: t.child_int(EC_TAG_SERVER_PORT) as u16,
                 })
+                .collect(),
+            downloads: self
+                .top(p, EC_TAG_PARTFILE)
+                .iter()
+                .map(PartFile::from_tag)
+                .collect(),
+            shared: self
+                .top(p, EC_TAG_KNOWNFILE)
+                .iter()
+                .map(SharedFile::from_tag)
                 .collect(),
         }
     }
@@ -441,6 +464,39 @@ mod tests {
         assert!(v.friends.is_empty());
         let v = u.read(&update(vec![friend(7, vec![])]));
         assert_eq!(v.friends[0].name, "");
+    }
+
+    /// Downloads and shared files are top-level tags: kept whole across
+    /// updates that send only what changed, gone once no longer sent.
+    #[test]
+    fn files_read_from_the_update() {
+        let mut u = Updates::default();
+        let mut d = Tag::int(EC_TAG_PARTFILE, 4);
+        d.children = vec![
+            Tag::string(EC_TAG_PARTFILE_NAME, "a.iso"),
+            Tag::int(EC_TAG_PARTFILE_SIZE_FULL, 100),
+            Tag::int(EC_TAG_PARTFILE_SIZE_DONE, 10),
+        ];
+        let mut k = Tag::int(EC_TAG_KNOWNFILE, 5);
+        k.children = vec![Tag::string(EC_TAG_PARTFILE_NAME, "b.txt")];
+        let v = u.read(&Packet::new(EC_OP_SHARED_FILES).with(d).with(k.clone()));
+        assert_eq!((v.downloads[0].ecid, v.downloads[0].completed), (4, 10));
+        assert_eq!(v.shared[0].name, "b.txt");
+        // Only the progress changed; the shared file is a bare ECID.
+        let mut d = Tag::int(EC_TAG_PARTFILE, 4);
+        d.children = vec![Tag::int(EC_TAG_PARTFILE_SIZE_DONE, 50)];
+        let v = u.read(
+            &Packet::new(EC_OP_SHARED_FILES)
+                .with(d)
+                .with(Tag::int(EC_TAG_KNOWNFILE, 5)),
+        );
+        assert_eq!(v.downloads[0].name, "a.iso");
+        assert_eq!(v.downloads[0].progress(), 0.5);
+        assert_eq!(v.shared[0].name, "b.txt");
+        // The download is gone.
+        let v = u.read(&Packet::new(EC_OP_SHARED_FILES).with(Tag::int(EC_TAG_KNOWNFILE, 5)));
+        assert!(v.downloads.is_empty());
+        assert_eq!(v.shared.len(), 1);
     }
 
     /// A client's software, state and address as the lists show them; a

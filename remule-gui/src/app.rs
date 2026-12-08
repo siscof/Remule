@@ -323,7 +323,12 @@ pub enum Action {
     Refresh,
     /// amuleDlg's Ctrl+Q: the window closed (asked first when so set).
     Quit,
+    /// F1: aMule's documentation in the browser (`CamuleDlg::OnKeyPressed`).
+    Help,
 }
+
+/// What F1 opens, as aMule's F1 does.
+pub const DOCS_URL: &str = "https://amule-org.github.io/docs";
 
 /// A key, with Ctrl (Cmd on macOS) or not, and what it does.
 pub struct Shortcut {
@@ -337,7 +342,7 @@ pub struct Shortcut {
 impl Shortcut {
     /// Ctrl+1 to Ctrl+6 the pages in the toolbar's order, Ctrl+P the
     /// preferences, F5 everything fetched again, Ctrl+Q quits.
-    pub const ALL: [Shortcut; 17] = [
+    pub const ALL: [Shortcut; 18] = [
         Shortcut {
             key: egui::Key::Num1,
             command: true,
@@ -391,6 +396,12 @@ impl Shortcut {
             command: true,
             alt: false,
             action: Action::Quit,
+        },
+        Shortcut {
+            key: egui::Key::F1,
+            command: false,
+            alt: false,
+            action: Action::Help,
         },
         // amuleDlg's Alt+letter keys: Networks, Searches, Transfers, shared
         // Files, Messages, Clients (under the transfers here), Graphs,
@@ -1671,6 +1682,11 @@ impl App {
                 self.notify(true, "Refreshing");
             }
             Some(Action::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Some(Action::Help) => {
+                if let Err(e) = crate::local::open_url(DOCS_URL) {
+                    self.notify(false, e);
+                }
+            }
             None => {}
         }
     }

@@ -797,6 +797,58 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     })?;
     println!("ok: a category created, edited and deleted");
 
+    // A download put into a category and back, as its menu's Set
+    // category does.
+    c.create_category(&remule_ec::model::Category {
+        title: "GUI check downloads".into(),
+        ..Default::default()
+    })
+    .map_err(e)?;
+    let cat_index = |c: &mut Client| -> R<Option<u32>> {
+        Ok(c.categories()
+            .map_err(e)?
+            .into_iter()
+            .find(|x| x.title == "GUI check downloads")
+            .map(|x| x.index))
+    };
+    until(&mut c, 10, "the downloads' category listed", &|c| {
+        Ok(cat_index(c)?.is_some())
+    })?;
+    let index = cat_index(&mut c)?.unwrap();
+    const CAT_LINK_NAME: &str = "GUI Category.iso";
+    let chash = [0x5Au8; 16];
+    c.add_links(&[format!(
+        "ed2k://|file|{}|4000000|{}|/",
+        CAT_LINK_NAME.replace(' ', "%20"),
+        "5A".repeat(16)
+    )])
+    .map_err(e)?;
+    let in_queue = |c: &mut Client| -> R<Option<remule_ec::model::PartFile>> {
+        Ok(c.download_queue()
+            .map_err(e)?
+            .into_iter()
+            .find(|f| f.hash == chash))
+    };
+    until(&mut c, 10, "the category's download in the queue", &|c| {
+        Ok(in_queue(c)?.is_some())
+    })?;
+    let d = in_queue(&mut c)?.unwrap();
+    let target = [(d.hash, d.ecid)];
+    c.set_download_category(&target, index).map_err(e)?;
+    until(&mut c, 10, "the download in the category", &|c| {
+        Ok(in_queue(c)?.is_some_and(|f| f.category == u64::from(index)))
+    })?;
+    c.set_download_category(&target, 0).map_err(e)?;
+    until(&mut c, 10, "the download out of the category", &|c| {
+        Ok(in_queue(c)?.is_some_and(|f| f.category == 0))
+    })?;
+    c.partfile_cmd(PartFileCmd::Cancel, &target).map_err(e)?;
+    until(&mut c, 10, "the category's download cancelled", &|c| {
+        Ok(in_queue(c)?.is_none())
+    })?;
+    c.delete_category(index).map_err(e)?;
+    println!("ok: a download put into a category and back");
+
     if shutdown {
         // As the GUI's ⏻ asks it.
         c.shutdown().map_err(e)?;

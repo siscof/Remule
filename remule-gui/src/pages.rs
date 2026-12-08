@@ -1156,6 +1156,36 @@ impl App {
             });
     }
 
+    /// `CKadLookupView`: the lookup diagnostics, refreshed on request.
+    pub fn kad_lookups_window(&mut self, ctx: &egui::Context) {
+        let Some(text) = &self.kad_lookups else {
+            return;
+        };
+        let mut open = true;
+        let mut refresh = false;
+        egui::Window::new("Kad lookup diagnostics")
+            .open(&mut open)
+            .default_size([720.0, 420.0])
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    refresh = ui.button("⟳ Refresh").clicked();
+                    if ui.button("Copy").clicked() {
+                        copy(ui, text.clone());
+                    }
+                });
+                egui::ScrollArea::both().show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(text).monospace()).extend());
+                });
+            });
+        if refresh {
+            self.worker.kad_lookups();
+        }
+        if !open {
+            self.kad_lookups = None;
+        }
+    }
+
     /// aMule asks before cancelling: the partial data is deleted.
     pub fn cancel_dialog(&mut self, ctx: &egui::Context) {
         let Some(files) = &self.confirm_cancel else {
@@ -1900,6 +1930,19 @@ impl App {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // `KadDlg`'s lookup diagnostics, from a daemon that serves them.
+                let lookups = matches!(&self.conn, crate::app::Conn::Connected(i)
+                    if i.echoed(remule_ec::codes::EC_TAG_CAN_KAD_LOOKUPS));
+                let b = ui
+                    .add_enabled(lookups, egui::Button::new("Lookups…"))
+                    .on_hover_text("What the recent Kad lookups asked and heard")
+                    .on_disabled_hover_text(
+                        "The connected core does not support Kad lookup diagnostics.",
+                    );
+                if b.clicked() {
+                    self.kad_lookups = Some("Requesting Kad lookup diagnostics...".into());
+                    self.worker.kad_lookups();
+                }
                 if conn.kad_running() {
                     if ui.button("Stop Kad").clicked() {
                         self.worker.job(|c| c.kad_stop().map(|()| String::new()));

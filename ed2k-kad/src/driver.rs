@@ -107,6 +107,7 @@ enum Command {
     },
     BuddySearch(bool, oneshot::Sender<Option<u32>>),
     Snapshot(oneshot::Sender<Snapshot>),
+    Lookups(oneshot::Sender<Vec<crate::lookups::LookupReport>>),
     Nodes(oneshot::Sender<Option<NodesDat>>),
     Index(oneshot::Sender<IndexFiles>),
 }
@@ -365,6 +366,11 @@ impl KadHandle {
         self.ask(Command::Snapshot).await
     }
 
+    /// The lookups running and those ended lately (`GetLookupSnapshots`).
+    pub async fn lookups(&self) -> Option<Vec<crate::lookups::LookupReport>> {
+        self.ask(Command::Lookups).await
+    }
+
     /// The index files to save.
     pub async fn index_files(&self) -> Option<IndexFiles> {
         self.ask(Command::Index).await
@@ -539,6 +545,7 @@ async fn run(
                         let _ = tx.send(id);
                     }
                     Command::Snapshot(tx) => { let _ = tx.send(snapshot(&mut kad, t)); }
+                    Command::Lookups(tx) => { let _ = tx.send(kad.lookups(t)); }
                     Command::Nodes(tx) => { let _ = tx.send(kad.nodes_to_save()); }
                     Command::Index(tx) => {
                         let _ = tx.send(IndexFiles {

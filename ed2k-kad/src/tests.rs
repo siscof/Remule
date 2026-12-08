@@ -772,10 +772,31 @@ fn a_simulated_network_finds_the_keyword_node_and_reads_its_answer() {
         (k.name.as_str(), k.size, k.availability),
         ("ubuntu-24.04.iso", 6_000_000_000, 12)
     );
-    // The search ends after its 45 s.
+    // Its lookup report: the keyword node asked, answering one result.
+    let keyword_lookup = |net: &Net| {
+        net.nodes[0]
+            .lookups(net.now)
+            .into_iter()
+            .find(|r| r.keyword == "ubuntu")
+            .expect("the keyword lookup is reported")
+    };
+    let r = keyword_lookup(&net);
+    assert_eq!((r.kind, r.active), (3, true));
+    assert_eq!(r.target, target.to_string());
+    let a59 = net.addrs[59];
+    let p = r
+        .peers
+        .iter()
+        .find(|p| p.address == (u32::from(*a59.ip()), a59.port()))
+        .expect("the keyword node is traced");
+    assert!(p.peer.requests >= 1 && p.peer.item_requests >= 1);
+    assert_eq!((p.peer.item_replies, p.peer.results), (1, 1));
+    assert!(!r.referrals.is_empty(), "nodes told of others");
+    // The search ends after its 45 s, and is reported as ended.
     let events = net.run(50);
     assert!(events.iter().any(|(i, e)| *i == 0
         && matches!(e, Event::SearchDone { search, answers: 1, .. } if *search == sid)));
+    assert!(!keyword_lookup(&net).active);
 }
 
 #[test]

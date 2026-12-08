@@ -1675,6 +1675,14 @@ impl Client {
         check(self.request(&p)?).map(drop)
     }
 
+    /// The Kad lookups running and ended lately (`EC_OP_GET_KAD_LOOKUPS`),
+    /// for a daemon that echoed `EC_TAG_CAN_KAD_LOOKUPS` at login.
+    pub fn kad_lookups(&mut self) -> Result<Vec<crate::lookups::Lookup>, Error> {
+        let reply = check(self.request(&Packet::new(EC_OP_GET_KAD_LOOKUPS))?)?;
+        crate::lookups::from_packet(&reply)
+            .ok_or_else(|| Error::Failed("Unexpected reply to the Kad lookups request".into()))
+    }
+
     /// Every peer the credit store knows (`EC_OP_GET_CLIENT_HISTORY`), for
     /// a daemon that echoed `EC_TAG_CAN_CLIENT_HISTORY` at login.
     pub fn client_history(&mut self) -> Result<Vec<KnownClient>, Error> {

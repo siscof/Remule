@@ -584,12 +584,14 @@ impl ServerConn {
                 }
             }
             // Served unconditionally: the client history, deleting
-            // complete files, the shared folders' configuration, and the
-            // search list. The other capabilities that advertise requests
-            // (chat, Kad lookups, search-all, metadata) are echoed once
-            // those requests are served: a client that sees one sends them.
+            // complete files, the shared folders' configuration, the
+            // search list and the Kad lookups. The other capabilities that
+            // advertise requests (chat, search-all, metadata) are echoed
+            // once those requests are served: a client that sees one sends
+            // them.
             return ok
                 .with(Tag::empty(EC_TAG_CAN_SEARCH_LIST))
+                .with(Tag::empty(EC_TAG_CAN_KAD_LOOKUPS))
                 .with(Tag::empty(EC_TAG_CAN_CLIENT_HISTORY))
                 .with(Tag::empty(EC_TAG_CAN_DELETE_COMPLETE))
                 .with(Tag::empty(EC_TAG_CAN_SHAREDDIRS_CONFIG));

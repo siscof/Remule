@@ -125,6 +125,14 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     let known = c.client_history().map_err(e)?;
     println!("ok: {} known clients", known.len());
 
+    // The Kad lookup diagnostics: offered at login, and answered.
+    check(
+        c.info().echoed(EC_TAG_CAN_KAD_LOOKUPS),
+        "no EC_TAG_CAN_KAD_LOOKUPS at login",
+    )?;
+    let lookups = c.kad_lookups().map_err(e)?;
+    println!("ok: {} Kad lookups reported", lookups.len());
+
     // Searches: a local search, its progress until done, its result.
     let note = c
         .search_start(

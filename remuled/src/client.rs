@@ -2279,6 +2279,13 @@ pub async fn run(
                         }
                         tick.reset_immediately();
                     }
+                    Some(Control::KadLookups(reply)) => {
+                        let r = match &kad_node {
+                            Some(k) => k.handle.lookups().await.unwrap_or_default(),
+                            None => Vec::new(),
+                        };
+                        let _ = reply.send(r);
+                    }
                     Some(Control::ClientHistory(reply)) => {
                         let (tx, rx) = oneshot::channel();
                         if cmd.send(Command::CreditHistory(tx)).is_ok() {

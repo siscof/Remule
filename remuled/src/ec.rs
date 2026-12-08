@@ -820,6 +820,9 @@ pub enum Control {
     },
     /// The credit history (`EC_OP_GET_CLIENT_HISTORY`).
     ClientHistory(oneshot::Sender<Vec<remule_core::credits::HistoryEntry>>),
+    /// The Kad lookups running and ended lately (`EC_OP_GET_KAD_LOOKUPS`);
+    /// none while Kad is off.
+    KadLookups(oneshot::Sender<Vec<ed2k_kad::lookups::LookupReport>>),
     /// `ResetCatParts`: a category was deleted; answered once applied.
     CategoryRemoved(u32, oneshot::Sender<()>),
     /// `NotifyAlways_IPFilter_Reload`: the IP filter read again.
@@ -1152,6 +1155,68 @@ pub fn format_client_version(soft: u8, packed: u32) -> String {
         // eMule and its kind: the update a letter, 'a' meaning 0.
         _ => format!("v{major}.{minor}{}", letter(update)),
     }
+}
+
+/// `AddLookupDiagnosticsTags`: one `EC_TAG_KAD_LOOKUP` a lookup, its
+/// nodes and referrals within.
+pub fn kad_lookups_reply(reports: &[ed2k_kad::lookups::LookupReport]) -> Packet {
+    let int = |n: u16, v: u64| Tag::int(n, v);
+    let id = |n: u16, v: UInt128| Tag::custom(n, v.to_be_bytes().to_vec());
+    let mut p = Packet::new(EC_OP_GET_KAD_LOOKUPS);
+    for r in reports {
+        let mut t = Tag::empty(EC_TAG_KAD_LOOKUP)
+            .with(Tag::string(EC_TAG_KAD_LOOKUP_TARGET, &r.target))
+            .with(int(EC_TAG_KAD_LOOKUP_TYPE, r.kind.into()))
+            .with(Tag::string(EC_TAG_KAD_LOOKUP_KEYWORD, &r.keyword))
+            .with(int(EC_TAG_KAD_LOOKUP_ACTIVE, r.active.into()))
+            .with(int(EC_TAG_KAD_LOOKUP_OVERDUE, r.overdue.into()))
+            .with(int(EC_TAG_KAD_LOOKUP_OMITTED_PEERS, r.omitted_peers.into()))
+            .with(int(
+                EC_TAG_KAD_LOOKUP_EVICTED_REFERRALS,
+                r.evicted_referrals.into(),
+            ));
+        for x in &r.peers {
+            let q = &x.peer;
+            t = t.with(
+                Tag::empty(EC_TAG_KAD_LOOKUP_PEER)
+                    .with(int(EC_TAG_KAD_LOOKUP_PEER_IP, x.address.0.into()))
+                    .with(int(EC_TAG_KAD_LOOKUP_PEER_PORT, x.address.1.into()))
+                    .with(id(EC_TAG_KAD_LOOKUP_PEER_ID, q.id))
+                    .with(id(EC_TAG_KAD_LOOKUP_PEER_DISTANCE, q.distance))
+                    .with(int(EC_TAG_KAD_LOOKUP_PEER_VERSION, q.version.into()))
+                    .with(int(EC_TAG_KAD_LOOKUP_PEER_REQUESTS, q.requests.into()))
+                    .with(int(EC_TAG_KAD_LOOKUP_PEER_REPLIES, q.replies.into()))
+                    .with(int(EC_TAG_KAD_LOOKUP_PEER_RTT, q.round_trip))
+                    .with(int(
+                        EC_TAG_KAD_LOOKUP_PEER_ITEM_REQUESTS,
+                        q.item_requests.into(),
+                    ))
+                    .with(int(
+                        EC_TAG_KAD_LOOKUP_PEER_ITEM_REPLIES,
+                        q.item_replies.into(),
+                    ))
+                    .with(int(EC_TAG_KAD_LOOKUP_PEER_RESULTS, q.results.into()))
+                    .with(int(EC_TAG_KAD_LOOKUP_PEER_PENDING, q.pending.into())),
+            );
+        }
+        for f in &r.referrals {
+            t = t.with(
+                Tag::empty(EC_TAG_KAD_LOOKUP_REFERRAL)
+                    .with(int(EC_TAG_KAD_LOOKUP_REFERRAL_SOURCE_IP, f.source.0.into()))
+                    .with(int(
+                        EC_TAG_KAD_LOOKUP_REFERRAL_SOURCE_PORT,
+                        f.source.1.into(),
+                    ))
+                    .with(int(EC_TAG_KAD_LOOKUP_REFERRAL_PEER_IP, f.peer.0.into()))
+                    .with(int(EC_TAG_KAD_LOOKUP_REFERRAL_PEER_PORT, f.peer.1.into()))
+                    .with(int(EC_TAG_KAD_LOOKUP_REFERRAL_ELAPSED, f.elapsed))
+                    .with(id(EC_TAG_KAD_LOOKUP_REFERRAL_DISTANCE, f.distance))
+                    .with(int(EC_TAG_KAD_LOOKUP_REFERRAL_CLOSER, f.closer.into())),
+            );
+        }
+        p = p.with(t);
+    }
+    p
 }
 
 /// `Get_EC_Response_ClientHistory`: one tag per peer with credits, its
@@ -1678,6 +1743,14 @@ pub async fn answer(
                 Err(_) => failed("Already shutting down."),
             };
             (p, false)
+        }
+        EC_OP_GET_KAD_LOOKUPS => {
+            let (reply, rx) = oneshot::channel();
+            let reports = match control.send(Control::KadLookups(reply)) {
+                Ok(()) => rx.await.unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
+            (kad_lookups_reply(&reports), false)
         }
         EC_OP_CLIENT_SWAP_TO_ANOTHER_FILE => (swap_client(req, s, control).await, false),
         EC_OP_GET_CLIENT_HISTORY => {

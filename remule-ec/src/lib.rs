@@ -19,6 +19,7 @@ pub mod codes;
 pub mod crypt;
 #[cfg(any(test, feature = "fake-daemon"))]
 pub mod fake;
+pub mod lookups;
 pub mod model;
 pub mod rle;
 pub mod server;

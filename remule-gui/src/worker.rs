@@ -74,6 +74,8 @@ pub enum Update {
         id: u32,
         reaskable: Option<bool>,
     },
+    /// The Kad lookup diagnostics, as text.
+    KadLookups(String),
     /// The peers the daemon's credit store knows.
     KnownClients(Vec<remule_ec::model::KnownClient>),
     /// The outcome of a user command, for the notice area.
@@ -99,6 +101,7 @@ enum Cmd {
     RefreshAll,
     LoadPrefs,
     ClientHistory,
+    KadLookups,
     /// Show this search's results (0: the current search's).
     SearchTab(u32),
 }
@@ -167,6 +170,11 @@ impl Worker {
     /// Read the settings (answered with [`Update::Prefs`]).
     pub fn load_prefs(&self) {
         let _ = self.tx.send(Cmd::LoadPrefs);
+    }
+
+    /// The Kad lookup diagnostics, sent as [`Update::KadLookups`].
+    pub fn kad_lookups(&self) {
+        let _ = self.tx.send(Cmd::KadLookups);
     }
 
     /// The credit store's peers, sent as [`Update::KnownClients`].
@@ -362,6 +370,14 @@ impl Loop {
             Cmd::SearchTab(id) => {
                 self.search_tab = id;
                 self.due.search = None;
+            }
+            Cmd::KadLookups => {
+                if let Some(r) = self.with_client(Client::kad_lookups) {
+                    match r {
+                        Ok(l) => self.send(Update::KadLookups(remule_ec::lookups::format(&l))),
+                        Err(e) => self.notice(Err(e)),
+                    }
+                }
             }
             Cmd::ClientHistory => {
                 if let Some(r) = self.with_client(Client::client_history) {

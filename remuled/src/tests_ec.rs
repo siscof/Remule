@@ -391,6 +391,10 @@ async fn ask(req: Packet, s: &Status, shutting_down: bool) -> (Packet, bool, Vec
                 Control::Limits { up_kbps, down_kbps } => {
                     seen.push(format!("limits {up_kbps}/{down_kbps}"))
                 }
+                Control::KadLookups(reply) => {
+                    let _ = reply.send(Vec::new());
+                    seen.push("kad lookups".to_string());
+                }
                 Control::ClientHistory(reply) => {
                     let _ = reply.send(Vec::new());
                     seen.push("client history".to_string());
@@ -1237,6 +1241,83 @@ async fn the_log_is_read_as_amules_is() {
 /// `EC_OP_GET_ULOAD_QUEUE` (amulecmd's `show ul`): each peer with an
 /// upload slot as `CEC_UpDownClient_Tag`, its ECID the tag's value, with
 /// what amulecmd prints (name, file name, transferred, speed); the file
+/// The Kad lookups, as `AddLookupDiagnosticsTags` writes them: asked of
+/// the Kad node; none while it is off.
+#[tokio::test]
+async fn kad_lookups_are_told_as_amule_tells_them() {
+    use ed2k_kad::lookups::{LookupReport, ReportPeer, ReportReferral, TracePeer};
+    let (r, _, seen) = ask(
+        Packet::new(EC_OP_GET_KAD_LOOKUPS),
+        &Status::default(),
+        false,
+    )
+    .await;
+    assert_eq!((r.opcode, r.tags.len()), (EC_OP_GET_KAD_LOOKUPS, 0));
+    assert_eq!(seen, ["kad lookups"]);
+    let report = LookupReport {
+        kind: 3,
+        target: format!("{:032X}", 0xAB),
+        keyword: "ubuntu".into(),
+        active: true,
+        overdue: 1,
+        omitted_peers: 0,
+        evicted_referrals: 2,
+        peers: vec![ReportPeer {
+            address: (0x0A00_0001, 4672),
+            peer: TracePeer {
+                id: UInt128::new(5),
+                distance: UInt128::new(6),
+                version: 9,
+                requests: 2,
+                replies: 1,
+                item_requests: 1,
+                item_replies: 1,
+                results: 3,
+                round_trip: 1000,
+                ..Default::default()
+            },
+        }],
+        referrals: vec![ReportReferral {
+            source: (0x0A00_0001, 4672),
+            peer: (0x0A00_0002, 4672),
+            elapsed: 2000,
+            distance: UInt128::new(7),
+            closer: true,
+        }],
+    };
+    let p = ec::kad_lookups_reply(&[report]);
+    let t = &p.tags[0];
+    assert_eq!(t.name, EC_TAG_KAD_LOOKUP);
+    assert_eq!(t.child_str(EC_TAG_KAD_LOOKUP_KEYWORD), "ubuntu");
+    assert_eq!(
+        t.child_str(EC_TAG_KAD_LOOKUP_TARGET),
+        format!("{:032X}", 0xAB)
+    );
+    assert_eq!(
+        (
+            t.child_int(EC_TAG_KAD_LOOKUP_TYPE),
+            t.child_int(EC_TAG_KAD_LOOKUP_ACTIVE),
+            t.child_int(EC_TAG_KAD_LOOKUP_OVERDUE),
+            t.child_int(EC_TAG_KAD_LOOKUP_EVICTED_REFERRALS)
+        ),
+        (3, 1, 1, 2)
+    );
+    let peer = t.child(EC_TAG_KAD_LOOKUP_PEER).unwrap();
+    assert_eq!(peer.child_int(EC_TAG_KAD_LOOKUP_PEER_IP), 0x0A00_0001);
+    assert_eq!(peer.child_int(EC_TAG_KAD_LOOKUP_PEER_RESULTS), 3);
+    assert_eq!(peer.child_int(EC_TAG_KAD_LOOKUP_PEER_RTT), 1000);
+    assert_eq!(
+        peer.child(EC_TAG_KAD_LOOKUP_PEER_ID).unwrap().data,
+        UInt128::new(5).to_be_bytes()
+    );
+    let referral = t.child(EC_TAG_KAD_LOOKUP_REFERRAL).unwrap();
+    assert_eq!(
+        referral.child_int(EC_TAG_KAD_LOOKUP_REFERRAL_PEER_IP),
+        0x0A00_0002
+    );
+    assert_eq!(referral.child_int(EC_TAG_KAD_LOOKUP_REFERRAL_CLOSER), 1);
+}
+
 /// A source swapped to another download, by ECID and hash; what went
 /// wrong told as aMule tells it.
 #[tokio::test]

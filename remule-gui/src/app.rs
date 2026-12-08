@@ -384,6 +384,9 @@ pub struct App {
     /// Which downloads the list shows, by state.
     pub downloads_state: crate::pages::StateFilter,
     pub confirm_cancel: Option<Vec<(remule_ec::model::Hash, u32, String)>>,
+    /// The Kad lookup diagnostics window (`CKadLookupView`): its text, when
+    /// open.
+    pub kad_lookups: Option<String>,
     /// Shared files to delete from disk, once confirmed.
     pub confirm_delete: Option<Vec<remule_ec::model::SharedFile>>,
 
@@ -508,6 +511,7 @@ impl App {
             details: None,
             downloads_state: crate::pages::StateFilter::All,
             confirm_cancel: None,
+            kad_lookups: None,
             confirm_delete: None,
             shared: Vec::new(),
             shared_table: TableState::sorted_by(0, false),
@@ -695,6 +699,7 @@ impl App {
                     }
                 }
                 Update::KnownClients(k) => self.known_clients = k,
+                Update::KadLookups(text) => self.kad_lookups = Some(text),
                 Update::Graphs(points) => add_points(&mut self.history, points),
                 Update::Stats(s) => {
                     for l in &s.new_log_lines {
@@ -1271,6 +1276,7 @@ impl eframe::App for App {
             Page::Messages => self.messages_page(ui),
         });
         self.cancel_dialog(ctx);
+        self.kad_lookups_window(ctx);
         self.delete_dialog(ctx);
         self.prefs_dialog(ctx);
         self.category_dialog(ctx);

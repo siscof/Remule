@@ -288,6 +288,10 @@ pub struct Search {
     stopping: bool,
     /// The closest node asked for results.
     pub closest_found: Option<UInt128>,
+    /// The keyword a keyword search looks up, for its lookup report.
+    pub keyword: String,
+    /// What it asked and heard, for its lookup report.
+    pub trace: crate::lookups::LookupTrace,
 }
 
 impl Search {
@@ -307,7 +311,38 @@ impl Search {
             last_response: 0,
             stopping: false,
             closest_found: None,
+            keyword: String::new(),
+            trace: Default::default(),
         }
+    }
+
+    /// The requests about to be sent, traced (`now` in seconds).
+    fn traced(&mut self, actions: Vec<Action>, now: u64) -> Vec<Action> {
+        for a in &actions {
+            let (to, routing) = match a {
+                Action::FindNodes { to, .. } => (to, true),
+                Action::SearchKey { to, .. }
+                | Action::SearchSource { to, .. }
+                | Action::SearchNotes { to, .. }
+                | Action::PublishKey { to, .. }
+                | Action::PublishSource { to, .. }
+                | Action::PublishNotes { to, .. }
+                | Action::FindBuddy { to } => (to, false),
+            };
+            let at = (to.ip, to.udp_port);
+            if routing {
+                self.trace
+                    .query(at, to.id, now * 1000, to.version, to.id ^ self.target);
+            } else {
+                self.trace.item_request(at);
+            }
+        }
+        actions
+    }
+
+    /// A node answered a search request (`ProcessResultReply`).
+    pub fn item_reply(&mut self, from_ip: u32, from_port: u16) {
+        self.trace.item_reply((from_ip, from_port));
     }
 
     pub fn is_stopping(&self) -> bool {
@@ -339,7 +374,8 @@ impl Search {
             self.tried.insert(d, c.clone());
             out.extend(self.find_value(&c, false));
         }
-        out
+        let created = self.created;
+        self.traced(out, created)
     }
 
     /// `SendFindValue`
@@ -418,7 +454,8 @@ impl Search {
                 }
             }
         }
-        (false, self.jump_start(now))
+        let out = self.jump_start(now);
+        (false, self.traced(out, now))
     }
 
     /// `JumpStart`
@@ -585,6 +622,7 @@ impl Search {
         now: u64,
     ) -> Vec<Action> {
         self.last_response = now;
+        self.trace.reply((from_ip, from_port), now * 1000);
         let from = self
             .tried
             .iter()
@@ -638,6 +676,13 @@ impl Search {
                 subnets.insert(sn, 1);
             }
             self.possible.insert(d, c.clone());
+            self.trace.referral(
+                (c.ip, c.udp_port),
+                (from_ip, from_port),
+                now * 1000,
+                d < from_d,
+                d,
+            );
             if d < from_d {
                 let top = if self.best.len() < ALPHA_QUERY {
                     true
@@ -661,7 +706,7 @@ impl Search {
         if self.kind == SearchKind::NodeComplete {
             self.answers += 1;
         }
-        out
+        self.traced(out, now)
     }
 
     /// `ProcessResult`: one answer of a `KADEMLIA2_SEARCH_RES`, from the
@@ -692,6 +737,7 @@ impl Search {
         };
         if found.is_some() {
             self.answers += 1;
+            self.trace.result((from_ip, from_port));
         }
         found
     }

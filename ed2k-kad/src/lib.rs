@@ -21,6 +21,7 @@ pub mod contact;
 pub mod driver;
 pub mod firewall;
 pub mod index;
+pub mod lookups;
 pub mod node;
 pub mod packets;
 pub mod prefs;

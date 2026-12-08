@@ -1718,6 +1718,15 @@ impl App {
                     ui.label(remule_ec::updates::source_from_text(c.source_from));
                 },
             },
+            // `ColumnUserSharedFiles`: whether it lets us view its files.
+            Col {
+                title: "Shares file list",
+                width: Column::initial(70.0),
+                cmp: |(a, ..), (b, ..)| a.hides_shared.cmp(&b.hides_shared),
+                show: |ui, (c, ..)| {
+                    ui.label(if c.hides_shared { "No" } else { "Yes" });
+                },
+            },
         ];
         let mut swap = None;
         let mut details = None;

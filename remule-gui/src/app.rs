@@ -1706,6 +1706,11 @@ impl App {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.label("The daemon keeps running; only this window closes.");
+                // amuleDlg's "Don't ask again": the prompt turned off.
+                let mut dont = !self.settings.prompt_on_exit;
+                if ui.checkbox(&mut dont, "Don't ask again").changed() {
+                    self.settings.prompt_on_exit = !dont;
+                }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     quit = ui.button("Quit").clicked();

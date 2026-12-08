@@ -1156,6 +1156,70 @@ impl App {
             });
     }
 
+    /// `CAboutDialog`: this program's version and the daemon's, the
+    /// credits, and the daemon's check for a newer release.
+    pub fn about_window(&mut self, ctx: &egui::Context) {
+        if !self.about {
+            return;
+        }
+        let mut open = true;
+        let mut check = false;
+        let daemon = match &self.conn {
+            crate::app::Conn::Connected(i) => Some(i.version.clone()),
+            _ => None,
+        };
+        let outcome = self.stats.as_ref().and_then(|s| s.version_check.clone());
+        egui::Window::new("About remule-gui")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.heading(format!("remule-gui {}", env!("CARGO_PKG_VERSION")));
+                ui.label("A remote control for aMule and remuled, after aMule's own (amulegui).");
+                ui.add_space(6.0);
+                match &daemon {
+                    Some(v) => ui.label(format!("Connected to aMule {v}")),
+                    None => ui.label(RichText::new("Not connected to a daemon").weak()),
+                };
+                ui.add_space(6.0);
+                ui.label(
+                    "'All-Platform' p2p client based on eMule. Part of aMule is based on                      Kademlia: Peer-to-peer routing based on the XOR metric,                      Copyright (c) 2002-2011 Petar Maymounkov.",
+                );
+                ui.label("Released under the GNU General Public License, version 2 or later.");
+                ui.hyperlink_to("aMule's website", "https://amule-org.github.io");
+                ui.separator();
+                ui.horizontal(|ui| {
+                    check = ui
+                        .add_enabled(daemon.is_some(), egui::Button::new("Check for updates"))
+                        .on_hover_text("The daemon asks for the newest aMule release")
+                        .clicked();
+                    let text = match &outcome {
+                        None => "Click to check for a newer version.".to_owned(),
+                        Some(v) if v.outdated => {
+                            format!("A new version ({}) is available.", v.latest)
+                        }
+                        Some(_) => "You are running the latest version.".to_owned(),
+                    };
+                    ui.label(text);
+                });
+                if outcome.as_ref().is_some_and(|v| v.outdated) {
+                    ui.hyperlink_to(
+                        "The latest release",
+                        "https://github.com/amule-org/amule/releases/latest",
+                    );
+                }
+            });
+        if check {
+            self.worker.job(|c| {
+                c.version_check()
+                    .map(|()| "Checking for updates...".to_owned())
+            });
+        }
+        if !open {
+            self.about = false;
+        }
+    }
+
     /// `CKadLookupView`: the lookup diagnostics, refreshed on request.
     pub fn kad_lookups_window(&mut self, ctx: &egui::Context) {
         let Some(text) = &self.kad_lookups else {

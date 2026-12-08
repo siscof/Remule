@@ -387,6 +387,8 @@ pub struct App {
     /// The Kad lookup diagnostics window (`CKadLookupView`): its text, when
     /// open.
     pub kad_lookups: Option<String>,
+    /// The About window is open.
+    pub about: bool,
     /// Shared files to delete from disk, once confirmed.
     pub confirm_delete: Option<Vec<remule_ec::model::SharedFile>>,
 
@@ -512,6 +514,7 @@ impl App {
             downloads_state: crate::pages::StateFilter::All,
             confirm_cancel: None,
             kad_lookups: None,
+            about: false,
             confirm_delete: None,
             shared: Vec::new(),
             shared_table: TableState::sorted_by(0, false),
@@ -863,6 +866,11 @@ impl App {
                     (Theme::Dark, "Dark"),
                 ] {
                     ui.radio_value(&mut self.settings.theme, t, label);
+                }
+                ui.separator();
+                if ui.button("About remule-gui…").clicked() {
+                    self.about = true;
+                    ui.close_menu();
                 }
                 ui.separator();
                 ui.label(RichText::new("Text size").strong());
@@ -1277,6 +1285,7 @@ impl eframe::App for App {
         });
         self.cancel_dialog(ctx);
         self.kad_lookups_window(ctx);
+        self.about_window(ctx);
         self.delete_dialog(ctx);
         self.prefs_dialog(ctx);
         self.category_dialog(ctx);

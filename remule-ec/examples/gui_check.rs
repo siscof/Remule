@@ -133,6 +133,14 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     let lookups = c.kad_lookups().map_err(e)?;
     println!("ok: {} Kad lookups reported", lookups.len());
 
+    // The About window's update check: started, or refused with a reason
+    // (throttled, or a daemon built without it).
+    match c.version_check() {
+        Ok(()) => println!("ok: the version check started"),
+        Err(remule_ec::Error::Failed(m)) => println!("ok: the version check refused: {m}"),
+        Err(x) => return Err(format!("version check: {x}")),
+    }
+
     // Searches: a local search, its progress until done, its result.
     let note = c
         .search_start(

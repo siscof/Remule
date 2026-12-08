@@ -249,10 +249,23 @@ pub struct Stats {
     pub active_connections: u64,
     pub temp_free: Option<u64>,
     pub incoming_free: Option<u64>,
+    /// The daemon's last version check, once one has finished.
+    pub version_check: Option<VersionCheck>,
     pub conn: ConnState,
     /// New log lines since the previous FULL stats request on this
     /// connection. The daemon keeps the cursor per connection.
     pub new_log_lines: Vec<String>,
+}
+
+/// The outcome of the daemon's version check, as the statistics relay it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VersionCheck {
+    /// The newest release.
+    pub latest: String,
+    /// When it was checked, Unix seconds.
+    pub at: u64,
+    /// Whether the daemon is older than it.
+    pub outdated: bool,
 }
 
 impl Stats {
@@ -282,6 +295,13 @@ impl Stats {
             active_connections: g(EC_TAG_STATS_ACTIVE_CONNECTIONS),
             temp_free: p.tag(EC_TAG_STATS_TEMP_FREE_SPACE).map(Tag::as_int),
             incoming_free: p.tag(EC_TAG_STATS_INCOMING_FREE_SPACE).map(Tag::as_int),
+            version_check: p
+                .tag(EC_TAG_GENERAL_VERSION_CHECK_LATEST)
+                .map(|t| VersionCheck {
+                    latest: t.as_str(),
+                    at: g(EC_TAG_GENERAL_VERSION_CHECK_TIMESTAMP),
+                    outdated: p.tag(EC_TAG_GENERAL_VERSION_CHECK_OUTDATED).is_some(),
+                }),
             conn: p
                 .tag(EC_TAG_CONNSTATE)
                 .map(ConnState::from_tag)
@@ -1683,6 +1703,12 @@ impl Client {
             .ok_or_else(|| Error::Failed("Unexpected reply to the Kad lookups request".into()))
     }
 
+    /// Ask the daemon to look for a newer release now
+    /// (`EC_OP_VERSION_CHECK`); the outcome comes with the statistics.
+    pub fn version_check(&mut self) -> Result<(), Error> {
+        check(self.request(&Packet::new(EC_OP_VERSION_CHECK))?).map(drop)
+    }
+
     /// Every peer the credit store knows (`EC_OP_GET_CLIENT_HISTORY`), for
     /// a daemon that echoed `EC_TAG_CAN_CLIENT_HISTORY` at login.
     pub fn client_history(&mut self) -> Result<Vec<KnownClient>, Error> {
@@ -2456,6 +2482,29 @@ mod tests {
 #[cfg(test)]
 mod graph_tests {
     use super::*;
+
+    /// The version check's outcome, when the statistics carry one.
+    #[test]
+    fn the_version_check_comes_with_the_statistics() {
+        let p = Packet::new(EC_OP_STATS)
+            .with(Tag::string(EC_TAG_GENERAL_VERSION_CHECK_LATEST, "3.0.1"))
+            .with(Tag::int(
+                EC_TAG_GENERAL_VERSION_CHECK_TIMESTAMP,
+                1_700_000_000,
+            ))
+            .with(Tag::empty(EC_TAG_GENERAL_VERSION_CHECK_OUTDATED));
+        assert_eq!(
+            Stats::from_packet(&p).version_check,
+            Some(VersionCheck {
+                latest: "3.0.1".into(),
+                at: 1_700_000_000,
+                outdated: true,
+            })
+        );
+        assert!(Stats::from_packet(&Packet::new(EC_OP_STATS))
+            .version_check
+            .is_none());
+    }
 
     /// Points spaced by the scale back from the newest; the connection
     /// breakdown read when sent, zero when not.

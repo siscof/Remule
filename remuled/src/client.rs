@@ -1797,6 +1797,12 @@ pub async fn run(
                     Report::ChatMessage { user, name, addr, text } => {
                         lock_chats(&chats).add_incoming(Some(*user), name, Some(*addr), text, unix_now());
                     }
+                    Report::ChatCaptcha { user, image } => {
+                        lock_chats(&chats).add_captcha_challenge(*user, image, unix_now());
+                    }
+                    Report::ChatCaptchaResult { user, status } => {
+                        lock_chats(&chats).add_captcha_result(*user, *status, unix_now());
+                    }
                     _ => {}
                 }
                 if let Report::PeerServer(a) = &r {

@@ -1706,6 +1706,18 @@ impl App {
                     }
                 },
             },
+            // `ColumnUserOrigin`: where we learnt of it.
+            Col {
+                title: "Origin",
+                width: Column::initial(100.0),
+                cmp: |(a, ..), (b, ..)| {
+                    remule_ec::updates::source_from_text(a.source_from)
+                        .cmp(remule_ec::updates::source_from_text(b.source_from))
+                },
+                show: |ui, (c, ..)| {
+                    ui.label(remule_ec::updates::source_from_text(c.source_from));
+                },
+            },
         ];
         let mut swap = None;
         let mut details = None;

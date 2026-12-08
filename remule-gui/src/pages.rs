@@ -3513,10 +3513,18 @@ impl App {
                     )
                     .clicked()
                 {
+                    // Asked first, as `CKadDlg::OnBnClickedUpdateNodeList`
+                    // asks: the nodes known are replaced.
                     let url = self.nodes_url.trim().to_owned();
-                    self.worker.job(move |c| {
-                        c.kad_nodes_update(&url)
-                            .map(|()| "Fetching nodes.dat…".to_owned())
+                    self.confirm = Some(Confirm {
+                        title: "Continue?",
+                        question: "Are you sure you want to download a new nodes.dat file?\nDoing so will remove your current nodes and restart Kademlia connection.".into(),
+                        names: vec![url.clone()],
+                        button: "Download",
+                        job: Box::new(move |c| {
+                            c.kad_nodes_update(&url)
+                                .map(|()| "Fetching nodes.dat…".to_owned())
+                        }),
                     });
                 }
             });

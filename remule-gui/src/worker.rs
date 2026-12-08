@@ -104,6 +104,31 @@ pub enum Update {
     },
 }
 
+/// The nick, and what our links name us by: the general and connection
+/// settings and the obfuscation ones (left empty where not told).
+fn identity_of(c: &mut Client) -> (String, crate::links::Identity) {
+    let core = c.core_prefs().unwrap_or_default();
+    let crypt = c
+        .security_prefs()
+        .map(|p| {
+            (
+                p.obfuscation_supported,
+                p.obfuscation_requested,
+                p.obfuscation_required,
+            )
+        })
+        .unwrap_or_default();
+    (
+        core.nick,
+        crate::links::Identity {
+            hostname: core.hostname,
+            port: core.tcp_port,
+            user_hash: core.user_hash,
+            crypt,
+        },
+    )
+}
+
 /// A command to run against the daemon. Returns the text to show on success.
 pub type Job = Box<dyn FnOnce(&mut Client) -> Result<String, Error> + Send>;
 
@@ -120,6 +145,7 @@ enum Cmd {
     RefreshAll,
     LoadPrefs,
     EcPassword(String),
+    Identity,
     ClientHistory,
     KadLookups,
     KadDistribution,
@@ -211,6 +237,12 @@ impl Worker {
     /// The search tab shown (0: the current search).
     pub fn set_search_tab(&self, id: u32) {
         let _ = self.tx.send(Cmd::SearchTab(id));
+    }
+
+    /// Our nick and what our links name us by, read again (after the
+    /// preferences changed).
+    pub fn reload_identity(&self) {
+        let _ = self.tx.send(Cmd::Identity);
     }
 
     /// The EC password changed to `digest` (answered with
@@ -409,24 +441,7 @@ impl Loop {
                     Ok(mut c) => {
                         let info = c.info().clone();
                         let last = c.last_log_entry().unwrap_or_default();
-                        let core = c.core_prefs().unwrap_or_default();
-                        let nick = core.nick.clone();
-                        let crypt = c
-                            .security_prefs()
-                            .map(|p| {
-                                (
-                                    p.obfuscation_supported,
-                                    p.obfuscation_requested,
-                                    p.obfuscation_required,
-                                )
-                            })
-                            .unwrap_or_default();
-                        let identity = crate::links::Identity {
-                            hostname: core.hostname,
-                            port: core.tcp_port,
-                            user_hash: core.user_hash,
-                            crypt,
-                        };
+                        let (nick, identity) = identity_of(&mut c);
                         self.client = Some(c);
                         self.due = Due::default();
                         // A new connection: the daemon sends everything anew.
@@ -556,6 +571,13 @@ impl Loop {
                 if let Some(r) = self.with_client(|c| c.chat_close(to)) {
                     self.notice(r.map(|()| String::new()));
                     self.due.chat = None;
+                }
+            }
+            Cmd::Identity => {
+                if let Some(c) = self.client.as_mut() {
+                    let (nick, identity) = identity_of(c);
+                    self.send(Update::Nick(nick));
+                    self.send(Update::Identity(identity));
                 }
             }
             Cmd::EcPassword(digest) => {

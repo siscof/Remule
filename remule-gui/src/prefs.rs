@@ -1377,6 +1377,9 @@ impl App {
                 if let Some(d) = ec_password {
                     self.worker.set_ec_password(d);
                 }
+                // The port, host name or obfuscation may have changed: the
+                // links copied name us as the daemon now has it.
+                self.worker.reload_identity();
                 self.prefs_open = false;
             }
         }

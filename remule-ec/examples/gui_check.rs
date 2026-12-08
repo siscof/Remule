@@ -957,6 +957,20 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     )?;
     println!("ok: a shared file deleted from disk");
 
+    // Off the server and back on it, as the Networks page's Disconnect and
+    // "Connect to this server" do: a HighID again.
+    let srv = c.servers().map_err(e)?.remove(0);
+    c.server_disconnect().map_err(e)?;
+    until(&mut c, 20, "off the server", &|c| {
+        Ok(!c.stats().map_err(e)?.conn.ed2k_connected())
+    })?;
+    c.server_connect(Some((srv.ip, srv.port))).map_err(e)?;
+    until(&mut c, 40, "on the server again", &|c| {
+        let conn = c.stats().map_err(e)?.conn;
+        Ok(conn.ed2k_connected() && !conn.low_id())
+    })?;
+    println!("ok: off the server and back on it, with a HighID");
+
     if shutdown {
         // As the GUI's ⏻ asks it.
         c.shutdown().map_err(e)?;

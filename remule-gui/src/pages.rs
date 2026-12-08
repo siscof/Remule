@@ -563,6 +563,15 @@ fn shared_cols() -> Vec<Col<SharedFile>> {
                 }
             },
         },
+        // `COLUMN_SHARED_TYPE`: its kind, by its extension.
+        Col {
+            title: "Type",
+            width: Column::initial(80.0),
+            cmp: |a, b| fmt::file_type(&a.name).cmp(fmt::file_type(&b.name)),
+            show: |ui, f| {
+                ui.label(fmt::file_type(&f.name));
+            },
+        },
     ]
 }
 

@@ -1035,6 +1035,13 @@ impl App {
                 Update::LastLog(l) => self.last_log = l,
                 Update::Nick(n) => self.nick = n,
                 Update::Identity(i) => self.identity = i,
+                // The next login needs the new one: kept as the saved one
+                // when a password is kept.
+                Update::EcPassword(d) => {
+                    if self.settings.remember_password {
+                        self.settings.password_digest = Some(d);
+                    }
+                }
                 Update::Friends(f) => {
                     self.friends_table
                         .retain(|id| f.iter().any(|x| u64::from(x.ecid) == id));

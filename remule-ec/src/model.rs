@@ -3652,6 +3652,16 @@ impl Client {
         self.set_prefs_pages(r.to_tags())
     }
 
+    /// The EC password changed (`EC_TAG_EXTERNALCONN_PASSWD`, the MD5 of
+    /// the new one as a hash, alone in the remote-control group): the next
+    /// login needs it. Only a session that logged in with the password may.
+    pub fn set_ec_password(&mut self, digest: &str) -> Result<(), Error> {
+        let h = crate::srp::unhex_digest(digest)?;
+        self.set_prefs_pages(vec![
+            Tag::empty(EC_TAG_PREFS_REMOTECTRL).with(Tag::hash(EC_TAG_EXTERNALCONN_PASSWD, h))
+        ])
+    }
+
     /// `server.met` fetched and merged (`EC_OP_SERVER_UPDATE_FROM_URL`):
     /// from `url`, or from the configured sources when it is empty.
     /// `Ok(false)` when one is already being fetched

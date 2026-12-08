@@ -78,6 +78,8 @@ pub enum Update {
     Nick(String),
     /// What our links name us by, asked at login.
     Identity(crate::links::Identity),
+    /// The EC password changed to this digest.
+    EcPassword(String),
     /// "More" asked of a search (0: the current one): whether it can be
     /// widened again, when the daemon tells.
     SearchMore {
@@ -117,6 +119,7 @@ enum Cmd {
     /// Everything fetched again at the next poll.
     RefreshAll,
     LoadPrefs,
+    EcPassword(String),
     ClientHistory,
     KadLookups,
     KadDistribution,
@@ -194,6 +197,12 @@ impl Worker {
     /// The search tab shown (0: the current search).
     pub fn set_search_tab(&self, id: u32) {
         let _ = self.tx.send(Cmd::SearchTab(id));
+    }
+
+    /// The EC password changed to `digest` (answered with
+    /// [`Update::EcPassword`] once the daemon took it).
+    pub fn set_ec_password(&self, digest: String) {
+        let _ = self.tx.send(Cmd::EcPassword(digest));
     }
 
     /// Read the settings (answered with [`Update::Prefs`]).
@@ -525,6 +534,24 @@ impl Loop {
                     self.due.chat = None;
                 }
             }
+            Cmd::EcPassword(digest) => {
+                let Some(c) = self.client.as_mut() else {
+                    return;
+                };
+                match c.set_ec_password(&digest) {
+                    Ok(()) => {
+                        self.send(Update::EcPassword(digest));
+                        self.send(Update::Notice {
+                            ok: true,
+                            text: "The EC password was changed".into(),
+                        });
+                    }
+                    Err(e) => self.send(Update::Notice {
+                        ok: false,
+                        text: format!("The EC password was not changed: {e}"),
+                    }),
+                }
+            }
             Cmd::LoadPrefs => {
                 let shared_config = self.shared_config;
                 let read = |c: &mut Client| {
@@ -546,6 +573,8 @@ impl Loop {
                         core,
                         network,
                         proxy_password: String::new(),
+                        new_ec_password: String::new(),
+                        new_ec_password_again: String::new(),
                         files,
                         servers,
                         security,

@@ -1,0 +1,94 @@
+# A release from a tag: push `vX.Y.Z` (or `vX.Y.Z-alpha`, published as a
+# pre-release) and the Windows zip and the Linux archive are built and
+# attached to a GitHub release with notes generated from the merged PRs.
+#
+# Run by hand (Actions > Release > Run workflow) it only builds the two
+# packages, kept as the run's artifacts, to try them before tagging.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The workspace keeps debug info in release builds for profiling; the
+  # packages go without it.
+  CARGO_PROFILE_RELEASE_DEBUG: 'false'
+  CARGO_PROFILE_RELEASE_STRIP: 'true'
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Remule.exe (the launcher), remuled.exe, remule-gui.exe, the README
+      # and the license, named after the tag (v0.1.0-alpha: 0.1.0-alpha).
+      - name: Package
+        shell: pwsh
+        run: |
+          $version = ""
+          if ($env:GITHUB_REF_TYPE -eq "tag") { $version = $env:GITHUB_REF_NAME.TrimStart("v") }
+          ./scripts/package-windows.ps1 -Version $version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*.zip
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # eframe (remule-gui) builds against the X11/Wayland/xkb headers.
+      - name: Install GUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev
+      # The daemon, its command line, the GUI and the remule CLI, with the
+      # README and the license.
+      - name: Package
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' remuled/Cargo.toml | head -1)
+          if [ "$GITHUB_REF_TYPE" = tag ]; then version=${GITHUB_REF_NAME#v}; fi
+          cargo build --release -p remuled -p remulecmd -p remule-gui -p remule-cli
+          name=remule-$version-linux-x64
+          mkdir -p dist/$name
+          cp target/release/remuled target/release/remulecmd target/release/remule-gui target/release/remule dist/$name/
+          cp README.md LICENSE.md dist/$name/
+          tar -C dist -czf dist/$name.tar.gz $name
+          ls -lh dist/$name.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*.tar.gz
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      # A tag with a suffix (v0.1.0-alpha) is a pre-release.
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          pre=
+          case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" packages/* \
+            --title "remule $GITHUB_REF_NAME" \
+            --generate-notes --verify-tag $pre

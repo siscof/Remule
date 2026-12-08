@@ -60,6 +60,10 @@ Not yet supported: the rest of External Connections (changing preferences, logs,
 
 builds `dist\remule-<version>-windows-x64.zip`: `Remule.exe` (the `remule-app` launcher), `remuled.exe`, `remule-gui.exe`, a README for whoever it is shared with, and the license. The C runtime is linked in, so nothing else needs installing. `Remule.exe` keeps its own config folder, `%APPDATA%\remule\daemon`, and never touches an aMule install. The first time, it sets that folder up with an External Connections password and a free local port. It then starts `remuled` with no console window and opens `remule-gui` connected to it. When the window is closed, it asks `remuled` over EC to save and stop.
 
+## Releases
+
+Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`: it builds this Windows zip and a Linux archive (`remuled`, `remulecmd`, `remule-gui` and the `remule` CLI), named after the tag, and publishes them in a GitHub release with notes from the merged PRs. A tag with a suffix, such as `v0.1.0-alpha`, is published as a pre-release. Run by hand from the Actions tab, the workflow only builds the two packages, to try them before tagging.
+
 ## remulecmd: amulecmd in Rust
 
 A port of `amulecmd`, the text client for a running daemon (`amuled` 3.3+ or `remuled`). Same options, same `remote.conf`, same commands, and the same output, so scripts written for amulecmd keep working:

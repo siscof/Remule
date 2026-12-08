@@ -1695,6 +1695,17 @@ impl App {
                     }
                 },
             },
+            // `ColumnUserUploaded`: what we sent it this session.
+            Col {
+                title: "Uploaded",
+                width: Column::initial(80.0),
+                cmp: |(a, ..), (b, ..)| a.session_up.cmp(&b.session_up),
+                show: |ui, (c, other, _)| {
+                    if other.is_none() && c.session_up > 0 {
+                        right(ui, fmt::bytes(c.session_up));
+                    }
+                },
+            },
         ];
         let mut swap = None;
         let mut details = None;

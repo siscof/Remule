@@ -1758,6 +1758,47 @@ impl Client {
             .ok_or_else(|| Error::Failed("Unexpected reply to the Kad lookups request".into()))
     }
 
+    /// The chat sessions, each with its messages newer than `cursor`
+    /// (`EC_OP_GET_CHAT_SESSIONS`), for a daemon that echoed
+    /// `EC_TAG_CAN_CHAT_SESSIONS` at login. Ask next with the
+    /// `last_msg_id` it gives.
+    pub fn chat_sessions(&mut self, cursor: u32) -> Result<crate::chat::ChatSessions, Error> {
+        let p =
+            Packet::new(EC_OP_GET_CHAT_SESSIONS).with(Tag::int(EC_TAG_CHAT_MSG_ID, cursor.into()));
+        Ok(crate::chat::ChatSessions::from_packet(&check(
+            self.request(&p)?,
+        )?))
+    }
+
+    /// One session's messages newer than `cursor` (`EC_OP_GET_CHAT_MESSAGES`).
+    pub fn chat_messages(
+        &mut self,
+        target: crate::chat::ChatTarget,
+        cursor: u32,
+    ) -> Result<crate::chat::ChatSession, Error> {
+        let p = target.add_to(
+            Packet::new(EC_OP_GET_CHAT_MESSAGES).with(Tag::int(EC_TAG_CHAT_MSG_ID, cursor.into())),
+        );
+        let reply = check(self.request(&p)?)?;
+        crate::chat::ChatSessions::from_packet(&reply)
+            .sessions
+            .pop()
+            .ok_or_else(|| Error::Failed("Unexpected reply to the chat messages request".into()))
+    }
+
+    /// Say `text` to a peer (`EC_OP_CHAT_SEND`): sent, or waiting for it to
+    /// answer the connection the daemon opened. The session's route.
+    pub fn chat_send(&mut self, target: crate::chat::ChatTarget, text: &str) -> Result<u64, Error> {
+        let p = target.add_to(Packet::new(EC_OP_CHAT_SEND).with(Tag::string(EC_TAG_CHAT, text)));
+        let reply = check(self.request(&p)?)?;
+        Ok(reply.tag(EC_TAG_CHAT_CLIENT_ID).map_or(0, Tag::as_int))
+    }
+
+    /// Forget a chat session (`EC_OP_CHAT_CLOSE_SESSION`).
+    pub fn chat_close(&mut self, target: crate::chat::ChatTarget) -> Result<(), Error> {
+        check(self.request(&target.add_to(Packet::new(EC_OP_CHAT_CLOSE_SESSION)))?).map(drop)
+    }
+
     /// Ask the daemon to look for a newer release now
     /// (`EC_OP_VERSION_CHECK`); the outcome comes with the statistics.
     pub fn version_check(&mut self) -> Result<(), Error> {
@@ -1824,6 +1865,24 @@ impl Client {
     pub fn log(&mut self) -> Result<String, Error> {
         let reply = check(self.request(&Packet::new(EC_OP_GET_LOG))?)?;
         Ok(reply.message().unwrap_or_default())
+    }
+
+    /// The debug log (`EC_OP_GET_DEBUGLOG`): in aMule, the same log, with
+    /// the debug lines verbose logging lets in.
+    pub fn debug_log(&mut self) -> Result<String, Error> {
+        let reply = check(self.request(&Packet::new(EC_OP_GET_DEBUGLOG))?)?;
+        if reply.opcode != EC_OP_DEBUGLOG {
+            return Err(Error::Failed(format!(
+                "Unexpected reply to the debug log request: {:#x}",
+                reply.opcode
+            )));
+        }
+        Ok(reply.message().unwrap_or_default())
+    }
+
+    /// The debug log cleared (`EC_OP_RESET_DEBUGLOG`).
+    pub fn reset_debug_log(&mut self) -> Result<(), Error> {
+        check(self.request(&Packet::new(EC_OP_RESET_DEBUGLOG))?).map(drop)
     }
 
     pub fn add_links(&mut self, links: &[String]) -> Result<(), Error> {

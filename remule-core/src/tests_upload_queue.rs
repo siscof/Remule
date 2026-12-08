@@ -1505,3 +1505,62 @@ fn a_peers_shares_are_browsed() {
         [Report::BrowseFailed { id: 7, .. }]
     ));
 }
+
+/// `SendChatMessage`: to a peer we are not connected to, on a connection
+/// opened to it and sent once it says hello; then straight on it.
+#[test]
+fn a_chat_message_reaches_a_peer() {
+    use crate::download_queue::Action;
+    use ed2k_codec::Packet;
+    use ed2k_types::Md4Hash;
+    use std::net::SocketAddrV4;
+
+    let sends = |a: &[Action]| -> Vec<Packet> {
+        a.iter()
+            .filter_map(|a| match a {
+                Action::Send { packets, .. } => Some(packets.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    };
+    let dir_a = TempDir::new("chat-us");
+    let dir_b = TempDir::new("chat-them");
+    let (mut us, _, _, now) = callback_setup(&dir_a);
+    let (mut them, _, _, _) = callback_setup(&dir_b);
+    let user = Md4Hash([9; 16]);
+    assert!(
+        us.chat(user, None, false, "hi", now, &mut || 1).is_none(),
+        "nowhere to send it"
+    );
+    let at = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 7), 4662);
+    let a = us
+        .chat(user, Some(at), false, "hi", now, &mut || 1)
+        .unwrap();
+    assert!(matches!(a[..], [Action::Connect { conn: 1, .. }]));
+    let hello = sends(&us.connected(1, now)).remove(0);
+    let ed2k_peer::PeerPacket::Hello(h) =
+        ed2k_peer::PeerPacket::parse(hello, Default::default()).unwrap()
+    else {
+        panic!()
+    };
+    let mut to_them = Vec::new();
+    for p in sends(&them.accept(2, h, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), now)) {
+        to_them.extend(sends(&us.packet(1, p, now)));
+    }
+    let is_message = |p: &Packet| crate::chat::is_message(p);
+    assert_eq!(to_them.iter().filter(|p| is_message(p)).count(), 1);
+    let m = to_them.iter().find(|p| is_message(p)).unwrap();
+    assert_eq!(crate::chat::read_message(m, true).as_deref(), Some("hi"));
+    // Connected now: sent at once.
+    let a = us.chat(user, None, false, "again", now, &mut || 9).unwrap();
+    match &a[..] {
+        [Action::Send { conn: 1, packets }] => {
+            assert_eq!(
+                crate::chat::read_message(&packets[0], true).as_deref(),
+                Some("again")
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+}

@@ -70,6 +70,16 @@ pub enum Command {
         user: Option<Md4Hash>,
         obfuscate: bool,
     },
+    /// `SendChatMessage`: a chat message to the peer with this user hash,
+    /// on a connection we have with it or one opened to `addr`; whether it
+    /// went (or waits for the peer's hello).
+    Chat {
+        user: Md4Hash,
+        addr: Option<std::net::SocketAddrV4>,
+        obfuscate: bool,
+        text: String,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
     /// `AddNote`: a Kad note of a download.
     KadNote {
         file: Md4Hash,
@@ -674,6 +684,14 @@ pub async fn run_with(
                                 for line in o.log {
                                     let _ = reports.send(Report::Chat(line));
                                 }
+                                if let Some(text) = o.delivered {
+                                    let _ = reports.send(Report::ChatMessage {
+                                        user: h.user_hash,
+                                        name: h.name.clone().unwrap_or_default(),
+                                        addr: SocketAddrV4::new(ip, h.port),
+                                        text,
+                                    });
+                                }
                                 if o.ban {
                                     queue.config().bans.ban(ip, now);
                                 }
@@ -809,6 +827,21 @@ pub async fn run_with(
                             why: "not uploading, so no connections of that kind".into(),
                         })],
                     },
+                    Some(Command::Chat { user, addr, obfuscate, text, reply }) => {
+                        if let Some((conn, unicode)) = queue.conn_of_user(user) {
+                            let _ = reply.send(true);
+                            vec![Action::Send {
+                                conn,
+                                packets: vec![crate::chat::message_packet(&text, unicode)],
+                            }]
+                        } else {
+                            let sent = uploader.as_mut().and_then(|up| {
+                                up.chat(user, addr, obfuscate, &text, now, &mut || queue.new_conn_id())
+                            });
+                            let _ = reply.send(sent.is_some());
+                            sent.unwrap_or_default()
+                        }
+                    }
                     Some(Command::KadNote { file, note }) => {
                         queue.add_kad_note(file, note);
                         Vec::new()

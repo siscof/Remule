@@ -465,6 +465,7 @@ async fn changed_limits_reach_the_client() {
     let mut cv = ec::ConnView {
         log: crate::applog::global().cursor(),
         partial: false,
+        chat_hash: false,
         search: Default::default(),
         update: Default::default(),
         prefs: &prefs,
@@ -498,6 +499,7 @@ async fn changed_settings_reach_the_client() {
     let mut cv = ec::ConnView {
         log: crate::applog::global().cursor(),
         partial: false,
+        chat_hash: false,
         search: Default::default(),
         update: Default::default(),
         prefs: &prefs,
@@ -669,6 +671,7 @@ async fn changed_tuning_reaches_the_client() {
     let mut cv = ec::ConnView {
         log: crate::applog::global().cursor(),
         partial: false,
+        chat_hash: false,
         search: Default::default(),
         update: Default::default(),
         prefs: &prefs,
@@ -872,6 +875,7 @@ async fn a_changed_incoming_folder_reaches_the_client() {
     let mut cv = ec::ConnView {
         log: crate::applog::global().cursor(),
         partial: false,
+        chat_hash: false,
         search: Default::default(),
         update: Default::default(),
         prefs: &prefs,
@@ -929,6 +933,7 @@ async fn changed_ip_filter_settings_reach_the_client() {
     let mut cv = ec::ConnView {
         log: crate::applog::global().cursor(),
         partial: false,
+        chat_hash: false,
         search: Default::default(),
         update: Default::default(),
         prefs: &prefs,

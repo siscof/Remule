@@ -128,6 +128,8 @@ pub struct Outcome {
     pub send: Vec<Packet>,
     /// Ban the peer (`SetSpammer(true)`).
     pub ban: bool,
+    /// The message, when it got through (`AddIncoming`).
+    pub delivered: Option<String>,
 }
 
 /// What we know of a peer's chat (`CUpDownClient`'s chat fields).
@@ -322,6 +324,7 @@ impl Chat {
         }
         out.log.push(line);
         self.peer(from.user_hash).received += 1;
+        out.delivered = Some(message);
         out
     }
 
@@ -392,6 +395,7 @@ mod tests {
         let o = c.message(peer("bob"), "hello".into());
         assert_eq!(o.log, ["New message from 'bob' (IP:10.0.0.1): hello"]);
         assert!(!o.ban);
+        assert_eq!(o.delivered.as_deref(), Some("hello"), "for the GUI's chat");
 
         let mut nobody = peer("x");
         nobody.user_hash = Md4Hash([0; 16]);
@@ -404,6 +408,7 @@ mod tests {
         let o = c.message(peer("bob"), "hello".into());
         assert_eq!(o.log, ["Message filtered from 'bob' (IP:10.0.0.1)"]);
         assert!(o.ban, "a spammer");
+        assert_eq!(o.delivered, None);
 
         // `FilterMessages` off lifts every rule below it.
         c.set_prefs(ChatPrefs {

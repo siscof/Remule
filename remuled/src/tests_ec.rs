@@ -399,6 +399,10 @@ async fn ask(req: Packet, s: &Status, shutting_down: bool) -> (Packet, bool, Vec
                     let _ = reply.send(Vec::new());
                     seen.push("client history".to_string());
                 }
+                Control::Chat { req, reply, .. } => {
+                    let _ = reply.send(Packet::new(EC_OP_NOOP));
+                    seen.push(format!("chat {:#x}", req.opcode));
+                }
                 Control::Friend { req, reply, .. } => {
                     let _ = reply.send(Packet::new(EC_OP_NOOP));
                     seen.push(format!("friend {:#x}", req.opcode));
@@ -418,6 +422,7 @@ async fn ask(req: Packet, s: &Status, shutting_down: bool) -> (Packet, bool, Vec
     let mut cv = ec::ConnView {
         log: crate::applog::global().cursor(),
         partial: false,
+        chat_hash: false,
         search: Default::default(),
         update: Default::default(),
         prefs: &prefs,
@@ -483,7 +488,13 @@ async fn requests_are_answered_as_process_request2_does() {
     )
     .await;
     assert!(seen.is_empty());
-    let (r, ..) = ask(Packet::new(EC_OP_GET_CHAT_SESSIONS), &s, false).await;
+    // Chat goes to the client, which keeps the sessions.
+    let (r, _, seen) = ask(Packet::new(EC_OP_GET_CHAT_SESSIONS), &s, false).await;
+    assert_eq!(
+        (r.opcode, seen),
+        (EC_OP_NOOP, vec!["chat 0x63".to_string()])
+    );
+    let (r, ..) = ask(Packet::new(0x7F), &s, false).await;
     assert_eq!(r.opcode, EC_OP_FAILED);
     assert_eq!(
         r.message().unwrap(),
@@ -1173,6 +1184,7 @@ async fn the_log_is_read_as_amules_is() {
     let mut cv = ec::ConnView {
         log: log.cursor(),
         partial: false,
+        chat_hash: false,
         search: Default::default(),
         update: Default::default(),
         prefs: &prefs,
@@ -1221,6 +1233,18 @@ async fn the_log_is_read_as_amules_is() {
     assert_eq!(r.opcode, EC_OP_NOOP);
     assert!(log.text().contains("!") && log.text().contains("WARN  from a client"));
 
+    // The debug log is the one log, as `GetDebugLog` reads it.
+    let (r, ..) = ask(Packet::new(EC_OP_GET_DEBUGLOG), &s, false).await;
+    assert_eq!(r.opcode, EC_OP_DEBUGLOG);
+    assert!(r.message().unwrap().contains("an EC log test line\n"));
+    let (r, ..) = ask(
+        Packet::new(EC_OP_ADDDEBUGLOGLINE).with(Tag::string(EC_TAG_STRING, "a debug line")),
+        &s,
+        false,
+    )
+    .await;
+    assert_eq!(r.opcode, EC_OP_NOOP);
+
     log.server_message("hello from the server");
     let (r, ..) = ask(Packet::new(EC_OP_GET_SERVERINFO), &s, false).await;
     assert_eq!(r.opcode, EC_OP_SERVERINFO);
@@ -1236,6 +1260,10 @@ async fn the_log_is_read_as_amules_is() {
     let (r, _) = ec::answer(&stats(), &s, false, &tx, &mut cv).await;
     let lines = r.tag(EC_TAG_STATS_LOGGER_MESSAGE).unwrap();
     assert!(lines.children[0].as_str().ends_with("Log has been reset\n"));
+    let (r, ..) = ask(Packet::new(EC_OP_RESET_DEBUGLOG), &s, false).await;
+    assert_eq!(r.opcode, EC_OP_NOOP);
+    let (r, ..) = ask(Packet::new(EC_OP_GET_DEBUGLOG), &s, false).await;
+    assert!(!r.message().unwrap().contains("an EC log test line"));
 }
 
 /// `EC_OP_GET_ULOAD_QUEUE` (amulecmd's `show ul`): each peer with an
@@ -1644,6 +1672,7 @@ async fn a_download_is_not_verified() {
     let mut cv = ec::ConnView {
         log: log.cursor(),
         partial: false,
+        chat_hash: false,
         search: Default::default(),
         update: Default::default(),
         prefs: &prefs,

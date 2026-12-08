@@ -818,6 +818,14 @@ pub enum Control {
         multi: bool,
         reply: oneshot::Sender<Packet>,
     },
+    /// A chat request (`EC_OP_GET_CHAT_SESSIONS`, `EC_OP_GET_CHAT_MESSAGES`,
+    /// `EC_OP_CHAT_SEND`, `EC_OP_CHAT_CLOSE_SESSION`), from a client that
+    /// is told the peers' hashes or not; answered whole.
+    Chat {
+        req: Packet,
+        hash_cap: bool,
+        reply: oneshot::Sender<Packet>,
+    },
     /// The credit history (`EC_OP_GET_CLIENT_HISTORY`).
     ClientHistory(oneshot::Sender<Vec<remule_core::credits::HistoryEntry>>),
     /// The Kad lookups running and ended lately (`EC_OP_GET_KAD_LOOKUPS`);
@@ -1744,6 +1752,23 @@ pub async fn answer(
             };
             (p, false)
         }
+        EC_OP_GET_CHAT_SESSIONS
+        | EC_OP_GET_CHAT_MESSAGES
+        | EC_OP_CHAT_SEND
+        | EC_OP_CHAT_CLOSE_SESSION => {
+            let (reply, rx) = oneshot::channel();
+            let p = match control.send(Control::Chat {
+                req: req.clone(),
+                hash_cap: conn.chat_hash,
+                reply,
+            }) {
+                Ok(()) => rx
+                    .await
+                    .unwrap_or_else(|_| failed("Already shutting down.")),
+                Err(_) => failed("Already shutting down."),
+            };
+            (p, false)
+        }
         EC_OP_GET_KAD_LOOKUPS => {
             let (reply, rx) = oneshot::channel();
             let reports = match control.send(Control::KadLookups(reply)) {
@@ -1822,8 +1847,28 @@ pub async fn answer(
                 .with(Tag::string(EC_TAG_STRING, &crate::applog::global().text())),
             false,
         ),
-        EC_OP_RESET_LOG => {
+        // `GetDebugLog` is `GetLog`: the debug lines are in the one log.
+        EC_OP_GET_DEBUGLOG => (
+            Packet::new(EC_OP_DEBUGLOG)
+                .with(Tag::string(EC_TAG_STRING, &crate::applog::global().text())),
+            false,
+        ),
+        EC_OP_RESET_LOG | EC_OP_RESET_DEBUGLOG => {
             crate::applog::global().reset();
+            (Packet::new(EC_OP_NOOP), false)
+        }
+        // `AddDebugLogLine(logGeneral, ...)`: kept as aMule keeps a debug
+        // line, only when verbose with General on.
+        EC_OP_ADDDEBUGLOGLINE => {
+            if crate::applog::debug_logged("General") {
+                let level = if req.tag(EC_TAG_LOG_TO_STATUS).is_some() {
+                    tracing::Level::WARN
+                } else {
+                    tracing::Level::DEBUG
+                };
+                let line = req.tag(EC_TAG_STRING).map(Tag::as_str).unwrap_or_default();
+                crate::applog::global().push(level, &line);
+            }
             (Packet::new(EC_OP_NOOP), false)
         }
         EC_OP_GET_LAST_LOG_ENTRY => {
@@ -2119,6 +2164,8 @@ pub struct ConnView<'a> {
     pub log: crate::applog::Cursor,
     /// It speaks the partial-update protocol.
     pub partial: bool,
+    /// It is told chat peers' hashes (`EC_TAG_CAN_CHAT_PEER_HASH`).
+    pub chat_hash: bool,
     /// How it searches, and the last search it started.
     pub search: crate::ec_search::Ctx,
     /// What it was sent of each object, for incremental updates.
@@ -2142,6 +2189,7 @@ async fn connection(
     let mut cv = ConnView {
         log: crate::applog::global().cursor(),
         partial: false,
+        chat_hash: false,
         search: Default::default(),
         update: Default::default(),
         prefs: sh.prefs,
@@ -2175,6 +2223,7 @@ async fn connection(
                 let down = sh.shutting_down.load(Ordering::SeqCst);
                 let view = status.borrow_and_update().clone();
                 cv.partial = conn.partial_update();
+                cv.chat_hash = conn.chat_peer_hash();
                 cv.search.multi = conn.multi_search();
                 cv.search.union = conn.progress_union();
                 let (reply, stops) = answer(&req, &view, down, &control, &mut cv).await;

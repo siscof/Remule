@@ -445,6 +445,13 @@ pub enum Report {
         id: u32,
         why: String,
     },
+    /// A chat message that got through the filters (`ProcessChatMessage`).
+    ChatMessage {
+        user: Md4Hash,
+        name: String,
+        addr: SocketAddrV4,
+        text: String,
+    },
     /// A shared file is due to be checked again (`MaybeScheduleVerification`,
     /// `SharedFileReverifyDays`): the application runs "Verify Local Data".
     VerifyDue(Md4Hash),
@@ -2526,6 +2533,18 @@ impl DownloadQueue {
     /// The hello of the peer on `conn`, once it said it.
     pub fn peer_hello(&self, conn: ConnId) -> Option<&Hello> {
         self.conns.get(&conn)?.session.as_ref()?.peer()
+    }
+
+    /// A connection to the peer with this user hash that has said hello,
+    /// and whether its strings are UTF-8.
+    pub fn conn_of_user(&self, user: Md4Hash) -> Option<(ConnId, bool)> {
+        if user == Md4Hash([0; 16]) {
+            return None;
+        }
+        self.conns.iter().find_map(|(&c, x)| {
+            let h = x.session.as_ref()?.peer()?;
+            (h.user_hash == user).then(|| (c, h.misc1.is_some_and(|m| m.unicode)))
+        })
     }
 
     /// Hand an unmatched incoming connection over to someone else (the

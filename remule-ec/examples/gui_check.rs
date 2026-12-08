@@ -57,9 +57,10 @@ fn check(cond: bool, what: impl Into<String>) -> R<()> {
 }
 
 fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -> R<()> {
-    // As the GUI connects: its own name, nothing more advertised.
+    // As the GUI connects: its own name, and the chat it keeps.
     let mut opts = ConnectOptions::new(host, port, srp::password_digest(password));
     opts.client_name = "remule-gui".into();
+    opts.capabilities = vec![EC_TAG_CAN_CHAT_SESSIONS, EC_TAG_CAN_CHAT_PEER_HASH];
     let mut c = Client::connect(&opts).map_err(e)?;
     println!("ok: logged in to {}", c.info().version);
 
@@ -134,6 +135,60 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     )?;
     let lookups = c.kad_lookups().map_err(e)?;
     println!("ok: {} Kad lookups reported", lookups.len());
+
+    // Chat: offered as asked; the sessions listed; a peer with no route
+    // cannot be written to, a session not had cannot be closed or read.
+    check(
+        c.info().echoed(EC_TAG_CAN_CHAT_SESSIONS) && c.info().echoed(EC_TAG_CAN_CHAT_PEER_HASH),
+        "no chat capabilities at login",
+    )?;
+    let chats = c.chat_sessions(0).map_err(e)?;
+    println!(
+        "ok: {} chat sessions, the last message {}",
+        chats.sessions.len(),
+        chats.last_msg_id
+    );
+    let nobody = remule_ec::chat::ChatTarget {
+        hash: Some([0x5A; 16]),
+        gui_id: 0,
+    };
+    let refused = |r: Result<(), remule_ec::Error>, want: &str| -> R<()> {
+        match r {
+            Err(remule_ec::Error::Failed(m)) if m == want => Ok(()),
+            other => Err(format!("{other:?}, not {want:?}")),
+        }
+    };
+    refused(
+        c.chat_send(nobody, "hello").map(drop),
+        "Chat unavailable: peer identity or route is not available",
+    )?;
+    refused(c.chat_close(nobody), "No such chat session")?;
+    refused(c.chat_messages(nobody, 0).map(drop), "No such chat session")?;
+    refused(
+        c.chat_send(remule_ec::chat::ChatTarget::default(), "hello")
+            .map(drop),
+        "Unknown chat target",
+    )?;
+    println!("ok: chat to an unknown peer refused as aMule refuses it");
+    // By address only (TEST-NET-3, never reached): a provisional session,
+    // no hash told, the message kept; then closed.
+    let route = remule_ec::chat::ChatTarget::new(None, [203, 0, 113, 42], 4662);
+    let id = c.chat_send(route, "gui_check hello").map_err(e)?;
+    check(
+        id == route.gui_id,
+        format!("sent to {id:#x}, not {:#x}", route.gui_id),
+    )?;
+    let s = c.chat_messages(route, 0).map_err(e)?;
+    check(
+        s.peer_hash.is_none()
+            && s.messages
+                .iter()
+                .any(|m| m.outgoing && m.text == "gui_check hello"),
+        format!("the provisional session: {s:?}"),
+    )?;
+    c.chat_close(route).map_err(e)?;
+    refused(c.chat_close(route), "No such chat session")?;
+    println!("ok: a conversation by address opened, kept and closed");
 
     // The About window's update check: started, or refused with a reason
     // (throttled, or a daemon built without it).
@@ -382,6 +437,24 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     let log = c.log().map_err(e)?;
     check(!log.trim().is_empty(), "an empty log")?;
     println!("ok: the log ({} lines)", log.lines().count());
+
+    // The debug log: aMule's is its log; read, then cleared.
+    let debug = c.debug_log().map_err(e)?;
+    check(!debug.trim().is_empty(), "an empty debug log")?;
+    c.reset_debug_log().map_err(e)?;
+    let after = c.debug_log().map_err(e)?;
+    check(
+        after.len() < debug.len(),
+        format!(
+            "{} bytes after the reset, {} before",
+            after.len(),
+            debug.len()
+        ),
+    )?;
+    println!(
+        "ok: the debug log ({} lines) read and cleared",
+        debug.lines().count()
+    );
 
     if shutdown {
         let reply = c.request(&Packet::new(EC_OP_SHUTDOWN)).map_err(e)?;

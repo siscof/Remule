@@ -717,6 +717,13 @@ fn server_cols() -> Vec<Col<Server>> {
                 ui.label(if s.is_static { "Yes" } else { "No" });
             },
         },
+        // `COLUMN_SERVER_PORT`: sorted as a number.
+        Col {
+            title: "Port",
+            width: Column::initial(55.0),
+            cmp: |a, b| a.port.cmp(&b.port),
+            show: |ui, s| right(ui, s.port.to_string()),
+        },
     ]
 }
 

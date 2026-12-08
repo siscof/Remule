@@ -207,7 +207,6 @@ impl Worker {
 #[derive(Default)]
 struct Due {
     stats: Option<Instant>,
-    downloads: Option<Instant>,
     servers: Option<Instant>,
     shared: Option<Instant>,
     search: Option<Instant>,
@@ -362,7 +361,6 @@ impl Loop {
                 if let Some(r) = self.with_client(f) {
                     self.notice(r);
                     // Show the effect of the command at once.
-                    self.due.downloads = None;
                     self.due.servers = None;
                     self.due.stats = None;
                     self.due.update = None;
@@ -501,15 +499,22 @@ impl Loop {
                 let _ = self.out.send(Update::Graphs(g.points));
             }
         }
-        let dl_every = if page == Page::Transfers {
-            secs(1)
-        } else {
-            secs(4)
+        // The incremental update, as amulegui polls it: the downloads (each
+        // file sent with only what changed), the friends, the clients and
+        // the servers' ECIDs in one reply. Often on the pages that show
+        // them, now and then elsewhere for the downloads' totals.
+        let update_every = match page {
+            Page::Transfers => secs(1),
+            Page::Messages | Page::Networks => secs(2),
+            _ => secs(4),
         };
-        if stale(self.due.downloads, dl_every) {
-            let d = c.download_queue()?;
-            self.due.downloads = Some(Instant::now());
-            let _ = self.out.send(Update::Downloads(d));
+        if stale(self.due.update, update_every) {
+            let v = c.update(&mut self.updates)?;
+            self.due.update = Some(Instant::now());
+            let _ = self.out.send(Update::Downloads(v.downloads));
+            let _ = self.out.send(Update::Friends(v.friends));
+            let _ = self.out.send(Update::Clients(v.clients));
+            let _ = self.out.send(Update::ServerIds(v.servers));
         }
         let srv_every = if page == Page::Networks {
             secs(5)
@@ -527,7 +532,6 @@ impl Loop {
             self.due.search_tabs = Some(Instant::now());
             let _ = self.out.send(Update::SearchTabs(t));
         }
-        // The categories, for the downloads' tabs.
         // The categories, for the downloads' tabs and for where search
         // results go.
         if matches!(page, Page::Transfers | Page::Searches) && stale(self.due.categories, secs(10))
@@ -542,25 +546,12 @@ impl Loop {
             self.due.tree = Some(Instant::now());
             let _ = self.out.send(Update::StatsTree(Box::new(t)));
         }
-        // The incremental update: the friends and the clients, for the
-        // pages that show them.
         // The servers' messages, while the Networks page shows them (as
         // amulegui asks while its server window is up).
         if page == Page::Networks && stale(self.due.server_info, secs(3)) {
             let text = c.server_info()?;
             self.due.server_info = Some(Instant::now());
             let _ = self.out.send(Update::ServerInfo(text));
-        }
-        // The servers' ECIDs too, for the Networks page's static and
-        // priority.
-        if matches!(page, Page::Messages | Page::Transfers | Page::Networks)
-            && stale(self.due.update, secs(2))
-        {
-            let v = c.update(&mut self.updates)?;
-            self.due.update = Some(Instant::now());
-            let _ = self.out.send(Update::Friends(v.friends));
-            let _ = self.out.send(Update::Clients(v.clients));
-            let _ = self.out.send(Update::ServerIds(v.servers));
         }
         // Chat: often while its page shows, now and then otherwise, so a
         // message is noticed anywhere.

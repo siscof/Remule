@@ -21,7 +21,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use remule_ec::codes::*;
-use remule_ec::model::{priority_text, PartFileCmd, SearchKind, SearchParams};
+use remule_ec::model::{priority_text, PartFile, PartFileCmd, SearchKind, SearchParams};
+use remule_ec::updates::Updates;
 use remule_ec::{srp, Client, ConnectOptions, Packet};
 
 /// What `fake_ed2k_server.py` finds for every search.
@@ -54,6 +55,39 @@ fn check(cond: bool, what: impl Into<String>) -> R<()> {
     } else {
         Err(what.into())
     }
+}
+
+/// The downloads the incremental update tells, read as the GUI reads them,
+/// against `download_queue`: the same files, names, sizes, links,
+/// priorities and categories. Asked again for a while, as a file can
+/// change between the two.
+fn update_like_queue(c: &mut Client, u: &mut Updates) -> R<()> {
+    let key = |f: &PartFile| {
+        let link = f.ed2k_link.clone();
+        (
+            f.hash,
+            f.ecid,
+            f.name.clone(),
+            f.size,
+            link,
+            f.priority,
+            f.category,
+            f.stopped,
+        )
+    };
+    let mut last = String::new();
+    for _ in 0..20 {
+        let mut a: Vec<_> = c.update(u).map_err(e)?.downloads.iter().map(key).collect();
+        let mut b: Vec<_> = c.download_queue().map_err(e)?.iter().map(key).collect();
+        a.sort();
+        b.sort();
+        if a == b {
+            return Ok(());
+        }
+        last = format!("update {a:?}, queue {b:?}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Err(format!("the update's downloads differ: {last}"))
 }
 
 fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -> R<()> {
@@ -297,6 +331,11 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         Ok(file(c)?.is_some_and(|f| priority_text(f.priority) == "High"))
     })?;
     println!("ok: a link added, paused, resumed and set to high");
+    // One reader for the connection: after the first update the daemon
+    // sends only what changed.
+    let mut u = Updates::default();
+    update_like_queue(&mut c, &mut u)?;
+    println!("ok: the downloads read from the incremental update as listed");
 
     // Renamed, then its A4AF sources: the auto swap flipped on and off,
     // and swapped both ways.
@@ -314,6 +353,7 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         "a path taken as a new name",
     )?;
     println!("ok: the download renamed, a path refused");
+    update_like_queue(&mut c, &mut u)?;
     let auto = renamed(&mut c)?.map(|f| f.a4af_auto).unwrap_or_default();
     c.partfile_cmd(PartFileCmd::SwapA4afAuto, &target)
         .map_err(e)?;
@@ -402,9 +442,6 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
 
     // A server made static and given a priority, by its ECID; then as it
     // was.
-    // One reader for the connection: after the first update the daemon
-    // sends only what changed.
-    let mut u = remule_ec::updates::Updates::default();
     let srv = c.servers().map_err(e)?.remove(0);
     let mut id = None;
     for _ in 0..40 {

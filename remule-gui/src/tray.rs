@@ -29,6 +29,18 @@ pub struct TrayStatus {
     pub minimized: Option<bool>,
     /// The icon's state, as `CMuleTrayIcon`'s: disconnected, LowID, HighID.
     pub state: IconState,
+    /// The download rate as a share of the line, 0 to 100: the icon's bar
+    /// (`UpdateTrayIcon(percentDown)`).
+    pub down_percent: u8,
+}
+
+/// The download rate's share of the line's capacity (KiB/s; none set,
+/// no bar), at most 100, as `BandwidthRateConversion::ToPercent`.
+pub fn down_percent(bytes_per_sec: u64, capacity_kib: u32) -> u8 {
+    if capacity_kib == 0 {
+        return 0;
+    }
+    (bytes_per_sec * 100 / (u64::from(capacity_kib) * 1024)).min(100) as u8
 }
 
 /// `TRAY_ICON_DISCONNECTED`, `_LOWID`, `_HIGHID`.
@@ -100,6 +112,7 @@ pub fn status(
             limits: None,
             minimized: None,
             state: IconState::Disconnected,
+            down_percent: 0,
         };
     };
     let c = &s.conn;
@@ -126,6 +139,7 @@ pub fn status(
         "Kad: off"
     };
     TrayStatus {
+        down_percent: down_percent(s.dl_speed, me.download_capacity),
         state: IconState::of(c),
         minimized: None,
         limits: Some(((s.ul_limit / 1024) as u32, (s.dl_limit / 1024) as u32)),
@@ -197,8 +211,11 @@ pub fn client_info(
 
 /// A 32×32 icon: a ring with a down arrow, in the state's colour, ARGB32
 /// in network byte order as the StatusNotifierItem wants it.
-pub fn icon_argb(state: IconState) -> (i32, i32, Vec<u8>) {
+pub fn icon_argb(state: IconState, percent: u8) -> (i32, i32, Vec<u8>) {
     let colour = state.colour();
+    // `MakeIconBundle`'s bar: at the right edge, as tall as the share.
+    let bar_w = 3;
+    let bar_h = 32 * i32::from(percent.min(100)) / 100;
     const N: i32 = 32;
     let mut data = Vec::with_capacity((N * N * 4) as usize);
     let c = (N as f32 - 1.0) / 2.0;
@@ -210,7 +227,10 @@ pub fn icon_argb(state: IconState) -> (i32, i32, Vec<u8>) {
             // The arrow: a stem and a head, inside the ring.
             let stem = dx.abs() <= 2.0 && (-8.0..=3.0).contains(&dy);
             let head = (3.0..=9.0).contains(&dy) && dx.abs() <= 9.0 - dy;
-            let (a, rgb) = if ring || stem || head {
+            let bar = x >= 32 - bar_w && y >= 32 - bar_h;
+            let (a, rgb) = if bar {
+                (255, [90, 200, 90])
+            } else if ring || stem || head {
                 (255, colour)
             } else if r < 12.0 {
                 (255, [255, 255, 255])
@@ -276,7 +296,7 @@ mod imp {
         }
 
         fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-            let (width, height, data) = icon_argb(self.status.state);
+            let (width, height, data) = icon_argb(self.status.state, self.status.down_percent);
             vec![ksni::Icon {
                 width,
                 height,
@@ -609,15 +629,27 @@ mod tests {
         };
         assert_eq!(IconState::of(&high), IconState::HighId);
         // The ring's pixel takes the state's colour.
-        let (_, _, d) = icon_argb(IconState::LowId);
+        let (_, _, d) = icon_argb(IconState::LowId, 0);
         let ring = ((16 * 32 + 2) * 4) as usize;
         assert_eq!(&d[ring..ring + 4], &[255, 230, 160, 40]);
+    }
+
+    /// The bar rises with the rate's share of the line, at the right edge.
+    #[test]
+    fn the_icon_shows_the_download_rate() {
+        assert_eq!(down_percent(512 * 1024, 1024), 50);
+        assert_eq!(down_percent(9 << 20, 1024), 100);
+        assert_eq!(down_percent(1 << 20, 0), 0, "no capacity, no bar");
+        let (_, _, d) = icon_argb(IconState::HighId, 50);
+        let px = |x: usize, y: usize| d[(y * 32 + x) * 4];
+        assert_eq!(px(31, 31), 255, "bottom of the bar");
+        assert_eq!(px(31, 10), 0, "above half: clear");
     }
 
     /// The icon is 32×32 ARGB, its corner clear, its middle drawn.
     #[test]
     fn the_icon_is_argb() {
-        let (w, h, d) = icon_argb(IconState::HighId);
+        let (w, h, d) = icon_argb(IconState::HighId, 0);
         assert_eq!((w, h, d.len()), (32, 32, 32 * 32 * 4));
         assert_eq!(d[0], 0);
         let mid = ((16 * 32 + 16) * 4) as usize;

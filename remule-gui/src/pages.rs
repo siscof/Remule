@@ -1877,6 +1877,13 @@ impl App {
                 cmp: |(a, _), (b, _)| a.uploaded_total.cmp(&b.uploaded_total),
                 show: |ui, (c, _)| right(ui, fmt::bytes(c.uploaded_total)),
             },
+            // `COLUMN_CLIENTS_TOTAL_DOWN`: what it sent us, all sessions.
+            Col {
+                title: "Total downloaded",
+                width: Column::initial(105.0),
+                cmp: |(a, _), (b, _)| a.downloaded_total.cmp(&b.downloaded_total),
+                show: |ui, (c, _)| right(ui, fmt::bytes(c.downloaded_total)),
+            },
         ];
         let mut browse = None;
         let mut befriend = None;

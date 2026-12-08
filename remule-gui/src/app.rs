@@ -1845,6 +1845,23 @@ mod settings_tests {
     use super::{add_profile, can_save_profile, Settings};
     use crate::table::TableState;
 
+    /// The columns hidden by default are still the media and flag ones:
+    /// new columns go after them.
+    #[test]
+    fn the_default_hidden_columns_keep_their_titles() {
+        let titles = |cols: Vec<&'static str>,
+                      hidden: std::ops::Range<usize>|
+         -> Vec<&'static str> { cols[hidden].to_vec() };
+        assert_eq!(
+            titles(crate::pages::shared_titles(), 14..20),
+            ["Length", "Bitrate", "Codec", "Artist", "Album", "Title"]
+        );
+        assert_eq!(
+            titles(crate::pages::server_titles(), 12..14),
+            ["TCP flags", "UDP flags"]
+        );
+    }
+
     /// A list showing every column stays so; one never saved keeps its
     /// defaults.
     #[test]

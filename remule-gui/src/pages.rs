@@ -331,7 +331,371 @@ fn download_cols() -> Vec<Col<PartFile>> {
                 ui.label(crate::details::ago(f.last_received, crate::details::now()));
             },
         },
+        // New columns go last: the columns hidden and sorted by are kept
+        // by their place.
+        Col {
+            title: "Part",
+            width: Column::initial(50.0),
+            cmp: |a, b| a.part_met_id.cmp(&b.part_met_id),
+            show: |ui, f| right(ui, part_text(f)),
+        },
     ]
+}
+
+/// `COLUMN_DL_PART`: the `.part.met` number, while it downloads.
+pub fn part_text(f: &PartFile) -> String {
+    if f.is_complete() {
+        String::new()
+    } else {
+        format!("{:03}", f.part_met_id)
+    }
+}
+
+fn shared_cols() -> Vec<Col<SharedFile>> {
+    vec![
+        Col {
+            title: "File name",
+            width: Column::remainder().at_least(200.0).clip(true),
+            cmp: |a, b| by_name(&a.name, &b.name),
+            show: |ui, f| {
+                ui.label(&f.name).on_hover_text(&f.path);
+            },
+        },
+        Col {
+            title: "Size",
+            width: Column::initial(80.0),
+            cmp: |a, b| a.size.cmp(&b.size),
+            show: |ui, f| right(ui, fmt::bytes(f.size)),
+        },
+        Col {
+            title: "Transferred",
+            width: Column::initial(130.0),
+            cmp: |a, b| a.transferred_all.cmp(&b.transferred_all),
+            show: |ui, f| {
+                right(
+                    ui,
+                    format!(
+                        "{} ({})",
+                        fmt::bytes(f.transferred),
+                        fmt::bytes(f.transferred_all)
+                    ),
+                )
+            },
+        },
+        Col {
+            title: "Ratio",
+            width: Column::initial(60.0),
+            cmp: |a, b| crate::details::share_ratio(a).total_cmp(&crate::details::share_ratio(b)),
+            show: |ui, f| right(ui, format!("{:.2}", crate::details::share_ratio(f))),
+        },
+        Col {
+            title: "Requests",
+            width: Column::initial(80.0),
+            cmp: |a, b| a.requests_all.cmp(&b.requests_all),
+            show: |ui, f| right(ui, format!("{} ({})", f.requests, f.requests_all)),
+        },
+        Col {
+            title: "Accepted",
+            width: Column::initial(80.0),
+            cmp: |a, b| a.accepts_all.cmp(&b.accepts_all),
+            show: |ui, f| right(ui, format!("{} ({})", f.accepts, f.accepts_all)),
+        },
+        Col {
+            title: "Priority",
+            width: Column::initial(90.0),
+            cmp: |a, b| a.priority.cmp(&b.priority),
+            show: |ui, f| {
+                ui.label(model::priority_text(f.priority));
+            },
+        },
+        Col {
+            title: "Complete sources",
+            width: Column::initial(70.0),
+            cmp: |a, b| {
+                (a.complete_sources_low, a.complete_sources_high)
+                    .cmp(&(b.complete_sources_low, b.complete_sources_high))
+            },
+            show: |ui, f| right(ui, f.complete_sources_text()),
+        },
+        Col {
+            title: "Folder",
+            width: Column::initial(220.0).clip(true),
+            cmp: |a, b| a.path.cmp(&b.path),
+            show: |ui, f| {
+                ui.label(RichText::new(&f.path).weak());
+            },
+        },
+        Col {
+            title: "Rating",
+            width: Column::initial(70.0),
+            cmp: |a, b| a.rating.cmp(&b.rating),
+            show: |ui, f| {
+                let stars = "★".repeat(usize::from(f.rating));
+                let r = ui.label(stars);
+                if !f.comment.is_empty() {
+                    r.on_hover_text(&f.comment);
+                }
+            },
+        },
+        Col {
+            title: "Speed",
+            width: Column::initial(80.0),
+            cmp: |a, b| a.upload_speed.cmp(&b.upload_speed),
+            show: |ui, f| {
+                // Blank under 1 kB/s, as aMule shows it.
+                let text = if f.upload_speed >= 1024 {
+                    fmt::speed(f.upload_speed)
+                } else {
+                    String::new()
+                };
+                let hint = format!("Uploading to {}, {} queued", f.uploading, f.on_queue);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(text).on_hover_text(hint);
+                });
+            },
+        },
+        Col {
+            title: "Shared since",
+            width: Column::initial(120.0),
+            cmp: |a, b| a.shared_since.cmp(&b.shared_since),
+            show: |ui, f| {
+                ui.label(fmt::date(f.shared_since)).on_hover_text("UTC");
+            },
+        },
+        Col {
+            title: "Last upload",
+            width: Column::initial(120.0),
+            cmp: |a, b| a.last_upload.cmp(&b.last_upload),
+            show: |ui, f| {
+                ui.label(fmt::date(f.last_upload)).on_hover_text("UTC");
+            },
+        },
+        Col {
+            title: "Verified",
+            width: Column::initial(150.0),
+            cmp: |a, b| {
+                (a.verify_date, a.verify_corrupt()).cmp(&(b.verify_date, b.verify_corrupt()))
+            },
+            show: |ui, f| {
+                let text = crate::details::verify_cell(f);
+                if f.verify_corrupt() {
+                    ui.colored_label(Color32::from_rgb(220, 60, 60), text)
+                        .on_hover_text(f.verify_corrupt_text());
+                } else {
+                    ui.label(text);
+                }
+            },
+        },
+        Col {
+            title: "Length",
+            width: Column::initial(80.0),
+            cmp: |a, b| a.media_length.cmp(&b.media_length),
+            show: |ui, f| {
+                ui.label(fmt::media_length(f.media_length));
+            },
+        },
+        Col {
+            title: "Bitrate",
+            width: Column::initial(80.0),
+            cmp: |a, b| a.media_bitrate.cmp(&b.media_bitrate),
+            show: |ui, f| {
+                if f.media_bitrate > 0 {
+                    ui.label(format!("{} kbps", f.media_bitrate));
+                }
+            },
+        },
+        Col {
+            title: "Codec",
+            width: Column::initial(80.0),
+            cmp: |a, b| a.media_codec.cmp(&b.media_codec),
+            show: |ui, f| {
+                ui.label(model::media_codec_label(&f.media_codec));
+            },
+        },
+        Col {
+            title: "Artist",
+            width: Column::initial(120.0).clip(true),
+            cmp: |a, b| by_name(&a.media_artist, &b.media_artist),
+            show: |ui, f| {
+                ui.label(&f.media_artist);
+            },
+        },
+        Col {
+            title: "Album",
+            width: Column::initial(120.0).clip(true),
+            cmp: |a, b| by_name(&a.media_album, &b.media_album),
+            show: |ui, f| {
+                ui.label(&f.media_album);
+            },
+        },
+        Col {
+            title: "Title",
+            width: Column::initial(140.0).clip(true),
+            cmp: |a, b| by_name(&a.media_title, &b.media_title),
+            show: |ui, f| {
+                ui.label(&f.media_title);
+            },
+        },
+        Col {
+            title: "Parts",
+            width: Column::initial(140.0),
+            cmp: |a, b| a.hashed_parts.cmp(&b.hashed_parts),
+            show: |ui, f| {
+                if let Some((mode, spans)) = crate::bars::shared_spans(f) {
+                    let hint = match mode {
+                        crate::bars::SharedBar::Hashing(done, all) => {
+                            format!("Hashing again: {done} of {all} parts")
+                        }
+                        crate::bars::SharedBar::Availability => {
+                            "Each part's sources: red none, darker blue more".to_owned()
+                        }
+                    };
+                    ui.scope(|ui| crate::bars::cell(ui, f.size, &spans))
+                        .response
+                        .on_hover_text(hint);
+                }
+            },
+        },
+    ]
+}
+
+fn server_cols() -> Vec<Col<Server>> {
+    vec![
+        Col {
+            title: "Server name",
+            width: Column::remainder().at_least(160.0).clip(true),
+            cmp: |a, b| by_name(&a.name, &b.name),
+            show: |ui, s| {
+                ui.label(&s.name).on_hover_text(&s.description);
+            },
+        },
+        Col {
+            title: "Address",
+            width: Column::initial(150.0),
+            cmp: |a, b| server_id(a).cmp(&server_id(b)),
+            show: |ui, s| {
+                ui.label(s.address());
+            },
+        },
+        Col {
+            title: "Country",
+            width: Column::initial(60.0),
+            cmp: |a, b| a.country.cmp(&b.country),
+            show: |ui, s| {
+                ui.label(&s.country);
+            },
+        },
+        Col {
+            title: "Users",
+            width: Column::initial(80.0),
+            cmp: |a, b| a.users.cmp(&b.users),
+            show: |ui, s| right(ui, s.users.to_string()),
+        },
+        Col {
+            title: "Max users",
+            width: Column::initial(80.0),
+            cmp: |a, b| a.max_users.cmp(&b.max_users),
+            show: |ui, s| right(ui, s.max_users.to_string()),
+        },
+        Col {
+            title: "Files",
+            width: Column::initial(90.0),
+            cmp: |a, b| a.files.cmp(&b.files),
+            show: |ui, s| right(ui, s.files.to_string()),
+        },
+        Col {
+            title: "Ping",
+            width: Column::initial(60.0),
+            cmp: |a, b| a.ping.cmp(&b.ping),
+            show: |ui, s| {
+                right(
+                    ui,
+                    if s.ping > 0 {
+                        s.ping.to_string()
+                    } else {
+                        String::new()
+                    },
+                )
+            },
+        },
+        Col {
+            title: "Priority",
+            width: Column::initial(70.0),
+            cmp: |a, b| a.priority.cmp(&b.priority),
+            show: |ui, s| {
+                ui.label(s.priority_text());
+            },
+        },
+        Col {
+            title: "Failed",
+            width: Column::initial(50.0),
+            cmp: |a, b| a.failed.cmp(&b.failed),
+            show: |ui, s| right(ui, s.failed.to_string()),
+        },
+        Col {
+            title: "Version",
+            width: Column::initial(80.0),
+            cmp: |a, b| a.version.cmp(&b.version),
+            show: |ui, s| {
+                ui.label(&s.version);
+            },
+        },
+        Col {
+            title: "Soft files",
+            width: Column::initial(70.0),
+            cmp: |a, b| a.soft_files.cmp(&b.soft_files),
+            show: |ui, s| {
+                if s.soft_files > 0 {
+                    right(ui, s.soft_files.to_string());
+                }
+            },
+        },
+        Col {
+            title: "Hard files",
+            width: Column::initial(70.0),
+            cmp: |a, b| a.hard_files.cmp(&b.hard_files),
+            show: |ui, s| {
+                if s.hard_files > 0 {
+                    right(ui, s.hard_files.to_string());
+                }
+            },
+        },
+        Col {
+            title: "TCP flags",
+            width: Column::initial(70.0),
+            cmp: |a, b| a.tcp_flags.cmp(&b.tcp_flags),
+            show: |ui, s| {
+                ui.monospace(s.tcp_flags_text()).on_hover_text(
+                    "c compression, n new tags, u Unicode, r related search, \
+                     t type tags as integers, l large files, o obfuscation",
+                );
+            },
+        },
+        Col {
+            title: "UDP flags",
+            width: Column::initial(70.0),
+            cmp: |a, b| a.udp_flags.cmp(&b.udp_flags),
+            show: |ui, s| {
+                ui.monospace(s.udp_flags_text()).on_hover_text(
+                    "g extended get sources, f extended get files, n new tags, \
+                     u Unicode, G get sources 2, l large files, o UDP obfuscation, \
+                     O TCP obfuscation",
+                );
+            },
+        },
+    ]
+}
+
+/// The shared files' column titles, in their order.
+#[cfg(test)]
+pub fn shared_titles() -> Vec<&'static str> {
+    shared_cols().iter().map(|c| c.title).collect()
+}
+
+/// The servers' column titles, in their order.
+#[cfg(test)]
+pub fn server_titles() -> Vec<&'static str> {
+    server_cols().iter().map(|c| c.title).collect()
 }
 
 impl App {
@@ -2086,213 +2450,7 @@ impl App {
             });
         });
         ui.separator();
-        let cols: Vec<Col<SharedFile>> = vec![
-            Col {
-                title: "File name",
-                width: Column::remainder().at_least(200.0).clip(true),
-                cmp: |a, b| by_name(&a.name, &b.name),
-                show: |ui, f| {
-                    ui.label(&f.name).on_hover_text(&f.path);
-                },
-            },
-            Col {
-                title: "Size",
-                width: Column::initial(80.0),
-                cmp: |a, b| a.size.cmp(&b.size),
-                show: |ui, f| right(ui, fmt::bytes(f.size)),
-            },
-            Col {
-                title: "Transferred",
-                width: Column::initial(130.0),
-                cmp: |a, b| a.transferred_all.cmp(&b.transferred_all),
-                show: |ui, f| {
-                    right(
-                        ui,
-                        format!(
-                            "{} ({})",
-                            fmt::bytes(f.transferred),
-                            fmt::bytes(f.transferred_all)
-                        ),
-                    )
-                },
-            },
-            Col {
-                title: "Ratio",
-                width: Column::initial(60.0),
-                cmp: |a, b| {
-                    crate::details::share_ratio(a).total_cmp(&crate::details::share_ratio(b))
-                },
-                show: |ui, f| right(ui, format!("{:.2}", crate::details::share_ratio(f))),
-            },
-            Col {
-                title: "Requests",
-                width: Column::initial(80.0),
-                cmp: |a, b| a.requests_all.cmp(&b.requests_all),
-                show: |ui, f| right(ui, format!("{} ({})", f.requests, f.requests_all)),
-            },
-            Col {
-                title: "Accepted",
-                width: Column::initial(80.0),
-                cmp: |a, b| a.accepts_all.cmp(&b.accepts_all),
-                show: |ui, f| right(ui, format!("{} ({})", f.accepts, f.accepts_all)),
-            },
-            Col {
-                title: "Priority",
-                width: Column::initial(90.0),
-                cmp: |a, b| a.priority.cmp(&b.priority),
-                show: |ui, f| {
-                    ui.label(model::priority_text(f.priority));
-                },
-            },
-            Col {
-                title: "Complete sources",
-                width: Column::initial(70.0),
-                cmp: |a, b| {
-                    (a.complete_sources_low, a.complete_sources_high)
-                        .cmp(&(b.complete_sources_low, b.complete_sources_high))
-                },
-                show: |ui, f| right(ui, f.complete_sources_text()),
-            },
-            Col {
-                title: "Folder",
-                width: Column::initial(220.0).clip(true),
-                cmp: |a, b| a.path.cmp(&b.path),
-                show: |ui, f| {
-                    ui.label(RichText::new(&f.path).weak());
-                },
-            },
-            Col {
-                title: "Rating",
-                width: Column::initial(70.0),
-                cmp: |a, b| a.rating.cmp(&b.rating),
-                show: |ui, f| {
-                    let stars = "★".repeat(usize::from(f.rating));
-                    let r = ui.label(stars);
-                    if !f.comment.is_empty() {
-                        r.on_hover_text(&f.comment);
-                    }
-                },
-            },
-            Col {
-                title: "Speed",
-                width: Column::initial(80.0),
-                cmp: |a, b| a.upload_speed.cmp(&b.upload_speed),
-                show: |ui, f| {
-                    // Blank under 1 kB/s, as aMule shows it.
-                    let text = if f.upload_speed >= 1024 {
-                        fmt::speed(f.upload_speed)
-                    } else {
-                        String::new()
-                    };
-                    let hint = format!("Uploading to {}, {} queued", f.uploading, f.on_queue);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(text).on_hover_text(hint);
-                    });
-                },
-            },
-            Col {
-                title: "Shared since",
-                width: Column::initial(120.0),
-                cmp: |a, b| a.shared_since.cmp(&b.shared_since),
-                show: |ui, f| {
-                    ui.label(fmt::date(f.shared_since)).on_hover_text("UTC");
-                },
-            },
-            Col {
-                title: "Last upload",
-                width: Column::initial(120.0),
-                cmp: |a, b| a.last_upload.cmp(&b.last_upload),
-                show: |ui, f| {
-                    ui.label(fmt::date(f.last_upload)).on_hover_text("UTC");
-                },
-            },
-            Col {
-                title: "Verified",
-                width: Column::initial(150.0),
-                cmp: |a, b| {
-                    (a.verify_date, a.verify_corrupt()).cmp(&(b.verify_date, b.verify_corrupt()))
-                },
-                show: |ui, f| {
-                    let text = crate::details::verify_cell(f);
-                    if f.verify_corrupt() {
-                        ui.colored_label(Color32::from_rgb(220, 60, 60), text)
-                            .on_hover_text(f.verify_corrupt_text());
-                    } else {
-                        ui.label(text);
-                    }
-                },
-            },
-            Col {
-                title: "Length",
-                width: Column::initial(80.0),
-                cmp: |a, b| a.media_length.cmp(&b.media_length),
-                show: |ui, f| {
-                    ui.label(fmt::media_length(f.media_length));
-                },
-            },
-            Col {
-                title: "Bitrate",
-                width: Column::initial(80.0),
-                cmp: |a, b| a.media_bitrate.cmp(&b.media_bitrate),
-                show: |ui, f| {
-                    if f.media_bitrate > 0 {
-                        ui.label(format!("{} kbps", f.media_bitrate));
-                    }
-                },
-            },
-            Col {
-                title: "Codec",
-                width: Column::initial(80.0),
-                cmp: |a, b| a.media_codec.cmp(&b.media_codec),
-                show: |ui, f| {
-                    ui.label(model::media_codec_label(&f.media_codec));
-                },
-            },
-            Col {
-                title: "Artist",
-                width: Column::initial(120.0).clip(true),
-                cmp: |a, b| by_name(&a.media_artist, &b.media_artist),
-                show: |ui, f| {
-                    ui.label(&f.media_artist);
-                },
-            },
-            Col {
-                title: "Album",
-                width: Column::initial(120.0).clip(true),
-                cmp: |a, b| by_name(&a.media_album, &b.media_album),
-                show: |ui, f| {
-                    ui.label(&f.media_album);
-                },
-            },
-            Col {
-                title: "Title",
-                width: Column::initial(140.0).clip(true),
-                cmp: |a, b| by_name(&a.media_title, &b.media_title),
-                show: |ui, f| {
-                    ui.label(&f.media_title);
-                },
-            },
-            Col {
-                title: "Parts",
-                width: Column::initial(140.0),
-                cmp: |a, b| a.hashed_parts.cmp(&b.hashed_parts),
-                show: |ui, f| {
-                    if let Some((mode, spans)) = crate::bars::shared_spans(f) {
-                        let hint = match mode {
-                            crate::bars::SharedBar::Hashing(done, all) => {
-                                format!("Hashing again: {done} of {all} parts")
-                            }
-                            crate::bars::SharedBar::Availability => {
-                                "Each part's sources: red none, darker blue more".to_owned()
-                            }
-                        };
-                        ui.scope(|ui| crate::bars::cell(ui, f.size, &spans))
-                            .response
-                            .on_hover_text(hint);
-                    }
-                },
-            },
-        ];
+        let cols = shared_cols();
         let mut copy_links = None;
         let mut prio = None;
         let mut comment = None;
@@ -2881,130 +3039,7 @@ impl App {
             .as_ref()
             .filter(|_| conn.ed2k_connected())
             .map(server_id);
-        let cols: Vec<Col<Server>> = vec![
-            Col {
-                title: "Server name",
-                width: Column::remainder().at_least(160.0).clip(true),
-                cmp: |a, b| by_name(&a.name, &b.name),
-                show: |ui, s| {
-                    ui.label(&s.name).on_hover_text(&s.description);
-                },
-            },
-            Col {
-                title: "Address",
-                width: Column::initial(150.0),
-                cmp: |a, b| server_id(a).cmp(&server_id(b)),
-                show: |ui, s| {
-                    ui.label(s.address());
-                },
-            },
-            Col {
-                title: "Country",
-                width: Column::initial(60.0),
-                cmp: |a, b| a.country.cmp(&b.country),
-                show: |ui, s| {
-                    ui.label(&s.country);
-                },
-            },
-            Col {
-                title: "Users",
-                width: Column::initial(80.0),
-                cmp: |a, b| a.users.cmp(&b.users),
-                show: |ui, s| right(ui, s.users.to_string()),
-            },
-            Col {
-                title: "Max users",
-                width: Column::initial(80.0),
-                cmp: |a, b| a.max_users.cmp(&b.max_users),
-                show: |ui, s| right(ui, s.max_users.to_string()),
-            },
-            Col {
-                title: "Files",
-                width: Column::initial(90.0),
-                cmp: |a, b| a.files.cmp(&b.files),
-                show: |ui, s| right(ui, s.files.to_string()),
-            },
-            Col {
-                title: "Ping",
-                width: Column::initial(60.0),
-                cmp: |a, b| a.ping.cmp(&b.ping),
-                show: |ui, s| {
-                    right(
-                        ui,
-                        if s.ping > 0 {
-                            s.ping.to_string()
-                        } else {
-                            String::new()
-                        },
-                    )
-                },
-            },
-            Col {
-                title: "Priority",
-                width: Column::initial(70.0),
-                cmp: |a, b| a.priority.cmp(&b.priority),
-                show: |ui, s| {
-                    ui.label(s.priority_text());
-                },
-            },
-            Col {
-                title: "Failed",
-                width: Column::initial(50.0),
-                cmp: |a, b| a.failed.cmp(&b.failed),
-                show: |ui, s| right(ui, s.failed.to_string()),
-            },
-            Col {
-                title: "Version",
-                width: Column::initial(80.0),
-                cmp: |a, b| a.version.cmp(&b.version),
-                show: |ui, s| {
-                    ui.label(&s.version);
-                },
-            },
-            Col {
-                title: "Soft files",
-                width: Column::initial(70.0),
-                cmp: |a, b| a.soft_files.cmp(&b.soft_files),
-                show: |ui, s| {
-                    if s.soft_files > 0 {
-                        right(ui, s.soft_files.to_string());
-                    }
-                },
-            },
-            Col {
-                title: "Hard files",
-                width: Column::initial(70.0),
-                cmp: |a, b| a.hard_files.cmp(&b.hard_files),
-                show: |ui, s| {
-                    if s.hard_files > 0 {
-                        right(ui, s.hard_files.to_string());
-                    }
-                },
-            },
-            Col {
-                title: "TCP flags",
-                width: Column::initial(70.0),
-                cmp: |a, b| a.tcp_flags.cmp(&b.tcp_flags),
-                show: |ui, s| {
-                    ui.monospace(s.tcp_flags_text()).on_hover_text(
-                        "c compression, n new tags, u Unicode, r related search, \
-                         t type tags as integers, l large files, o obfuscation",
-                    );
-                },
-            },
-            Col {
-                title: "UDP flags",
-                width: Column::initial(70.0),
-                cmp: |a, b| a.udp_flags.cmp(&b.udp_flags),
-                show: |ui, s| {
-                    ui.monospace(s.udp_flags_text()).on_hover_text(
-                        "g extended get sources, f extended get files, n new tags, \
-                         u Unicode, G get sources 2, l large files, o UDP obfuscation, \
-                         O TCP obfuscation",
-                    );
-                },
-            },
-        ];
+        let cols = server_cols();
 
         let log_height = (ui.available_height() * 0.35).max(120.0);
         let table_height = ui.available_height() - log_height - 40.0;
@@ -5242,6 +5277,18 @@ mod state_tests {
             .collect();
         let out = super::completed_shared(&[&done, &going, &gone], &shared);
         assert_eq!(out.iter().map(|s| s.ecid).collect::<Vec<_>>(), [1]);
+    }
+
+    /// The part number as aMule shows it, none once complete.
+    #[test]
+    fn the_part_number_is_shown_while_downloading() {
+        let mut f = PartFile {
+            part_met_id: 7,
+            ..Default::default()
+        };
+        assert_eq!(super::part_text(&f), "007");
+        f.status = PS_COMPLETE;
+        assert_eq!(super::part_text(&f), "");
     }
 
     /// Auto checked for a priority the daemon sets itself.

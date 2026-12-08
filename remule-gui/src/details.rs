@@ -137,14 +137,11 @@ fn or_never(d: String) -> String {
     }
 }
 
-/// A shared file's details.
-pub fn shared(f: &SharedFile) -> Details {
+/// What a shared file has been asked for and sent (`FileDetailDialog`'s
+/// sharing panel): for the shared files, and for a download being shared.
+pub fn sharing_rows(f: &SharedFile) -> Vec<(&'static str, String)> {
     let ratio = share_ratio(f);
-    let rows = vec![
-        ("Name", f.name.clone()),
-        ("Size", fmt::bytes(f.size)),
-        ("Folder", f.path.clone()),
-        ("Priority", model::priority_text(f.priority).to_owned()),
+    vec![
         (
             "Requests",
             format!("{} ({} in all)", f.requests, f.requests_all),
@@ -173,13 +170,26 @@ pub fn shared(f: &SharedFile) -> Details {
         ),
         ("Shared since", or_never(fmt::date(f.shared_since))),
         ("Last upload", or_never(fmt::date(f.last_upload))),
+    ]
+}
+
+/// A shared file's details.
+pub fn shared(f: &SharedFile) -> Details {
+    let rows = vec![
+        ("Name", f.name.clone()),
+        ("Size", fmt::bytes(f.size)),
+        ("Folder", f.path.clone()),
+        ("Priority", model::priority_text(f.priority).to_owned()),
+    ];
+    let mut rows = rows;
+    rows.extend(sharing_rows(f));
+    rows.extend([
         ("Comment", f.comment.clone()),
         ("Rating", "★".repeat(usize::from(f.rating))),
         ("Hash", model::hash_hex(&f.hash)),
         ("AICH hash", or_unknown(&f.aich)),
         ("Verified", verify_text(f)),
-    ];
-    let mut rows = rows;
+    ]);
     // Its media metadata, once probed.
     let media: Vec<String> = [
         fmt::media_length(f.media_length),
@@ -409,7 +419,16 @@ pub fn friend(f: &updates::Friend, client: Option<&Peer>) -> Details {
 
 impl App {
     pub fn show_download(&mut self, f: &PartFile) {
-        self.details = Some(download(f, now()));
+        let mut d = download(f, now());
+        // `FileDetailDialog`'s sharing panel, for a download being shared.
+        if let Some(sh) = self.shared.iter().find(|s| s.hash == f.hash) {
+            d.1.push((
+                "Upload priority",
+                model::priority_text(sh.priority).to_owned(),
+            ));
+            d.1.extend(sharing_rows(sh));
+        }
+        self.details = Some(d);
     }
 
     /// The details window, while one is open: its rows, each value

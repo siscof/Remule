@@ -26,7 +26,7 @@ pub enum Page {
     Transfers = 2,
     Shared = 3,
     Statistics = 4,
-    /// aMule's Messages window: the friend list (chat is not here yet).
+    /// aMule's Messages window: the chats and the friend list.
     Messages = 5,
 }
 
@@ -76,6 +76,8 @@ pub enum Update {
     },
     /// The Kad lookup diagnostics, as text.
     KadLookups(String),
+    /// The chat sessions, with the messages new since the last ones.
+    Chat(remule_ec::chat::ChatSessions),
     /// The peers the daemon's credit store knows.
     KnownClients(Vec<remule_ec::model::KnownClient>),
     /// The outcome of a user command, for the notice area.
@@ -104,6 +106,8 @@ enum Cmd {
     KadLookups,
     /// Show this search's results (0: the current search's).
     SearchTab(u32),
+    ChatSend(remule_ec::chat::ChatTarget, String),
+    ChatClose(remule_ec::chat::ChatTarget),
 }
 
 pub struct Worker {
@@ -181,6 +185,16 @@ impl Worker {
     pub fn client_history(&self) {
         let _ = self.tx.send(Cmd::ClientHistory);
     }
+
+    /// Say `text` to a peer; the sessions asked again after.
+    pub fn chat_send(&self, to: remule_ec::chat::ChatTarget, text: String) {
+        let _ = self.tx.send(Cmd::ChatSend(to, text));
+    }
+
+    /// Forget a conversation.
+    pub fn chat_close(&self, to: remule_ec::chat::ChatTarget) {
+        let _ = self.tx.send(Cmd::ChatClose(to));
+    }
 }
 
 /// When each kind of data was last fetched.
@@ -197,6 +211,7 @@ struct Due {
     search_tabs: Option<Instant>,
     server_info: Option<Instant>,
     graphs: Option<Instant>,
+    chat: Option<Instant>,
 }
 
 fn stale(last: Option<Instant>, every: Duration) -> bool {
@@ -221,6 +236,10 @@ struct Loop {
     /// How many points to ask for: what the daemon says it can answer,
     /// at most [`GRAPH_WIDTH`].
     graph_width: u16,
+    /// The daemon keeps chat sessions for us (`EC_TAG_CAN_CHAT_SESSIONS`).
+    chat: bool,
+    /// The newest chat message had.
+    chat_cursor: u32,
 }
 
 /// amulegui's `kMaxHistoryPoints`: the daemon's 1-second range.
@@ -245,6 +264,8 @@ impl Loop {
             search_tab: 0,
             graphs_last: 0.0,
             graph_width: GRAPH_WIDTH,
+            chat: false,
+            chat_cursor: 0,
         }
     }
 
@@ -313,6 +334,8 @@ impl Loop {
                         // A new connection: the daemon sends everything anew.
                         self.updates = Default::default();
                         self.graphs_last = 0.0;
+                        self.chat = info.echoed(remule_ec::codes::EC_TAG_CAN_CHAT_SESSIONS);
+                        self.chat_cursor = 0;
                         self.send(Update::Connected(info));
                     }
                     Err(e) => {
@@ -385,6 +408,18 @@ impl Loop {
                         Ok(k) => self.send(Update::KnownClients(k)),
                         Err(e) => self.notice(Err(e)),
                     }
+                }
+            }
+            Cmd::ChatSend(to, text) => {
+                if let Some(r) = self.with_client(|c| c.chat_send(to, &text)) {
+                    self.notice(r.map(|_| String::new()));
+                    self.due.chat = None;
+                }
+            }
+            Cmd::ChatClose(to) => {
+                if let Some(r) = self.with_client(|c| c.chat_close(to)) {
+                    self.notice(r.map(|()| String::new()));
+                    self.due.chat = None;
                 }
             }
             Cmd::LoadPrefs => {
@@ -510,6 +545,19 @@ impl Loop {
             let _ = self.out.send(Update::Friends(v.friends));
             let _ = self.out.send(Update::Clients(v.clients));
             let _ = self.out.send(Update::ServerIds(v.servers));
+        }
+        // Chat: often while its page shows, now and then otherwise, so a
+        // message is noticed anywhere.
+        let chat_every = if page == Page::Messages {
+            secs(1)
+        } else {
+            secs(3)
+        };
+        if self.chat && stale(self.due.chat, chat_every) {
+            let s = c.chat_sessions(self.chat_cursor)?;
+            self.due.chat = Some(Instant::now());
+            self.chat_cursor = self.chat_cursor.max(s.last_msg_id);
+            let _ = self.out.send(Update::Chat(s));
         }
         // The shared list can be large; fetch it only for its own page.
         if page == Page::Shared && stale(self.due.shared, secs(10)) {

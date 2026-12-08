@@ -446,6 +446,9 @@ pub struct App {
 
     pub friends: Vec<remule_ec::updates::Friend>,
     pub friends_table: TableState,
+    /// The conversations, and whether the daemon keeps them for us.
+    pub chat: crate::chat::ChatState,
+    pub chat_enabled: bool,
     pub new_friend_addr: String,
     pub new_friend_name: String,
 
@@ -550,6 +553,8 @@ impl App {
             clients_tab: ClientsTab::Uploads,
             friends: Vec::new(),
             friends_table: TableState::default(),
+            chat: Default::default(),
+            chat_enabled: false,
             new_friend_addr: String::new(),
             new_friend_name: String::new(),
             search_results: Vec::new(),
@@ -659,6 +664,8 @@ impl App {
             match u {
                 Update::Connected(info) => {
                     self.downloads_seen = false;
+                    self.chat.reset();
+                    self.chat_enabled = info.echoed(remule_ec::codes::EC_TAG_CAN_CHAT_SESSIONS);
                     // Another daemon, or the same one restarted: its own clock.
                     self.history.clear();
                     self.reconnect = None;
@@ -702,6 +709,14 @@ impl App {
                     }
                 }
                 Update::KnownClients(k) => self.known_clients = k,
+                Update::Chat(s) => {
+                    let here = self.settings.page == Page::Messages;
+                    for m in self.chat.merge(s, here) {
+                        if !here {
+                            self.notify(true, format!("New message from {}: {}", m.from, m.text));
+                        }
+                    }
+                }
                 Update::KadLookups(text) => self.kad_lookups = Some(text),
                 Update::Graphs(points) => add_points(&mut self.history, points),
                 Update::Stats(s) => {
@@ -842,6 +857,12 @@ impl App {
                 (Page::Statistics, "📊 Statistics"),
                 (Page::Messages, "💬 Messages"),
             ] {
+                let unread = self.chat.unread();
+                let label = if page == Page::Messages && unread > 0 {
+                    format!("{label} ({unread})")
+                } else {
+                    label.to_owned()
+                };
                 if ui
                     .selectable_label(self.settings.page == page, RichText::new(label).size(15.0))
                     .on_hover_text(format!("Ctrl+{}", page as u8 + 1))

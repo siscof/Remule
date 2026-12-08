@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Chat (aMule's Messages window, `CChatWnd`): a tab a peer, its
+//! transcript and a line to write in. The daemon keeps the sessions
+//! (`EC_OP_GET_CHAT_SESSIONS`); this keeps what it was told of each, and
+//! what came while it was not on screen.
+
+use eframe::egui::{self, RichText, Ui};
+use remule_ec::chat::{ChatMessage, ChatSession, ChatSessions, ChatTarget};
+
+/// A conversation as shown.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Chat {
+    pub target: ChatTarget,
+    pub name: String,
+    pub connected: bool,
+    pub friend: bool,
+    pub messages: Vec<ChatMessage>,
+    /// The peer's messages not seen yet.
+    pub unread: usize,
+    /// Opened here, not yet known to the daemon (nothing said yet).
+    pub local: bool,
+}
+
+impl Chat {
+    pub fn title(&self) -> String {
+        if !self.name.is_empty() {
+            return self.name.clone();
+        }
+        let (ip, port) = remule_ec::chat::route(self.target.gui_id);
+        if self.target.gui_id == 0 {
+            "(unknown peer)".into()
+        } else {
+            format!("{}.{}.{}.{}:{port}", ip[0], ip[1], ip[2], ip[3])
+        }
+    }
+}
+
+/// Every conversation, the one shown, what is being written.
+#[derive(Default)]
+pub struct ChatState {
+    pub chats: Vec<Chat>,
+    /// The tab shown, by its index in `chats`.
+    pub open: Option<usize>,
+    pub input: String,
+    /// The cursor to ask the daemon with: its newest message id seen.
+    pub cursor: u32,
+}
+
+/// A message come in: from whom, and what.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Arrived {
+    pub from: String,
+    pub text: String,
+}
+
+impl ChatState {
+    /// The daemon's sessions, with what is new since the cursor: merged
+    /// into those shown; those it no longer has dropped (closed
+    /// elsewhere), unless opened here and not yet written to. The peer's
+    /// new messages are returned, counted unread unless `seen` (their tab
+    /// on screen).
+    pub fn merge(&mut self, s: ChatSessions, on_screen: bool) -> Vec<Arrived> {
+        let open = self.open.and_then(|i| self.chats.get(i)).map(|c| c.target);
+        let mut arrived = Vec::new();
+        let mut kept: Vec<Chat> = Vec::new();
+        for x in &s.sessions {
+            let mut c = match self.chats.iter().position(|c| c.target.is(x)) {
+                Some(i) => self.chats.remove(i),
+                None => Chat::default(),
+            };
+            update(&mut c, x);
+            let seen = on_screen && open.is_some_and(|t| t.is(x));
+            for m in &x.messages {
+                if c.messages.iter().any(|o| o.id == m.id) {
+                    continue;
+                }
+                if !m.outgoing {
+                    arrived.push(Arrived {
+                        from: c.title(),
+                        text: m.text.clone(),
+                    });
+                    if !seen {
+                        c.unread += 1;
+                    }
+                }
+                c.messages.push(m.clone());
+            }
+            kept.push(c);
+        }
+        // Opened here, nothing said yet: kept until the daemon has it.
+        kept.extend(self.chats.drain(..).filter(|c| c.local));
+        self.chats = kept;
+        self.open = open.and_then(|t| {
+            self.chats
+                .iter()
+                .position(|c| c.target == t || t.is_same(c))
+        });
+        self.cursor = self.cursor.max(s.last_msg_id);
+        arrived
+    }
+
+    /// A tab for this peer, opened (a new one when there is none).
+    pub fn open_with(&mut self, target: ChatTarget, name: &str) {
+        let i = match self.chats.iter().position(|c| target.is_same(c)) {
+            Some(i) => i,
+            None => {
+                self.chats.push(Chat {
+                    target,
+                    name: name.to_owned(),
+                    local: true,
+                    ..Default::default()
+                });
+                self.chats.len() - 1
+            }
+        };
+        self.show(i);
+    }
+
+    /// The tab at `i` shown: its messages read.
+    pub fn show(&mut self, i: usize) {
+        if let Some(c) = self.chats.get_mut(i) {
+            c.unread = 0;
+            self.open = Some(i);
+        }
+    }
+
+    /// The peer's messages not seen, in every tab.
+    pub fn unread(&self) -> usize {
+        self.chats.iter().map(|c| c.unread).sum()
+    }
+
+    /// A new connection: everything asked again.
+    pub fn reset(&mut self) {
+        *self = ChatState::default();
+    }
+}
+
+fn update(c: &mut Chat, x: &ChatSession) {
+    c.target = ChatTarget {
+        hash: x.peer_hash.or(c.target.hash),
+        gui_id: if x.gui_id != 0 {
+            x.gui_id
+        } else {
+            c.target.gui_id
+        },
+    };
+    if !x.name.is_empty() {
+        c.name = x.name.clone();
+    }
+    c.connected = x.client.is_some() && x.connected;
+    c.friend = x.friend.is_some();
+    c.local = false;
+}
+
+trait Same {
+    fn is_same(&self, c: &Chat) -> bool;
+}
+
+impl Same for ChatTarget {
+    /// The same peer: by hash when both have one, else by route.
+    fn is_same(&self, c: &Chat) -> bool {
+        match (self.hash, c.target.hash) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.gui_id != 0 && self.gui_id == c.target.gui_id,
+        }
+    }
+}
+
+/// What the user did in the panel.
+pub enum ChatAction {
+    Send(ChatTarget, String),
+    Close(ChatTarget),
+}
+
+/// The chat panel: the tabs, the transcript shown, the line to write.
+pub fn panel(ui: &mut Ui, st: &mut ChatState, enabled: bool) -> Option<ChatAction> {
+    let mut action = None;
+    if !enabled {
+        ui.label("This daemon keeps no chat sessions for remote GUIs.");
+        return None;
+    }
+    if st.chats.is_empty() {
+        ui.label(
+            "No conversations. Messages from peers show here; write to one with \
+             \"Send message\" in the friend or client lists.",
+        );
+        return None;
+    }
+    ui.horizontal_wrapped(|ui| {
+        let mut clicked = None;
+        for (i, c) in st.chats.iter().enumerate() {
+            let mut label = c.title();
+            if c.unread > 0 {
+                label = format!("{label} ({})", c.unread);
+            }
+            let text = if c.unread > 0 {
+                RichText::new(label).strong()
+            } else {
+                RichText::new(label)
+            };
+            if ui.selectable_label(st.open == Some(i), text).clicked() {
+                clicked = Some(i);
+            }
+        }
+        if let Some(i) = clicked {
+            st.show(i);
+        }
+    });
+    ui.separator();
+    let Some(i) = st.open.filter(|&i| i < st.chats.len()) else {
+        ui.label("Pick a conversation above.");
+        return None;
+    };
+    let c = &st.chats[i];
+    ui.horizontal(|ui| {
+        ui.strong(c.title());
+        ui.label(if c.connected {
+            "connected"
+        } else {
+            "not connected"
+        });
+        if c.friend {
+            ui.label("· friend");
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .button("Close")
+                .on_hover_text("Forget this conversation")
+                .clicked()
+            {
+                action = Some(ChatAction::Close(c.target));
+            }
+        });
+    });
+    let input_height = 34.0;
+    egui::ScrollArea::vertical()
+        .id_salt("chat-transcript")
+        .stick_to_bottom(true)
+        .auto_shrink([false, false])
+        .max_height((ui.available_height() - input_height).max(60.0))
+        .show(ui, |ui| {
+            let now = crate::details::now();
+            for m in &c.messages {
+                let who = if m.outgoing {
+                    "me".to_owned()
+                } else {
+                    c.title()
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak(crate::details::ago(m.timestamp.into(), now));
+                    let who = RichText::new(format!("{who}:")).strong();
+                    ui.label(if m.outgoing {
+                        who.color(ui.visuals().hyperlink_color)
+                    } else {
+                        who
+                    });
+                    ui.label(&m.text);
+                });
+            }
+        });
+    let target = c.target;
+    ui.horizontal(|ui| {
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut st.input)
+                .hint_text("Write a message")
+                .desired_width(ui.available_width() - 70.0),
+        );
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let text = st.input.trim().to_owned();
+        if (ui
+            .add_enabled(!text.is_empty(), egui::Button::new("Send"))
+            .clicked()
+            || enter)
+            && !text.is_empty()
+        {
+            action = Some(ChatAction::Send(target, text));
+            st.input.clear();
+            r.request_focus();
+        }
+    });
+    action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(id: u32, outgoing: bool, text: &str) -> ChatMessage {
+        ChatMessage {
+            id,
+            outgoing,
+            timestamp: 0,
+            text: text.into(),
+        }
+    }
+
+    fn session(hash: u8, messages: Vec<ChatMessage>) -> ChatSession {
+        ChatSession {
+            gui_id: remule_ec::chat::gui_id([10, 0, 0, hash], 4662),
+            name: format!("peer{hash}"),
+            peer_hash: Some([hash; 16]),
+            last_msg_id: messages.last().map_or(0, |m| m.id),
+            messages,
+            ..Default::default()
+        }
+    }
+
+    /// New messages appended once; unread unless their tab is on screen;
+    /// a session gone from the daemon dropped, one opened here kept.
+    #[test]
+    fn sessions_merge_as_the_daemon_tells_them() {
+        let mut st = ChatState::default();
+        let a = st.merge(
+            ChatSessions {
+                last_msg_id: 2,
+                sessions: vec![session(1, vec![msg(1, false, "hi"), msg(2, true, "yo")])],
+            },
+            true,
+        );
+        assert_eq!(
+            a,
+            [Arrived {
+                from: "peer1".into(),
+                text: "hi".into()
+            }]
+        );
+        assert_eq!((st.cursor, st.unread()), (2, 1));
+        st.show(0);
+        assert_eq!(st.unread(), 0);
+        // Again, with nothing new, and a new one while it is on screen.
+        st.merge(
+            ChatSessions {
+                last_msg_id: 3,
+                sessions: vec![session(1, vec![msg(2, true, "yo"), msg(3, false, "ok")])],
+            },
+            true,
+        );
+        assert_eq!(st.chats[0].messages.len(), 3);
+        assert_eq!(st.unread(), 0, "read as it came");
+        // Opened here: kept while the daemon does not have it.
+        let t = ChatTarget::new(Some([2; 16]), [10, 0, 0, 2], 4662);
+        st.open_with(t, "bob");
+        assert_eq!(st.open, Some(1));
+        st.merge(
+            ChatSessions {
+                last_msg_id: 3,
+                sessions: vec![],
+            },
+            true,
+        );
+        assert_eq!(st.chats.len(), 1, "the first closed elsewhere");
+        assert_eq!((st.chats[0].name.as_str(), st.open), ("bob", Some(0)));
+        // The daemon has it now: the same tab, no longer local.
+        st.merge(
+            ChatSessions {
+                last_msg_id: 4,
+                sessions: vec![session(2, vec![msg(4, true, "hey")])],
+            },
+            false,
+        );
+        assert_eq!(st.chats.len(), 1);
+        assert!(!st.chats[0].local);
+        assert_eq!(st.chats[0].name, "peer2");
+    }
+}

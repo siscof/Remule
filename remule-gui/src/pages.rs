@@ -961,6 +961,8 @@ impl App {
         let mut browse = None;
         let mut befriend = None;
         let mut details = None;
+        let mut write = None;
+        let chat = self.chat_enabled;
         table::show(
             ui,
             "clients",
@@ -975,6 +977,13 @@ impl App {
                 }
                 if ui.button("View files").clicked() {
                     browse = Some(c.ecid);
+                    ui.close_menu();
+                }
+                if chat && ui.button("Send message").clicked() {
+                    write = Some((
+                        remule_ec::chat::ChatTarget::new(Some(c.hash), c.ip, c.port),
+                        c.name.clone(),
+                    ));
                     ui.close_menu();
                 }
                 if !c.is_friend && ui.button("Add to friends").clicked() {
@@ -1001,6 +1010,9 @@ impl App {
         }
         if details.is_some() {
             self.details = details;
+        }
+        if let Some((to, name)) = write {
+            self.write_to(to, &name);
         }
     }
 
@@ -1099,6 +1111,7 @@ impl App {
             },
         ];
         let mut copy_hash = None;
+        let mut write = None;
         table::show(
             ui,
             "known",
@@ -1107,6 +1120,13 @@ impl App {
             |(k, _)| u64::from_le_bytes(k.hash[..8].try_into().expect("8 bytes")),
             &cols,
             |ui, (k, _), _sel| {
+                if self.chat_enabled && ui.button("Send message").clicked() {
+                    write = Some((
+                        remule_ec::chat::ChatTarget::new(Some(k.hash), k.ip, k.port),
+                        k.name.clone(),
+                    ));
+                    ui.close_menu();
+                }
                 if ui.button("Copy user hash").clicked() {
                     copy_hash = Some(model::hash_hex(&k.hash));
                     ui.close_menu();
@@ -1120,6 +1140,15 @@ impl App {
         if let Some(h) = copy_hash {
             copy(ui, h);
         }
+        if let Some((to, name)) = write {
+            self.write_to(to, &name);
+        }
+    }
+
+    /// "Send message": the peer's conversation opened on the Messages page.
+    pub fn write_to(&mut self, to: remule_ec::chat::ChatTarget, name: &str) {
+        self.chat.open_with(to, name);
+        self.show_page(crate::worker::Page::Messages);
     }
 
     fn partfile_buttons(&mut self, ui: &mut Ui, sel: &[(model::Hash, u32, String)]) {
@@ -2721,11 +2750,25 @@ fn parse_peer(s: &str) -> Option<([u8; 4], u16)> {
 }
 
 impl App {
-    /// aMule's Messages window, its friend list (`FriendListCtrl`): add a
-    /// friend by address, remove one, give it the friend slot, view its
-    /// files.
+    /// aMule's Messages window: the conversations (`CChatWnd`) above, the
+    /// friend list (`FriendListCtrl`) below: add a friend by address,
+    /// remove one, give it the friend slot, view its files, write to it.
     pub fn messages_page(&mut self, ui: &mut Ui) {
         use remule_ec::updates::Friend;
+        let height = (ui.available_height() * 0.55).max(160.0);
+        let width = ui.available_width();
+        let action = ui
+            .allocate_ui(egui::vec2(width, height), |ui| {
+                ui.set_min_height(height);
+                crate::chat::panel(ui, &mut self.chat, self.chat_enabled)
+            })
+            .inner;
+        match action {
+            Some(crate::chat::ChatAction::Send(to, text)) => self.worker.chat_send(to, text),
+            Some(crate::chat::ChatAction::Close(to)) => self.worker.chat_close(to),
+            None => {}
+        }
+        ui.separator();
         ui.horizontal(|ui| {
             ui.strong("Friends");
             ui.separator();
@@ -2807,6 +2850,8 @@ impl App {
         let mut remove = None;
         let mut slot = None;
         let mut browse = None;
+        let mut write = None;
+        let chat = self.chat_enabled;
         let friends = &self.friends;
         if friends.is_empty() {
             ui.label("No friends yet. Add one by address, as ip:port.");
@@ -2819,6 +2864,13 @@ impl App {
             friend_id,
             &cols,
             |ui, f, _sel| {
+                if chat && ui.button("Send message").clicked() {
+                    write = Some((
+                        remule_ec::chat::ChatTarget::new(f.hash, f.ip, f.port),
+                        f.name.clone(),
+                    ));
+                    ui.close_menu();
+                }
                 if ui.button("View files").clicked() {
                     browse = Some(f.ecid);
                     ui.close_menu();
@@ -2856,6 +2908,9 @@ impl App {
         if let Some(ecid) = remove {
             self.worker
                 .job(move |c| c.friend_remove(ecid).map(|()| "Friend removed".to_owned()));
+        }
+        if let Some((to, name)) = write {
+            self.write_to(to, &name);
         }
     }
 }

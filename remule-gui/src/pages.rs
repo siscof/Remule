@@ -4597,8 +4597,16 @@ impl App {
         if let Some(hashes) = related {
             self.related_search(&hashes);
         }
-        if let Some(i) = dbl {
-            dl = Some(vec![results[i].hash]);
+        // `CSearchListCtrl::OnItemActivated`: a result with other names
+        // opened or closed, any other downloaded.
+        if let Some(r) = dbl.and_then(|i| results.get(i)) {
+            if r.child_count > 0 {
+                if !self.results_expanded.remove(&r.ecid) {
+                    self.results_expanded.insert(r.ecid);
+                }
+            } else {
+                dl = Some(vec![r.hash]);
+            }
         }
         // Enter: the selected results downloaded, as a double-click does.
         if dl.is_none() && self.keys_free && ui.input(|i| i.key_pressed(egui::Key::Enter)) {

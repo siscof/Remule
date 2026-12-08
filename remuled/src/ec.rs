@@ -1371,6 +1371,38 @@ async fn add_links(req: &Packet, control: &mpsc::UnboundedSender<Control>) -> Pa
 
 /// `Get_EC_Response_PartFile_Cmd`: the command on each download named, in
 /// order, stopping at the first that is not one.
+/// `EC_OP_CLIENT_SWAP_TO_ANOTHER_FILE`: a peer, by ECID, asked for another
+/// download it is a source of; what happened told, as aMule tells it.
+async fn swap_client(req: &Packet, s: &Status, control: &mpsc::UnboundedSender<Control>) -> Packet {
+    let id = req.tag(EC_TAG_CLIENT).map_or(0, Tag::as_int);
+    let Some(c) = s
+        .uploads
+        .iter()
+        .chain(&s.waiting_clients)
+        .chain(&s.source_clients)
+        .find(|c| u64::from(c.ecid) == id)
+    else {
+        return failed("Client not found.");
+    };
+    let Some(file) = req
+        .tag(EC_TAG_PARTFILE)
+        .and_then(Tag::as_hash)
+        .map(Md4Hash)
+        .filter(|f| s.downloads.iter().any(|d| d.hash == *f))
+    else {
+        return failed("File not found.");
+    };
+    let (reply, rx) = oneshot::channel();
+    let op = FileOp::SwapPeer(SocketAddrV4::new(Ipv4Addr::from(c.ip), c.port));
+    if control.send(Control::File { file, op, reply }).is_err() {
+        return failed("Already shutting down.");
+    }
+    match rx.await {
+        Ok(Ok(())) => Packet::new(EC_OP_NOOP),
+        _ => failed("Client could not be swapped to that file."),
+    }
+}
+
 async fn partfile_cmd(
     req: &Packet,
     s: &Status,
@@ -1647,6 +1679,7 @@ pub async fn answer(
             };
             (p, false)
         }
+        EC_OP_CLIENT_SWAP_TO_ANOTHER_FILE => (swap_client(req, s, control).await, false),
         EC_OP_GET_CLIENT_HISTORY => {
             let (reply, rx) = oneshot::channel();
             let entries = match control.send(Control::ClientHistory(reply)) {
@@ -1979,6 +2012,7 @@ fn changes_downloads(opcode: u8) -> bool {
             | EC_OP_DELETE_CATEGORY
             | EC_OP_DOWNLOAD_SEARCH_RESULT
             | EC_OP_RENAME_FILE
+            | EC_OP_CLIENT_SWAP_TO_ANOTHER_FILE
     )
 }
 

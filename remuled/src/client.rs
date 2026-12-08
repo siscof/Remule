@@ -2140,6 +2140,7 @@ pub async fn run(
                                 FileOp::SwapA4afHere => info!("[{t:>5}s] {name}: A4AF sources swapped to it"),
                                 FileOp::SwapA4afOthers => info!("[{t:>5}s] {name}: sources swapped to other files"),
                                 FileOp::A4afAuto(_) => {}
+                                FileOp::SwapPeer(a) => info!("[{t:>5}s] {name}: {a} swapped to it"),
                                 FileOp::Rename(new) => {
                                     info!("[{t:>5}s] {name}: renamed to '{new}'");
                                     names.insert(file, new);

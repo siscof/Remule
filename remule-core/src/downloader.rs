@@ -207,6 +207,9 @@ pub enum FileOp {
     /// `RenameFile`: the download's name, saved in its met. Refused while
     /// it completes.
     Rename(String),
+    /// `SwapToAnotherFile`: the peer at this address asked for the file
+    /// from now on, if it has it and is not sending us data.
+    SwapPeer(std::net::SocketAddrV4),
 }
 
 /// The queues' settings a client can change while they run, as aMule
@@ -1051,6 +1054,11 @@ pub async fn run_with(
                             FileOp::Category(c) => found(queue.set_file(&file, |f| f.set_category(c))),
                             FileOp::SwapA4afHere => found(queue.swap_a4af_to(&file, now)),
                             FileOp::SwapA4afOthers => found(queue.swap_a4af_others(&file, now)),
+                            FileOp::SwapPeer(addr) => match queue.swap_peer_to(addr, &file, now) {
+                                None => missing(),
+                                Some(true) => Ok(()),
+                                Some(false) => Err("Client could not be swapped to that file.".into()),
+                            },
                             FileOp::A4afAuto(on) => {
                                 let on = on.unwrap_or_else(|| !queue.a4af_auto(&file).unwrap_or(false));
                                 found(queue.set_a4af_auto(&file, on))

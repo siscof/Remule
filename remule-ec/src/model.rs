@@ -369,6 +369,9 @@ pub struct PartFile {
     /// Sources asked for another file swapped to this one when they can
     /// be (`EC_TAG_PARTFILE_A4AFAUTO`).
     pub a4af_auto: bool,
+    /// The ECIDs of its sources asked for another file
+    /// (`EC_TAG_PARTFILE_A4AF_SOURCES`, sent at full detail).
+    pub a4af_ids: Vec<u32>,
     pub available_parts: u64,
     pub last_seen_complete: u64,
     pub last_received: u64,
@@ -1336,6 +1339,15 @@ impl PartFile {
             sources_xfer: t.child_int(EC_TAG_PARTFILE_SOURCE_COUNT_XFER),
             sources_a4af: t.child_int(EC_TAG_PARTFILE_SOURCE_COUNT_A4AF),
             a4af_auto: t.child_int(EC_TAG_PARTFILE_A4AFAUTO) != 0,
+            a4af_ids: t
+                .child(EC_TAG_PARTFILE_A4AF_SOURCES)
+                .map_or_else(Vec::new, |a| {
+                    a.children
+                        .iter()
+                        .filter(|c| c.name == EC_TAG_ECID)
+                        .map(|c| c.as_int() as u32)
+                        .collect()
+                }),
             available_parts: t.child_int(EC_TAG_PARTFILE_AVAILABLE_PARTS),
             last_seen_complete: t.child_int(EC_TAG_PARTFILE_LAST_SEEN_COMP),
             last_received: t.child_int(EC_TAG_PARTFILE_LAST_RECV),
@@ -1651,6 +1663,16 @@ impl Client {
     pub fn stats(&mut self) -> Result<Stats, Error> {
         let reply = check(self.request(&Packet::new(EC_OP_STAT_REQ).with_detail(EC_DETAIL_FULL))?)?;
         Ok(Stats::from_packet(&reply))
+    }
+
+    /// One source, by ECID, asked for this download from now on
+    /// (`EC_OP_CLIENT_SWAP_TO_ANOTHER_FILE`, "Swap to this file"); the
+    /// daemon says why when it cannot.
+    pub fn swap_client_to(&mut self, ecid: u32, file: Hash) -> Result<(), Error> {
+        let p = Packet::new(EC_OP_CLIENT_SWAP_TO_ANOTHER_FILE)
+            .with(Tag::int(EC_TAG_CLIENT, ecid.into()))
+            .with(Tag::hash(EC_TAG_PARTFILE, file));
+        check(self.request(&p)?).map(drop)
     }
 
     /// Every peer the credit store knows (`EC_OP_GET_CLIENT_HISTORY`), for
@@ -2477,6 +2499,19 @@ mod graph_tests {
 #[cfg(test)]
 mod history_tests {
     use super::*;
+
+    /// The A4AF sources' ECIDs, at full detail.
+    #[test]
+    fn a_download_lists_its_a4af_sources() {
+        let t = Tag::hash(EC_TAG_PARTFILE, [1; 16]).with(
+            Tag::empty(EC_TAG_PARTFILE_A4AF_SOURCES)
+                .with(Tag::int(EC_TAG_ECID, 5))
+                .with(Tag::int(EC_TAG_ECID, 6)),
+        );
+        assert_eq!(PartFile::from_tag(&t).a4af_ids, [5, 6]);
+        let bare = Tag::hash(EC_TAG_PARTFILE, [1; 16]);
+        assert!(PartFile::from_tag(&bare).a4af_ids.is_empty());
+    }
 
     /// A full record and one from before the store kept metadata.
     #[test]

@@ -1237,6 +1237,45 @@ async fn the_log_is_read_as_amules_is() {
 /// `EC_OP_GET_ULOAD_QUEUE` (amulecmd's `show ul`): each peer with an
 /// upload slot as `CEC_UpDownClient_Tag`, its ECID the tag's value, with
 /// what amulecmd prints (name, file name, transferred, speed); the file
+/// A source swapped to another download, by ECID and hash; what went
+/// wrong told as aMule tells it.
+#[tokio::test]
+async fn a_client_is_swapped_to_another_file() {
+    let s = Status {
+        downloads: vec![
+            download(1, 1, ec::ps::READY),
+            download(3, 0xEE, ec::ps::READY),
+        ],
+        source_clients: vec![ec::Client {
+            ecid: 9,
+            ip: [10, 0, 0, 9],
+            port: 4662,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let swap = |ecid: u64, file: u8| {
+        Packet::new(EC_OP_CLIENT_SWAP_TO_ANOTHER_FILE)
+            .with(Tag::int(EC_TAG_CLIENT, ecid))
+            .with(Tag::hash(EC_TAG_PARTFILE, [file; 16]))
+    };
+    let (r, _, seen) = ask(swap(9, 1), &s, false).await;
+    assert_eq!(r.opcode, EC_OP_NOOP);
+    assert_eq!(
+        seen,
+        [format!("SwapPeer(10.0.0.9:4662) {}", "01".repeat(16))]
+    );
+    for (req, why) in [
+        (swap(8, 1), "Client not found."),
+        (swap(9, 2), "File not found."),
+        (swap(9, 0xEE), "Client could not be swapped to that file."),
+    ] {
+        let (r, ..) = ask(req, &s, false).await;
+        assert_eq!(r.opcode, EC_OP_FAILED);
+        assert_eq!(r.message().as_deref(), Some(why));
+    }
+}
+
 /// left out at the update detail level; only the ECIDs asked for, when
 /// some are.
 #[tokio::test]

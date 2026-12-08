@@ -1174,6 +1174,19 @@ impl DownloadQueue {
         true
     }
 
+    /// `SwapToAnotherFile` asked for one peer (the GUI's "Swap to this
+    /// file"): `None` if the file is not here, else whether it was swapped.
+    pub fn swap_peer_to(
+        &mut self,
+        addr: SocketAddrV4,
+        file: &Md4Hash,
+        now: Instant,
+    ) -> Option<bool> {
+        self.files
+            .contains_key(file)
+            .then(|| self.swap(addr, *file, now))
+    }
+
     /// `PartFile_Swap_A4AF`: the file's A4AF sources swapped to it. False
     /// if the file is not here.
     pub fn swap_a4af_to(&mut self, file: &Md4Hash, now: Instant) -> bool {

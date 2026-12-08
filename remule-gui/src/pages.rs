@@ -634,47 +634,68 @@ impl App {
             ui.label("Select a download to see its sources.");
             return;
         };
+        // Its sources, then those asked for another file (A4AF).
         let shown: Vec<Peer> = self
             .clients
             .iter()
             .filter(|c| c.request_file == f.ecid)
+            .chain(
+                self.clients
+                    .iter()
+                    .filter(|c| c.request_file != f.ecid && f.a4af_ids.contains(&c.ecid)),
+            )
             .cloned()
+            .collect();
+        // An A4AF row says which file the peer is asked for instead.
+        let shown: Vec<(Peer, Option<String>)> = shown
+            .into_iter()
+            .map(|c| {
+                let other = (c.request_file != f.ecid).then(|| {
+                    self.downloads
+                        .iter()
+                        .find(|d| d.ecid == c.request_file)
+                        .map_or_else(String::new, |d| d.name.clone())
+                });
+                (c, other)
+            })
             .collect();
         if shown.is_empty() {
             ui.label(format!("No sources of {} known yet.", f.name));
             return;
         }
-        let cols: Vec<Col<Peer>> = vec![
+        let cols: Vec<Col<(Peer, Option<String>)>> = vec![
             Col {
                 title: "User name",
                 width: Column::initial(150.0).clip(true),
-                cmp: |a, b| by_name(&a.name, &b.name),
-                show: |ui, c| {
+                cmp: |(a, _), (b, _)| by_name(&a.name, &b.name),
+                show: |ui, (c, _)| {
                     ui.label(&c.name).on_hover_text(c.address());
                 },
             },
             Col {
                 title: "Client software",
                 width: Column::initial(130.0).clip(true),
-                cmp: |a, b| (a.software, &a.version).cmp(&(b.software, &b.version)),
-                show: |ui, c| {
+                cmp: |(a, _), (b, _)| (a.software, &a.version).cmp(&(b.software, &b.version)),
+                show: |ui, (c, _)| {
                     ui.label(c.software_text());
                 },
             },
             Col {
                 title: "Their file name",
                 width: Column::remainder().at_least(120.0).clip(true),
-                cmp: |a, b| by_name(&a.remote_filename, &b.remote_filename),
-                show: |ui, c| {
+                cmp: |(a, _), (b, _)| by_name(&a.remote_filename, &b.remote_filename),
+                show: |ui, (c, _)| {
                     ui.label(&c.remote_filename);
                 },
             },
             Col {
                 title: "Status",
                 width: Column::initial(150.0),
-                cmp: |a, b| a.download_state.cmp(&b.download_state),
-                show: |ui, c| {
-                    let text = if c.download_state == 1 && c.remote_rank > 0 {
+                cmp: |(a, x), (b, y)| (x, a.download_state).cmp(&(y, b.download_state)),
+                show: |ui, (c, other)| {
+                    let text = if let Some(other) = other {
+                        format!("A4AF: {other}")
+                    } else if c.download_state == 1 && c.remote_rank > 0 {
                         format!("On Queue: {}", c.remote_rank)
                     } else {
                         c.download_state_text().to_owned()
@@ -685,40 +706,54 @@ impl App {
             Col {
                 title: "Speed",
                 width: Column::initial(80.0),
-                cmp: |a, b| a.down_speed.total_cmp(&b.down_speed),
-                show: |ui, c| right(ui, fmt::speed((c.down_speed * 1024.0) as u64)),
+                cmp: |(a, _), (b, _)| a.down_speed.total_cmp(&b.down_speed),
+                show: |ui, (c, _)| right(ui, fmt::speed((c.down_speed * 1024.0) as u64)),
             },
             Col {
                 title: "Address",
                 width: Column::initial(140.0),
-                cmp: |a, b| (a.ip, a.port).cmp(&(b.ip, b.port)),
-                show: |ui, c| {
+                cmp: |(a, _), (b, _)| (a.ip, a.port).cmp(&(b.ip, b.port)),
+                show: |ui, (c, _)| {
                     ui.label(c.address());
                 },
             },
             Col {
                 title: "Country",
                 width: Column::initial(60.0),
-                cmp: |a, b| a.country.cmp(&b.country),
-                show: |ui, c| {
+                cmp: |(a, _), (b, _)| a.country.cmp(&b.country),
+                show: |ui, (c, _)| {
                     ui.label(&c.country);
                 },
             },
         ];
+        let mut swap = None;
         table::show(
             ui,
             "sources",
             &mut self.clients_table,
             &shown,
-            |c| u64::from(c.ecid),
+            |(c, _)| u64::from(c.ecid),
             &cols,
-            |ui, c, _sel| {
+            |ui, (c, other), _sel| {
+                // `GenericClientListCtrl`'s "Swap to this file", for a
+                // source asked for another file.
+                if other.is_some() && ui.button("Swap to this file").clicked() {
+                    swap = Some(c.ecid);
+                    ui.close_menu();
+                }
                 if ui.button("Copy address").clicked() {
                     copy(ui, c.address());
                     ui.close_menu();
                 }
             },
         );
+        if let Some(ecid) = swap {
+            let (hash, name) = (f.hash, f.name.clone());
+            self.worker.job(move |c| {
+                c.swap_client_to(ecid, hash)
+                    .map(|()| format!("Source swapped to {name}"))
+            });
+        }
     }
 
     /// The selected download's comments (`CommentDialogLst`): its sources'

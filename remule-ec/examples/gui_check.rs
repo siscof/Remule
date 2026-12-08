@@ -177,6 +177,12 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
             .any(|r| r.hash == found.hash && r.status_text() == "Downloading"))
     })?;
     println!("ok: the result is downloading");
+    // A source swapped to it: refused for a client the daemon has not.
+    match c.swap_client_to(0xFFFF_FFF0, found.hash) {
+        Err(remule_ec::Error::Failed(m)) if m == "Client not found." => {}
+        r => return Err(format!("swapping an unknown client: {r:?}")),
+    }
+    println!("ok: swapping an unknown client is refused");
 
     // Transfers: a link added, paused, resumed, set to high and cancelled.
     let link = format!(

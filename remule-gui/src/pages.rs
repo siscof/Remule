@@ -3342,6 +3342,26 @@ impl App {
                     ui.label(c.download_state_text());
                 },
             },
+            // `ColumnUserAvailable` ("Parts on Peer"): what it has of the
+            // file.
+            Col {
+                title: "Parts on peer",
+                width: Column::initial(150.0),
+                cmp: |(a, _), (b, _)| {
+                    let n = |p: &Peer| {
+                        p.upload_part_status
+                            .as_ref()
+                            .map_or(0, |b| b.iter().map(|x| x.count_ones()).sum::<u32>())
+                    };
+                    n(a).cmp(&n(b))
+                },
+                show: |ui, (_, bar)| {
+                    if let Some((size, spans)) = bar.as_ref().filter(|_| crate::bars::bars_shown())
+                    {
+                        crate::bars::cell(ui, *size, spans);
+                    }
+                },
+            },
         ];
         table::show(
             ui,

@@ -22,8 +22,10 @@
 //! [`IpFilterFile`] keeps every line as read and [`IpFilterFile::write`] gives
 //! the original bytes back.
 //!
-//! Not here: zip/gzip-packed lists (`UnpackArchive`, phase 10), and the
-//! tunnelled-IPv4 check (6to4/Teredo) of `CIPFilter::IsFiltered`. The binary
+//! A list packed in a zip, gzip or tar is unpacked before it gets here
+//! ([`crate::archive`], `UnpackArchive`, by remuled). Not here: the
+//! tunnelled-IPv4 check (6to4/Teredo) of `CIPFilter::IsFiltered`, which only
+//! IPv6 peers need. The binary
 //! `.p2b` format is not read by aMule either.
 
 use std::collections::BTreeSet;

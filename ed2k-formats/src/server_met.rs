@@ -13,8 +13,8 @@
 //! included, so a file written by aMule is written back byte for byte.
 //! [`ServerInfo`] is the typed view aMule builds from the tags.
 //!
-//! Not here: unpacking a server list that comes as a zip/gzip archive
-//! (`UnpackArchive`), which belongs with the HTTP download (phase 10).
+//! A list downloaded packed (zip, gzip or tar) is read through
+//! [`ServerMet::read_packed`], as `UnpackArchive` unpacks it.
 
 use std::fmt;
 use std::net::Ipv4Addr;

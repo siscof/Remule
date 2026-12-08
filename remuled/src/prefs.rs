@@ -16,10 +16,14 @@
 //! and the EC listener's are read-only.
 //!
 //! What a change does to the running daemon: the nick, the speed limits,
-//! the ports, the folders and the rest are saved for the next start;
-//! remuled does not yet apply them while it runs, and many (the message
-//! filter, the server list options, the core tweaks) are kept for aMule's
-//! sake, remuled not having those features yet.
+//! the incoming and category folders, the switches (new downloads paused,
+//! servers added from servers and clients, reconnecting, static servers
+//! only, the score system), the queues' tuning, the reverification days,
+//! UPnP, the proxy and the IP filter's settings take effect at once (each
+//! sent to the client as a `Control`); everything is saved, and what is
+//! read only at start (the ports among them) takes effect at the next one.
+//! A few are kept for aMule's sake only, as aMule itself keeps them
+//! (`ManualHighPrio`, which aMule stores and never applies).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

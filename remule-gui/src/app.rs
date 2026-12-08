@@ -1536,6 +1536,43 @@ impl App {
     /// An upload or download limit set (KiB/s, 0 for none): the core
     /// settings read afresh, only that limit changed, and the limits the
     /// daemon then has told (a low upload limit caps the download one).
+    /// The dialog in front closed, nothing done: the questions first, then
+    /// the editors, then the windows that only show. Whether one was.
+    fn close_front_dialog(&mut self) -> bool {
+        let flags: [&mut bool; 3] = [
+            &mut self.confirm_quit,
+            &mut self.confirm_clear_history,
+            &mut self.confirm_shutdown,
+        ];
+        if self.confirm.take().is_some()
+            || self.confirm_cancel.take().is_some()
+            || self.confirm_delete.take().is_some()
+        {
+            return true;
+        }
+        if let Some(f) = flags.into_iter().find(|f| **f) {
+            *f = false;
+            return true;
+        }
+        if self.rename_edit.take().is_some()
+            || self.comment_edit.take().is_some()
+            || self.category_edit.take().is_some()
+            || self.log_save.take().is_some()
+            || self.export.take().is_some()
+            || self.details.take().is_some()
+            || self.kad_lookups.take().is_some()
+            || self.kad_distribution.take().is_some()
+            || self.kad_buddy.take().is_some()
+        {
+            return true;
+        }
+        if self.about {
+            self.about = false;
+            return true;
+        }
+        false
+    }
+
     /// What the tray's menu asked.
     fn tray_action(&mut self, a: crate::tray::TrayAction) {
         use crate::tray::TrayAction;
@@ -2136,6 +2173,10 @@ impl eframe::App for App {
             Page::Statistics => self.statistics_page(ui),
             Page::Messages => self.messages_page(ui),
         });
+        // Esc cancels the dialog in front, as a wx dialog's Cancel does.
+        if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.close_front_dialog();
+        }
         self.cancel_dialog(ctx);
         self.shutdown_dialog(ctx);
         self.quit_dialog(ctx);

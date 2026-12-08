@@ -456,6 +456,8 @@ pub struct Send {
     pub hash: Option<Md4Hash>,
     pub addr: Option<SocketAddrV4>,
     pub text: String,
+    /// The answer to the captcha pending in the peer's session.
+    pub answer: bool,
 }
 
 /// `EC_OP_CHAT_SEND`'s request read (`ResolveChatSendTarget`): a hash,
@@ -471,6 +473,18 @@ pub fn send_target(
     let text = req.tag(EC_TAG_CHAT).map(Tag::as_str).unwrap_or_default();
     if text.is_empty() {
         return Err(failed("Empty chat message"));
+    }
+    // The answer to a captcha: to an existing session, the one pending.
+    if let Some(id) = req.tag(EC_TAG_CHAT_CAPTCHA_ID).map(Tag::as_int) {
+        return match session_target(store, req) {
+            Some(s) if id != 0 && u64::from(s.captcha_id) == id => Ok(Send {
+                hash: s.hash,
+                addr: s.addr,
+                text: text.to_owned(),
+                answer: true,
+            }),
+            _ => Err(failed("CAPTCHA challenge is no longer pending")),
+        };
     }
     let gui = target_gui_id(req);
     let hint = from_gui_id(gui);
@@ -488,6 +502,7 @@ pub fn send_target(
         hash,
         addr,
         text: text.to_owned(),
+        answer: false,
     })
 }
 
@@ -498,6 +513,15 @@ pub fn sent(store: &mut Store, s: &Send, went: bool, hash_cap: bool, now: u32) -
         return failed("Chat unavailable: peer identity or route is not available");
     }
     store.add_outgoing(s.hash, s.addr, &s.text, now);
+    // Answered: no longer pending (the result comes as a message).
+    if s.answer {
+        if let Some(x) = store
+            .position(s.hash, s.addr)
+            .and_then(|i| store.sessions.get_mut(i))
+        {
+            x.captcha_id = 0;
+        }
+    }
     let id = store
         .position(s.hash, s.addr)
         .and_then(|i| store.sessions.get(i))
@@ -564,6 +588,7 @@ mod tests {
             hash: None,
             addr: Some(at(9)),
             text: "hello".into(),
+            answer: false,
         };
         let p = sent(&mut s, &to, true, true, 5);
         assert_eq!(
@@ -776,5 +801,37 @@ mod tests {
             .unwrap();
         assert_eq!(m.child_int(EC_TAG_CHAT_CAPTCHA_STATUS), 1);
         assert!(m.as_str().contains("send another message"));
+    }
+
+    /// An answer goes only to the captcha pending, once.
+    #[test]
+    fn a_captcha_is_answered_while_pending() {
+        let mut s = Store::default();
+        s.add_outgoing(Some(A), Some(at(1)), "hi", 1);
+        s.add_captcha_challenge(A, b"BM..", 2);
+        let answer = |id: u64| {
+            Packet::new(EC_OP_CHAT_SEND)
+                .with(Tag::string(EC_TAG_CHAT, "ABCD"))
+                .with(Tag::hash(EC_TAG_CHAT_PEER_HASH, A.0))
+                .with(Tag::int(EC_TAG_CHAT_CAPTCHA_ID, id))
+        };
+        let nobody = |_| None;
+        let refused = |r: Result<Send, Packet>| r.unwrap_err().tag(EC_TAG_STRING).unwrap().as_str();
+        assert_eq!(
+            refused(send_target(&s, &answer(1), &nobody)),
+            "CAPTCHA challenge is no longer pending"
+        );
+        assert_eq!(
+            refused(send_target(&s, &answer(0), &nobody)),
+            "CAPTCHA challenge is no longer pending"
+        );
+        let a = send_target(&s, &answer(2), &nobody).unwrap();
+        assert!(a.answer && a.hash == Some(A));
+        sent(&mut s, &a, true, true, 3);
+        assert_eq!(s.find(A).unwrap().captcha_id, 0);
+        assert_eq!(
+            refused(send_target(&s, &answer(2), &nobody)),
+            "CAPTCHA challenge is no longer pending"
+        );
     }
 }

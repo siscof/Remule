@@ -797,18 +797,29 @@ impl App {
                 .count()
         });
         let comments = file.as_ref().map_or(0, |f| f.comments.len());
+        // Only offered by a daemon that answers it, as in aMule.
+        let history = matches!(&self.conn, crate::app::Conn::Connected(i)
+            if i.echoed(remule_ec::codes::EC_TAG_CAN_CLIENT_HISTORY));
         ui.horizontal(|ui| {
-            for (tab, label) in [
+            let mut tabs = vec![
                 (ClientsTab::Uploads, format!("Uploads ({up})")),
                 (ClientsTab::Queue, format!("Queue ({queue})")),
                 (ClientsTab::Clients, format!("Clients ({all})")),
                 (ClientsTab::Sources, format!("Sources ({sources})")),
                 (ClientsTab::Comments, format!("Comments ({comments})")),
-            ] {
+            ];
+            if history {
+                tabs.push((ClientsTab::Known, "Known".to_owned()));
+            }
+            for (tab, label) in tabs {
                 if ui
                     .selectable_label(self.clients_tab == tab, label)
                     .clicked()
                 {
+                    // Asked anew each time, so the totals are current.
+                    if tab == ClientsTab::Known {
+                        self.worker.client_history();
+                    }
                     self.clients_tab = tab;
                 }
             }
@@ -816,6 +827,8 @@ impl App {
         match self.clients_tab {
             ClientsTab::Comments => return self.comments_tab(ui, file.as_ref()),
             ClientsTab::Sources => return self.sources_tab(ui, file.as_ref()),
+            ClientsTab::Known if history => return self.known_tab(ui),
+            ClientsTab::Known => self.clients_tab = ClientsTab::Clients,
             _ => {}
         }
         let shown: Vec<Peer> = self
@@ -953,6 +966,124 @@ impl App {
         }
         if details.is_some() {
             self.details = details;
+        }
+    }
+
+    /// The credit store's peers: totals, ratio, when seen, whether online.
+    fn known_tab(&mut self, ui: &mut Ui) {
+        use remule_ec::model::KnownClient;
+        ui.horizontal(|ui| {
+            ui.label(format!("{} known clients", self.known_clients.len()));
+            if ui.button("⟳ Refresh").clicked() {
+                self.worker.client_history();
+            }
+        });
+        let online: std::collections::HashSet<model::Hash> =
+            self.clients.iter().map(|c| c.hash).collect();
+        let shown: Vec<(KnownClient, bool)> = self
+            .known_clients
+            .iter()
+            .map(|k| (k.clone(), online.contains(&k.hash)))
+            .collect();
+        let cols: Vec<Col<(KnownClient, bool)>> = vec![
+            Col {
+                title: "User name",
+                width: Column::initial(150.0).clip(true),
+                cmp: |a, b| by_name(&a.0.name, &b.0.name),
+                show: |ui, (k, on)| {
+                    let name = if k.name.is_empty() {
+                        model::hash_hex(&k.hash)
+                    } else {
+                        k.name.clone()
+                    };
+                    let text = if *on { format!("● {name}") } else { name };
+                    ui.label(text)
+                        .on_hover_text(if *on { "Connected now" } else { "" });
+                },
+            },
+            Col {
+                title: "Client software",
+                width: Column::initial(130.0).clip(true),
+                cmp: |a, b| a.0.software_text().cmp(&b.0.software_text()),
+                show: |ui, (k, _)| {
+                    ui.label(k.software_text());
+                },
+            },
+            Col {
+                title: "Uploaded",
+                width: Column::initial(90.0),
+                cmp: |a, b| a.0.uploaded.cmp(&b.0.uploaded),
+                show: |ui, (k, _)| right(ui, fmt::bytes(k.uploaded)),
+            },
+            Col {
+                title: "Downloaded",
+                width: Column::initial(90.0),
+                cmp: |a, b| a.0.downloaded.cmp(&b.0.downloaded),
+                show: |ui, (k, _)| right(ui, fmt::bytes(k.downloaded)),
+            },
+            Col {
+                title: "Ratio",
+                width: Column::initial(60.0),
+                cmp: |a, b| {
+                    a.0.ratio
+                        .partial_cmp(&b.0.ratio)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                },
+                show: |ui, (k, _)| right(ui, k.ratio.map_or(String::new(), |r| format!("{r:.1}"))),
+            },
+            Col {
+                title: "Sessions",
+                width: Column::initial(60.0),
+                cmp: |a, b| a.0.sessions.cmp(&b.0.sessions),
+                show: |ui, (k, _)| {
+                    right(
+                        ui,
+                        if k.first_seen.is_some() {
+                            k.sessions.to_string()
+                        } else {
+                            String::new()
+                        },
+                    )
+                },
+            },
+            Col {
+                title: "Last seen",
+                width: Column::initial(100.0),
+                cmp: |a, b| a.0.last_seen.cmp(&b.0.last_seen),
+                show: |ui, (k, _)| {
+                    ui.label(crate::details::ago(k.last_seen, crate::details::now()));
+                },
+            },
+            Col {
+                title: "Address",
+                width: Column::remainder().at_least(120.0),
+                cmp: |a, b| (a.0.ip, a.0.port).cmp(&(b.0.ip, b.0.port)),
+                show: |ui, (k, _)| {
+                    ui.label(k.address());
+                },
+            },
+        ];
+        let mut copy_hash = None;
+        table::show(
+            ui,
+            "known",
+            &mut self.known_table,
+            &shown,
+            |(k, _)| u64::from_le_bytes(k.hash[..8].try_into().expect("8 bytes")),
+            &cols,
+            |ui, (k, _), _sel| {
+                if ui.button("Copy user hash").clicked() {
+                    copy_hash = Some(model::hash_hex(&k.hash));
+                    ui.close_menu();
+                }
+                if !k.address().is_empty() && ui.button("Copy address").clicked() {
+                    copy(ui, k.address());
+                    ui.close_menu();
+                }
+            },
+        );
+        if let Some(h) = copy_hash {
+            copy(ui, h);
         }
     }
 

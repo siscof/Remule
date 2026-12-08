@@ -244,6 +244,8 @@ pub enum ClientsTab {
     Sources,
     /// The selected download's comments and Kad notes.
     Comments,
+    /// Every peer the daemon's credit store knows (`ClientsWnd`'s Known).
+    Known,
 }
 
 pub enum Conn {
@@ -434,6 +436,8 @@ pub struct App {
     pub show_server_info: bool,
     pub clients_table: TableState,
     pub clients_tab: ClientsTab,
+    pub known_clients: Vec<remule_ec::model::KnownClient>,
+    pub known_table: TableState,
 
     pub friends: Vec<remule_ec::updates::Friend>,
     pub friends_table: TableState,
@@ -534,6 +538,8 @@ impl App {
             server_info: String::new(),
             show_server_info: false,
             clients_table: TableState::default(),
+            known_clients: Vec::new(),
+            known_table: TableState::default(),
             clients_tab: ClientsTab::Uploads,
             friends: Vec::new(),
             friends_table: TableState::default(),
@@ -571,12 +577,13 @@ impl App {
     }
 
     /// The lists whose sorting is kept, by name.
-    fn tables(&mut self) -> [(&'static str, &mut TableState); 6] {
+    fn tables(&mut self) -> [(&'static str, &mut TableState); 7] {
         [
             ("downloads", &mut self.downloads_table),
             ("shared", &mut self.shared_table),
             ("servers", &mut self.servers_table),
             ("clients", &mut self.clients_table),
+            ("known", &mut self.known_table),
             ("friends", &mut self.friends_table),
             ("results", &mut self.search_table),
         ]
@@ -687,6 +694,7 @@ impl App {
                         self.reconnect = Some((0, Instant::now() + reconnect_wait(0)));
                     }
                 }
+                Update::KnownClients(k) => self.known_clients = k,
                 Update::Graphs(points) => add_points(&mut self.history, points),
                 Update::Stats(s) => {
                     for l in &s.new_log_lines {

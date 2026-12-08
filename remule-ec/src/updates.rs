@@ -96,6 +96,25 @@ pub struct Peer {
     pub connected: bool,
 }
 
+/// `GetClientSoftware`'s name for an `SO_*` value.
+pub fn software_name(software: u8) -> &'static str {
+    match software {
+        0 => "eMule",
+        1 => "cDonkey",
+        2 => "xMule",
+        3 => "aMule",
+        4 | 0x28 | 0x44 => "Shareaza",
+        5 => "eMule Plus",
+        6 => "Hydranode",
+        0x0a | 0x34 | 0x98 => "MLdonkey",
+        0x14 => "lphant",
+        0x32 => "eDonkeyHybrid",
+        0x33 => "eDonkey",
+        0x35 => "Old eMule",
+        _ => "Unknown",
+    }
+}
+
 impl Peer {
     pub fn address(&self) -> String {
         format!(
@@ -106,21 +125,7 @@ impl Peer {
 
     /// `GetClientSoftware` with its version, as the lists show them.
     pub fn software_text(&self) -> String {
-        let name = match self.software {
-            0 => "eMule",
-            1 => "cDonkey",
-            2 => "xMule",
-            3 => "aMule",
-            4 | 0x28 | 0x44 => "Shareaza",
-            5 => "eMule Plus",
-            6 => "Hydranode",
-            0x0a | 0x34 | 0x98 => "MLdonkey",
-            0x14 => "lphant",
-            0x32 => "eDonkeyHybrid",
-            0x33 => "eDonkey",
-            0x35 => "Old eMule",
-            _ => "Unknown",
-        };
+        let name = software_name(self.software);
         if self.version.is_empty() {
             name.to_owned()
         } else {

@@ -157,6 +157,72 @@ impl Graphs {
     }
 }
 
+/// A peer the credit store knows (`EC_OP_CLIENT_HISTORY`), as
+/// `CClientsWnd::CHistoryHandler` reads it. What the store remembers
+/// beyond the totals (`first_seen` on) is absent for older records.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KnownClient {
+    pub hash: Hash,
+    pub uploaded: u64,
+    pub downloaded: u64,
+    pub ratio: Option<f64>,
+    /// Unix seconds.
+    pub last_seen: u64,
+    pub first_seen: Option<u64>,
+    pub sessions: u64,
+    pub name: String,
+    pub ip: [u8; 4],
+    pub port: u16,
+    pub software: Option<u8>,
+    pub version: String,
+    pub mod_version: String,
+}
+
+impl KnownClient {
+    pub fn from_tag(t: &Tag) -> KnownClient {
+        let has = |n| t.child(n).is_some();
+        KnownClient {
+            hash: t.as_hash().unwrap_or_default(),
+            uploaded: t.child_int(EC_TAG_CLIENT_UPLOAD_TOTAL),
+            downloaded: t.child_int(EC_TAG_CLIENT_DOWNLOAD_TOTAL),
+            ratio: t.child(EC_TAG_CLIENT_SCORE_RATIO).map(Tag::as_double),
+            last_seen: t.child_int(EC_TAG_CLIENT_LAST_SEEN),
+            first_seen: has(EC_TAG_CLIENT_FIRST_SEEN)
+                .then(|| t.child_int(EC_TAG_CLIENT_FIRST_SEEN)),
+            sessions: t.child_int(EC_TAG_CLIENT_SESSIONS),
+            name: t.child_str(EC_TAG_CLIENT_NAME),
+            ip: (t.child_int(EC_TAG_CLIENT_USER_IP) as u32).to_le_bytes(),
+            port: t.child_int(EC_TAG_CLIENT_USER_PORT) as u16,
+            software: has(EC_TAG_CLIENT_SOFTWARE)
+                .then(|| t.child_int(EC_TAG_CLIENT_SOFTWARE) as u8),
+            version: t.child_str(EC_TAG_CLIENT_SOFT_VER_STR),
+            mod_version: t.child_str(EC_TAG_CLIENT_MOD_VERSION),
+        }
+    }
+
+    /// The software and its version, blank when the store has none.
+    pub fn software_text(&self) -> String {
+        let Some(s) = self.software else {
+            return String::new();
+        };
+        let name = crate::updates::software_name(s);
+        match (self.version.as_str(), self.mod_version.as_str()) {
+            ("", _) => name.to_owned(),
+            (v, "") => format!("{name} {v}"),
+            (v, m) => format!("{name} {v} [{m}]"),
+        }
+    }
+
+    /// The last address, blank when unknown.
+    pub fn address(&self) -> String {
+        if self.ip == [0; 4] {
+            return String::new();
+        }
+        let [a, b, c, d] = self.ip;
+        format!("{a}.{b}.{c}.{d}:{}", self.port)
+    }
+}
+
 /// `EC_OP_STATS`, requested at `EC_DETAIL_FULL`.
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
@@ -1587,6 +1653,18 @@ impl Client {
         Ok(Stats::from_packet(&reply))
     }
 
+    /// Every peer the credit store knows (`EC_OP_GET_CLIENT_HISTORY`), for
+    /// a daemon that echoed `EC_TAG_CAN_CLIENT_HISTORY` at login.
+    pub fn client_history(&mut self) -> Result<Vec<KnownClient>, Error> {
+        let reply = check(self.request(&Packet::new(EC_OP_GET_CLIENT_HISTORY))?)?;
+        Ok(reply
+            .tags
+            .iter()
+            .filter(|t| t.name == EC_TAG_CLIENT)
+            .map(KnownClient::from_tag)
+            .collect())
+    }
+
     /// The graph history newer than `last` (0: all the daemon has), up to
     /// `width` points `scale` seconds apart, as `CStatGraphRem::DoRequery`
     /// asks; `None` when there is nothing new ("No points for graph.").
@@ -2393,5 +2471,45 @@ mod graph_tests {
         let none =
             Packet::new(EC_OP_FAILED).with(Tag::string(EC_TAG_STRING, "No points for graph."));
         assert!(Graphs::from_packet(&none, 2).is_none());
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    /// A full record and one from before the store kept metadata.
+    #[test]
+    fn known_clients_are_read_as_amulegui_reads_them() {
+        let full = Tag::hash(EC_TAG_CLIENT, [7; 16])
+            .with(Tag::int(EC_TAG_CLIENT_UPLOAD_TOTAL, 1000))
+            .with(Tag::int(EC_TAG_CLIENT_DOWNLOAD_TOTAL, 2000))
+            .with(Tag::double(EC_TAG_CLIENT_SCORE_RATIO, 1.5))
+            .with(Tag::int(EC_TAG_CLIENT_LAST_SEEN, 1_700_000_000))
+            .with(Tag::int(EC_TAG_CLIENT_FIRST_SEEN, 1_600_000_000))
+            .with(Tag::int(EC_TAG_CLIENT_SESSIONS, 3))
+            .with(Tag::string(EC_TAG_CLIENT_NAME, "peer"))
+            .with(Tag::int(
+                EC_TAG_CLIENT_USER_IP,
+                u32::from_le_bytes([10, 0, 0, 9]).into(),
+            ))
+            .with(Tag::int(EC_TAG_CLIENT_USER_PORT, 4662))
+            .with(Tag::int(EC_TAG_CLIENT_SOFTWARE, 3))
+            .with(Tag::string(EC_TAG_CLIENT_SOFT_VER_STR, "2.3.3"));
+        let k = KnownClient::from_tag(&full);
+        assert_eq!(k.hash, [7; 16]);
+        assert_eq!((k.uploaded, k.downloaded, k.ratio), (1000, 2000, Some(1.5)));
+        assert_eq!((k.first_seen, k.sessions), (Some(1_600_000_000), 3));
+        assert_eq!(k.address(), "10.0.0.9:4662");
+        assert_eq!(k.software_text(), "aMule 2.3.3");
+        let old = Tag::hash(EC_TAG_CLIENT, [8; 16])
+            .with(Tag::int(EC_TAG_CLIENT_UPLOAD_TOTAL, 5))
+            .with(Tag::int(EC_TAG_CLIENT_LAST_SEEN, 9));
+        let k = KnownClient::from_tag(&old);
+        assert_eq!((k.first_seen, k.software, k.ratio), (None, None, None));
+        assert_eq!(
+            (k.address(), k.software_text()),
+            (String::new(), String::new())
+        );
     }
 }

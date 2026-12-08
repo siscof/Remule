@@ -117,6 +117,14 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         g.last
     );
 
+    // The known clients: offered at login, and answered.
+    check(
+        c.info().echoed(EC_TAG_CAN_CLIENT_HISTORY),
+        "no EC_TAG_CAN_CLIENT_HISTORY at login",
+    )?;
+    let known = c.client_history().map_err(e)?;
+    println!("ok: {} known clients", known.len());
+
     // Searches: a local search, its progress until done, its result.
     let note = c
         .search_start(

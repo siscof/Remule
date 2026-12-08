@@ -74,6 +74,8 @@ pub enum Update {
         id: u32,
         reaskable: Option<bool>,
     },
+    /// The peers the daemon's credit store knows.
+    KnownClients(Vec<remule_ec::model::KnownClient>),
     /// The outcome of a user command, for the notice area.
     Notice {
         ok: bool,
@@ -96,6 +98,7 @@ enum Cmd {
     /// Everything fetched again at the next poll.
     RefreshAll,
     LoadPrefs,
+    ClientHistory,
     /// Show this search's results (0: the current search's).
     SearchTab(u32),
 }
@@ -164,6 +167,11 @@ impl Worker {
     /// Read the settings (answered with [`Update::Prefs`]).
     pub fn load_prefs(&self) {
         let _ = self.tx.send(Cmd::LoadPrefs);
+    }
+
+    /// The credit store's peers, sent as [`Update::KnownClients`].
+    pub fn client_history(&self) {
+        let _ = self.tx.send(Cmd::ClientHistory);
     }
 }
 
@@ -354,6 +362,14 @@ impl Loop {
             Cmd::SearchTab(id) => {
                 self.search_tab = id;
                 self.due.search = None;
+            }
+            Cmd::ClientHistory => {
+                if let Some(r) = self.with_client(Client::client_history) {
+                    match r {
+                        Ok(k) => self.send(Update::KnownClients(k)),
+                        Err(e) => self.notice(Err(e)),
+                    }
+                }
             }
             Cmd::LoadPrefs => {
                 let read = |c: &mut Client| {

@@ -1870,6 +1870,13 @@ impl App {
                 cmp: |(a, _), (b, _)| a.transferred_down.cmp(&b.transferred_down),
                 show: |ui, (c, _)| right(ui, fmt::bytes(c.transferred_down)),
             },
+            // `COLUMN_CLIENTS_TOTAL_UP`: what we sent it, all sessions.
+            Col {
+                title: "Total uploaded",
+                width: Column::initial(95.0),
+                cmp: |(a, _), (b, _)| a.uploaded_total.cmp(&b.uploaded_total),
+                show: |ui, (c, _)| right(ui, fmt::bytes(c.uploaded_total)),
+            },
         ];
         let mut browse = None;
         let mut befriend = None;

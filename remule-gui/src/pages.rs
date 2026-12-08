@@ -227,6 +227,16 @@ fn pf_id(f: &PartFile) -> u64 {
     u64::from(f.ecid)
 }
 
+/// The download whose sources are shown: its name, for theirs to be
+/// told apart.
+static SOURCES_OF: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// Whether a source names the file otherwise than we do (case aside); a
+/// source that names none does not.
+fn names_differ(theirs: &str, ours: &str) -> bool {
+    !theirs.is_empty() && theirs.to_lowercase() != ours.to_lowercase()
+}
+
 /// The categories' colours (index, `0x00RRGGBB`), set each frame for the
 /// download cells, drawn by plain functions.
 static CATEGORY_COLOURS: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
@@ -1534,6 +1544,7 @@ impl App {
             ui.label("Select a download to see its sources.");
             return;
         };
+        *SOURCES_OF.lock().unwrap_or_else(|e| e.into_inner()) = f.name.clone();
         // Its sources, then those asked for another file (A4AF).
         let shown: Vec<Peer> = self
             .clients
@@ -1591,8 +1602,19 @@ impl App {
                 title: "Their file name",
                 width: Column::remainder().at_least(120.0).clip(true),
                 cmp: |(a, ..), (b, ..)| by_name(&a.remote_filename, &b.remote_filename),
-                show: |ui, (c, ..)| {
-                    ui.label(&c.remote_filename);
+                show: |ui, (c, other, _)| {
+                    // `ColumnUserFileNameDownloadRemote`'s warning: the
+                    // peer names the file otherwise, in red.
+                    let ours = SOURCES_OF.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let mut t = RichText::new(&c.remote_filename);
+                    if other.is_none() && names_differ(&c.remote_filename, &ours) {
+                        t = t.color(if ui.visuals().dark_mode {
+                            Color32::from_rgb(255, 100, 100)
+                        } else {
+                            Color32::from_rgb(220, 0, 0)
+                        });
+                    }
+                    ui.label(t);
                 },
             },
             Col {
@@ -6074,6 +6096,14 @@ mod state_tests {
             "Films (1/2)"
         );
         assert_eq!(super::category_tab_text("Films", &[&a, &b], false), "Films");
+    }
+
+    /// Another name stands out; case and no name do not.
+    #[test]
+    fn a_sources_other_name_is_told() {
+        assert!(super::names_differ("b.iso", "a.iso"));
+        assert!(!super::names_differ("A.ISO", "a.iso"));
+        assert!(!super::names_differ("", "a.iso"));
     }
 
     /// A download takes its category's colour, unless none was chosen.

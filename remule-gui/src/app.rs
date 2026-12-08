@@ -60,6 +60,9 @@ pub struct Settings {
     /// How many client versions each list of the statistics tree shows
     /// (aMule's `MaxClientVersions`; 0: all).
     pub client_versions: u8,
+    /// The version after the name in the window title (aMule's
+    /// `ShowVersionOnTitle`).
+    pub version_in_title: bool,
 }
 
 /// How many searches are remembered.
@@ -129,6 +132,7 @@ impl Default for Settings {
             stats_site_name: "Shorty's ED2K stats".into(),
             stats_site_url: "https://ed2k.shortypower.org/?hash=".into(),
             client_versions: 0,
+            version_in_title: false,
             sorting: Default::default(),
             hidden_columns: Default::default(),
             search_history: Vec::new(),
@@ -772,7 +776,7 @@ impl App {
             friends_filter: String::new(),
             chat: Default::default(),
             chat_enabled: false,
-            title: window_title(0, 0, None),
+            title: window_title(0, 0, None, false),
             new_friend_addr: String::new(),
             add_friend_asked: false,
             new_friend_name: String::new(),
@@ -1180,6 +1184,7 @@ impl App {
                 for (m, label) in [(0, "Not shown"), (1, "After the name"), (2, "Before the name")] {
                     ui.radio_value(&mut self.settings.rates_in_title, m, label);
                 }
+                ui.checkbox(&mut self.settings.version_in_title, "Version in the title");
                 ui.separator();
                 ui.checkbox(&mut self.settings.tray, "Tray icon").on_hover_text(
                     if self.tray.running() || !self.settings.tray {
@@ -1729,7 +1734,12 @@ impl eframe::App for App {
             .as_ref()
             .filter(|_| self.connected())
             .map(|s| title_rates(s.ul_speed, s.dl_speed));
-        let title = window_title(self.chat.unread(), self.settings.rates_in_title, rates);
+        let title = window_title(
+            self.chat.unread(),
+            self.settings.rates_in_title,
+            rates,
+            self.settings.version_in_title,
+        );
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
@@ -1818,11 +1828,16 @@ fn apply_hidden_columns<'a>(
 /// The window title: the messages waiting, when there are some; the
 /// rates after the name (`rates_at` 1) or before it (2), as aMule's
 /// `ShowRatesOnTitle` puts them.
-fn window_title(unread: usize, rates_at: u8, rates: Option<String>) -> String {
+fn window_title(unread: usize, rates_at: u8, rates: Option<String>, version: bool) -> String {
+    let app = if version {
+        concat!("remule ", env!("CARGO_PKG_VERSION"))
+    } else {
+        "remule"
+    };
     let name = match unread {
-        0 => "remule".to_owned(),
-        1 => "remule (1 new message)".to_owned(),
-        n => format!("remule ({n} new messages)"),
+        0 => app.to_owned(),
+        1 => format!("{app} (1 new message)"),
+        n => format!("{app} ({n} new messages)"),
     };
     match (rates_at, rates) {
         (1, Some(r)) => format!("{name} -- {r}"),
@@ -2123,20 +2138,30 @@ mod shortcut_tests {
 mod title_tests {
     #[test]
     fn the_title_counts_the_messages_waiting() {
-        assert_eq!(super::window_title(0, 0, None), "remule");
-        assert_eq!(super::window_title(1, 0, None), "remule (1 new message)");
-        assert_eq!(super::window_title(3, 0, None), "remule (3 new messages)");
+        assert_eq!(super::window_title(0, 0, None, false), "remule");
+        assert_eq!(
+            super::window_title(1, 0, None, false),
+            "remule (1 new message)"
+        );
+        assert_eq!(
+            super::window_title(3, 0, None, false),
+            "remule (3 new messages)"
+        );
         let r = super::title_rates(2048, 3 * 1024 * 1024);
         assert_eq!(r, "Up: 2.0 KiB/s | Down: 3.0 MiB/s");
         assert_eq!(super::title_rates(0, 0), "Up: 0.0 | Down: 0.0");
         assert_eq!(
-            super::window_title(0, 1, Some(r.clone())),
+            super::window_title(0, 1, Some(r.clone()), false),
             format!("remule -- {r}")
         );
         assert_eq!(
-            super::window_title(1, 2, Some(r.clone())),
+            super::window_title(1, 2, Some(r.clone()), false),
             format!("{r} -- remule (1 new message)")
         );
-        assert_eq!(super::window_title(0, 0, Some(r)), "remule");
+        assert_eq!(super::window_title(0, 0, Some(r), false), "remule");
+        assert_eq!(
+            super::window_title(1, 0, None, true),
+            format!("remule {} (1 new message)", env!("CARGO_PKG_VERSION"))
+        );
     }
 }

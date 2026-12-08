@@ -21,7 +21,13 @@ pub struct TrayStatus {
     pub online: Option<bool>,
     /// The "Client Information" submenu's lines; empty when no daemon.
     pub info: Vec<String>,
+    /// The speed limits now, KiB/s (0: none), upload then download; None
+    /// when no daemon.
+    pub limits: Option<(u32, u32)>,
 }
+
+/// The limits the tray's menu offers, KiB/s: none first.
+pub const LIMIT_PRESETS: [u32; 8] = [0, 10, 25, 50, 100, 250, 500, 1000];
 
 /// What the tray's menu asks of the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +35,9 @@ pub enum TrayAction {
     /// `TRAY_MENU_CONNECT`, `TRAY_MENU_DISCONNECT`: eD2k and Kad.
     Connect,
     Disconnect,
+    /// `TRAY_ACTION_SET_UPLOAD_LIMIT` (true) or `_DOWNLOAD_LIMIT`: KiB/s,
+    /// 0 for none.
+    Limit(bool, u32),
 }
 
 /// The tray's tooltip for the daemon's state, as `CMuleTrayIcon::SetTrayToolTip`
@@ -45,6 +54,7 @@ pub fn status(
             lines: vec!["Not connected to a daemon".into()],
             online: None,
             info: Vec::new(),
+            limits: None,
         };
     };
     let c = &s.conn;
@@ -71,6 +81,7 @@ pub fn status(
         "Kad: off"
     };
     TrayStatus {
+        limits: Some(((s.ul_limit / 1024) as u32, (s.dl_limit / 1024) as u32)),
         info: client_info(s, nick, me),
         online: Some(c.ed2k_connected() || c.ed2k_connecting() || c.kad_running()),
         title: format!("remule-gui — {host}"),
@@ -169,7 +180,7 @@ mod imp {
     use super::{icon_argb, TrayAction, TrayStatus};
     use eframe::egui;
     use ksni::blocking::TrayMethods;
-    use ksni::menu::{MenuItem, StandardItem, SubMenu};
+    use ksni::menu::{CheckmarkItem, MenuItem, StandardItem, SubMenu};
     use std::sync::mpsc::Sender;
 
     struct RemuleTray {
@@ -240,6 +251,41 @@ mod imp {
                     }
                     .into(),
                 );
+                items.push(MenuItem::Separator);
+            }
+            // "Upload limit", "Download limit": the presets, the one set
+            // checked.
+            if let Some((up_now, down_now)) = self.status.limits {
+                for (label, up, now) in [
+                    ("Upload limit", true, up_now),
+                    ("Download limit", false, down_now),
+                ] {
+                    items.push(
+                        SubMenu {
+                            label: label.into(),
+                            submenu: super::LIMIT_PRESETS
+                                .iter()
+                                .map(|&kib| {
+                                    CheckmarkItem {
+                                        label: if kib == 0 {
+                                            "Unlimited".into()
+                                        } else {
+                                            format!("{kib} kB/s")
+                                        },
+                                        checked: kib == now,
+                                        activate: Box::new(move |t: &mut Self| {
+                                            t.ask(TrayAction::Limit(up, kib))
+                                        }),
+                                        ..Default::default()
+                                    }
+                                    .into()
+                                })
+                                .collect(),
+                            ..Default::default()
+                        }
+                        .into(),
+                    );
+                }
                 items.push(MenuItem::Separator);
             }
             // "Client Information": lines to read, not to click.
@@ -430,6 +476,7 @@ mod tests {
         // Connected: Disconnect offered; no daemon: neither.
         assert_eq!(t.online, Some(true));
         assert_eq!(status(None, "h", "", &me).online, None);
+        assert_eq!(t.limits, Some((0, 0)), "none set");
     }
 
     /// The client information as aMule's tray lists it.

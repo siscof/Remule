@@ -275,7 +275,7 @@ pub fn add_profile(list: &mut Vec<Profile>, host: &str, port: u16) {
 }
 
 /// The limits the status bar offers, KiB/s (0: none).
-const LIMIT_PRESETS: [u32; 8] = [0, 10, 25, 50, 100, 250, 500, 1000];
+use crate::tray::LIMIT_PRESETS;
 
 /// A speed's limit as the status bar adds it: none, or " (max N)".
 fn limit_suffix(bytes_per_sec: u64) -> String {
@@ -1391,6 +1391,7 @@ impl App {
             TrayAction::Disconnect => self
                 .worker
                 .job(|c| c.disconnect_all().map(|()| String::new())),
+            TrayAction::Limit(up, kib) => self.set_limit(up, kib),
         }
     }
 

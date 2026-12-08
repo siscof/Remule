@@ -204,6 +204,9 @@ pub enum FileOp {
     Resume,
     /// `Delete`: out of the queue, the `.part` and its met removed.
     Delete,
+    /// `ClearCompleted`: a completed download off the list, its file kept
+    /// where it was moved. Refused for one not complete.
+    Clear,
     /// `SetDownPriority` (`PR_*`), or automatic.
     Priority { prio: u32, auto: bool },
     /// `SetCategory`.
@@ -1122,6 +1125,14 @@ pub async fn run_with(
                                 Some(true) => Ok(()),
                                 Some(false) => Err("Unable to rename file.".into()),
                                 None => Err("File not found.".into()),
+                            },
+                            FileOp::Clear => match queue.is_done(&file) {
+                                None => missing(),
+                                Some(false) => Err("The download is not complete.".into()),
+                                Some(true) => {
+                                    queue.remove(&file, now, &mut out);
+                                    Ok(())
+                                }
                             },
                             FileOp::Delete => {
                                 // `EC_OP_PARTFILE_DELETE`: one not paused

@@ -2158,6 +2158,11 @@ pub async fn run(
                                     wanted.retain(|(h, _)| *h != file);
                                     info!("[{t:>5}s] {name}: cancelled");
                                 }
+                                FileOp::Clear => {
+                                    paused.remove(&file);
+                                    wanted.retain(|(h, _)| *h != file);
+                                    info!("[{t:>5}s] {name}: cleared from the downloads");
+                                }
                                 FileOp::Priority { .. } | FileOp::Category(_) => {}
                                 FileOp::SwapA4afHere => info!("[{t:>5}s] {name}: A4AF sources swapped to it"),
                                 FileOp::SwapA4afOthers => info!("[{t:>5}s] {name}: sources swapped to other files"),

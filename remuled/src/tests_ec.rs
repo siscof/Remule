@@ -1867,3 +1867,22 @@ async fn the_ec_password_is_changed_over_ec() {
         .unwrap()
         .unwrap();
 }
+
+/// `EC_OP_CLEAR_COMPLETED`: only the completed downloads named are taken
+/// off the list; one still downloading or unknown is left alone, and the
+/// answer is NOOP, as aMule's.
+#[tokio::test]
+async fn completed_downloads_are_cleared_as_amule_clears_them() {
+    let mut s = busy();
+    s.downloads = vec![
+        download(1, 0xAA, ec::ps::COMPLETE),
+        download(2, 0xBB, ec::ps::READY),
+    ];
+    let req = Packet::new(EC_OP_CLEAR_COMPLETED)
+        .with(Tag::int(EC_TAG_ECID, 1))
+        .with(Tag::int(EC_TAG_ECID, 2))
+        .with(Tag::int(EC_TAG_ECID, 99));
+    let (reply, _, seen) = ask(req, &s, false).await;
+    assert_eq!(reply.opcode, EC_OP_NOOP);
+    assert_eq!(seen, [format!("Clear {}", Md4Hash([0xAA; 16]))]);
+}

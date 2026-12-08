@@ -3964,6 +3964,18 @@ impl App {
                 }),
             ) {
                 (Some(min_size), Some(max_size), Ok(availability)) => {
+                    // `ReadSearchParams`: a maximum below the minimum is
+                    // dropped, so told.
+                    let max_size = match sizes_checked(min_size, max_size) {
+                        Ok(m) => m,
+                        Err(m) => {
+                            self.notify(
+                                false,
+                                "Min size must be smaller than max size. Max size ignored.",
+                            );
+                            m
+                        }
+                    };
                     let media = matches!(&self.conn, crate::app::Conn::Connected(i)
                         if i.echoed(remule_ec::codes::EC_TAG_CAN_SEARCH_METADATA));
                     let Some((min_length, min_bitrate)) = media_numbers(&self.search) else {
@@ -4968,6 +4980,16 @@ pub fn log_file_name(now: u64) -> String {
     format!("remule-log-{day}-{time}{:02}.txt", now % 60)
 }
 
+/// A search's maximum size as aMule takes it: Err(0) when it is below the
+/// minimum (and not none), to be ignored with a warning.
+pub fn sizes_checked(min: u64, max: u64) -> Result<u64, u64> {
+    if max != 0 && max < min {
+        Err(0)
+    } else {
+        Ok(max)
+    }
+}
+
 /// The completed downloads among `files`, as the shared files they
 /// became (by hash): what deleting them from disk addresses.
 pub fn completed_shared(files: &[&PartFile], shared: &[SharedFile]) -> Vec<SharedFile> {
@@ -5636,6 +5658,14 @@ mod state_tests {
             .collect();
         let out = super::completed_shared(&[&done, &going, &gone], &shared);
         assert_eq!(out.iter().map(|s| s.ecid).collect::<Vec<_>>(), [1]);
+    }
+
+    /// A maximum below the minimum is ignored; none is no limit.
+    #[test]
+    fn sizes_are_checked_as_amule_checks_them() {
+        assert_eq!(super::sizes_checked(10, 5), Err(0));
+        assert_eq!(super::sizes_checked(10, 0), Ok(0));
+        assert_eq!(super::sizes_checked(5, 10), Ok(10));
     }
 
     /// A saved log is named by when it was saved.

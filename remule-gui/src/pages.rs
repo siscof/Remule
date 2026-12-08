@@ -852,6 +852,7 @@ impl App {
         let mut delete: Option<Vec<SharedFile>> = None;
         let kad_up = self.stats.as_ref().is_some_and(|s| s.conn.kad_connected());
         let mut show_comments: Option<u64> = None;
+        let mut comment: Option<(model::Hash, String, String, u8)> = None;
         let mut copy_links: Option<String> = None;
         let mut rename: Option<(model::Hash, String)> = None;
         let mut details: Option<PartFile> = None;
@@ -978,6 +979,21 @@ impl App {
                             .collect::<Vec<_>>();
                         if ui.button("Details…").clicked() {
                             details = Some(f.clone());
+                            ui.close_menu();
+                        }
+                        // `MP_CMT`: one's own comment and rating, for a
+                        // file that is shared (`CCommentDialog::CanEdit`).
+                        let mine = shared_now.iter().find(|s| s.hash == f.hash);
+                        let label = comment_menu_label(mine);
+                        if ui
+                            .add_enabled(one.len() == 1 && mine.is_some(), egui::Button::new(label))
+                            .on_disabled_hover_text("For one file, once it is shared")
+                            .clicked()
+                        {
+                            if let Some(sh) = mine {
+                                comment =
+                                    Some((sh.hash, sh.name.clone(), sh.comment.clone(), sh.rating));
+                            }
                             ui.close_menu();
                         }
                         // `MP_VIEWFILECOMMENTS`: its Comments tab, when
@@ -1157,6 +1173,9 @@ impl App {
         }
         if delete.is_some() {
             self.confirm_delete = delete;
+        }
+        if comment.is_some() {
+            self.comment_edit = comment;
         }
         if let Some(id) = show_comments {
             self.downloads_table.selected = [id].into();
@@ -5061,6 +5080,15 @@ pub fn completed_shared(files: &[&PartFile], shared: &[SharedFile]) -> Vec<Share
         .collect()
 }
 
+/// `CCommentDialog::MenuLabel`: Add, or Edit once there is a comment or
+/// a rating.
+pub fn comment_menu_label(f: Option<&SharedFile>) -> &'static str {
+    match f {
+        Some(f) if !f.comment.is_empty() || f.rating > 0 => "Edit comment/rating…",
+        _ => "Add comment/rating…",
+    }
+}
+
 /// The priority a menu checks: Auto for one the daemon sets itself (told
 /// with 10 added), else the one set.
 pub fn priority_checked(priority: u64) -> u8 {
@@ -5719,6 +5747,16 @@ mod state_tests {
             .collect();
         let out = super::completed_shared(&[&done, &going, &gone], &shared);
         assert_eq!(out.iter().map(|s| s.ecid).collect::<Vec<_>>(), [1]);
+    }
+
+    /// Add until there is something to edit.
+    #[test]
+    fn the_comment_entry_says_add_or_edit() {
+        let mut f = remule_ec::model::SharedFile::default();
+        assert_eq!(super::comment_menu_label(Some(&f)), "Add comment/rating…");
+        f.rating = 3;
+        assert_eq!(super::comment_menu_label(Some(&f)), "Edit comment/rating…");
+        assert_eq!(super::comment_menu_label(None), "Add comment/rating…");
     }
 
     /// A node needs an address and a port, each so told.

@@ -1175,9 +1175,23 @@ pub struct RemotePrefs {
     pub web_refresh: u32,
     /// A template's bare name (a path is refused).
     pub web_template: String,
+    /// The web server's passwords: whether set (told), whether guests may
+    /// log in, and new ones typed (sent as their MD5; empty: unchanged).
+    pub web_password_set: bool,
+    pub web_guest: bool,
+    pub web_guest_password_set: bool,
+    pub new_web_password: String,
+    pub new_web_guest_password: String,
     pub api_enabled: bool,
     pub api_port: u16,
     pub api_bind: String,
+    /// amuleapi's: whether an admin password is set and guests are let in
+    /// (told), and new ones typed. An admin password cannot be removed
+    /// over EC, as in aMule.
+    pub api_password_set: bool,
+    pub api_guest: bool,
+    pub new_api_password: String,
+    pub new_api_guest_password: String,
     pub ec_enabled: bool,
     pub ec_address: String,
     pub ec_interface: String,
@@ -1204,9 +1218,20 @@ impl RemotePrefs {
             web_gzip: flag(EC_TAG_WEBSERVER_USEGZIP),
             web_refresh: int(EC_TAG_WEBSERVER_REFRESH) as u32,
             web_template: text(EC_TAG_WEBSERVER_TEMPLATE),
+            web_password_set: flag(EC_TAG_PASSWD_HASH),
+            web_guest: flag(EC_TAG_WEBSERVER_GUEST),
+            web_guest_password_set: rc
+                .and_then(|c| c.child(EC_TAG_WEBSERVER_GUEST))
+                .is_some_and(|g| g.child(EC_TAG_PASSWD_HASH).is_some()),
+            new_web_password: String::new(),
+            new_web_guest_password: String::new(),
             api_enabled: flag(EC_TAG_AMULEAPI_AUTORUN),
             api_port: int(EC_TAG_AMULEAPI_PORT) as u16,
             api_bind: text(EC_TAG_AMULEAPI_BIND),
+            api_password_set: flag(EC_TAG_AMULEAPI_PASSWD),
+            api_guest: flag(EC_TAG_AMULEAPI_GUEST_PASSWD),
+            new_api_password: String::new(),
+            new_api_guest_password: String::new(),
             ec_enabled: int(EC_TAG_EXTERNALCONN_ENABLED) != 0,
             ec_address: text(EC_TAG_EXTERNALCONN_ADDRESS),
             ec_interface: text(EC_TAG_EXTERNALCONN_INTERFACE),
@@ -1225,9 +1250,39 @@ impl RemotePrefs {
     /// daemon's, never sent.
     fn to_tags(&self) -> Vec<Tag> {
         let b = |t: u16, on: bool| Tag::int(t, on.into());
+        // A new password as `CMD4Hash` of its MD5, as amulegui sends it.
+        let md5 = |pw: &str| -> Option<Tag> {
+            if pw.is_empty() {
+                return None;
+            }
+            let hex = crate::srp::password_digest(pw);
+            let mut h = [0u8; 16];
+            for (i, b) in h.iter_mut().enumerate() {
+                *b = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
+            }
+            Some(Tag::hash(EC_TAG_PASSWD_HASH, h))
+        };
+        let with = |t: Tag, child: Option<Tag>| match child {
+            Some(c) => t.with(c),
+            None => t,
+        };
+        let mut rc = Tag::empty(EC_TAG_PREFS_REMOTECTRL);
+        rc.children.extend(md5(&self.new_web_password));
+        rc.children.push(with(
+            b(EC_TAG_WEBSERVER_GUEST, self.web_guest),
+            md5(&self.new_web_guest_password).filter(|_| self.web_guest),
+        ));
+        // The admin password only when a new one is typed: absent leaves
+        // it as it is.
+        if let Some(h) = md5(&self.new_api_password) {
+            rc.children.push(Tag::empty(EC_TAG_AMULEAPI_PASSWD).with(h));
+        }
+        rc.children.push(with(
+            b(EC_TAG_AMULEAPI_GUEST_PASSWD, self.api_guest),
+            md5(&self.new_api_guest_password).filter(|_| self.api_guest),
+        ));
         vec![
-            Tag::empty(EC_TAG_PREFS_REMOTECTRL)
-                .with(b(EC_TAG_WEBSERVER_AUTORUN, self.web_enabled))
+            rc.with(b(EC_TAG_WEBSERVER_AUTORUN, self.web_enabled))
                 .with(Tag::int(EC_TAG_WEBSERVER_PORT, self.web_port.into()))
                 .with(b(EC_TAG_WEBSERVER_USEGZIP, self.web_gzip))
                 .with(Tag::int(EC_TAG_WEBSERVER_REFRESH, self.web_refresh.into()))
@@ -2603,5 +2658,45 @@ mod history_tests {
             (k.address(), k.software_text()),
             (String::new(), String::new())
         );
+    }
+}
+
+#[cfg(test)]
+mod remote_password_tests {
+    use super::*;
+
+    /// Told: whether each is set. Sent: a new one as its MD5, guests on or
+    /// off by value, the admin password of amuleapi only when typed.
+    #[test]
+    fn remote_passwords_go_as_amulegui_sends_them() {
+        let told = Packet::new(EC_OP_SET_PREFERENCES).with(
+            Tag::empty(EC_TAG_PREFS_REMOTECTRL)
+                .with(Tag::hash(EC_TAG_PASSWD_HASH, [1; 16]))
+                .with(Tag::empty(EC_TAG_WEBSERVER_GUEST))
+                .with(Tag::empty(EC_TAG_AMULEAPI_PASSWD)),
+        );
+        let mut r = RemotePrefs::from_packet(&told);
+        assert!(r.web_password_set && r.web_guest && !r.web_guest_password_set);
+        assert!(r.api_password_set && !r.api_guest);
+        let rc = |r: &RemotePrefs| r.to_tags().remove(0);
+        let t = rc(&r);
+        assert!(t.child(EC_TAG_PASSWD_HASH).is_none(), "unchanged");
+        assert!(t.child(EC_TAG_AMULEAPI_PASSWD).is_none(), "left alone");
+        assert_eq!(t.child_int(EC_TAG_AMULEAPI_GUEST_PASSWD), 0);
+        r.new_web_password = "a".into();
+        r.new_api_password = "a".into();
+        r.api_guest = true;
+        r.new_api_guest_password = "b".into();
+        let t = rc(&r);
+        let a: [u8; 16] = [
+            0x0c, 0xc1, 0x75, 0xb9, 0xc0, 0xf1, 0xb6, 0xa8, 0x31, 0xc3, 0x99, 0xe2, 0x69, 0x77,
+            0x26, 0x61,
+        ];
+        assert_eq!(t.child(EC_TAG_PASSWD_HASH).unwrap().as_hash(), Some(a));
+        let admin = t.child(EC_TAG_AMULEAPI_PASSWD).unwrap();
+        assert_eq!(admin.child(EC_TAG_PASSWD_HASH).unwrap().as_hash(), Some(a));
+        let g = t.child(EC_TAG_AMULEAPI_GUEST_PASSWD).unwrap();
+        assert_eq!(g.as_int(), 1);
+        assert!(g.child(EC_TAG_PASSWD_HASH).is_some());
     }
 }

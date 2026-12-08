@@ -468,6 +468,34 @@ fn prefs_round_trip(c: &mut Client) -> R<()> {
     let rc = c.remote_prefs().map_err(e)?;
     c.set_remote_prefs(&rc).map_err(e)?;
     same("remote controls", &rc, &c.remote_prefs().map_err(e)?)?;
+    // The passwords: set, then told only as set; guests let in, then out.
+    let mut pw = rc.clone();
+    pw.new_web_password = "interop-web".into();
+    pw.web_guest = true;
+    pw.new_web_guest_password = "interop-guest".into();
+    pw.new_api_password = "interop-api".into();
+    pw.api_guest = true;
+    pw.new_api_guest_password = "interop-api-guest".into();
+    c.set_remote_prefs(&pw).map_err(e)?;
+    let told = c.remote_prefs().map_err(e)?;
+    check(
+        told.web_password_set
+            && told.web_guest
+            && told.web_guest_password_set
+            && told.api_password_set
+            && told.api_guest,
+        format!("passwords told as {told:?}"),
+    )?;
+    let mut off = told.clone();
+    off.web_guest = false;
+    off.api_guest = false;
+    c.set_remote_prefs(&off).map_err(e)?;
+    let told = c.remote_prefs().map_err(e)?;
+    check(
+        !told.web_guest && !told.api_guest && told.web_password_set && told.api_password_set,
+        format!("guests off told as {told:?}"),
+    )?;
+    println!("ok: the web server's and amuleapi's passwords set, guests let in and out");
 
     let dirs = c.dir_prefs().map_err(e)?;
     c.set_dir_prefs(&dirs).map_err(e)?;

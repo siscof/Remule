@@ -19,6 +19,9 @@ ed2k-kad = { path = "../ed2k-kad" }
 ed2k-peer = { path = "../ed2k-peer" }
 ed2k-server = { path = "../ed2k-server" }
 ed2k-types = { path = "../ed2k-types" }
+# amuleapi's password records (`amuleapi-passwords`).
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha2 = "0.10"
 rand = "0.8"
 remule-core = { path = "../remule-core" }
 remule-ec = { path = "../remule-ec" }

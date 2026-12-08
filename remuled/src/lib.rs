@@ -24,6 +24,7 @@
 //!   `amule.conf`.
 //! * [`version_check`]: whether a newer release is out.
 
+pub mod api_credentials;
 pub mod applog;
 pub mod bootstrap;
 pub mod client;

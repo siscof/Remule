@@ -72,6 +72,8 @@ pub struct ImportArgs {
     pub remove_source: bool,
     /// Added paused (aMule's `AddNewFilesPaused`), to be resumed by hand.
     pub paused: bool,
+    /// The category to put them in (`AddDownload`'s category; 0: none).
+    pub category: u32,
 }
 
 /// The hashes of the downloads already in `temp` (`GetFileByID`): one of
@@ -105,12 +107,16 @@ pub fn import_one(
     temp: &Path,
     remove_source: bool,
     paused: bool,
+    category: Option<u32>,
 ) -> Result<PathBuf, String> {
     let (layout, file) = f.read.as_ref().map_err(|e| e.clone())?;
     // `AddDownload(file, AddNewFilesPaused)`: paused when asked, else as
     // the other client left it.
     let mut file = file.clone();
     file.paused |= paused;
+    if let Some(cat) = category {
+        file.category = cat;
+    }
     let from = f.met.parent().unwrap_or(Path::new("."));
     // `CONV_OUTOFDISKSPACE`: what it takes checked against what the temp
     // folder's disk has.
@@ -264,7 +270,8 @@ pub fn run(a: ImportArgs) -> Result<(), String> {
             }
             have.push(p.hash);
         }
-        match import_one(f, &temp, a.remove_source, a.paused) {
+        let category = (a.category > 0).then_some(a.category);
+        match import_one(f, &temp, a.remove_source, a.paused, category) {
             Ok(met) => {
                 ok += 1;
                 println!("{}  imported as {}", f.index, met.display());
@@ -323,7 +330,7 @@ mod tests {
         std::fs::write(from.0.join("007.part"), b"0123456789").unwrap();
         std::fs::write(temp.0.join("001.part.met"), b"taken").unwrap();
         let found = scan(&from.0).unwrap();
-        let met = import_one(&found[0], &temp.0, false, false).unwrap();
+        let met = import_one(&found[0], &temp.0, false, false, None).unwrap();
         assert_eq!(met, temp.0.join("002.part.met"));
         assert_eq!(
             std::fs::read(temp.0.join("002.part")).unwrap(),
@@ -352,7 +359,7 @@ mod tests {
         std::fs::write(from.0.join("003.part.met.bak"), b"old").unwrap();
         std::fs::write(from.0.join("0031.part"), b"other").unwrap();
         let found = scan(&from.0).unwrap();
-        import_one(&found[0], &temp.0, true, false).unwrap();
+        import_one(&found[0], &temp.0, true, false, None).unwrap();
         assert_eq!(std::fs::read(temp.0.join("001.part")).unwrap(), b"abcd");
         assert!(!from.0.join("003.part").exists() && !from.0.join("003.part.met").exists());
         assert!(!from.0.join("003.part.met.bak").exists());
@@ -373,6 +380,7 @@ mod tests {
             temp: Some(temp.0.clone()),
             remove_source: false,
             paused: false,
+            category: 0,
         })
         .unwrap();
         let hashes = hashes_in(&temp.0);
@@ -401,8 +409,10 @@ mod tests {
         let temp = Dir::new("ptemp");
         std::fs::write(from.0.join("001.part.met"), met_bytes("a.iso", 4, 1)).unwrap();
         let found = scan(&from.0).unwrap();
-        let met = import_one(&found[0], &temp.0, false, true).unwrap();
-        assert!(read_met(&met).unwrap().1.paused);
+        let met = import_one(&found[0], &temp.0, false, true, Some(2)).unwrap();
+        let back = read_met(&met).unwrap().1;
+        assert!(back.paused);
+        assert_eq!(back.category, 2, "in the category asked");
     }
 
     /// A split download's parts put back together at their places.

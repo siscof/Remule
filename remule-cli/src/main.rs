@@ -253,6 +253,10 @@ enum Command {
         /// Add them paused, to be resumed by hand.
         #[arg(long)]
         paused: bool,
+        /// Put them in this download category (its number; 0, the default,
+        /// keeps each one's own).
+        #[arg(long, default_value_t = 0)]
+        category: u32,
     },
     /// List a peer's shared files ("View Files"), folder by folder when it
     /// shares by folder.
@@ -477,6 +481,7 @@ fn main() -> ExitCode {
             temp,
             remove_source,
             paused,
+            category,
         } => {
             match import::run(import::ImportArgs {
                 from,
@@ -484,6 +489,7 @@ fn main() -> ExitCode {
                 temp,
                 remove_source,
                 paused,
+                category,
             }) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {

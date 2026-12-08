@@ -346,6 +346,33 @@ fn client_server(c: &Peer) -> String {
     }
 }
 
+/// A peer the credit store knows (`CClientHistoryListCtrl`'s details):
+/// who it is, what went each way and what that earns it, and when it was
+/// met.
+pub fn known(k: &model::KnownClient, now: u64) -> Details {
+    let rows = vec![
+        ("User name", k.name.clone()),
+        ("User hash", model::hash_hex(&k.hash)),
+        ("Software", k.software_text()),
+        ("Address", k.address()),
+        ("Sent to them", fmt::bytes(k.uploaded)),
+        ("Received from them", fmt::bytes(k.downloaded)),
+        (
+            "DL/UP modifier",
+            k.ratio.map_or_else(|| "-".into(), |r| format!("{r:.2}")),
+        ),
+        ("Sessions", k.sessions.to_string()),
+        (
+            "First seen",
+            k.first_seen
+                .filter(|&t| t > 0)
+                .map_or_else(|| "-".into(), |t| ago(t, now)),
+        ),
+        ("Last seen", ago(k.last_seen, now)),
+    ];
+    (format!("Known client: {}", k.name), rows)
+}
+
 /// A server's details.
 pub fn server(s: &Server) -> Details {
     let rows = vec![
@@ -470,6 +497,23 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A known client's record, its modifier and when it was met.
+    #[test]
+    fn a_known_clients_details() {
+        let k = remule_ec::model::KnownClient {
+            name: "bob".into(),
+            ratio: Some(2.5),
+            sessions: 3,
+            ..Default::default()
+        };
+        let (title, rows) = super::known(&k, 1000);
+        assert_eq!(title, "Known client: bob");
+        let get = |n: &str| rows.iter().find(|r| r.0 == n).map(|r| r.1.clone());
+        assert_eq!(get("DL/UP modifier").as_deref(), Some("2.50"));
+        assert_eq!(get("Sessions").as_deref(), Some("3"));
+        assert_eq!(get("First seen").as_deref(), Some("-"));
+    }
 
     /// Parts as aMule counts them: 9500 kB each, at least one.
     #[test]

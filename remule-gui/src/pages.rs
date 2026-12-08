@@ -2176,7 +2176,8 @@ impl App {
         ];
         let mut copy_hash = None;
         let mut write = None;
-        table::show(
+        let mut details = None;
+        let dbl = table::show(
             ui,
             "known",
             &mut self.known_table,
@@ -2184,6 +2185,10 @@ impl App {
             |(k, _)| u64::from_le_bytes(k.hash[..8].try_into().expect("8 bytes")),
             &cols,
             |ui, (k, _), _sel| {
+                if ui.button("Details…").clicked() {
+                    details = Some(crate::details::known(k, crate::details::now()));
+                    ui.close_menu();
+                }
                 if self.chat_enabled && ui.button("Send message").clicked() {
                     write = Some((
                         remule_ec::chat::ChatTarget::new(Some(k.hash), k.ip, k.port),
@@ -2201,6 +2206,13 @@ impl App {
                 }
             },
         );
+        // `CClientRowListCtrl::OnItemActivated`: its details.
+        if let Some((k, _)) = dbl.and_then(|i| shown.get(i)) {
+            details = Some(crate::details::known(k, crate::details::now()));
+        }
+        if details.is_some() {
+            self.details = details;
+        }
         if let Some(h) = copy_hash {
             copy(ui, h);
         }

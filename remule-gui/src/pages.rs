@@ -5661,7 +5661,17 @@ impl App {
                     } else {
                         &f.name
                     };
-                    ui.label(name);
+                    // `CFriendListCtrl::GetItemAttr`: a friend linked to a
+                    // client the daemon sees now, in blue.
+                    let mut t = RichText::new(name);
+                    if f.client != 0 {
+                        t = t.color(if ui.visuals().dark_mode {
+                            Color32::from_rgb(120, 170, 255)
+                        } else {
+                            Color32::BLUE
+                        });
+                    }
+                    ui.label(t);
                 },
             },
             Col {

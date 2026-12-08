@@ -338,6 +338,7 @@ mod tests {
             outgoing,
             timestamp: 0,
             text: text.into(),
+            ..Default::default()
         }
     }
 

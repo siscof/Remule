@@ -169,6 +169,10 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
             .map(drop),
         "Unknown chat target",
     )?;
+    refused(
+        c.chat_answer_captcha(nobody, 5, "ABCD"),
+        "CAPTCHA challenge is no longer pending",
+    )?;
     println!("ok: chat to an unknown peer refused as aMule refuses it");
     // By address only (TEST-NET-3, never reached): a provisional session,
     // no hash told, the message kept; then closed.

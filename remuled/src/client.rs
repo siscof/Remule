@@ -324,7 +324,8 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         | Report::Queued { rank: None, .. }
         | Report::KadFirewallAck { .. }
         | Report::UdpCheckEnded { .. }
-        | Report::UdpCheckRequested { .. } => return,
+        | Report::UdpCheckRequested { .. }
+        | Report::ChatMessage { .. } => return,
         Report::Queued {
             addr,
             rank: Some(n),

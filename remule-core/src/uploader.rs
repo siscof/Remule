@@ -46,6 +46,8 @@ struct Peer {
     /// A browse of ours (`RequestSharedFileList`).
     /// the list was asked for yet.
     browse: Option<BrowseState>,
+    /// Chat messages of ours to send once it has said hello.
+    chat_out: Vec<String>,
 }
 
 /// A browse of ours: its ID; whether the list was asked for yet; when the
@@ -544,6 +546,7 @@ impl Uploader {
                 up_parts: None,
                 up_complete_sources: 0,
                 browse: None,
+                chat_out: Vec::new(),
             },
         );
         self.queue.set_connected(&user_hash, true);
@@ -951,6 +954,11 @@ impl Uploader {
                     // them by folder (`m_fSharedDirectories`), else every
                     // file at once.
                     if let Some(p) = self.peers.get_mut(&conn) {
+                        // Chat messages of ours waiting for it.
+                        let unicode = h.misc1.is_some_and(|m| m.unicode);
+                        for text in p.chat_out.drain(..) {
+                            send.push(crate::chat::message_packet(&text, unicode));
+                        }
                         if let Some(b) = p.browse.as_mut().filter(|b| !b.asked) {
                             b.asked = true;
                             send.push(if h.is_emule() {
@@ -1061,6 +1069,63 @@ impl Uploader {
         self.drop_peer(conn, false)
     }
 
+    /// `SendChatMessage`: the message to the peer with this user hash, on
+    /// the connection we have with it, else on one opened to `addr` and
+    /// sent once it says hello. `None` when there is no way to reach it.
+    pub fn chat(
+        &mut self,
+        user: Md4Hash,
+        addr: Option<SocketAddrV4>,
+        obfuscate: bool,
+        text: &str,
+        now: Instant,
+        new_conn: &mut dyn FnMut() -> ConnId,
+    ) -> Option<Vec<Action>> {
+        let known = self
+            .peers
+            .iter_mut()
+            .find(|(_, p)| p.user_hash == user && user != Md4Hash([0; 16]));
+        if let Some((&conn, p)) = known {
+            return Some(match p.session.peer() {
+                Some(h) => vec![Action::Send {
+                    conn,
+                    packets: vec![crate::chat::message_packet(
+                        text,
+                        h.misc1.is_some_and(|m| m.unicode),
+                    )],
+                }],
+                // Connecting: sent with the rest once it answers.
+                None => {
+                    p.chat_out.push(text.to_owned());
+                    Vec::new()
+                }
+            });
+        }
+        let addr = addr.filter(|a| !a.ip().is_unspecified() && a.port() != 0)?;
+        let (session, hello) = UploadSession::connect_on_request(self.ours.clone()).ok()?;
+        let conn = new_conn();
+        self.peers.insert(
+            conn,
+            Peer {
+                session,
+                user_hash: user,
+                ip: IpAddr::V4(*addr.ip()),
+                ident: IdentState::NotAvailable,
+                last_seen: now,
+                hello: Some(hello),
+                up_parts: None,
+                up_complete_sources: 0,
+                browse: None,
+                chat_out: vec![text.to_owned()],
+            },
+        );
+        Some(vec![Action::Connect {
+            conn,
+            addr: SocketAddr::V4(addr),
+            obfuscate_for: obfuscate.then_some(user),
+        }])
+    }
+
     /// `RequestSharedFileList`: connect to the peer at `addr` (obfuscated
     /// for `user` when it takes that) and ask for its shared files once it
     /// answers our hello; the answer comes as [`Report::Browsed`] or
@@ -1099,6 +1164,7 @@ impl Uploader {
                     dirs_left: None,
                     files: Vec::new(),
                 }),
+                chat_out: Vec::new(),
             },
         );
         vec![Action::Connect {
@@ -1319,6 +1385,7 @@ impl Uploader {
                 up_parts: None,
                 up_complete_sources: 0,
                 browse: None,
+                chat_out: Vec::new(),
             },
         );
         vec![Action::Connect {
@@ -1355,6 +1422,7 @@ impl Uploader {
                 up_parts: None,
                 up_complete_sources: 0,
                 browse: None,
+                chat_out: Vec::new(),
             },
         );
         vec![Action::Connect {
@@ -1394,6 +1462,7 @@ impl Uploader {
                 up_parts: None,
                 up_complete_sources: 0,
                 browse: None,
+                chat_out: Vec::new(),
             },
         );
         vec![Action::Connect {

@@ -4035,6 +4035,15 @@ impl App {
                     }
                 },
             },
+            // `COL_TYPE`: its kind, by its extension.
+            Col {
+                title: "Type",
+                width: Column::initial(80.0),
+                cmp: |a, b| fmt::file_type(&a.name).cmp(fmt::file_type(&b.name)),
+                show: |ui, r| {
+                    ui.label(fmt::file_type(&r.name));
+                },
+            },
         ];
         let mut dl = None;
         let mut dl_in: Option<(Vec<model::Hash>, u32)> = None;

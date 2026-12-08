@@ -211,6 +211,9 @@ pub struct Peer {
     pub friend_slot: bool,
     /// What it sent us this session.
     pub transferred_down: u64,
+    /// The DL/UP modifier its credits earn it (`GetCreditRatio`,
+    /// `EC_TAG_CLIENT_SCORE_RATIO`), when told.
+    pub score_ratio: Option<f64>,
     /// As a source: the parts it has of our download, one bit each, low
     /// bit first (`BitVector`; empty: every part), when told; the part it
     /// sends now and the one we ask next.
@@ -617,6 +620,7 @@ fn peer_of(t: &Tag) -> Peer {
         hides_shared: t.child_int(EC_TAG_CLIENT_DISABLE_VIEW_SHARED) != 0,
         friend_slot: t.child_int(EC_TAG_CLIENT_FRIEND_SLOT) != 0,
         transferred_down: t.child_int(EC_TAG_PARTFILE_SIZE_XFER),
+        score_ratio: t.child(EC_TAG_CLIENT_SCORE_RATIO).map(Tag::as_double),
         part_status: t.child(EC_TAG_CLIENT_PART_STATUS).map(|p| p.data.clone()),
         last_downloading_part: t
             .child(EC_TAG_CLIENT_LAST_DOWNLOADING_PART)
@@ -820,6 +824,15 @@ mod tests {
         );
         assert_eq!(mod_capabilities_text(p.mod_capabilities), "Buddy info pull");
         assert!(p.hides_shared && p.friend_slot);
+    }
+
+    /// A peer's DL/UP modifier as the daemon tells it; none when not told.
+    #[test]
+    fn a_peers_modifier_is_read() {
+        let p =
+            peer_of(&Tag::int(EC_TAG_CLIENT, 1).with(Tag::double(EC_TAG_CLIENT_SCORE_RATIO, 2.5)));
+        assert_eq!(p.score_ratio, Some(2.5));
+        assert_eq!(peer_of(&Tag::int(EC_TAG_CLIENT, 2)).score_ratio, None);
     }
 
     /// Fields sent once are kept; a changed one replaces its old value; an

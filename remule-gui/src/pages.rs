@@ -1884,6 +1884,21 @@ impl App {
                 cmp: |(a, _), (b, _)| a.downloaded_total.cmp(&b.downloaded_total),
                 show: |ui, (c, _)| right(ui, fmt::bytes(c.downloaded_total)),
             },
+            // `COLUMN_CLIENTS_RATIO`: the DL/UP modifier its credits earn.
+            Col {
+                title: "DL/UP modifier",
+                width: Column::initial(90.0),
+                cmp: |(a, _), (b, _)| {
+                    a.score_ratio
+                        .partial_cmp(&b.score_ratio)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                },
+                show: |ui, (c, _)| {
+                    if let Some(r) = c.score_ratio {
+                        right(ui, format!("{r:.2}"));
+                    }
+                },
+            },
         ];
         let mut browse = None;
         let mut befriend = None;

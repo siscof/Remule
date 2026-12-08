@@ -145,6 +145,9 @@ pub fn category_tab_text(name: &str, files: &[&PartFile], infos: bool) -> String
     format!("{name} ({receiving}/{})", files.len())
 }
 
+/// The categories aMule supports, besides the default one.
+pub const MAX_CATEGORIES: usize = 99;
+
 fn category_label(c: &model::Category) -> String {
     if c.index == 0 {
         "All (none)".to_owned()
@@ -1374,8 +1377,15 @@ impl App {
                     .desired_width(120.0),
             );
             let title = self.new_category.trim().to_owned();
+            // `CTransferWnd::OnAddCategory`: 99 at most.
+            let full = self.categories.len() > MAX_CATEGORIES;
             if ui
-                .add_enabled(!title.is_empty(), egui::Button::new("Add"))
+                .add_enabled(!title.is_empty() && !full, egui::Button::new("Add"))
+                .on_disabled_hover_text(if full {
+                    "Only 99 categories are supported."
+                } else {
+                    "Name it first"
+                })
                 .clicked()
             {
                 self.worker.job(move |c| {

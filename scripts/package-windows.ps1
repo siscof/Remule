@@ -5,14 +5,20 @@
 # and the license. The C runtime is linked in (.cargo/config.toml), so
 # nothing else needs installing.
 #
-# Usage: powershell -File scripts\package-windows.ps1
-# Output: dist\remule-<version>-windows-x64.zip
+# Usage: powershell -File scripts\package-windows.ps1 [-Version NAME]
+# Output: dist\remule-<version>-windows-x64.zip, the version remuled's
+# unless one is given (the release workflow gives the tag's: 0.1.0-alpha).
+
+param([string]$Version = "")
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-$version = (Select-String -Path "remuled\Cargo.toml" -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+$version = $Version
+if (-not $version) {
+    $version = (Select-String -Path "remuled\Cargo.toml" -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+}
 $name = "remule-$version-windows-x64"
 $stage = Join-Path $root "dist\$name"
 

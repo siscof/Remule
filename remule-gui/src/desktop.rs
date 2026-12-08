@@ -160,6 +160,9 @@ pub fn set_handler(t: Target, on: bool) -> Result<(), String> {
     let (config, data) = xdg()?;
     if on {
         write_entry(&data)?;
+        if t == Target::Collection {
+            write_collection_type(&data)?;
+        }
     }
     let path = config.join("mimeapps.list");
     let text = std::fs::read_to_string(&path).unwrap_or_default();
@@ -170,6 +173,35 @@ pub fn set_handler(t: Target, on: bool) -> Result<(), String> {
     std::fs::create_dir_all(&config)
         .and_then(|()| std::fs::write(&path, new))
         .map_err(|e| format!("Could not write {}: {e}", path.display()))
+}
+
+/// The collection's file type for the desktop (shared-mime-info): files
+/// ending `.emulecollection`.
+pub const COLLECTION_MIME_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<mime-info xmlns=\"http://www.freedesktop.org/standards/shared-mime-info\">\n\
+  <mime-type type=\"application/x-emule-collection\">\n\
+    <comment>eMule collection</comment>\n\
+    <glob pattern=\"*.emulecollection\"/>\n\
+  </mime-type>\n\
+</mime-info>\n";
+
+/// The collection's type made known to the desktop: its package written
+/// and the user's MIME database rebuilt (when `update-mime-database` is
+/// there; desktops also rebuild it themselves).
+fn write_collection_type(data: &std::path::Path) -> Result<(), String> {
+    let mime = data.join("mime");
+    let dir = mime.join("packages");
+    let path = dir.join("remule-gui-collection.xml");
+    std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::write(&path, COLLECTION_MIME_XML))
+        .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+    if let Ok(mut child) = std::process::Command::new("update-mime-database")
+        .arg(&mime)
+        .spawn()
+    {
+        std::thread::spawn(move || child.wait());
+    }
+    Ok(())
 }
 
 /// Our desktop entry, written for the program running now.

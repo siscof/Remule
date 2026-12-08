@@ -45,6 +45,34 @@ pub struct Args {
     pub links: Vec<String>,
 }
 
+/// A collection file named on the command line: a path, or a `file://`
+/// URL as a desktop hands it over, ending `.emulecollection`.
+fn collection_arg(arg: &str) -> Option<std::path::PathBuf> {
+    let path = arg.strip_prefix("file://").unwrap_or(arg);
+    let path = percent_decoded(path);
+    collection::is_collection_name(&path).then(|| path.into())
+}
+
+/// `%XX` escapes undone, as a `file://` URL carries spaces and the like.
+fn percent_decoded(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn parse_args() -> Result<Args, String> {
     parse_from(std::env::args().skip(1))
 }
@@ -57,6 +85,16 @@ fn parse_from(args: impl Iterator<Item = String>) -> Result<Args, String> {
         // A link, whole: it may hold '='.
         if app::links_in(&arg) == [arg.trim()] {
             a.links.push(arg.trim().to_owned());
+            continue;
+        }
+        // An eMule collection the desktop opened with us: its links.
+        if let Some(path) = collection_arg(&arg) {
+            let data = std::fs::read(&path)
+                .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+            let links = collection::links_of(&data).ok_or_else(|| {
+                format!("{} is not a collection that can be read", path.display())
+            })?;
+            a.links.extend(links);
             continue;
         }
         let (key, inline) = match arg.split_once('=') {
@@ -136,6 +174,26 @@ fn main() -> eframe::Result {
 mod tests {
     fn parse(args: &[&str]) -> Result<super::Args, String> {
         super::parse_from(args.iter().map(|s| s.to_string()))
+    }
+
+    /// A collection handed over as a path or a file:// URL gives its
+    /// links; anything else is not taken for one.
+    #[test]
+    fn a_collection_file_gives_its_links() {
+        assert_eq!(
+            super::collection_arg("file:///home/a/My%20list.emulecollection"),
+            Some("/home/a/My list.emulecollection".into())
+        );
+        assert_eq!(super::collection_arg("notes.txt"), None);
+        let dir = std::env::temp_dir().join(format!("remule-gui-col-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("x.emulecollection");
+        let link = "ed2k://|file|a.iso|5|00000000000000000000000000000001|/";
+        std::fs::write(&f, link).unwrap();
+        let a = parse(&[f.to_str().unwrap()]).unwrap();
+        assert_eq!(a.links, [link]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(parse(&["/nowhere/y.emulecollection"]).is_err());
     }
 
     /// Links are taken whole, beside the options; anything else is not.

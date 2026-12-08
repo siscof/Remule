@@ -105,7 +105,7 @@ pub struct Settings {
 }
 
 /// What the Desktop menu offers to open with remule-gui.
-const DESKTOP_TARGETS: [(crate::desktop::Target, &str); 2] = [
+const DESKTOP_TARGETS: [(crate::desktop::Target, &str); 3] = [
     (
         crate::desktop::Target::Ed2k,
         "Open ed2k:// links with remule-gui",
@@ -113,6 +113,10 @@ const DESKTOP_TARGETS: [(crate::desktop::Target, &str); 2] = [
     (
         crate::desktop::Target::Magnet,
         "Open magnet: links with remule-gui",
+    ),
+    (
+        crate::desktop::Target::Collection,
+        "Open .emulecollection files with remule-gui",
     ),
 ];
 

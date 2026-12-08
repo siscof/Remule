@@ -127,6 +127,7 @@ enum Cmd {
     /// Show this search's results (0: the current search's).
     SearchTab(u32),
     TreeCap(u8),
+    GraphEvery(u8),
     ChatSend(remule_ec::chat::ChatTarget, String),
     ChatClose(remule_ec::chat::ChatTarget),
     ChatCaptcha(remule_ec::chat::ChatTarget, u32, String),
@@ -190,6 +191,12 @@ impl Worker {
 
     /// The client versions each list of the statistics tree shows (0:
     /// all), the tree asked again.
+    /// How often the graphs are asked for, seconds (aMule's
+    /// `StatGraphsInterval`; 0: not at all).
+    pub fn set_graph_every(&self, secs: u8) {
+        let _ = self.tx.send(Cmd::GraphEvery(secs));
+    }
+
     pub fn set_tree_cap(&self, cap: u8) {
         let _ = self.tx.send(Cmd::TreeCap(cap));
     }
@@ -280,6 +287,7 @@ struct Loop {
     search_tab: u32,
     /// The client versions each list of the statistics tree shows (0: all).
     tree_cap: u8,
+    graph_every: u8,
     /// The newest graph point had (0: none yet, so all the daemon has).
     graphs_last: f64,
     /// How many points to ask for: what the daemon says it can answer,
@@ -320,6 +328,7 @@ impl Loop {
             updates: Default::default(),
             search_tab: 0,
             tree_cap: 0,
+            graph_every: 3,
             graphs_last: 0.0,
             graph_width: GRAPH_WIDTH,
             chat: false,
@@ -480,6 +489,9 @@ impl Loop {
                 self.search_tab = id;
                 self.due.search = None;
             }
+            Cmd::GraphEvery(secs) => {
+                self.graph_every = secs;
+            }
             Cmd::TreeCap(cap) => {
                 self.tree_cap = cap;
                 self.due.tree = None;
@@ -612,7 +624,7 @@ impl Loop {
             self.due.stats = Some(Instant::now());
             let _ = self.out.send(Update::Stats(Box::new(s)));
         }
-        if stale(self.due.graphs, secs(1)) {
+        if self.graph_every > 0 && stale(self.due.graphs, secs(self.graph_every.into())) {
             let g = c.stats_graphs(self.graphs_last, 1, self.graph_width)?;
             self.due.graphs = Some(Instant::now());
             if let Some(g) = g {

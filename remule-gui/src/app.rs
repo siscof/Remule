@@ -81,6 +81,9 @@ pub struct Settings {
     /// The searches remembered at all (aMule's "Remember search
     /// history"); turned off, the list is forgotten.
     pub keep_search_history: bool,
+    /// How often the graphs take new points, seconds (aMule's
+    /// `StatGraphsInterval`, 3; 0 stops them).
+    pub graph_seconds: u8,
 }
 
 /// How many searches are remembered.
@@ -158,6 +161,7 @@ impl Default for Settings {
             show_bars: true,
             category_infos: true,
             keep_search_history: true,
+            graph_seconds: 3,
             sorting: Default::default(),
             hidden_columns: Default::default(),
             search_history: Vec::new(),
@@ -721,6 +725,7 @@ impl App {
         let worker = Worker::spawn(cc.egui_ctx.clone());
         worker.set_page(settings.page);
         worker.set_tree_cap(settings.client_versions);
+        worker.set_graph_every(settings.graph_seconds);
         let mut app = App {
             settings,
             worker,

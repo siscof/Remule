@@ -4429,6 +4429,26 @@ impl App {
                         ui.selectable_value(&mut self.graph_span, secs, label);
                     }
                 });
+            // aMule's graph "Update delay" (`StatGraphsInterval`).
+            ui.separator();
+            ui.label("new points every");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut self.settings.graph_seconds)
+                        .range(0..=120)
+                        .custom_formatter(|v, _| {
+                            if v == 0.0 {
+                                "never".to_owned()
+                            } else {
+                                format!("{v} s")
+                            }
+                        }),
+                )
+                .on_hover_text("How often the graphs ask the daemon for new points (0: they stop)")
+                .changed()
+            {
+                self.worker.set_graph_every(self.settings.graph_seconds);
+            }
             if self.graph_kind.has_running_average() {
                 ui.separator();
                 ui.label("running average over");

@@ -202,15 +202,24 @@ pub fn matches(filter: &str, text: &str) -> bool {
 }
 
 /// A list's filter box: what is typed, a ✖ to clear it. `shown` of
-/// `total` rows pass.
+/// `total` rows pass. Ctrl+F puts the keys in it.
 pub fn filter_box(ui: &mut Ui, salt: &str, filter: &mut String, shown: usize, total: usize) {
     ui.push_id(salt, |ui| {
         ui.label("🔎");
-        ui.add(
+        let edit = ui.add(
             egui::TextEdit::singleline(filter)
-                .hint_text("filter")
+                .hint_text("filter (Ctrl+F)")
                 .desired_width(160.0),
         );
+        // Ctrl+F: the first filter of the page takes the keys.
+        let taken = egui::Id::new("filter_box_ctrl_f");
+        let frame = ui.ctx().cumulative_pass_nr();
+        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F))
+            && ui.data(|d| d.get_temp::<u64>(taken)) != Some(frame)
+        {
+            ui.data_mut(|d| d.insert_temp(taken, frame));
+            edit.request_focus();
+        }
         if !filter.is_empty() {
             if ui
                 .small_button("✖")

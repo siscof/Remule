@@ -44,6 +44,8 @@ pub struct ChatState {
     /// The tab shown, by its index in `chats`.
     pub open: Option<usize>,
     pub input: String,
+    /// A peer to open a conversation with, as ip:port.
+    pub new_peer: String,
     /// The cursor to ask the daemon with: its newest message id seen.
     pub cursor: u32,
 }
@@ -189,10 +191,29 @@ pub fn panel(ui: &mut Ui, st: &mut ChatState, enabled: bool) -> Option<ChatActio
         ui.label("This daemon keeps no chat sessions for remote GUIs.");
         return None;
     }
+    // `CChatWnd`'s address field: a conversation with a peer known by its
+    // address only; the daemon dials it with the first message.
+    ui.horizontal(|ui| {
+        ui.label("Write to:");
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut st.new_peer)
+                .hint_text("ip:port")
+                .desired_width(150.0),
+        );
+        let peer = crate::pages::parse_peer(&st.new_peer);
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let open = ui
+            .add_enabled(peer.is_some(), egui::Button::new("Open"))
+            .clicked();
+        if let Some((ip, port)) = peer.filter(|_| open || enter) {
+            st.open_with(ChatTarget::new(None, ip, port), "");
+            st.new_peer.clear();
+        }
+    });
     if st.chats.is_empty() {
         ui.label(
             "No conversations. Messages from peers show here; write to one with \
-             \"Send message\" in the friend or client lists.",
+             \"Send message\" in the friend or client lists, or by address above.",
         );
         return None;
     }
@@ -417,5 +438,30 @@ mod tests {
         );
         let c = &st.chats[0];
         assert_eq!((c.client, c.friend, c.connected), (None, Some(9), false));
+    }
+
+    /// A conversation opened by address: titled by it, and the daemon's
+    /// provisional session for that route is the same tab.
+    #[test]
+    fn a_conversation_opened_by_address_is_the_daemons_by_route() {
+        let mut st = ChatState::default();
+        st.open_with(ChatTarget::new(None, [203, 0, 113, 42], 4662), "");
+        assert_eq!(st.chats[0].title(), "203.0.113.42:4662");
+        let x = ChatSession {
+            gui_id: remule_ec::chat::gui_id([203, 0, 113, 42], 4662),
+            last_msg_id: 1,
+            messages: vec![msg(1, true, "hello")],
+            ..Default::default()
+        };
+        st.merge(
+            ChatSessions {
+                last_msg_id: 1,
+                sessions: vec![x],
+            },
+            true,
+        );
+        assert_eq!(st.chats.len(), 1);
+        assert!(!st.chats[0].local);
+        assert_eq!((st.open, st.chats[0].messages.len()), (Some(0), 1));
     }
 }

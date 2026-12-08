@@ -2744,7 +2744,7 @@ fn friend_id(f: &remule_ec::updates::Friend) -> u64 {
 }
 
 /// "a.b.c.d:port" as the four bytes and the port.
-fn parse_peer(s: &str) -> Option<([u8; 4], u16)> {
+pub(crate) fn parse_peer(s: &str) -> Option<([u8; 4], u16)> {
     let a: std::net::SocketAddrV4 = s.trim().parse().ok()?;
     Some((a.ip().octets(), a.port()))
 }

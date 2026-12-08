@@ -170,6 +170,25 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         "Unknown chat target",
     )?;
     println!("ok: chat to an unknown peer refused as aMule refuses it");
+    // By address only (TEST-NET-3, never reached): a provisional session,
+    // no hash told, the message kept; then closed.
+    let route = remule_ec::chat::ChatTarget::new(None, [203, 0, 113, 42], 4662);
+    let id = c.chat_send(route, "gui_check hello").map_err(e)?;
+    check(
+        id == route.gui_id,
+        format!("sent to {id:#x}, not {:#x}", route.gui_id),
+    )?;
+    let s = c.chat_messages(route, 0).map_err(e)?;
+    check(
+        s.peer_hash.is_none()
+            && s.messages
+                .iter()
+                .any(|m| m.outgoing && m.text == "gui_check hello"),
+        format!("the provisional session: {s:?}"),
+    )?;
+    c.chat_close(route).map_err(e)?;
+    refused(c.chat_close(route), "No such chat session")?;
+    println!("ok: a conversation by address opened, kept and closed");
 
     // The About window's update check: started, or refused with a reason
     // (throttled, or a daemon built without it).

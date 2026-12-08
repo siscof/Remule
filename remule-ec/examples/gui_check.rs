@@ -914,6 +914,10 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     until(&mut c, 10, "the added server removed", &|c| Ok(!added(c)?))?;
     println!("ok: a server added by address, then removed");
 
+    // The IP filter reloaded, as the Networks page's button asks.
+    c.ipfilter_reload().map_err(e)?;
+    println!("ok: the IP filter reloaded");
+
     if shutdown {
         // As the GUI's ⏻ asks it.
         c.shutdown().map_err(e)?;

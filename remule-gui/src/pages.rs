@@ -2079,6 +2079,17 @@ impl App {
                     ui.label(k.address());
                 },
             },
+            // `COLUMN_HISTORY_FIRST_SEEN`: blank for an older record.
+            Col {
+                title: "First seen",
+                width: Column::initial(100.0),
+                cmp: |a, b| a.0.first_seen.cmp(&b.0.first_seen),
+                show: |ui, (k, _)| {
+                    if let Some(t) = k.first_seen.filter(|&t| t > 0) {
+                        ui.label(crate::details::ago(t, crate::details::now()));
+                    }
+                },
+            },
         ];
         let mut copy_hash = None;
         let mut write = None;

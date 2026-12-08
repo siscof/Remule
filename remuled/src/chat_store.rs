@@ -224,11 +224,13 @@ pub fn encode_session(s: &Session, cursor: u32, hash_cap: bool, links: Links) ->
     if let Some(h) = s.hash.filter(|_| hash_cap) {
         t = t.with(Tag::hash(EC_TAG_CHAT_PEER_HASH, h.0));
     }
-    if let Some((ecid, connected)) = links.client {
-        t = t
-            .with(int(EC_TAG_CLIENT, ecid.into()))
-            .with(int(EC_TAG_CLIENT_CONNECTED, connected.into()));
+    // Connected or not, always told: aMule has a client for a peer it
+    // dials (so says "not connected"), remuled only a connection attempt.
+    if let Some((ecid, _)) = links.client {
+        t = t.with(int(EC_TAG_CLIENT, ecid.into()));
     }
+    let connected = links.client.is_some_and(|(_, c)| c);
+    t = t.with(int(EC_TAG_CLIENT_CONNECTED, connected.into()));
     t = t.with(int(EC_TAG_CHAT_CAPTCHA_ID, 0));
     if let Some(f) = links.friend {
         t = t.with(int(EC_TAG_FRIEND, f.into()));
@@ -462,6 +464,12 @@ mod tests {
         let t = t.tag(EC_TAG_CHAT_SESSION).unwrap();
         assert!(t.child(EC_TAG_CHAT_PEER_HASH).is_none());
         assert_eq!(t.child(EC_TAG_CHAT_PEER_NAME).unwrap().as_str(), "");
+        assert!(t.child(EC_TAG_CLIENT).is_none());
+        assert_eq!(
+            t.child(EC_TAG_CLIENT_CONNECTED).map(Tag::as_int),
+            Some(0),
+            "told offline"
+        );
         s.add_incoming(Some(A), "alice", Some(at(9)), "hi", 7);
         assert_eq!(s.sessions().count(), 1);
         assert_eq!(

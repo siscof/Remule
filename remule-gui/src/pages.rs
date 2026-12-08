@@ -4429,6 +4429,12 @@ impl App {
                         ui.selectable_value(&mut self.graph_span, secs, label);
                     }
                 });
+            if self.graph_kind == crate::app::GraphKind::Connections {
+                ui.separator();
+                ui.label("scale");
+                ui.add(egui::DragValue::new(&mut self.settings.connections_scale).range(2..=200))
+                    .on_hover_text("The connections shown at the top of the graph, at least");
+            }
             // aMule's graph "Update delay" (`StatGraphsInterval`).
             ui.separator();
             ui.label("new points every");
@@ -4481,6 +4487,13 @@ impl App {
             Color32::from_rgb(220, 120, 50),
             Color32::from_rgb(90, 170, 90),
         ];
+        // aMule's "Connections Graph Scale" (`VariousStatisticsMaxValue`):
+        // the connections graph's height at least that many.
+        let top = if kind == crate::app::GraphKind::Connections {
+            f64::from(self.settings.connections_scale)
+        } else {
+            0.0
+        };
         Plot::new(("graph", kind.label()))
             .height(graph_h)
             .legend(Legend::default())
@@ -4488,6 +4501,7 @@ impl App {
             .allow_zoom(false)
             .allow_scroll(false)
             .include_y(0.0)
+            .include_y(top)
             .y_axis_label(kind.unit())
             .x_axis_formatter(|m, _| {
                 let s = m.value.max(0.0) as u64;

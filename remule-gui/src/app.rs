@@ -87,6 +87,9 @@ pub struct Settings {
     /// How often the statistics tree is read while shown, seconds (aMule's
     /// `statsInterval`: 5 to 100, 30 by default).
     pub tree_seconds: u8,
+    /// The connections graph's top (aMule's `VariousStatisticsMaxValue`:
+    /// 2 to 200, 100 by default).
+    pub connections_scale: u8,
 }
 
 /// How many searches are remembered.
@@ -166,6 +169,7 @@ impl Default for Settings {
             keep_search_history: true,
             graph_seconds: 3,
             tree_seconds: 30,
+            connections_scale: 100,
             sorting: Default::default(),
             hidden_columns: Default::default(),
             search_history: Vec::new(),

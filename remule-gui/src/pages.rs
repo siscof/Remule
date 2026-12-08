@@ -1603,7 +1603,8 @@ impl App {
             },
         ];
         let mut swap = None;
-        table::show(
+        let mut details = None;
+        let dbl = table::show(
             ui,
             "sources",
             &mut self.clients_table,
@@ -1611,6 +1612,10 @@ impl App {
             |(c, ..)| u64::from(c.ecid),
             &cols,
             |ui, (c, other, _), _sel| {
+                if ui.button("Details…").clicked() {
+                    details = Some(crate::details::client(c));
+                    ui.close_menu();
+                }
                 // `GenericClientListCtrl`'s "Swap to this file", for a
                 // source asked for another file.
                 if other.is_some() && ui.button("Swap to this file").clicked() {
@@ -1624,6 +1629,13 @@ impl App {
                 crate::bars::legend_menu(ui, &[crate::bars::Legend::SourceParts]);
             },
         );
+        // `CGenericClientListCtrl::OnItemActivated`: its details.
+        if let Some((c, ..)) = dbl.and_then(|i| shown.get(i)) {
+            details = Some(crate::details::client(c));
+        }
+        if details.is_some() {
+            self.details = details;
+        }
         if let Some(ecid) = swap {
             let (hash, name) = (f.hash, f.name.clone());
             self.worker.job(move |c| {

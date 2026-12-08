@@ -1640,8 +1640,10 @@ impl App {
                 crate::bars::legend_menu(ui, &[crate::bars::Legend::SourceParts]);
             },
         );
-        // `CGenericClientListCtrl::OnItemActivated`: its details.
-        if let Some((c, ..)) = dbl.and_then(|i| shown.get(i)) {
+        // `CGenericClientListCtrl::OnItemActivated`, and a middle click
+        // (`OnMouseMiddleClick`): its details.
+        let picked = dbl.or(self.clients_table.middle_clicked);
+        if let Some((c, ..)) = picked.and_then(|i| shown.get(i)) {
             details = Some(crate::details::client(c));
         }
         if details.is_some() {
@@ -2056,8 +2058,10 @@ impl App {
                 }
             },
         );
-        // `CGenericClientListCtrl::OnItemActivated`: its details.
-        if let Some((c, _)) = dbl.and_then(|i| shown.get(i)) {
+        // `CGenericClientListCtrl::OnItemActivated`, and a middle click
+        // (`OnMouseMiddleClick`): its details.
+        let picked = dbl.or(self.clients_table.middle_clicked);
+        if let Some((c, _)) = picked.and_then(|i| shown.get(i)) {
             details = Some(crate::details::client(c));
         }
         if let Some(ecid) = browse {

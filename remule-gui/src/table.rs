@@ -34,6 +34,9 @@ pub struct TableState {
     /// sorting it was for.
     pub held: Vec<u64>,
     pub held_for: Option<(usize, bool)>,
+    /// The row middle-clicked in the last drawing (an index into the
+    /// items), for the lists that act on it, as aMule's client lists do.
+    pub middle_clicked: Option<usize>,
 }
 
 /// Rows re-sorted as their values change (aMule's live column sorting);
@@ -72,6 +75,7 @@ impl TableState {
             fit_widths: false,
             held: Vec::new(),
             held_for: None,
+            middle_clicked: None,
         }
     }
 
@@ -205,6 +209,7 @@ fn show_in<T>(
     mut menu: impl FnMut(&mut Ui, &T, &BTreeSet<u64>),
     parent_of: Option<fn(&T) -> Option<u64>>,
 ) -> Option<usize> {
+    state.middle_clicked = None;
     let mut order = order(state, items, id_of, cols, parent_of);
     // Not live: the rows where they were, until the sorting changes. (A
     // list of rows and their children is always sorted afresh.)
@@ -332,6 +337,13 @@ fn show_in<T>(
                 }
                 if resp.double_clicked() {
                     double = Some(idx);
+                }
+                // The row middle-clicked chosen alone
+                // (`OnMouseMiddleClick`).
+                if resp.middle_clicked() {
+                    state.selected.clear();
+                    state.selected.insert(id);
+                    state.middle_clicked = Some(idx);
                 }
                 resp.context_menu(|ui| menu(ui, item, &state.selected));
             });

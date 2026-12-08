@@ -244,6 +244,9 @@ enum Command {
         /// Only list what is there.
         #[arg(long)]
         list: bool,
+        /// The temp folder to bring them into (remuled's or aMule's Temp).
+        #[arg(long)]
+        temp: Option<PathBuf>,
     },
     /// List a peer's shared files ("View Files"), folder by folder when it
     /// shares by folder.
@@ -462,13 +465,15 @@ fn main() -> ExitCode {
             reask,
             show_shares,
         })),
-        Command::Import { from, list } => match import::run(import::ImportArgs { from, list }) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("remule: {e}");
-                ExitCode::from(1)
+        Command::Import { from, list, temp } => {
+            match import::run(import::ImportArgs { from, list, temp }) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("remule: {e}");
+                    ExitCode::from(1)
+                }
             }
-        },
+        }
         Command::Share {
             dirs,
             config,

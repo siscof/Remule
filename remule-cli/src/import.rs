@@ -65,6 +65,57 @@ pub struct ImportArgs {
     pub from: PathBuf,
     /// Only list what would be imported.
     pub list: bool,
+    /// The temp folder to bring them into (remuled's, or aMule's).
+    pub temp: Option<PathBuf>,
+}
+
+/// `CPartFile::CreatePartFile`'s number: the first from 1 whose
+/// `%03u.part.met` and `.part` are both free in `temp`.
+pub fn next_free_number(temp: &Path) -> u32 {
+    (1..)
+        .find(|n| {
+            !temp.join(format!("{n:03}.part.met")).exists()
+                && !temp.join(format!("{n:03}.part")).exists()
+        })
+        .unwrap_or(1)
+}
+
+/// `performConvertToeMule` for a download whose data is one file (aMule's,
+/// eMule's or eDonkey's old layout): the data copied to `NNN.part` (an
+/// empty one when there is none, as aMule makes it) and the met written
+/// beside it in aMule's layout, dated with the copy's time so it is not
+/// hashed again. The new met's path.
+pub fn import_one(f: &Found, temp: &Path) -> Result<PathBuf, String> {
+    let (layout, file) = f.read.as_ref().map_err(|e| e.clone())?;
+    if *layout == Layout::Splitted {
+        return Err("split eDonkey downloads are not imported yet".into());
+    }
+    let from = f.met.parent().unwrap_or(Path::new("."));
+    let n = next_free_number(temp);
+    let data = temp.join(format!("{n:03}.part"));
+    let met = temp.join(format!("{n:03}.part.met"));
+    let old = from.join(format!("{}.part", f.index));
+    let copied = if old.exists() {
+        std::fs::copy(&old, &data).map(drop)
+    } else {
+        std::fs::File::create(&data).map(drop)
+    };
+    copied.map_err(|e| format!("{}: {e}", data.display()))?;
+    write_met(file, &data, &met).inspect_err(|_| {
+        let _ = std::fs::remove_file(&data);
+    })?;
+    Ok(met)
+}
+
+/// The met written in aMule's layout, its date the data file's mtime.
+fn write_met(file: &PartFile, data: &Path, met: &Path) -> Result<(), String> {
+    let mut bytes = file.to_met().write();
+    let when = std::fs::metadata(data)
+        .map(|m| remule_core::shared::mtime(&m))
+        .map_err(|e| format!("{}: {e}", data.display()))?;
+    ed2k_formats::part_met::patch_mtime(&mut bytes, when)
+        .map_err(|_| "the met written is too short".to_owned())?;
+    std::fs::write(met, bytes).map_err(|e| format!("{}: {e}", met.display()))
 }
 
 pub fn run(a: ImportArgs) -> Result<(), String> {
@@ -73,19 +124,41 @@ pub fn run(a: ImportArgs) -> Result<(), String> {
         println!("{}: no .part.met files", a.from.display());
         return Ok(());
     }
+    if a.list {
+        for f in &found {
+            match &f.read {
+                Ok((layout, p)) => println!(
+                    "{}  {}  {} bytes  {}  [{}]",
+                    f.index,
+                    p.hash,
+                    p.size,
+                    p.name,
+                    layout_name(*layout)
+                ),
+                Err(e) => println!("{}  cannot be imported: {e}", f.index),
+            }
+        }
+        return Ok(());
+    }
+    let temp = a
+        .temp
+        .ok_or("--temp TEMP is needed to import (or --list to look)")?;
+    std::fs::create_dir_all(&temp).map_err(|e| format!("{}: {e}", temp.display()))?;
+    let mut ok = 0;
     for f in &found {
-        match &f.read {
-            Ok((layout, p)) => println!(
-                "{}  {}  {} bytes  {}  [{}]",
-                f.index,
-                p.hash,
-                p.size,
-                p.name,
-                layout_name(*layout)
-            ),
-            Err(e) => println!("{}  cannot be imported: {e}", f.index),
+        match import_one(f, &temp) {
+            Ok(met) => {
+                ok += 1;
+                println!("{}  imported as {}", f.index, met.display());
+            }
+            Err(e) => println!("{}  not imported: {e}", f.index),
         }
     }
+    println!(
+        "{ok} of {} download(s) imported into {}",
+        found.len(),
+        temp.display()
+    );
     Ok(())
 }
 
@@ -120,6 +193,34 @@ mod tests {
             ..Default::default()
         };
         f.to_met().write()
+    }
+
+    /// A download brought in under the next free number, its data and met
+    /// side by side, the met in aMule's layout and dated by the data.
+    #[test]
+    fn a_download_is_imported_under_the_next_number() {
+        let from = Dir::new("from");
+        let temp = Dir::new("temp");
+        std::fs::write(from.0.join("007.part.met"), met_bytes("a.iso", 10, 7)).unwrap();
+        std::fs::write(from.0.join("007.part"), b"0123456789").unwrap();
+        std::fs::write(temp.0.join("001.part.met"), b"taken").unwrap();
+        let found = scan(&from.0).unwrap();
+        let met = import_one(&found[0], &temp.0).unwrap();
+        assert_eq!(met, temp.0.join("002.part.met"));
+        assert_eq!(
+            std::fs::read(temp.0.join("002.part")).unwrap(),
+            b"0123456789"
+        );
+        let (layout, back) = read_met(&met).unwrap();
+        assert_eq!(
+            (layout, back.name.as_str(), back.size),
+            (Layout::Amule, "a.iso", 10)
+        );
+        let mtime =
+            remule_core::shared::mtime(&std::fs::metadata(temp.0.join("002.part")).unwrap());
+        assert_eq!(back.date, mtime, "dated by its data, not hashed again");
+        // The source is left as it was.
+        assert!(from.0.join("007.part").exists());
     }
 
     /// The mets of a folder are read, a broken one said so.

@@ -106,9 +106,13 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         !g.points.is_empty() && g.points.last().unwrap().timestamp == g.last,
         format!("{} points to {}", g.points.len(), g.last),
     )?;
+    // The lower bound is inclusive in both daemons: the newest point may
+    // come again (the GUI keeps only points newer than its own).
     let newer = c.stats_graphs(g.last, 1, 1800).map_err(e)?;
     check(
-        newer.as_ref().is_none_or(|n| n.last > g.last),
+        newer
+            .as_ref()
+            .is_none_or(|n| n.last >= g.last && n.points.len() < g.points.len().max(2)),
         format!("{:?} after {}", newer.map(|n| n.last), g.last),
     )?;
     println!(

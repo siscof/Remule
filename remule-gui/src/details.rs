@@ -226,6 +226,12 @@ pub fn client(c: &Peer) -> Details {
         ("Download speed", fmt::speed((c.down_speed * 1024.0) as u64)),
         ("Received from them", fmt::bytes(c.downloaded_total)),
         ("Received this session", fmt::bytes(c.transferred_down)),
+        // `ID_DRATIO`: what its credits earn it.
+        (
+            "DL/UP modifier",
+            c.score_ratio
+                .map_or_else(|| "-".into(), |r| format!("{r:.2}")),
+        ),
         ("Friend", if c.is_friend { "yes" } else { "no" }.into()),
         ("Connected", if c.connected { "yes" } else { "no" }.into()),
         // ClientDetailDialog's.

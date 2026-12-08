@@ -327,19 +327,25 @@ mod imp {
                 );
                 items.push(MenuItem::Separator);
             }
+            // `TRAY_MENU_SHOW` or `TRAY_MENU_HIDE`, by the window's state.
+            let shown = StandardItem {
+                label: if self.status.minimized {
+                    "Show remule-gui"
+                } else {
+                    "Hide remule-gui"
+                }
+                .into(),
+                activate: Box::new(|t: &mut Self| {
+                    if t.status.minimized {
+                        t.show()
+                    } else {
+                        t.hide()
+                    }
+                }),
+                ..Default::default()
+            };
             items.extend([
-                StandardItem {
-                    label: "Show remule-gui".into(),
-                    activate: Box::new(|t: &mut Self| t.show()),
-                    ..Default::default()
-                }
-                .into(),
-                StandardItem {
-                    label: "Minimize".into(),
-                    activate: Box::new(|t: &mut Self| t.hide()),
-                    ..Default::default()
-                }
-                .into(),
+                shown.into(),
                 MenuItem::Separator,
                 StandardItem {
                     label: "Quit".into(),

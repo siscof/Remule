@@ -1218,8 +1218,17 @@ impl App {
                     category_fields(ui, c);
                 }
                 ui.separator();
+                // `CCatDialog::OnBnClickedOk`: a name is needed.
+                let named = self
+                    .category_edit
+                    .as_ref()
+                    .is_some_and(|c| !c.title.trim().is_empty());
                 ui.horizontal(|ui| {
-                    if ui.button("Apply").clicked() {
+                    if ui
+                        .add_enabled(named, egui::Button::new("Apply"))
+                        .on_disabled_hover_text("You must specify a name for the category!")
+                        .clicked()
+                    {
                         apply = true;
                     }
                     if ui.button("Cancel").clicked() {
@@ -1228,7 +1237,8 @@ impl App {
                 });
             });
         if apply {
-            if let Some(c) = self.category_edit.take() {
+            if let Some(mut c) = self.category_edit.take() {
+                c.title = c.title.trim().to_owned();
                 self.worker.job(move |ec| {
                     ec.update_category(&c).map(|kept| match kept {
                         Some(dir) => format!(

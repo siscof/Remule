@@ -1835,6 +1835,17 @@ impl App {
                     ui.label(if c.hides_shared { "No" } else { "Yes" });
                 },
             },
+            // `ColumnUserFileNameDownload`: the download it is asked for,
+            // this one or, for an A4AF row, the other.
+            Col {
+                title: "Local file name",
+                width: Column::initial(160.0).clip(true),
+                cmp: |(_, a, _), (_, b, _)| a.cmp(b),
+                show: |ui, (_, other, _)| {
+                    let ours = SOURCES_OF.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    ui.label(other.clone().unwrap_or(ours));
+                },
+            },
         ];
         let mut swap = None;
         let mut details = None;

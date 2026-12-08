@@ -766,6 +766,37 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         debug.lines().count()
     );
 
+    // A category, as the transfers' tabs make one: created, its title and
+    // comment edited, deleted.
+    let before = c.categories().map_err(e)?;
+    let cat = remule_ec::model::Category {
+        title: "GUI check".into(),
+        comment: "made by gui_check".into(),
+        ..Default::default()
+    };
+    c.create_category(&cat).map_err(e)?;
+    let made = |c: &mut Client, title: &str| -> R<Option<remule_ec::model::Category>> {
+        Ok(c.categories()
+            .map_err(e)?
+            .into_iter()
+            .find(|x| x.title == title))
+    };
+    until(&mut c, 10, "the category listed", &|c| {
+        Ok(made(c, "GUI check")?.is_some())
+    })?;
+    let mut mine = made(&mut c, "GUI check")?.unwrap();
+    mine.title = "GUI check edited".into();
+    mine.comment = "edited".into();
+    c.update_category(&mine).map_err(e)?;
+    until(&mut c, 10, "the category edited", &|c| {
+        Ok(made(c, "GUI check edited")?.is_some_and(|x| x.comment == "edited"))
+    })?;
+    c.delete_category(mine.index).map_err(e)?;
+    until(&mut c, 10, "the category deleted", &|c| {
+        Ok(c.categories().map_err(e)?.len() == before.len())
+    })?;
+    println!("ok: a category created, edited and deleted");
+
     if shutdown {
         // As the GUI's ⏻ asks it.
         c.shutdown().map_err(e)?;

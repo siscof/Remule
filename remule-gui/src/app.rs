@@ -2106,9 +2106,12 @@ impl eframe::App for App {
         let stats = self.stats.as_ref().filter(|_| self.connected());
         let host = self.settings.host.clone();
         let (nick, me) = (&self.nick, &self.identity);
-        self.tray.sync(ctx, self.settings.tray, || {
-            crate::tray::status(stats, &host, nick, me)
-        });
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        self.tray
+            .sync(ctx, self.settings.tray, || crate::tray::TrayStatus {
+                minimized,
+                ..crate::tray::status(stats, &host, nick, me)
+            });
         for a in self.tray.take_actions() {
             self.tray_action(a);
         }

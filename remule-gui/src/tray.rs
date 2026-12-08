@@ -24,6 +24,8 @@ pub struct TrayStatus {
     /// The speed limits now, KiB/s (0: none), upload then download; None
     /// when no daemon.
     pub limits: Option<(u32, u32)>,
+    /// The window is minimized: a click shows it, else hides it.
+    pub minimized: bool,
 }
 
 /// The limits the tray's menu offers, KiB/s: none first.
@@ -55,6 +57,7 @@ pub fn status(
             online: None,
             info: Vec::new(),
             limits: None,
+            minimized: false,
         };
     };
     let c = &s.conn;
@@ -81,6 +84,7 @@ pub fn status(
         "Kad: off"
     };
     TrayStatus {
+        minimized: false,
         limits: Some(((s.ul_limit / 1024) as u32, (s.dl_limit / 1024) as u32)),
         info: client_info(s, nick, me),
         online: Some(c.ed2k_connected() || c.ed2k_connecting() || c.kad_running()),
@@ -190,6 +194,12 @@ mod imp {
     }
 
     impl RemuleTray {
+        fn hide(&self) {
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            self.ctx.request_repaint();
+        }
+
         /// An action for the window, which wakes to take it.
         fn ask(&self, a: TrayAction) {
             let _ = self.actions.send(a);
@@ -230,8 +240,13 @@ mod imp {
             }
         }
 
+        // `CMuleTrayIcon::SwitchShow`: shown when hidden, hidden when shown.
         fn activate(&mut self, _x: i32, _y: i32) {
-            self.show();
+            if self.status.minimized {
+                self.show();
+            } else {
+                self.hide();
+            }
         }
 
         fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -321,11 +336,7 @@ mod imp {
                 .into(),
                 StandardItem {
                     label: "Minimize".into(),
-                    activate: Box::new(|t: &mut Self| {
-                        t.ctx
-                            .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                        t.ctx.request_repaint();
-                    }),
+                    activate: Box::new(|t: &mut Self| t.hide()),
                     ..Default::default()
                 }
                 .into(),

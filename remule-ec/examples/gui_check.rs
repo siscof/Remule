@@ -898,6 +898,22 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     check(gone, "never: the friend removed")?;
     println!("ok: a friend added with its hash, given the slot, removed");
 
+    // A server added by its address, as the Networks page's form adds one
+    // (`EC_OP_SERVER_ADD`), then removed. TEST-NET-3, never reached.
+    const ADDED: [u8; 4] = [203, 0, 113, 11];
+    c.server_add("203.0.113.11:4667", "GUI check server")
+        .map_err(e)?;
+    let added = |c: &mut Client| -> R<bool> {
+        Ok(c.servers()
+            .map_err(e)?
+            .iter()
+            .any(|s| s.ip == ADDED && s.port == 4667))
+    };
+    until(&mut c, 10, "the server added by address", &|c| added(c))?;
+    c.server_remove(ADDED, 4667).map_err(e)?;
+    until(&mut c, 10, "the added server removed", &|c| Ok(!added(c)?))?;
+    println!("ok: a server added by address, then removed");
+
     if shutdown {
         // As the GUI's ⏻ asks it.
         c.shutdown().map_err(e)?;

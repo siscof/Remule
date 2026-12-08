@@ -932,6 +932,31 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     )?;
     println!("ok: the log cleared");
 
+    // The shared file deleted from disk, as the shared files' Delete from
+    // disk does (`EC_OP_KNOWNFILE_DELETE`, the file named by hash, ECID,
+    // folder and name as the daemon told them): gone from the list and the
+    // disk.
+    let gone_name = "gui check renamed.bin";
+    let sf = c
+        .shared_files()
+        .map_err(e)?
+        .into_iter()
+        .find(|f| f.name == gone_name)
+        .ok_or("the renamed shared file not listed")?;
+    c.delete_from_disk(&sf).map_err(e)?;
+    until(&mut c, 10, "the shared file unshared", &|c| {
+        Ok(!c
+            .shared_files()
+            .map_err(e)?
+            .iter()
+            .any(|f| f.hash == sf.hash))
+    })?;
+    check(
+        !incoming.join(gone_name).exists(),
+        "the shared file still on disk",
+    )?;
+    println!("ok: a shared file deleted from disk");
+
     if shutdown {
         // As the GUI's ⏻ asks it.
         c.shutdown().map_err(e)?;

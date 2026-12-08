@@ -35,6 +35,9 @@ pub struct Settings {
     /// The look: light, dark or as the system has it; the text's size.
     pub theme: Theme,
     pub zoom: f32,
+    /// The transfer rates in the window title (aMule's
+    /// `ShowRatesOnTitle`): 0 not, 1 after the name, 2 before it.
+    pub rates_in_title: u8,
     /// Each list's sorting: its column and whether reversed, by the
     /// list's name.
     pub sorting: std::collections::BTreeMap<String, (usize, bool)>,
@@ -104,6 +107,7 @@ impl Default for Settings {
             profiles: Vec::new(),
             theme: Theme::System,
             zoom: 1.0,
+            rates_in_title: 0,
             sorting: Default::default(),
             hidden_columns: Default::default(),
             search_history: Vec::new(),
@@ -128,7 +132,8 @@ pub fn links_in(text: &str) -> Vec<String> {
 }
 
 /// The ed2k links of the rows selected on `page`: the downloads on
-/// Transfers, the shared files on Shared, none elsewhere.
+/// Transfers, the shared files on Shared, the results on Searches, the
+/// servers on Networks.
 fn selected_links(app: &App, page: Page) -> Vec<String> {
     match page {
         Page::Transfers => app
@@ -144,6 +149,22 @@ fn selected_links(app: &App, page: Page) -> Vec<String> {
             .filter(|f| app.shared_table.selected.contains(&u64::from(f.ecid)))
             .map(|f| f.ed2k_link.clone())
             .filter(|l| !l.is_empty())
+            .collect(),
+        Page::Searches => app
+            .search_results
+            .iter()
+            .filter(|r| app.search_table.selected.contains(&u64::from(r.ecid)))
+            .map(crate::pages::result_link)
+            .collect(),
+        Page::Networks => app
+            .servers
+            .iter()
+            .filter(|s| {
+                app.servers_table
+                    .selected
+                    .contains(&crate::pages::server_id(s))
+            })
+            .map(crate::pages::server_link)
             .collect(),
         _ => Vec::new(),
     }
@@ -390,6 +411,17 @@ pub struct App {
     pub downloads_filter: String,
     pub shared_filter: String,
     pub results_filter: String,
+    /// The filter's sense reversed, and known files hidden (aMule's
+    /// `CSearchListCtrl::SetFilter`).
+    pub results_invert: bool,
+    pub results_hide_known: bool,
+    /// The results queued from the list since the filter was last set:
+    /// still shown while known files are hidden, as aMule keeps them.
+    pub queued_here: std::collections::HashSet<remule_ec::model::Hash>,
+    /// No text field had the keys when this frame began: a key pressed is
+    /// for the lists (Enter in the search box both searches and lets go of
+    /// the keys in the same frame).
+    pub keys_free: bool,
     /// The category search results are downloaded into.
     pub search_category: u32,
     pub servers_filter: String,
@@ -536,6 +568,10 @@ impl App {
             downloads_filter: String::new(),
             shared_filter: String::new(),
             results_filter: String::new(),
+            results_invert: false,
+            results_hide_known: false,
+            queued_here: Default::default(),
+            keys_free: true,
             search_category: 0,
             servers_filter: String::new(),
             log_filter: String::new(),
@@ -586,7 +622,7 @@ impl App {
             friends_table: TableState::default(),
             chat: Default::default(),
             chat_enabled: false,
-            title: window_title(0),
+            title: window_title(0, 0, None),
             new_friend_addr: String::new(),
             new_friend_name: String::new(),
             search_results: Vec::new(),
@@ -923,6 +959,11 @@ impl App {
                     (Theme::Dark, "Dark"),
                 ] {
                     ui.radio_value(&mut self.settings.theme, t, label);
+                }
+                ui.separator();
+                ui.label(RichText::new("Rates in the title").strong());
+                for (m, label) in [(0, "Not shown"), (1, "After the name"), (2, "Before the name")] {
+                    ui.radio_value(&mut self.settings.rates_in_title, m, label);
                 }
                 ui.separator();
                 if ui.button("About remule-gui…").clicked() {
@@ -1344,6 +1385,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.keys_free = !ctx.wants_keyboard_input();
         ctx.set_theme(match self.settings.theme {
             Theme::System => egui::ThemePreference::System,
             Theme::Light => egui::ThemePreference::Light,
@@ -1355,7 +1397,13 @@ impl eframe::App for App {
         }
         self.drain_updates();
         // Messages waiting, in the window title (the taskbar shows it).
-        let title = window_title(self.chat.unread());
+        // The rates too, when asked for.
+        let rates = self
+            .stats
+            .as_ref()
+            .filter(|_| self.connected())
+            .map(|s| title_rates(s.ul_speed, s.dl_speed));
+        let title = window_title(self.chat.unread(), self.settings.rates_in_title, rates);
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
@@ -1415,13 +1463,36 @@ impl eframe::App for App {
     }
 }
 
-/// The window title: the messages waiting, when there are some.
-fn window_title(unread: usize) -> String {
-    match unread {
+/// The window title: the messages waiting, when there are some; the
+/// rates after the name (`rates_at` 1) or before it (2), as aMule's
+/// `ShowRatesOnTitle` puts them.
+fn window_title(unread: usize, rates_at: u8, rates: Option<String>) -> String {
+    let name = match unread {
         0 => "remule".to_owned(),
         1 => "remule (1 new message)".to_owned(),
         n => format!("remule ({n} new messages)"),
+    };
+    match (rates_at, rates) {
+        (1, Some(r)) => format!("{name} -- {r}"),
+        (2, Some(r)) => format!("{r} -- {name}"),
+        _ => name,
     }
+}
+
+/// The rates (bytes a second) as aMule's title shows them: KiB/s, MiB/s
+/// from 1 MiB/s, no unit for nothing.
+fn title_rates(up: u64, down: u64) -> String {
+    let one = |b: u64| {
+        let k = b as f64 / 1024.0;
+        if k >= 1024.0 {
+            format!("{:.1} MiB/s", k / 1024.0)
+        } else if k > 0.0 {
+            format!("{k:.1} KiB/s")
+        } else {
+            "0.0".to_owned()
+        }
+    };
+    format!("Up: {} | Down: {}", one(up), one(down))
 }
 
 #[cfg(test)]
@@ -1634,8 +1705,20 @@ mod shortcut_tests {
 mod title_tests {
     #[test]
     fn the_title_counts_the_messages_waiting() {
-        assert_eq!(super::window_title(0), "remule");
-        assert_eq!(super::window_title(1), "remule (1 new message)");
-        assert_eq!(super::window_title(3), "remule (3 new messages)");
+        assert_eq!(super::window_title(0, 0, None), "remule");
+        assert_eq!(super::window_title(1, 0, None), "remule (1 new message)");
+        assert_eq!(super::window_title(3, 0, None), "remule (3 new messages)");
+        let r = super::title_rates(2048, 3 * 1024 * 1024);
+        assert_eq!(r, "Up: 2.0 KiB/s | Down: 3.0 MiB/s");
+        assert_eq!(super::title_rates(0, 0), "Up: 0.0 | Down: 0.0");
+        assert_eq!(
+            super::window_title(0, 1, Some(r.clone())),
+            format!("remule -- {r}")
+        );
+        assert_eq!(
+            super::window_title(1, 2, Some(r.clone())),
+            format!("{r} -- remule (1 new message)")
+        );
+        assert_eq!(super::window_title(0, 0, Some(r)), "remule");
     }
 }

@@ -236,7 +236,7 @@ impl App {
             let edit = ui.add(
                 egui::TextEdit::singleline(&mut self.link_input)
                     .hint_text(
-                        "ed2k://|file|…|/ or magnet:?xt=urn:ed2k:…   (several: space-separated)",
+                        "ed2k://|file|…|/, ed2k://|server|…|/ or magnet:?xt=urn:ed2k:…   (several: space-separated; Ctrl+V anywhere)",
                     )
                     .desired_width(ui.available_width() - 70.0),
             );
@@ -1997,7 +1997,7 @@ impl App {
                 servers,
                 server_id,
                 &cols,
-                |ui, s, _sel| {
+                |ui, s, sel| {
                     if ui.button("Details…").clicked() {
                         server_details = Some(crate::details::server(s));
                         ui.close_menu();
@@ -2007,14 +2007,13 @@ impl App {
                         ui.close_menu();
                     }
                     if ui.button("Copy ed2k link").clicked() {
-                        copy(
-                            ui,
-                            format!(
-                                "ed2k://|server|{}|{}|/",
-                                s.address().split(':').next().unwrap_or(""),
-                                s.port
-                            ),
-                        );
+                        // Every server selected, as aMule copies them.
+                        let links: Vec<String> = servers
+                            .iter()
+                            .filter(|s| sel.contains(&server_id(s)))
+                            .map(server_link)
+                            .collect();
+                        copy(ui, links.join("\n"));
                         ui.close_menu();
                     }
                     ui.separator();
@@ -2383,6 +2382,7 @@ impl App {
                         &self.search.text,
                     );
                     self.search_results.clear();
+                    self.queued_here.clear();
                     self.search.running = true;
                     self.search_tab = 0;
                     self.more_exhausted.remove(&0);
@@ -2462,7 +2462,7 @@ impl App {
             let shown = self
                 .search_results
                 .iter()
-                .filter(|r| table::matches(&self.results_filter, &r.name))
+                .filter(|r| self.result_shown(r))
                 .count();
             table::filter_box(
                 ui,
@@ -2471,6 +2471,15 @@ impl App {
                 shown,
                 self.search_results.len(),
             );
+            let invert = ui
+                .checkbox(&mut self.results_invert, "Invert")
+                .on_hover_text("Show the results the filter does not match");
+            let known = ui
+                .checkbox(&mut self.results_hide_known, "Hide known files")
+                .on_hover_text("Hide the files already downloaded, downloading or cancelled");
+            if invert.changed() || known.changed() {
+                self.queued_here.clear();
+            }
         });
         ui.separator();
 
@@ -2537,7 +2546,7 @@ impl App {
         let results_shown: Vec<SearchResult> = self
             .search_results
             .iter()
-            .filter(|r| table::matches(&self.results_filter, &r.name))
+            .filter(|r| self.result_shown(r))
             .cloned()
             .collect();
         let results = &results_shown;
@@ -2559,14 +2568,7 @@ impl App {
                     copy_links = Some(
                         chosen
                             .iter()
-                            .map(|r| {
-                                format!(
-                                    "ed2k://|file|{}|{}|{}|/",
-                                    r.name.replace('|', "_"),
-                                    r.size,
-                                    model::hash_hex(&r.hash)
-                                )
-                            })
+                            .map(|r| result_link(r))
                             .collect::<Vec<_>>()
                             .join("\n"),
                     );
@@ -2587,6 +2589,17 @@ impl App {
         if let Some(i) = dbl {
             dl = Some(vec![results[i].hash]);
         }
+        // Enter: the selected results downloaded, as a double-click does.
+        if dl.is_none() && self.keys_free && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            let chosen: Vec<model::Hash> = results
+                .iter()
+                .filter(|r| self.search_table.selected.contains(&sr_id(r)))
+                .map(|r| r.hash)
+                .collect();
+            if !chosen.is_empty() {
+                dl = Some(chosen);
+            }
+        }
         if let Some(h) = dl {
             self.download(h);
         }
@@ -2596,7 +2609,18 @@ impl App {
         }
     }
 
+    /// Whether a search result passes the list's filter and its options.
+    fn result_shown(&self, r: &SearchResult) -> bool {
+        result_passes(
+            &self.results_filter,
+            self.results_invert,
+            self.results_hide_known && !self.queued_here.contains(&r.hash),
+            r,
+        )
+    }
+
     fn download(&mut self, hashes: Vec<model::Hash>) {
+        self.queued_here.extend(hashes.iter().copied());
         let n = hashes.len();
         // The category chosen, while it still exists.
         let cat = self
@@ -2849,6 +2873,30 @@ pub struct Confirm {
     pub names: Vec<String>,
     pub button: &'static str,
     pub job: crate::worker::Job,
+}
+
+/// A server's ed2k link, as `CServerListCtrl` copies it.
+pub fn server_link(s: &Server) -> String {
+    let ip = std::net::Ipv4Addr::from(s.ip);
+    format!("ed2k://|server|{ip}|{}|/", s.port)
+}
+
+/// A search result's ed2k link.
+pub fn result_link(r: &SearchResult) -> String {
+    format!(
+        "ed2k://|file|{}|{}|{}|/",
+        r.name.replace('|', "_"),
+        r.size,
+        model::hash_hex(&r.hash)
+    )
+}
+
+/// `CSearchListCtrl::IsFiltered`: the name matches the filter (or, with
+/// `invert`, does not; an empty filter is no filter either way), and with
+/// `hide_known` the file is new to us.
+fn result_passes(filter: &str, invert: bool, hide_known: bool, r: &SearchResult) -> bool {
+    let matched = filter.trim().is_empty() || table::matches(filter, &r.name) != invert;
+    matched && (!hide_known || r.status == 0)
 }
 
 /// A search result's colour, as aMule's search list has it: green for a
@@ -3211,5 +3259,60 @@ mod result_colour_tests {
         assert_eq!(result_palette(0, 10, false), rgb(0, 0, 50));
         assert_eq!(result_palette(0, 1000, false), rgb(0, 0, 180));
         assert_eq!(result_palette(0, 10, true), rgb(205, 205, 255));
+    }
+}
+
+#[cfg(test)]
+mod result_filter_tests {
+    use super::result_passes;
+    use remule_ec::model::SearchResult;
+
+    /// The filter, its inverse, and known files hidden.
+    #[test]
+    fn results_filtered_as_amule_filters_them() {
+        let r = |name: &str, status| SearchResult {
+            name: name.into(),
+            status,
+            ..Default::default()
+        };
+        let iso = r("Debian 12.iso", 0);
+        let known = r("Debian 11.iso", 1);
+        assert!(result_passes("debian", false, false, &iso));
+        assert!(!result_passes("debian", true, false, &iso));
+        assert!(result_passes("ubuntu", true, false, &iso));
+        assert!(
+            result_passes("", true, false, &iso),
+            "no filter, nothing inverted"
+        );
+        assert!(result_passes("debian", false, false, &known));
+        assert!(!result_passes("debian", false, true, &known));
+        assert!(result_passes("debian", false, true, &iso));
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use remule_ec::model::{SearchResult, Server};
+
+    /// A server's link as aMule copies it; a result's with its name made
+    /// safe for the link.
+    #[test]
+    fn links_copied_as_amule_copies_them() {
+        let s = Server {
+            ip: [10, 0, 0, 1],
+            port: 4661,
+            ..Default::default()
+        };
+        assert_eq!(super::server_link(&s), "ed2k://|server|10.0.0.1|4661|/");
+        let r = SearchResult {
+            name: "a|b.iso".into(),
+            size: 5,
+            hash: [0xAB; 16],
+            ..Default::default()
+        };
+        assert_eq!(
+            super::result_link(&r),
+            format!("ed2k://|file|a_b.iso|5|{}|/", "AB".repeat(16))
+        );
     }
 }

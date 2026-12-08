@@ -494,6 +494,25 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         .map_err(e)?;
     println!("ok: the server made static and high by its ECID, then as it was");
 
+    // A server link pasted, as the GUI adds it (`EC_OP_ADD_LINK`): the
+    // server listed, then removed. TEST-NET-3, never reached, and not
+    // among the ranges aMule's `IsGoodIP` refuses (192.0.2.0/24 is).
+    const LINKED: [u8; 4] = [203, 0, 113, 10];
+    c.add_links(&["ed2k://|server|203.0.113.10|4665|/".to_owned()])
+        .map_err(e)?;
+    let listed = |c: &mut Client| -> R<bool> {
+        Ok(c.servers()
+            .map_err(e)?
+            .iter()
+            .any(|s| s.ip == LINKED && s.port == 4665))
+    };
+    until(&mut c, 10, "the linked server listed", &|c| listed(c))?;
+    c.server_remove(LINKED, 4665).map_err(e)?;
+    until(&mut c, 10, "the linked server removed", &|c| {
+        Ok(!listed(c)?)
+    })?;
+    println!("ok: a server link added the server, then it was removed");
+
     // The servers' messages, read and cleared.
     c.server_info().map_err(e)?;
     c.clear_server_info().map_err(e)?;

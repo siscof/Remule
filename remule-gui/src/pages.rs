@@ -1442,6 +1442,7 @@ impl App {
         let mut delete = None;
         let mut edit = None;
         let mut all: Option<(PartFileCmd, u32)> = None;
+        let mut cancel_all: Option<u32> = None;
         ui.horizontal(|ui| {
             for c in &self.categories {
                 let (name, color) = if c.index == 0 {
@@ -1486,6 +1487,14 @@ impl App {
                             all = Some((cmd, c.index));
                             ui.close_menu();
                         }
+                    }
+                    // `OnSetCatStatus`'s MP_CANCEL, asked first.
+                    if ui
+                        .add_enabled(n > 0, egui::Button::new("Cancel all…"))
+                        .clicked()
+                    {
+                        cancel_all = Some(c.index);
+                        ui.close_menu();
                     }
                     if c.index != 0 {
                         ui.separator();
@@ -1533,6 +1542,25 @@ impl App {
         });
         if edit.is_some() {
             self.category_edit = edit;
+        }
+        if let Some(cat) = cancel_all {
+            let files: Vec<&PartFile> = self
+                .downloads
+                .iter()
+                .filter(|f| in_category(f, cat) && !f.is_complete())
+                .collect();
+            let t: Vec<_> = files.iter().map(|f| (f.hash, f.ecid)).collect();
+            self.confirm = Some(Confirm {
+                title: "Confirmation Required",
+                question: "Are you sure you wish to cancel and delete all files in this category?"
+                    .into(),
+                names: files.iter().map(|f| f.name.clone()).collect(),
+                button: "Cancel them",
+                job: Box::new(move |c| {
+                    c.partfile_cmd(PartFileCmd::Cancel, &t)
+                        .map(|()| format!("Cancelled {} download(s)", t.len()))
+                }),
+            });
         }
         if let Some((cmd, cat)) = all {
             let t: Vec<_> = self

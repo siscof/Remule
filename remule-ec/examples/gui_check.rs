@@ -57,9 +57,10 @@ fn check(cond: bool, what: impl Into<String>) -> R<()> {
 }
 
 fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -> R<()> {
-    // As the GUI connects: its own name, nothing more advertised.
+    // As the GUI connects: its own name, and the chat it keeps.
     let mut opts = ConnectOptions::new(host, port, srp::password_digest(password));
     opts.client_name = "remule-gui".into();
+    opts.capabilities = vec![EC_TAG_CAN_CHAT_SESSIONS, EC_TAG_CAN_CHAT_PEER_HASH];
     let mut c = Client::connect(&opts).map_err(e)?;
     println!("ok: logged in to {}", c.info().version);
 
@@ -134,6 +135,41 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     )?;
     let lookups = c.kad_lookups().map_err(e)?;
     println!("ok: {} Kad lookups reported", lookups.len());
+
+    // Chat: offered as asked; the sessions listed; a peer with no route
+    // cannot be written to, a session not had cannot be closed or read.
+    check(
+        c.info().echoed(EC_TAG_CAN_CHAT_SESSIONS) && c.info().echoed(EC_TAG_CAN_CHAT_PEER_HASH),
+        "no chat capabilities at login",
+    )?;
+    let chats = c.chat_sessions(0).map_err(e)?;
+    println!(
+        "ok: {} chat sessions, the last message {}",
+        chats.sessions.len(),
+        chats.last_msg_id
+    );
+    let nobody = remule_ec::chat::ChatTarget {
+        hash: Some([0x5A; 16]),
+        gui_id: 0,
+    };
+    let refused = |r: Result<(), remule_ec::Error>, want: &str| -> R<()> {
+        match r {
+            Err(remule_ec::Error::Failed(m)) if m == want => Ok(()),
+            other => Err(format!("{other:?}, not {want:?}")),
+        }
+    };
+    refused(
+        c.chat_send(nobody, "hello").map(drop),
+        "Chat unavailable: peer identity or route is not available",
+    )?;
+    refused(c.chat_close(nobody), "No such chat session")?;
+    refused(c.chat_messages(nobody, 0).map(drop), "No such chat session")?;
+    refused(
+        c.chat_send(remule_ec::chat::ChatTarget::default(), "hello")
+            .map(drop),
+        "Unknown chat target",
+    )?;
+    println!("ok: chat to an unknown peer refused as aMule refuses it");
 
     // The About window's update check: started, or refused with a reason
     // (throttled, or a daemon built without it).

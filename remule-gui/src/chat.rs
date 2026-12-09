@@ -199,7 +199,8 @@ impl Same for ChatTarget {
 /// What the user did in the panel.
 pub enum ChatAction {
     Send(ChatTarget, String),
-    Close(ChatTarget),
+    /// Conversations forgotten: one, all, or all but one.
+    Close(Vec<ChatTarget>),
     /// "View files": of the live client, else of the friend.
     Browse {
         client: Option<u32>,
@@ -256,9 +257,36 @@ pub fn panel(ui: &mut Ui, st: &mut ChatState, enabled: bool) -> Option<ChatActio
             } else {
                 RichText::new(label)
             };
-            if ui.selectable_label(st.open == Some(i), text).clicked() {
+            let r = ui.selectable_label(st.open == Some(i), text);
+            if r.clicked() {
                 clicked = Some(i);
             }
+            // `CChatWnd`'s tab menu: Close tab, Close other tabs, Close all.
+            r.context_menu(|ui| {
+                let all: Vec<ChatTarget> = st.chats.iter().map(|x| x.target).collect();
+                let others: Vec<ChatTarget> = st
+                    .chats
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| *j != i)
+                    .map(|(_, x)| x.target)
+                    .collect();
+                if ui.button("Close tab").clicked() {
+                    action = Some(ChatAction::Close(vec![c.target]));
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(!others.is_empty(), egui::Button::new("Close other tabs"))
+                    .clicked()
+                {
+                    action = Some(ChatAction::Close(others));
+                    ui.close_menu();
+                }
+                if ui.button("Close all tabs").clicked() {
+                    action = Some(ChatAction::Close(all));
+                    ui.close_menu();
+                }
+            });
         }
         if let Some(i) = clicked {
             st.show(i);
@@ -286,7 +314,7 @@ pub fn panel(ui: &mut Ui, st: &mut ChatState, enabled: bool) -> Option<ChatActio
                 .on_hover_text("Forget this conversation")
                 .clicked()
             {
-                action = Some(ChatAction::Close(c.target));
+                action = Some(ChatAction::Close(vec![c.target]));
             }
             let can_browse = c.client.is_some() || c.friend.is_some();
             if ui

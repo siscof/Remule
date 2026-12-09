@@ -50,6 +50,10 @@ pub struct Settings {
     /// When a download completes or a message comes while the window is
     /// not in front: ask for the user's attention (the taskbar flashes).
     pub attention: bool,
+    /// The site that tells about a file by its hash (aMule's
+    /// `StatsServerName`, `StatsServerURL`): "Get NAME for this file".
+    pub stats_site_name: String,
+    pub stats_site_url: String,
     /// The running average's window on the graphs, minutes (aMule's
     /// `StatsAverageMinutes`, 5 by default).
     pub average_minutes: u8,
@@ -122,6 +126,8 @@ impl Default for Settings {
             tray: true,
             attention: true,
             average_minutes: 5,
+            stats_site_name: "Shorty's ED2K stats".into(),
+            stats_site_url: "https://ed2k.shortypower.org/?hash=".into(),
             client_versions: 0,
             sorting: Default::default(),
             hidden_columns: Default::default(),
@@ -416,6 +422,24 @@ pub fn running_average(
     out
 }
 
+/// The points shown, as CSV: the time (seconds of the daemon's clock)
+/// and each line's value in the graph's unit, a row a point.
+pub fn graph_csv(kind: GraphKind, points: &[GraphPoint]) -> String {
+    let mut out = String::from("seconds");
+    for (name, _) in kind.lines() {
+        out += &format!(",{name} ({})", kind.unit());
+    }
+    out.push('\n');
+    for p in points {
+        out += &format!("{:.3}", p.timestamp);
+        for (_, value) in kind.lines() {
+            out += &format!(",{}", value(p));
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// Points added to the history: newer ones only, an hour kept.
 pub fn add_points(history: &mut VecDeque<GraphPoint>, points: Vec<GraphPoint>) {
     for p in points {
@@ -469,6 +493,11 @@ pub struct App {
     /// The daemon's last log line when we logged in
     /// (`EC_OP_GET_LAST_LOG_ENTRY`): the status bar's until a new one.
     pub last_log: String,
+    /// An export of shared files to a collection being saved: where, the
+    /// links, and whether a file there may be replaced.
+    pub export: Option<(String, Vec<String>, bool)>,
+    /// The daemon's user nick, read at login.
+    pub nick: String,
     pub notices: VecDeque<(Instant, bool, String)>,
 
     pub downloads: Vec<PartFile>,
@@ -555,6 +584,8 @@ pub struct App {
     pub more_exhausted: std::collections::HashSet<u32>,
     /// Each browse tab's state, as its progress last told it.
     pub browse_states: std::collections::HashMap<u32, remule_ec::model::BrowseStatus>,
+    /// The search results whose other names are shown, by ECID.
+    pub results_expanded: std::collections::HashSet<u32>,
     /// The preferences dialog: open, and the settings being edited (none
     /// until read).
     pub prefs_open: bool,
@@ -659,6 +690,8 @@ impl App {
             log: VecDeque::new(),
             attention_due: false,
             last_log: String::new(),
+            nick: String::new(),
+            export: None,
             notices: VecDeque::new(),
             downloads: Vec::new(),
             downloads_table: TableState::sorted_by(0, false),
@@ -715,6 +748,7 @@ impl App {
             search_tab: 0,
             more_exhausted: Default::default(),
             browse_states: Default::default(),
+            results_expanded: Default::default(),
             prefs_open: false,
             category_edit: None,
             comment_edit: None,
@@ -1001,6 +1035,7 @@ impl App {
                 Update::ServerIds(s) => self.server_ids = s,
                 Update::ServerInfo(t) => self.server_info = t,
                 Update::LastLog(l) => self.last_log = l,
+                Update::Nick(n) => self.nick = n,
                 Update::Friends(f) => {
                     self.friends_table
                         .retain(|id| f.iter().any(|x| u64::from(x.ecid) == id));
@@ -1147,6 +1182,18 @@ impl App {
                         "No tray answered on this desktop"
                     },
                 );
+                ui.menu_button("File statistics site", |ui| {
+                    ui.label("Offered as \"Get NAME for this file\" on search results and shared files");
+                    ui.horizontal(|ui| {
+                        ui.label("Name");
+                        ui.text_edit_singleline(&mut self.settings.stats_site_name);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("URL (the hash goes after it)");
+                        ui.text_edit_singleline(&mut self.settings.stats_site_url);
+                    });
+                    ui.label(RichText::new("An empty name offers none.").weak());
+                });
                 ui.checkbox(&mut self.settings.attention, "Ask for attention")
                     .on_hover_text(
                         "When a download completes or a message comes while the window is behind others",
@@ -1252,19 +1299,13 @@ impl App {
                 (None, None) => continue,
             };
             // A binary emulecollection read as one, never searched as text.
-            if crate::collection::is_binary(&bytes) {
-                match crate::collection::links(&bytes) {
-                    Some(l) => links.extend(l),
-                    None => self.notify(
-                        false,
-                        format!("{}: not a collection remule can read", f.name),
-                    ),
-                }
-                continue;
+            match crate::collection::links_of(&bytes) {
+                Some(l) => links.extend(l),
+                None => self.notify(
+                    false,
+                    format!("{}: not a collection remule can read", f.name),
+                ),
             }
-            let text = String::from_utf8_lossy(&bytes);
-            // A text collection saved with a byte-order mark.
-            links.extend(links_in(text.trim_start_matches('\u{feff}')));
         }
         if links.is_empty() {
             self.notify(false, "No ed2k or magnet links in what was dropped");
@@ -1915,6 +1956,22 @@ mod completion_tests {
 
     /// Only a download that went from not complete to complete; one new
     /// and already complete, or complete before too, is not told.
+    /// The graph's points as CSV: a header, then a row a point.
+    #[test]
+    fn the_graph_is_copied_as_csv() {
+        use remule_ec::model::GraphPoint;
+        let p = GraphPoint {
+            timestamp: 1.5,
+            dl_speed: 2048,
+            ul_speed: 1024,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::graph_csv(super::GraphKind::Rates, &[p]),
+            "seconds,Download (kB/s),Upload (kB/s)\n1.500,2,1\n"
+        );
+    }
+
     /// The running average: each point the mean over the window up to it.
     #[test]
     fn the_running_average_follows_the_window() {

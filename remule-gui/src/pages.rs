@@ -27,38 +27,80 @@ use crate::table::{self, by_name, right, Col};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StateFilter {
     All,
-    /// Receiving data now.
-    Downloading,
-    /// Neither receiving, paused nor complete.
-    Waiting,
-    /// Paused or stopped.
-    Paused,
+    /// In the All tab, those in no category (`acfAllOthers`).
+    AllOthers,
+    Incomplete,
     Completed,
+    /// Ready but no source sending (`acfWaiting`).
+    Waiting,
+    /// Ready with a source sending (`acfDownloading`).
+    Downloading,
+    Erroneous,
+    /// Paused, not stopped.
+    Paused,
+    Stopped,
+    Video,
+    Audio,
+    Archive,
+    DiscImages,
+    Pictures,
+    Text,
+    /// Neither stopped nor paused.
+    Active,
 }
 
 impl StateFilter {
-    pub const ALL: [(StateFilter, &'static str); 5] = [
+    /// `CTransferWnd`'s view filters, in its order.
+    pub const ALL: [(StateFilter, &'static str); 16] = [
         (StateFilter::All, "All"),
-        (StateFilter::Downloading, "Downloading"),
-        (StateFilter::Waiting, "Waiting"),
-        (StateFilter::Paused, "Paused"),
+        (StateFilter::AllOthers, "All others"),
+        (StateFilter::Incomplete, "Incomplete"),
         (StateFilter::Completed, "Completed"),
+        (StateFilter::Waiting, "Waiting"),
+        (StateFilter::Downloading, "Downloading"),
+        (StateFilter::Erroneous, "Erroneous"),
+        (StateFilter::Paused, "Paused"),
+        (StateFilter::Stopped, "Stopped"),
+        (StateFilter::Video, "Video"),
+        (StateFilter::Audio, "Audio"),
+        (StateFilter::Archive, "Archive"),
+        (StateFilter::DiscImages, "Disc images"),
+        (StateFilter::Pictures, "Pictures"),
+        (StateFilter::Text, "Text"),
+        (StateFilter::Active, "Active"),
     ];
 
-    /// Whether this download is one of those shown.
-    pub fn passes(self, f: &PartFile) -> bool {
-        let complete = f.is_complete();
-        let paused = !complete && (f.status == model::PS_PAUSED || f.stopped);
-        let receiving = !complete && !paused && (f.sources_xfer > 0 || f.speed > 0);
+    /// `CheckShowItemInGivenCat`'s filter: whether this download shows
+    /// in the category tab `cat` (0: All).
+    pub fn passes(self, f: &PartFile, cat: u32) -> bool {
+        use ed2k_types::tags::FileType;
+        let ready = f.status == model::PS_READY || f.status == PS_EMPTY;
+        let part_file = f.status != model::PS_COMPLETE;
+        let kind = || FileType::of_name(&f.name);
         match self {
             StateFilter::All => true,
-            StateFilter::Downloading => receiving,
-            StateFilter::Waiting => !complete && !paused && !receiving,
-            StateFilter::Paused => paused,
-            StateFilter::Completed => complete,
+            StateFilter::AllOthers => f.category == 0 || cat > 0,
+            StateFilter::Incomplete => part_file,
+            StateFilter::Completed => !part_file,
+            StateFilter::Waiting => ready && f.sources_xfer == 0,
+            StateFilter::Downloading => ready && f.sources_xfer > 0,
+            StateFilter::Erroneous => f.status == PS_ERROR,
+            StateFilter::Paused => f.status == model::PS_PAUSED && !f.stopped,
+            StateFilter::Stopped => f.stopped,
+            StateFilter::Video => kind() == Some(FileType::Video),
+            StateFilter::Audio => kind() == Some(FileType::Audio),
+            StateFilter::Archive => kind() == Some(FileType::Archive),
+            StateFilter::DiscImages => kind() == Some(FileType::CdImage),
+            StateFilter::Pictures => kind() == Some(FileType::Image),
+            StateFilter::Text => kind() == Some(FileType::Document),
+            StateFilter::Active => !f.stopped && f.status != model::PS_PAUSED,
         }
     }
 }
+
+/// `PS_EMPTY`, `PS_ERROR`: a download with no data yet, or in error.
+const PS_EMPTY: u64 = 1;
+const PS_ERROR: u64 = 4;
 
 /// A category as a choice: the default one is "All (none)".
 fn category_label(c: &model::Category) -> String {
@@ -296,7 +338,7 @@ impl App {
                 .downloads
                 .iter()
                 .filter(|f| table::matches(&self.downloads_filter, &f.name))
-                .filter(|f| self.downloads_state.passes(f))
+                .filter(|f| self.downloads_state.passes(f, self.category_shown))
                 .count();
             table::filter_box(
                 ui,
@@ -328,6 +370,13 @@ impl App {
         let mut details: Option<PartFile> = None;
         let mut set_cat: Option<(Vec<(model::Hash, u32)>, u32)> = None;
         let mut preview: Option<std::path::PathBuf> = None;
+        let shared_now = self.shared.clone();
+        let nick = self.nick.clone();
+        let mut stats_page: Option<String> = None;
+        let stats_site = (
+            self.settings.stats_site_name.clone(),
+            self.settings.stats_site_url.clone(),
+        );
         let here = crate::local::daemon_is_here(&self.settings.host);
         // The category tab shown: its downloads only (0, "All": every one).
         let shown: Vec<PartFile> = self
@@ -335,7 +384,7 @@ impl App {
             .iter()
             .filter(|f| in_category(f, self.category_shown))
             .filter(|f| table::matches(&self.downloads_filter, &f.name))
-            .filter(|f| self.downloads_state.passes(f))
+            .filter(|f| self.downloads_state.passes(f, self.category_shown))
             .cloned()
             .collect();
         let downloads = &shown;
@@ -430,15 +479,45 @@ impl App {
                             details = Some(f.clone());
                             ui.close_menu();
                         }
+                        // `DownloadListCtrl`'s "Get NAME for this file".
+                        if let Some(u) = stats_site_item(ui, &stats_site, Some(f.hash)) {
+                            stats_page = Some(u);
+                        }
+                        if ui.button("Copy feedback to clipboard").clicked() {
+                            let parts: Vec<String> = one
+                                .iter()
+                                .map(|d| {
+                                    let up = shared_now
+                                        .iter()
+                                        .find(|s| s.hash == d.hash)
+                                        .map(UploadFigures::of)
+                                        .unwrap_or_default();
+                                    download_feedback(d, up)
+                                })
+                                .collect();
+                            copy_links = Some(feedback(&nick, &parts));
+                            ui.close_menu();
+                        }
                         // aMule's Preview: the .part file opened, where
                         // the daemon is this machine.
                         let part = here
                             .then(|| crate::local::part_file(&f.path, &f.file_name, f.part_met_id))
                             .flatten()
                             .filter(|p| p.exists());
+                        // And only what aMule previews (`PreviewAvailable`).
+                        let why = crate::local::preview_available(
+                            &f.name,
+                            f.size,
+                            f.bars.as_ref().map(|b| b.gaps.as_slice()),
+                        );
+                        let why_not = match (&part, why) {
+                            (None, _) => "Only with a daemon on this machine",
+                            (Some(_), Err(w)) => w,
+                            (Some(_), Ok(())) => "",
+                        };
                         if ui
-                            .add_enabled(part.is_some(), egui::Button::new("Preview"))
-                            .on_disabled_hover_text("Only with a daemon on this machine")
+                            .add_enabled(why_not.is_empty(), egui::Button::new("Preview"))
+                            .on_disabled_hover_text(why_not)
                             .clicked()
                         {
                             preview = part;
@@ -517,6 +596,11 @@ impl App {
                 self.notify(false, e);
             }
         }
+        if let Some(url) = stats_page {
+            if let Err(e) = crate::local::open_url(&url) {
+                self.notify(false, e);
+            }
+        }
         if let Some((hash, name)) = rename {
             self.rename_edit = Some((hash, name.clone(), name));
         }
@@ -538,6 +622,7 @@ impl App {
         // Those to close: one, all, or all but one (`CMuleNotebook`'s
         // Close tab, Close all tabs, Close other tabs).
         let mut close: Option<Vec<u32>> = None;
+        let mut load: Option<(String, model::SearchKind)> = None;
         let ids: Vec<u32> = self.search_tabs.iter().map(|t| t.id).collect();
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -565,6 +650,21 @@ impl App {
                     pick = Some(t.id);
                 }
                 r.context_menu(|ui| {
+                    // `CSearchDlg`'s "Load into search form": its words and
+                    // kind, for a search (not a browse, nor a related one).
+                    let kind = model::SearchKind::from_code(t.kind);
+                    let loadable = !t.is_browse() && !t.name.starts_with(RELATED_PREFIX);
+                    if ui
+                        .add_enabled(
+                            loadable && kind.is_some(),
+                            egui::Button::new("Load into search form"),
+                        )
+                        .clicked()
+                    {
+                        load = kind.map(|k| (t.name.clone(), k));
+                        ui.close_menu();
+                    }
+                    ui.separator();
                     let others: Vec<u32> = ids.iter().copied().filter(|&i| i != t.id).collect();
                     if ui.button("Close tab").clicked() {
                         close = Some(vec![t.id]);
@@ -590,6 +690,10 @@ impl App {
         if let Some(id) = pick {
             self.search_tab = id;
             self.worker.set_search_tab(id);
+        }
+        if let Some((text, kind)) = load {
+            self.search.text = text;
+            self.search.kind = kind;
         }
         if let Some(ids) = close {
             if ids.contains(&self.search_tab) {
@@ -871,6 +975,7 @@ impl App {
                     copy(ui, c.address());
                     ui.close_menu();
                 }
+                crate::bars::legend_menu(ui, &[crate::bars::Legend::SourceParts]);
             },
         );
         if let Some(ecid) = swap {
@@ -1194,6 +1299,7 @@ impl App {
                     details = Some(crate::details::client(c));
                     ui.close_menu();
                 }
+                crate::bars::legend_menu(ui, &[crate::bars::Legend::PeerParts]);
                 // Greyed for a peer that hides its files, as aMule greys
                 // `MP_SHOWLIST`.
                 if ui
@@ -2021,6 +2127,14 @@ impl App {
         let mut delete: Option<Vec<model::SharedFile>> = None;
         let mut details = None;
         let mut open_local: Option<std::path::PathBuf> = None;
+        let mut export: Option<Vec<String>> = None;
+        let mut add_collection: Option<std::path::PathBuf> = None;
+        let nick = self.nick.clone();
+        let mut stats_page: Option<String> = None;
+        let stats_site = (
+            self.settings.stats_site_name.clone(),
+            self.settings.stats_site_url.clone(),
+        );
         let here = crate::local::daemon_is_here(&self.settings.host);
         let can_delete = self.can_delete_complete();
         let shared_shown: Vec<SharedFile> = self
@@ -2062,6 +2176,46 @@ impl App {
                             open_local = target;
                             ui.close_menu();
                         }
+                    }
+                    if let Some(u) = stats_site_item(ui, &stats_site, Some(f.hash)) {
+                        stats_page = Some(u);
+                    }
+                    crate::bars::legend_menu(
+                        ui,
+                        &[crate::bars::Legend::SharedAvailability, crate::bars::Legend::SharedHashing],
+                    );
+                    // `MP_ADDCOLLECTION`: a shared collection's files
+                    // downloaded, read where the daemon keeps it (so only
+                    // with a daemon on this machine).
+                    if crate::collection::is_collection_name(&f.name) {
+                        let at = std::path::Path::new(&f.path).join(&f.name);
+                        let readable = here && !f.path.is_empty() && at.exists();
+                        if ui
+                            .add_enabled(readable, egui::Button::new("Add files in collection to transfer list"))
+                            .on_disabled_hover_text("Only with a daemon on this machine")
+                            .clicked()
+                        {
+                            add_collection = Some(at);
+                            ui.close_menu();
+                        }
+                    }
+                    if ui.button("Export selected files to an emulecollection…").clicked() {
+                        let links: Vec<String> = shared
+                            .iter()
+                            .filter(|x| sel.contains(&sf_id(x)))
+                            .map(|x| x.ed2k_link.clone())
+                            .collect();
+                        export = Some(links);
+                        ui.close_menu();
+                    }
+                    if ui.button("Copy feedback to clipboard").clicked() {
+                        let parts: Vec<String> = shared
+                            .iter()
+                            .filter(|x| sel.contains(&sf_id(x)))
+                            .map(|x| known_feedback(&x.name, x.size, UploadFigures::of(x)))
+                            .collect();
+                        copy_links = Some(feedback(&nick, &parts));
+                        ui.close_menu();
                     }
                     if ui.button("Comment and rate…").clicked() {
                         comment = Some((f.hash, f.name.clone(), f.comment.clone(), f.rating));
@@ -2139,14 +2293,23 @@ impl App {
                         );
                         ui.close_menu();
                     }
+                    // `CSharedFilesCtrl`'s priorities, the one set checked.
                     ui.menu_button("Priority", |ui| {
                         for (label, p) in [
+                            ("Very low", model::PR_VERY_LOW),
                             ("Low", model::PR_LOW),
                             ("Normal", model::PR_NORMAL),
                             ("High", model::PR_HIGH),
+                            ("Very high", model::PR_VERY_HIGH),
+                            ("Release", model::PR_RELEASE),
                             ("Auto", model::PR_AUTO),
                         ] {
-                            if ui.button(label).clicked() {
+                            let now = if f.priority >= 10 {
+                                model::PR_AUTO
+                            } else {
+                                f.priority as u8
+                            };
+                            if ui.radio(now == p, label).clicked() {
                                 prio = Some((
                                     p,
                                     shared
@@ -2177,6 +2340,37 @@ impl App {
         if let Some(p) = open_local {
             if let Err(e) = crate::local::open(&p) {
                 self.notify(false, e);
+            }
+        }
+        if let Some(url) = stats_page {
+            if let Err(e) = crate::local::open_url(&url) {
+                self.notify(false, e);
+            }
+        }
+        if let Some(links) = export.filter(|l| !l.is_empty()) {
+            let dir = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(std::path::PathBuf::from)
+                .unwrap_or_default();
+            let name = crate::collection::export_name(crate::details::now());
+            self.export = Some((dir.join(name).display().to_string(), links, false));
+        }
+        self.export_dialog(ui.ctx());
+        if let Some(at) = add_collection {
+            let links = std::fs::read(&at)
+                .map_err(|e| format!("{}: {e}", at.display()))
+                .and_then(|b| {
+                    crate::collection::links_of(&b)
+                        .filter(|l| !l.is_empty())
+                        .ok_or_else(|| format!("{}: no files remule can read in it", at.display()))
+                });
+            match links {
+                Ok(links) => {
+                    let n = links.len();
+                    self.worker
+                        .job(move |c| c.add_links(&links).map(|()| format!("Added {n} link(s)")));
+                }
+                Err(e) => self.notify(false, e),
             }
         }
         if let Some((hash, name)) = rename {
@@ -2559,8 +2753,9 @@ impl App {
         let table_height = ui.available_height() - log_height - 40.0;
         let mut connect_to = None;
         let mut remove = None;
-        let mut set_static: Option<(u32, bool)> = None;
-        let mut set_prio: Option<(u32, u32)> = None;
+        let mut set_static: Option<(Vec<u32>, bool)> = None;
+        let mut set_prio: Option<(Vec<u32>, u32)> = None;
+        let mut remove_all = false;
         let mut server_details = None;
         let server_ids = &self.server_ids;
         let servers_shown: Vec<Server> = self
@@ -2606,31 +2801,70 @@ impl App {
                         ui.close_menu();
                     }
                     ui.separator();
-                    // By its ECID, as amulegui addresses it; known once the
-                    // incremental update has told it.
-                    let ecid = server_ids
+                    // Every server selected, as `CServerListCtrl` acts on
+                    // them, each by its ECID as amulegui addresses it
+                    // (known once the incremental update has told it).
+                    let chosen: Vec<&Server> = servers
                         .iter()
-                        .find(|i| i.ip == s.ip && i.port == s.port)
-                        .map(|i| i.ecid);
-                    ui.add_enabled_ui(ecid.is_some(), |ui| {
-                        let mut on = s.is_static;
-                        if ui.checkbox(&mut on, "Static server").clicked() {
-                            set_static = ecid.map(|e| (e, on));
+                        .filter(|x| sel.contains(&server_id(x)))
+                        .collect();
+                    let n = chosen.len();
+                    let ecids: Vec<u32> = chosen
+                        .iter()
+                        .filter_map(|x| {
+                            server_ids
+                                .iter()
+                                .find(|i| i.ip == x.ip && i.port == x.port)
+                                .map(|i| i.ecid)
+                        })
+                        .collect();
+                    let plural = |one: &str, many: &str| {
+                        if n > 1 {
+                            many.to_owned()
+                        } else {
+                            one.to_owned()
+                        }
+                    };
+                    ui.add_enabled_ui(!ecids.is_empty(), |ui| {
+                        if ui
+                            .button(plural("Mark server as static", "Mark servers as static"))
+                            .clicked()
+                        {
+                            set_static = Some((ecids.clone(), true));
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button(plural(
+                                "Mark server as non-static",
+                                "Mark servers as non-static",
+                            ))
+                            .clicked()
+                        {
+                            set_static = Some((ecids.clone(), false));
                             ui.close_menu();
                         }
                         ui.menu_button("Priority", |ui| {
                             // SRV_PR_*: 2 low, 0 normal, 1 high.
                             for (label, p) in [("Low", 2), ("Normal", 0), ("High", 1)] {
-                                if ui.radio(u64::from(p) == s.priority, label).clicked() {
-                                    set_prio = ecid.map(|e| (e, p));
+                                let all = chosen.iter().all(|x| x.priority == u64::from(p));
+                                if ui.radio(all, label).clicked() {
+                                    set_prio = Some((ecids.clone(), p));
                                     ui.close_menu();
                                 }
                             }
                         });
                     });
                     ui.separator();
-                    if ui.button("Remove server").clicked() {
-                        remove = Some((s.ip, s.port));
+                    if ui
+                        .button(plural("Remove server", "Remove servers"))
+                        .clicked()
+                    {
+                        remove = Some(chosen.iter().map(|x| (x.ip, x.port)).collect::<Vec<_>>());
+                        ui.close_menu();
+                    }
+                    // `MP_REMOVEALL`, once confirmed.
+                    if ui.button("Remove all servers").clicked() {
+                        remove_all = true;
                         ui.close_menu();
                     }
                 },
@@ -2648,17 +2882,44 @@ impl App {
         if server_details.is_some() {
             self.details = server_details;
         }
-        if let Some((ecid, on)) = set_static {
-            self.worker
-                .job(move |c| c.server_set_static(ecid, on).map(|()| String::new()));
+        if let Some((ecids, on)) = set_static {
+            self.worker.job(move |c| {
+                for e in &ecids {
+                    c.server_set_static(*e, on)?;
+                }
+                Ok(String::new())
+            });
         }
-        if let Some((ecid, p)) = set_prio {
-            self.worker
-                .job(move |c| c.server_set_priority(ecid, p).map(|()| String::new()));
+        if let Some((ecids, p)) = set_prio {
+            self.worker.job(move |c| {
+                for e in &ecids {
+                    c.server_set_priority(*e, p)?;
+                }
+                Ok(String::new())
+            });
         }
-        if let Some((ip, port)) = remove {
-            self.worker
-                .job(move |c| c.server_remove(ip, port).map(|()| String::new()));
+        if let Some(addrs) = remove {
+            self.worker.job(move |c| {
+                for (ip, port) in &addrs {
+                    c.server_remove(*ip, *port)?;
+                }
+                Ok(String::new())
+            });
+        }
+        if remove_all && !self.servers.is_empty() {
+            let addrs: Vec<([u8; 4], u16)> = self.servers.iter().map(|s| (s.ip, s.port)).collect();
+            self.confirm = Some(Confirm {
+                title: "Remove all servers?",
+                question: format!("Remove every server ({}) from the list?", addrs.len()),
+                names: Vec::new(),
+                button: "Remove all servers",
+                job: Box::new(move |c| {
+                    for (ip, port) in &addrs {
+                        c.server_remove(*ip, *port)?;
+                    }
+                    Ok(format!("Removed {} server(s)", addrs.len()))
+                }),
+            });
         }
         let gone: Vec<&Server> = servers_shown
             .iter()
@@ -2915,6 +3176,99 @@ impl App {
 
     // ------------------------------------------------------- Searches ---
 
+    /// `OnExportCollection`'s dialog: where the selected shared files'
+    /// links go, as a text collection; a file there replaced only when
+    /// told to.
+    fn export_dialog(&mut self, ctx: &egui::Context) {
+        let Some((path, links, overwrite)) = &mut self.export else {
+            return;
+        };
+        let mut done = None;
+        let mut close = false;
+        egui::Window::new("Export to emulecollection")
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "{} file(s), as a text collection of their links.",
+                    links.len()
+                ));
+                ui.horizontal(|ui| {
+                    ui.label("Save as");
+                    ui.add(egui::TextEdit::singleline(path).desired_width(360.0));
+                });
+                let target = crate::collection::export_path(path);
+                let exists = target.exists();
+                if exists {
+                    ui.checkbox(overwrite, format!("Replace '{}'", target.display()));
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !path.trim().is_empty() && (!exists || *overwrite),
+                            egui::Button::new("Save"),
+                        )
+                        .clicked()
+                    {
+                        done = Some(crate::collection::save(&target, links).map(|()| {
+                            format!("Exported {} file(s) to {}", links.len(), target.display())
+                        }));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if let Some(r) = done {
+            match r {
+                Ok(t) => {
+                    self.notify(true, t);
+                    close = true;
+                }
+                Err(e) => self.notify(false, e),
+            }
+        }
+        if close {
+            self.export = None;
+        }
+    }
+
+    /// Whether the eD2k server we are on answers related-files searches
+    /// (`GetRelatedSearchSupport`: `SRV_TCPFLG_RELATEDSEARCH`).
+    fn related_search_offered(&self) -> bool {
+        let Some(conn) = self.stats.as_ref().map(|s| &s.conn) else {
+            return false;
+        };
+        let Some(cur) = conn.server.as_ref().filter(|_| conn.ed2k_connected()) else {
+            return false;
+        };
+        self.servers
+            .iter()
+            .find(|s| server_id(s) == server_id(cur))
+            .is_some_and(|s| s.tcp_flags & SRV_TCPFLG_RELATEDSEARCH != 0)
+    }
+
+    /// `OnRelatedSearch`: a local search for `related::HASH::HASH`, shown
+    /// as the current search.
+    fn related_search(&mut self, hashes: &[model::Hash]) {
+        if hashes.is_empty() {
+            return;
+        }
+        let text = related_query(hashes);
+        self.search.text = text.clone();
+        self.search.kind = model::SearchKind::Local;
+        self.search_results.clear();
+        self.queued_here.clear();
+        self.search.running = true;
+        self.search_tab = 0;
+        self.more_exhausted.remove(&0);
+        let params = SearchParams {
+            text,
+            ..Default::default()
+        };
+        self.worker.search(model::SearchKind::Local, params);
+    }
+
     pub fn search_page(&mut self, ui: &mut Ui) {
         let mut start = false;
         ui.horizontal(|ui| {
@@ -2927,6 +3281,7 @@ impl App {
             start |= edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if !self.settings.search_history.is_empty() {
                 let mut again = None;
+                let mut clear = false;
                 ui.menu_button("▾", |ui| {
                     for h in &self.settings.search_history {
                         if ui.button(h).clicked() {
@@ -2934,11 +3289,20 @@ impl App {
                             ui.close_menu();
                         }
                     }
+                    // `CSearchDlg`'s "Clear Search History".
+                    ui.separator();
+                    if ui.button("Clear search history").clicked() {
+                        clear = true;
+                        ui.close_menu();
+                    }
                 })
                 .response
                 .on_hover_text("Recent searches");
                 if let Some(h) = again {
                     self.search.text = h;
+                }
+                if clear {
+                    self.settings.search_history.clear();
                 }
             }
             egui::ComboBox::from_id_salt("kind")
@@ -3214,7 +3578,16 @@ impl App {
                 width: Column::remainder().at_least(240.0).clip(true),
                 cmp: |a, b| by_name(&a.name, &b.name),
                 show: |ui, r| {
-                    let mut t = RichText::new(&r.name).color(result_colour(r, ui));
+                    // A child (another name of the same file) under its
+                    // parent; a parent tells how many it has.
+                    let text = if r.parent.is_some() {
+                        format!("    ↳ {}", r.name)
+                    } else if r.child_count > 0 {
+                        format!("{}  (+{} names)", r.name, r.child_count)
+                    } else {
+                        r.name.clone()
+                    };
+                    let mut t = RichText::new(text).color(result_colour(r, ui));
                     if r.parent.is_some() {
                         t = t.italics();
                     }
@@ -3337,21 +3710,64 @@ impl App {
         ];
         let mut dl = None;
         let mut copy_links = None;
+        let mut related: Option<Vec<model::Hash>> = None;
+        let mut comments = None;
+        let mut stats_page: Option<String> = None;
+        let stats_site = (
+            self.settings.stats_site_name.clone(),
+            self.settings.stats_site_url.clone(),
+        );
+        let related_ok = self.related_search_offered();
+        // The rows, and the children of those expanded (`CSearchListCtrl`'s
+        // tree), each after its parent.
         let results_shown: Vec<SearchResult> = self
             .search_results
             .iter()
-            .filter(|r| self.result_shown(r))
+            .filter(|r| match r.parent {
+                None => self.result_shown(r),
+                Some(p) => self.results_expanded.contains(&p),
+            })
             .cloned()
             .collect();
+        let mut expand: Option<(Vec<u32>, bool)> = None;
+        let parents: Vec<u32> = self
+            .search_results
+            .iter()
+            .filter(|r| r.child_count > 0)
+            .map(|r| r.ecid)
+            .collect();
         let results = &results_shown;
-        let dbl = table::show(
+        let expanded = &self.results_expanded;
+        let dbl = table::show_grouped(
             ui,
             "results",
             &mut self.search_table,
             results,
             sr_id,
             &cols,
-            |ui, _r, sel| {
+            |ui, r, sel| {
+                // `MP_EXPANDALL`, `MP_COLLAPSEALL`, and the one row.
+                if r.child_count > 0 {
+                    let open = expanded.contains(&r.ecid);
+                    if ui
+                        .button(if open { "Collapse" } else { "Expand" })
+                        .clicked()
+                    {
+                        expand = Some((vec![r.ecid], !open));
+                        ui.close_menu();
+                    }
+                }
+                if !parents.is_empty() {
+                    if ui.button("Expand all").clicked() {
+                        expand = Some((parents.clone(), true));
+                        ui.close_menu();
+                    }
+                    if ui.button("Collapse all").clicked() {
+                        expand = Some((parents.clone(), false));
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                }
                 let chosen: Vec<&SearchResult> =
                     results.iter().filter(|r| sel.contains(&sr_id(r))).collect();
                 if ui.button("Download").clicked() {
@@ -3378,8 +3794,58 @@ impl App {
                     );
                     ui.close_menu();
                 }
+                // `MP_GETCOMMENTS`: what others say of it.
+                if ui
+                    .add_enabled(
+                        !r.comments.is_empty(),
+                        egui::Button::new("Show all comments"),
+                    )
+                    .on_disabled_hover_text("Nobody has commented on it")
+                    .clicked()
+                {
+                    comments = Some(crate::details::result_comments(r));
+                    ui.close_menu();
+                }
+                ui.separator();
+                // `OnRelatedSearch`: the files like these, asked of the
+                // server we are on, when it answers such searches.
+                if ui
+                    .add_enabled(
+                        related_ok,
+                        egui::Button::new("Search related files (eD2k, local server)"),
+                    )
+                    .on_disabled_hover_text("The server we are connected to does not offer it")
+                    .clicked()
+                {
+                    related = Some(chosen.iter().map(|r| r.hash).collect::<Vec<_>>());
+                    ui.close_menu();
+                }
+                if let Some(h) = stats_site_item(ui, &stats_site, chosen.first().map(|r| r.hash)) {
+                    stats_page = Some(h);
+                }
             },
+            |r| r.parent.map(u64::from),
         );
+        if comments.is_some() {
+            self.details = comments;
+        }
+        if let Some((ids, open)) = expand {
+            for id in ids {
+                if open {
+                    self.results_expanded.insert(id);
+                } else {
+                    self.results_expanded.remove(&id);
+                }
+            }
+        }
+        if let Some(url) = stats_page {
+            if let Err(e) = crate::local::open_url(&url) {
+                self.notify(false, e);
+            }
+        }
+        if let Some(hashes) = related {
+            self.related_search(&hashes);
+        }
         if let Some(i) = dbl {
             dl = Some(vec![results[i].hash]);
         }
@@ -3467,6 +3933,17 @@ impl App {
         });
         let shown = crate::app::in_span(&self.history, self.graph_span);
         let kind = self.graph_kind;
+        // The points shown, for a spreadsheet.
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!shown.is_empty(), egui::Button::new("Copy as CSV"))
+                .on_hover_text("The points shown, a row each")
+                .clicked()
+            {
+                copy(ui, crate::app::graph_csv(kind, &shown));
+                self.notify(true, format!("{} point(s) copied", shown.len()));
+            }
+        });
         let averages = self
             .graph_session
             .map(|t| kind.averages(&t))
@@ -3838,6 +4315,125 @@ pub fn shared_totals(files: &[&SharedFile]) -> (String, String) {
     (line, more)
 }
 
+/// `RELATED_SEARCH_PREFIX`: a search for files related to others, by
+/// their hashes (`related::HASH::HASH`).
+pub const RELATED_PREFIX: &str = "related::";
+
+/// `SRV_TCPFLG_RELATEDSEARCH`: the server answers related-files searches.
+const SRV_TCPFLG_RELATEDSEARCH: u64 = 0x40;
+
+/// The words of a related-files search: the prefix, then each file's hash
+/// in hex, `::` between them (`OnRelatedSearch`).
+pub fn related_query(hashes: &[model::Hash]) -> String {
+    let joined: Vec<String> = hashes.iter().map(model::hash_hex).collect();
+    format!("{RELATED_PREFIX}{}", joined.join("::"))
+}
+
+/// "Get NAME for this file" (`MP_RAZORSTATS`), when a site is set: the
+/// page to open for `hash` once clicked.
+fn stats_site_item(
+    ui: &mut Ui,
+    site: &(String, String),
+    hash: Option<model::Hash>,
+) -> Option<String> {
+    let (name, url) = site;
+    let hash = hash?;
+    if name.trim().is_empty() || url.trim().is_empty() {
+        return None;
+    }
+    if ui
+        .button(format!("Get {} for this file", name.trim()))
+        .clicked()
+    {
+        ui.close_menu();
+        return Some(crate::local::stats_url(url, &model::hash_hex(&hash)));
+    }
+    None
+}
+
+/// A known file's upload figures, as `CKnownFile::GetFeedback` reads
+/// them: session's and all time's.
+#[derive(Clone, Copy, Default)]
+pub struct UploadFigures {
+    pub transferred: u64,
+    pub transferred_all: u64,
+    pub requests: u64,
+    pub requests_all: u64,
+    pub accepts: u64,
+    pub accepts_all: u64,
+    pub on_queue: u64,
+    pub complete_sources: u64,
+}
+
+impl UploadFigures {
+    pub fn of(f: &SharedFile) -> UploadFigures {
+        UploadFigures {
+            transferred: f.transferred,
+            transferred_all: f.transferred_all,
+            requests: f.requests,
+            requests_all: f.requests_all,
+            accepts: f.accepts,
+            accepts_all: f.accepts_all,
+            on_queue: f.on_queue,
+            complete_sources: f.complete_sources,
+        }
+    }
+}
+
+/// `CKnownFile::GetFeedback`: a file's name, size, share ratio and upload
+/// figures, a line each.
+pub fn known_feedback(name: &str, size: u64, u: UploadFigures) -> String {
+    let ratio = if size == 0 {
+        0.0
+    } else {
+        u.transferred_all as f64 / size as f64 * 100.0
+    };
+    format!(
+        "File name: {name}\nFile size: {}\nShare ratio: {ratio:.2}%\n\
+         Uploaded: {} ({})\nRequested: {} ({})\nAccepted: {} ({})\n\
+         On Queue: {}\nComplete sources: {}\n",
+        fmt::bytes(size),
+        fmt::bytes(u.transferred),
+        fmt::bytes(u.transferred_all),
+        u.requests,
+        u.requests_all,
+        u.accepts,
+        u.accepts_all,
+        u.on_queue,
+        u.complete_sources,
+    )
+}
+
+/// `CPartFile::GetFeedback`: the known file's, then, while incomplete,
+/// what is downloaded and the sources, then the status.
+pub fn download_feedback(f: &PartFile, u: UploadFigures) -> String {
+    let mut out = known_feedback(&f.name, f.size, u);
+    if !f.is_complete() {
+        let pct = if f.size == 0 {
+            0.0
+        } else {
+            f.completed as f64 * 100.0 / f.size as f64
+        };
+        out += &format!(
+            "Downloaded: {} ({pct:.2}%)\nSources: {}\n",
+            fmt::bytes(f.completed),
+            f.sources
+        );
+    }
+    out + &format!("Status: {}\n", f.status_text())
+}
+
+/// The feedback of several files, as `OnGetFeedback` joins them: a
+/// header naming who sends it, then each file's, a blank line between.
+pub fn feedback(nick: &str, files: &[String]) -> String {
+    let mut out = format!(
+        "Feedback from: {nick} (remule-gui {})\n\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    out += &files.join("\n");
+    out
+}
+
 /// What is asked before it is done: a window titled `title` asks
 /// `question` over the `names` concerned; `button` does `job`.
 pub struct Confirm {
@@ -3930,7 +4526,11 @@ impl App {
             .inner;
         match action {
             Some(crate::chat::ChatAction::Send(to, text)) => self.worker.chat_send(to, text),
-            Some(crate::chat::ChatAction::Close(to)) => self.worker.chat_close(to),
+            Some(crate::chat::ChatAction::Close(tos)) => {
+                for to in tos {
+                    self.worker.chat_close(to);
+                }
+            }
             Some(crate::chat::ChatAction::Browse { client, friend }) => {
                 self.worker.job(move |c| {
                     match (client, friend) {
@@ -4034,6 +4634,8 @@ impl App {
         let mut remove = None;
         let mut slot = None;
         let mut browse = None;
+        let mut friend_details = None;
+        let clients = &self.clients;
         let mut write = None;
         let chat = self.chat_enabled;
         if self.friends.is_empty() {
@@ -4064,6 +4666,11 @@ impl App {
             friend_id,
             &cols,
             |ui, f, _sel| {
+                if ui.button("Show details…").clicked() {
+                    let c = clients.iter().find(|c| f.client != 0 && c.ecid == f.client);
+                    friend_details = Some(crate::details::friend(f, c));
+                    ui.close_menu();
+                }
                 if chat && ui.button("Send message").clicked() {
                     write = Some((
                         remule_ec::chat::ChatTarget::new(f.hash, f.ip, f.port),
@@ -4095,6 +4702,9 @@ impl App {
                 }
             },
         );
+        if friend_details.is_some() {
+            self.details = friend_details;
+        }
         if let Some(ecid) = browse {
             self.worker.job(move |c| {
                 c.friend_browse(ecid)
@@ -4184,41 +4794,51 @@ mod state_tests {
     use super::StateFilter;
     use remule_ec::model::{PartFile, PS_COMPLETE, PS_PAUSED};
 
-    /// Each download in one state, and All passes every one.
+    /// As `CheckShowItemInGivenCat` sorts them: by state, by type, and
+    /// All others only uncategorised ones in the All tab.
     #[test]
-    fn each_download_is_in_one_state() {
-        let receiving = PartFile {
-            sources_xfer: 2,
-            speed: 1000,
+    fn the_view_filters_are_amules() {
+        let f = |status: u64, xfer: u64, stopped: bool, name: &str| PartFile {
+            status,
+            sources_xfer: xfer,
+            stopped,
+            name: name.into(),
             ..Default::default()
         };
-        let waiting = PartFile::default();
-        let paused = PartFile {
-            status: PS_PAUSED,
-            ..Default::default()
-        };
-        let stopped = PartFile {
-            stopped: true,
-            speed: 5,
-            ..Default::default()
-        };
-        let complete = PartFile {
-            status: PS_COMPLETE,
-            ..Default::default()
-        };
-        let cases = [
-            (&receiving, StateFilter::Downloading),
-            (&waiting, StateFilter::Waiting),
-            (&paused, StateFilter::Paused),
-            (&stopped, StateFilter::Paused),
-            (&complete, StateFilter::Completed),
-        ];
-        for (f, want) in cases {
-            for (s, _) in StateFilter::ALL {
-                let expect = s == StateFilter::All || s == want;
-                assert_eq!(s.passes(f), expect, "{s:?} on {f:?}");
-            }
+        let receiving = f(0, 2, false, "a.avi");
+        let waiting = f(0, 0, false, "a.mp3");
+        let paused = f(PS_PAUSED, 0, false, "a.zip");
+        let stopped = f(PS_PAUSED, 0, true, "a.iso");
+        let complete = f(PS_COMPLETE, 0, false, "a.jpg");
+        let error = f(4, 0, false, "a.txt");
+        let yes = |s: StateFilter, x: &PartFile| s.passes(x, 0);
+        assert!(
+            yes(StateFilter::Downloading, &receiving) && !yes(StateFilter::Waiting, &receiving)
+        );
+        assert!(yes(StateFilter::Waiting, &waiting));
+        assert!(yes(StateFilter::Paused, &paused) && !yes(StateFilter::Paused, &stopped));
+        assert!(yes(StateFilter::Stopped, &stopped) && !yes(StateFilter::Active, &stopped));
+        assert!(yes(StateFilter::Active, &receiving) && !yes(StateFilter::Active, &paused));
+        assert!(yes(StateFilter::Completed, &complete) && !yes(StateFilter::Incomplete, &complete));
+        assert!(yes(StateFilter::Erroneous, &error));
+        for (s, x) in [
+            (StateFilter::Video, &receiving),
+            (StateFilter::Audio, &waiting),
+            (StateFilter::Archive, &paused),
+            (StateFilter::DiscImages, &stopped),
+            (StateFilter::Pictures, &complete),
+            (StateFilter::Text, &error),
+        ] {
+            assert!(yes(s, x), "{s:?}");
+            assert!(!yes(s, &f(0, 0, false, "x.unknownext")), "{s:?}");
         }
+        let in_cat = PartFile {
+            category: 2,
+            ..Default::default()
+        };
+        assert!(!StateFilter::AllOthers.passes(&in_cat, 0));
+        assert!(StateFilter::AllOthers.passes(&in_cat, 2));
+        assert!(StateFilter::AllOthers.passes(&waiting, 0));
     }
 }
 
@@ -4500,6 +5120,44 @@ mod tests {
         assert!(
             more.contains("In all: 0 requested, 0 accepted, 30 "),
             "{more}"
+        );
+    }
+
+    /// A related search names every file's hash after the prefix.
+    #[test]
+    fn a_related_search_names_the_files() {
+        assert_eq!(
+            related_query(&[[0xab; 16], [1; 16]]),
+            format!("related::{}::{}", "AB".repeat(16), "01".repeat(16))
+        );
+    }
+
+    /// The feedback as aMule writes it, a header first.
+    #[test]
+    fn feedback_is_written_as_amule_writes_it() {
+        let f = PartFile {
+            name: "a.iso".into(),
+            size: 2048,
+            completed: 1024,
+            sources: 3,
+            ..Default::default()
+        };
+        let up = UploadFigures {
+            transferred_all: 1024,
+            requests: 2,
+            requests_all: 5,
+            ..Default::default()
+        };
+        let text = feedback("me", &[download_feedback(&f, up)]);
+        assert!(text.starts_with("Feedback from: me (remule-gui "), "{text}");
+        assert!(
+            text.contains("File name: a.iso\nFile size: 2.00 kB\nShare ratio: 50.00%\n"),
+            "{text}"
+        );
+        assert!(text.contains("Requested: 2 (5)\n"), "{text}");
+        assert!(
+            text.contains("Downloaded: 1.00 kB (50.00%)\nSources: 3\nStatus: "),
+            "{text}"
         );
     }
 

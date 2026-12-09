@@ -172,6 +172,92 @@ pub const SRC_DOWNLOADING: Color32 = PENDING;
 pub const SRC_NEXT: Color32 = rgb(255, 255, 100);
 pub const SRC_NEEDED: Color32 = rgb(104, 104, 104);
 
+/// Which bar a colour legend explains (`partbar::BarLegendKind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Legend {
+    /// A download's source: what it has of the file.
+    SourceParts,
+    /// A downloader: what it has of the file it asks us for.
+    PeerParts,
+    /// A shared file: how many other sources have each part.
+    SharedAvailability,
+    /// A shared file being hashed again.
+    SharedHashing,
+}
+
+impl Legend {
+    /// `LegendIntro`: what one block stands for.
+    pub fn intro(self) -> &'static str {
+        match self {
+            Legend::SourceParts => "One block per part of the file being downloaded.",
+            Legend::PeerParts => "One block per part of the shared file.",
+            Legend::SharedAvailability => {
+                "One block per part of the shared file, coloured by how many other sources have it."
+            }
+            Legend::SharedHashing => {
+                "One block per part of the shared file, showing how far the re-hash has read."
+            }
+        }
+    }
+
+    /// `FillLegendGrid`'s rows: each colour and what it means, in aMule's
+    /// order.
+    pub fn rows(self) -> Vec<(Color32, String)> {
+        let few = rgb(AVAIL_FEW[0] as u8, AVAIL_FEW[1] as u8, AVAIL_FEW[2] as u8);
+        let many = rgb(
+            AVAIL_MANY[0] as u8,
+            AVAIL_MANY[1] as u8,
+            AVAIL_MANY[2] as u8,
+        );
+        let row = |c: Color32, t: &str| (c, t.to_owned());
+        match self {
+            Legend::SourceParts => vec![
+                row(SRC_MISSING, "This source does not have the part"),
+                row(SRC_COMPLETE, "You and this source both have the part"),
+                row(SRC_DOWNLOADING, "Being downloaded from this source now"),
+                row(SRC_NEXT, "The next part that will be asked of this source"),
+                row(SRC_NEEDED, "This source has the part and you still need it"),
+            ],
+            Legend::PeerParts => vec![
+                row(PEER_HAS, "This peer already has the part"),
+                row(PEER_LACKS, "This peer does not have the part"),
+            ],
+            Legend::SharedAvailability => vec![
+                row(MISSING, "No other source has this part"),
+                row(few, "One other source has this part"),
+                (
+                    many,
+                    format!("{AVAIL_FULL} or more other sources have this part"),
+                ),
+            ],
+            Legend::SharedHashing => vec![
+                row(PROGRESS, "Already read back and hashed"),
+                row(PENDING, "Still to be read"),
+            ],
+        }
+    }
+}
+
+/// "Colour legend" (`MP_BARLEGEND`): a submenu showing each colour of the
+/// bars `kinds` and what it means.
+pub fn legend_menu(ui: &mut Ui, kinds: &[Legend]) {
+    ui.menu_button("Colour legend", |ui| {
+        for (i, k) in kinds.iter().enumerate() {
+            if i > 0 {
+                ui.separator();
+            }
+            ui.label(egui::RichText::new(k.intro()).weak());
+            for (c, text) in k.rows() {
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
+                    ui.painter().rect_filled(rect, 2.0, c);
+                    ui.label(text);
+                });
+            }
+        }
+    });
+}
+
 /// Whether we have part `i` of a download: complete, or no gap in it.
 fn have_part(f: &PartFile, i: u64) -> bool {
     if f.is_complete() {
@@ -428,6 +514,22 @@ pub fn download_cell(ui: &mut Ui, f: &PartFile) {
         crate::fmt::bytes(f.size),
         f.progress() * 100.0
     ));
+}
+
+#[cfg(test)]
+mod legend_tests {
+    use super::*;
+
+    /// Each legend names every colour its bar draws.
+    #[test]
+    fn the_legends_name_the_bars_colours() {
+        assert_eq!(Legend::SourceParts.rows().len(), 5);
+        assert_eq!(Legend::PeerParts.rows()[0].0, PEER_HAS);
+        let avail = Legend::SharedAvailability.rows();
+        assert_eq!(avail[0].0, MISSING);
+        assert!(avail[2].1.starts_with("10 or more"));
+        assert_eq!(Legend::SharedHashing.rows()[1].0, PENDING);
+    }
 }
 
 #[cfg(test)]

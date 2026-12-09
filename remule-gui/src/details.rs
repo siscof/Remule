@@ -341,6 +341,53 @@ pub fn server(s: &Server) -> Details {
     (format!("Server: {}", s.name), rows)
 }
 
+/// A search result's comments (`CSearchListCtrl`'s Show all comments,
+/// `CCommentDialogLst`): who wrote each, the rating, the name they have
+/// it under and what they said.
+pub fn result_comments(r: &model::SearchResult) -> Details {
+    let rows = r
+        .comments
+        .iter()
+        .map(|c| {
+            let mut v = format!("{}: {} — {}", c.user, c.rating_text(), c.comment);
+            if !c.file_name.is_empty() && c.file_name != r.name {
+                v += &format!(" (as {})", c.file_name);
+            }
+            ("Comment", v)
+        })
+        .collect();
+    (format!("Comments: {}", r.name), rows)
+}
+
+/// A friend (`FriendListCtrl`'s Show Details): who it is and where, its
+/// slot, and, while the daemon sees it as a client, that client's
+/// details after.
+pub fn friend(f: &updates::Friend, client: Option<&Peer>) -> Details {
+    let mut rows = vec![
+        ("User name", f.name.clone()),
+        (
+            "User hash",
+            f.hash
+                .map(|h| model::hash_hex(&h))
+                .unwrap_or_else(|| "not known yet".into()),
+        ),
+        ("Address", f.address()),
+        ("Connected", if f.connected { "yes" } else { "no" }.into()),
+        (
+            "Friend slot",
+            if f.friend_slot { "given" } else { "not given" }.into(),
+        ),
+    ];
+    if let Some(c) = client {
+        let (_, more) = self::client(c);
+        rows.extend(
+            more.into_iter()
+                .filter(|(k, _)| !matches!(*k, "User name" | "User hash" | "Address")),
+        );
+    }
+    (format!("Friend: {}", f.name), rows)
+}
+
 impl App {
     pub fn show_download(&mut self, f: &PartFile) {
         self.details = Some(download(f, now()));
@@ -380,6 +427,50 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A result's comments, a row each, its other name told.
+    #[test]
+    fn a_results_comments() {
+        let r = model::SearchResult {
+            name: "a.iso".into(),
+            comments: vec![model::FileComment {
+                user: "bob".into(),
+                file_name: "b.iso".into(),
+                rating: 5,
+                comment: "fine".into(),
+            }],
+            ..Default::default()
+        };
+        let (title, rows) = result_comments(&r);
+        assert_eq!(title, "Comments: a.iso");
+        assert!(
+            rows[0].1.starts_with("bob: ") && rows[0].1.ends_with("fine (as b.iso)"),
+            "{rows:?}"
+        );
+    }
+
+    /// A friend's details, with its client's when there is one.
+    #[test]
+    fn a_friends_details() {
+        let f = updates::Friend {
+            name: "pal".into(),
+            ip: [10, 0, 0, 1],
+            port: 4662,
+            friend_slot: true,
+            ..Default::default()
+        };
+        let (title, rows) = friend(&f, None);
+        assert_eq!(title, "Friend: pal");
+        assert!(rows.contains(&("User hash", "not known yet".into())));
+        assert!(rows.contains(&("Friend slot", "given".into())));
+        let c = Peer {
+            software: 0,
+            ..Default::default()
+        };
+        let (_, more) = friend(&f, Some(&c));
+        assert!(more.len() > rows.len());
+        assert_eq!(more.iter().filter(|(k, _)| *k == "User name").count(), 1);
+    }
 
     /// Never, now, or how long ago.
     #[test]

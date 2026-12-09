@@ -553,3 +553,44 @@ fn a_downloads_a4af_sources_are_its_clients_ecids() {
         .unwrap();
     assert_eq!(a4af.children.len(), 1);
 }
+
+/// A shared file's availability (`CKnownFile_Encoder`): its parts bar
+/// the first time, then only when it changed.
+#[test]
+fn a_shared_files_availability_is_sent_as_its_parts_bar() {
+    let mut st = UpdateState::default();
+    let mut data = UpdateData {
+        shared: vec![SharedBase {
+            part_frequency: vec![0, 0],
+            ..shared(3)
+        }],
+        servers: Vec::new(),
+        friends: Vec::new(),
+        clients: Vec::new(),
+    };
+    let first = st.reply(&[], &data, false);
+    let f = first.tags.iter().find(|t| t.as_int() == 3).unwrap();
+    assert!(f.has(EC_TAG_PARTFILE_PART_STATUS), "the bar at first");
+    let again = st.reply(&[], &data, false);
+    let f = again.tags.iter().find(|t| t.as_int() == 3).unwrap();
+    assert!(!f.has(EC_TAG_PARTFILE_PART_STATUS), "unchanged");
+    data.shared[0].part_frequency = vec![2, 1];
+    let changed = st.reply(&[], &data, false);
+    let f = changed.tags.iter().find(|t| t.as_int() == 3).unwrap();
+    assert!(f.has(EC_TAG_PARTFILE_PART_STATUS), "changed");
+}
+
+/// `m_AvailPartFrequency`: each part counted over the clients whose list
+/// has every part, the others left out.
+#[test]
+fn part_frequency_counts_the_clients_with_each_part() {
+    use crate::ec_shared::{part_count, part_frequency};
+    let a = [true, false, true];
+    let b = [true, true, true];
+    let short = [true];
+    let f = part_frequency([&a[..], &b[..], &short[..]], 3);
+    assert_eq!(f, [2, 1, 2]);
+    assert_eq!(part_count(1), 1);
+    assert_eq!(part_count(9_728_000), 1);
+    assert_eq!(part_count(9_728_001), 2);
+}

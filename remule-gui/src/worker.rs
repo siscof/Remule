@@ -71,6 +71,9 @@ pub enum Update {
     ServerIds(Vec<remule_ec::updates::ServerId>),
     /// The servers' messages, whole.
     ServerInfo(String),
+    /// The daemon's latest log line, asked at login, for the status bar
+    /// until new lines come with the statistics.
+    LastLog(String),
     /// "More" asked of a search (0: the current one): whether it can be
     /// widened again, when the daemon tells.
     SearchMore {
@@ -271,6 +274,12 @@ struct Loop {
     graph_width: u16,
     /// The daemon keeps chat sessions for us (`EC_TAG_CAN_CHAT_SESSIONS`).
     chat: bool,
+    /// Whether the daemon serves `EC_OP_SEARCH_LIST` and the shared
+    /// folders' requests (`EC_TAG_CAN_SEARCH_LIST`,
+    /// `EC_TAG_CAN_SHAREDDIRS_CONFIG` echoed): one that does not asserts
+    /// on them, so they are not sent.
+    search_list: bool,
+    shared_config: bool,
     /// The newest chat message had.
     chat_cursor: u32,
     /// The captchas whose images were told, not to be sent again.
@@ -301,6 +310,8 @@ impl Loop {
             graphs_last: 0.0,
             graph_width: GRAPH_WIDTH,
             chat: false,
+            search_list: false,
+            shared_config: false,
             chat_cursor: 0,
             chat_captchas: Vec::new(),
         }
@@ -364,17 +375,22 @@ impl Loop {
             Cmd::Connect(o) => {
                 self.client = None;
                 match Client::connect(&o) {
-                    Ok(c) => {
+                    Ok(mut c) => {
                         let info = c.info().clone();
+                        let last = c.last_log_entry().unwrap_or_default();
                         self.client = Some(c);
                         self.due = Due::default();
                         // A new connection: the daemon sends everything anew.
                         self.updates = Default::default();
                         self.graphs_last = 0.0;
                         self.chat = info.echoed(remule_ec::codes::EC_TAG_CAN_CHAT_SESSIONS);
+                        self.search_list = info.echoed(remule_ec::codes::EC_TAG_CAN_SEARCH_LIST);
+                        self.shared_config =
+                            info.echoed(remule_ec::codes::EC_TAG_CAN_SHAREDDIRS_CONFIG);
                         self.chat_cursor = 0;
                         self.chat_captchas.clear();
                         self.send(Update::Connected(info));
+                        self.send(Update::LastLog(last));
                     }
                     Err(e) => {
                         let auth = matches!(e, Error::Auth(_));
@@ -486,6 +502,7 @@ impl Loop {
                 }
             }
             Cmd::LoadPrefs => {
+                let shared_config = self.shared_config;
                 let read = |c: &mut Client| {
                     let core = c.core_prefs()?;
                     let (files, servers) = c.file_and_server_prefs()?;
@@ -496,7 +513,11 @@ impl Loop {
                     let tweaks = c.tweak_prefs()?;
                     let kad_geo = c.kad_geo_prefs()?;
                     let remote = c.remote_prefs()?;
-                    let shared = c.shared_dirs()?;
+                    let shared = if shared_config {
+                        c.shared_dirs()?
+                    } else {
+                        Vec::new()
+                    };
                     Ok(crate::prefs::PrefsEdit {
                         core,
                         network,
@@ -510,6 +531,7 @@ impl Loop {
                         kad_geo,
                         remote,
                         geoip_fetch: false,
+                        shared_config,
                         shared_read: shared.clone(),
                         shared,
                         new_shared: Default::default(),
@@ -580,7 +602,7 @@ impl Loop {
             let _ = self.out.send(Update::Servers(s));
         }
         // The search tabs, for their page.
-        if page == Page::Searches && stale(self.due.search_tabs, secs(2)) {
+        if self.search_list && page == Page::Searches && stale(self.due.search_tabs, secs(2)) {
             let t = c.search_list()?;
             self.due.search_tabs = Some(Instant::now());
             let _ = self.out.send(Update::SearchTabs(t));

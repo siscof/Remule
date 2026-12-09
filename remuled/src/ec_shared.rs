@@ -97,6 +97,9 @@ pub struct SharedBase {
     pub others: Vec<remule_core::download_queue::FileRating>,
     /// A Kad notes search for it is running.
     pub kad_comment_searching: bool,
+    /// How many of the clients asking for it have each part
+    /// (`m_AvailPartFrequency`), one count per part: told as its parts bar.
+    pub part_frequency: Vec<u16>,
 }
 
 /// `CreateED2kLink(file, false)`: `ed2k://|file|NAME|SIZE|HASH|/`, the
@@ -261,7 +264,27 @@ pub fn shared_base(ecid: u32, f: &KnownFile, path: &Path) -> SharedBase {
         media: crate::ec_search::Media::of_tags(&f.other_tags),
         others: Vec::new(),
         kad_comment_searching: false,
+        // Zeros until clients ask (`SharedState::set_activity`).
+        part_frequency: vec![0; part_count(f.size)],
     }
+}
+
+/// `GetPartCount`: the parts of a file of `size` bytes.
+pub fn part_count(size: u64) -> usize {
+    size.div_ceil(ed2k_types::ed2k::PARTSIZE) as usize
+}
+
+/// `m_AvailPartFrequency`: for each of `parts` parts, how many of the
+/// clients have it, counting those whose parts list is that long only (as
+/// `UpdatePartsInfo` counts a client's `GetUpPartCount`).
+pub fn part_frequency<'a>(clients: impl IntoIterator<Item = &'a [bool]>, parts: usize) -> Vec<u16> {
+    let mut freq = vec![0u16; parts];
+    for p in clients.into_iter().filter(|p| p.len() == parts) {
+        for (n, _) in freq.iter_mut().zip(p).filter(|(_, b)| **b) {
+            *n = n.saturating_add(1);
+        }
+    }
+    freq
 }
 
 /// The shared folders as configured: explicit, and recursive.
@@ -561,6 +584,8 @@ pub struct SharedState {
     /// Each file's upload activity, by ECID: on queue, uploading, speed,
     /// and its complete sources as its clients tell them.
     activity: HashMap<u32, Activity>,
+    /// The parts lists of the clients asking for each file, by ECID.
+    asking_parts: HashMap<u32, Vec<Vec<bool>>>,
 }
 
 impl SharedState {
@@ -569,6 +594,7 @@ impl SharedState {
     /// sent or waits for (`m_ClientUploadList`).
     pub fn set_activity(&mut self, uploads: &[crate::ec::Client], waiting: &[crate::ec::Client]) {
         self.activity.clear();
+        self.asking_parts.clear();
         let mut told: HashMap<u32, Vec<(&[bool], u16)>> = HashMap::new();
         for c in uploads.iter().chain(waiting) {
             let a = self.activity.entry(c.file_ecid).or_default();
@@ -580,6 +606,10 @@ impl SharedState {
             let t = told.entry(c.file_ecid).or_default();
             if let Some(p) = &c.upload_parts {
                 t.push((p, c.up_complete_sources));
+                self.asking_parts
+                    .entry(c.file_ecid)
+                    .or_default()
+                    .push(p.to_vec());
             }
         }
         for (ecid, clients) in told {
@@ -881,6 +911,10 @@ impl SharedState {
                 if let Some(&(q, u, speed, complete)) = self.activity.get(&ecid) {
                     (b.on_queue, b.uploading, b.upload_speed) = (q, u, speed);
                     b.complete_sources = complete;
+                }
+                if let Some(asking) = self.asking_parts.get(&ecid) {
+                    b.part_frequency =
+                        part_frequency(asking.iter().map(Vec::as_slice), part_count(f.size));
                 }
                 if let Some((comment, rating)) = self.comments.get(&f.hash) {
                     b.comment = comment.clone();

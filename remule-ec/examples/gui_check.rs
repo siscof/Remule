@@ -118,9 +118,22 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     // As the GUI connects: its own name, and the chat it keeps.
     let mut opts = ConnectOptions::new(host, port, srp::password_digest(password));
     opts.client_name = "remule-gui".into();
-    opts.capabilities = vec![EC_TAG_CAN_CHAT_SESSIONS, EC_TAG_CAN_CHAT_PEER_HASH];
+    opts.capabilities = vec![
+        EC_TAG_CAN_CHAT_SESSIONS,
+        EC_TAG_CAN_CHAT_PEER_HASH,
+        EC_TAG_CAN_SEARCH_LIST,
+        EC_TAG_CAN_SHAREDDIRS_CONFIG,
+    ];
     let mut c = Client::connect(&opts).map_err(e)?;
     println!("ok: logged in to {}", c.info().version);
+    // The requests the GUI sends only once echoed: both daemons serve them.
+    for (cap, what) in [
+        (EC_TAG_CAN_SEARCH_LIST, "the search list"),
+        (EC_TAG_CAN_SHAREDDIRS_CONFIG, "the shared folders' settings"),
+    ] {
+        check(c.info().echoed(cap), format!("{what} not echoed"))?;
+    }
+    println!("ok: the search list and shared folders' settings echoed");
 
     // The status bar: connected to the server, with a HighID.
     until(&mut c, 60, "connected to the server", &|c| {
@@ -200,6 +213,18 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         "an empty statistics tree",
     )?;
     println!("ok: the statistics tree, whole and capped at one client version");
+    // The figures behind its lines, as the hover shows them.
+    fn count(n: &remule_ec::stattree::StatNode, keyed: &mut usize, exact: &mut usize) {
+        *keyed += usize::from(n.key.is_some());
+        *exact += usize::from(n.raw.is_some() || n.ratio.is_some());
+        for c in &n.children {
+            count(c, keyed, exact);
+        }
+    }
+    let (mut keyed, mut exact) = (0, 0);
+    count(&whole, &mut keyed, &mut exact);
+    check(keyed > 0, "no statistics line with a key")?;
+    println!("ok: {keyed} statistics lines with a key, {exact} with an exact figure");
     // The lower bound is inclusive in both daemons: the newest point may
     // come again (the GUI keeps only points newer than its own).
     let newer = c.stats_graphs(g.last, 1, 1800).map_err(e)?;
@@ -434,6 +459,16 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     let mut u = Updates::default();
     update_like_queue(&mut c, &mut u)?;
     println!("ok: the downloads read from the incremental update as listed");
+    // Each with its .part file, as Preview opens it on this machine.
+    let v = c.update(&mut u).map_err(e)?;
+    let d = v.downloads.first().ok_or("no download in the update")?;
+    check(
+        d.file_name.ends_with(".part") && !d.path.is_empty(),
+        format!("a download's .part file {:?} in {:?}", d.file_name, d.path),
+    )?;
+    let part = std::path::Path::new(&d.path).join(&d.file_name);
+    check(part.exists(), format!("{} not on disk", part.display()))?;
+    println!("ok: its .part file to preview: {}", part.display());
     // Its bar: nothing downloaded, so one gap over the whole file. Read
     // on a connection of its own, as the GUI reads bars: only updates on
     // it. (amuled's download queue at full detail starts the bars it
@@ -548,6 +583,12 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     })?;
     let sf = shared(&mut c)?.unwrap();
     check(sf.size == 4096, format!("shared size {}", sf.size))?;
+    // Its folder, as Open finds the file on this machine.
+    let on_disk = std::path::Path::new(&sf.path).join(&sf.name);
+    check(
+        on_disk.exists(),
+        format!("{} not on disk", on_disk.display()),
+    )?;
     c.set_shared_priority(&[sf.hash], 3).map_err(e)?;
     until(&mut c, 10, "the shared file's priority", &|c| {
         Ok(shared(c)?.is_some_and(|f| f.priority == 3))
@@ -555,6 +596,26 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     println!("ok: a new file shared after a reload, its priority set");
     update_like_shared(&mut c, &mut u)?;
     println!("ok: the shared files read from the incremental update as listed");
+    // Each with its availability, a count per part, as its parts bar
+    // shows it (`CKnownFile_Encoder`), on a connection of its own so the
+    // first update carries it whole.
+    let mut fresh = Client::connect(&opts).map_err(e)?;
+    let mut fu = Updates::default();
+    let v = fresh.update(&mut fu).map_err(e)?;
+    let f = v
+        .shared
+        .iter()
+        .find(|f| f.name == name)
+        .ok_or("the new file not in a fresh update")?;
+    let parts = f
+        .availability
+        .as_ref()
+        .ok_or("no availability for the shared file")?;
+    check(!parts.is_empty(), "an empty availability")?;
+    println!(
+        "ok: the shared file's availability over {} part(s)",
+        parts.len()
+    );
 
     // Verified (answered at once; its result told with the file once the
     // check is done), then renamed on disk.
@@ -660,6 +721,22 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     let log = c.log().map_err(e)?;
     check(!log.trim().is_empty(), "an empty log")?;
     println!("ok: the log ({} lines)", log.lines().count());
+    // Its last line alone, as the status bar starts with it.
+    let last = c.last_log_entry().map_err(e)?;
+    // (A line may have come since: only that there is one is checked.)
+    check(
+        !last.is_empty() && !last.contains('\n'),
+        format!("the last log line {last:?}"),
+    )?;
+    println!("ok: the log's last line: {last}");
+    // A line written into it, then read back there.
+    let note = format!("remule gui_check note {}", std::process::id());
+    c.add_log_line(&note, false, true).map_err(e)?;
+    until(&mut c, 10, "the line written into the log", &|c| {
+        Ok(c.log().map_err(e)?.contains(&note))
+    })?;
+    c.add_log_line(&note, true, false).map_err(e)?;
+    println!("ok: a line written into the log and read back, one into the debug log");
 
     // The debug log: aMule's is its log; read, then cleared.
     let debug = c.debug_log().map_err(e)?;
@@ -750,9 +827,13 @@ fn prefs_round_trip(c: &mut Client) -> R<()> {
         k.geoip_downloading = false;
         k.geoip_last_result.clear();
         k.geoip_loaded_source.clear();
+        k.geoip_db_path.clear();
         k
     };
     let kg = c.kad_geo_prefs().map_err(e)?;
+    if kg.geoip_supported {
+        println!("ok: the GeoIP database's file told: {:?}", kg.geoip_db_path);
+    }
     c.set_kad_geo_prefs(&kg).map_err(e)?;
     same(
         "kad and geoip",

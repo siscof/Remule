@@ -47,6 +47,12 @@ pub struct Settings {
     pub search_history: Vec<String>,
     /// A tray icon, where the desktop has a tray.
     pub tray: bool,
+    /// When a download completes or a message comes while the window is
+    /// not in front: ask for the user's attention (the taskbar flashes).
+    pub attention: bool,
+    /// The running average's window on the graphs, minutes (aMule's
+    /// `StatsAverageMinutes`, 5 by default).
+    pub average_minutes: u8,
     /// How many client versions each list of the statistics tree shows
     /// (aMule's `MaxClientVersions`; 0: all).
     pub client_versions: u8,
@@ -114,6 +120,8 @@ impl Default for Settings {
             zoom: 1.0,
             rates_in_title: 0,
             tray: true,
+            attention: true,
+            average_minutes: 5,
             client_versions: 0,
             sorting: Default::default(),
             hidden_columns: Default::default(),
@@ -372,6 +380,12 @@ impl GraphKind {
         }
     }
 
+    /// Whether aMule draws a running average of its lines (the rates and
+    /// Kad, not the connections).
+    pub fn has_running_average(self) -> bool {
+        self != GraphKind::Connections
+    }
+
     pub fn unit(self) -> &'static str {
         match self {
             GraphKind::Rates => "kB/s",
@@ -379,6 +393,27 @@ impl GraphKind {
             GraphKind::KadNodes => "nodes",
         }
     }
+}
+
+/// A line's running average (aMule's `m_graphRunningAvg*`, over
+/// `StatsAverageMinutes`): at each point, the mean of the values over the
+/// `window` seconds up to it, from the points before it in `history`.
+pub fn running_average(
+    history: &VecDeque<GraphPoint>,
+    value: fn(&GraphPoint) -> f64,
+    window: f64,
+) -> Vec<[f64; 2]> {
+    let mut out = Vec::with_capacity(history.len());
+    let (mut from, mut sum) = (0, 0.0);
+    for (i, p) in history.iter().enumerate() {
+        sum += value(p);
+        while history[from].timestamp < p.timestamp - window {
+            sum -= value(&history[from]);
+            from += 1;
+        }
+        out.push([p.timestamp, sum / (i + 1 - from) as f64]);
+    }
+    out
 }
 
 /// Points added to the history: newer ones only, an hour kept.
@@ -429,6 +464,11 @@ pub struct App {
     pub graph_span: u64,
     pub graph_kind: GraphKind,
     pub log: VecDeque<String>,
+    /// A download completed or a message came since the last frame.
+    pub attention_due: bool,
+    /// The daemon's last log line when we logged in
+    /// (`EC_OP_GET_LAST_LOG_ENTRY`): the status bar's until a new one.
+    pub last_log: String,
     pub notices: VecDeque<(Instant, bool, String)>,
 
     pub downloads: Vec<PartFile>,
@@ -500,6 +540,11 @@ pub struct App {
     pub kad_node: String,
     pub nodes_url: String,
     pub ipfilter_url: String,
+    /// A line to write into the daemon's log: its text, whether to the
+    /// debug log, whether important.
+    pub log_note: String,
+    pub log_note_debug: bool,
+    pub log_note_important: bool,
 
     pub stats_tree: Option<remule_ec::stattree::StatNode>,
     /// The searches the daemon keeps, and the tab shown (0: the current).
@@ -543,6 +588,9 @@ pub struct App {
 
     pub friends: Vec<remule_ec::updates::Friend>,
     pub friends_table: TableState,
+    /// The client lists' filter (Uploads, Queue, Clients) and the friends'.
+    pub clients_filter: String,
+    pub friends_filter: String,
     /// The conversations, and whether the daemon keeps them for us.
     pub chat: crate::chat::ChatState,
     pub chat_enabled: bool,
@@ -609,6 +657,8 @@ impl App {
             graph_span: 600,
             graph_kind: GraphKind::default(),
             log: VecDeque::new(),
+            attention_due: false,
+            last_log: String::new(),
             notices: VecDeque::new(),
             downloads: Vec::new(),
             downloads_table: TableState::sorted_by(0, false),
@@ -657,6 +707,9 @@ impl App {
             kad_node: String::new(),
             nodes_url: String::new(),
             ipfilter_url: String::new(),
+            log_note: String::new(),
+            log_note_debug: false,
+            log_note_important: false,
             stats_tree: None,
             search_tabs: Vec::new(),
             search_tab: 0,
@@ -682,6 +735,8 @@ impl App {
             clients_tab: ClientsTab::Uploads,
             friends: Vec::new(),
             friends_table: TableState::default(),
+            clients_filter: String::new(),
+            friends_filter: String::new(),
             chat: Default::default(),
             chat_enabled: false,
             title: window_title(0, 0, None),
@@ -759,6 +814,12 @@ impl App {
         // files among them.
         o.capabilities
             .push(remule_ec::codes::EC_TAG_CAN_MULTI_SEARCH);
+        // The daemon's searches listed and its shared folders set, each
+        // sent only once it echoes that it serves them.
+        o.capabilities.extend([
+            remule_ec::codes::EC_TAG_CAN_SEARCH_LIST,
+            remule_ec::codes::EC_TAG_CAN_SHAREDDIRS_CONFIG,
+        ]);
         self.reconnect = None;
         self.session = Some(o.clone());
         self.worker.connect(o);
@@ -857,6 +918,7 @@ impl App {
                         if !here {
                             self.notify(true, format!("New message from {}: {}", m.from, m.text));
                         }
+                        self.attention_due = true;
                     }
                 }
                 Update::KadLookups(text) => self.kad_lookups = Some(text),
@@ -893,6 +955,7 @@ impl App {
                         for name in newly_completed(&self.downloads, &d) {
                             self.log.push_back(format!("Download completed: {name}"));
                             self.notify(true, format!("Download completed: {name}"));
+                            self.attention_due = true;
                         }
                     }
                     self.downloads_seen = true;
@@ -937,6 +1000,7 @@ impl App {
                 }
                 Update::ServerIds(s) => self.server_ids = s,
                 Update::ServerInfo(t) => self.server_info = t,
+                Update::LastLog(l) => self.last_log = l,
                 Update::Friends(f) => {
                     self.friends_table
                         .retain(|id| f.iter().any(|x| u64::from(x.ecid) == id));
@@ -1083,6 +1147,10 @@ impl App {
                         "No tray answered on this desktop"
                     },
                 );
+                ui.checkbox(&mut self.settings.attention, "Ask for attention")
+                    .on_hover_text(
+                        "When a download completes or a message comes while the window is behind others",
+                    );
                 ui.separator();
                 if ui.button("About remule-gui…").clicked() {
                     self.about = true;
@@ -1163,7 +1231,8 @@ impl App {
     }
 
     /// Files dropped on the window: the ed2k and magnet links in them
-    /// added (a text emulecollection, a list saved from a page...).
+    /// added (an emulecollection, binary or text; a list saved from a
+    /// page...).
     fn dropped_links(&mut self, ctx: &egui::Context) {
         let files = ctx.input(|i| i.raw.dropped_files.clone());
         if files.is_empty() {
@@ -1171,10 +1240,10 @@ impl App {
         }
         let mut links = Vec::new();
         for f in &files {
-            let text = match (&f.bytes, &f.path) {
-                (Some(b), _) => String::from_utf8_lossy(b).into_owned(),
+            let bytes = match (&f.bytes, &f.path) {
+                (Some(b), _) => b.to_vec(),
                 (None, Some(p)) => match std::fs::read(p) {
-                    Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+                    Ok(b) => b,
                     Err(e) => {
                         self.notify(false, format!("{}: {e}", p.display()));
                         continue;
@@ -1182,7 +1251,20 @@ impl App {
                 },
                 (None, None) => continue,
             };
-            links.extend(links_in(&text));
+            // A binary emulecollection read as one, never searched as text.
+            if crate::collection::is_binary(&bytes) {
+                match crate::collection::links(&bytes) {
+                    Some(l) => links.extend(l),
+                    None => self.notify(
+                        false,
+                        format!("{}: not a collection remule can read", f.name),
+                    ),
+                }
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            // A text collection saved with a byte-order mark.
+            links.extend(links_in(text.trim_start_matches('\u{feff}')));
         }
         if links.is_empty() {
             self.notify(false, "No ed2k or magnet links in what was dropped");
@@ -1367,8 +1449,12 @@ impl App {
                 ));
                 ui.separator();
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    if let Some(l) = self.log.back() {
-                        ui.add(egui::Label::new(l.as_str()).truncate());
+                    let line = self
+                        .log
+                        .back()
+                        .map_or(self.last_log.as_str(), String::as_str);
+                    if !line.is_empty() {
+                        ui.add(egui::Label::new(line).truncate());
                     }
                 });
             });
@@ -1579,6 +1665,16 @@ impl eframe::App for App {
             ctx.set_zoom_factor(zoom);
         }
         self.drain_updates();
+        // Something new while the window is behind others: the taskbar
+        // asked to flash, once, as aMule's notification would.
+        if std::mem::take(&mut self.attention_due)
+            && self.settings.attention
+            && !ctx.input(|i| i.viewport().focused.unwrap_or(true))
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+        }
         // Messages waiting, in the window title (the taskbar shows it).
         // The rates too, when asked for.
         let rates = self
@@ -1819,6 +1915,23 @@ mod completion_tests {
 
     /// Only a download that went from not complete to complete; one new
     /// and already complete, or complete before too, is not told.
+    /// The running average: each point the mean over the window up to it.
+    #[test]
+    fn the_running_average_follows_the_window() {
+        use remule_ec::model::GraphPoint;
+        let h: std::collections::VecDeque<GraphPoint> =
+            [(0.0, 10), (1.0, 20), (2.0, 30), (3.0, 40)]
+                .into_iter()
+                .map(|(t, v)| GraphPoint {
+                    timestamp: t,
+                    dl_speed: v,
+                    ..Default::default()
+                })
+                .collect();
+        let avg = super::running_average(&h, |p| f64::from(p.dl_speed), 1.0);
+        assert_eq!(avg, [[0.0, 10.0], [1.0, 15.0], [2.0, 25.0], [3.0, 35.0]]);
+    }
+
     #[test]
     fn a_completion_is_a_change() {
         let before = [file(1, false), file(2, true), file(3, false)];

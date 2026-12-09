@@ -69,6 +69,9 @@ pub struct PrefsEdit {
     pub remote: RemotePrefs,
     /// "Update now" pressed: fetched once applied.
     pub geoip_fetch: bool,
+    /// Whether the daemon lets its shared folders be read and set
+    /// (`EC_TAG_CAN_SHAREDDIRS_CONFIG` echoed); else they are neither.
+    pub shared_config: bool,
     /// The shared folders as read, and as edited.
     pub shared_read: Vec<SharedDir>,
     pub shared: Vec<SharedDir>,
@@ -125,6 +128,10 @@ pub fn file_fields(ui: &mut Ui, f: &mut FilePrefs) {
         egui::Checkbox::new(&mut f.media_metadata, "Read shared files' media metadata"),
     )
     .on_disabled_hover_text("The daemon has no media prober (ffprobe)");
+    // Only where the daemon can map files (`EC_TAG_FILES_MMAP_SUPPORTED`).
+    if let Some(on) = &mut f.mmap {
+        ui.checkbox(on, "Access files through memory mapping (mmap)");
+    }
     ui.checkbox(
         &mut f.check_free_space,
         "Stop downloading when the temp folder runs low",
@@ -336,6 +343,33 @@ pub fn network_fields(ui: &mut Ui, n: &mut NetworkPrefs, password: &mut String) 
     if !n.upnp_available {
         ui.label(egui::RichText::new("The daemon was built without UPnP.").weak());
     }
+    // IPv6, where the daemon has it (`EC_TAG_CONN_ADDRESS_FAMILIES`).
+    if let Some(v6) = &mut n.ipv6 {
+        ui.separator();
+        ui.strong("IPv6");
+        egui::Grid::new("prefs_ipv6").num_columns(2).show(ui, |ui| {
+            ui.label("Address families");
+            choice(
+                ui,
+                "prefs_families",
+                &mut v6.families,
+                &remule_ec::model::ADDRESS_FAMILIES,
+            );
+            ui.end_row();
+            // As `UpdateAddressFamiliesControls`: only with IPv6 on.
+            ui.label("Advertise my IPv6 address");
+            ui.add_enabled_ui(v6.families == 1, |ui| {
+                choice(
+                    ui,
+                    "prefs_advertise6",
+                    &mut v6.advertise,
+                    &remule_ec::model::IPV6_ADVERTISING,
+                );
+            });
+            ui.end_row();
+        });
+        ui.label(egui::RichText::new("Takes effect after the daemon restarts.").weak());
+    }
     ui.separator();
     ui.checkbox(&mut n.proxy, "Connect through a proxy");
     ui.add_enabled_ui(n.proxy, |ui| {
@@ -391,6 +425,46 @@ pub fn folder_fields(ui: &mut Ui, p: &mut PrefsEdit) {
     );
     ui.separator();
     ui.strong("Shared folders");
+    // As amulegui: only with a daemon that serves them.
+    if !p.shared_config {
+        ui.label(
+            egui::RichText::new("This daemon does not let its shared folders be set from here.")
+                .weak(),
+        );
+    } else {
+        shared_folders(ui, p);
+    }
+    ui.separator();
+    let d = &mut p.dirs;
+    ui.checkbox(&mut d.share_hidden, "Share hidden files");
+    ui.checkbox(
+        &mut d.auto_rescan,
+        "Rescan the shared folders when they change",
+    );
+    ui.add_enabled(
+        false,
+        egui::Checkbox::new(
+            &mut d.follow_symlinks,
+            "Follow symbolic links (set on the daemon)",
+        ),
+    );
+    // Where remote folder settings may point (the daemon's own).
+    if !d.allowed_roots.is_empty() {
+        ui.label(
+            egui::RichText::new(format!(
+                "Folders set from here must be under: {}",
+                d.allowed_roots.join(", ")
+            ))
+            .weak(),
+        );
+    }
+    ui.label("Leave out of sharing (separated by ;):");
+    ui.add(egui::TextEdit::singleline(&mut d.exclude_patterns).desired_width(360.0));
+    ui.checkbox(&mut d.exclude_regex, "The patterns are regular expressions");
+}
+
+/// The shared folders listed, added and removed.
+fn shared_folders(ui: &mut Ui, p: &mut PrefsEdit) {
     let mut remove = None;
     egui::ScrollArea::vertical()
         .max_height(140.0)
@@ -426,33 +500,6 @@ pub fn folder_fields(ui: &mut Ui, p: &mut PrefsEdit) {
             p.shared.push(f);
         }
     });
-    ui.separator();
-    let d = &mut p.dirs;
-    ui.checkbox(&mut d.share_hidden, "Share hidden files");
-    ui.checkbox(
-        &mut d.auto_rescan,
-        "Rescan the shared folders when they change",
-    );
-    ui.add_enabled(
-        false,
-        egui::Checkbox::new(
-            &mut d.follow_symlinks,
-            "Follow symbolic links (set on the daemon)",
-        ),
-    );
-    // Where remote folder settings may point (the daemon's own).
-    if !d.allowed_roots.is_empty() {
-        ui.label(
-            egui::RichText::new(format!(
-                "Folders set from here must be under: {}",
-                d.allowed_roots.join(", ")
-            ))
-            .weak(),
-        );
-    }
-    ui.label("Leave out of sharing (separated by ;):");
-    ui.add(egui::TextEdit::singleline(&mut d.exclude_patterns).desired_width(360.0));
-    ui.checkbox(&mut d.exclude_regex, "The patterns are regular expressions");
 }
 
 /// What applying the shared folders told: the ones refused and why.
@@ -664,6 +711,19 @@ pub fn kad_geo_fields(ui: &mut Ui, k: &mut KadGeoPrefs, fetch: &mut bool) {
         });
         if !k.geoip_last_result.is_empty() {
             ui.label(egui::RichText::new(format!("Last update: {}", k.geoip_last_result)).weak());
+        }
+        // Where the daemon keeps it (`EC_TAG_IP2COUNTRY_DB_PATH`), told
+        // only; copied from its menu.
+        if !k.geoip_db_path.is_empty() {
+            let r = ui
+                .label(egui::RichText::new(format!("File: {}", k.geoip_db_path)).weak())
+                .on_hover_text("On the daemon's machine");
+            r.context_menu(|ui| {
+                if ui.button("Copy the path").clicked() {
+                    ui.ctx().copy_text(k.geoip_db_path.clone());
+                    ui.close_menu();
+                }
+            });
         }
     });
 }
@@ -1237,7 +1297,7 @@ impl App {
                         c.geoip_update_now()?;
                     }
                     let mut told = String::new();
-                    if ch.shared {
+                    if ch.shared && p.shared_config {
                         let refused = c.set_shared_dirs(&p.shared)?;
                         if !refused.is_empty() {
                             told = format!("Not shared:{}", refused_text(&refused));
@@ -1266,6 +1326,18 @@ impl App {
         self.prefs_open = true;
         self.worker.load_prefs();
     }
+}
+
+/// A choice among `names`, by index.
+fn choice(ui: &mut Ui, id: &str, value: &mut u32, names: &[&str]) {
+    let shown = names.get(*value as usize).copied().unwrap_or("?");
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(shown)
+        .show_ui(ui, |ui| {
+            for (i, n) in names.iter().enumerate() {
+                ui.selectable_value(value, i as u32, *n);
+            }
+        });
 }
 
 #[cfg(test)]
@@ -1356,6 +1428,7 @@ mod tests {
             servers: Default::default(),
             security: Default::default(),
             dirs: Default::default(),
+            shared_config: true,
             shared_read: Vec::new(),
             shared: Vec::new(),
             new_shared: Default::default(),

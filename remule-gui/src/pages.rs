@@ -327,6 +327,8 @@ impl App {
         let mut rename: Option<(model::Hash, String)> = None;
         let mut details: Option<PartFile> = None;
         let mut set_cat: Option<(Vec<(model::Hash, u32)>, u32)> = None;
+        let mut preview: Option<std::path::PathBuf> = None;
+        let here = crate::local::daemon_is_here(&self.settings.host);
         // The category tab shown: its downloads only (0, "All": every one).
         let shown: Vec<PartFile> = self
             .downloads
@@ -338,6 +340,10 @@ impl App {
             .collect();
         let downloads = &shown;
         let categories = self.categories.clone();
+        // What the downloads shown come to, as one line.
+        if !shown.is_empty() {
+            ui.label(RichText::new(downloads_totals(&shown)).weak());
+        }
         // The downloads above, the clients below (aMule's transfer window).
         let list_height = (ui.available_height() * 0.62).max(160.0);
         let dbl = ui
@@ -424,6 +430,20 @@ impl App {
                             details = Some(f.clone());
                             ui.close_menu();
                         }
+                        // aMule's Preview: the .part file opened, where
+                        // the daemon is this machine.
+                        let part = here
+                            .then(|| crate::local::part_file(&f.path, &f.file_name, f.part_met_id))
+                            .flatten()
+                            .filter(|p| p.exists());
+                        if ui
+                            .add_enabled(part.is_some(), egui::Button::new("Preview"))
+                            .on_disabled_hover_text("Only with a daemon on this machine")
+                            .clicked()
+                        {
+                            preview = part;
+                            ui.close_menu();
+                        }
                         if ui
                             .add_enabled(one.len() == 1, egui::Button::new("Rename…"))
                             .clicked()
@@ -492,6 +512,11 @@ impl App {
             self.worker
                 .job(move |c| c.set_download_category(&t, cat).map(|()| String::new()));
         }
+        if let Some(p) = preview {
+            if let Err(e) = crate::local::open(&p) {
+                self.notify(false, e);
+            }
+        }
         if let Some((hash, name)) = rename {
             self.rename_edit = Some((hash, name.clone(), name));
         }
@@ -503,13 +528,17 @@ impl App {
     }
 
     /// The search tabs (multi-search): the current search, then each the
-    /// daemon keeps, browses of a peer's files marked; ✖ closes one.
+    /// daemon keeps, browses of a peer's files marked; ✖ closes one, its
+    /// menu all of them or all the others.
     fn search_tab_row(&mut self, ui: &mut Ui) {
         if self.search_tabs.is_empty() {
             return;
         }
         let mut pick = None;
-        let mut close = None;
+        // Those to close: one, all, or all but one (`CMuleNotebook`'s
+        // Close tab, Close all tabs, Close other tabs).
+        let mut close: Option<Vec<u32>> = None;
+        let ids: Vec<u32> = self.search_tabs.iter().map(|t| t.id).collect();
         ui.horizontal_wrapped(|ui| {
             if ui
                 .selectable_label(self.search_tab == 0, "Current")
@@ -535,8 +564,26 @@ impl App {
                 if r.clicked() {
                     pick = Some(t.id);
                 }
+                r.context_menu(|ui| {
+                    let others: Vec<u32> = ids.iter().copied().filter(|&i| i != t.id).collect();
+                    if ui.button("Close tab").clicked() {
+                        close = Some(vec![t.id]);
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(!others.is_empty(), egui::Button::new("Close other tabs"))
+                        .clicked()
+                    {
+                        close = Some(others);
+                        ui.close_menu();
+                    }
+                    if ui.button("Close all tabs").clicked() {
+                        close = Some(ids.clone());
+                        ui.close_menu();
+                    }
+                });
                 if ui.small_button("✖").on_hover_text("Close").clicked() {
-                    close = Some(t.id);
+                    close = Some(vec![t.id]);
                 }
             }
         });
@@ -544,13 +591,19 @@ impl App {
             self.search_tab = id;
             self.worker.set_search_tab(id);
         }
-        if let Some(id) = close {
-            if self.search_tab == id {
+        if let Some(ids) = close {
+            if ids.contains(&self.search_tab) {
                 self.search_tab = 0;
                 self.worker.set_search_tab(0);
             }
-            self.worker
-                .job(move |c| c.search_close(id).map(|()| String::new()));
+            // Gone from the row at once; the daemon's list agrees later.
+            self.search_tabs.retain(|t| !ids.contains(&t.id));
+            self.worker.job(move |c| {
+                for id in &ids {
+                    c.search_close(*id)?;
+                }
+                Ok(String::new())
+            });
         }
         ui.separator();
     }
@@ -737,14 +790,27 @@ impl App {
                 width: Column::initial(150.0),
                 cmp: |(a, x, _), (b, y, _)| (x, a.download_state).cmp(&(y, b.download_state)),
                 show: |ui, (c, other, _)| {
-                    let text = if let Some(other) = other {
-                        format!("A4AF: {other}")
-                    } else if c.download_state == 1 && c.remote_rank > 0 {
-                        format!("On Queue: {}", c.remote_rank)
+                    if let Some(other) = other {
+                        ui.label(format!("A4AF: {other}"));
+                    } else if let Some((text, diff)) = c.queue_rank() {
+                        // The move's colour, as amulegui's: down (better)
+                        // blue, up red.
+                        let dark = ui.visuals().dark_mode;
+                        let colour = match diff.signum() {
+                            -1 if dark => Some(Color32::from_rgb(120, 170, 255)),
+                            -1 => Some(Color32::from_rgb(0, 80, 200)),
+                            1 if dark => Some(Color32::from_rgb(255, 100, 100)),
+                            1 => Some(Color32::from_rgb(220, 0, 0)),
+                            _ => None,
+                        };
+                        let mut t = RichText::new(text);
+                        if let Some(c) = colour {
+                            t = t.color(c);
+                        }
+                        ui.label(t);
                     } else {
-                        c.download_state_text().to_owned()
-                    };
-                    ui.label(text);
+                        ui.label(c.download_state_text());
+                    }
                 },
             },
             Col {
@@ -772,21 +838,16 @@ impl App {
             Col {
                 title: "Parts",
                 width: Column::initial(150.0),
-                cmp: |(a, ..), (b, ..)| {
-                    let n = |p: &Peer| {
-                        p.part_status.as_ref().map_or(0, |b| {
-                            if b.is_empty() {
-                                u32::MAX
-                            } else {
-                                b.iter().map(|x| x.count_ones()).sum()
-                            }
-                        })
-                    };
-                    n(a).cmp(&n(b))
-                },
-                show: |ui, (_, _, bar)| {
+                // By how many parts it has, as amulegui sorts its
+                // progress column (`GetAvailablePartCount`).
+                cmp: |(a, ..), (b, ..)| a.parts_had(u64::MAX).cmp(&b.parts_had(u64::MAX)),
+                show: |ui, (c, _, bar)| {
                     if let Some((size, spans)) = bar {
-                        crate::bars::cell(ui, *size, spans);
+                        let parts = size.div_ceil(crate::bars::PARTSIZE).max(1);
+                        let r = crate::bars::cell(ui, *size, spans);
+                        if let Some(n) = c.parts_had(parts) {
+                            r.on_hover_text(format!("{n} of {parts} parts"));
+                        }
                     }
                 },
             },
@@ -987,7 +1048,7 @@ impl App {
             ClientsTab::Known => self.clients_tab = ClientsTab::Clients,
             _ => {}
         }
-        let shown: Vec<(Peer, crate::bars::Bar)> = self
+        let in_tab: Vec<&Peer> = self
             .clients
             .iter()
             .filter(|c| match self.clients_tab {
@@ -995,6 +1056,12 @@ impl App {
                 ClientsTab::Queue => c.upload_state == upload_state::ON_QUEUE,
                 _ => true,
             })
+            .collect();
+        let total = in_tab.len();
+        let filter = self.clients_filter.clone();
+        let shown: Vec<(Peer, crate::bars::Bar)> = in_tab
+            .into_iter()
+            .filter(|c| table::matches(&filter, &client_filter_text(c)))
             .map(|c| {
                 // What it has of the file it asks for (`ColumnUserAvailable`).
                 let file = self.shared.iter().find(|f| f.ecid == c.upload_file_id);
@@ -1106,6 +1173,15 @@ impl App {
         let mut details = None;
         let mut write = None;
         let chat = self.chat_enabled;
+        ui.horizontal(|ui| {
+            table::filter_box(
+                ui,
+                "clients_filter",
+                &mut self.clients_filter,
+                shown.len(),
+                total,
+            );
+        });
         table::show(
             ui,
             "clients",
@@ -1716,13 +1792,16 @@ impl App {
                 shown,
                 self.shared.len(),
             );
+            // What the files shown come to, their uploads summed on hover.
+            let filter = &self.shared_filter;
+            let shown: Vec<&SharedFile> = self
+                .shared
+                .iter()
+                .filter(|f| table::matches(filter, &f.name))
+                .collect();
+            let (line, more) = shared_totals(&shown);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let total: u64 = self.shared.iter().map(|f| f.size).sum();
-                ui.label(format!(
-                    "{} files · {}",
-                    self.shared.len(),
-                    fmt::bytes(total)
-                ));
+                ui.label(line).on_hover_text(more);
             });
         });
         ui.separator();
@@ -1941,6 +2020,8 @@ impl App {
         let mut media: Option<Vec<model::Hash>> = None;
         let mut delete: Option<Vec<model::SharedFile>> = None;
         let mut details = None;
+        let mut open_local: Option<std::path::PathBuf> = None;
+        let here = crate::local::daemon_is_here(&self.settings.host);
         let can_delete = self.can_delete_complete();
         let shared_shown: Vec<SharedFile> = self
             .shared
@@ -1963,6 +2044,24 @@ impl App {
                     if ui.button("Details…").clicked() {
                         details = Some(crate::details::shared(f));
                         ui.close_menu();
+                    }
+                    // The file, or its folder, opened by the desktop: with
+                    // a daemon on this machine, and the file there.
+                    let file = here
+                        .then(|| std::path::Path::new(&f.path).join(&f.name))
+                        .filter(|p| !f.path.is_empty() && p.exists());
+                    for (label, target) in [
+                        ("Open", file.clone()),
+                        ("Open folder", file.as_ref().map(|_| std::path::PathBuf::from(&f.path))),
+                    ] {
+                        if ui
+                            .add_enabled(target.is_some(), egui::Button::new(label))
+                            .on_disabled_hover_text("Only with a daemon on this machine")
+                            .clicked()
+                        {
+                            open_local = target;
+                            ui.close_menu();
+                        }
                     }
                     if ui.button("Comment and rate…").clicked() {
                         comment = Some((f.hash, f.name.clone(), f.comment.clone(), f.rating));
@@ -2074,6 +2173,11 @@ impl App {
         }
         if comment.is_some() {
             self.comment_edit = comment;
+        }
+        if let Some(p) = open_local {
+            if let Err(e) = crate::local::open(&p) {
+                self.notify(false, e);
+            }
         }
         if let Some((hash, name)) = rename {
             self.rename_edit = Some((hash, name.clone(), name));
@@ -2745,11 +2849,50 @@ impl App {
             .id_salt("log")
             .auto_shrink([false, false])
             .stick_to_bottom(true)
+            .max_height((ui.available_height() - 30.0).max(60.0))
             .show(ui, |ui| {
                 for l in self.log_lines() {
                     ui.label(RichText::new(l).monospace().size(12.0));
                 }
             });
+        if !self.show_server_info {
+            self.log_note_row(ui);
+        }
+    }
+
+    /// A line written into the daemon's log (`EC_OP_ADDLOGLINE`), or its
+    /// debug log; marked important, aMule shows it on its status line too.
+    fn log_note_row(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.log_note)
+                    .hint_text("A line to write into the daemon's log")
+                    .desired_width(320.0),
+            );
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.checkbox(&mut self.log_note_important, "Important")
+                .on_hover_text("aMule also shows it on its status line");
+            ui.checkbox(&mut self.log_note_debug, "To the debug log");
+            let text = self.log_note.trim().to_owned();
+            if (ui
+                .add_enabled(!text.is_empty(), egui::Button::new("Write"))
+                .clicked()
+                || enter)
+                && !text.is_empty()
+            {
+                let (debug, important) = (self.log_note_debug, self.log_note_important);
+                self.log_note.clear();
+                self.worker.job(move |c| {
+                    c.add_log_line(&text, debug, important).map(|()| {
+                        if debug {
+                            "Written to the debug log".to_owned()
+                        } else {
+                            "Written to the log".to_owned()
+                        }
+                    })
+                });
+            }
+        });
     }
 
     /// The log's lines, or the servers' messages, that pass the filter.
@@ -3180,6 +3323,17 @@ impl App {
                     ui.label(RichText::new(&r.directory).weak());
                 },
             },
+            // The peer browsed (`EC_TAG_SEARCHFILE_CLIENT_ID`, `_PORT`).
+            Col {
+                title: "From",
+                width: Column::initial(130.0).clip(true),
+                cmp: |a, b| (a.client_id, a.client_port).cmp(&(b.client_id, b.client_port)),
+                show: |ui, r| {
+                    if let Some(p) = r.from_peer() {
+                        ui.label(RichText::new(p).weak());
+                    }
+                },
+            },
         ];
         let mut dl = None;
         let mut copy_links = None;
@@ -3301,6 +3455,15 @@ impl App {
                         ui.selectable_value(&mut self.graph_span, secs, label);
                     }
                 });
+            if self.graph_kind.has_running_average() {
+                ui.separator();
+                ui.label("running average over");
+                ui.add(
+                    egui::DragValue::new(&mut self.settings.average_minutes)
+                        .range(1..=100)
+                        .suffix(" min"),
+                );
+            }
         });
         let shown = crate::app::in_span(&self.history, self.graph_span);
         let kind = self.graph_kind;
@@ -3339,6 +3502,24 @@ impl App {
                             .color(COLORS[i % COLORS.len()])
                             .width(2.0_f32),
                     );
+                }
+                // The running averages, thinner, in their line's colour.
+                if kind.has_running_average() {
+                    let from = shown.first().map_or(0.0, |g| g.timestamp);
+                    let window = f64::from(self.settings.average_minutes.max(1)) * 60.0;
+                    for (i, (name, value)) in kind.lines().iter().enumerate() {
+                        let avg: PlotPoints =
+                            crate::app::running_average(&self.history, *value, window)
+                                .into_iter()
+                                .filter(|p| p[0] >= from)
+                                .collect();
+                        p.line(
+                            Line::new(avg)
+                                .name(format!("{name} (running average)"))
+                                .color(COLORS[i % COLORS.len()].gamma_multiply(0.6))
+                                .width(1.0_f32),
+                        );
+                    }
                 }
                 // The session's averages (`EC_TAG_STATSGRAPH_SESSION_*`),
                 // dashed in their line's colour.
@@ -3554,7 +3735,25 @@ fn tree_text(root: &remule_ec::stattree::StatNode) -> String {
 /// A node of the statistics tree: a branch that opens, or a line.
 fn stat_node(ui: &mut Ui, n: &remule_ec::stattree::StatNode, path: &str, depth: usize) {
     if n.children.is_empty() {
-        ui.label(&n.label);
+        // The exact figures the daemon tells beside the text, on hover;
+        // the line or its value copied from its menu.
+        let mut r = ui.label(&n.label);
+        let detail = n.detail();
+        if !detail.is_empty() {
+            r = r.on_hover_text(detail);
+        }
+        r.context_menu(|ui| {
+            if ui.button("Copy line").clicked() {
+                ui.ctx().copy_text(n.label.clone());
+                ui.close_menu();
+            }
+            if let Some(raw) = &n.raw {
+                if ui.button("Copy exact value").clicked() {
+                    ui.ctx().copy_text(raw.clone());
+                    ui.close_menu();
+                }
+            }
+        });
         return;
     }
     egui::CollapsingHeader::new(&n.label)
@@ -3565,6 +3764,78 @@ fn stat_node(ui: &mut Ui, n: &remule_ec::stattree::StatNode, path: &str, depth: 
                 stat_node(ui, c, &format!("{path}/{i}"), depth + 1);
             }
         });
+}
+
+/// What a client list's filter looks in: the name, the software, the
+/// address, the files it is sent and asks for.
+fn client_filter_text(c: &remule_ec::updates::Peer) -> String {
+    format!(
+        "{} {} {} {} {}",
+        c.name,
+        c.software_text(),
+        c.address(),
+        c.upload_file,
+        c.remote_filename
+    )
+}
+
+/// What the friends' filter looks in: the name, the address, the hash.
+fn friend_filter_text(f: &remule_ec::updates::Friend) -> String {
+    format!(
+        "{} {} {}",
+        f.name,
+        f.address(),
+        f.hash.map(|h| model::hash_hex(&h)).unwrap_or_default()
+    )
+}
+
+/// The downloads shown, summed: how many, their size and what is done of
+/// it, the speed, the sources and those transferring.
+pub fn downloads_totals(files: &[PartFile]) -> String {
+    let size: u64 = files.iter().map(|f| f.size).sum();
+    let done: u64 = files.iter().map(|f| f.completed.min(f.size)).sum();
+    let speed: u64 = files.iter().map(|f| f.speed).sum();
+    let sources: u64 = files.iter().map(|f| f.sources).sum();
+    let xfer: u64 = files.iter().map(|f| f.sources_xfer).sum();
+    let pct = if size == 0 {
+        0.0
+    } else {
+        done as f64 * 100.0 / size as f64
+    };
+    format!(
+        "{} download(s): {} of {} ({pct:.1}%), {}; {sources} source(s), {xfer} transferring",
+        files.len(),
+        fmt::bytes(done),
+        fmt::bytes(size),
+        fmt::speed(speed),
+    )
+}
+
+/// The shared files shown, summed: a line (how many, their size, the
+/// upload speed now) and, for its hover, their uploads this session and
+/// in all.
+pub fn shared_totals(files: &[&SharedFile]) -> (String, String) {
+    let sum = |f: fn(&SharedFile) -> u64| files.iter().map(|x| f(x)).sum::<u64>();
+    let line = format!(
+        "{} files · {} · ↑ {}",
+        files.len(),
+        fmt::bytes(sum(|f| f.size)),
+        fmt::speed(sum(|f| f.upload_speed))
+    );
+    let more = format!(
+        "This session: {} requested, {} accepted, {} sent\n\
+         In all: {} requested, {} accepted, {} sent\n\
+         Now: {} uploading, {} waiting",
+        sum(|f| f.requests),
+        sum(|f| f.accepts),
+        fmt::bytes(sum(|f| f.transferred)),
+        sum(|f| f.requests_all),
+        sum(|f| f.accepts_all),
+        fmt::bytes(sum(|f| f.transferred_all)),
+        sum(|f| f.uploading),
+        sum(|f| f.on_queue),
+    );
+    (line, more)
 }
 
 /// What is asked before it is done: a window titled `title` asks
@@ -3765,10 +4036,26 @@ impl App {
         let mut browse = None;
         let mut write = None;
         let chat = self.chat_enabled;
-        let friends = &self.friends;
-        if friends.is_empty() {
+        if self.friends.is_empty() {
             ui.label("No friends yet. Add one by address, as ip:port.");
+        } else {
+            let shown = self
+                .friends
+                .iter()
+                .filter(|f| table::matches(&self.friends_filter, &friend_filter_text(f)))
+                .count();
+            let total = self.friends.len();
+            ui.horizontal(|ui| {
+                table::filter_box(ui, "friends_filter", &mut self.friends_filter, shown, total);
+            });
         }
+        let friends: Vec<remule_ec::updates::Friend> = self
+            .friends
+            .iter()
+            .filter(|f| table::matches(&self.friends_filter, &friend_filter_text(f)))
+            .cloned()
+            .collect();
+        let friends = &friends;
         table::show(
             ui,
             "friends",
@@ -3863,6 +4150,10 @@ mod tree_tests {
 
     fn n(label: &str, children: Vec<StatNode>) -> StatNode {
         StatNode {
+            key: None,
+            raw: None,
+            ratio: None,
+            ratio_total: None,
             label: label.into(),
             children,
         }
@@ -4192,6 +4483,40 @@ fn search_tab_hover(t: &model::SearchTab) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shared files' line and its hover, summed.
+    #[test]
+    fn the_shared_files_are_summed() {
+        let f = |size, requests, transferred_all| SharedFile {
+            size,
+            requests,
+            transferred_all,
+            ..Default::default()
+        };
+        let (a, b) = (f(1024, 2, 10), f(1024, 3, 20));
+        let (line, more) = shared_totals(&[&a, &b]);
+        assert!(line.starts_with("2 files · "), "{line}");
+        assert!(more.starts_with("This session: 5 requested"), "{more}");
+        assert!(
+            more.contains("In all: 0 requested, 0 accepted, 30 "),
+            "{more}"
+        );
+    }
+
+    /// The downloads' line: summed, the done part capped at each size.
+    #[test]
+    fn the_downloads_are_summed() {
+        let f = |size, completed, speed, sources| PartFile {
+            size,
+            completed,
+            speed,
+            sources,
+            ..Default::default()
+        };
+        let t = downloads_totals(&[f(100, 50, 1024, 2), f(100, 150, 0, 1)]);
+        assert!(t.starts_with("2 download(s): "), "{t}");
+        assert!(t.contains("(75.0%)") && t.contains("3 source(s)"), "{t}");
+    }
 
     /// A tab's hover names the networks it still asks; none for a browse
     /// or a daemon that does not tell.

@@ -893,6 +893,8 @@ pub struct PartFile {
     pub download_active: u64,
     /// Its `NNN.part.met` number (`GetPartMetNumber`).
     pub part_met_id: u64,
+    /// Its `.part` file's name in the temp folder (`EC_TAG_KNOWNFILE_FILENAME`).
+    pub file_name: String,
     /// What its sources call it, with how many do, most first
     /// (`GetSourcenameItemMap`, from the incremental update).
     pub source_names: Vec<(String, u32)>,
@@ -1065,6 +1067,10 @@ pub struct FilePrefs {
     /// None from a daemon that does not say).
     pub media_metadata: bool,
     pub media_metadata_available: Option<bool>,
+    /// Memory-mapped file access: None where the daemon cannot
+    /// (`EC_TAG_FILES_MMAP_SUPPORTED` absent), else whether it is on
+    /// (`EC_TAG_FILES_MMAP_ENABLED`).
+    pub mmap: Option<bool>,
 }
 
 impl FilePrefs {
@@ -1093,13 +1099,21 @@ impl FilePrefs {
             media_metadata_available: page
                 .and_then(|c| c.child(EC_TAG_FILES_MEDIA_METADATA_AVAILABLE))
                 .map(|t| t.as_int() != 0),
+            mmap: flag(EC_TAG_FILES_MMAP_SUPPORTED).then(|| flag(EC_TAG_FILES_MMAP_ENABLED)),
         }
     }
 
     fn to_tag(&self) -> Tag {
         let flag = |t: u16, on: bool| Tag::int(t, on.into());
-        Tag::empty(EC_TAG_PREFS_FILES)
-            .with(flag(EC_TAG_FILES_ICH_ENABLED, self.ich))
+        let mut t = Tag::empty(EC_TAG_PREFS_FILES);
+        // Only to a daemon that said it can: by value, as every flag here
+        // (sent at full detail, a flag left out is left as it is).
+        if let Some(on) = self.mmap {
+            t = t
+                .with(Tag::empty(EC_TAG_FILES_MMAP_SUPPORTED))
+                .with(flag(EC_TAG_FILES_MMAP_ENABLED, on));
+        }
+        t.with(flag(EC_TAG_FILES_ICH_ENABLED, self.ich))
             .with(flag(EC_TAG_FILES_AICH_TRUST, self.aich_trust))
             .with(flag(EC_TAG_FILES_NEW_PAUSED, self.new_paused))
             .with(flag(
@@ -1332,6 +1346,51 @@ pub struct NetworkPrefs {
     pub proxy_user: String,
     /// Never read back: set only when given.
     pub proxy_password: Option<String>,
+    /// IPv6, where the daemon tells it (`EC_TAG_CONN_ADDRESS_FAMILIES`,
+    /// never sent to one that did not): the address families and when
+    /// our IPv6 address is advertised.
+    pub ipv6: Option<Ipv6Prefs>,
+}
+
+/// The IPv6 box of the Connection page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ipv6Prefs {
+    /// [`ADDRESS_FAMILIES`]' index: IPv4 only, or IPv4 and IPv6.
+    pub families: u32,
+    /// [`IPV6_ADVERTISING`]' index (`EIPv6AdvertisingMode`).
+    pub advertise: u32,
+}
+
+/// `IDC_ADDRESSFAMILIES`' choices.
+pub const ADDRESS_FAMILIES: [&str; 2] = ["IPv4 only", "IPv4 and IPv6"];
+/// `EIPv6AdvertisingMode`, as `IDC_ADVERTISEIPV6MODE` names it.
+pub const IPV6_ADVERTISING: [&str; 3] = ["When verified", "Always", "Never"];
+
+impl Ipv6Prefs {
+    /// The mode tag rules; a daemon that sends only the boolean has
+    /// Always for true, When verified for false (`LegacyAdvertiseIPv6Mode`).
+    fn from_page(conn: &Tag) -> Option<Ipv6Prefs> {
+        let families = conn.child(EC_TAG_CONN_ADDRESS_FAMILIES)?.as_int() as u32;
+        let advertise = match conn.child(EC_TAG_CONN_ADVERTISE_IPV6_MODE) {
+            Some(m) if m.as_int() < IPV6_ADVERTISING.len() as u64 => m.as_int() as u32,
+            Some(_) => 0,
+            None => u32::from(conn.child_int(EC_TAG_CONN_ADVERTISE_IPV6) != 0),
+        };
+        Some(Ipv6Prefs {
+            families,
+            advertise,
+        })
+    }
+
+    /// The three tags amulegui sends: the boolean for a daemon that
+    /// predates the mode (`IPv6AdvertisingModeAsECBool`: Always only).
+    fn tags(&self) -> [Tag; 3] {
+        [
+            Tag::int(EC_TAG_CONN_ADDRESS_FAMILIES, self.families.into()),
+            Tag::int(EC_TAG_CONN_ADVERTISE_IPV6, u64::from(self.advertise == 1)),
+            Tag::int(EC_TAG_CONN_ADVERTISE_IPV6_MODE, self.advertise.into()),
+        ]
+    }
 }
 
 impl NetworkPrefs {
@@ -1355,6 +1414,7 @@ impl NetworkPrefs {
             proxy_auth: int(EC_TAG_PROXY_AUTH) != 0,
             proxy_user: text(EC_TAG_PROXY_USER),
             proxy_password: None,
+            ipv6: conn.and_then(Ipv6Prefs::from_page),
         }
     }
 
@@ -1379,7 +1439,66 @@ impl NetworkPrefs {
         if let Some(pw) = &self.proxy_password {
             t = t.with(Tag::string(EC_TAG_PROXY_PASSWORD, pw));
         }
+        if let Some(v6) = &self.ipv6 {
+            for x in v6.tags() {
+                t = t.with(x);
+            }
+        }
         t
+    }
+}
+
+#[cfg(test)]
+mod ipv6_tests {
+    use super::*;
+
+    fn conn(tags: Vec<Tag>) -> Packet {
+        let mut c = Tag::empty(EC_TAG_PREFS_CONNECTIONS);
+        c.children = tags;
+        Packet::new(EC_OP_SET_PREFERENCES).with(c)
+    }
+
+    /// Told only by a daemon with IPv6; the mode over the boolean; the
+    /// boolean alone read as `LegacyAdvertiseIPv6Mode` reads it.
+    #[test]
+    fn ipv6_read_as_told() {
+        assert_eq!(NetworkPrefs::from_packet(&conn(vec![])).ipv6, None);
+        let n = NetworkPrefs::from_packet(&conn(vec![
+            Tag::int(EC_TAG_CONN_ADDRESS_FAMILIES, 1),
+            Tag::int(EC_TAG_CONN_ADVERTISE_IPV6, 0),
+            Tag::int(EC_TAG_CONN_ADVERTISE_IPV6_MODE, 2),
+        ]));
+        assert_eq!(
+            n.ipv6,
+            Some(Ipv6Prefs {
+                families: 1,
+                advertise: 2
+            })
+        );
+        let old = NetworkPrefs::from_packet(&conn(vec![
+            Tag::int(EC_TAG_CONN_ADDRESS_FAMILIES, 0),
+            Tag::int(EC_TAG_CONN_ADVERTISE_IPV6, 1),
+        ]));
+        assert_eq!(old.ipv6.map(|v| v.advertise), Some(1));
+    }
+
+    /// Sent back with the boolean true only for Always; not at all when
+    /// not told.
+    #[test]
+    fn ipv6_sent_as_amulegui_sends_it() {
+        let none = NetworkPrefs::default().to_tag();
+        assert!(none.child(EC_TAG_CONN_ADDRESS_FAMILIES).is_none());
+        let t = NetworkPrefs {
+            ipv6: Some(Ipv6Prefs {
+                families: 1,
+                advertise: 1,
+            }),
+            ..Default::default()
+        }
+        .to_tag();
+        assert_eq!(t.child_int(EC_TAG_CONN_ADDRESS_FAMILIES), 1);
+        assert_eq!(t.child_int(EC_TAG_CONN_ADVERTISE_IPV6), 1);
+        assert_eq!(t.child_int(EC_TAG_CONN_ADVERTISE_IPV6_MODE), 1);
     }
 }
 
@@ -1663,6 +1782,8 @@ pub struct KadGeoPrefs {
     pub geoip_downloading: bool,
     pub geoip_last_result: String,
     pub geoip_loaded_source: String,
+    /// The database file on the daemon's machine (told only).
+    pub geoip_db_path: String,
 }
 
 impl KadGeoPrefs {
@@ -1688,6 +1809,7 @@ impl KadGeoPrefs {
             geoip_downloading: gint(EC_TAG_IP2COUNTRY_DOWNLOADING) != 0,
             geoip_last_result: gtext(EC_TAG_IP2COUNTRY_LAST_RESULT),
             geoip_loaded_source: gtext(EC_TAG_IP2COUNTRY_LOADED_SOURCE),
+            geoip_db_path: gtext(EC_TAG_IP2COUNTRY_DB_PATH),
         }
     }
 
@@ -2005,6 +2127,7 @@ impl PartFile {
             saved_by_ich: t.child_int(EC_TAG_PARTFILE_SAVED_ICH),
             download_active: t.child_int(EC_TAG_PARTFILE_DOWNLOAD_ACTIVE),
             part_met_id: t.child_int(EC_TAG_PARTFILE_PARTMETID),
+            file_name: t.child_str(EC_TAG_KNOWNFILE_FILENAME),
             source_names: Vec::new(),
             hashed_parts: t.child_int(EC_TAG_PARTFILE_HASHED_PART_COUNT),
         }
@@ -2457,6 +2580,10 @@ pub struct SearchResult {
     pub kad_sources: Option<u64>,
     /// The folder a browsed peer keeps it in (`EC_TAG_SEARCHFILE_DIRECTORY`).
     pub directory: String,
+    /// The peer it came from (`EC_TAG_SEARCHFILE_CLIENT_ID`, `_PORT`):
+    /// its hybrid ID and port, set for a browse of a peer's files.
+    pub client_id: u32,
+    pub client_port: u16,
     /// Its media metadata, as the server or Kad told it (`FT_MEDIA_*`).
     pub media_length: u64,
     pub media_bitrate: u64,
@@ -2467,6 +2594,21 @@ pub struct SearchResult {
 }
 
 impl SearchResult {
+    /// The peer it came from: its address for a HighID (the ID being the
+    /// IPv4 address, first octet lowest), "LowID n" for a LowID; None when
+    /// not told.
+    pub fn from_peer(&self) -> Option<String> {
+        if self.client_id == 0 {
+            return None;
+        }
+        Some(if self.client_id < 0x0100_0000 {
+            format!("LowID {}", self.client_id)
+        } else {
+            let ip = std::net::Ipv4Addr::from(self.client_id.to_le_bytes());
+            format!("{ip}:{}", self.client_port)
+        })
+    }
+
     fn from_tag(t: &Tag) -> Self {
         SearchResult {
             ecid: t.as_int() as u32,
@@ -2483,6 +2625,8 @@ impl SearchResult {
             ed2k_sources: t.child(EC_TAG_SEARCHFILE_ED2K_SOURCES).map(Tag::as_int),
             kad_sources: t.child(EC_TAG_SEARCHFILE_KAD_SOURCES).map(Tag::as_int),
             directory: t.child_str(EC_TAG_SEARCHFILE_DIRECTORY),
+            client_id: t.child_int(EC_TAG_SEARCHFILE_CLIENT_ID) as u32,
+            client_port: t.child_int(EC_TAG_SEARCHFILE_CLIENT_PORT) as u16,
             media_length: t.child_int(EC_TAG_KNOWNFILE_MEDIA_LENGTH),
             media_bitrate: t.child_int(EC_TAG_KNOWNFILE_MEDIA_BITRATE),
             media_codec: t.child_str(EC_TAG_KNOWNFILE_MEDIA_CODEC),
@@ -3000,6 +3144,23 @@ impl Client {
     pub fn log(&mut self) -> Result<String, Error> {
         let reply = check(self.request(&Packet::new(EC_OP_GET_LOG))?)?;
         Ok(reply.message().unwrap_or_default())
+    }
+
+    /// A line written into the daemon's log (`EC_OP_ADDLOGLINE`), or its
+    /// debug log (`EC_OP_ADDDEBUGLOGLINE`, under General); `important`
+    /// (`EC_TAG_LOG_TO_STATUS`) makes it one aMule also shows on its
+    /// status line (`AddLogLineC`).
+    pub fn add_log_line(&mut self, text: &str, debug: bool, important: bool) -> Result<(), Error> {
+        let op = if debug {
+            EC_OP_ADDDEBUGLOGLINE
+        } else {
+            EC_OP_ADDLOGLINE
+        };
+        let mut p = Packet::new(op);
+        if important {
+            p = p.with(Tag::empty(EC_TAG_LOG_TO_STATUS));
+        }
+        check(self.request(&p.with(Tag::string(EC_TAG_STRING, text)))?).map(drop)
     }
 
     /// The debug log (`EC_OP_GET_DEBUGLOG`): in aMule, the same log, with
@@ -3552,6 +3713,16 @@ impl Client {
         Ok(reply.tags.first().map(Tag::as_str).unwrap_or_default())
     }
 
+    /// The log's last line (`EC_OP_GET_LAST_LOG_ENTRY`), as amuled cuts it
+    /// from its log: empty when the log is.
+    pub fn last_log_entry(&mut self) -> Result<String, Error> {
+        let reply = check(self.request(&Packet::new(EC_OP_GET_LAST_LOG_ENTRY))?)?;
+        Ok(reply
+            .tag(EC_TAG_STRING)
+            .map(Tag::as_str)
+            .unwrap_or_default())
+    }
+
     /// The servers' messages emptied (`EC_OP_CLEAR_SERVERINFO`).
     pub fn clear_server_info(&mut self) -> Result<(), Error> {
         check(self.request(&Packet::new(EC_OP_CLEAR_SERVERINFO))?).map(drop)
@@ -3808,6 +3979,21 @@ mod tests {
         let f = FilePrefs::from_packet(&p);
         assert!(f.create_normal && !f.media_metadata);
         assert_eq!(f.media_metadata_available, Some(false));
+        // No mmap told: none sent back.
+        assert_eq!(f.mmap, None);
+        assert!(f.to_tag().child(EC_TAG_FILES_MMAP_ENABLED).is_none());
+        let m = FilePrefs::from_packet(&Packet::new(EC_OP_SET_PREFERENCES).with(page(
+            EC_TAG_PREFS_FILES,
+            vec![Tag::empty(EC_TAG_FILES_MMAP_SUPPORTED)],
+        )));
+        assert_eq!(m.mmap, Some(false));
+        let back = FilePrefs {
+            mmap: Some(true),
+            ..m
+        }
+        .to_tag();
+        assert!(back.child(EC_TAG_FILES_MMAP_SUPPORTED).is_some());
+        assert_eq!(back.child_int(EC_TAG_FILES_MMAP_ENABLED), 1);
         let d = DirPrefs::from_packet(&Packet::new(EC_OP_SET_PREFERENCES).with(page(
             EC_TAG_PREFS_DIRECTORIES,
             vec![Tag::int(EC_TAG_DIRECTORIES_ALLOWED_ROOTS, 1)
@@ -4132,6 +4318,24 @@ mod remote_password_tests {
 #[cfg(test)]
 mod search_progress_tests {
     use super::*;
+
+    /// A browsed result names its peer: by address for a HighID.
+    #[test]
+    fn a_browsed_result_names_its_peer() {
+        let t = |id: u64, port: u64| {
+            SearchResult::from_tag(
+                &Tag::int(EC_TAG_SEARCHFILE, 1)
+                    .with(Tag::int(EC_TAG_SEARCHFILE_CLIENT_ID, id))
+                    .with(Tag::int(EC_TAG_SEARCHFILE_CLIENT_PORT, port)),
+            )
+        };
+        assert_eq!(
+            t(u64::from(u32::from_le_bytes([10, 0, 0, 7])), 4662).from_peer(),
+            Some("10.0.0.7:4662".into())
+        );
+        assert_eq!(t(1234, 4662).from_peer(), Some("LowID 1234".into()));
+        assert_eq!(t(0, 0).from_peer(), None);
+    }
 
     /// The session's totals with the graph points, and its averages.
     #[test]

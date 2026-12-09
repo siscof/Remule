@@ -318,6 +318,15 @@ fn a_browse_is_a_search_of_its_own() {
             .find(|t| t.name == EC_TAG_SEARCHFILE)
             .expect("a result");
         assert_eq!(f.child_str(EC_TAG_SEARCHFILE_DIRECTORY), "Movies");
+        // And the peer it came from, as `SetClientID` / `SetClientPort` set it.
+        assert_eq!(
+            f.child_int(EC_TAG_SEARCHFILE_CLIENT_ID),
+            u64::from(u32::from_le_bytes(at.ip().octets()))
+        );
+        assert_eq!(
+            f.child_int(EC_TAG_SEARCHFILE_CLIENT_PORT),
+            u64::from(at.port())
+        );
         assert_eq!(s.browse_running(at), None);
         let p = ask(
             &mut s,

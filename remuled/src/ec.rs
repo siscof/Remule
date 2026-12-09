@@ -2011,6 +2011,10 @@ pub async fn answer(
         op if crate::ec_servers::is_server_request(op) => {
             (crate::ec_servers::ask(req, control).await, false)
         }
+        EC_OP_REFRESH_MEDIA_METADATA => {
+            let enabled = lock(conn.prefs).media_metadata_enabled();
+            (media_refresh(enabled), false)
+        }
         // `CKnownFile::VerifyLocalData` on a file still downloading: not
         // checked, and said so.
         EC_OP_VERIFY_LOCAL_DATA if downloading_named(req, s).is_some() => {
@@ -2035,6 +2039,20 @@ pub async fn answer(
             info!("External Connection: invalid opcode received: {op:#x}");
             (failed("Invalid opcode (wrong protocol version?)"), false)
         }
+    }
+}
+
+/// `EC_OP_REFRESH_MEDIA_METADATA`, answered as aMule answers it before
+/// looking at the files: off in the preferences, or (no media probe being
+/// built in) unavailable; each a failure naming the reason.
+pub fn media_refresh(enabled: bool) -> Packet {
+    if enabled {
+        failed(
+            "Media metadata extraction is unavailable: the helper is missing or its OS \
+             restrictions failed. See the core log for details.",
+        )
+    } else {
+        failed("Media metadata extraction is disabled in preferences")
     }
 }
 

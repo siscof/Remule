@@ -186,6 +186,20 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         !g.points.is_empty() && g.points.last().unwrap().timestamp == g.last,
         format!("{} points to {}", g.points.len(), g.last),
     )?;
+    // The session's totals come with them, over the session so far.
+    let t = g.session.ok_or("no session totals with the graphs")?;
+    check(
+        t.seconds > 0.0,
+        format!("a session of {}s at {}s", t.seconds, g.last),
+    )?;
+    // The statistics tree, whole and with its client versions capped.
+    let whole = c.stats_tree().map_err(e)?;
+    let capped = c.stats_tree_capped(1).map_err(e)?;
+    check(
+        !whole.children.is_empty() && !capped.children.is_empty(),
+        "an empty statistics tree",
+    )?;
+    println!("ok: the statistics tree, whole and capped at one client version");
     // The lower bound is inclusive in both daemons: the newest point may
     // come again (the GUI keeps only points newer than its own).
     let newer = c.stats_graphs(g.last, 1, 1800).map_err(e)?;
@@ -194,9 +208,10 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         format!("{:?} after {}", newer.map(|n| n.last), g.last),
     )?;
     println!(
-        "ok: {} graph points, the newest at {}s",
+        "ok: {} graph points, the newest at {}s, the session's totals over {}s",
         g.points.len(),
-        g.last
+        g.last,
+        t.seconds
     );
 
     // The known clients: offered at login, and answered.
@@ -467,11 +482,24 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     until(&mut c, 10, "the A4AF auto swap back", &|c| {
         Ok(renamed(c)?.is_some_and(|f| f.a4af_auto == auto))
     })?;
+    // Set rather than flipped: sent twice, it stays.
+    for _ in 0..2 {
+        c.partfile_cmd(PartFileCmd::SetA4afAuto(!auto), &target)
+            .map_err(e)?;
+    }
+    until(&mut c, 10, "the A4AF auto swap set", &|c| {
+        Ok(renamed(c)?.is_some_and(|f| f.a4af_auto != auto))
+    })?;
+    c.partfile_cmd(PartFileCmd::SetA4afAuto(auto), &target)
+        .map_err(e)?;
+    until(&mut c, 10, "the A4AF auto swap set back", &|c| {
+        Ok(renamed(c)?.is_some_and(|f| f.a4af_auto == auto))
+    })?;
     c.partfile_cmd(PartFileCmd::SwapA4afHere, &target)
         .map_err(e)?;
     c.partfile_cmd(PartFileCmd::SwapA4afOthers, &target)
         .map_err(e)?;
-    println!("ok: its A4AF sources swapped, the auto swap flipped and back");
+    println!("ok: its A4AF sources swapped, the auto swap flipped and back, set twice and back");
 
     c.partfile_cmd(PartFileCmd::Cancel, &target).map_err(e)?;
     until(&mut c, 10, "cancelled", &|c| Ok(renamed(c)?.is_none()))?;
@@ -548,6 +576,18 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         format!("verified corrupt: {}", v.verify_corrupt_text()),
     )?;
     println!("ok: verified intact");
+    // Its media metadata probed again: queued, or refused for a reason the
+    // daemon names (no helper, turned off, not audio or video).
+    match c.refresh_media_metadata(&[sf.hash]) {
+        Ok(n) => println!("ok: media metadata refresh queued {n}"),
+        Err(remule_ec::Error::Failed(m))
+            if m.starts_with("Media metadata extraction is")
+                || m.starts_with("File is not eligible") =>
+        {
+            println!("ok: media metadata refresh refused: {m}")
+        }
+        Err(x) => return Err(format!("media metadata refresh: {x}")),
+    }
     let new_name = "gui check renamed.bin";
     c.rename_file(sf.hash, new_name).map_err(e)?;
     until(&mut c, 10, "the shared file renamed", &|c| {

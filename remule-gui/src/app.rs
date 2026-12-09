@@ -47,6 +47,9 @@ pub struct Settings {
     pub search_history: Vec<String>,
     /// A tray icon, where the desktop has a tray.
     pub tray: bool,
+    /// How many client versions each list of the statistics tree shows
+    /// (aMule's `MaxClientVersions`; 0: all).
+    pub client_versions: u8,
 }
 
 /// How many searches are remembered.
@@ -111,6 +114,7 @@ impl Default for Settings {
             zoom: 1.0,
             rates_in_title: 0,
             tray: true,
+            client_versions: 0,
             sorting: Default::default(),
             hidden_columns: Default::default(),
             search_history: Vec::new(),
@@ -352,6 +356,22 @@ impl GraphKind {
         }
     }
 
+    /// The session's averages it draws as flat lines, as aMule plots the
+    /// session average: name and value, from the daemon's totals.
+    pub fn averages(self, s: &remule_ec::model::SessionTotals) -> Vec<(&'static str, f64)> {
+        let Some((down, up, kad)) = s.averages() else {
+            return Vec::new();
+        };
+        match self {
+            GraphKind::Rates => vec![
+                ("Download (session average)", down),
+                ("Upload (session average)", up),
+            ],
+            GraphKind::Connections => Vec::new(),
+            GraphKind::KadNodes => vec![("Kad nodes (session average)", kad)],
+        }
+    }
+
     pub fn unit(self) -> &'static str {
         match self {
             GraphKind::Rates => "kB/s",
@@ -403,6 +423,8 @@ pub struct App {
 
     pub stats: Option<Stats>,
     pub history: VecDeque<GraphPoint>,
+    /// The session's totals as the graphs last told them.
+    pub graph_session: Option<remule_ec::model::SessionTotals>,
     /// How much of it the graph shows, seconds.
     pub graph_span: u64,
     pub graph_kind: GraphKind,
@@ -486,6 +508,8 @@ pub struct App {
     /// The searches "More" can no longer widen (`m_moreExhausted`; 0 the
     /// current one, cleared by a new search).
     pub more_exhausted: std::collections::HashSet<u32>,
+    /// Each browse tab's state, as its progress last told it.
+    pub browse_states: std::collections::HashMap<u32, remule_ec::model::BrowseStatus>,
     /// The preferences dialog: open, and the settings being edited (none
     /// until read).
     pub prefs_open: bool,
@@ -573,6 +597,7 @@ impl App {
         let prefs_at_start = args.prefs;
         let worker = Worker::spawn(cc.egui_ctx.clone());
         worker.set_page(settings.page);
+        worker.set_tree_cap(settings.client_versions);
         let mut app = App {
             settings,
             worker,
@@ -580,6 +605,7 @@ impl App {
             password: String::new(),
             stats: None,
             history: VecDeque::with_capacity(HISTORY_LEN),
+            graph_session: None,
             graph_span: 600,
             graph_kind: GraphKind::default(),
             log: VecDeque::new(),
@@ -635,6 +661,7 @@ impl App {
             search_tabs: Vec::new(),
             search_tab: 0,
             more_exhausted: Default::default(),
+            browse_states: Default::default(),
             prefs_open: false,
             category_edit: None,
             comment_edit: None,
@@ -782,6 +809,7 @@ impl App {
                     self.chat_enabled = info.echoed(remule_ec::codes::EC_TAG_CAN_CHAT_SESSIONS);
                     // Another daemon, or the same one restarted: its own clock.
                     self.history.clear();
+                    self.graph_session = None;
                     self.reconnect = None;
                     if !self.pending_links.is_empty() {
                         let links = std::mem::take(&mut self.pending_links);
@@ -843,7 +871,12 @@ impl App {
                         self.kad_distribution = Some(d);
                     }
                 }
-                Update::Graphs(points) => add_points(&mut self.history, points),
+                Update::Graphs(points, session) => {
+                    add_points(&mut self.history, points);
+                    if session.is_some() {
+                        self.graph_session = session;
+                    }
+                }
                 Update::Stats(s) => {
                     for l in &s.new_log_lines {
                         self.log.extend(l.lines().map(str::to_owned));
@@ -876,6 +909,8 @@ impl App {
                         self.search_tab = 0;
                         self.worker.set_search_tab(0);
                     }
+                    self.browse_states
+                        .retain(|id, _| t.iter().any(|x| x.id == *id));
                     self.search_tabs = t;
                 }
                 Update::Prefs(mut p) => {
@@ -913,6 +948,28 @@ impl App {
                     self.servers = s;
                 }
                 Update::Search(r, p) => {
+                    // Gone from the daemon (another client closed it, or it
+                    // was evicted): its tab closed here, as amulegui's
+                    // `ApplySearchProgress` closes it, rather than left
+                    // showing results that can no longer be downloaded.
+                    if p.expired
+                        && self.search_tab != 0
+                        && p.id.is_none_or(|id| id == self.search_tab)
+                    {
+                        let id = self.search_tab;
+                        self.search_tabs.retain(|t| t.id != id);
+                        self.browse_states.remove(&id);
+                        self.search_tab = 0;
+                        self.worker.set_search_tab(0);
+                        self.notify(
+                            false,
+                            "That search is no longer held by the daemon; its tab was closed",
+                        );
+                        continue;
+                    }
+                    if let (Some(id), Some(b)) = (p.id, p.browse) {
+                        self.browse_states.insert(id, b);
+                    }
                     self.search.running = !p.finished && self.search.running;
                     self.search_table
                         .retain(|id| r.iter().any(|x| u64::from(x.ecid) == id));

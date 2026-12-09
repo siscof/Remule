@@ -12,7 +12,7 @@
 
 use eframe::egui::{self, Color32, RichText, Ui};
 use egui_extras::Column;
-use egui_plot::{Bar, BarChart, Legend, Line, Plot, PlotPoints, VLine};
+use egui_plot::{Bar, BarChart, HLine, Legend, Line, LineStyle, Plot, PlotPoints, VLine};
 use remule_ec::model::{
     self, PartFile, PartFileCmd, SearchKind, SearchParams, SearchResult, Server, SharedFile,
     FILE_TYPES,
@@ -185,16 +185,23 @@ fn download_cols() -> Vec<Col<PartFile>> {
         Col {
             title: "Time left",
             width: Column::initial(80.0),
+            // From the smoothed rate, as aMule's column reckons it; the
+            // stalled last.
             cmp: |a, b| {
-                let left = |f: &PartFile| {
-                    f.size
-                        .saturating_sub(f.completed)
-                        .checked_div(f.speed)
-                        .unwrap_or(u64::MAX)
-                };
+                let left = |f: &PartFile| f.time_remaining().unwrap_or(u64::MAX);
                 left(a).cmp(&left(b))
             },
-            show: |ui, f| right(ui, fmt::eta(f.size.saturating_sub(f.completed), f.speed)),
+            show: |ui, f| {
+                if f.is_complete() || f.status == model::PS_COMPLETING {
+                    return;
+                }
+                let left = f.size.saturating_sub(f.completed);
+                let text = f.time_remaining().map_or_else(String::new, fmt::duration);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(text)
+                        .on_hover_text(format!("{} left", fmt::bytes(left)));
+                });
+            },
         },
         Col {
             title: "Last complete",
@@ -383,7 +390,9 @@ impl App {
                                 .checkbox(&mut auto, "Swap every A4AF to this file (Auto)")
                                 .clicked()
                             {
-                                action = Some((PartFileCmd::SwapA4afAuto, targets.clone()));
+                                // Set, not flipped: every file selected
+                                // ends as this one now shows.
+                                action = Some((PartFileCmd::SetA4afAuto(auto), targets.clone()));
                                 ui.close_menu();
                             }
                             if ui.button("Swap every A4AF to any other file now").clicked() {
@@ -510,12 +519,20 @@ impl App {
             }
             for t in &self.search_tabs {
                 let icon = if t.is_browse() { "📂 " } else { "" };
-                let busy = if t.running { " …" } else { "" };
+                // A browse's marker from its progress (`SetBrowseStatus`);
+                // a search's from its running parts.
+                let busy = match self.browse_states.get(&t.id) {
+                    Some(b) if t.is_browse() && !b.text().is_empty() => format!(" — {}", b.text()),
+                    _ if t.running => " …".to_owned(),
+                    _ => String::new(),
+                };
                 let label = format!("{icon}{} ({}){busy}", t.name, t.result_count);
-                if ui
-                    .selectable_label(self.search_tab == t.id, label)
-                    .clicked()
-                {
+                let r = ui.selectable_label(self.search_tab == t.id, label);
+                let r = match search_tab_hover(t) {
+                    Some(h) => r.on_hover_text(h),
+                    None => r,
+                };
+                if r.clicked() {
                     pick = Some(t.id);
                 }
                 if ui.small_button("✖").on_hover_text("Close").clicked() {
@@ -1101,7 +1118,13 @@ impl App {
                     details = Some(crate::details::client(c));
                     ui.close_menu();
                 }
-                if ui.button("View files").clicked() {
+                // Greyed for a peer that hides its files, as aMule greys
+                // `MP_SHOWLIST`.
+                if ui
+                    .add_enabled(!c.hides_shared, egui::Button::new("View files"))
+                    .on_disabled_hover_text("This client does not share its file list")
+                    .clicked()
+                {
                     browse = Some(c.ecid);
                     ui.close_menu();
                 }
@@ -1889,12 +1912,33 @@ impl App {
                     ui.label(&f.media_title);
                 },
             },
+            Col {
+                title: "Parts",
+                width: Column::initial(140.0),
+                cmp: |a, b| a.hashed_parts.cmp(&b.hashed_parts),
+                show: |ui, f| {
+                    if let Some((mode, spans)) = crate::bars::shared_spans(f) {
+                        let hint = match mode {
+                            crate::bars::SharedBar::Hashing(done, all) => {
+                                format!("Hashing again: {done} of {all} parts")
+                            }
+                            crate::bars::SharedBar::Availability => {
+                                "Each part's sources: red none, darker blue more".to_owned()
+                            }
+                        };
+                        ui.scope(|ui| crate::bars::cell(ui, f.size, &spans))
+                            .response
+                            .on_hover_text(hint);
+                    }
+                },
+            },
         ];
         let mut copy_links = None;
         let mut prio = None;
         let mut comment = None;
         let mut rename: Option<(model::Hash, String)> = None;
         let mut verify: Vec<model::Hash> = Vec::new();
+        let mut media: Option<Vec<model::Hash>> = None;
         let mut delete: Option<Vec<model::SharedFile>> = None;
         let mut details = None;
         let can_delete = self.can_delete_complete();
@@ -1943,6 +1987,20 @@ impl App {
                             .filter(|f| sel.contains(&sf_id(f)))
                             .map(|f| f.hash)
                             .collect();
+                        ui.close_menu();
+                    }
+                    if ui
+                        .button("Refresh media metadata")
+                        .on_hover_text("Probe the audio and video files again for their length, codec and tags")
+                        .clicked()
+                    {
+                        media = Some(
+                            shared
+                                .iter()
+                                .filter(|f| sel.contains(&sf_id(f)))
+                                .map(|f| f.hash)
+                                .collect(),
+                        );
                         ui.close_menu();
                     }
                     ui.separator();
@@ -2034,6 +2092,15 @@ impl App {
         }
         if details.is_some() {
             self.details = details;
+        }
+        // One request for the whole selection, as amulegui sends it.
+        if let Some(files) = media.filter(|f| !f.is_empty()) {
+            self.worker.job(move |c| {
+                let queued = c.refresh_media_metadata(&files)?;
+                Ok(format!(
+                    "Media metadata: {queued} file(s) queued to be probed"
+                ))
+            });
         }
         if !verify.is_empty() {
             let n = verify.len();
@@ -2226,8 +2293,16 @@ impl App {
             if ui.button("Update").clicked() {
                 let url = self.server_met_url.trim().to_owned();
                 self.worker.job(move |c| {
-                    c.server_list_update(&url)
-                        .map(|()| "Updating the server list…".to_owned())
+                    c.server_list_update(&url).map(|started| {
+                        if started {
+                            "Updating the server list…".to_owned()
+                        } else {
+                            // `EC_TAG_SERVER_UPDATE_BUSY`: one is on its
+                            // way; this one is not needed.
+                            "The server list is already being updated; it will show once fetched"
+                                .to_owned()
+                        }
+                    })
                 });
             }
             ui.separator();
@@ -2908,10 +2983,21 @@ impl App {
         let percent = self.search_progress.percent;
         ui.horizontal(|ui| {
             let frac = percent.map_or(0.0, |v| f32::from(v) / 100.0);
-            let label = if self.search.running {
-                format!("Searching… {} results", self.search_results.len())
-            } else {
-                format!("{} results", self.search_results.len())
+            let n = self.search_results.len();
+            let browse = self.search_progress.browse.filter(|_| {
+                self.search_tab != 0 && self.search_progress.id == Some(self.search_tab)
+            });
+            let label = match browse {
+                Some(model::BrowseStatus::InProgress) => format!("Browsing… {n} files"),
+                Some(model::BrowseStatus::Finished) => format!("Browsed: {n} files"),
+                Some(model::BrowseStatus::Failed) => {
+                    format!("Browse failed (denied, could not connect, or disconnected): {n} files")
+                }
+                _ if self.search.running => match self.search_progress.networks_text() {
+                    Some(nets) => format!("Searching {nets}… {n} results"),
+                    None => format!("Searching… {n} results"),
+                },
+                _ => format!("{n} results"),
             };
             ui.add(
                 egui::ProgressBar::new(if self.search.running { frac } else { 1.0 })
@@ -3218,6 +3304,10 @@ impl App {
         });
         let shown = crate::app::in_span(&self.history, self.graph_span);
         let kind = self.graph_kind;
+        let averages = self
+            .graph_session
+            .map(|t| kind.averages(&t))
+            .unwrap_or_default();
         const COLORS: [Color32; 3] = [
             Color32::from_rgb(70, 140, 220),
             Color32::from_rgb(220, 120, 50),
@@ -3250,7 +3340,30 @@ impl App {
                             .width(2.0_f32),
                     );
                 }
+                // The session's averages (`EC_TAG_STATSGRAPH_SESSION_*`),
+                // dashed in their line's colour.
+                for (i, (name, v)) in averages.iter().enumerate() {
+                    p.hline(
+                        HLine::new(*v)
+                            .name(*name)
+                            .color(COLORS[i % COLORS.len()].gamma_multiply(0.7))
+                            .style(LineStyle::dashed_loose()),
+                    );
+                }
             });
+        if let Some(t) = self.graph_session.filter(|t| t.averages().is_some()) {
+            let (down, up, kad) = t.averages().unwrap_or_default();
+            ui.label(
+                RichText::new(format!(
+                    "Session average over {}: download {}, upload {}, {:.0} Kad nodes",
+                    fmt::duration(t.seconds as u64),
+                    fmt::speed((down * 1024.0) as u64),
+                    fmt::speed((up * 1024.0) as u64),
+                    kad
+                ))
+                .weak(),
+            );
+        }
         ui.add_space(8.0);
 
         let row = |ui: &mut Ui, k: &str, v: String| {
@@ -3364,6 +3477,34 @@ impl App {
                     copy(ui, text);
                     self.notify(true, "Statistics copied");
                 }
+            }
+            ui.separator();
+            // aMule's "Client versions to show" (`MaxClientVersions`),
+            // sent with the request (`EC_TAG_STATTREE_CAPPING`).
+            ui.label("Client versions shown:");
+            let r = ui
+                .add(
+                    egui::DragValue::new(&mut self.settings.client_versions)
+                        .range(0..=255)
+                        .custom_formatter(|v, _| {
+                            if v == 0.0 {
+                                "all".to_owned()
+                            } else {
+                                format!("{v}")
+                            }
+                        })
+                        .custom_parser(|t| {
+                            let t = t.trim();
+                            if t.eq_ignore_ascii_case("all") {
+                                Some(0.0)
+                            } else {
+                                t.parse().ok()
+                            }
+                        }),
+                )
+                .on_hover_text("How many versions of each client the tree lists (0: all)");
+            if r.changed() {
+                self.worker.set_tree_cap(self.settings.client_versions);
             }
         });
         match &self.stats_tree {
@@ -4026,9 +4167,51 @@ pub fn kad_info_rows(
     rows
 }
 
+/// A search tab's hover: which of its networks still run, when the daemon
+/// tells (`EC_TAG_SEARCH_ED2K_ACTIVE`, `_KAD_ACTIVE`).
+fn search_tab_hover(t: &model::SearchTab) -> Option<String> {
+    if t.is_browse() {
+        return None;
+    }
+    let word = |on: bool| if on { "searching" } else { "done" };
+    match (t.ed2k_active, t.kad_active) {
+        (None, None) => None,
+        (e, k) => Some(
+            [
+                e.map(|e| format!("eD2k: {}", word(e))),
+                k.map(|k| format!("Kad: {}", word(k))),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n"),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tab's hover names the networks it still asks; none for a browse
+    /// or a daemon that does not tell.
+    #[test]
+    fn a_search_tab_tells_its_networks() {
+        let mut t = model::SearchTab {
+            kind: 5,
+            ed2k_active: Some(false),
+            kad_active: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(search_tab_hover(&t).unwrap(), "eD2k: done\nKad: searching");
+        t.ed2k_active = None;
+        assert_eq!(search_tab_hover(&t).unwrap(), "Kad: searching");
+        t.kad_active = None;
+        assert_eq!(search_tab_hover(&t), None);
+        t.kind = 4;
+        t.kad_active = Some(true);
+        assert_eq!(search_tab_hover(&t), None);
+    }
 
     /// The eD2k info panel: not connected; a HighID, its address and
     /// since when.

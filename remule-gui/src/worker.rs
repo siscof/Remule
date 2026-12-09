@@ -45,7 +45,10 @@ impl Page {
 
 pub enum Update {
     /// Graph points newer than those sent before, oldest first.
-    Graphs(Vec<remule_ec::model::GraphPoint>),
+    Graphs(
+        Vec<remule_ec::model::GraphPoint>,
+        Option<remule_ec::model::SessionTotals>,
+    ),
     Connected(ServerInfo),
     /// The login failed: why, and whether the daemon refused the password
     /// (then trying again cannot help).
@@ -113,6 +116,7 @@ enum Cmd {
     KadBuddy,
     /// Show this search's results (0: the current search's).
     SearchTab(u32),
+    TreeCap(u8),
     ChatSend(remule_ec::chat::ChatTarget, String),
     ChatClose(remule_ec::chat::ChatTarget),
     ChatCaptcha(remule_ec::chat::ChatTarget, u32, String),
@@ -172,6 +176,12 @@ impl Worker {
 
     pub fn refresh_all(&self) {
         let _ = self.tx.send(Cmd::RefreshAll);
+    }
+
+    /// The client versions each list of the statistics tree shows (0:
+    /// all), the tree asked again.
+    pub fn set_tree_cap(&self, cap: u8) {
+        let _ = self.tx.send(Cmd::TreeCap(cap));
     }
 
     /// The search tab shown (0: the current search).
@@ -252,6 +262,8 @@ struct Loop {
     updates: remule_ec::updates::Updates,
     /// The search tab shown: its results are polled (0: the current).
     search_tab: u32,
+    /// The client versions each list of the statistics tree shows (0: all).
+    tree_cap: u8,
     /// The newest graph point had (0: none yet, so all the daemon has).
     graphs_last: f64,
     /// How many points to ask for: what the daemon says it can answer,
@@ -285,6 +297,7 @@ impl Loop {
             search_active: false,
             updates: Default::default(),
             search_tab: 0,
+            tree_cap: 0,
             graphs_last: 0.0,
             graph_width: GRAPH_WIDTH,
             chat: false,
@@ -418,6 +431,10 @@ impl Loop {
                 self.search_tab = id;
                 self.due.search = None;
             }
+            Cmd::TreeCap(cap) => {
+                self.tree_cap = cap;
+                self.due.tree = None;
+            }
             Cmd::KadLookups => {
                 if let Some(r) = self.with_client(Client::kad_lookups) {
                     match r {
@@ -528,7 +545,7 @@ impl Loop {
                 if let Some(d) = g.depth {
                     self.graph_width = d.min(GRAPH_WIDTH);
                 }
-                let _ = self.out.send(Update::Graphs(g.points));
+                let _ = self.out.send(Update::Graphs(g.points, g.session));
             }
         }
         // The incremental update, as amulegui polls it: the downloads and
@@ -578,7 +595,7 @@ impl Loop {
         }
         // The statistics tree, for its page.
         if page == Page::Statistics && stale(self.due.tree, secs(5)) {
-            let t = c.stats_tree()?;
+            let t = c.stats_tree_capped(self.tree_cap)?;
             self.due.tree = Some(Instant::now());
             let _ = self.out.send(Update::StatsTree(Box::new(t)));
         }

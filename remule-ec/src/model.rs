@@ -501,6 +501,36 @@ pub struct Graphs {
     /// (`EC_TAG_STATSGRAPH_DEPTH`), when the daemon says.
     pub depth: Option<u16>,
     pub points: Vec<GraphPoint>,
+    /// The session's totals as of the newest point, when the daemon tells
+    /// them (`EC_TAG_STATSGRAPH_SESSION_*`).
+    pub session: Option<SessionTotals>,
+}
+
+/// What the session has done as of the newest graph point, for the
+/// averages aMule plots (`kBytesReceived / sTimestamp`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SessionTotals {
+    /// kB received and sent.
+    pub kb_received: u64,
+    pub kb_sent: u64,
+    /// The Kad node count summed over each second.
+    pub kad_node_seconds: u64,
+    /// Seconds the session has run.
+    pub seconds: f64,
+}
+
+impl SessionTotals {
+    /// The averages over the session: kB/s down and up, Kad nodes; None
+    /// before a second has passed.
+    pub fn averages(&self) -> Option<(f64, f64, f64)> {
+        (self.seconds >= 1.0).then(|| {
+            (
+                self.kb_received as f64 / self.seconds,
+                self.kb_sent as f64 / self.seconds,
+                self.kad_node_seconds as f64 / self.seconds,
+            )
+        })
+    }
 }
 
 impl Graphs {
@@ -541,6 +571,14 @@ impl Graphs {
                 .tag(EC_TAG_STATSGRAPH_DEPTH)
                 .map(|t| (t.as_int() as u16).max(1)),
             points,
+            session: p
+                .tag(EC_TAG_STATSGRAPH_SESSION_TIMESPAN)
+                .map(|ts| SessionTotals {
+                    kb_received: p.tag(EC_TAG_STATSGRAPH_SESSION_DL).map_or(0, Tag::as_int),
+                    kb_sent: p.tag(EC_TAG_STATSGRAPH_SESSION_UL).map_or(0, Tag::as_int),
+                    kad_node_seconds: p.tag(EC_TAG_STATSGRAPH_SESSION_KAD).map_or(0, Tag::as_int),
+                    seconds: ts.as_double(),
+                }),
         })
     }
 }
@@ -815,6 +853,10 @@ pub struct PartFile {
     pub transferred: u64,
     pub completed: u64,
     pub speed: u64,
+    /// The rate its time left is reckoned from, in KiB/s (`GetKBpsDown`,
+    /// `EC_TAG_PARTFILE_SPEED_SMOOTHED`); None when the daemon does not
+    /// tell it.
+    pub speed_smoothed: Option<f64>,
     pub status: u64,
     pub stopped: bool,
     pub priority: u64,
@@ -1909,6 +1951,16 @@ fn comments_of(t: &Tag) -> Vec<FileComment> {
 }
 
 impl PartFile {
+    /// `CPartFile::getTimeRemaining`: seconds until done at the smoothed
+    /// rate (`UpdateDownloadRates`: the shown rate when the daemon tells
+    /// none); None when stalled.
+    pub fn time_remaining(&self) -> Option<u64> {
+        let kbps = self.speed_smoothed.unwrap_or(self.speed as f64 / 1024.0);
+        // Whole bytes per second, as aMule divides by them.
+        let bps = (kbps * 1024.0) as u64;
+        (kbps >= 0.001 && bps > 0).then(|| self.size.saturating_sub(self.completed) / bps)
+    }
+
     pub(crate) fn from_tag(t: &Tag) -> Self {
         PartFile {
             ecid: t.as_int() as u32,
@@ -1922,6 +1974,7 @@ impl PartFile {
             transferred: t.child_int(EC_TAG_PARTFILE_SIZE_XFER),
             completed: t.child_int(EC_TAG_PARTFILE_SIZE_DONE),
             speed: t.child_int(EC_TAG_PARTFILE_SPEED),
+            speed_smoothed: t.child(EC_TAG_PARTFILE_SPEED_SMOOTHED).map(Tag::as_double),
             status: t.child_int(EC_TAG_PARTFILE_STATUS),
             stopped: t.child_int(EC_TAG_PARTFILE_STOPPED) != 0,
             priority: t.child_int(EC_TAG_PARTFILE_PRIO),
@@ -2174,6 +2227,13 @@ pub struct SharedFile {
     /// Others' (the Kad notes found).
     pub others: Vec<FileComment>,
     pub kad_comment_searching: bool,
+    /// Parts re-hashed so far while it is being hashed again
+    /// (`GetHashingProgress`, the part + 1 last done; 0 while not).
+    pub hashed_parts: u64,
+    /// How many sources each part has, as the incremental update tells it
+    /// (`CKnownFile_Encoder`: what uploads saw, or a download's sources);
+    /// None while not told.
+    pub availability: Option<Vec<u8>>,
 }
 
 impl SharedFile {
@@ -2269,6 +2329,12 @@ impl SharedFile {
             rating: t.child_int(EC_TAG_KNOWNFILE_RATING).min(5) as u8,
             others: comments_of(t),
             kad_comment_searching: t.child_int(EC_TAG_PARTFILE_KAD_COMMENT_SEARCHING) != 0,
+            // A shared download tells it as a download does.
+            hashed_parts: t
+                .child(EC_TAG_KNOWNFILE_HASHED_PART_COUNT)
+                .or_else(|| t.child(EC_TAG_PARTFILE_HASHED_PART_COUNT))
+                .map_or(0, Tag::as_int),
+            availability: None,
         }
     }
 }
@@ -2590,6 +2656,11 @@ pub struct SearchTab {
     pub running: bool,
     pub result_count: u64,
     pub browse_peer: u32,
+    /// Whether its eD2k part and its Kad part still run
+    /// (`EC_TAG_SEARCH_ED2K_ACTIVE`, `_KAD_ACTIVE`); None when the daemon
+    /// does not tell.
+    pub ed2k_active: Option<bool>,
+    pub kad_active: Option<bool>,
 }
 
 impl SearchTab {
@@ -2609,6 +2680,81 @@ pub struct SearchProgress {
     pub percent: Option<u8>,
     pub result_count: u64,
     pub finished: bool,
+    /// The search this is about, as the daemon echoes it.
+    pub id: Option<u32>,
+    /// The daemon no longer holds the search asked about (closed by
+    /// another client, or evicted): `EC_TAG_SEARCH_EXPIRED`.
+    pub expired: bool,
+    /// Its eD2k and Kad parts still running, when the daemon tells.
+    pub ed2k_active: Option<bool>,
+    pub kad_active: Option<bool>,
+    /// A browse's state (`EBrowseStatus`), for a browse of a peer's files.
+    pub browse: Option<BrowseStatus>,
+}
+
+/// `EBrowseStatus`, as `EC_TAG_SEARCH_BROWSE_STATUS` carries it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowseStatus {
+    None,
+    InProgress,
+    Finished,
+    Failed,
+}
+
+impl BrowseStatus {
+    pub fn from_wire(v: u64) -> BrowseStatus {
+        match v {
+            1 => BrowseStatus::InProgress,
+            2 => BrowseStatus::Finished,
+            3 => BrowseStatus::Failed,
+            _ => BrowseStatus::None,
+        }
+    }
+
+    /// How the browse tab's marker reads.
+    pub fn text(self) -> &'static str {
+        match self {
+            BrowseStatus::None => "",
+            BrowseStatus::InProgress => "browsing",
+            BrowseStatus::Finished => "finished",
+            BrowseStatus::Failed => "failed",
+        }
+    }
+}
+
+impl SearchProgress {
+    /// `EC_OP_SEARCH_PROGRESS`'s reply for one search.
+    pub fn from_packet(reply: &Packet) -> SearchProgress {
+        let state = reply.tag(EC_TAG_SEARCH_LIFECYCLE_STATE).map(Tag::as_int);
+        let flag = |name| reply.tag(name).map(|t| t.as_int() != 0);
+        SearchProgress {
+            percent: reply
+                .tag(EC_TAG_SEARCH_LIFECYCLE_PERCENT)
+                .map(|t| t.as_int().min(100) as u8),
+            result_count: reply.tag(EC_TAG_SEARCH_RESULT_COUNT).map_or(0, Tag::as_int),
+            // SearchLifecycleState: 0 idle, 1 running, 2 finished. An
+            // expired search is over too.
+            finished: state.is_some_and(|s| s != 1) || reply.tag(EC_TAG_SEARCH_EXPIRED).is_some(),
+            id: reply.tag(EC_TAG_SEARCH_ID).map(|t| t.as_int() as u32),
+            expired: reply.tag(EC_TAG_SEARCH_EXPIRED).is_some(),
+            ed2k_active: flag(EC_TAG_SEARCH_ED2K_ACTIVE),
+            kad_active: flag(EC_TAG_SEARCH_KAD_ACTIVE),
+            browse: reply
+                .tag(EC_TAG_SEARCH_BROWSE_STATUS)
+                .map(|t| BrowseStatus::from_wire(t.as_int())),
+        }
+    }
+
+    /// Which networks it still asks, as the progress bar says it: None
+    /// when the daemon does not tell, or neither runs.
+    pub fn networks_text(&self) -> Option<&'static str> {
+        match (self.ed2k_active?, self.kad_active?) {
+            (true, true) => Some("eD2k and Kad"),
+            (true, false) => Some("eD2k"),
+            (false, true) => Some("Kad"),
+            (false, false) => None,
+        }
+    }
 }
 
 /// The `EC_OP_FAILED` text, or `Ok` for anything else.
@@ -2620,6 +2766,19 @@ fn check(reply: Packet) -> Result<Packet, Error> {
     } else {
         Ok(reply)
     }
+}
+
+/// A server list update's reply: started, already running (the refusal
+/// marked `EC_TAG_SERVER_UPDATE_BUSY`), or refused.
+fn server_update_outcome(reply: Packet) -> Result<bool, Error> {
+    if reply.opcode == EC_OP_FAILED
+        && reply
+            .tag(EC_TAG_SERVER_UPDATE_BUSY)
+            .is_some_and(|t| t.as_int() != 0)
+    {
+        return Ok(false);
+    }
+    check(reply).map(|_| true)
 }
 
 /// Address a download by hash, guarded by its ECID so a stale selection
@@ -2640,6 +2799,10 @@ pub enum PartFileCmd {
     SwapA4afHere,
     SwapA4afOthers,
     SwapA4afAuto,
+    /// The automatic swap set on or off (`EC_OP_PARTFILE_SET_A4AF_AUTO`),
+    /// not flipped: every file selected ends the same, and a request sent
+    /// twice does not undo itself.
+    SetA4afAuto(bool),
 }
 
 impl Client {
@@ -2875,10 +3038,18 @@ impl Client {
             PartFileCmd::SwapA4afOthers => EC_OP_PARTFILE_SWAP_A4AF_OTHERS,
             // Flips it, as amulegui's checked menu item does.
             PartFileCmd::SwapA4afAuto => EC_OP_PARTFILE_SWAP_A4AF_THIS_AUTO,
+            PartFileCmd::SetA4afAuto(_) => EC_OP_PARTFILE_SET_A4AF_AUTO,
         };
         let mut p = Packet::new(op);
         for &(h, id) in files {
-            p = p.with(partfile_target(h, id));
+            p = p.with(match cmd {
+                // The value is the target's first child, as both daemons
+                // read it; the ECID guard after it.
+                PartFileCmd::SetA4afAuto(on) => Tag::hash(EC_TAG_PARTFILE, h)
+                    .with(Tag::int(EC_TAG_PARTFILE_A4AFAUTO, u64::from(on)))
+                    .with(Tag::int(EC_TAG_ECID, u64::from(id))),
+                _ => partfile_target(h, id),
+            });
         }
         check(self.request(&p)?).map(drop)
     }
@@ -3052,6 +3223,8 @@ impl Client {
                 running: t.child_int(EC_TAG_SEARCH_LIFECYCLE_STATE) == 1,
                 result_count: t.child_int(EC_TAG_SEARCH_RESULT_COUNT),
                 browse_peer: t.child_int(EC_TAG_CLIENT) as u32,
+                ed2k_active: t.child(EC_TAG_SEARCH_ED2K_ACTIVE).map(|x| x.as_int() != 0),
+                kad_active: t.child(EC_TAG_SEARCH_KAD_ACTIVE).map(|x| x.as_int() != 0),
             })
             .collect())
     }
@@ -3091,15 +3264,7 @@ impl Client {
             p = p.with(Tag::int(EC_TAG_SEARCH_ID, id.into()));
         }
         let reply = check(self.request(&p)?)?;
-        let state = reply.tag(EC_TAG_SEARCH_LIFECYCLE_STATE).map(Tag::as_int);
-        Ok(SearchProgress {
-            percent: reply
-                .tag(EC_TAG_SEARCH_LIFECYCLE_PERCENT)
-                .map(|t| t.as_int().min(100) as u8),
-            result_count: reply.tag(EC_TAG_SEARCH_RESULT_COUNT).map_or(0, Tag::as_int),
-            // SearchLifecycleState: 0 idle, 1 running, 2 finished.
-            finished: state.is_some_and(|s| s != 1),
-        })
+        Ok(SearchProgress::from_packet(&reply))
     }
 
     /// The download categories (`EC_PREFS_CATEGORIES`): none but the
@@ -3289,12 +3454,15 @@ impl Client {
 
     /// `server.met` fetched and merged (`EC_OP_SERVER_UPDATE_FROM_URL`):
     /// from `url`, or from the configured sources when it is empty.
-    pub fn server_list_update(&mut self, url: &str) -> Result<(), Error> {
+    /// `Ok(false)` when one is already being fetched
+    /// (`EC_TAG_SERVER_UPDATE_BUSY` on the refusal): not this request's
+    /// fault, and nothing to fix but waiting.
+    pub fn server_list_update(&mut self, url: &str) -> Result<bool, Error> {
         let mut p = Packet::new(EC_OP_SERVER_UPDATE_FROM_URL);
         if !url.is_empty() {
             p = p.with(Tag::string(EC_TAG_SERVERS_UPDATE_URL, url));
         }
-        check(self.request(&p)?).map(drop)
+        server_update_outcome(self.request(&p)?)
     }
 
     /// `nodes.dat` fetched from `url` (remembered) and Kad started from it.
@@ -3345,6 +3513,23 @@ impl Client {
     pub fn verify_local_data(&mut self, hash: Hash) -> Result<(), Error> {
         let p = Packet::new(EC_OP_VERIFY_LOCAL_DATA).with(Tag::hash(EC_TAG_KNOWNFILE, hash));
         check(self.request(&p)?).map(drop)
+    }
+
+    /// Media metadata probed again (`EC_OP_REFRESH_MEDIA_METADATA`, as
+    /// amulegui sends it): for these files, every one in one request, or
+    /// for the whole share when none is named. How many probes were queued
+    /// (`EC_TAG_KNOWNFILE_MEDIA_QUEUED`); refused, with the daemon's reason,
+    /// when extraction is off or unavailable, or a single file is not
+    /// audio or video.
+    pub fn refresh_media_metadata(&mut self, hashes: &[Hash]) -> Result<u32, Error> {
+        let mut p = Packet::new(EC_OP_REFRESH_MEDIA_METADATA);
+        for &h in hashes {
+            p = p.with(Tag::hash(EC_TAG_KNOWNFILE, h));
+        }
+        let reply = check(self.request(&p)?)?;
+        Ok(reply
+            .tag(EC_TAG_KNOWNFILE_MEDIA_QUEUED)
+            .map_or(0, |t| t.as_int() as u32))
     }
 
     /// A complete shared file deleted from disk (`EC_OP_KNOWNFILE_DELETE`,
@@ -3941,5 +4126,95 @@ mod remote_password_tests {
         let g = t.child(EC_TAG_AMULEAPI_GUEST_PASSWD).unwrap();
         assert_eq!(g.as_int(), 1);
         assert!(g.child(EC_TAG_PASSWD_HASH).is_some());
+    }
+}
+
+#[cfg(test)]
+mod search_progress_tests {
+    use super::*;
+
+    /// The session's totals with the graph points, and its averages.
+    #[test]
+    fn session_totals_give_the_averages() {
+        let p = Packet::new(EC_OP_STATSGRAPHS)
+            .with(Tag::custom(EC_TAG_STATSGRAPH_DATA, vec![0; 16]))
+            .with(Tag::double(EC_TAG_STATSGRAPH_LAST, 100.0))
+            .with(Tag::int(EC_TAG_STATSGRAPH_SESSION_DL, 2000))
+            .with(Tag::int(EC_TAG_STATSGRAPH_SESSION_UL, 500))
+            .with(Tag::int(EC_TAG_STATSGRAPH_SESSION_KAD, 3000))
+            .with(Tag::double(EC_TAG_STATSGRAPH_SESSION_TIMESPAN, 100.0));
+        let g = Graphs::from_packet(&p, 1).unwrap();
+        assert_eq!(g.session.unwrap().averages(), Some((20.0, 5.0, 30.0)));
+        let p = Packet::new(EC_OP_STATSGRAPHS)
+            .with(Tag::custom(EC_TAG_STATSGRAPH_DATA, vec![0; 16]))
+            .with(Tag::double(EC_TAG_STATSGRAPH_LAST, 100.0));
+        assert_eq!(Graphs::from_packet(&p, 1).unwrap().session, None);
+        assert_eq!(SessionTotals::default().averages(), None);
+    }
+
+    /// The time left from the smoothed rate when told, the shown one
+    /// otherwise; none when stalled.
+    #[test]
+    fn time_left_as_get_time_remaining_reckons_it() {
+        let mut f = PartFile {
+            size: 10 * 1024 * 1024,
+            completed: 1024 * 1024,
+            speed: 1024,
+            ..Default::default()
+        };
+        assert_eq!(f.time_remaining(), Some(9 * 1024));
+        f.speed_smoothed = Some(512.0);
+        assert_eq!(f.time_remaining(), Some(18));
+        f.speed_smoothed = Some(0.0);
+        assert_eq!(f.time_remaining(), None);
+        f.speed_smoothed = None;
+        f.speed = 0;
+        assert_eq!(f.time_remaining(), None);
+    }
+
+    /// Started; already running; refused for another reason.
+    #[test]
+    fn a_server_list_update_already_running_is_told_apart() {
+        assert!(server_update_outcome(Packet::new(EC_OP_NOOP)).unwrap());
+        let busy = Packet::new(EC_OP_FAILED)
+            .with(Tag::string(
+                EC_TAG_STRING,
+                "A server list download is already in progress.",
+            ))
+            .with(Tag::int(EC_TAG_SERVER_UPDATE_BUSY, 1));
+        assert!(!server_update_outcome(busy).unwrap());
+        let bad = Packet::new(EC_OP_FAILED).with(Tag::string(EC_TAG_STRING, "Invalid URL"));
+        assert!(matches!(server_update_outcome(bad), Err(Error::Failed(m)) if m == "Invalid URL"));
+    }
+
+    /// A search's progress: its networks; an expired one, over; a
+    /// browse's state.
+    #[test]
+    fn progress_tells_networks_expiry_and_browse() {
+        let p = SearchProgress::from_packet(
+            &Packet::new(EC_OP_SEARCH_PROGRESS)
+                .with(Tag::int(EC_TAG_SEARCH_STATUS, 40))
+                .with(Tag::int(EC_TAG_SEARCH_ID, 7))
+                .with(Tag::int(EC_TAG_SEARCH_LIFECYCLE_STATE, 1))
+                .with(Tag::int(EC_TAG_SEARCH_ED2K_ACTIVE, 0))
+                .with(Tag::int(EC_TAG_SEARCH_KAD_ACTIVE, 1)),
+        );
+        assert_eq!((p.id, p.finished, p.expired), (Some(7), false, false));
+        assert_eq!(p.networks_text(), Some("Kad"));
+        let p = SearchProgress::from_packet(
+            &Packet::new(EC_OP_SEARCH_PROGRESS)
+                .with(Tag::empty(EC_TAG_SEARCH_EXPIRED))
+                .with(Tag::int(EC_TAG_SEARCH_ID, 7)),
+        );
+        assert!(p.expired && p.finished);
+        assert_eq!(p.networks_text(), None);
+        let p = SearchProgress::from_packet(
+            &Packet::new(EC_OP_SEARCH_PROGRESS)
+                .with(Tag::int(EC_TAG_SEARCH_STATUS, 0xffff))
+                .with(Tag::int(EC_TAG_SEARCH_BROWSE_STATUS, 3))
+                .with(Tag::int(EC_TAG_SEARCH_ID, 9)),
+        );
+        assert_eq!(p.browse, Some(BrowseStatus::Failed));
+        assert_eq!(p.browse.unwrap().text(), "failed");
     }
 }

@@ -33,6 +33,8 @@ pub const PENDING: Color32 = rgb(255, 208, 0);
 pub const PROGRESS: Color32 = rgb(0, 224, 0);
 /// `crFlatProgress`: the completed strip over the bar.
 pub const STRIP: Color32 = rgb(0, 150, 0);
+/// `kBoth`: a part hashed again.
+pub const HASHED: Color32 = rgb(0, 192, 0);
 /// `kZeroSources`: a part no source has.
 pub const MISSING: Color32 = rgb(255, 0, 0);
 /// `kAvailFew`, `kAvailMany`: the fade from one source to ten.
@@ -250,6 +252,73 @@ pub fn peer_spans(p: &Peer, size: u64) -> Option<(u64, Vec<Span>)> {
     Some((parts * PARTSIZE, spans))
 }
 
+/// What the shared files' bar draws (`partbar::ModeFor`): the parts'
+/// availability, or the re-hash's progress over them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharedBar {
+    Availability,
+    /// Parts hashed of all.
+    Hashing(u64, u64),
+}
+
+/// `CSharedFilesCtrl`'s bar: while a file is hashed again, the parts
+/// done in green and the rest pending; otherwise each part in its sources'
+/// colour, red for none (the tail the availability does not cover too).
+/// None for an empty file, or no availability told yet.
+pub fn shared_spans(f: &model::SharedFile) -> Option<(SharedBar, Vec<Span>)> {
+    let parts = f.size.div_ceil(PARTSIZE);
+    if parts == 0 {
+        return None;
+    }
+    let span = |i: u64| (i * PARTSIZE, ((i + 1) * PARTSIZE).min(f.size) - 1);
+    if f.hashed_parts > 0 {
+        // `HashedPartsClamped`: a pass done reports one past the end.
+        let hashed = f.hashed_parts.min(parts);
+        let end = span(hashed - 1).1;
+        let mut v = Vec::new();
+        if end < f.size - 1 {
+            v.push(Span {
+                start: end + 1,
+                end: f.size - 1,
+                colour: PENDING,
+            });
+        }
+        v.push(Span {
+            start: 0,
+            end,
+            colour: HASHED,
+        });
+        return Some((SharedBar::Hashing(hashed, parts), v));
+    }
+    let list = f.availability.as_ref()?;
+    let mut v: Vec<Span> = list
+        .iter()
+        .take(parts as usize)
+        .enumerate()
+        .map(|(i, &n)| {
+            let (start, end) = span(i as u64);
+            Span {
+                start,
+                end,
+                colour: if n == 0 {
+                    MISSING
+                } else {
+                    availability(n.into())
+                },
+            }
+        })
+        .collect();
+    let covered = PARTSIZE * list.len() as u64;
+    if covered < f.size {
+        v.push(Span {
+            start: covered,
+            end: f.size - 1,
+            colour: MISSING,
+        });
+    }
+    Some((SharedBar::Availability, v))
+}
+
 /// A bar cell: the spans over `size` bytes, as tall as a row.
 pub fn cell(ui: &mut Ui, size: u64, spans: &[Span]) {
     let h = ui
@@ -435,6 +504,46 @@ mod tests {
 
     /// The fade's ends are `kAvailFew` and `kAvailMany`; ten sources or
     /// more are as dark as it gets.
+    #[test]
+    fn shared_bar_as_amule_fills_it() {
+        let mut f = model::SharedFile {
+            size: 2 * PARTSIZE + 10,
+            ..Default::default()
+        };
+        assert_eq!(shared_spans(&f), None, "no availability told");
+        f.availability = Some(vec![0, 3]);
+        let (mode, v) = shared_spans(&f).unwrap();
+        assert_eq!(mode, SharedBar::Availability);
+        assert_eq!(
+            v.iter()
+                .map(|s| (s.start, s.end, s.colour))
+                .collect::<Vec<_>>(),
+            [
+                (0, PARTSIZE - 1, MISSING),
+                (PARTSIZE, 2 * PARTSIZE - 1, availability(3)),
+                (2 * PARTSIZE, 2 * PARTSIZE + 9, MISSING),
+            ]
+        );
+        // Hashing wins; one part past the end is clamped.
+        f.hashed_parts = 1;
+        let (mode, v) = shared_spans(&f).unwrap();
+        assert_eq!(mode, SharedBar::Hashing(1, 3));
+        assert_eq!(
+            (v[0].start, v[0].end, v[0].colour),
+            (PARTSIZE, 2 * PARTSIZE + 9, PENDING)
+        );
+        assert_eq!(
+            (v[1].start, v[1].end, v[1].colour),
+            (0, PARTSIZE - 1, HASHED)
+        );
+        f.hashed_parts = 4;
+        let (mode, v) = shared_spans(&f).unwrap();
+        assert_eq!(mode, SharedBar::Hashing(3, 3));
+        assert_eq!(v.len(), 1);
+        f.size = 0;
+        assert_eq!(shared_spans(&f), None);
+    }
+
     #[test]
     fn availability_fades_to_ten_sources() {
         assert_eq!(availability(1), rgb(166, 212, 238));

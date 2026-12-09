@@ -15,3 +15,8 @@ serde = { version = "1", features = ["derive"] }
 [dev-dependencies]
 # The settings as eframe stores them (RON), for the migration test.
 ron = "0.8"
+
+# The tray icon on Linux: a StatusNotifierItem over D-Bus, pure Rust (no
+# GTK or appindicator libraries to install).
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }

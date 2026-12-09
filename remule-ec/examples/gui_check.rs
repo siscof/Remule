@@ -25,7 +25,7 @@ use remule_ec::model::{
     priority_text, PartFile, PartFileCmd, SearchKind, SearchParams, SharedFile,
 };
 use remule_ec::updates::Updates;
-use remule_ec::{srp, Client, ConnectOptions, Packet};
+use remule_ec::{srp, Client, ConnectOptions};
 
 /// What `fake_ed2k_server.py` finds for every search.
 /// The one server `server.met` lists, `fake_ed2k_server.py`.
@@ -143,6 +143,21 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         "no free disk space in the statistics",
     )?;
     println!("ok: connected to {} with a HighID", server.address());
+    // Since when (the eD2k info panel, the status bar).
+    check(
+        s.conn.ed2k_since.is_some_and(|t| t > 0),
+        format!("connected since {:?}", s.conn.ed2k_since),
+    )?;
+    println!("ok: connected since {:?}", s.conn.ed2k_since);
+    // The daemon's own load (both run on Linux in CI).
+    check(
+        s.cpu_ms.is_some() && s.resident_bytes.is_some_and(|b| b > 0),
+        format!("CPU {:?}, memory {:?}", s.cpu_ms, s.resident_bytes),
+    )?;
+    println!(
+        "ok: the daemon's CPU time {:?} ms, memory {:?} bytes",
+        s.cpu_ms, s.resident_bytes
+    );
 
     // Networks: the server list.
     let servers = c.servers().map_err(e)?;
@@ -152,6 +167,12 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         "the listed server is not the one connected to",
     )?;
     println!("ok: the server list: {}", servers[0].name);
+    // The flags it gave at login (fake_ed2k_server.py's TCP_FLAGS).
+    check(
+        servers[0].tcp_flags_text() == "cnulo",
+        format!("its TCP flags: {:?}", servers[0].tcp_flags_text()),
+    )?;
+    println!("ok: its TCP flags: {}", servers[0].tcp_flags_text());
 
     // The graphs: the daemon's history, then only what is newer.
     until(&mut c, 15, "graph history", &|c| {
@@ -193,6 +214,26 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     )?;
     let lookups = c.kad_lookups().map_err(e)?;
     println!("ok: {} Kad lookups reported", lookups.len());
+    // The Kad buddy counters: every one of MakeKadBuddyTag's told.
+    let buddy = c
+        .kad_buddy_counters()
+        .map_err(e)?
+        .ok_or("no EC_TAG_KAD_BUDDY in the statistics")?;
+    check(
+        buddy.len() == remule_ec::model::BUDDY_COUNTERS.len(),
+        format!("{} of the Kad buddy counters", buddy.len()),
+    )?;
+    println!("ok: the {} Kad buddy counters", buddy.len());
+    // The Kad contact distribution: told, and read as aMule reads it.
+    let dist = c
+        .kad_distribution()
+        .map_err(e)?
+        .ok_or("no EC_TAG_STATS_KAD_DISTRIBUTION in the statistics")?;
+    println!(
+        "ok: the Kad contact distribution: {} contacts in {} bins",
+        dist.total(),
+        dist.bins.len()
+    );
 
     // Chat: offered as asked; the sessions listed; a peer with no route
     // cannot be written to, a session not had cannot be closed or read.
@@ -259,6 +300,24 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         Err(remule_ec::Error::Failed(m)) => println!("ok: the version check refused: {m}"),
         Err(x) => return Err(format!("version check: {x}")),
     }
+
+    // The media filters: offered, and a duration over a day refused.
+    check(
+        c.info().echoed(EC_TAG_CAN_SEARCH_METADATA),
+        "no EC_TAG_CAN_SEARCH_METADATA at login",
+    )?;
+    match c.search_start(
+        SearchKind::Local,
+        &SearchParams {
+            text: "interop".into(),
+            min_length: remule_ec::model::SEARCH_MAX_MIN_LENGTH + 1,
+            ..Default::default()
+        },
+    ) {
+        Err(remule_ec::Error::Failed(m)) if m == "Invalid media search filter." => {}
+        other => return Err(format!("a duration over a day: {other:?}")),
+    }
+    println!("ok: media filters offered, one out of range refused");
 
     // Searches: a local search, its progress until done, its result.
     let note = c
@@ -360,6 +419,25 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     let mut u = Updates::default();
     update_like_queue(&mut c, &mut u)?;
     println!("ok: the downloads read from the incremental update as listed");
+    // Its bar: nothing downloaded, so one gap over the whole file. Read
+    // on a connection of its own, as the GUI reads bars: only updates on
+    // it. (amuled's download queue at full detail starts the bars it
+    // encodes for a connection over, so this one's would be no change.)
+    let mut fresh = Client::connect(&opts).map_err(e)?;
+    let bars = fresh
+        .update(&mut Updates::default())
+        .map_err(e)?
+        .downloads
+        .into_iter()
+        .find(|d| d.ecid == f.ecid)
+        .and_then(|d| d.bars)
+        .ok_or("no bars for the link's download")?;
+    drop(fresh);
+    check(
+        bars.gaps == [(0, 4_999_999)],
+        format!("its gaps: {:?}", bars.gaps),
+    )?;
+    println!("ok: its parts bar: one gap over the whole file");
 
     // Renamed, then its A4AF sources: the auto swap flipped on and off,
     // and swapped both ways.
@@ -450,8 +528,26 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     update_like_shared(&mut c, &mut u)?;
     println!("ok: the shared files read from the incremental update as listed");
 
-    // Verified (answered at once), then renamed on disk.
+    // Verified (answered at once; its result told with the file once the
+    // check is done), then renamed on disk.
     c.verify_local_data(sf.hash).map_err(e)?;
+    until(&mut c, 20, "the verification's result", &|c| {
+        Ok(c.shared_files()
+            .map_err(e)?
+            .iter()
+            .any(|f| f.hash == sf.hash && f.verify_date > 0))
+    })?;
+    let v = c
+        .shared_files()
+        .map_err(e)?
+        .into_iter()
+        .find(|f| f.hash == sf.hash)
+        .ok_or("the shared file is gone")?;
+    check(
+        !v.verify_corrupt(),
+        format!("verified corrupt: {}", v.verify_corrupt_text()),
+    )?;
+    println!("ok: verified intact");
     let new_name = "gui check renamed.bin";
     c.rename_file(sf.hash, new_name).map_err(e)?;
     until(&mut c, 10, "the shared file renamed", &|c| {
@@ -544,11 +640,8 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     );
 
     if shutdown {
-        let reply = c.request(&Packet::new(EC_OP_SHUTDOWN)).map_err(e)?;
-        check(
-            reply.opcode == EC_OP_NOOP,
-            format!("shutdown: {:#x}", reply.opcode),
-        )?;
+        // As the GUI's ⏻ asks it.
+        c.shutdown().map_err(e)?;
         println!("ok: shutdown acknowledged");
     }
     Ok(())

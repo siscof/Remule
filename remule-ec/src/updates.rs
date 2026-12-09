@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::client::Client;
 use crate::codes::*;
-use crate::model::{Hash, PartFile, SharedFile};
+use crate::model::{Hash, PartBars, PartFile, SharedFile};
+use crate::rle::RleData;
 use crate::tag::{Packet, Tag};
 use crate::Error;
 
@@ -20,6 +21,88 @@ use crate::Error;
 #[derive(Debug, Default)]
 pub struct Updates {
     objects: HashMap<(u16, u64), BTreeMap<u16, Tag>>,
+    /// Each download's bars, sent as changes to what this connection
+    /// decoded before (`PartFileEncoderData`), by ECID.
+    bars: HashMap<u64, BarDecoder>,
+}
+
+/// `PartFileEncoderData`, the decoding side: one per download per
+/// connection.
+#[derive(Debug)]
+struct BarDecoder {
+    parts: RleData,
+    gaps: RleData,
+    reqs: RleData,
+    bars: PartBars,
+    /// A bar was sent.
+    has_bars: bool,
+    /// The source names told, by the ID the daemon gave each, with their
+    /// counts (`SourcenameItemMap`).
+    names: BTreeMap<u32, (String, u32)>,
+}
+
+impl Default for BarDecoder {
+    fn default() -> Self {
+        BarDecoder {
+            parts: RleData::new(true),
+            gaps: RleData::new(true),
+            reqs: RleData::new(true),
+            bars: PartBars::default(),
+            has_bars: false,
+            names: BTreeMap::new(),
+        }
+    }
+}
+
+/// Pairs of offsets, as the gaps and requested blocks are sent.
+fn ranges(v: Vec<u64>) -> Vec<(u64, u64)> {
+    v.as_chunks::<2>().0.iter().map(|&[s, e]| (s, e)).collect()
+}
+
+impl BarDecoder {
+    /// `CPartFile` update in `CDownQueueRem::ProcessItemUpdate`: each bar
+    /// sent is applied to what was decoded before.
+    fn apply(&mut self, t: &Tag) {
+        self.has_bars |= [
+            EC_TAG_PARTFILE_GAP_STATUS,
+            EC_TAG_PARTFILE_PART_STATUS,
+            EC_TAG_PARTFILE_REQ_STATUS,
+        ]
+        .iter()
+        .any(|&n| t.child(n).is_some());
+        if let Some(g) = t.child(EC_TAG_PARTFILE_GAP_STATUS) {
+            self.bars.gaps = ranges(self.gaps.decode_u64(&g.data));
+        }
+        if let Some(p) = t.child(EC_TAG_PARTFILE_PART_STATUS) {
+            self.bars.part_frequency = self.parts.decode(&p.data).to_vec();
+        }
+        if let Some(r) = t.child(EC_TAG_PARTFILE_REQ_STATUS) {
+            self.bars.requested = ranges(self.reqs.decode_u64(&r.data));
+        }
+        // Each name by its ID: a count of 0 drops it, a name with it is new.
+        if let Some(n) = t.child(EC_TAG_PARTFILE_SOURCE_NAMES) {
+            for item in &n.children {
+                let id = item.as_int() as u32;
+                let count = item.child_int(EC_TAG_PARTFILE_SOURCE_NAMES_COUNTS) as u32;
+                if count == 0 {
+                    self.names.remove(&id);
+                } else {
+                    let e = self.names.entry(id).or_default();
+                    e.1 = count;
+                    if let Some(name) = item.child(EC_TAG_PARTFILE_SOURCE_NAMES) {
+                        e.0 = name.as_str().to_owned();
+                    }
+                }
+            }
+        }
+    }
+
+    /// The names, most told first.
+    fn source_names(&self) -> Vec<(String, u32)> {
+        let mut v: Vec<(String, u32)> = self.names.values().cloned().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        v
+    }
 }
 
 /// A friend, as the friend list shows it (`CEC_Friend_Tag`).
@@ -94,6 +177,78 @@ pub struct Peer {
     pub country: String,
     pub is_friend: bool,
     pub connected: bool,
+    /// Its ID (`GetUserIDHybrid`): its address, or a LowID below 2^24.
+    pub user_id: u32,
+    /// Where we learnt of it as a source (`ESourceFrom`).
+    pub source_from: u8,
+    /// The server it is on, when told.
+    pub server_ip: [u8; 4],
+    pub server_port: u16,
+    pub server_name: String,
+    /// Its secure identification (`EIdentState`), its obfuscation
+    /// (`EObfuscationState`), whether it speaks the extended protocol, its
+    /// Kad port (0: not on Kad), its operating system and mod.
+    pub ident_state: u8,
+    pub obfuscation: u8,
+    pub ext_protocol: bool,
+    pub kad_port: u16,
+    pub os_info: String,
+    pub mod_version: String,
+    /// What it sent us this session.
+    pub transferred_down: u64,
+    /// As a source: the parts it has of our download, one bit each, low
+    /// bit first (`BitVector`; empty: every part), when told; the part it
+    /// sends now and the one we ask next.
+    pub part_status: Option<Vec<u8>>,
+    pub last_downloading_part: u16,
+    pub next_requested_part: u16,
+    /// As a downloader: the shared file it asks for (its ECID) and the
+    /// parts of it it has, when told.
+    pub upload_file_id: u32,
+    pub upload_part_status: Option<Vec<u8>>,
+}
+
+/// Bit `i` of a `BitVector` buffer; an empty buffer has them all.
+pub fn part_bit(bits: &[u8], i: usize) -> bool {
+    bits.is_empty() || bits.get(i / 8).is_some_and(|b| b & (1 << (i % 8)) != 0)
+}
+
+/// `ESourceFrom`, as the lists name it.
+pub fn source_from_text(from: u8) -> &'static str {
+    match from {
+        1 => "Local server",
+        2 => "Remote server",
+        3 => "Kad",
+        4 => "Source exchange",
+        5 => "Passive",
+        6 => "Link",
+        7 => "Source seeds",
+        8 => "Search result",
+        _ => "",
+    }
+}
+
+/// `CClientRef::GetSecureIdentTextStatus`, from its `EIdentState`.
+pub fn ident_text(state: u8) -> &'static str {
+    match state {
+        0 => "Not supported",
+        1 => "Not complete",
+        2 => "Verified - OK",
+        3 => "Failed",
+        4 => "Bad Guy",
+        _ => "N/A",
+    }
+}
+
+/// `EObfuscationState`, as `CClientDetailDialog` words it.
+pub fn obfuscation_text(state: u8) -> &'static str {
+    match state {
+        1 => "Enabled",
+        2 => "Supported",
+        3 => "Not supported",
+        4 => "Disabled",
+        _ => "Unknown",
+    }
 }
 
 /// `GetClientSoftware`'s name for an `SO_*` value.
@@ -226,6 +381,22 @@ impl Updates {
 
     /// Read an update reply.
     pub fn read(&mut self, p: &Packet) -> UpdateView {
+        // The bars and source names first: each is a change to the last
+        // one decoded.
+        let bar_tags = [
+            EC_TAG_PARTFILE_SOURCE_NAMES,
+            EC_TAG_PARTFILE_GAP_STATUS,
+            EC_TAG_PARTFILE_PART_STATUS,
+            EC_TAG_PARTFILE_REQ_STATUS,
+        ];
+        let sent: std::collections::HashSet<u64> =
+            p.tags_named(EC_TAG_PARTFILE).map(Tag::as_int).collect();
+        self.bars.retain(|id, _| sent.contains(id));
+        for t in p.tags_named(EC_TAG_PARTFILE) {
+            if bar_tags.iter().any(|&n| t.child(n).is_some()) {
+                self.bars.entry(t.as_int()).or_default().apply(t);
+            }
+        }
         let parts = self.top(p, EC_TAG_PARTFILE);
         // Shared: the known files, and the downloads shared already (with
         // a part complete), as amulegui's shared list takes them.
@@ -240,7 +411,18 @@ impl Updates {
             .map(SharedFile::from_tag)
             .collect();
         UpdateView {
-            downloads: parts.iter().map(PartFile::from_tag).collect(),
+            downloads: parts
+                .iter()
+                .map(|t| {
+                    let mut f = PartFile::from_tag(t);
+                    if let Some(d) = self.bars.get(&t.as_int()) {
+                        // Names alone are no bars.
+                        f.bars = d.has_bars.then(|| d.bars.clone());
+                        f.source_names = d.source_names();
+                    }
+                    f
+                })
+                .collect(),
             shared,
             friends: self
                 .container(p, EC_TAG_FRIEND)
@@ -319,6 +501,31 @@ fn peer_of(t: &Tag) -> Peer {
         country: t.child_str(EC_TAG_CLIENT_COUNTRY),
         is_friend: t.child_int(EC_TAG_CLIENT_IS_FRIEND) != 0,
         connected: t.child_int(EC_TAG_CLIENT_CONNECTED) != 0,
+        user_id: t.child_int(EC_TAG_CLIENT_USER_ID) as u32,
+        source_from: t.child_int(EC_TAG_CLIENT_FROM) as u8,
+        server_ip: (t.child_int(EC_TAG_CLIENT_SERVER_IP) as u32).to_le_bytes(),
+        server_port: t.child_int(EC_TAG_CLIENT_SERVER_PORT) as u16,
+        server_name: t.child_str(EC_TAG_CLIENT_SERVER_NAME),
+        ident_state: t
+            .child(EC_TAG_CLIENT_IDENT_STATE)
+            .map_or(u8::MAX, |s| s.as_int() as u8),
+        obfuscation: t.child_int(EC_TAG_CLIENT_OBFUSCATION_STATUS) as u8,
+        ext_protocol: t.child_int(EC_TAG_CLIENT_EXT_PROTOCOL) != 0,
+        kad_port: t.child_int(EC_TAG_CLIENT_KAD_PORT) as u16,
+        os_info: t.child_str(EC_TAG_CLIENT_OS_INFO),
+        mod_version: t.child_str(EC_TAG_CLIENT_MOD_VERSION),
+        transferred_down: t.child_int(EC_TAG_PARTFILE_SIZE_XFER),
+        part_status: t.child(EC_TAG_CLIENT_PART_STATUS).map(|p| p.data.clone()),
+        last_downloading_part: t
+            .child(EC_TAG_CLIENT_LAST_DOWNLOADING_PART)
+            .map_or(u16::MAX, |p| p.as_int() as u16),
+        next_requested_part: t
+            .child(EC_TAG_CLIENT_NEXT_REQUESTED_PART)
+            .map_or(u16::MAX, |p| p.as_int() as u16),
+        upload_file_id: t.child_int(EC_TAG_CLIENT_UPLOAD_FILE) as u32,
+        upload_part_status: t
+            .child(EC_TAG_CLIENT_UPLOAD_PART_STATUS)
+            .map(|p| p.data.clone()),
     }
 }
 
@@ -542,5 +749,79 @@ mod tests {
         let mut q = p.clone();
         q.upload_state = upload_state::ON_QUEUE;
         assert_eq!(q.upload_state_text(), "On Queue");
+    }
+
+    /// A download's bars are changes to the last ones decoded on this
+    /// connection, as `CPartFile_Encoder` sends them: decoded once each,
+    /// kept while nothing changes, started over once the file is gone.
+    #[test]
+    fn bars_decoded_as_changes() {
+        let mut enc = (RleData::new(true), RleData::new(true), RleData::new(true));
+        let mut send = |gaps: &[u64], parts: &[u16], reqs: &[u64]| {
+            let mut d = Tag::int(EC_TAG_PARTFILE, 4);
+            let (g, gc) = enc.0.encode_u64(gaps);
+            let (p, pc) = enc.1.encode_u16(parts);
+            let (r, rc) = enc.2.encode_u64(reqs);
+            for (name, data, changed) in [
+                (EC_TAG_PARTFILE_GAP_STATUS, g, gc),
+                (EC_TAG_PARTFILE_PART_STATUS, p, pc),
+                (EC_TAG_PARTFILE_REQ_STATUS, r, rc),
+            ] {
+                if changed {
+                    d.children.push(Tag::custom(name, data));
+                }
+            }
+            Packet::new(EC_OP_SHARED_FILES).with(d)
+        };
+        let mut u = Updates::default();
+        let v = u.read(&send(&[0, 99, 200, 299], &[1, 0, 3], &[0, 9]));
+        let b = v.downloads[0].bars.clone().unwrap();
+        assert_eq!(b.gaps, [(0, 99), (200, 299)]);
+        assert_eq!(b.part_frequency, [1, 0, 3]);
+        assert_eq!(b.requested, [(0, 9)]);
+        // Only the gaps changed (a diff against the last ones).
+        let v = u.read(&send(&[50, 99, 200, 299], &[1, 0, 3], &[0, 9]));
+        let b = v.downloads[0].bars.clone().unwrap();
+        assert_eq!(b.gaps, [(50, 99), (200, 299)]);
+        assert_eq!((b.part_frequency.len(), b.requested.len()), (3, 1));
+        // Nothing sent: the same bars.
+        let v = u.read(&Packet::new(EC_OP_SHARED_FILES).with(Tag::int(EC_TAG_PARTFILE, 4)));
+        assert_eq!(v.downloads[0].bars, Some(b));
+        // Gone: the decoder is dropped.
+        u.read(&Packet::new(EC_OP_SHARED_FILES));
+        assert!(u.bars.is_empty());
+    }
+
+    /// Source names are told by ID: a new one with its name, a changed
+    /// count alone, one gone with a count of 0.
+    #[test]
+    fn source_names_kept_by_id() {
+        let name = |id: u64, n: Option<&str>, count: u64| {
+            let mut t = Tag::int(EC_TAG_PARTFILE_SOURCE_NAMES, id)
+                .with(Tag::int(EC_TAG_PARTFILE_SOURCE_NAMES_COUNTS, count));
+            if let Some(n) = n {
+                t = t.with(Tag::string(EC_TAG_PARTFILE_SOURCE_NAMES, n));
+            }
+            t
+        };
+        let send = |items: Vec<Tag>| {
+            let mut names = Tag::empty(EC_TAG_PARTFILE_SOURCE_NAMES);
+            names.children = items;
+            Packet::new(EC_OP_SHARED_FILES).with(Tag::int(EC_TAG_PARTFILE, 4).with(names))
+        };
+        let mut u = Updates::default();
+        let v = u.read(&send(vec![
+            name(1, Some("a.iso"), 1),
+            name(2, Some("b.iso"), 3),
+        ]));
+        assert!(v.downloads[0].bars.is_none());
+        assert_eq!(
+            v.downloads[0].source_names,
+            [("b.iso".to_owned(), 3), ("a.iso".to_owned(), 1)]
+        );
+        let v = u.read(&send(vec![name(1, None, 5), name(2, None, 0)]));
+        assert_eq!(v.downloads[0].source_names, [("a.iso".to_owned(), 5)]);
+        let v = u.read(&Packet::new(EC_OP_SHARED_FILES).with(Tag::int(EC_TAG_PARTFILE, 4)));
+        assert_eq!(v.downloads[0].source_names.len(), 1);
     }
 }

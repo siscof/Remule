@@ -76,6 +76,11 @@ pub enum Update {
     },
     /// The Kad lookup diagnostics, as text.
     KadLookups(String),
+    /// The Kad contacts over the ID space; None when the daemon does not
+    /// tell it.
+    KadDistribution(Option<remule_ec::model::KadDistribution>),
+    /// The Kad buddy counters; None when the daemon does not tell them.
+    KadBuddy(Option<Vec<remule_ec::model::BuddyCounter>>),
     /// The chat sessions, with the messages new since the last ones.
     Chat(remule_ec::chat::ChatSessions),
     /// The peers the daemon's credit store knows.
@@ -104,6 +109,8 @@ enum Cmd {
     LoadPrefs,
     ClientHistory,
     KadLookups,
+    KadDistribution,
+    KadBuddy,
     /// Show this search's results (0: the current search's).
     SearchTab(u32),
     ChatSend(remule_ec::chat::ChatTarget, String),
@@ -180,6 +187,16 @@ impl Worker {
     /// The Kad lookup diagnostics, sent as [`Update::KadLookups`].
     pub fn kad_lookups(&self) {
         let _ = self.tx.send(Cmd::KadLookups);
+    }
+
+    /// The Kad contact distribution, sent as [`Update::KadDistribution`].
+    pub fn kad_distribution(&self) {
+        let _ = self.tx.send(Cmd::KadDistribution);
+    }
+
+    /// The Kad buddy counters, sent as [`Update::KadBuddy`].
+    pub fn kad_buddy(&self) {
+        let _ = self.tx.send(Cmd::KadBuddy);
     }
 
     /// The credit store's peers, sent as [`Update::KnownClients`].
@@ -405,6 +422,22 @@ impl Loop {
                 if let Some(r) = self.with_client(Client::kad_lookups) {
                     match r {
                         Ok(l) => self.send(Update::KadLookups(remule_ec::lookups::format(&l))),
+                        Err(e) => self.notice(Err(e)),
+                    }
+                }
+            }
+            Cmd::KadDistribution => {
+                if let Some(r) = self.with_client(Client::kad_distribution) {
+                    match r {
+                        Ok(d) => self.send(Update::KadDistribution(d)),
+                        Err(e) => self.notice(Err(e)),
+                    }
+                }
+            }
+            Cmd::KadBuddy => {
+                if let Some(r) = self.with_client(Client::kad_buddy_counters) {
+                    match r {
+                        Ok(b) => self.send(Update::KadBuddy(b)),
                         Err(e) => self.notice(Err(e)),
                     }
                 }

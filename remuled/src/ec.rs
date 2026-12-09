@@ -75,6 +75,12 @@ pub struct KadStatus {
     pub nodes: u32,
     /// Unix time it connected.
     pub since: Option<u32>,
+    /// What our index holds (`CIndexed`'s totals): sources, keywords,
+    /// notes and load entries; None until the node runs.
+    pub indexed: Option<[u32; 4]>,
+    /// The routing table's contacts over the ID space, encoded as
+    /// `EC_TAG_STATS_KAD_DISTRIBUTION` carries them; None until it runs.
+    pub distribution: Option<Vec<u8>>,
 }
 
 impl Default for KadStatus {
@@ -89,6 +95,8 @@ impl Default for KadStatus {
             files: 0,
             nodes: 0,
             since: None,
+            indexed: None,
+            distribution: None,
         }
     }
 }
@@ -952,6 +960,13 @@ pub fn stats_reply(s: &Status, detail: u8) -> Packet {
             .with(int(EC_TAG_STATS_TOTAL_SENT_BYTES, s.total_sent))
             .with(int(EC_TAG_STATS_TOTAL_RECEIVED_BYTES, s.total_received))
             .with(int(EC_TAG_STATS_SHARED_FILE_COUNT, s.shared_files.into()));
+        // The daemon's own CPU time and memory, where they can be told.
+        if let Some(cpu) = crate::process_usage::cpu_milliseconds() {
+            p = p.with(int(EC_TAG_STATS_CPU_MILLISECONDS, cpu));
+        }
+        if let Some(rss) = crate::process_usage::resident_bytes() {
+            p = p.with(int(EC_TAG_STATS_RESIDENT_MEMORY_BYTES, rss));
+        }
         // The Downloads and Shared Files panels' disk space.
         for (tag, free) in [
             (EC_TAG_STATS_TEMP_FREE_SPACE, s.temp_free),
@@ -995,6 +1010,14 @@ pub fn stats_reply(s: &Status, detail: u8) -> Packet {
                 EC_TAG_STATS_KAD_NODES,
                 kad.map_or(0, |k| k.nodes).into(),
             ));
+        // The index's totals, once it is loaded, before Kad connects too.
+        if let Some([sources, keywords, notes, load]) = kad.and_then(|k| k.indexed) {
+            p = p
+                .with(int(EC_TAG_STATS_KAD_INDEXED_SOURCES, sources.into()))
+                .with(int(EC_TAG_STATS_KAD_INDEXED_KEYWORDS, keywords.into()))
+                .with(int(EC_TAG_STATS_KAD_INDEXED_NOTES, notes.into()))
+                .with(int(EC_TAG_STATS_KAD_INDEXED_LOAD, load.into()));
+        }
         if let Some(k) = kad.filter(|k| k.connected) {
             p = p
                 .with(int(
@@ -1822,6 +1845,16 @@ pub async fn answer(
         EC_OP_STAT_REQ => {
             let d = detail(req);
             let mut p = stats_reply(s, d);
+            // The contacts over the ID space, when asked for: empty while
+            // Kad does not run (`GetKadContactDistribution`).
+            if d != EC_DETAIL_UPDATE && req.tag(EC_TAG_STATS_KAD_DISTRIBUTION).is_some() {
+                let wire = s
+                    .kad
+                    .as_ref()
+                    .and_then(|k| k.distribution.clone())
+                    .unwrap_or_else(|| ed2k_kad::distribution::Distribution::default().encode());
+                p = p.with(Tag::custom(EC_TAG_STATS_KAD_DISTRIBUTION, wire));
+            }
             // `MakeKadBuddyTag`, when asked for.
             if d != EC_DETAIL_UPDATE && req.tag(EC_TAG_KAD_BUDDY).is_some() {
                 let at = p.tags.len().saturating_sub(1);

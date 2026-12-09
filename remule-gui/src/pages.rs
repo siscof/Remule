@@ -12,7 +12,7 @@
 
 use eframe::egui::{self, Color32, RichText, Ui};
 use egui_extras::Column;
-use egui_plot::{Legend, Line, Plot, PlotPoints};
+use egui_plot::{Bar, BarChart, Legend, Line, Plot, PlotPoints, VLine};
 use remule_ec::model::{
     self, PartFile, PartFileCmd, SearchKind, SearchParams, SearchResult, Server, SharedFile,
     FILE_TYPES,
@@ -146,18 +146,7 @@ fn download_cols() -> Vec<Col<PartFile>> {
             title: "Progress",
             width: Column::initial(150.0),
             cmp: |a, b| a.progress().total_cmp(&b.progress()),
-            show: |ui, f| {
-                let color = if f.stopped || f.status == model::PS_PAUSED {
-                    Color32::GRAY
-                } else {
-                    Color32::from_rgb(70, 140, 220)
-                };
-                ui.add(
-                    egui::ProgressBar::new(f.progress())
-                        .fill(color)
-                        .text(format!("{:.1}%", f.progress() * 100.0)),
-                );
-            },
+            show: crate::bars::download_cell,
         },
         Col {
             title: "Sources",
@@ -677,8 +666,10 @@ impl App {
             )
             .cloned()
             .collect();
-        // An A4AF row says which file the peer is asked for instead.
-        let shown: Vec<(Peer, Option<String>)> = shown
+        // An A4AF row says which file the peer is asked for instead; a
+        // source of this file has its parts bar.
+        use crate::bars::Bar;
+        let shown: Vec<(Peer, Option<String>, Bar)> = shown
             .into_iter()
             .map(|c| {
                 let other = (c.request_file != f.ecid).then(|| {
@@ -687,43 +678,48 @@ impl App {
                         .find(|d| d.ecid == c.request_file)
                         .map_or_else(String::new, |d| d.name.clone())
                 });
-                (c, other)
+                let bar = if other.is_none() {
+                    crate::bars::source_spans(&c, f).map(|s| (f.size, s))
+                } else {
+                    None
+                };
+                (c, other, bar)
             })
             .collect();
         if shown.is_empty() {
             ui.label(format!("No sources of {} known yet.", f.name));
             return;
         }
-        let cols: Vec<Col<(Peer, Option<String>)>> = vec![
+        let cols: Vec<Col<(Peer, Option<String>, Bar)>> = vec![
             Col {
                 title: "User name",
                 width: Column::initial(150.0).clip(true),
-                cmp: |(a, _), (b, _)| by_name(&a.name, &b.name),
-                show: |ui, (c, _)| {
+                cmp: |(a, ..), (b, ..)| by_name(&a.name, &b.name),
+                show: |ui, (c, ..)| {
                     ui.label(&c.name).on_hover_text(c.address());
                 },
             },
             Col {
                 title: "Client software",
                 width: Column::initial(130.0).clip(true),
-                cmp: |(a, _), (b, _)| (a.software, &a.version).cmp(&(b.software, &b.version)),
-                show: |ui, (c, _)| {
+                cmp: |(a, ..), (b, ..)| (a.software, &a.version).cmp(&(b.software, &b.version)),
+                show: |ui, (c, ..)| {
                     ui.label(c.software_text());
                 },
             },
             Col {
                 title: "Their file name",
                 width: Column::remainder().at_least(120.0).clip(true),
-                cmp: |(a, _), (b, _)| by_name(&a.remote_filename, &b.remote_filename),
-                show: |ui, (c, _)| {
+                cmp: |(a, ..), (b, ..)| by_name(&a.remote_filename, &b.remote_filename),
+                show: |ui, (c, ..)| {
                     ui.label(&c.remote_filename);
                 },
             },
             Col {
                 title: "Status",
                 width: Column::initial(150.0),
-                cmp: |(a, x), (b, y)| (x, a.download_state).cmp(&(y, b.download_state)),
-                show: |ui, (c, other)| {
+                cmp: |(a, x, _), (b, y, _)| (x, a.download_state).cmp(&(y, b.download_state)),
+                show: |ui, (c, other, _)| {
                     let text = if let Some(other) = other {
                         format!("A4AF: {other}")
                     } else if c.download_state == 1 && c.remote_rank > 0 {
@@ -737,23 +733,44 @@ impl App {
             Col {
                 title: "Speed",
                 width: Column::initial(80.0),
-                cmp: |(a, _), (b, _)| a.down_speed.total_cmp(&b.down_speed),
-                show: |ui, (c, _)| right(ui, fmt::speed((c.down_speed * 1024.0) as u64)),
+                cmp: |(a, ..), (b, ..)| a.down_speed.total_cmp(&b.down_speed),
+                show: |ui, (c, ..)| right(ui, fmt::speed((c.down_speed * 1024.0) as u64)),
             },
             Col {
                 title: "Address",
                 width: Column::initial(140.0),
-                cmp: |(a, _), (b, _)| (a.ip, a.port).cmp(&(b.ip, b.port)),
-                show: |ui, (c, _)| {
+                cmp: |(a, ..), (b, ..)| (a.ip, a.port).cmp(&(b.ip, b.port)),
+                show: |ui, (c, ..)| {
                     ui.label(c.address());
                 },
             },
             Col {
                 title: "Country",
                 width: Column::initial(60.0),
-                cmp: |(a, _), (b, _)| a.country.cmp(&b.country),
-                show: |ui, (c, _)| {
+                cmp: |(a, ..), (b, ..)| a.country.cmp(&b.country),
+                show: |ui, (c, ..)| {
                     ui.label(&c.country);
+                },
+            },
+            Col {
+                title: "Parts",
+                width: Column::initial(150.0),
+                cmp: |(a, ..), (b, ..)| {
+                    let n = |p: &Peer| {
+                        p.part_status.as_ref().map_or(0, |b| {
+                            if b.is_empty() {
+                                u32::MAX
+                            } else {
+                                b.iter().map(|x| x.count_ones()).sum()
+                            }
+                        })
+                    };
+                    n(a).cmp(&n(b))
+                },
+                show: |ui, (_, _, bar)| {
+                    if let Some((size, spans)) = bar {
+                        crate::bars::cell(ui, *size, spans);
+                    }
                 },
             },
         ];
@@ -763,9 +780,9 @@ impl App {
             "sources",
             &mut self.clients_table,
             &shown,
-            |(c, _)| u64::from(c.ecid),
+            |(c, ..)| u64::from(c.ecid),
             &cols,
-            |ui, (c, other), _sel| {
+            |ui, (c, other, _), _sel| {
                 // `GenericClientListCtrl`'s "Swap to this file", for a
                 // source asked for another file.
                 if other.is_some() && ui.button("Swap to this file").clicked() {
@@ -789,6 +806,59 @@ impl App {
 
     /// The selected download's comments (`CommentDialogLst`): its sources'
     /// and the Kad notes, and a Kad notes search.
+    /// What the selected download's sources call it, with how many do
+    /// (`CFileDetailDialog::FillSourcenameList`); a name taken for the
+    /// file with Rename to this (its "Takeover").
+    fn names_tab(&mut self, ui: &mut Ui, file: Option<&PartFile>) {
+        let Some(f) = file else {
+            ui.label("Select a download to see the names its sources give it.");
+            return;
+        };
+        if f.source_names.is_empty() {
+            ui.label("No source has named it yet.");
+            return;
+        }
+        let total: u32 = f.source_names.iter().map(|n| n.1).sum();
+        let mut rename = None;
+        egui::ScrollArea::vertical()
+            .id_salt("source_names")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("source_names_grid")
+                    .striped(true)
+                    .num_columns(3)
+                    .show(ui, |ui| {
+                        ui.strong("File name");
+                        ui.strong("Sources");
+                        ui.label("");
+                        ui.end_row();
+                        for (name, count) in &f.source_names {
+                            let mut text = RichText::new(name);
+                            if *name == f.name {
+                                text = text.strong();
+                            }
+                            ui.label(text);
+                            ui.label(format!(
+                                "{count} ({:.0}%)",
+                                100.0 * f64::from(*count) / f64::from(total.max(1))
+                            ));
+                            if *name != f.name
+                                && ui
+                                    .small_button("Rename to this")
+                                    .on_hover_text("Edit it before renaming the download")
+                                    .clicked()
+                            {
+                                rename = Some(name.clone());
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+        if let Some(name) = rename {
+            self.rename_edit = Some((f.hash, f.name.clone(), name));
+        }
+    }
+
     fn comments_tab(&mut self, ui: &mut Ui, file: Option<&PartFile>) {
         let Some(f) = file else {
             ui.label("Select a download to see its comments.");
@@ -863,6 +933,7 @@ impl App {
                 .count()
         });
         let comments = file.as_ref().map_or(0, |f| f.comments.len());
+        let names = file.as_ref().map_or(0, |f| f.source_names.len());
         // Only offered by a daemon that answers it, as in aMule.
         let history = matches!(&self.conn, crate::app::Conn::Connected(i)
             if i.echoed(remule_ec::codes::EC_TAG_CAN_CLIENT_HISTORY));
@@ -873,6 +944,7 @@ impl App {
                 (ClientsTab::Clients, format!("Clients ({all})")),
                 (ClientsTab::Sources, format!("Sources ({sources})")),
                 (ClientsTab::Comments, format!("Comments ({comments})")),
+                (ClientsTab::Names, format!("Names ({names})")),
             ];
             if history {
                 tabs.push((ClientsTab::Known, "Known".to_owned()));
@@ -892,12 +964,13 @@ impl App {
         });
         match self.clients_tab {
             ClientsTab::Comments => return self.comments_tab(ui, file.as_ref()),
+            ClientsTab::Names => return self.names_tab(ui, file.as_ref()),
             ClientsTab::Sources => return self.sources_tab(ui, file.as_ref()),
             ClientsTab::Known if history => return self.known_tab(ui),
             ClientsTab::Known => self.clients_tab = ClientsTab::Clients,
             _ => {}
         }
-        let shown: Vec<Peer> = self
+        let shown: Vec<(Peer, crate::bars::Bar)> = self
             .clients
             .iter()
             .filter(|c| match self.clients_tab {
@@ -905,14 +978,19 @@ impl App {
                 ClientsTab::Queue => c.upload_state == upload_state::ON_QUEUE,
                 _ => true,
             })
-            .cloned()
+            .map(|c| {
+                // What it has of the file it asks for (`ColumnUserAvailable`).
+                let file = self.shared.iter().find(|f| f.ecid == c.upload_file_id);
+                let bar = file.and_then(|f| crate::bars::peer_spans(c, f.size));
+                (c.clone(), bar)
+            })
             .collect();
-        let cols: Vec<Col<Peer>> = vec![
+        let cols: Vec<Col<(Peer, crate::bars::Bar)>> = vec![
             Col {
                 title: "User name",
                 width: Column::initial(150.0).clip(true),
-                cmp: |a, b| by_name(&a.name, &b.name),
-                show: |ui, c| {
+                cmp: |(a, _), (b, _)| by_name(&a.name, &b.name),
+                show: |ui, (c, _)| {
                     let name = if c.is_friend {
                         format!("★ {}", c.name)
                     } else {
@@ -924,36 +1002,36 @@ impl App {
             Col {
                 title: "Client software",
                 width: Column::initial(130.0).clip(true),
-                cmp: |a, b| (a.software, &a.version).cmp(&(b.software, &b.version)),
-                show: |ui, c| {
+                cmp: |(a, _), (b, _)| (a.software, &a.version).cmp(&(b.software, &b.version)),
+                show: |ui, (c, _)| {
                     ui.label(c.software_text());
                 },
             },
             Col {
                 title: "File",
                 width: Column::remainder().at_least(120.0).clip(true),
-                cmp: |a, b| by_name(&a.upload_file, &b.upload_file),
-                show: |ui, c| {
+                cmp: |(a, _), (b, _)| by_name(&a.upload_file, &b.upload_file),
+                show: |ui, (c, _)| {
                     ui.label(&c.upload_file);
                 },
             },
             Col {
                 title: "Speed",
                 width: Column::initial(80.0),
-                cmp: |a, b| a.up_speed.cmp(&b.up_speed),
-                show: |ui, c| right(ui, fmt::speed(c.up_speed)),
+                cmp: |(a, _), (b, _)| a.up_speed.cmp(&b.up_speed),
+                show: |ui, (c, _)| right(ui, fmt::speed(c.up_speed)),
             },
             Col {
                 title: "Transferred",
                 width: Column::initial(90.0),
-                cmp: |a, b| a.session_up.cmp(&b.session_up),
-                show: |ui, c| right(ui, fmt::bytes(c.session_up)),
+                cmp: |(a, _), (b, _)| a.session_up.cmp(&b.session_up),
+                show: |ui, (c, _)| right(ui, fmt::bytes(c.session_up)),
             },
             Col {
                 title: "Queue",
                 width: Column::initial(60.0),
-                cmp: |a, b| a.waiting_position.cmp(&b.waiting_position),
-                show: |ui, c| {
+                cmp: |(a, _), (b, _)| a.waiting_position.cmp(&b.waiting_position),
+                show: |ui, (c, _)| {
                     right(
                         ui,
                         if c.waiting_position > 0 {
@@ -967,25 +1045,42 @@ impl App {
             Col {
                 title: "Status",
                 width: Column::initial(80.0),
-                cmp: |a, b| a.upload_state.cmp(&b.upload_state),
-                show: |ui, c| {
+                cmp: |(a, _), (b, _)| a.upload_state.cmp(&b.upload_state),
+                show: |ui, (c, _)| {
                     ui.label(c.upload_state_text());
                 },
             },
             Col {
                 title: "Address",
                 width: Column::initial(140.0),
-                cmp: |a, b| (a.ip, a.port).cmp(&(b.ip, b.port)),
-                show: |ui, c| {
+                cmp: |(a, _), (b, _)| (a.ip, a.port).cmp(&(b.ip, b.port)),
+                show: |ui, (c, _)| {
                     ui.label(c.address());
                 },
             },
             Col {
                 title: "Country",
                 width: Column::initial(60.0),
-                cmp: |a, b| a.country.cmp(&b.country),
-                show: |ui, c| {
+                cmp: |(a, _), (b, _)| a.country.cmp(&b.country),
+                show: |ui, (c, _)| {
                     ui.label(&c.country);
+                },
+            },
+            Col {
+                title: "Their parts",
+                width: Column::initial(150.0),
+                cmp: |(a, _), (b, _)| {
+                    let n = |p: &Peer| {
+                        p.upload_part_status
+                            .as_ref()
+                            .map_or(0, |b| b.iter().map(|x| x.count_ones()).sum::<u32>())
+                    };
+                    n(a).cmp(&n(b))
+                },
+                show: |ui, (_, bar)| {
+                    if let Some((size, spans)) = bar {
+                        crate::bars::cell(ui, *size, spans);
+                    }
                 },
             },
         ];
@@ -999,9 +1094,9 @@ impl App {
             "clients",
             &mut self.clients_table,
             &shown,
-            |c| u64::from(c.ecid),
+            |(c, _)| u64::from(c.ecid),
             &cols,
-            |ui, c, _sel| {
+            |ui, (c, _), _sel| {
                 if ui.button("Details…").clicked() {
                     details = Some(crate::details::client(c));
                     ui.close_menu();
@@ -1310,6 +1405,133 @@ impl App {
         }
     }
 
+    /// `KadDlg`'s contact distribution: how the routing table's contacts
+    /// spread over the ID space (by the twelve most significant ID bits,
+    /// here in 64 groups), the verified ones darker, our own ID marked.
+    pub fn kad_distribution_window(&mut self, ctx: &egui::Context) {
+        let Some(dist) = &self.kad_distribution else {
+            return;
+        };
+        let mut open = true;
+        let mut refresh = false;
+        egui::Window::new("Kad contact distribution")
+            .open(&mut open)
+            .default_size([640.0, 360.0])
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    refresh = ui.button("⟳ Refresh").clicked();
+                    if let Some(d) = dist {
+                        ui.label(format!(
+                            "{} contacts, {} verified, {} subnets",
+                            d.total(),
+                            d.verified(),
+                            d.subnets
+                        ));
+                    }
+                });
+                let Some(d) = dist else {
+                    ui.label("Loading… (a daemon that does not tell it shows nothing)");
+                    return;
+                };
+                const GROUPS: usize = 64;
+                let width = 4096.0 / GROUPS as f64;
+                let groups = d.grouped(GROUPS);
+                let bar = |i: usize, n: u64| {
+                    Bar::new((i as f64 + 0.5) * width, n as f64).width(width * 0.9)
+                };
+                let verified = BarChart::new(
+                    groups
+                        .iter()
+                        .enumerate()
+                        .map(|(i, g)| bar(i, g.1))
+                        .collect(),
+                )
+                .name("Verified")
+                .color(Color32::from_rgb(13, 59, 102));
+                let others = BarChart::new(
+                    groups
+                        .iter()
+                        .enumerate()
+                        .map(|(i, g)| bar(i, g.0 - g.1))
+                        .collect(),
+                )
+                .name("Not verified")
+                .color(Color32::from_rgb(166, 212, 238))
+                .stack_on(&[&verified]);
+                Plot::new("kad_distribution")
+                    .legend(Legend::default())
+                    .allow_drag(false)
+                    .allow_zoom(false)
+                    .allow_scroll(false)
+                    .include_x(0.0)
+                    .include_x(4096.0)
+                    .include_y(0.0)
+                    .x_axis_label("Kad ID (most significant 12 bits)")
+                    .show(ui, |p| {
+                        p.bar_chart(verified);
+                        p.bar_chart(others);
+                        if let Some(id) = d.local_id {
+                            p.vline(VLine::new(f64::from(id >> 20)).name("Our ID"));
+                        }
+                    });
+            });
+        if refresh {
+            self.worker.kad_distribution();
+        }
+        if !open {
+            self.kad_distribution = None;
+        }
+    }
+
+    /// The Kad buddy counters (`MakeKadBuddyTag`), by section.
+    pub fn kad_buddy_window(&mut self, ctx: &egui::Context) {
+        let Some(counters) = &self.kad_buddy else {
+            return;
+        };
+        let mut open = true;
+        let mut refresh = false;
+        egui::Window::new("Kad buddy diagnostics")
+            .open(&mut open)
+            .default_size([420.0, 520.0])
+            .resizable(true)
+            .show(ctx, |ui| {
+                refresh = ui.button("⟳ Refresh").clicked();
+                let Some(counters) = counters else {
+                    ui.label("Loading… (a daemon that does not tell them shows nothing)");
+                    return;
+                };
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    egui::Grid::new("kad_buddy_grid")
+                        .num_columns(2)
+                        .striped(true)
+                        .show(ui, |ui| {
+                            let mut section = "";
+                            for &(sec, label, unit, v) in counters {
+                                if sec != section {
+                                    section = sec;
+                                    ui.strong(sec);
+                                    ui.end_row();
+                                }
+                                ui.label(label);
+                                ui.label(match unit {
+                                    model::BuddyUnit::Count => v.to_string(),
+                                    model::BuddyUnit::Seconds => fmt::duration(v),
+                                    model::BuddyUnit::Bytes => fmt::bytes(v),
+                                });
+                                ui.end_row();
+                            }
+                        });
+                });
+            });
+        if refresh {
+            self.worker.kad_buddy();
+        }
+        if !open {
+            self.kad_buddy = None;
+        }
+    }
+
     /// aMule asks before cancelling: the partial data is deleted.
     pub fn cancel_dialog(&mut self, ctx: &egui::Context) {
         let Some(files) = &self.confirm_cancel else {
@@ -1540,10 +1762,13 @@ impl App {
                 },
             },
             Col {
-                title: "Sources",
-                width: Column::initial(60.0),
-                cmp: |a, b| a.complete_sources.cmp(&b.complete_sources),
-                show: |ui, f| right(ui, f.complete_sources.to_string()),
+                title: "Complete sources",
+                width: Column::initial(70.0),
+                cmp: |a, b| {
+                    (a.complete_sources_low, a.complete_sources_high)
+                        .cmp(&(b.complete_sources_low, b.complete_sources_high))
+                },
+                show: |ui, f| right(ui, f.complete_sources_text()),
             },
             Col {
                 title: "Folder",
@@ -1563,6 +1788,105 @@ impl App {
                     if !f.comment.is_empty() {
                         r.on_hover_text(&f.comment);
                     }
+                },
+            },
+            Col {
+                title: "Speed",
+                width: Column::initial(80.0),
+                cmp: |a, b| a.upload_speed.cmp(&b.upload_speed),
+                show: |ui, f| {
+                    // Blank under 1 kB/s, as aMule shows it.
+                    let text = if f.upload_speed >= 1024 {
+                        fmt::speed(f.upload_speed)
+                    } else {
+                        String::new()
+                    };
+                    let hint = format!("Uploading to {}, {} queued", f.uploading, f.on_queue);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(text).on_hover_text(hint);
+                    });
+                },
+            },
+            Col {
+                title: "Shared since",
+                width: Column::initial(120.0),
+                cmp: |a, b| a.shared_since.cmp(&b.shared_since),
+                show: |ui, f| {
+                    ui.label(fmt::date(f.shared_since)).on_hover_text("UTC");
+                },
+            },
+            Col {
+                title: "Last upload",
+                width: Column::initial(120.0),
+                cmp: |a, b| a.last_upload.cmp(&b.last_upload),
+                show: |ui, f| {
+                    ui.label(fmt::date(f.last_upload)).on_hover_text("UTC");
+                },
+            },
+            Col {
+                title: "Verified",
+                width: Column::initial(150.0),
+                cmp: |a, b| {
+                    (a.verify_date, a.verify_corrupt()).cmp(&(b.verify_date, b.verify_corrupt()))
+                },
+                show: |ui, f| {
+                    let text = crate::details::verify_cell(f);
+                    if f.verify_corrupt() {
+                        ui.colored_label(Color32::from_rgb(220, 60, 60), text)
+                            .on_hover_text(f.verify_corrupt_text());
+                    } else {
+                        ui.label(text);
+                    }
+                },
+            },
+            Col {
+                title: "Length",
+                width: Column::initial(80.0),
+                cmp: |a, b| a.media_length.cmp(&b.media_length),
+                show: |ui, f| {
+                    ui.label(fmt::media_length(f.media_length));
+                },
+            },
+            Col {
+                title: "Bitrate",
+                width: Column::initial(80.0),
+                cmp: |a, b| a.media_bitrate.cmp(&b.media_bitrate),
+                show: |ui, f| {
+                    if f.media_bitrate > 0 {
+                        ui.label(format!("{} kbps", f.media_bitrate));
+                    }
+                },
+            },
+            Col {
+                title: "Codec",
+                width: Column::initial(80.0),
+                cmp: |a, b| a.media_codec.cmp(&b.media_codec),
+                show: |ui, f| {
+                    ui.label(model::media_codec_label(&f.media_codec));
+                },
+            },
+            Col {
+                title: "Artist",
+                width: Column::initial(120.0).clip(true),
+                cmp: |a, b| by_name(&a.media_artist, &b.media_artist),
+                show: |ui, f| {
+                    ui.label(&f.media_artist);
+                },
+            },
+            Col {
+                title: "Album",
+                width: Column::initial(120.0).clip(true),
+                cmp: |a, b| by_name(&a.media_album, &b.media_album),
+                show: |ui, f| {
+                    ui.label(&f.media_album);
+                },
+            },
+            Col {
+                title: "Title",
+                width: Column::initial(140.0).clip(true),
+                cmp: |a, b| by_name(&a.media_title, &b.media_title),
+                show: |ui, f| {
+                    ui.label(&f.media_title);
                 },
             },
         ];
@@ -1795,6 +2119,34 @@ impl App {
 
     // ------------------------------------------------------- Networks ---
 
+    /// `CServerWnd::UpdateKadInfo`'s panel, under the Kad line.
+    fn kad_info(&mut self, ui: &mut Ui, conn: &model::ConnState) {
+        egui::CollapsingHeader::new("Kad info")
+            .id_salt("kad_info")
+            .show(ui, |ui| {
+                if ui
+                    .button("Buddy diagnostics…")
+                    .on_hover_text("How finding and serving Kad buddies has gone")
+                    .clicked()
+                {
+                    self.kad_buddy = Some(None);
+                    self.worker.kad_buddy();
+                }
+                let stats = self.stats.as_ref();
+                let rows = kad_info_rows(conn, stats, crate::details::now());
+                egui::Grid::new("kad_info_grid")
+                    .num_columns(2)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (k, v) in rows {
+                            ui.label(k);
+                            ui.label(v);
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
     pub fn networks_page(&mut self, ui: &mut Ui) {
         let conn = self
             .stats
@@ -1849,6 +2201,21 @@ impl App {
                 self.new_server_name.clear();
             }
         });
+        egui::CollapsingHeader::new("eD2k info")
+            .id_salt("ed2k_info")
+            .show(ui, |ui| {
+                let rows = ed2k_info_rows(&conn, crate::details::now());
+                egui::Grid::new("ed2k_info_grid")
+                    .num_columns(2)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (k, v) in rows {
+                            ui.label(k);
+                            ui.label(v);
+                            ui.end_row();
+                        }
+                    });
+            });
         ui.horizontal(|ui| {
             ui.label("Update the list from:");
             ui.add(
@@ -1962,6 +2329,49 @@ impl App {
                 cmp: |a, b| a.version.cmp(&b.version),
                 show: |ui, s| {
                     ui.label(&s.version);
+                },
+            },
+            Col {
+                title: "Soft files",
+                width: Column::initial(70.0),
+                cmp: |a, b| a.soft_files.cmp(&b.soft_files),
+                show: |ui, s| {
+                    if s.soft_files > 0 {
+                        right(ui, s.soft_files.to_string());
+                    }
+                },
+            },
+            Col {
+                title: "Hard files",
+                width: Column::initial(70.0),
+                cmp: |a, b| a.hard_files.cmp(&b.hard_files),
+                show: |ui, s| {
+                    if s.hard_files > 0 {
+                        right(ui, s.hard_files.to_string());
+                    }
+                },
+            },
+            Col {
+                title: "TCP flags",
+                width: Column::initial(70.0),
+                cmp: |a, b| a.tcp_flags.cmp(&b.tcp_flags),
+                show: |ui, s| {
+                    ui.monospace(s.tcp_flags_text()).on_hover_text(
+                        "c compression, n new tags, u Unicode, r related search, \
+                         t type tags as integers, l large files, o obfuscation",
+                    );
+                },
+            },
+            Col {
+                title: "UDP flags",
+                width: Column::initial(70.0),
+                cmp: |a, b| a.udp_flags.cmp(&b.udp_flags),
+                show: |ui, s| {
+                    ui.monospace(s.udp_flags_text()).on_hover_text(
+                        "g extended get sources, f extended get files, n new tags, \
+                         u Unicode, G get sources 2, l large files, o UDP obfuscation, \
+                         O TCP obfuscation",
+                    );
                 },
             },
         ];
@@ -2137,6 +2547,14 @@ impl App {
                     self.kad_lookups = Some("Requesting Kad lookup diagnostics...".into());
                     self.worker.kad_lookups();
                 }
+                if ui
+                    .button("Distribution…")
+                    .on_hover_text("How the known Kad contacts spread over the ID space")
+                    .clicked()
+                {
+                    self.kad_distribution = Some(None);
+                    self.worker.kad_distribution();
+                }
                 if conn.kad_running() {
                     if ui.button("Stop Kad").clicked() {
                         self.worker.job(|c| c.kad_stop().map(|()| String::new()));
@@ -2149,6 +2567,7 @@ impl App {
                 }
             });
         });
+        self.kad_info(ui, &conn);
         ui.add_enabled_ui(conn.kad_enabled, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Start from a node:");
@@ -2350,6 +2769,58 @@ impl App {
                     egui::TextEdit::singleline(&mut self.search.availability).desired_width(40.0),
                 );
             });
+            // The media filters (`CSearchMetadataPanel`), when the daemon
+            // takes them.
+            let media = matches!(&self.conn, crate::app::Conn::Connected(i)
+                if i.echoed(remule_ec::codes::EC_TAG_CAN_SEARCH_METADATA));
+            ui.add_enabled_ui(media, |ui| {
+                ui.horizontal(|ui| {
+                    for (label, field) in [
+                        ("Artist:", &mut self.search.artist),
+                        ("Album:", &mut self.search.album),
+                        ("Title:", &mut self.search.title),
+                        ("Codec:", &mut self.search.codec),
+                    ] {
+                        ui.label(label);
+                        ui.add(egui::TextEdit::singleline(field).desired_width(90.0));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Minimum duration:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.search.min_length).desired_width(40.0),
+                    );
+                    egui::ComboBox::from_id_salt("length_unit")
+                        .selected_text(if self.search.length_in_seconds {
+                            "seconds"
+                        } else {
+                            "minutes"
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.search.length_in_seconds,
+                                false,
+                                "minutes",
+                            );
+                            ui.selectable_value(
+                                &mut self.search.length_in_seconds,
+                                true,
+                                "seconds",
+                            );
+                        });
+                    ui.label("Minimum bitrate (kbps):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.search.min_bitrate)
+                            .desired_width(50.0),
+                    );
+                });
+            })
+            .response
+            .on_hover_text(if media {
+                "Kad applies these filters; eD2k servers may ignore them"
+            } else {
+                "The connected daemon does not support media filters"
+            });
         });
         if start && !self.search.text.trim().is_empty() {
             match (
@@ -2364,7 +2835,29 @@ impl App {
                 }),
             ) {
                 (Some(min_size), Some(max_size), Ok(availability)) => {
+                    let media = matches!(&self.conn, crate::app::Conn::Connected(i)
+                        if i.echoed(remule_ec::codes::EC_TAG_CAN_SEARCH_METADATA));
+                    let Some((min_length, min_bitrate)) = media_numbers(&self.search) else {
+                        self.notify(
+                            false,
+                            "The duration and bitrate must be numbers, at most a day and 1000000 kbps",
+                        );
+                        return;
+                    };
+                    let text = |s: &String| {
+                        if media {
+                            s.trim().to_owned()
+                        } else {
+                            String::new()
+                        }
+                    };
                     let params = SearchParams {
+                        min_length: if media { min_length } else { 0 },
+                        min_bitrate: if media { min_bitrate } else { 0 },
+                        codec: text(&self.search.codec),
+                        title: text(&self.search.title),
+                        album: text(&self.search.album),
+                        artist: text(&self.search.artist),
                         text: self.search.text.clone(),
                         file_type: FILE_TYPES[self.search.file_type].1.to_owned(),
                         extension: self
@@ -2515,8 +3008,10 @@ impl App {
                 width: Column::initial(90.0),
                 cmp: |a, b| a.sources.cmp(&b.sources),
                 show: |ui, r| {
-                    let t = format!("{} ({})", r.sources, r.complete_sources);
-                    right(ui, RichText::new(t).color(result_colour(r, ui)))
+                    let t = RichText::new(r.sources_text()).color(result_colour(r, ui));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(t).on_hover_text(r.sources_tooltip());
+                    });
                 },
             },
             Col {
@@ -2538,6 +3033,65 @@ impl App {
                             .weak()
                             .size(11.0),
                     );
+                },
+            },
+            Col {
+                title: "Length",
+                width: Column::initial(80.0),
+                cmp: |a, b| a.media_length.cmp(&b.media_length),
+                show: |ui, r| {
+                    ui.label(fmt::media_length(r.media_length));
+                },
+            },
+            Col {
+                title: "Bitrate",
+                width: Column::initial(70.0),
+                cmp: |a, b| a.media_bitrate.cmp(&b.media_bitrate),
+                show: |ui, r| {
+                    if r.media_bitrate > 0 {
+                        ui.label(format!("{} kbps", r.media_bitrate));
+                    }
+                },
+            },
+            Col {
+                title: "Codec",
+                width: Column::initial(70.0),
+                cmp: |a, b| a.media_codec.cmp(&b.media_codec),
+                show: |ui, r| {
+                    ui.label(model::media_codec_label(&r.media_codec));
+                },
+            },
+            Col {
+                title: "Artist",
+                width: Column::initial(120.0).clip(true),
+                cmp: |a, b| by_name(&a.media_artist, &b.media_artist),
+                show: |ui, r| {
+                    ui.label(&r.media_artist);
+                },
+            },
+            Col {
+                title: "Album",
+                width: Column::initial(120.0).clip(true),
+                cmp: |a, b| by_name(&a.media_album, &b.media_album),
+                show: |ui, r| {
+                    ui.label(&r.media_album);
+                },
+            },
+            Col {
+                title: "Title",
+                width: Column::initial(140.0).clip(true),
+                cmp: |a, b| by_name(&a.media_title, &b.media_title),
+                show: |ui, r| {
+                    ui.label(&r.media_title);
+                },
+            },
+            // Filled only for a browse of a peer's files.
+            Col {
+                title: "Folder",
+                width: Column::initial(200.0).clip(true),
+                cmp: |a, b| a.directory.cmp(&b.directory),
+                show: |ui, r| {
+                    ui.label(RichText::new(&r.directory).weak());
                 },
             },
         ];
@@ -2786,6 +3340,13 @@ impl App {
                         "Incoming free space",
                         s.incoming_free.map_or("—".into(), fmt::bytes),
                     );
+                    // The daemon's own load, when it tells it.
+                    if let Some(cpu) = s.cpu_text() {
+                        row(ui, "Daemon CPU time", cpu);
+                    }
+                    if let Some(rss) = s.resident_bytes {
+                        row(ui, "Daemon memory", fmt::bytes(rss));
+                    }
                 });
         });
         // aMule's statistics tree (`StatisticsDlg`'s tree), as the daemon
@@ -3314,5 +3875,220 @@ mod link_tests {
             super::result_link(&r),
             format!("ed2k://|file|a_b.iso|5|{}|/", "AB".repeat(16))
         );
+    }
+}
+
+/// The media filter's numbers as typed: the least duration in seconds and
+/// the least bitrate, blank as 0; None when either is not a number or
+/// is more than the daemon takes.
+fn media_numbers(f: &crate::app::SearchForm) -> Option<(u64, u64)> {
+    let num = |s: &str| {
+        let s = s.trim();
+        if s.is_empty() {
+            Some(0)
+        } else {
+            s.parse::<u64>().ok()
+        }
+    };
+    let length = num(&f.min_length)?.checked_mul(if f.length_in_seconds { 1 } else { 60 })?;
+    let bitrate = num(&f.min_bitrate)?;
+    (length <= model::SEARCH_MAX_MIN_LENGTH && bitrate <= model::SEARCH_MAX_MIN_BITRATE)
+        .then_some((length, bitrate))
+}
+
+/// The eD2k info panel's rows, as `CServerWnd::UpdateED2KInfo` lists them.
+pub fn ed2k_info_rows(conn: &model::ConnState, now: u64) -> Vec<(&'static str, String)> {
+    if !conn.ed2k_connected() {
+        return vec![("eD2k status", "Not connected".to_owned())];
+    }
+    let low = conn.low_id();
+    let mut rows = vec![("eD2k status", "Connected".to_owned())];
+    if let Some(srv) = &conn.server {
+        rows.push(("Server", format!("{} ({})", srv.name, srv.address())));
+    }
+    rows.push((
+        "IP",
+        if low {
+            "Server".to_owned()
+        } else {
+            model::ip_string(conn.ed2k_id.to_le_bytes())
+        },
+    ));
+    rows.push(("ID", conn.ed2k_id.to_string()));
+    rows.push((
+        "Connection type",
+        if low { "LowID" } else { "HighID" }.to_owned(),
+    ));
+    if let Some(since) = conn.ed2k_since.filter(|s| *s > 0) {
+        rows.push((
+            "Connected since",
+            format!(
+                "{} UTC ({})",
+                fmt::date(since),
+                crate::details::ago(since, now)
+            ),
+        ));
+    }
+    rows
+}
+
+/// The Kad info panel's rows, as `CServerWnd::UpdateKadInfo` lists them;
+/// the index's counts "-" until the daemon tells them.
+pub fn kad_info_rows(
+    conn: &model::ConnState,
+    stats: Option<&model::Stats>,
+    now: u64,
+) -> Vec<(&'static str, String)> {
+    let mut rows = vec![];
+    if !conn.kad_running() {
+        rows.push(("Kademlia status", "Not running".to_owned()));
+        return rows;
+    }
+    let kad = stats.and_then(|s| s.kad.as_ref());
+    let lan = kad.is_some_and(|k| k.lan_mode);
+    rows.push((
+        "Kademlia status",
+        if lan {
+            "Running in LAN mode"
+        } else {
+            "Running"
+        }
+        .to_owned(),
+    ));
+    if let Some(id) = &conn.kad_id {
+        rows.push(("Kademlia client ID", id.clone()));
+    }
+    let connected = conn.kad_connected();
+    rows.push((
+        "Status",
+        if connected {
+            "Connected"
+        } else {
+            "Disconnected"
+        }
+        .to_owned(),
+    ));
+    if !connected {
+        return rows;
+    }
+    if let Some(since) = conn.kad_since.filter(|s| *s > 0) {
+        rows.push((
+            "Connected since",
+            format!(
+                "{} UTC ({})",
+                fmt::date(since),
+                crate::details::ago(since, now)
+            ),
+        ));
+    }
+    let tcp_fw = conn.kad_firewalled();
+    rows.push((
+        "Connection state",
+        if tcp_fw {
+            "Firewalled - open the TCP port in your router or firewall"
+        } else {
+            "OK"
+        }
+        .to_owned(),
+    ));
+    if let Some(k) = kad {
+        rows.push((
+            "UDP connection state",
+            if k.udp_firewalled {
+                "Firewalled - open the UDP port in your router or firewall"
+            } else {
+                "OK"
+            }
+            .to_owned(),
+        ));
+        if tcp_fw || k.udp_firewalled {
+            rows.push(("Firewalled state", k.buddy_text(tcp_fw)));
+        } else if k.served_limit != 0 {
+            rows.push((
+                "Served buddies",
+                format!("{} of {}", k.served, k.served_limit),
+            ));
+        }
+        rows.push(("IP address", model::ip_string(k.ip)));
+    }
+    let idx = stats.and_then(|s| s.kad_indexed);
+    let count = |f: fn(&model::KadIndexed) -> u64| {
+        idx.as_ref().map_or("-".to_owned(), |i| f(i).to_string())
+    };
+    rows.push(("Indexed sources", count(|i| i.sources)));
+    rows.push(("Indexed keywords", count(|i| i.keywords)));
+    rows.push(("Indexed notes", count(|i| i.notes)));
+    rows.push(("Indexed load", count(|i| i.load)));
+    if let Some(s) = stats {
+        rows.push(("Average users", s.kad_users.to_string()));
+        rows.push(("Average files", s.kad_files.to_string()));
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The eD2k info panel: not connected; a HighID, its address and
+    /// since when.
+    #[test]
+    fn ed2k_info_as_amule_lists_it() {
+        let rows = ed2k_info_rows(&model::ConnState::default(), 0);
+        assert_eq!(rows, [("eD2k status", "Not connected".to_owned())]);
+        let conn = model::ConnState {
+            bits: 0x01,
+            ed2k_id: u32::from_le_bytes([10, 1, 2, 3]),
+            ed2k_since: Some(400),
+            ..Default::default()
+        };
+        let rows = ed2k_info_rows(&conn, 1000);
+        let get = |k: &str| rows.iter().find(|r| r.0 == k).map(|r| r.1.clone());
+        assert_eq!(get("IP").unwrap(), "10.1.2.3");
+        assert_eq!(get("Connection type").unwrap(), "HighID");
+        assert!(get("Connected since").unwrap().ends_with("(10m 0s ago)"));
+    }
+
+    /// The Kad info panel: not running; connected and firewalled on TCP
+    /// only, with the index's counts told and not.
+    #[test]
+    fn kad_info_as_amule_lists_it() {
+        let rows = kad_info_rows(&model::ConnState::default(), None, 0);
+        assert_eq!(rows, [("Kademlia status", "Not running".to_owned())]);
+        let conn = model::ConnState {
+            bits: 0x04 | 0x08 | 0x10,
+            kad_since: Some(940),
+            ..Default::default()
+        };
+        let mut stats = model::Stats {
+            kad: Some(model::KadInfo {
+                ip: [1, 2, 3, 4],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let get =
+            |rows: &[(&str, String)], k: &str| rows.iter().find(|r| r.0 == k).map(|r| r.1.clone());
+        let rows = kad_info_rows(&conn, Some(&stats), 1000);
+        assert_eq!(get(&rows, "Kademlia status").unwrap(), "Running");
+        assert!(get(&rows, "Connected since")
+            .unwrap()
+            .ends_with("(1m 0s ago)"));
+        assert!(get(&rows, "Connection state")
+            .unwrap()
+            .starts_with("Firewalled"));
+        assert_eq!(get(&rows, "UDP connection state").unwrap(), "OK");
+        assert_eq!(
+            get(&rows, "Firewalled state").unwrap(),
+            "No buddy required - UDP port open"
+        );
+        assert_eq!(get(&rows, "IP address").unwrap(), "1.2.3.4");
+        assert_eq!(get(&rows, "Indexed sources").unwrap(), "-");
+        stats.kad_indexed = Some(model::KadIndexed {
+            sources: 12,
+            ..Default::default()
+        });
+        let rows = kad_info_rows(&conn, Some(&stats), 1000);
+        assert_eq!(get(&rows, "Indexed sources").unwrap(), "12");
     }
 }

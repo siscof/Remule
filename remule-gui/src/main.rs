@@ -18,6 +18,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod bars;
 mod bmp;
 mod chat;
 mod details;
@@ -25,6 +26,7 @@ mod fmt;
 mod pages;
 mod prefs;
 mod table;
+mod tray;
 mod worker;
 
 /// Command-line overrides for the saved connection settings.

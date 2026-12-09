@@ -5,7 +5,7 @@
 
 use eframe::egui::{self, RichText};
 use remule_ec::model::{self, PartFile, Server, SharedFile};
-use remule_ec::updates::Peer;
+use remule_ec::updates::{self, Peer};
 
 use crate::app::App;
 use crate::fmt;
@@ -53,10 +53,20 @@ pub fn download(f: &PartFile, now: u64) -> Details {
         ("Parts available", f.available_parts.to_string()),
         ("Last seen complete", ago(f.last_seen_complete, now)),
         ("Last received", ago(f.last_received, now)),
+        // FileDetailDialog's statistics.
+        ("Download active time", fmt::duration(f.download_active)),
+        ("Lost to corruption", fmt::bytes(f.lost_to_corruption)),
+        ("Gained by compression", fmt::bytes(f.gained_by_compression)),
+        ("Packets saved by ICH", f.saved_by_ich.to_string()),
         ("Hash", model::hash_hex(&f.hash)),
         ("Folder", f.path.clone()),
-        ("ed2k link", f.ed2k_link.clone()),
     ];
+    let mut rows = rows;
+    // Its .part.met, once the daemon told it (not in updates).
+    if f.part_met_id > 0 {
+        rows.push(("Part file", format!("{:03}.part.met", f.part_met_id)));
+    }
+    rows.push(("ed2k link", f.ed2k_link.clone()));
     (format!("Download: {}", f.name), rows)
 }
 
@@ -66,6 +76,54 @@ pub fn share_ratio(f: &SharedFile) -> f64 {
         0.0
     } else {
         f.transferred_all as f64 / f.size as f64
+    }
+}
+
+fn or_untold(n: u64) -> String {
+    if n == 0 {
+        "untold".into()
+    } else {
+        n.to_string()
+    }
+}
+
+fn or_unknown(s: &str) -> String {
+    if s.is_empty() {
+        "not known".into()
+    } else {
+        s.to_owned()
+    }
+}
+
+/// The Verify Local Data column (`COLUMN_SHARED_VERIFY`): "OK (date)" or
+/// "Failed (date)", empty when never verified.
+pub fn verify_cell(f: &SharedFile) -> String {
+    if f.verify_date == 0 {
+        String::new()
+    } else {
+        let what = if f.verify_corrupt() { "Failed" } else { "OK" };
+        format!("{what} ({})", fmt::date(f.verify_date))
+    }
+}
+
+/// The last verification, with what it found corrupt.
+fn verify_text(f: &SharedFile) -> String {
+    if f.verify_date == 0 {
+        return "never".into();
+    }
+    let mut t = format!("{} UTC", verify_cell(f));
+    if f.verify_corrupt() {
+        t += &format!(": {}", f.verify_corrupt_text());
+    }
+    t
+}
+
+/// A date, or "never" for none.
+fn or_never(d: String) -> String {
+    if d.is_empty() {
+        "never".into()
+    } else {
+        format!("{d} UTC")
     }
 }
 
@@ -93,12 +151,45 @@ pub fn shared(f: &SharedFile) -> Details {
                 fmt::bytes(f.transferred_all)
             ),
         ),
-        ("Complete sources", f.complete_sources.to_string()),
+        ("Complete sources", f.complete_sources_text()),
+        (
+            "Uploading",
+            format!(
+                "to {} at {}, {} on the queue",
+                f.uploading,
+                fmt::speed(f.upload_speed),
+                f.on_queue
+            ),
+        ),
+        ("Shared since", or_never(fmt::date(f.shared_since))),
+        ("Last upload", or_never(fmt::date(f.last_upload))),
         ("Comment", f.comment.clone()),
         ("Rating", "★".repeat(usize::from(f.rating))),
         ("Hash", model::hash_hex(&f.hash)),
-        ("ed2k link", f.ed2k_link.clone()),
+        ("AICH hash", or_unknown(&f.aich)),
+        ("Verified", verify_text(f)),
     ];
+    let mut rows = rows;
+    // Its media metadata, once probed.
+    let media: Vec<String> = [
+        fmt::media_length(f.media_length),
+        if f.media_bitrate > 0 {
+            format!("{} kbps", f.media_bitrate)
+        } else {
+            String::new()
+        },
+        model::media_codec_label(&f.media_codec),
+        f.media_artist.clone(),
+        f.media_album.clone(),
+        f.media_title.clone(),
+    ]
+    .into_iter()
+    .filter(|m| !m.is_empty())
+    .collect();
+    if !media.is_empty() {
+        rows.push(("Media", media.join(" · ")));
+    }
+    rows.push(("ed2k link", f.ed2k_link.clone()));
     (format!("Shared file: {}", f.name), rows)
 }
 
@@ -107,7 +198,7 @@ pub fn client(c: &Peer) -> Details {
     let rows = vec![
         ("User name", c.name.clone()),
         ("User hash", model::hash_hex(&c.hash)),
-        ("Software", c.software_text()),
+        ("Software", client_software(c)),
         ("Address", c.address()),
         ("Country", c.country.clone()),
         ("Upload", c.upload_state_text().to_owned()),
@@ -126,10 +217,77 @@ pub fn client(c: &Peer) -> Details {
             ),
         ),
         ("Received from them", fmt::bytes(c.downloaded_total)),
+        ("Received this session", fmt::bytes(c.transferred_down)),
         ("Friend", if c.is_friend { "yes" } else { "no" }.into()),
         ("Connected", if c.connected { "yes" } else { "no" }.into()),
+        // ClientDetailDialog's.
+        ("ID", id_text(c.user_id)),
+        ("Server", client_server(c)),
+        (
+            "Secure ident",
+            updates::ident_text(c.ident_state).to_owned(),
+        ),
+        (
+            "Obfuscation",
+            updates::obfuscation_text(c.obfuscation).to_owned(),
+        ),
+        (
+            "Kad",
+            if c.kad_port > 0 {
+                format!("Connected (port {})", c.kad_port)
+            } else {
+                "Disconnected".into()
+            },
+        ),
+        (
+            "Extended protocol",
+            if c.ext_protocol { "yes" } else { "no" }.into(),
+        ),
+        (
+            "Found by",
+            updates::source_from_text(c.source_from).to_owned(),
+        ),
     ];
     (format!("Client: {}", c.name), rows)
+}
+
+/// `CClientDetailDialog`'s ID: the number, and whether it is a LowID
+/// (below 2^24).
+fn id_text(id: u32) -> String {
+    if id == 0 {
+        "-".into()
+    } else {
+        let low = if id < 0x0100_0000 { "LowID" } else { "HighID" };
+        format!("{id} ({low})")
+    }
+}
+
+/// Its software, its mod, and its operating system when told
+/// (`FormatClientSoftware`, then " (os)").
+fn client_software(c: &Peer) -> String {
+    let mut t = c.software_text();
+    if !c.mod_version.is_empty() {
+        t += &format!(" [{}]", c.mod_version);
+    }
+    if !c.os_info.is_empty() {
+        t += &format!(" ({})", c.os_info);
+    }
+    t
+}
+
+/// The server a client is on, "Unknown" when not told.
+fn client_server(c: &Peer) -> String {
+    if c.server_ip == [0; 4] {
+        "Unknown".into()
+    } else {
+        let [a, b, x, d] = c.server_ip;
+        let addr = format!("{a}.{b}.{x}.{d}:{}", c.server_port);
+        if c.server_name.is_empty() {
+            addr
+        } else {
+            format!("{} ({addr})", c.server_name)
+        }
+    }
 }
 
 /// A server's details.
@@ -146,6 +304,16 @@ pub fn server(s: &Server) -> Details {
         ("Priority", s.priority_text().to_owned()),
         ("Failed tries", s.failed.to_string()),
         ("Static", if s.is_static { "yes" } else { "no" }.into()),
+        (
+            "Files per user",
+            format!(
+                "{} soft, {} hard",
+                or_untold(s.soft_files),
+                or_untold(s.hard_files)
+            ),
+        ),
+        ("TCP flags", s.tcp_flags_text()),
+        ("UDP flags", s.udp_flags_text()),
     ];
     (format!("Server: {}", s.name), rows)
 }
@@ -208,6 +376,9 @@ mod tests {
             sources: 5,
             sources_xfer: 2,
             last_seen_complete: 940,
+            lost_to_corruption: 9_728_000,
+            saved_by_ich: 3,
+            part_met_id: 7,
             ..Default::default()
         };
         let (title, rows) = download(&f, 1000);
@@ -217,6 +388,39 @@ mod tests {
         assert!(get("Sources").starts_with("5 (2 transferring"));
         assert_eq!(get("Last seen complete"), "1m 0s ago");
         assert_eq!(get("Last received"), "never");
+        assert_eq!(get("Lost to corruption"), fmt::bytes(9_728_000));
+        assert_eq!(get("Packets saved by ICH"), "3");
+        assert_eq!(get("Part file"), "007.part.met");
+    }
+
+    /// A client's identification, server, Kad and where it was found.
+    #[test]
+    fn a_client_is_detailed() {
+        let c = Peer {
+            name: "bob".into(),
+            user_id: 1234,
+            server_ip: [10, 0, 0, 1],
+            server_port: 4242,
+            server_name: "srv".into(),
+            ident_state: 2,
+            obfuscation: 1,
+            kad_port: 4672,
+            source_from: 4,
+            os_info: "Linux".into(),
+            ..Default::default()
+        };
+        let (_, rows) = client(&c);
+        let get = |k: &str| rows.iter().find(|r| r.0 == k).unwrap().1.clone();
+        assert_eq!(get("ID"), "1234 (LowID)");
+        assert_eq!(get("Server"), "srv (10.0.0.1:4242)");
+        assert_eq!(get("Secure ident"), "Verified - OK");
+        assert_eq!(get("Obfuscation"), "Enabled");
+        assert_eq!(get("Kad"), "Connected (port 4672)");
+        assert_eq!(get("Found by"), "Source exchange");
+        assert!(get("Software").ends_with("(Linux)"));
+        let (_, rows) = client(&Peer::default());
+        let get = |k: &str| rows.iter().find(|r| r.0 == k).unwrap().1.clone();
+        assert_eq!((get("ID"), get("Server")), ("-".into(), "Unknown".into()));
     }
 
     /// A shared file's ratio: all it sent over its size.
@@ -225,10 +429,36 @@ mod tests {
         let f = SharedFile {
             size: 1000,
             transferred_all: 2500,
+            complete_sources_low: 2,
+            complete_sources_high: 5,
+            shared_since: 1_796_601_600,
             ..Default::default()
         };
         let (_, rows) = shared(&f);
-        let t = &rows.iter().find(|r| r.0 == "Transferred").unwrap().1;
+        let get = |k: &str| rows.iter().find(|r| r.0 == k).unwrap().1.clone();
+        let t = get("Transferred");
         assert!(t.ends_with("ratio 2.50)"), "{t}");
+        assert_eq!(get("Complete sources"), "2 - 5");
+        assert_eq!(get("Shared since"), "2026-12-07 00:00 UTC");
+        assert_eq!(get("Last upload"), "never");
+        assert_eq!(get("Verified"), "never");
+        assert!(!rows.iter().any(|r| r.0 == "Media"));
+        let m = SharedFile {
+            media_length: 245,
+            media_codec: "h264".into(),
+            ..Default::default()
+        };
+        let (_, rows) = shared(&m);
+        let media = &rows.iter().find(|r| r.0 == "Media").unwrap().1;
+        assert_eq!(media, "4:05 mins · H.264");
+        let f = SharedFile {
+            verify_date: 1_796_601_600,
+            verify_corrupt_md4: "2".into(),
+            ..f
+        };
+        assert_eq!(verify_cell(&f), "Failed (2026-12-07 00:00)");
+        let (_, rows) = shared(&f);
+        let v = &rows.iter().find(|r| r.0 == "Verified").unwrap().1;
+        assert_eq!(v, "Failed (2026-12-07 00:00) UTC: parts 2");
     }
 }

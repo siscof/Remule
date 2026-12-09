@@ -36,7 +36,7 @@ pub fn magnet_link(name: &str, hash: &Hash, size: u64) -> String {
     format!("magnet:?dn={dn}&xt=urn:ed2k:{h}&xt=urn:ed2khash:{h}&xl={size}")
 }
 
-fn ip_string(ip: [u8; 4]) -> String {
+pub fn ip_string(ip: [u8; 4]) -> String {
     format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
 }
 
@@ -50,6 +50,10 @@ pub struct ConnState {
     pub ed2k_id: u32,
     pub client_id: u32,
     pub kad_id: Option<String>,
+    /// When the server and Kad connections came up (Unix seconds), when
+    /// told (`EC_TAG_ED2K_CONNECTED_SINCE`, `EC_TAG_KAD_CONNECTED_SINCE`).
+    pub ed2k_since: Option<u64>,
+    pub kad_since: Option<u64>,
 }
 
 impl ConnState {
@@ -86,6 +90,390 @@ impl ConnState {
             kad_id: t
                 .child(EC_TAG_KAD_ID)
                 .map(|k| k.data.iter().map(|b| format!("{b:02X}")).collect()),
+            ed2k_since: t.child(EC_TAG_ED2K_CONNECTED_SINCE).map(Tag::as_int),
+            kad_since: t.child(EC_TAG_KAD_CONNECTED_SINCE).map(Tag::as_int),
+        }
+    }
+}
+
+/// What the Kad info panel shows (`CServerWnd::UpdateKadInfo`), from the
+/// statistics: told only while Kad is connected, but for the index's
+/// totals, told once it is loaded.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KadInfo {
+    pub udp_firewalled: bool,
+    pub ip: [u8; 4],
+    pub lan_mode: bool,
+    /// `EBuddyState`: 0 none, 1 connecting, 2 connected.
+    pub buddy_status: u8,
+    pub buddy_ip: [u8; 4],
+    pub buddy_port: u16,
+    /// The firewalled peers we serve as their buddy, and how many at most.
+    pub served: u64,
+    pub served_limit: u64,
+}
+
+/// The routing table's contacts over the ID space, as
+/// `ContactDistribution::Decode` reads `EC_TAG_STATS_KAD_DISTRIBUTION`:
+/// per bin of the twelve most significant ID bits, the contacts and those
+/// verified; the subnets; our own ID's most significant word.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KadDistribution {
+    /// The bins used: (bin, contacts, verified), in order.
+    pub bins: Vec<(u16, u32, u32)>,
+    pub subnets: u32,
+    pub local_id: Option<u32>,
+}
+
+impl KadDistribution {
+    pub const BIN_COUNT: usize = 4096;
+
+    /// `Decode`, refusing what it refuses.
+    pub fn decode(w: &[u8]) -> Option<KadDistribution> {
+        if w.len() < 12 || w[0] != 2 || w[1] > 1 {
+            return None;
+        }
+        let be32 = |o: usize| u32::from_be_bytes([w[o], w[o + 1], w[o + 2], w[o + 3]]);
+        let entries = usize::from(u16::from_be_bytes([w[10], w[11]]));
+        if entries > Self::BIN_COUNT || w.len() != 12 + entries * 10 {
+            return None;
+        }
+        let mut d = KadDistribution {
+            bins: Vec::with_capacity(entries),
+            subnets: be32(6),
+            local_id: (w[1] != 0).then(|| be32(2)),
+        };
+        let mut total = 0u64;
+        for e in 0..entries {
+            let o = 12 + e * 10;
+            let bin = u16::from_be_bytes([w[o], w[o + 1]]);
+            let (contacts, verified) = (be32(o + 2), be32(o + 6));
+            if usize::from(bin) >= Self::BIN_COUNT
+                || d.bins.last().is_some_and(|l| bin <= l.0)
+                || contacts == 0
+                || verified > contacts
+            {
+                return None;
+            }
+            d.bins.push((bin, contacts, verified));
+            total += u64::from(contacts);
+        }
+        (total <= u64::from(u32::MAX) && u64::from(d.subnets) <= total).then_some(d)
+    }
+
+    pub fn total(&self) -> u64 {
+        self.bins.iter().map(|b| u64::from(b.1)).sum()
+    }
+
+    pub fn verified(&self) -> u64 {
+        self.bins.iter().map(|b| u64::from(b.2)).sum()
+    }
+
+    /// The contacts and verified ones in `groups` equal spans of the ID
+    /// space, for a histogram narrower than 4096 bars.
+    pub fn grouped(&self, groups: usize) -> Vec<(u64, u64)> {
+        let groups = groups.clamp(1, Self::BIN_COUNT);
+        let mut out = vec![(0, 0); groups];
+        for &(bin, c, v) in &self.bins {
+            let g = usize::from(bin) * groups / Self::BIN_COUNT;
+            out[g].0 += u64::from(c);
+            out[g].1 += u64::from(v);
+        }
+        out
+    }
+}
+
+/// How a buddy counter reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuddyUnit {
+    Count,
+    Seconds,
+    Bytes,
+}
+
+/// `MakeKadBuddyTag`'s counters, grouped as amuleapi groups them
+/// (`KadBuddyServingSnapshot`, `KadBuddyOwnSnapshot`): the section, the
+/// label, the tag, and how it reads.
+pub const BUDDY_COUNTERS: &[(&str, &str, u16, BuddyUnit)] = {
+    use BuddyUnit::*;
+    &[
+        (
+            "Serving",
+            "Pending requests",
+            EC_TAG_KAD_BUDDY_PENDING,
+            Count,
+        ),
+        (
+            "Serving",
+            "Time served",
+            EC_TAG_KAD_BUDDY_SERVING_SECONDS,
+            Seconds,
+        ),
+        (
+            "Serving requests",
+            "Received",
+            EC_TAG_KAD_BUDDY_SERVING_REQUESTS,
+            Count,
+        ),
+        (
+            "Serving requests",
+            "Offered",
+            EC_TAG_KAD_BUDDY_SERVING_OFFERED,
+            Count,
+        ),
+        (
+            "Serving requests",
+            "Refused, firewalled",
+            EC_TAG_KAD_BUDDY_SERVING_REFUSED_FIREWALLED,
+            Count,
+        ),
+        (
+            "Serving requests",
+            "Refused, full",
+            EC_TAG_KAD_BUDDY_SERVING_REFUSED_FULL,
+            Count,
+        ),
+        (
+            "Serving requests",
+            "Refused, conflict",
+            EC_TAG_KAD_BUDDY_SERVING_REFUSED_CONFLICT,
+            Count,
+        ),
+        (
+            "Serving requests",
+            "Rate limited",
+            EC_TAG_KAD_BUDDY_SERVING_RATE_LIMITED,
+            Count,
+        ),
+        (
+            "Serving requests",
+            "Offers expired",
+            EC_TAG_KAD_BUDDY_SERVING_OFFERS_EXPIRED,
+            Count,
+        ),
+        (
+            "Serving requests",
+            "Offers superseded",
+            EC_TAG_KAD_BUDDY_SERVING_OFFERS_SUPERSEDED,
+            Count,
+        ),
+        (
+            "Serving requests",
+            "Offers duplicate",
+            EC_TAG_KAD_BUDDY_SERVING_OFFERS_DUPLICATE,
+            Count,
+        ),
+        (
+            "Serving buddies",
+            "Started",
+            EC_TAG_KAD_BUDDY_SERVING_STARTED,
+            Count,
+        ),
+        (
+            "Serving buddies",
+            "Released as extra",
+            EC_TAG_KAD_BUDDY_SERVING_RELEASED_EXTRA,
+            Count,
+        ),
+        (
+            "Serving buddies",
+            "Ended",
+            EC_TAG_KAD_BUDDY_SERVING_ENDED,
+            Count,
+        ),
+        (
+            "Serving buddies",
+            "Timed out",
+            EC_TAG_KAD_BUDDY_SERVING_TIMED_OUT,
+            Count,
+        ),
+        (
+            "Serving callbacks",
+            "Relayed",
+            EC_TAG_KAD_BUDDY_SERVING_CALLBACKS,
+            Count,
+        ),
+        (
+            "Serving callbacks",
+            "Relayed bytes",
+            EC_TAG_KAD_BUDDY_SERVING_CALLBACK_BYTES,
+            Bytes,
+        ),
+        (
+            "Serving callbacks",
+            "No buddy",
+            EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_NO_BUDDY,
+            Count,
+        ),
+        (
+            "Serving callbacks",
+            "Mismatched",
+            EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_MISMATCHED,
+            Count,
+        ),
+        (
+            "Serving callbacks",
+            "Rate limited",
+            EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_RATE_LIMITED,
+            Count,
+        ),
+        (
+            "Serving callbacks",
+            "Peak requests a minute",
+            EC_TAG_KAD_BUDDY_SERVING_CALLBACK_REQUESTS_PEAK,
+            Count,
+        ),
+        (
+            "Serving reasks",
+            "Relayed",
+            EC_TAG_KAD_BUDDY_SERVING_REASKS,
+            Count,
+        ),
+        (
+            "Serving reasks",
+            "Relayed bytes",
+            EC_TAG_KAD_BUDDY_SERVING_REASK_BYTES,
+            Bytes,
+        ),
+        (
+            "Serving reasks",
+            "No buddy",
+            EC_TAG_KAD_BUDDY_SERVING_REASKS_NO_BUDDY,
+            Count,
+        ),
+        (
+            "Serving reasks",
+            "Mismatched",
+            EC_TAG_KAD_BUDDY_SERVING_REASKS_MISMATCHED,
+            Count,
+        ),
+        (
+            "Serving reasks",
+            "Malformed",
+            EC_TAG_KAD_BUDDY_SERVING_REASKS_MALFORMED,
+            Count,
+        ),
+        (
+            "Serving",
+            "Peak relayed bytes a minute",
+            EC_TAG_KAD_BUDDY_SERVING_RELAY_BYTES_PEAK,
+            Bytes,
+        ),
+        (
+            "Own buddy",
+            "Searches",
+            EC_TAG_KAD_BUDDY_OWN_SEARCHES,
+            Count,
+        ),
+        (
+            "Own buddy",
+            "Time needed",
+            EC_TAG_KAD_BUDDY_OWN_NEEDED_SECONDS,
+            Seconds,
+        ),
+        (
+            "Own buddy",
+            "Time without one",
+            EC_TAG_KAD_BUDDY_OWN_MISSING_SECONDS,
+            Seconds,
+        ),
+        (
+            "Own buddy",
+            "Time connected",
+            EC_TAG_KAD_BUDDY_OWN_SECONDS,
+            Seconds,
+        ),
+        ("Own requests", "Sent", EC_TAG_KAD_BUDDY_OWN_REQUESTS, Count),
+        (
+            "Own requests",
+            "Skipped",
+            EC_TAG_KAD_BUDDY_OWN_REQUESTS_SKIPPED,
+            Count,
+        ),
+        (
+            "Own requests",
+            "Offers received",
+            EC_TAG_KAD_BUDDY_OWN_OFFERS,
+            Count,
+        ),
+        (
+            "Own connections",
+            "Attempted",
+            EC_TAG_KAD_BUDDY_OWN_CONNECT_ATTEMPTS,
+            Count,
+        ),
+        (
+            "Own connections",
+            "Failed",
+            EC_TAG_KAD_BUDDY_OWN_CONNECT_FAILURES,
+            Count,
+        ),
+        (
+            "Own buddies",
+            "Started",
+            EC_TAG_KAD_BUDDY_OWN_CONNECTED,
+            Count,
+        ),
+        ("Own buddies", "Ended", EC_TAG_KAD_BUDDY_OWN_ENDED, Count),
+        (
+            "Own buddies",
+            "Timed out",
+            EC_TAG_KAD_BUDDY_OWN_TIMED_OUT,
+            Count,
+        ),
+        (
+            "Own buddy",
+            "Callbacks received",
+            EC_TAG_KAD_BUDDY_OWN_CALLBACKS,
+            Count,
+        ),
+        (
+            "Own buddy",
+            "Reasks received",
+            EC_TAG_KAD_BUDDY_OWN_REASKS,
+            Count,
+        ),
+    ]
+};
+
+/// One buddy counter: its section, label, unit and value.
+pub type BuddyCounter = (&'static str, &'static str, BuddyUnit, u64);
+
+/// The buddy counters a daemon told, in [`BUDDY_COUNTERS`]' order, each
+/// with its value (those it did not send left out).
+pub fn buddy_counters(t: &Tag) -> Vec<BuddyCounter> {
+    BUDDY_COUNTERS
+        .iter()
+        .filter_map(|&(section, label, name, unit)| {
+            t.child(name).map(|c| (section, label, unit, c.as_int()))
+        })
+        .collect()
+}
+
+/// The index's totals: sources, keywords, notes and load
+/// (`EC_TAG_STATS_KAD_INDEXED_*`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KadIndexed {
+    pub sources: u64,
+    pub keywords: u64,
+    pub notes: u64,
+    pub load: u64,
+}
+
+impl KadInfo {
+    /// The firewalled state's line (`UpdateKadInfo`'s buddy state), for a
+    /// Kad firewalled on TCP or UDP.
+    pub fn buddy_text(&self, tcp_firewalled: bool) -> String {
+        match self.buddy_status {
+            1 => "Connecting to buddy".into(),
+            2 => format!(
+                "Connected to buddy at {}:{}",
+                ip_string(self.buddy_ip),
+                self.buddy_port
+            ),
+            _ if !tcp_firewalled => "No buddy required - TCP port open".into(),
+            _ if !self.udp_firewalled => "No buddy required - UDP port open".into(),
+            _ => "No buddy".into(),
         }
     }
 }
@@ -247,11 +635,19 @@ pub struct Stats {
     pub shared_files: u64,
     pub uptime_secs: u64,
     pub active_connections: u64,
+    /// The daemon's own CPU time and resident memory, where it can tell
+    /// them (`EC_TAG_STATS_CPU_MILLISECONDS`,
+    /// `EC_TAG_STATS_RESIDENT_MEMORY_BYTES`).
+    pub cpu_ms: Option<u64>,
+    pub resident_bytes: Option<u64>,
     pub temp_free: Option<u64>,
     pub incoming_free: Option<u64>,
     /// The daemon's last version check, once one has finished.
     pub version_check: Option<VersionCheck>,
     pub conn: ConnState,
+    /// Kad's state, while it is connected.
+    pub kad: Option<KadInfo>,
+    pub kad_indexed: Option<KadIndexed>,
     /// New log lines since the previous FULL stats request on this
     /// connection. The daemon keeps the cursor per connection.
     pub new_log_lines: Vec<String>,
@@ -269,6 +665,26 @@ pub struct VersionCheck {
 }
 
 impl Stats {
+    /// The daemon's CPU time and its average share of one core since it
+    /// started: "1m 2s (3.4%)"; None when it does not tell it.
+    pub fn cpu_text(&self) -> Option<String> {
+        let ms = self.cpu_ms?;
+        let mut t = if ms < 60_000 {
+            format!("{:.1} s", ms as f64 / 1000.0)
+        } else {
+            let s = ms / 1000;
+            if s < 3600 {
+                format!("{}m {}s", s / 60, s % 60)
+            } else {
+                format!("{}h {}m", s / 3600, s % 3600 / 60)
+            }
+        };
+        if self.uptime_secs > 0 {
+            t += &format!(" ({:.1}%)", ms as f64 / 10.0 / self.uptime_secs as f64);
+        }
+        Some(t)
+    }
+
     fn from_packet(p: &Packet) -> Self {
         let g = |n| p.tag(n).map_or(0, Tag::as_int);
         Stats {
@@ -293,6 +709,8 @@ impl Stats {
             shared_files: g(EC_TAG_STATS_SHARED_FILE_COUNT),
             uptime_secs: g(EC_TAG_STATS_UPTIME_SECONDS),
             active_connections: g(EC_TAG_STATS_ACTIVE_CONNECTIONS),
+            cpu_ms: p.tag(EC_TAG_STATS_CPU_MILLISECONDS).map(Tag::as_int),
+            resident_bytes: p.tag(EC_TAG_STATS_RESIDENT_MEMORY_BYTES).map(Tag::as_int),
             temp_free: p.tag(EC_TAG_STATS_TEMP_FREE_SPACE).map(Tag::as_int),
             incoming_free: p.tag(EC_TAG_STATS_INCOMING_FREE_SPACE).map(Tag::as_int),
             version_check: p
@@ -306,6 +724,23 @@ impl Stats {
                 .tag(EC_TAG_CONNSTATE)
                 .map(ConnState::from_tag)
                 .unwrap_or_default(),
+            kad: p.tag(EC_TAG_STATS_KAD_IP_ADDRESS).map(|ip| KadInfo {
+                udp_firewalled: g(EC_TAG_STATS_KAD_FIREWALLED_UDP) != 0,
+                // Low byte first, as EC carries addresses.
+                ip: (ip.as_int() as u32).to_le_bytes(),
+                lan_mode: g(EC_TAG_STATS_KAD_IN_LAN_MODE) != 0,
+                buddy_status: g(EC_TAG_STATS_BUDDY_STATUS) as u8,
+                buddy_ip: (g(EC_TAG_STATS_BUDDY_IP) as u32).to_le_bytes(),
+                buddy_port: g(EC_TAG_STATS_BUDDY_PORT) as u16,
+                served: g(EC_TAG_STATS_BUDDY_SERVED),
+                served_limit: g(EC_TAG_STATS_BUDDY_SERVED_LIMIT),
+            }),
+            kad_indexed: p.tag(EC_TAG_STATS_KAD_INDEXED_SOURCES).map(|_| KadIndexed {
+                sources: g(EC_TAG_STATS_KAD_INDEXED_SOURCES),
+                keywords: g(EC_TAG_STATS_KAD_INDEXED_KEYWORDS),
+                notes: g(EC_TAG_STATS_KAD_INDEXED_NOTES),
+                load: g(EC_TAG_STATS_KAD_INDEXED_LOAD),
+            }),
             new_log_lines: p
                 .tag(EC_TAG_STATS_LOGGER_MESSAGE)
                 .map(|t| {
@@ -341,7 +776,9 @@ pub fn part_status_text(status: u64, stopped: bool, sources_xfer: u64) -> &'stat
     }
 }
 
+pub const PS_READY: u64 = 0;
 pub const PS_PAUSED: u64 = 7;
+pub const PS_COMPLETING: u64 = 8;
 pub const PS_COMPLETE: u64 = 9;
 
 /// Download priority (`PR_*`); the daemon adds 10 when it is automatic.
@@ -401,6 +838,36 @@ pub struct PartFile {
     pub comments: Vec<FileComment>,
     /// A Kad notes search for it is running.
     pub kad_comment_searching: bool,
+    /// Its parts bar, from the incremental update (`m_PartFileEncoderData`);
+    /// None until the daemon sent one.
+    pub bars: Option<PartBars>,
+    /// Bytes lost to corruption, gained by compression, and the parts
+    /// saved by intelligent corruption handling (`GetLostDueToCorruption`,
+    /// `GetGainDueToCompression`, `TotalPacketsSavedDueToICH`).
+    pub lost_to_corruption: u64,
+    pub gained_by_compression: u64,
+    pub saved_by_ich: u64,
+    /// Seconds spent downloading it (`GetDlActiveTime`).
+    pub download_active: u64,
+    /// Its `NNN.part.met` number (`GetPartMetNumber`).
+    pub part_met_id: u64,
+    /// What its sources call it, with how many do, most first
+    /// (`GetSourcenameItemMap`, from the incremental update).
+    pub source_names: Vec<(String, u32)>,
+    /// The parts hashed so far while it is being checked
+    /// (`EC_TAG_PARTFILE_HASHED_PART_COUNT`, `GetHashingProgress`).
+    pub hashed_parts: u64,
+}
+
+/// What a download's bar is drawn from, as amulegui keeps it in its
+/// `CPartFile`: how many sources have each part (`m_SrcpartFrequency`), the
+/// ranges still missing (`m_gaplist`) and the blocks being asked for
+/// (`m_requestedblocks_list`), each range's ends inclusive.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PartBars {
+    pub part_frequency: Vec<u8>,
+    pub gaps: Vec<(u64, u64)>,
+    pub requested: Vec<(u64, u64)>,
 }
 
 /// The core settings the preferences dialog edits: the general page's
@@ -427,6 +894,8 @@ pub struct CorePrefs {
     pub download_capacity: u32,
     pub max_connections: u32,
     pub max_sources_per_file: u32,
+    /// The upload slot allocation, KiB/s (`GetSlotAllocation`).
+    pub slot_allocation: u32,
     pub autoconnect: bool,
     pub reconnect: bool,
     pub ed2k: bool,
@@ -465,6 +934,7 @@ impl CorePrefs {
             download_capacity: int(EC_TAG_CONN_DL_CAP) as u32,
             max_connections: int(EC_TAG_CONN_MAX_CONN) as u32,
             max_sources_per_file: int(EC_TAG_CONN_MAX_FILE_SOURCES) as u32,
+            slot_allocation: int(EC_TAG_CONN_SLOT_ALLOCATION) as u32,
             autoconnect: flag(EC_TAG_CONN_AUTOCONNECT),
             reconnect: flag(EC_TAG_CONN_RECONNECT),
             ed2k: flag(EC_TAG_NETWORK_ED2K),
@@ -500,6 +970,10 @@ impl CorePrefs {
                     .with(Tag::int(
                         EC_TAG_CONN_MAX_FILE_SOURCES,
                         self.max_sources_per_file.into(),
+                    ))
+                    .with(Tag::int(
+                        EC_TAG_CONN_SLOT_ALLOCATION,
+                        self.slot_allocation.into(),
                     ))
                     .with(flag(EC_TAG_CONN_AUTOCONNECT, self.autoconnect))
                     .with(flag(EC_TAG_CONN_RECONNECT, self.reconnect))
@@ -543,6 +1017,12 @@ pub struct FilePrefs {
     pub min_free_space: u32,
     /// Verify shared files again every so many days (0: never).
     pub reverify_days: u32,
+    /// Create new downloads as normal files, not sparse ones.
+    pub create_normal: bool,
+    /// Probe shared files' media metadata; whether the daemon can (told:
+    /// None from a daemon that does not say).
+    pub media_metadata: bool,
+    pub media_metadata_available: Option<bool>,
 }
 
 impl FilePrefs {
@@ -566,6 +1046,11 @@ impl FilePrefs {
             check_free_space: flag(EC_TAG_FILES_CHECK_FREE_SPACE),
             min_free_space: int(EC_TAG_FILES_MIN_FREE_SPACE) as u32,
             reverify_days: int(EC_TAG_FILES_SHARED_REVERIFY_DAYS) as u32,
+            create_normal: flag(EC_TAG_FILES_CREATE_NORMAL),
+            media_metadata: flag(EC_TAG_FILES_MEDIA_METADATA_ENABLED),
+            media_metadata_available: page
+                .and_then(|c| c.child(EC_TAG_FILES_MEDIA_METADATA_AVAILABLE))
+                .map(|t| t.as_int() != 0),
         }
     }
 
@@ -599,6 +1084,11 @@ impl FilePrefs {
                 EC_TAG_FILES_SHARED_REVERIFY_DAYS,
                 self.reverify_days.into(),
             ))
+            .with(flag(EC_TAG_FILES_CREATE_NORMAL, self.create_normal))
+            .with(flag(
+                EC_TAG_FILES_MEDIA_METADATA_ENABLED,
+                self.media_metadata,
+            ))
     }
 }
 
@@ -623,6 +1113,9 @@ pub struct ServerPrefs {
     pub manual_high_prio: bool,
     /// Where the list is updated from (`addresses.dat`), in order.
     pub urls: Vec<String>,
+    /// Offer new shared files to the server at once; None from a daemon
+    /// that does not tell it, and then not sent.
+    pub accelerated_publication: Option<bool>,
 }
 
 impl ServerPrefs {
@@ -651,13 +1144,20 @@ impl ServerPrefs {
                         .collect()
                 })
                 .unwrap_or_default(),
+            // By value.
+            accelerated_publication: page
+                .and_then(|c| c.child(EC_TAG_SERVERS_ED2K_ACCELERATED_PUBLICATION))
+                .map(|t| t.as_int() != 0),
         }
     }
 
     fn to_tag(&self) -> Tag {
         let flag = |t: u16, on: bool| Tag::int(t, on.into());
-        Tag::empty(EC_TAG_PREFS_SERVERS)
-            .with(flag(EC_TAG_SERVERS_REMOVE_DEAD, self.remove_dead))
+        let mut t = Tag::empty(EC_TAG_PREFS_SERVERS);
+        if let Some(on) = self.accelerated_publication {
+            t = t.with(flag(EC_TAG_SERVERS_ED2K_ACCELERATED_PUBLICATION, on));
+        }
+        t.with(flag(EC_TAG_SERVERS_REMOVE_DEAD, self.remove_dead))
             .with(Tag::int(
                 EC_TAG_SERVERS_DEAD_SERVER_RETRIES,
                 self.dead_retries.into(),
@@ -855,6 +1355,9 @@ pub struct DirPrefs {
     /// Names left out of sharing, `;`-separated globs (or regexes).
     pub exclude_patterns: String,
     pub exclude_regex: bool,
+    /// The folders below which the daemon takes remote folder settings
+    /// (`allowed_remote_dir_roots`), told only; empty when not limited.
+    pub allowed_roots: Vec<String>,
 }
 
 impl DirPrefs {
@@ -870,6 +1373,16 @@ impl DirPrefs {
             follow_symlinks: flag(EC_TAG_DIRECTORIES_FOLLOW_SYMLINKS),
             exclude_patterns: text(EC_TAG_DIRECTORIES_EXCLUDE_PATTERNS),
             exclude_regex: page.is_some_and(|c| c.child_int(EC_TAG_DIRECTORIES_EXCLUDE_REGEX) != 0),
+            allowed_roots: page
+                .and_then(|c| c.child(EC_TAG_DIRECTORIES_ALLOWED_ROOTS))
+                .map(|l| {
+                    l.children
+                        .iter()
+                        .filter(|t| t.name == EC_TAG_STRING)
+                        .map(Tag::as_str)
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 
@@ -1198,6 +1711,9 @@ pub struct RemotePrefs {
     pub ec_port: u16,
     pub ec_upnp: bool,
     pub ec_password_set: bool,
+    /// Whether this listener requires encryption (told only; amuled always
+    /// does).
+    pub ec_requires_encryption: bool,
     pub osig_enabled: bool,
     /// Where the signature files go: the daemon's own, told only.
     pub osig_dir: String,
@@ -1238,6 +1754,7 @@ impl RemotePrefs {
             ec_port: int(EC_TAG_EXTERNALCONN_PORT) as u16,
             ec_upnp: int(EC_TAG_EXTERNALCONN_UPNP) != 0,
             ec_password_set: int(EC_TAG_EXTERNALCONN_PASSWD_SET) != 0,
+            ec_requires_encryption: int(EC_TAG_EXTERNALCONN_REQUIRE_ENCRYPTION) != 0,
             osig_enabled: os.is_some_and(|c| c.child(EC_TAG_ONLINESIG_ENABLED).is_some()),
             osig_dir: os
                 .map(|c| c.child_str(EC_TAG_ONLINESIG_DIRECTORY))
@@ -1429,6 +1946,14 @@ impl PartFile {
             ed2k_link: t.child_str(EC_TAG_PARTFILE_ED2K_LINK),
             comments: comments_of(t),
             kad_comment_searching: t.child_int(EC_TAG_PARTFILE_KAD_COMMENT_SEARCHING) != 0,
+            bars: None,
+            lost_to_corruption: t.child_int(EC_TAG_PARTFILE_LOST_CORRUPTION),
+            gained_by_compression: t.child_int(EC_TAG_PARTFILE_GAINED_COMPRESSION),
+            saved_by_ich: t.child_int(EC_TAG_PARTFILE_SAVED_ICH),
+            download_active: t.child_int(EC_TAG_PARTFILE_DOWNLOAD_ACTIVE),
+            part_met_id: t.child_int(EC_TAG_PARTFILE_PARTMETID),
+            source_names: Vec::new(),
+            hashed_parts: t.child_int(EC_TAG_PARTFILE_HASHED_PART_COUNT),
         }
     }
 
@@ -1449,6 +1974,155 @@ impl PartFile {
     }
 }
 
+/// `kCodecMap` (`MediaCodecName.cpp`): codec ids (FFmpeg names, eMule
+/// FOURCCs and audio format defines) to the label shown.
+const CODEC_LABELS: &[(&str, &str)] = &[
+    ("H264", "H.264"),
+    ("X264", "H.264"),
+    ("AVC1", "H.264"),
+    ("HEVC", "H.265"),
+    ("HVC1", "H.265"),
+    ("HEV1", "H.265"),
+    ("X265", "H.265"),
+    ("AV1", "AV1"),
+    ("AV01", "AV1"),
+    ("VP8", "VP8"),
+    ("VP80", "VP8"),
+    ("VP9", "VP9"),
+    ("VP90", "VP9"),
+    ("MPEG4", "MPEG-4"),
+    ("XVID", "MPEG-4"),
+    ("DIVX", "MPEG-4"),
+    ("DX50", "MPEG-4"),
+    ("FMP4", "MPEG-4"),
+    ("MP4V", "MPEG-4"),
+    ("DIV3", "MS MPEG-4 v3"),
+    ("DIV4", "MS MPEG-4 v3"),
+    ("MP43", "MS MPEG-4 v3"),
+    ("MSMPEG4V3", "MS MPEG-4 v3"),
+    ("MP42", "MS MPEG-4 v2"),
+    ("MSMPEG4V2", "MS MPEG-4 v2"),
+    ("MPG4", "MS MPEG-4 v1"),
+    ("MSMPEG4V1", "MS MPEG-4 v1"),
+    ("MPEG1VIDEO", "MPEG-1"),
+    ("MPEG2VIDEO", "MPEG-2"),
+    ("H263", "H.263"),
+    ("WMV1", "WMV 7"),
+    ("WMV2", "WMV 8"),
+    ("WMV3", "WMV 9"),
+    ("WMVA", "VC-1"),
+    ("WVC1", "VC-1"),
+    ("VC1", "VC-1"),
+    ("RV10", "RealVideo 1"),
+    ("RV13", "RealVideo 1"),
+    ("RV20", "RealVideo 2"),
+    ("RV30", "RealVideo 3"),
+    ("RV40", "RealVideo 4"),
+    ("THEORA", "Theora"),
+    ("FLV1", "Sorenson Spark"),
+    ("MJPG", "Motion JPEG"),
+    ("MJPEG", "Motion JPEG"),
+    ("IV32", "Indeo 3"),
+    ("INDEO3", "Indeo 3"),
+    ("IV40", "Indeo 4"),
+    ("INDEO4", "Indeo 4"),
+    ("IV50", "Indeo 5"),
+    ("INDEO5", "Indeo 5"),
+    ("CVID", "Cinepak"),
+    ("CINEPAK", "Cinepak"),
+    ("CRAM", "MS Video 1"),
+    ("MSVIDEO1", "MS Video 1"),
+    ("VP6", "VP6"),
+    ("VP6F", "VP6"),
+    ("VP6A", "VP6"),
+    ("SVQ1", "Sorenson Video 1"),
+    ("SVQ3", "Sorenson Video 3"),
+    ("TSCC", "TechSmith Screen Capture"),
+    ("TSCC2", "TechSmith Screen Capture"),
+    ("MP1", "MP1"),
+    ("MP2", "MP2"),
+    ("MP3", "MP3"),
+    ("AAC", "AAC"),
+    ("MPEG_ADTS_AAC", "AAC"),
+    ("MPEG_RAW_AAC", "AAC"),
+    ("RAAC", "AAC"),
+    ("RACP", "AAC"),
+    ("AAC_LATM", "AAC"),
+    ("AC3", "AC-3"),
+    ("DOLBY_AC3_SPDIF", "AC-3"),
+    ("ESST_AC3", "AC-3"),
+    ("DNET", "AC-3"),
+    ("EAC3", "E-AC-3"),
+    ("DTS", "DTS"),
+    ("TRUEHD", "TrueHD"),
+    ("FLAC", "FLAC"),
+    ("ALAC", "ALAC"),
+    ("OPUS", "Opus"),
+    ("VORBIS", "Vorbis"),
+    ("VORB", "Vorbis"),
+    ("SPEEX", "Speex"),
+    ("APE", "Monkey's Audio"),
+    ("WAVPACK", "WavPack"),
+    ("MUSEPACK7", "Musepack"),
+    ("MUSEPACK8", "Musepack"),
+    ("TTA", "TTA"),
+    ("WMAV1", "WMA 1"),
+    ("WMA1", "WMA 1"),
+    ("MSAUDIO1", "WMA 1"),
+    ("WMAV2", "WMA 2"),
+    ("WMA2", "WMA 2"),
+    ("WMAUDIO2", "WMA 2"),
+    ("WMAPRO", "WMA Pro"),
+    ("WMAUDIO3", "WMA Pro"),
+    ("WMALOSSLESS", "WMA Lossless"),
+    ("WMAUDIO_LOSSLESS", "WMA Lossless"),
+    ("WMAVOICE", "WMA Voice"),
+    ("WMAVOICE9", "WMA Voice"),
+    ("WMAVOICE10", "WMA Voice"),
+    ("COOK", "Cook"),
+    ("SIPR", "Sipro"),
+    ("RA14", "RealAudio 14.4"),
+    ("RA_144", "RealAudio 14.4"),
+    ("RA28", "RealAudio 28.8"),
+    ("RA_288", "RealAudio 28.8"),
+    ("AMR_NB", "AMR-NB"),
+    ("AMR_WB", "AMR-WB"),
+    ("GSM610", "GSM 6.10"),
+    ("GSM_MS", "GSM 6.10"),
+    ("GSM", "GSM 6.10"),
+    ("PCM", "PCM"),
+    ("IEEE_FLOAT", "PCM"),
+    ("ALAW", "G.711"),
+    ("MULAW", "G.711"),
+    ("PCM_ALAW", "G.711"),
+    ("PCM_MULAW", "G.711"),
+    ("ADPCM", "ADPCM"),
+    ("DVI_ADPCM", "ADPCM"),
+];
+
+/// `MediaCodecLabel`: the label for a codec id, matched without case; the
+/// PCM and ADPCM variants by prefix; anything else as it came.
+pub fn media_codec_label(raw: &str) -> String {
+    let upper = raw.to_ascii_uppercase();
+    if let Some((_, l)) = CODEC_LABELS.iter().find(|(id, _)| *id == upper) {
+        return (*l).to_owned();
+    }
+    for (prefix, l) in [("PCM_", "PCM"), ("ADPCM_", "ADPCM")] {
+        if upper.starts_with(prefix) {
+            return l.to_owned();
+        }
+    }
+    raw.to_owned()
+}
+
+fn flag_letters(flags: u64, letters: &[(u64, char)]) -> String {
+    letters
+        .iter()
+        .filter(|(bit, _)| flags & bit != 0)
+        .map(|(_, c)| *c)
+        .collect()
+}
+
 /// A shared file (`CEC_SharedFile_Tag`).
 #[derive(Clone, Debug, Default)]
 pub struct SharedFile {
@@ -1465,8 +2139,33 @@ pub struct SharedFile {
     pub accepts_all: u64,
     pub priority: u64,
     pub complete_sources: u64,
+    /// The range the complete sources are guessed to be in
+    /// (`m_nCompleteSourcesCountLo`, `_Hi`).
+    pub complete_sources_low: u64,
+    pub complete_sources_high: u64,
     pub on_queue: u64,
     pub upload_speed: u64,
+    /// The peers it is being sent to now (`GetTransferringClientCount`).
+    pub uploading: u64,
+    /// When it was last sent from and first shared (Unix seconds, 0 never).
+    pub last_upload: u64,
+    pub shared_since: u64,
+    /// Its AICH master hash (base32), empty while not known.
+    pub aich: String,
+    /// The last Verify Local Data: when (0 never), and the parts found
+    /// corrupt, as known.met keeps them (`FT_VERIFY_CORRUPTMD4` "p,p",
+    /// `FT_VERIFY_CORRUPTAICH` "p:b.b;p:b").
+    pub verify_date: u64,
+    pub verify_corrupt_md4: String,
+    pub verify_corrupt_aich: String,
+    /// Its media metadata, once probed (`FT_MEDIA_*`): length in seconds,
+    /// bitrate in kbps, codec id, artist, album, title.
+    pub media_length: u64,
+    pub media_bitrate: u64,
+    pub media_codec: String,
+    pub media_artist: String,
+    pub media_album: String,
+    pub media_title: String,
     pub ed2k_link: String,
     /// Our comment and rating of it (0 to 5), told to its downloaders and
     /// published on Kad.
@@ -1478,6 +2177,58 @@ pub struct SharedFile {
 }
 
 impl SharedFile {
+    /// The Complete Sources column (`CSharedFilesCtrl`): the range the
+    /// count is guessed in, "< hi" when it may be none.
+    pub fn complete_sources_text(&self) -> String {
+        let (lo, hi) = (self.complete_sources_low, self.complete_sources_high);
+        if lo == 0 {
+            if hi > 0 {
+                format!("< {hi}")
+            } else {
+                "0".into()
+            }
+        } else if lo == hi {
+            lo.to_string()
+        } else {
+            format!("{lo} - {hi}")
+        }
+    }
+
+    /// The last verification found a part corrupt
+    /// (`CVerifyLocalDataResult::IsCorrupt`).
+    pub fn verify_corrupt(&self) -> bool {
+        !self.verify_corrupt_md4.is_empty() || !self.verify_corrupt_aich.is_empty()
+    }
+
+    /// What the last verification found corrupt, as aMule's log tells it:
+    /// "parts 3, 7" and "AICH blocks 4: (1,2), 9: (0)"
+    /// (`FormatCorruptedAICH`); empty when nothing was.
+    pub fn verify_corrupt_text(&self) -> String {
+        let mut out = Vec::new();
+        if !self.verify_corrupt_md4.is_empty() {
+            out.push(format!(
+                "parts {}",
+                self.verify_corrupt_md4
+                    .split(',')
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !self.verify_corrupt_aich.is_empty() {
+            let blocks: Vec<String> = self
+                .verify_corrupt_aich
+                .split(';')
+                .filter(|p| !p.is_empty())
+                .map(|p| match p.split_once(':') {
+                    Some((part, b)) => format!("{part}: ({})", b.replace('.', ",")),
+                    None => p.to_owned(),
+                })
+                .collect();
+            out.push(format!("AICH blocks {}", blocks.join(", ")));
+        }
+        out.join("; ")
+    }
+
     pub(crate) fn from_tag(t: &Tag) -> Self {
         SharedFile {
             ecid: t.as_int() as u32,
@@ -1496,8 +2247,23 @@ impl SharedFile {
             accepts_all: t.child_int(EC_TAG_KNOWNFILE_ACCEPT_COUNT_ALL),
             priority: t.child_int(EC_TAG_KNOWNFILE_PRIO),
             complete_sources: t.child_int(EC_TAG_KNOWNFILE_COMPLETE_SOURCES),
+            complete_sources_low: t.child_int(EC_TAG_KNOWNFILE_COMPLETE_SOURCES_LOW),
+            complete_sources_high: t.child_int(EC_TAG_KNOWNFILE_COMPLETE_SOURCES_HIGH),
             on_queue: t.child_int(EC_TAG_KNOWNFILE_ON_QUEUE),
             upload_speed: t.child_int(EC_TAG_KNOWNFILE_UPLOAD_SPEED),
+            uploading: t.child_int(EC_TAG_KNOWNFILE_UPLOADING_COUNT),
+            last_upload: t.child_int(EC_TAG_KNOWNFILE_LAST_UPLOAD),
+            shared_since: t.child_int(EC_TAG_KNOWNFILE_SHARED_SINCE),
+            aich: t.child_str(EC_TAG_KNOWNFILE_AICH_MASTERHASH),
+            verify_date: t.child_int(EC_TAG_KNOWNFILE_VERIFY_DATE),
+            verify_corrupt_md4: t.child_str(EC_TAG_KNOWNFILE_VERIFY_CORRUPT_MD4),
+            verify_corrupt_aich: t.child_str(EC_TAG_KNOWNFILE_VERIFY_CORRUPT_AICH),
+            media_length: t.child_int(EC_TAG_KNOWNFILE_MEDIA_LENGTH),
+            media_bitrate: t.child_int(EC_TAG_KNOWNFILE_MEDIA_BITRATE),
+            media_codec: t.child_str(EC_TAG_KNOWNFILE_MEDIA_CODEC),
+            media_artist: t.child_str(EC_TAG_KNOWNFILE_MEDIA_ARTIST),
+            media_album: t.child_str(EC_TAG_KNOWNFILE_MEDIA_ALBUM),
+            media_title: t.child_str(EC_TAG_KNOWNFILE_MEDIA_TITLE),
             ed2k_link: t.child_str(EC_TAG_PARTFILE_ED2K_LINK),
             comment: t.child_str(EC_TAG_KNOWNFILE_COMMENT),
             rating: t.child_int(EC_TAG_KNOWNFILE_RATING).min(5) as u8,
@@ -1525,6 +2291,13 @@ pub struct Server {
     pub is_static: bool,
     /// Its host's country code (GeoIP on in the daemon), or empty.
     pub country: String,
+    /// How many of a user's files it indexes at most, softly and hardly
+    /// (`GetSoftFiles`, `GetHardFiles`; 0 untold).
+    pub soft_files: u64,
+    pub hard_files: u64,
+    /// What it said it supports (`SRV_TCPFLG_*`, `SRV_UDPFLG_*`).
+    pub tcp_flags: u64,
+    pub udp_flags: u64,
 }
 
 impl Server {
@@ -1544,7 +2317,45 @@ impl Server {
             failed: t.child_int(EC_TAG_SERVER_FAILED),
             is_static: t.child_int(EC_TAG_SERVER_STATIC) != 0,
             country: t.child_str(EC_TAG_SERVER_COUNTRY),
+            soft_files: t.child_int(EC_TAG_SERVER_FILES_SOFT),
+            hard_files: t.child_int(EC_TAG_SERVER_FILES_HARD),
+            tcp_flags: t.child_int(EC_TAG_SERVER_TCP_FLAGS),
+            udp_flags: t.child_int(EC_TAG_SERVER_UDP_FLAGS),
         }
+    }
+
+    /// The TCP Flags column (`CServerListCtrl`): a letter for each
+    /// `SRV_TCPFLG_*` set.
+    pub fn tcp_flags_text(&self) -> String {
+        flag_letters(
+            self.tcp_flags,
+            &[
+                (0x01, 'c'),
+                (0x08, 'n'),
+                (0x10, 'u'),
+                (0x40, 'r'),
+                (0x80, 't'),
+                (0x100, 'l'),
+                (0x400, 'o'),
+            ],
+        )
+    }
+
+    /// The UDP Flags column: a letter for each `SRV_UDPFLG_*` set.
+    pub fn udp_flags_text(&self) -> String {
+        flag_letters(
+            self.udp_flags,
+            &[
+                (0x01, 'g'),
+                (0x02, 'f'),
+                (0x08, 'n'),
+                (0x10, 'u'),
+                (0x20, 'G'),
+                (0x100, 'l'),
+                (0x200, 'o'),
+                (0x400, 'O'),
+            ],
+        )
     }
 
     pub fn address(&self) -> String {
@@ -1574,6 +2385,19 @@ pub struct SearchResult {
     /// `CSearchFile::DownloadStatus`; see [`SearchResult::status_text`].
     pub status: u64,
     pub parent: Option<u32>,
+    /// Its sources by network, when the daemon tells them
+    /// (`EC_TAG_SEARCHFILE_ED2K_SOURCES`, `_KAD_SOURCES`).
+    pub ed2k_sources: Option<u64>,
+    pub kad_sources: Option<u64>,
+    /// The folder a browsed peer keeps it in (`EC_TAG_SEARCHFILE_DIRECTORY`).
+    pub directory: String,
+    /// Its media metadata, as the server or Kad told it (`FT_MEDIA_*`).
+    pub media_length: u64,
+    pub media_bitrate: u64,
+    pub media_codec: String,
+    pub media_artist: String,
+    pub media_album: String,
+    pub media_title: String,
 }
 
 impl SearchResult {
@@ -1590,7 +2414,65 @@ impl SearchResult {
             complete_sources: t.child_int(EC_TAG_PARTFILE_SOURCE_COUNT_XFER),
             status: t.child_int(EC_TAG_PARTFILE_STATUS),
             parent: t.child(EC_TAG_SEARCH_PARENT).map(|p| p.as_int() as u32),
+            ed2k_sources: t.child(EC_TAG_SEARCHFILE_ED2K_SOURCES).map(Tag::as_int),
+            kad_sources: t.child(EC_TAG_SEARCHFILE_KAD_SOURCES).map(Tag::as_int),
+            directory: t.child_str(EC_TAG_SEARCHFILE_DIRECTORY),
+            media_length: t.child_int(EC_TAG_KNOWNFILE_MEDIA_LENGTH),
+            media_bitrate: t.child_int(EC_TAG_KNOWNFILE_MEDIA_BITRATE),
+            media_codec: t.child_str(EC_TAG_KNOWNFILE_MEDIA_CODEC),
+            media_artist: t.child_str(EC_TAG_KNOWNFILE_MEDIA_ARTIST),
+            media_album: t.child_str(EC_TAG_KNOWNFILE_MEDIA_ALBUM),
+            media_title: t.child_str(EC_TAG_KNOWNFILE_MEDIA_TITLE),
         }
+    }
+
+    /// The networks told, as `CSearchSourceCount` keeps them: None when
+    /// the daemon told neither.
+    fn networks(&self) -> Option<(u64, u64)> {
+        (self.ed2k_sources.is_some() || self.kad_sources.is_some()).then(|| {
+            (
+                self.ed2k_sources.unwrap_or(0),
+                self.kad_sources.unwrap_or(0),
+            )
+        })
+    }
+
+    /// `FormatSearchSources`: "E:n K:m" by network, or the total.
+    pub fn sources_text(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some((e, k)) = self.networks() {
+            if e > 0 {
+                parts.push(format!("E:{e}"));
+            }
+            if k > 0 {
+                parts.push(format!("K:{k}"));
+            }
+        }
+        if parts.is_empty() {
+            self.sources.to_string()
+        } else {
+            parts.join(" ")
+        }
+    }
+
+    /// `FormatSearchSourcesTooltip`.
+    pub fn sources_tooltip(&self) -> String {
+        let mut t = format!("Estimated availability: {}", self.sources);
+        match self.networks() {
+            Some((e, k)) => {
+                if e > 0 {
+                    t += &format!("\neD2k sources: {e}");
+                }
+                if k > 0 {
+                    t += &format!("\nKad sources: {k}");
+                }
+                if e > 0 && k > 0 {
+                    t += "\nNetwork counts may overlap; they are not added together.";
+                }
+            }
+            None => t += "\nNetwork breakdown unavailable.",
+        }
+        t + &format!("\nComplete sources: {}", self.complete_sources)
     }
 
     pub fn status_text(&self) -> &'static str {
@@ -1656,6 +2538,32 @@ pub struct SearchParams {
     pub min_size: u64,
     pub max_size: u64,
     pub availability: u32,
+    /// The media filters (`CSearchMetadataPanel`), sent only to a daemon
+    /// that echoed `EC_TAG_CAN_SEARCH_METADATA`: the least length in
+    /// seconds and bitrate in kbps, and words the codec, title, album and
+    /// artist must hold.
+    pub min_length: u64,
+    pub min_bitrate: u64,
+    pub codec: String,
+    pub title: String,
+    pub album: String,
+    pub artist: String,
+}
+
+/// `SEARCH_MAX_MIN_DURATION_SECONDS`, `SEARCH_MAX_MIN_BITRATE_KBPS`: the
+/// most a media filter may ask; the daemon refuses more.
+pub const SEARCH_MAX_MIN_LENGTH: u64 = 86_400;
+pub const SEARCH_MAX_MIN_BITRATE: u64 = 1_000_000;
+
+impl SearchParams {
+    /// Any media filter set (`SearchFormHasMediaFilters`).
+    pub fn has_media_filters(&self) -> bool {
+        self.min_length > 0
+            || self.min_bitrate > 0
+            || [&self.codec, &self.title, &self.album, &self.artist]
+                .iter()
+                .any(|s| !s.trim().is_empty())
+    }
 }
 
 pub const FILE_TYPES: [(&str, &str); 8] = [
@@ -1738,6 +2646,41 @@ impl Client {
     pub fn stats(&mut self) -> Result<Stats, Error> {
         let reply = check(self.request(&Packet::new(EC_OP_STAT_REQ).with_detail(EC_DETAIL_FULL))?)?;
         Ok(Stats::from_packet(&reply))
+    }
+
+    /// `EC_OP_SHUTDOWN`: the daemon exits (amulecmd's `shutdown`); the
+    /// connection goes with it. Refused once it is already shutting down.
+    pub fn shutdown(&mut self) -> Result<(), Error> {
+        check(self.request(&Packet::new(EC_OP_SHUTDOWN))?).map(drop)
+    }
+
+    /// `MakeKadBuddyTag`'s counters (`EC_TAG_KAD_BUDDY` in a statistics
+    /// request, at `EC_DETAIL_CMD`); None when the daemon does not tell
+    /// them.
+    pub fn kad_buddy_counters(&mut self) -> Result<Option<Vec<BuddyCounter>>, Error> {
+        let req = Packet::new(EC_OP_STAT_REQ)
+            .with_detail(EC_DETAIL_CMD)
+            .with(Tag::empty(EC_TAG_KAD_BUDDY));
+        let reply = check(self.request(&req)?)?;
+        Ok(reply.tag(EC_TAG_KAD_BUDDY).map(buddy_counters))
+    }
+
+    /// The routing table's contacts over the ID space, as amulegui asks
+    /// for them (`EC_TAG_STATS_KAD_DISTRIBUTION` in a statistics request,
+    /// here at `EC_DETAIL_CMD` so no log lines are taken). None when the
+    /// daemon does not tell it (`ContactDistributionState::Unsupported`);
+    /// an error when it cannot be read (`Invalid`).
+    pub fn kad_distribution(&mut self) -> Result<Option<KadDistribution>, Error> {
+        let req = Packet::new(EC_OP_STAT_REQ)
+            .with_detail(EC_DETAIL_CMD)
+            .with(Tag::empty(EC_TAG_STATS_KAD_DISTRIBUTION));
+        let reply = check(self.request(&req)?)?;
+        match reply.tag(EC_TAG_STATS_KAD_DISTRIBUTION) {
+            None => Ok(None),
+            Some(t) => KadDistribution::decode(&t.data).map(Some).ok_or_else(|| {
+                Error::Failed("The Kad contact distribution could not be read".into())
+            }),
+        }
     }
 
     /// One source, by ECID, asked for this download from now on
@@ -2047,6 +2990,22 @@ impl Client {
         }
         if params.max_size != 0 {
             t = t.with(Tag::int(EC_TAG_SEARCH_MAX_SIZE, params.max_size));
+        }
+        if params.min_bitrate != 0 {
+            t = t.with(Tag::int(EC_TAG_SEARCH_MIN_BITRATE, params.min_bitrate));
+        }
+        if params.min_length != 0 {
+            t = t.with(Tag::int(EC_TAG_SEARCH_MIN_LENGTH, params.min_length));
+        }
+        for (name, v) in [
+            (EC_TAG_SEARCH_CODEC, &params.codec),
+            (EC_TAG_SEARCH_TITLE, &params.title),
+            (EC_TAG_SEARCH_ALBUM, &params.album),
+            (EC_TAG_SEARCH_ARTIST, &params.artist),
+        ] {
+            if !v.trim().is_empty() {
+                t = t.with(Tag::string(name, v.trim()));
+            }
         }
         let reply = check(self.request(&Packet::new(EC_OP_SEARCH_START).with(t))?)?;
         Ok(reply.message().unwrap_or_default())
@@ -2581,6 +3540,202 @@ mod tests {
         assert!(f.kad_comment_searching);
     }
     use super::*;
+
+    /// `CSharedFilesCtrl`'s Complete Sources: a range, a count, or "< hi".
+    #[test]
+    fn complete_sources_as_a_range() {
+        let f = |lo, hi| SharedFile {
+            complete_sources_low: lo,
+            complete_sources_high: hi,
+            ..Default::default()
+        };
+        assert_eq!(f(0, 0).complete_sources_text(), "0");
+        assert_eq!(f(0, 4).complete_sources_text(), "< 4");
+        assert_eq!(f(3, 3).complete_sources_text(), "3");
+        assert_eq!(f(2, 9).complete_sources_text(), "2 - 9");
+    }
+
+    /// The distribution as `ContactDistribution::Encode` writes it: read,
+    /// grouped; what `Decode` refuses refused.
+    #[test]
+    fn kad_distribution_read() {
+        let w = [
+            2, 1, 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 2, 0, 2, // header
+            0, 1, 0, 0, 0, 2, 0, 0, 0, 1, // bin 1
+            0x0F, 0xFF, 0, 0, 0, 1, 0, 0, 0, 1, // bin 4095
+        ];
+        let d = KadDistribution::decode(&w).unwrap();
+        assert_eq!(d.bins, [(1, 2, 1), (4095, 1, 1)]);
+        assert_eq!((d.subnets, d.local_id), (2, Some(0x1234_5678)));
+        assert_eq!((d.total(), d.verified()), (3, 2));
+        assert_eq!(d.grouped(2), [(2, 1), (1, 1)]);
+        let mut bad = w;
+        bad[12..14].copy_from_slice(&[0x0F, 0xFF]); // out of order
+        assert!(KadDistribution::decode(&bad).is_none());
+        assert!(KadDistribution::decode(&w[..20]).is_none());
+    }
+
+    /// The daemon's CPU time, with its average share since it started.
+    #[test]
+    fn cpu_told() {
+        let mut s = Stats::default();
+        assert_eq!(s.cpu_text(), None);
+        s.cpu_ms = Some(1500);
+        assert_eq!(s.cpu_text().unwrap(), "1.5 s");
+        s.cpu_ms = Some(90_000);
+        s.uptime_secs = 3600;
+        assert_eq!(s.cpu_text().unwrap(), "1m 30s (2.5%)");
+    }
+
+    /// Accelerated publication is by value and sent back only when told;
+    /// the allowed roots are told only; the files page's two flags by
+    /// presence.
+    #[test]
+    fn newer_prefs_read_and_sent() {
+        let page = |name: u16, children: Vec<Tag>| {
+            let mut t = Tag::empty(name);
+            t.children = children;
+            t
+        };
+        let p = Packet::new(EC_OP_SET_PREFERENCES)
+            .with(page(
+                EC_TAG_PREFS_SERVERS,
+                vec![Tag::int(EC_TAG_SERVERS_ED2K_ACCELERATED_PUBLICATION, 0)],
+            ))
+            .with(page(
+                EC_TAG_PREFS_FILES,
+                vec![
+                    Tag::empty(EC_TAG_FILES_CREATE_NORMAL),
+                    Tag::int(EC_TAG_FILES_MEDIA_METADATA_AVAILABLE, 0),
+                ],
+            ));
+        let s = ServerPrefs::from_packet(&p);
+        assert_eq!(s.accelerated_publication, Some(false));
+        assert!(s
+            .to_tag()
+            .child(EC_TAG_SERVERS_ED2K_ACCELERATED_PUBLICATION)
+            .is_some());
+        let old = ServerPrefs::from_packet(&Packet::new(EC_OP_SET_PREFERENCES));
+        assert!(old
+            .to_tag()
+            .child(EC_TAG_SERVERS_ED2K_ACCELERATED_PUBLICATION)
+            .is_none());
+        let f = FilePrefs::from_packet(&p);
+        assert!(f.create_normal && !f.media_metadata);
+        assert_eq!(f.media_metadata_available, Some(false));
+        let d = DirPrefs::from_packet(&Packet::new(EC_OP_SET_PREFERENCES).with(page(
+            EC_TAG_PREFS_DIRECTORIES,
+            vec![Tag::int(EC_TAG_DIRECTORIES_ALLOWED_ROOTS, 1)
+                .with(Tag::string(EC_TAG_STRING, "/srv"))],
+        )));
+        assert_eq!(d.allowed_roots, ["/srv"]);
+        // Told only: never sent.
+        assert!(d.to_tag().child(EC_TAG_DIRECTORIES_ALLOWED_ROOTS).is_none());
+    }
+
+    /// The buddy counters read by tag, in their table's order.
+    #[test]
+    fn buddy_counters_read() {
+        let t = Tag::empty(EC_TAG_KAD_BUDDY)
+            .with(Tag::int(EC_TAG_KAD_BUDDY_OWN_SEARCHES, 4))
+            .with(Tag::int(EC_TAG_KAD_BUDDY_PENDING, 1));
+        let c = buddy_counters(&t);
+        assert_eq!(
+            c,
+            [
+                ("Serving", "Pending requests", BuddyUnit::Count, 1),
+                ("Own buddy", "Searches", BuddyUnit::Count, 4)
+            ]
+        );
+        // Every counter MakeKadBuddyTag sends, once.
+        let mut names: Vec<u16> = BUDDY_COUNTERS.iter().map(|c| c.2).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 41);
+    }
+
+    /// The buddy's line, as `UpdateKadInfo` words it.
+    #[test]
+    fn kad_buddy_worded() {
+        let mut k = KadInfo::default();
+        assert_eq!(k.buddy_text(false), "No buddy required - TCP port open");
+        assert_eq!(k.buddy_text(true), "No buddy required - UDP port open");
+        k.udp_firewalled = true;
+        assert_eq!(k.buddy_text(true), "No buddy");
+        k.buddy_status = 2;
+        k.buddy_ip = [10, 0, 0, 2];
+        k.buddy_port = 4672;
+        assert_eq!(k.buddy_text(true), "Connected to buddy at 10.0.0.2:4672");
+    }
+
+    /// The servers' flags, lettered as `CServerListCtrl` letters them.
+    #[test]
+    fn server_flags_lettered() {
+        let s = Server {
+            tcp_flags: 0x01 | 0x10 | 0x100 | 0x400 | 0x1000,
+            udp_flags: 0x01 | 0x20 | 0x200 | 0x400,
+            ..Default::default()
+        };
+        assert_eq!(s.tcp_flags_text(), "culo");
+        assert_eq!(s.udp_flags_text(), "gGoO");
+    }
+
+    /// A result's sources by network, as `FormatSearchSources` puts them.
+    #[test]
+    fn search_sources_by_network() {
+        let r = SearchResult {
+            sources: 7,
+            complete_sources: 2,
+            ..Default::default()
+        };
+        assert_eq!(r.sources_text(), "7");
+        assert!(r
+            .sources_tooltip()
+            .contains("Network breakdown unavailable."));
+        let r = SearchResult {
+            ed2k_sources: Some(5),
+            kad_sources: Some(3),
+            ..r
+        };
+        assert_eq!(r.sources_text(), "E:5 K:3");
+        assert_eq!(
+            r.sources_tooltip(),
+            "Estimated availability: 7\neD2k sources: 5\nKad sources: 3\n\
+             Network counts may overlap; they are not added together.\nComplete sources: 2"
+        );
+        let r = SearchResult {
+            ed2k_sources: Some(0),
+            kad_sources: Some(0),
+            ..r
+        };
+        assert_eq!(r.sources_text(), "7");
+    }
+
+    /// Codec ids named as aMule names them.
+    #[test]
+    fn codecs_labelled() {
+        assert_eq!(media_codec_label("h264"), "H.264");
+        assert_eq!(media_codec_label("XVID"), "MPEG-4");
+        assert_eq!(media_codec_label("pcm_s16le"), "PCM");
+        assert_eq!(media_codec_label("pcm_alaw"), "G.711");
+        assert_eq!(media_codec_label("weird"), "weird");
+        assert_eq!(media_codec_label(""), "");
+    }
+
+    /// The verification's findings, read from known.met's notation.
+    #[test]
+    fn verify_results_told() {
+        let mut f = SharedFile::default();
+        assert!(!f.verify_corrupt());
+        assert_eq!(f.verify_corrupt_text(), "");
+        f.verify_corrupt_md4 = "3,7".into();
+        f.verify_corrupt_aich = "4:1.2;9:0".into();
+        assert!(f.verify_corrupt());
+        assert_eq!(
+            f.verify_corrupt_text(),
+            "parts 3, 7; AICH blocks 4: (1,2), 9: (0)"
+        );
+    }
 
     #[test]
     fn partfile_reads_the_tags_the_daemon_writes() {

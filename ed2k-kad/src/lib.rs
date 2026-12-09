@@ -18,6 +18,7 @@
 
 pub mod aich;
 pub mod contact;
+pub mod distribution;
 pub mod driver;
 pub mod firewall;
 pub mod index;

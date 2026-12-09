@@ -115,6 +115,17 @@ pub fn file_fields(ui: &mut Ui, f: &mut FilePrefs) {
     );
     ui.checkbox(&mut f.save_sources, "Keep the sources of rare downloads");
     ui.checkbox(
+        &mut f.create_normal,
+        "Create new downloads as normal files, not sparse ones",
+    );
+    // Only when the daemon can probe (a daemon that does not say may).
+    let probe = f.media_metadata_available != Some(false);
+    ui.add_enabled(
+        probe,
+        egui::Checkbox::new(&mut f.media_metadata, "Read shared files' media metadata"),
+    )
+    .on_disabled_hover_text("The daemon has no media prober (ffprobe)");
+    ui.checkbox(
         &mut f.check_free_space,
         "Stop downloading when the temp folder runs low",
     );
@@ -222,6 +233,9 @@ pub fn server_fields(ui: &mut Ui, s: &mut ServerPrefs, new_url: &mut String) {
         &mut s.manual_high_prio,
         "Servers added by hand at high priority",
     );
+    if let Some(on) = s.accelerated_publication.as_mut() {
+        ui.checkbox(on, "Offer new shared files to the server at once");
+    }
     ui.checkbox(&mut s.remove_dead, "Remove dead servers");
     egui::Grid::new("prefs_servers")
         .num_columns(3)
@@ -426,6 +440,16 @@ pub fn folder_fields(ui: &mut Ui, p: &mut PrefsEdit) {
             "Follow symbolic links (set on the daemon)",
         ),
     );
+    // Where remote folder settings may point (the daemon's own).
+    if !d.allowed_roots.is_empty() {
+        ui.label(
+            egui::RichText::new(format!(
+                "Folders set from here must be under: {}",
+                d.allowed_roots.join(", ")
+            ))
+            .weak(),
+        );
+    }
     ui.label("Leave out of sharing (separated by ;):");
     ui.add(egui::TextEdit::singleline(&mut d.exclude_patterns).desired_width(360.0));
     ui.checkbox(&mut d.exclude_regex, "The patterns are regular expressions");
@@ -736,7 +760,11 @@ fn listener_text(r: &RemotePrefs) -> String {
         } else {
             ", no password set"
         }
-    )
+    ) + if r.ec_requires_encryption {
+        ", encryption required"
+    } else {
+        ""
+    }
 }
 
 /// A name the daemon takes for a file (`IsBareFileName`): not empty, no
@@ -892,6 +920,13 @@ pub fn fields(ui: &mut Ui, p: &mut CorePrefs) {
             &mut p.max_sources_per_file,
             65535,
             "",
+        );
+        number(
+            ui,
+            "Upload slot allocation",
+            &mut p.slot_allocation,
+            1 << 20,
+            "KiB/s for each slot",
         );
     });
     ui.checkbox(&mut p.udp_disabled, "Disable the client UDP port");
@@ -1256,6 +1291,8 @@ mod tests {
             super::listener_text(&r),
             "On, at 127.0.0.1 port 4712, with a password"
         );
+        r.ec_requires_encryption = true;
+        assert!(super::listener_text(&r).ends_with(", encryption required"));
         r.ec_enabled = false;
         assert_eq!(super::listener_text(&r), "Off");
     }

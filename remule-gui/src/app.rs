@@ -45,6 +45,8 @@ pub struct Settings {
     pub hidden_columns: std::collections::BTreeMap<String, Vec<usize>>,
     /// The last searches, newest first.
     pub search_history: Vec<String>,
+    /// A tray icon, where the desktop has a tray.
+    pub tray: bool,
 }
 
 /// How many searches are remembered.
@@ -108,6 +110,7 @@ impl Default for Settings {
             theme: Theme::System,
             zoom: 1.0,
             rates_in_title: 0,
+            tray: true,
             sorting: Default::default(),
             hidden_columns: Default::default(),
             search_history: Vec::new(),
@@ -290,6 +293,8 @@ pub enum ClientsTab {
     Sources,
     /// The selected download's comments and Kad notes.
     Comments,
+    /// What the selected download's sources call it.
+    Names,
     /// Every peer the daemon's credit store knows (`ClientsWnd`'s Known).
     Known,
 }
@@ -444,6 +449,14 @@ pub struct App {
     /// The Kad lookup diagnostics window (`CKadLookupView`): its text, when
     /// open.
     pub kad_lookups: Option<String>,
+    /// The Kad contact distribution window, while open: what the daemon
+    /// last told (None: not yet, or it does not tell it).
+    pub kad_distribution: Option<Option<remule_ec::model::KadDistribution>>,
+    /// The Kad buddy diagnostics window, while open.
+    pub kad_buddy: Option<Option<Vec<remule_ec::model::BuddyCounter>>>,
+    /// Asking whether to shut the daemon down.
+    pub confirm_shutdown: bool,
+    pub tray: crate::tray::TrayState,
     /// The About window is open.
     pub about: bool,
     /// Shared files to delete from disk, once confirmed.
@@ -528,6 +541,15 @@ pub struct SearchForm {
     pub min_mb: String,
     pub max_mb: String,
     pub availability: String,
+    /// The media filters, as typed: the least duration (in minutes, or
+    /// seconds), the least bitrate, and the words to find.
+    pub min_length: String,
+    pub length_in_seconds: bool,
+    pub min_bitrate: String,
+    pub codec: String,
+    pub title: String,
+    pub album: String,
+    pub artist: String,
     pub running: bool,
 }
 
@@ -583,13 +605,26 @@ impl App {
             downloads_state: crate::pages::StateFilter::All,
             confirm_cancel: None,
             kad_lookups: None,
+            kad_distribution: None,
+            kad_buddy: None,
+            confirm_shutdown: false,
+            tray: Default::default(),
             about: false,
             confirm_delete: None,
             confirm: None,
             shared: Vec::new(),
-            shared_table: TableState::sorted_by(0, false),
+            // The media columns hidden until asked for, as aMule has them.
+            shared_table: TableState {
+                hidden: (14..20).collect(),
+                ..TableState::sorted_by(0, false)
+            },
             servers: Vec::new(),
-            servers_table: TableState::sorted_by(2, true),
+            // The flags are diagnostics, hidden until asked for, as in
+            // aMule's release builds.
+            servers_table: TableState {
+                hidden: [12, 13].into(),
+                ..TableState::sorted_by(2, true)
+            },
             new_server_addr: String::new(),
             new_server_name: String::new(),
             server_met_url: String::new(),
@@ -636,6 +671,13 @@ impl App {
                 min_mb: String::new(),
                 max_mb: String::new(),
                 availability: String::new(),
+                min_length: String::new(),
+                length_in_seconds: false,
+                min_bitrate: String::new(),
+                codec: String::new(),
+                title: String::new(),
+                album: String::new(),
+                artist: String::new(),
                 running: false,
             },
         };
@@ -790,6 +832,17 @@ impl App {
                     }
                 }
                 Update::KadLookups(text) => self.kad_lookups = Some(text),
+                Update::KadBuddy(b) => {
+                    if self.kad_buddy.is_some() {
+                        self.kad_buddy = Some(b);
+                    }
+                }
+                Update::KadDistribution(d) => {
+                    // Only while its window is open.
+                    if self.kad_distribution.is_some() {
+                        self.kad_distribution = Some(d);
+                    }
+                }
                 Update::Graphs(points) => add_points(&mut self.history, points),
                 Update::Stats(s) => {
                     for l in &s.new_log_lines {
@@ -966,6 +1019,14 @@ impl App {
                     ui.radio_value(&mut self.settings.rates_in_title, m, label);
                 }
                 ui.separator();
+                ui.checkbox(&mut self.settings.tray, "Tray icon").on_hover_text(
+                    if self.tray.running() || !self.settings.tray {
+                        "The rates on hover; a click brings the window back"
+                    } else {
+                        "No tray answered on this desktop"
+                    },
+                );
+                ui.separator();
                 if ui.button("About remule-gui…").clicked() {
                     self.about = true;
                     ui.close_menu();
@@ -987,6 +1048,13 @@ impl App {
                         "Daemon {}:{}, aMule {}\nEncrypted with {} (X25519 key exchange, SRP login)",
                         self.settings.host, self.settings.port, info.version, info.cipher
                     );
+                    if ui
+                        .small_button("⏻")
+                        .on_hover_text("Shut the daemon down…")
+                        .clicked()
+                    {
+                        self.confirm_shutdown = true;
+                    }
                     if ui.small_button("⏏ Daemon").on_hover_text(format!("{detail}\n\nClick to disconnect from the daemon")).clicked() {
                         self.worker.disconnect();
                         self.forget_session();
@@ -1131,7 +1199,8 @@ impl App {
                 ui.label("Not connected to a daemon");
                 return;
             };
-            let dot = |ui: &mut egui::Ui, on: bool, warn: bool, label: &str| {
+            let now = crate::details::now();
+            let dot = |ui: &mut egui::Ui, on: bool, warn: bool, label: &str, since: Option<u64>| {
                 let c = if !on {
                     Color32::from_rgb(200, 60, 60)
                 } else if warn {
@@ -1140,7 +1209,15 @@ impl App {
                     Color32::from_rgb(60, 170, 80)
                 };
                 // Right-to-left layout: the label first puts the dot before it.
-                ui.label(label);
+                let r = ui.label(label);
+                // How long it has been up, when the daemon tells it.
+                if let Some(t) = since.filter(|t| on && *t > 0) {
+                    r.on_hover_text(format!(
+                        "Connected since {} UTC ({})",
+                        crate::fmt::date(t),
+                        crate::details::ago(t, now)
+                    ));
+                }
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
                 ui.painter().circle_filled(rect.center(), 4.5, c);
@@ -1160,7 +1237,7 @@ impl App {
                 } else {
                     "Kad: off"
                 };
-                dot(ui, c.kad_connected(), c.kad_firewalled(), kad);
+                dot(ui, c.kad_connected(), c.kad_firewalled(), kad, c.kad_since);
                 ui.separator();
                 let ed2k = if !c.ed2k_enabled {
                     "eD2k: disabled".to_owned()
@@ -1179,7 +1256,7 @@ impl App {
                 } else {
                     "eD2k: not connected".into()
                 };
-                dot(ui, c.ed2k_connected(), c.low_id(), &ed2k);
+                dot(ui, c.ed2k_connected(), c.low_id(), &ed2k, c.ed2k_since);
                 ui.separator();
                 ui.menu_button(
                     format!(
@@ -1239,6 +1316,55 @@ impl App {
                 });
             });
         });
+    }
+
+    /// Shutting the daemon down, once confirmed: it exits, and the GUI
+    /// does not log in again (as after its own disconnect).
+    fn shutdown_dialog(&mut self, ctx: &egui::Context) {
+        if !self.confirm_shutdown {
+            return;
+        }
+        let mut close = false;
+        let mut shut = false;
+        egui::Window::new("Shut the daemon down?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Shut down the daemon at {}:{}? Its downloads and uploads stop until it is started again, which this GUI cannot do.",
+                    self.settings.host, self.settings.port
+                ));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(RichText::new("Shut down").color(Color32::from_rgb(220, 80, 80)))
+                        .clicked()
+                    {
+                        shut = true;
+                        close = true;
+                    }
+                    if ui.button("Keep it running").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if shut {
+            self.worker.job(|c| {
+                c.shutdown()
+                    .map(|()| "The daemon is shutting down".to_owned())
+            });
+            // After the request, in order: the session is let go.
+            self.worker.disconnect();
+            self.forget_session();
+            self.conn = Conn::Disconnected {
+                error: Some("The daemon was shut down".into()),
+            };
+            self.stats = None;
+        }
+        if close {
+            self.confirm_shutdown = false;
+        }
     }
 
     fn connect_dialog(&mut self, ctx: &egui::Context) {
@@ -1408,6 +1534,12 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
         }
+        // The tray icon, as wanted, with the state on hover.
+        let stats = self.stats.as_ref().filter(|_| self.connected());
+        let host = self.settings.host.clone();
+        self.tray.sync(ctx, self.settings.tray, || {
+            crate::tray::status(stats, &host)
+        });
         self.reconnect_if_due(ctx);
         if !self.connected() {
             self.connect_dialog(ctx);
@@ -1430,7 +1562,10 @@ impl eframe::App for App {
             Page::Messages => self.messages_page(ui),
         });
         self.cancel_dialog(ctx);
+        self.shutdown_dialog(ctx);
         self.kad_lookups_window(ctx);
+        self.kad_distribution_window(ctx);
+        self.kad_buddy_window(ctx);
         self.about_window(ctx);
         self.delete_dialog(ctx);
         self.confirm_dialog(ctx);

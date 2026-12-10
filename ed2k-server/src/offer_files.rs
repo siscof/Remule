@@ -7,8 +7,11 @@
 //! and its soft and hard file limits. Five 32-bit integer tags, all present
 //! once, or the advertisement is void and the legacy pacing applies.
 
+use std::collections::HashSet;
+
 use ed2k_codec::{Tag, TagValue};
 use ed2k_types::tags::ServerTag;
+use ed2k_types::Md4Hash;
 
 /// `ED2KREPUBLISHTIME`: the legacy pacing, a batch a minute.
 pub const LEGACY_INTERVAL_MS: u32 = 60_000;
@@ -127,6 +130,172 @@ impl Advertisement {
         } else {
             self.interval_ms().max(legacy_ms)
         }
+    }
+}
+
+/// `COfferFilesPublication`: what one connection was offered, kept only
+/// when the advertisement was asked for. Times are in milliseconds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Publication {
+    limits: Option<[u32; 4]>,
+    offered: HashSet<Md4Hash>,
+    last_sent: Option<u64>,
+    largest_early_batch: u32,
+}
+
+impl Publication {
+    /// `Record`: a file offered on this connection.
+    pub fn record(&mut self, hash: Md4Hash) {
+        self.offered.insert(hash);
+    }
+
+    pub fn contains(&self, hash: &Md4Hash) -> bool {
+        self.offered.contains(hash)
+    }
+
+    /// `Count`: the files offered on this connection.
+    pub fn count(&self) -> u32 {
+        self.offered.len().min(u32::MAX as usize) as u32
+    }
+
+    /// `Due`: nothing sent yet, or `interval` gone since.
+    pub fn due(&self, now: u64, interval: u32) -> bool {
+        self.last_sent
+            .is_none_or(|t| now.saturating_sub(t) >= u64::from(interval))
+    }
+
+    /// `Sent`: a batch went out.
+    pub fn sent(&mut self, now: u64) {
+        self.last_sent = Some(now);
+    }
+
+    /// `SentBeforeAdvertisement`: a batch of `records` went out before the
+    /// server said how many it takes.
+    pub fn sent_before_advertisement(&mut self, records: u32) {
+        self.largest_early_batch = self.largest_early_batch.max(records);
+    }
+
+    /// `EarlyBatchExceeds`: such a batch was larger than the server takes.
+    pub fn early_batch_exceeds(&self, batch_limit: u32) -> bool {
+        self.largest_early_batch > batch_limit
+    }
+
+    /// `UpdateLimits`: the server's soft and hard limits, from the
+    /// connection and from the server list; true when they changed.
+    pub fn update_limits(
+        &mut self,
+        soft: u32,
+        hard: u32,
+        listed_soft: u32,
+        listed_hard: u32,
+    ) -> bool {
+        let limits = [soft, hard, listed_soft, listed_hard];
+        if self.limits == Some(limits) {
+            return false;
+        }
+        self.limits = Some(limits);
+        true
+    }
+
+    pub fn reset(&mut self) {
+        *self = Publication::default();
+    }
+}
+
+/// `kIdentWaitMs`: how long after the ID an asked-for advertisement is
+/// waited for before publishing anyway.
+pub const IDENT_WAIT_MS: u64 = 5000;
+
+/// `COfferFilesConnectionPolicy`: whether the advertisement was asked for,
+/// came, and what it said. Times are in milliseconds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConnectionPolicy {
+    snapshot: Advertisement,
+    requested: bool,
+    id_at: Option<u64>,
+    seen: bool,
+    pending: bool,
+    valid: bool,
+}
+
+impl ConnectionPolicy {
+    /// `BeginLogin`: a login goes out, asking for the advertisement or not.
+    pub fn begin_login(&mut self, request_v1: bool) {
+        *self = ConnectionPolicy {
+            requested: request_v1,
+            ..Default::default()
+        };
+    }
+
+    /// `IdAssigned`: the server gave us an ID (the first time counts).
+    pub fn id_assigned(&mut self, now: u64) {
+        self.id_at.get_or_insert(now);
+    }
+
+    /// `CanPublish`: not asked for, or answered, or not come within
+    /// [`IDENT_WAIT_MS`] of the ID.
+    pub fn can_publish(&self, now: u64) -> bool {
+        !self.requested
+            || (self.seen && !self.pending)
+            || (!self.seen
+                && self
+                    .id_at
+                    .is_some_and(|t| now >= t && now - t >= IDENT_WAIT_MS))
+    }
+
+    pub fn requested(&self) -> bool {
+        self.requested
+    }
+
+    /// `AwaitingAdvertisement`: asked for and not come yet.
+    pub fn awaiting_advertisement(&self) -> bool {
+        self.requested && !self.seen
+    }
+
+    /// `BeginAdvertisement`: an ident came; true when it is the first one
+    /// after asking (a second while the first is pending voids both).
+    pub fn begin_advertisement(&mut self) -> bool {
+        if !self.requested {
+            return false;
+        }
+        if self.seen {
+            if self.pending {
+                self.reject_advertisement();
+            }
+            return false;
+        }
+        self.seen = true;
+        self.pending = true;
+        true
+    }
+
+    /// `RejectAdvertisement`: the ident was bad; the legacy pacing applies.
+    pub fn reject_advertisement(&mut self) {
+        if self.seen && !self.pending {
+            return;
+        }
+        self.seen = true;
+        self.pending = false;
+        self.valid = false;
+        self.snapshot = Advertisement::default();
+    }
+
+    /// `Commit`: the first ident read whole.
+    pub fn commit(&mut self, advertisement: &Advertisement) {
+        if self.pending {
+            self.snapshot = advertisement.clone();
+            self.valid = advertisement.is_valid();
+            self.pending = false;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = ConnectionPolicy::default();
+    }
+
+    /// `Get`: the advertisement, when a valid one came.
+    pub fn get(&self) -> Option<&Advertisement> {
+        self.valid.then_some(&self.snapshot)
     }
 }
 
@@ -249,5 +418,83 @@ mod tests {
             slow.publication_interval_ms(false, LEGACY_INTERVAL_MS),
             90_000
         );
+    }
+
+    #[test]
+    fn an_answered_advertisement_lets_publishing_start() {
+        let mut p = ConnectionPolicy::default();
+        assert!(p.can_publish(0), "not asked for: at once");
+        p.begin_login(true);
+        assert!(p.requested() && p.awaiting_advertisement());
+        p.id_assigned(1000);
+        assert!(!p.can_publish(1000), "waiting for the ident");
+        assert!(p.begin_advertisement());
+        assert!(!p.can_publish(1000), "read, not committed");
+        p.commit(&advertisement(100, 1000, 5000, 6000));
+        assert!(p.can_publish(1000) && !p.awaiting_advertisement());
+        assert_eq!(p.get().map(Advertisement::soft_limit), Some(5000));
+        // A later ident is not an advertisement.
+        assert!(!p.begin_advertisement());
+        assert!(p.get().is_some());
+    }
+
+    #[test]
+    fn no_advertisement_within_five_seconds_of_the_id_publishes_anyway() {
+        let mut p = ConnectionPolicy::default();
+        p.begin_login(true);
+        assert!(!p.can_publish(10_000), "no ID yet");
+        p.id_assigned(1000);
+        p.id_assigned(3000);
+        assert!(!p.can_publish(5999));
+        assert!(p.can_publish(6000), "five seconds after the first ID");
+        assert!(p.get().is_none());
+    }
+
+    #[test]
+    fn a_bad_or_void_advertisement_falls_back_to_legacy() {
+        let mut p = ConnectionPolicy::default();
+        p.begin_login(true);
+        assert!(p.begin_advertisement());
+        p.reject_advertisement();
+        assert!(p.can_publish(0) && p.get().is_none());
+        // A commit after the rejection changes nothing.
+        p.commit(&advertisement(100, 1000, 5000, 6000));
+        assert!(p.get().is_none());
+
+        let mut q = ConnectionPolicy::default();
+        q.begin_login(true);
+        q.begin_advertisement();
+        q.commit(&advertisement(0, 1000, 5000, 6000));
+        assert!(q.can_publish(0) && q.get().is_none(), "committed but void");
+
+        // Not asked for: an ident is not taken as one.
+        let mut r = ConnectionPolicy::default();
+        r.begin_login(false);
+        assert!(!r.begin_advertisement());
+        r.commit(&advertisement(100, 1000, 5000, 6000));
+        assert!(r.get().is_none());
+    }
+
+    #[test]
+    fn a_publication_counts_files_and_paces_batches() {
+        let mut p = Publication::default();
+        assert!(p.due(0, 1000), "nothing sent yet");
+        p.record(Md4Hash([1; 16]));
+        p.record(Md4Hash([1; 16]));
+        p.record(Md4Hash([2; 16]));
+        assert_eq!(p.count(), 2);
+        assert!(p.contains(&Md4Hash([2; 16])));
+        p.sent(5000);
+        assert!(!p.due(5999, 1000));
+        assert!(p.due(6000, 1000));
+        p.sent_before_advertisement(150);
+        p.sent_before_advertisement(20);
+        assert!(p.early_batch_exceeds(100));
+        assert!(!p.early_batch_exceeds(150));
+        assert!(p.update_limits(1, 2, 0, 0));
+        assert!(!p.update_limits(1, 2, 0, 0));
+        assert!(p.update_limits(1, 2, 3, 0));
+        p.reset();
+        assert_eq!(p, Publication::default());
     }
 }

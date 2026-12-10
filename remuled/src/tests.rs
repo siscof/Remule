@@ -392,6 +392,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         verbose: false,
         verbose_logfile: false,
         debug_categories: Vec::new(),
+        user_events: Default::default(),
         test_ips: Default::default(),
         egress: Default::default(),
         obfuscation: Default::default(),

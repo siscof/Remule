@@ -193,6 +193,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         verbose: false,
         verbose_logfile: false,
         debug_categories: Vec::new(),
+        user_events: Default::default(),
         test_ips: Default::default(),
         egress: Default::default(),
         obfuscation: Default::default(),

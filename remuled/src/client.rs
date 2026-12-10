@@ -196,6 +196,8 @@ pub struct ClientConfig {
     pub verbose_logfile: bool,
     /// The debug categories enabled (`/Debug/Cat_<name>`).
     pub debug_categories: Vec<String>,
+    /// The commands run on aMule's user events (`/UserEvents/...`).
+    pub user_events: crate::user_events::UserEvents,
     /// `/Obfuscation/IsClientCryptLayerSupported` and the rest.
     pub obfuscation: remule_core::obfuscation::Obfuscation,
     /// Who may connect plain while obfuscation is required: the servers

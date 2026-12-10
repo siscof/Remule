@@ -682,6 +682,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
             .filter(|c| conf_int(&conf, &format!("/Debug/Cat_{c}")).is_some_and(|v| v != 0))
             .map(|c| c.to_string())
             .collect(),
+        user_events: crate::user_events::UserEvents::from_conf(&conf),
         test_ips: Default::default(),
         egress: {
             let (e, warning) =

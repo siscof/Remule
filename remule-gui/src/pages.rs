@@ -98,9 +98,41 @@ impl StateFilter {
     }
 }
 
-/// `PS_EMPTY`, `PS_ERROR`: a download with no data yet, or in error.
-const PS_EMPTY: u64 = 1;
-const PS_ERROR: u64 = 4;
+use model::{PS_EMPTY, PS_ERROR};
+
+/// What a download's menu offers, as `CDownloadListCtrl::OnItemRightClicked`
+/// enables it from the file clicked: nothing while its space is being
+/// allocated.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DownloadGates {
+    pub stop: bool,
+    pub pause: bool,
+    pub resume: bool,
+    pub cancel: bool,
+}
+
+impl DownloadGates {
+    pub fn of(f: &PartFile) -> DownloadGates {
+        if f.status == model::PS_ALLOCATING {
+            return DownloadGates {
+                stop: false,
+                pause: false,
+                resume: false,
+                cancel: false,
+            };
+        }
+        let stop = f.status != PS_ERROR && f.status != model::PS_COMPLETE && !f.stopped;
+        DownloadGates {
+            stop,
+            pause: f.status != model::PS_PAUSED && stop,
+            resume: matches!(
+                f.status,
+                model::PS_PAUSED | PS_ERROR | model::PS_INSUFFICIENT
+            ),
+            cancel: f.status != model::PS_COMPLETE,
+        }
+    }
+}
 
 /// A category as a choice: the default one is "All (none)".
 fn category_label(c: &model::Category) -> String {
@@ -114,6 +146,41 @@ fn category_label(c: &model::Category) -> String {
 /// What a server's filter looks in: its name, address and description.
 fn server_filter_text(s: &Server) -> String {
     format!("{} {} {}", s.name, s.address(), s.description)
+}
+
+/// What the server list's menu offers for the servers chosen, as
+/// `CServerListCtrl::OnItemRightClicked` sets it: Reconnect for the one we
+/// are on, connecting to one server only, static on or off for those not
+/// or already so, and link or links.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ServerMenu {
+    pub connect: bool,
+    pub connect_label: &'static str,
+    pub static_on: bool,
+    pub static_off: bool,
+    pub copy_label: &'static str,
+}
+
+impl ServerMenu {
+    pub fn of(chosen: &[&Server], current: Option<u64>) -> ServerMenu {
+        let single = chosen.len() == 1;
+        let on_it = chosen.iter().any(|s| Some(server_id(s)) == current);
+        ServerMenu {
+            connect: single,
+            connect_label: if single && on_it {
+                "Reconnect to server"
+            } else {
+                "Connect to server"
+            },
+            static_on: chosen.iter().any(|s| !s.is_static),
+            static_off: chosen.iter().any(|s| s.is_static),
+            copy_label: if chosen.len() > 1 {
+                "Copy ed2k links"
+            } else {
+                "Copy ed2k link"
+            },
+        }
+    }
 }
 
 pub fn server_id(s: &Server) -> u64 {
@@ -307,18 +374,14 @@ impl App {
                 self.partfile_buttons(ui, &sel);
             });
             ui.separator();
-            let done: Vec<u32> = self
-                .downloads
-                .iter()
-                .filter(|f| f.is_complete())
-                .map(|f| f.ecid)
-                .collect();
             if ui
-                .add_enabled(!done.is_empty(), egui::Button::new("Clear completed"))
+                .add_enabled(
+                    self.downloads.iter().any(|f| f.is_complete()),
+                    egui::Button::new("Clear completed"),
+                )
                 .clicked()
             {
-                self.worker
-                    .job(move |c| c.clear_completed(&done).map(|()| String::new()));
+                self.clear_completed();
             }
             ui.separator();
             let state = self.downloads_state;
@@ -365,6 +428,12 @@ impl App {
         let mut action: Option<(PartFileCmd, Vec<(model::Hash, u32)>)> = None;
         let mut prio: Option<u8> = None;
         let mut cancel = false;
+        let mut clear_done = false;
+        let any_done = self.downloads.iter().any(|f| f.is_complete());
+        let can_delete = self.can_delete_complete();
+        let mut delete: Option<Vec<SharedFile>> = None;
+        let kad_up = self.stats.as_ref().is_some_and(|s| s.conn.kad_connected());
+        let mut show_comments: Option<u64> = None;
         let mut copy_links: Option<String> = None;
         let mut rename: Option<(model::Hash, String)> = None;
         let mut details: Option<PartFile> = None;
@@ -410,50 +479,64 @@ impl App {
                             .filter(|f| sel.contains(&pf_id(f)))
                             .map(|f| (f.hash, f.ecid))
                             .collect();
-                        for (label, cmd) in [
-                            ("Pause", PartFileCmd::Pause),
-                            ("Resume", PartFileCmd::Resume),
-                            ("Stop", PartFileCmd::Stop),
+                        let gates = DownloadGates::of(f);
+                        for (label, cmd, on) in [
+                            ("Pause", PartFileCmd::Pause, gates.pause),
+                            ("Resume", PartFileCmd::Resume, gates.resume),
+                            ("Stop", PartFileCmd::Stop, gates.stop),
                         ] {
-                            if ui.button(label).clicked() {
+                            if ui.add_enabled(on, egui::Button::new(label)).clicked() {
                                 action = Some((cmd, targets.clone()));
                                 ui.close_menu();
                             }
                         }
+                        // As the button beside the list.
+                        if ui
+                            .add_enabled(any_done, egui::Button::new("Clear completed"))
+                            .clicked()
+                        {
+                            clear_done = true;
+                            ui.close_menu();
+                        }
+                        // The file's priority checked, automatic as Auto.
                         ui.menu_button("Priority", |ui| {
+                            let now = priority_checked(f.priority);
                             for (label, p) in [
                                 ("Low", model::PR_LOW),
                                 ("Normal", model::PR_NORMAL),
                                 ("High", model::PR_HIGH),
                                 ("Auto", model::PR_AUTO),
                             ] {
-                                if ui.button(label).clicked() {
+                                if ui.radio(now == p, label).clicked() {
                                     prio = Some(p);
                                     ui.close_menu();
                                 }
                             }
                         });
                         // aMule's extended options: sources asked for
-                        // another file (A4AF).
-                        ui.menu_button("A4AF sources", |ui| {
-                            if ui.button("Swap every A4AF to this file now").clicked() {
-                                action = Some((PartFileCmd::SwapA4afHere, targets.clone()));
-                                ui.close_menu();
-                            }
-                            let mut auto = f.a4af_auto;
-                            if ui
-                                .checkbox(&mut auto, "Swap every A4AF to this file (Auto)")
-                                .clicked()
-                            {
-                                // Set, not flipped: every file selected
-                                // ends as this one now shows.
-                                action = Some((PartFileCmd::SetA4afAuto(auto), targets.clone()));
-                                ui.close_menu();
-                            }
-                            if ui.button("Swap every A4AF to any other file now").clicked() {
-                                action = Some((PartFileCmd::SwapA4afOthers, targets.clone()));
-                                ui.close_menu();
-                            }
+                        // another file (A4AF), while it could be paused.
+                        ui.add_enabled_ui(gates.pause, |ui| {
+                            ui.menu_button("A4AF sources", |ui| {
+                                if ui.button("Swap every A4AF to this file now").clicked() {
+                                    action = Some((PartFileCmd::SwapA4afHere, targets.clone()));
+                                    ui.close_menu();
+                                }
+                                let mut auto = f.a4af_auto;
+                                if ui
+                                    .checkbox(&mut auto, "Swap every A4AF to this file (Auto)")
+                                    .clicked()
+                                {
+                                    // Set, not flipped: every file selected
+                                    // ends as this one now shows.
+                                    action =
+                                        Some((PartFileCmd::SetA4afAuto(auto), targets.clone()));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Swap every A4AF to any other file now").clicked() {
+                                    action = Some((PartFileCmd::SwapA4afOthers, targets.clone()));
+                                    ui.close_menu();
+                                }
+                            })
                         });
                         if categories.len() > 1 {
                             ui.menu_button("Set category", |ui| {
@@ -479,6 +562,19 @@ impl App {
                             details = Some(f.clone());
                             ui.close_menu();
                         }
+                        // `MP_VIEWFILECOMMENTS`: its Comments tab, when
+                        // there are some or Kad can be asked for notes.
+                        if ui
+                            .add_enabled(
+                                !f.comments.is_empty() || kad_up,
+                                egui::Button::new("Show all comments"),
+                            )
+                            .on_disabled_hover_text("No comments, and Kad is not connected to ask")
+                            .clicked()
+                        {
+                            show_comments = Some(pf_id(f));
+                            ui.close_menu();
+                        }
                         // `DownloadListCtrl`'s "Get NAME for this file".
                         if let Some(u) = stats_site_item(ui, &stats_site, Some(f.hash)) {
                             stats_page = Some(u);
@@ -499,28 +595,61 @@ impl App {
                             ui.close_menu();
                         }
                         // aMule's Preview: the .part file opened, where
-                        // the daemon is this machine.
+                        // the daemon is this machine; a completed file
+                        // opened as it is ("Open the file").
                         let part = here
-                            .then(|| crate::local::part_file(&f.path, &f.file_name, f.part_met_id))
+                            .then(|| {
+                                if f.is_complete() {
+                                    crate::local::completed_file(true, &f.path, &f.name)
+                                } else {
+                                    crate::local::part_file(&f.path, &f.file_name, f.part_met_id)
+                                }
+                            })
                             .flatten()
                             .filter(|p| p.exists());
                         // And only what aMule previews (`PreviewAvailable`).
-                        let why = crate::local::preview_available(
-                            &f.name,
-                            f.size,
-                            f.bars.as_ref().map(|b| b.gaps.as_slice()),
-                        );
+                        let why = if f.is_complete() {
+                            Ok(())
+                        } else {
+                            crate::local::preview_available(
+                                &f.name,
+                                f.size,
+                                f.bars.as_ref().map(|b| b.gaps.as_slice()),
+                            )
+                        };
                         let why_not = match (&part, why) {
                             (None, _) => "Only with a daemon on this machine",
                             (Some(_), Err(w)) => w,
                             (Some(_), Ok(())) => "",
                         };
                         if ui
-                            .add_enabled(why_not.is_empty(), egui::Button::new("Preview"))
+                            .add_enabled(why_not.is_empty(), egui::Button::new(preview_label(f)))
                             .on_disabled_hover_text(why_not)
                             .clicked()
                         {
                             preview = part;
+                            ui.close_menu();
+                        }
+                        // `MP_SHOWINFOLDER`: a completed file's folder,
+                        // where the daemon is this machine.
+                        let folder = here
+                            .then(|| {
+                                crate::local::completed_file(f.is_complete(), &f.path, &f.name)
+                            })
+                            .flatten()
+                            .filter(|p| p.exists())
+                            .map(|_| std::path::PathBuf::from(&f.path));
+                        if ui
+                            .add_enabled(
+                                folder.is_some(),
+                                egui::Button::new("Show in file manager"),
+                            )
+                            .on_disabled_hover_text(
+                                "Only a completed file, with a daemon on this machine",
+                            )
+                            .clicked()
+                        {
+                            preview = folder;
                             ui.close_menu();
                         }
                         if ui
@@ -535,7 +664,7 @@ impl App {
                                 downloads
                                     .iter()
                                     .filter(|f| sel.contains(&pf_id(f)))
-                                    .map(|f| f.ed2k_link.clone())
+                                    .map(|f| crate::links::plain(&f.ed2k_link).to_owned())
                                     .collect::<Vec<_>>()
                                     .join("\n"),
                             );
@@ -553,8 +682,30 @@ impl App {
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button("Cancel…").clicked() {
+                        if ui
+                            .add_enabled(gates.cancel, egui::Button::new("Cancel…"))
+                            .clicked()
+                        {
                             cancel = true;
+                            ui.close_menu();
+                        }
+                        // `MP_DELETEFROMDISK`: the finished ones, as the
+                        // shared files they now are; one still
+                        // downloading is cancelled instead.
+                        let finished = completed_shared(&one, &shared_now);
+                        if ui
+                            .add_enabled(
+                                f.is_complete() && can_delete && !finished.is_empty(),
+                                egui::Button::new("Delete file from disk…"),
+                            )
+                            .on_disabled_hover_text(if can_delete {
+                                "Only a completed file, once shared"
+                            } else {
+                                "The daemon does not delete files"
+                            })
+                            .clicked()
+                        {
+                            delete = Some(finished);
                             ui.close_menu();
                         }
                     },
@@ -583,6 +734,16 @@ impl App {
         if cancel {
             self.confirm_cancel = Some(sel);
         }
+        if clear_done {
+            self.clear_completed();
+        }
+        if delete.is_some() {
+            self.confirm_delete = delete;
+        }
+        if let Some(id) = show_comments {
+            self.downloads_table.selected = [id].into();
+            self.clients_tab = crate::app::ClientsTab::Comments;
+        }
         if let Some(text) = copy_links {
             copy(ui, text);
             self.notify(true, "Link copied");
@@ -609,6 +770,20 @@ impl App {
         }
         ui.separator();
         self.clients_panel(ui);
+    }
+
+    /// `MP_CLEARCOMPLETED`: the completed downloads taken off the list.
+    fn clear_completed(&mut self) {
+        let done: Vec<u32> = self
+            .downloads
+            .iter()
+            .filter(|f| f.is_complete())
+            .map(|f| f.ecid)
+            .collect();
+        if !done.is_empty() {
+            self.worker
+                .job(move |c| c.clear_completed(&done).map(|()| String::new()));
+        }
     }
 
     /// The search tabs (multi-search): the current search, then each the
@@ -2144,6 +2319,22 @@ impl App {
             .cloned()
             .collect();
         let shared = &shared_shown;
+        let conn = self
+            .stats
+            .as_ref()
+            .map(|s| s.conn.clone())
+            .unwrap_or_default();
+        let reachable = crate::links::reachable(&conn);
+        let identity = &self.identity;
+        // The selected files' links of one kind, a line each.
+        let source_links = |kind, sel: &std::collections::BTreeSet<u64>| {
+            shared
+                .iter()
+                .filter(|f| sel.contains(&sf_id(f)))
+                .map(|f| crate::links::link(&f.ed2k_link, &f.aich, kind, identity, &conn))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         // The files above, the selected one's comments below.
         let list_height = (ui.available_height() * 0.7).max(160.0);
         ui.allocate_ui(egui::vec2(ui.available_width(), list_height), |ui| {
@@ -2203,7 +2394,7 @@ impl App {
                         let links: Vec<String> = shared
                             .iter()
                             .filter(|x| sel.contains(&sf_id(x)))
-                            .map(|x| x.ed2k_link.clone())
+                            .map(|x| crate::links::plain(&x.ed2k_link).to_owned())
                             .collect();
                         export = Some(links);
                         ui.close_menu();
@@ -2276,10 +2467,80 @@ impl App {
                             shared
                                 .iter()
                                 .filter(|f| sel.contains(&sf_id(f)))
-                                .map(|f| f.ed2k_link.clone())
+                                .map(|f| crate::links::plain(&f.ed2k_link).to_owned())
                                 .collect::<Vec<_>>()
                                 .join("\n"),
                         );
+                        ui.close_menu();
+                    }
+                    // `MP_GETSOURCEED2KLINK`: with us as a source, which
+                    // needs others able to reach us.
+                    if ui
+                        .add_enabled(reachable, egui::Button::new("Copy ed2k link (source)"))
+                        .on_disabled_hover_text("You need a HighID to create a valid source link")
+                        .clicked()
+                    {
+                        copy_links = Some(source_links(crate::links::Kind::SOURCE, sel));
+                        ui.close_menu();
+                    }
+                    // `MP_GETCRYPTSOURCEDED2KLINK`: with our obfuscation
+                    // settings and user hash too.
+                    if ui
+                        .add_enabled(
+                            reachable,
+                            egui::Button::new("Copy ed2k link (source, with crypt options)"),
+                        )
+                        .on_disabled_hover_text("You need a HighID to create a valid source link")
+                        .clicked()
+                    {
+                        copy_links = Some(source_links(crate::links::Kind::SOURCE_CRYPT, sel));
+                        ui.close_menu();
+                    }
+                    // `MP_GETHOSTNAMESOURCEED2KLINK`: by our host name,
+                    // when one is set (the source left off while others
+                    // cannot reach us, as aMule leaves it off).
+                    let named = !identity.hostname.is_empty();
+                    if ui
+                        .add_enabled(named, egui::Button::new("Copy ed2k link (host name)"))
+                        .on_disabled_hover_text("No host name is set in the daemon's preferences")
+                        .clicked()
+                    {
+                        copy_links = Some(source_links(crate::links::Kind::HOSTNAME, sel));
+                        ui.close_menu();
+                    }
+                    // `MP_GETHOSTNAMECRYPTSOURCEED2KLINK`
+                    if ui
+                        .add_enabled(
+                            named,
+                            egui::Button::new("Copy ed2k link (host name, with crypt options)"),
+                        )
+                        .on_disabled_hover_text("No host name is set in the daemon's preferences")
+                        .clicked()
+                    {
+                        copy_links = Some(source_links(crate::links::Kind::HOSTNAME_CRYPT, sel));
+                        ui.close_menu();
+                    }
+                    // `MP_GETAICHED2KLINK`: with the file's AICH root,
+                    // once it has a complete AICH hash set.
+                    if ui
+                        .add_enabled(!f.aich.is_empty(), egui::Button::new("Copy ed2k link (AICH info)"))
+                        .on_disabled_hover_text("The file has no complete AICH hash set")
+                        .clicked()
+                    {
+                        copy_links = Some(source_links(crate::links::Kind::AICH, sel));
+                        ui.close_menu();
+                    }
+                    // `MP_GETAICHED2KLINKSRC`: both, on the same gate (the
+                    // source left off while others cannot reach us).
+                    if ui
+                        .add_enabled(
+                            !f.aich.is_empty(),
+                            egui::Button::new("Copy ed2k link (AICH info and source)"),
+                        )
+                        .on_disabled_hover_text("The file has no complete AICH hash set")
+                        .clicked()
+                    {
+                        copy_links = Some(source_links(crate::links::Kind::AICH_SOURCE, sel));
                         ui.close_menu();
                     }
                     if ui.button("Copy magnet link").clicked() {
@@ -2287,7 +2548,7 @@ impl App {
                             shared
                                 .iter()
                                 .filter(|f| sel.contains(&sf_id(f)))
-                                .map(|f| model::magnet_link(&f.name, &f.hash, f.size))
+                                .map(|f| crate::links::magnet(&f.name, &f.hash, f.size, &f.aich))
                                 .collect::<Vec<_>>()
                                 .join("\n"),
                         );
@@ -2304,11 +2565,7 @@ impl App {
                             ("Release", model::PR_RELEASE),
                             ("Auto", model::PR_AUTO),
                         ] {
-                            let now = if f.priority >= 10 {
-                                model::PR_AUTO
-                            } else {
-                                f.priority as u8
-                            };
+                            let now = priority_checked(f.priority);
                             if ui.radio(now == p, label).clicked() {
                                 prio = Some((
                                     p,
@@ -2786,11 +3043,22 @@ impl App {
                         server_details = Some(crate::details::server(s));
                         ui.close_menu();
                     }
-                    if ui.button("Connect to this server").clicked() {
+                    let gates = {
+                        let chosen: Vec<&Server> = servers
+                            .iter()
+                            .filter(|x| sel.contains(&server_id(x)))
+                            .collect();
+                        ServerMenu::of(&chosen, current)
+                    };
+                    if ui
+                        .add_enabled(gates.connect, egui::Button::new(gates.connect_label))
+                        .on_disabled_hover_text("One server at a time")
+                        .clicked()
+                    {
                         connect_to = Some((s.ip, s.port));
                         ui.close_menu();
                     }
-                    if ui.button("Copy ed2k link").clicked() {
+                    if ui.button(gates.copy_label).clicked() {
                         // Every server selected, as aMule copies them.
                         let links: Vec<String> = servers
                             .iter()
@@ -2827,17 +3095,26 @@ impl App {
                     };
                     ui.add_enabled_ui(!ecids.is_empty(), |ui| {
                         if ui
-                            .button(plural("Mark server as static", "Mark servers as static"))
+                            .add_enabled(
+                                gates.static_on,
+                                egui::Button::new(plural(
+                                    "Mark server as static",
+                                    "Mark servers as static",
+                                )),
+                            )
                             .clicked()
                         {
                             set_static = Some((ecids.clone(), true));
                             ui.close_menu();
                         }
                         if ui
-                            .button(plural(
-                                "Mark server as non-static",
-                                "Mark servers as non-static",
-                            ))
+                            .add_enabled(
+                                gates.static_off,
+                                egui::Button::new(plural(
+                                    "Mark server as non-static",
+                                    "Mark servers as non-static",
+                                )),
+                            )
                             .clicked()
                         {
                             set_static = Some((ecids.clone(), false));
@@ -3709,6 +3986,8 @@ impl App {
             },
         ];
         let mut dl = None;
+        let mut dl_in: Option<(Vec<model::Hash>, u32)> = None;
+        let categories = self.categories.clone();
         let mut copy_links = None;
         let mut related: Option<Vec<model::Hash>> = None;
         let mut comments = None;
@@ -3774,7 +4053,32 @@ impl App {
                     dl = Some(chosen.iter().map(|r| r.hash).collect::<Vec<_>>());
                     ui.close_menu();
                 }
-                if ui.button("Copy ed2k link").clicked() {
+                // `MP_MENU_CATS`: into a category named here, Main first.
+                ui.add_enabled_ui(categories.len() > 1, |ui| {
+                    ui.menu_button("Download in category", |ui| {
+                        for c in &categories {
+                            let name = if c.index == 0 {
+                                "Main"
+                            } else {
+                                c.title.as_str()
+                            };
+                            if ui.button(name).clicked() {
+                                dl_in = Some((chosen.iter().map(|r| r.hash).collect(), c.index));
+                                ui.close_menu();
+                            }
+                        }
+                    })
+                });
+                // Singular or plural, as the results chosen.
+                let single = chosen.len() == 1;
+                if ui
+                    .button(if single {
+                        "Copy ed2k link"
+                    } else {
+                        "Copy ed2k links"
+                    })
+                    .clicked()
+                {
                     copy_links = Some(
                         chosen
                             .iter()
@@ -3784,7 +4088,14 @@ impl App {
                     );
                     ui.close_menu();
                 }
-                if ui.button("Copy magnet link").clicked() {
+                if ui
+                    .button(if single {
+                        "Copy magnet link"
+                    } else {
+                        "Copy magnet links"
+                    })
+                    .clicked()
+                {
                     copy_links = Some(
                         chosen
                             .iter()
@@ -3794,13 +4105,18 @@ impl App {
                     );
                     ui.close_menu();
                 }
-                // `MP_GETCOMMENTS`: what others say of it.
+                // `MP_GETCOMMENTS`: what others say of it, for one
+                // result (it opens one window).
                 if ui
                     .add_enabled(
-                        !r.comments.is_empty(),
+                        single && !r.comments.is_empty(),
                         egui::Button::new("Show all comments"),
                     )
-                    .on_disabled_hover_text("Nobody has commented on it")
+                    .on_disabled_hover_text(if single {
+                        "Nobody has commented on it"
+                    } else {
+                        "For one result at a time"
+                    })
                     .clicked()
                 {
                     comments = Some(crate::details::result_comments(r));
@@ -3863,6 +4179,9 @@ impl App {
         if let Some(h) = dl {
             self.download(h);
         }
+        if let Some((h, cat)) = dl_in {
+            self.download_in(h, cat);
+        }
         if let Some(text) = copy_links {
             copy(ui, text);
             self.notify(true, "Link copied");
@@ -3880,13 +4199,17 @@ impl App {
     }
 
     fn download(&mut self, hashes: Vec<model::Hash>) {
+        self.download_in(hashes, self.search_category);
+    }
+
+    /// Download into category `cat`, while it still exists (else none).
+    fn download_in(&mut self, hashes: Vec<model::Hash>, cat: u32) {
         self.queued_here.extend(hashes.iter().copied());
         let n = hashes.len();
-        // The category chosen, while it still exists.
         let cat = self
             .categories
             .iter()
-            .find(|c| c.index == self.search_category)
+            .find(|c| c.index == cat)
             .map_or(0, |c| c.index);
         self.worker.job(move |c| {
             c.download_search_results(&hashes, cat as u8)
@@ -4268,6 +4591,40 @@ fn friend_filter_text(f: &remule_ec::updates::Friend) -> String {
 
 /// The downloads shown, summed: how many, their size and what is done of
 /// it, the speed, the sources and those transferring.
+/// The Preview entry's label, as `CDownloadListCtrl` sets it: the `.part`
+/// file named ("Preview [001.part]"), or "Open the file" once complete.
+pub fn preview_label(f: &PartFile) -> String {
+    if f.is_complete() {
+        return "Open the file".to_owned();
+    }
+    let part = if f.file_name.is_empty() {
+        format!("{:03}.part", f.part_met_id)
+    } else {
+        f.file_name.clone()
+    };
+    format!("Preview [{part}]")
+}
+
+/// The completed downloads among `files`, as the shared files they
+/// became (by hash): what deleting them from disk addresses.
+pub fn completed_shared(files: &[&PartFile], shared: &[SharedFile]) -> Vec<SharedFile> {
+    files
+        .iter()
+        .filter(|f| f.is_complete())
+        .filter_map(|f| shared.iter().find(|s| s.hash == f.hash).cloned())
+        .collect()
+}
+
+/// The priority a menu checks: Auto for one the daemon sets itself (told
+/// with 10 added), else the one set.
+pub fn priority_checked(priority: u64) -> u8 {
+    if priority >= 10 {
+        model::PR_AUTO
+    } else {
+        priority as u8
+    }
+}
+
 pub fn downloads_totals(files: &[PartFile]) -> String {
     let size: u64 = files.iter().map(|f| f.size).sum();
     let done: u64 = files.iter().map(|f| f.completed.min(f.size)).sum();
@@ -4544,6 +4901,17 @@ impl App {
             Some(crate::chat::ChatAction::Captcha(to, id, text)) => {
                 self.worker.chat_captcha(to, id, text)
             }
+            Some(crate::chat::ChatAction::AddFriend {
+                hash,
+                ip,
+                port,
+                name,
+            }) => {
+                self.worker.job(move |c| {
+                    c.friend_add_peer(hash, ip, port, &name)
+                        .map(|()| "Friend added".to_owned())
+                });
+            }
             Some(crate::chat::ChatAction::Befriend(ecid)) => {
                 self.worker.job(move |c| {
                     c.friend_add_client(ecid)
@@ -4557,11 +4925,15 @@ impl App {
             ui.strong("Friends");
             ui.separator();
             ui.label("Add:");
-            ui.add(
+            let addr = ui.add(
                 egui::TextEdit::singleline(&mut self.new_friend_addr)
                     .hint_text("ip:port")
                     .desired_width(150.0),
             );
+            // "Add a friend" from the list's menu: the address to type.
+            if std::mem::take(&mut self.add_friend_asked) {
+                addr.request_focus();
+            }
             ui.add(
                 egui::TextEdit::singleline(&mut self.new_friend_name)
                     .hint_text("name (optional)")
@@ -4634,6 +5006,7 @@ impl App {
         let mut remove = None;
         let mut slot = None;
         let mut browse = None;
+        let mut add_friend = false;
         let mut friend_details = None;
         let clients = &self.clients;
         let mut write = None;
@@ -4682,13 +5055,10 @@ impl App {
                     browse = Some(f.ecid);
                     ui.close_menu();
                 }
-                let label = if f.friend_slot {
-                    "Take back the friend slot"
-                } else {
-                    "Give the friend slot"
-                };
-                if ui.button(label).clicked() {
-                    slot = Some((f.ecid, !f.friend_slot));
+                // `MP_FRIENDSLOT`, checked while the friend holds it.
+                let mut held = f.friend_slot;
+                if ui.checkbox(&mut held, "Establish friend slot").clicked() {
+                    slot = Some((f.ecid, held));
                     ui.close_menu();
                 }
                 if ui.button("Copy address").clicked() {
@@ -4696,6 +5066,11 @@ impl App {
                     ui.close_menu();
                 }
                 ui.separator();
+                // `MP_ADDFRIEND`: another, by address.
+                if ui.button("Add a friend…").clicked() {
+                    add_friend = true;
+                    ui.close_menu();
+                }
                 if ui.button("Remove friend").clicked() {
                     remove = Some(f.ecid);
                     ui.close_menu();
@@ -4704,6 +5079,9 @@ impl App {
         );
         if friend_details.is_some() {
             self.details = friend_details;
+        }
+        if add_friend {
+            self.add_friend_asked = true;
         }
         if let Some(ecid) = browse {
             self.worker.job(move |c| {
@@ -4793,6 +5171,106 @@ mod tree_tests {
 mod state_tests {
     use super::StateFilter;
     use remule_ec::model::{PartFile, PS_COMPLETE, PS_PAUSED};
+
+    /// The server menu as aMule sets it for the servers chosen.
+    #[test]
+    fn the_server_menu_follows_the_servers_chosen() {
+        let sv = |n: u8, is_static: bool| remule_ec::model::Server {
+            ip: [10, 0, 0, n],
+            port: 4661,
+            is_static,
+            ..Default::default()
+        };
+        let (a, b) = (sv(1, false), sv(2, true));
+        let on_a = Some(super::server_id(&a));
+        let one = super::ServerMenu::of(&[&a], on_a);
+        assert_eq!(
+            (
+                one.connect,
+                one.connect_label,
+                one.static_on,
+                one.static_off
+            ),
+            (true, "Reconnect to server", true, false)
+        );
+        assert_eq!(
+            super::ServerMenu::of(&[&b], on_a).connect_label,
+            "Connect to server"
+        );
+        let both = super::ServerMenu::of(&[&a, &b], on_a);
+        assert_eq!(
+            (
+                both.connect,
+                both.static_on,
+                both.static_off,
+                both.copy_label
+            ),
+            (false, true, true, "Copy ed2k links")
+        );
+    }
+
+    /// Preview names the .part file; a finished one is opened.
+    #[test]
+    fn preview_is_labelled_as_amule_labels_it() {
+        let mut f = PartFile {
+            part_met_id: 7,
+            ..Default::default()
+        };
+        assert_eq!(super::preview_label(&f), "Preview [007.part]");
+        f.file_name = "012.part".into();
+        assert_eq!(super::preview_label(&f), "Preview [012.part]");
+        f.status = PS_COMPLETE;
+        assert_eq!(super::preview_label(&f), "Open the file");
+    }
+
+    /// Only finished downloads are deleted, as the shared files they are.
+    #[test]
+    fn finished_downloads_are_deleted_as_shared_files() {
+        let pf = |h: u8, status: u64| PartFile {
+            hash: [h; 16],
+            status,
+            ..Default::default()
+        };
+        let (done, going, gone) = (pf(1, PS_COMPLETE), pf(2, 0), pf(3, PS_COMPLETE));
+        let shared: Vec<_> = [1u8, 2]
+            .iter()
+            .map(|&h| remule_ec::model::SharedFile {
+                hash: [h; 16],
+                ecid: u32::from(h),
+                ..Default::default()
+            })
+            .collect();
+        let out = super::completed_shared(&[&done, &going, &gone], &shared);
+        assert_eq!(out.iter().map(|s| s.ecid).collect::<Vec<_>>(), [1]);
+    }
+
+    /// Auto checked for a priority the daemon sets itself.
+    #[test]
+    fn the_priority_set_is_checked() {
+        use remule_ec::model::{PR_AUTO, PR_HIGH, PR_LOW};
+        assert_eq!(super::priority_checked(u64::from(PR_HIGH)), PR_HIGH);
+        assert_eq!(super::priority_checked(10 + u64::from(PR_LOW)), PR_AUTO);
+    }
+
+    /// The menu's entries as aMule enables them for the file clicked.
+    #[test]
+    fn a_downloads_menu_follows_its_state() {
+        let g = |status: u64, stopped: bool| {
+            let d = super::DownloadGates::of(&PartFile {
+                status,
+                stopped,
+                ..Default::default()
+            });
+            (d.stop, d.pause, d.resume, d.cancel)
+        };
+        assert_eq!(g(0, false), (true, true, false, true), "downloading");
+        assert_eq!(g(PS_PAUSED, false), (true, false, true, true), "paused");
+        assert_eq!(g(PS_PAUSED, true), (false, false, true, true), "stopped");
+        assert_eq!(g(4, false), (false, false, true, true), "in error");
+        assert_eq!(g(5, false), (true, true, true, true), "out of space");
+        assert_eq!(g(PS_COMPLETE, false), (false, false, false, false));
+        assert_eq!(g(10, false), (false, false, false, false), "allocating");
+    }
 
     /// As `CheckShowItemInGivenCat` sorts them: by state, by type, and
     /// All others only uncategorised ones in the All tab.

@@ -66,7 +66,7 @@ pub fn download(f: &PartFile, now: u64) -> Details {
     if f.part_met_id > 0 {
         rows.push(("Part file", format!("{:03}.part.met", f.part_met_id)));
     }
-    rows.push(("ed2k link", f.ed2k_link.clone()));
+    rows.push(("ed2k link", crate::links::plain(&f.ed2k_link).to_owned()));
     (format!("Download: {}", f.name), rows)
 }
 
@@ -189,7 +189,7 @@ pub fn shared(f: &SharedFile) -> Details {
     if !media.is_empty() {
         rows.push(("Media", media.join(" · ")));
     }
-    rows.push(("ed2k link", f.ed2k_link.clone()));
+    rows.push(("ed2k link", crate::links::plain(&f.ed2k_link).to_owned()));
     (format!("Shared file: {}", f.name), rows)
 }
 

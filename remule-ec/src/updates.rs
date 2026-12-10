@@ -670,9 +670,21 @@ impl Client {
 
     /// `EC_TAG_FRIEND_ADD`: a friend by its address (and name, if given).
     pub fn friend_add(&mut self, ip: [u8; 4], port: u16, name: &str) -> Result<(), Error> {
+        self.friend_add_peer([0; 16], ip, port, name)
+    }
+
+    /// `EC_TAG_FRIEND_ADD` with the peer's user hash too, as amulegui adds
+    /// one from a conversation (all zero when not known).
+    pub fn friend_add_peer(
+        &mut self,
+        hash: Hash,
+        ip: [u8; 4],
+        port: u16,
+        name: &str,
+    ) -> Result<(), Error> {
         let p = Packet::new(EC_OP_FRIEND).with(
             Tag::empty(EC_TAG_FRIEND_ADD)
-                .with(Tag::hash(EC_TAG_FRIEND_HASH, [0; 16]))
+                .with(Tag::hash(EC_TAG_FRIEND_HASH, hash))
                 .with(Tag::int(EC_TAG_FRIEND_IP, u32::from_le_bytes(ip).into()))
                 .with(Tag::int(EC_TAG_FRIEND_PORT, port.into()))
                 .with(Tag::string(EC_TAG_FRIEND_NAME, name)),

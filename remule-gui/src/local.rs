@@ -29,6 +29,13 @@ pub fn part_file(dir: &str, file_name: &str, part_met_id: u64) -> Option<PathBuf
     Some(Path::new(dir).join(name))
 }
 
+/// A completed download's file (`ResolvePath`): its name in the folder
+/// the daemon moved it to. None while it downloads: its `.part` in the
+/// temp folder is not what opening or showing it means.
+pub fn completed_file(complete: bool, dir: &str, name: &str) -> Option<PathBuf> {
+    (complete && !dir.is_empty() && !name.is_empty()).then(|| Path::new(dir).join(name))
+}
+
 /// A web page opened in the desktop's browser (`LaunchUrl`): an http or
 /// https URL only.
 pub fn open_url(url: &str) -> Result<(), String> {
@@ -101,6 +108,17 @@ pub fn stats_url(base: &str, hash_hex: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a completed download is found where it was moved.
+    #[test]
+    fn a_completed_download_is_in_its_folder() {
+        assert_eq!(
+            completed_file(true, "/in", "a.iso"),
+            Some(Path::new("/in").join("a.iso"))
+        );
+        assert_eq!(completed_file(false, "/tmp", "a.iso"), None);
+        assert_eq!(completed_file(true, "", "a.iso"), None);
+    }
 
     #[test]
     fn only_web_pages_are_opened_as_urls() {

@@ -815,9 +815,13 @@ pub fn part_status_text(status: u64, stopped: bool, sources_xfer: u64) -> &'stat
 }
 
 pub const PS_READY: u64 = 0;
+pub const PS_EMPTY: u64 = 1;
+pub const PS_ERROR: u64 = 4;
+pub const PS_INSUFFICIENT: u64 = 5;
 pub const PS_PAUSED: u64 = 7;
 pub const PS_COMPLETING: u64 = 8;
 pub const PS_COMPLETE: u64 = 9;
+pub const PS_ALLOCATING: u64 = 10;
 
 /// Download priority (`PR_*`); the daemon adds 10 when it is automatic.
 pub fn priority_text(prio: u64) -> &'static str {

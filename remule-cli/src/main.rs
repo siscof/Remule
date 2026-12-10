@@ -17,7 +17,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use ed2k_types::tags::FileType;
 use remule_cli::inspect::{self, Outcome};
-use remule_cli::{download, import, kad, server, share};
+use remule_cli::{download, ed2k, import, kad, server, share};
 
 #[derive(Parser)]
 #[command(
@@ -258,6 +258,24 @@ enum Command {
         /// keeps each one's own).
         #[arg(long, default_value_t = 0)]
         category: u32,
+    },
+    /// Hand links to the client running on a config directory, remuled or
+    /// aMule, as aMule's ed2k tool does (through its ED2KLinks file).
+    Ed2k {
+        /// ed2k:// file, server and serverlist links, and magnet links.
+        links: Vec<String>,
+        /// Queue every link of this eMule collection (repeatable).
+        #[arg(short = 'e', long = "emulecollection", value_name = "FILE")]
+        collections: Vec<PathBuf>,
+        /// Only print the links of this eMule collection (repeatable).
+        #[arg(short, long, value_name = "FILE")]
+        list: Vec<PathBuf>,
+        /// Into this category (its number).
+        #[arg(short = 't', long, default_value_t = 0)]
+        category: u32,
+        /// The client's config directory (default: ~/.aMule).
+        #[arg(short, long = "config-dir")]
+        config: Option<PathBuf>,
     },
     /// List a peer's shared files ("View Files"), folder by folder when it
     /// shares by folder.
@@ -523,6 +541,31 @@ fn main() -> ExitCode {
             wait,
             obfuscated,
         } => run_async(server::ping(server, Duration::from_secs(wait), obfuscated)),
+        Command::Ed2k {
+            links,
+            collections,
+            list,
+            category,
+            config,
+        } => {
+            let Some(config) = config.or_else(default_config_dir) else {
+                eprintln!("remule: no config directory given and no home directory found");
+                return ExitCode::from(2);
+            };
+            match ed2k::run(ed2k::Ed2kArgs {
+                links,
+                collections,
+                list,
+                category,
+                config,
+            }) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         Command::Browse {
             peer,
             user,

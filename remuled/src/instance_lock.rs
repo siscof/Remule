@@ -94,8 +94,39 @@ pub fn acquire(dir: &Path, kind: &str) -> Taken {
     Taken::Acquired(InstanceLock { path, file })
 }
 
-/// Elsewhere there is no lock yet: always taken.
-#[cfg(not(unix))]
+/// On Windows (`wxSingleInstanceChecker`'s place): the file opened with no
+/// sharing, which Windows refuses to any other opener, this process's
+/// included, while it is open; refused that way, another holds it.
+#[cfg(windows)]
+pub fn acquire(dir: &Path, kind: &str) -> Taken {
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    /// `ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION`.
+    const SHARING: [i32; 2] = [32, 33];
+    let path = dir.join(FILE);
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(&path)
+    {
+        Ok(mut file) => {
+            let _ = file.set_len(0);
+            let _ = write!(file, "{}\n{kind}\n", std::process::id());
+            Taken::Acquired(InstanceLock { path, file })
+        }
+        Err(e) if e.raw_os_error().is_some_and(|c| SHARING.contains(&c)) => Taken::Held {
+            pid: None,
+            kind: String::new(),
+        },
+        Err(e) => Taken::Error(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Elsewhere there is no lock: always taken.
+#[cfg(not(any(unix, windows)))]
 pub fn acquire(dir: &Path, _kind: &str) -> Taken {
     match std::fs::OpenOptions::new()
         .write(true)
@@ -137,6 +168,22 @@ mod tests {
             (Some(123), "remuled".into())
         );
         assert_eq!(parse_holder("x"), (None, String::new()));
+    }
+
+    /// On Windows, a second taker is refused while the first holds it,
+    /// and takes it once let go.
+    #[cfg(windows)]
+    #[test]
+    fn a_second_daemon_is_refused_on_windows() {
+        let dir = std::env::temp_dir().join(format!("remuled-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let Taken::Acquired(lock) = acquire(&dir, "remuled") else {
+            panic!("not acquired");
+        };
+        assert!(matches!(acquire(&dir, "other"), Taken::Held { .. }));
+        drop(lock);
+        assert!(matches!(acquire(&dir, "remuled"), Taken::Acquired(_)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A second taker on the same directory is told who holds it. (fcntl

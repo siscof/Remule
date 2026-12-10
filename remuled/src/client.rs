@@ -788,6 +788,51 @@ async fn take_download(add: Added, s: Starting<'_>) {
     }
 }
 
+/// `ED2KLinks` in `dir` looked at once a second: its links handed on as
+/// [`Control::AddLink`] (the reply only logged), until the client is gone.
+async fn read_links_file(dir: PathBuf, control: mpsc::UnboundedSender<Control>) {
+    let mut every = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        every.tick().await;
+        if control.is_closed() {
+            return;
+        }
+        let d = dir.clone();
+        let links = match tokio::task::spawn_blocking(move || crate::links_file::take(&d)).await {
+            Ok(Ok(l)) => l,
+            Ok(Err(_)) => {
+                warn!("Failed to open ED2KLinks file.");
+                continue;
+            }
+            Err(_) => continue,
+        };
+        let mut failed = 0;
+        for (link, category) in links {
+            let (reply, rx) = oneshot::channel();
+            if control
+                .send(Control::AddLink {
+                    link,
+                    category,
+                    reply,
+                })
+                .is_err()
+            {
+                return;
+            }
+            if !rx.await.unwrap_or(false) {
+                failed += 1;
+            }
+        }
+        // `AddLinks`' one alert for the lot.
+        if failed > 0 {
+            warn!(
+                "Could not add {failed} link{} (see log for details).",
+                if failed == 1 { "" } else { "s" }
+            );
+        }
+    }
+}
+
 /// `CDownloadQueue::AddLink` for an ed2k file link: a new download in the
 /// temp directory, or more sources for one already there. `None` (with the
 /// reason logged as aMule logs it) when the link is not taken.
@@ -1453,7 +1498,13 @@ pub async fn run(
     let history = Arc::new(Mutex::new(crate::graphs::History::new()));
     // Changes to the downloads applied, for the views EC answers from.
     let download_changes = Arc::new(ec::DownloadChanges::new(0));
-    let mut ec_control: Option<mpsc::UnboundedReceiver<Control>> = None;
+    // What external connections ask, and the links handed over in
+    // `ED2KLinks`: one channel, there with EC or without.
+    let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+    let mut ec_control: Option<mpsc::UnboundedReceiver<Control>> = Some(ctl_rx);
+    // `AddLinksFromFile`, once a second: each link added as one given
+    // over EC is.
+    tokio::spawn(read_links_file(c.config.clone(), ctl_tx.clone()));
     if let Some(e) = &c.ec {
         // `GetCatPath`: each category's folder for its finished downloads.
         let _ = cmd.send(Command::SetCategoryDirs(e.prefs.category_dirs()));
@@ -1462,7 +1513,6 @@ pub async fn run(
         let _ = cmd.send(Command::SetTuning(e.prefs.tuning()));
         if let Some(l) = ec::listen(e).await {
             let (tx, rx) = watch::channel(Status::default());
-            let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
             let identity = remule_ec::server::Identity {
                 version: concat!("remuled ", env!("CARGO_PKG_VERSION")).into(),
                 session_id: rand::random(),
@@ -1477,7 +1527,6 @@ pub async fn run(
                 download_changes.clone(),
             ));
             ec_view = Some(tx);
-            ec_control = Some(ctl_rx);
         }
     }
     // For the EC view: the server logged into and since when, when Kad

@@ -466,6 +466,51 @@ async fn the_daemon_shares_from_an_amule_directory() {
     assert!(amule.join("Incoming").is_dir() && amule.join("Temp").is_dir());
 }
 
+/// `AddLinksFromFile`: links appended to `ED2KLinks` in the config
+/// directory, as aMule's `ed2k` tool writes them, become downloads of the
+/// running daemon (EC off), and the file is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn links_handed_over_in_ed2klinks_are_added() {
+    let d = TempDir::new("links");
+    let amule = d.0.join("amule");
+    std::fs::create_dir_all(&amule).unwrap();
+    let port = free_port();
+    std::fs::write(
+        amule.join("amule.conf"),
+        format!("[eMule]\nPort={port}\nConnectToKad=0\nConnectToED2K=0\n"),
+    )
+    .unwrap();
+    let loaded = config::load(&amule).unwrap();
+    let temp = loaded.client.temp.clone();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let daemon = tokio::spawn(client::run(loaded.client, Vec::new(), Vec::new(), async {
+        let _ = stop_rx.await;
+    }));
+    let links = [
+        format!("ed2k://|file|one.bin|1000|{}|/", "a1".repeat(16)),
+        format!("ed2k://|file|two.bin|2000|{}|/", "b2".repeat(16)),
+    ];
+    crate::links_file::append(&amule, &links, 0).unwrap();
+    let mets = || {
+        std::fs::read_dir(&temp)
+            .map(|r| {
+                r.filter_map(Result::ok)
+                    .filter(|e| e.file_name().to_string_lossy().ends_with(".part.met"))
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    let mut tries = 0;
+    while mets() < 2 {
+        tries += 1;
+        assert!(tries < 100, "the links were never added");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!amule.join(crate::links_file::FILE).exists());
+    stop_tx.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
+}
+
 /// A scripted eD2k server for [`the_daemon_logs_in_again_when_the_server_drops_it`]:
 /// each connection's login is answered with `OP_IDCHANGE`; what arrives is
 /// reported as (connection number, opcode). The first connection is closed

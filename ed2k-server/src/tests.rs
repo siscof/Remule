@@ -212,6 +212,21 @@ fn login_packet() {
     assert_eq!(packets::ed2k_version(3, 2, 0), 0x6_0800);
 }
 
+/// `ED2KAcceleratedPublication`: a fifth tag, named by string, last.
+#[test]
+fn login_asks_for_the_offer_files_advertisement() {
+    let mut info = LoginInfo::new(Md4Hash([7; 16]), 4662, "remule");
+    let plain = packets::login(&info).unwrap().payload;
+    info.offer_files_v1 = true;
+    let p = packets::login(&info).unwrap().payload;
+    assert_eq!(p[22..26], 5u32.to_le_bytes());
+    assert_eq!(p[..22], plain[..22]);
+    assert_eq!(p[26..plain.len()], plain[26..]);
+    let mut tail = Writer::new();
+    tail.u8(3).u16(12).bytes(b"offerfiles_v").u32(1);
+    assert_eq!(p[plain.len()..], tail.into_bytes());
+}
+
 #[test]
 fn user_hash_markers() {
     let h = packets::new_user_hash(&mut rand::thread_rng());

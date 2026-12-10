@@ -110,6 +110,25 @@ pub fn split(cmd: &str) -> Vec<String> {
     out
 }
 
+/// `CastSecondsToHM`, as `%DLACTIVETIME` gives the time: "05 secs",
+/// "4:05 mins", "1:02 hours", "2 days 03:04 hours".
+pub fn seconds_to_hm(count: u64) -> String {
+    if count < 60 {
+        format!("{count:02} secs")
+    } else if count < 3600 {
+        format!("{}:{:02} mins", count / 60, count % 60)
+    } else if count < 86_400 {
+        format!("{}:{:02} hours", count / 3600, count % 3600 / 60)
+    } else {
+        format!(
+            "{} days {:02}:{:02} hours",
+            count / 86_400,
+            count % 86_400 / 3600,
+            count % 3600 / 60
+        )
+    }
+}
+
 /// Why a command was not run (`ExternalCommand::RejectionReason`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rejection {
@@ -271,6 +290,14 @@ mod tests {
         );
         assert_eq!(split(r#"echo pre"fix"post ''"#), ["echo", "prefixpost", ""]);
         assert!(split("   ").is_empty());
+    }
+
+    /// Times as aMule writes them for %DLACTIVETIME.
+    #[test]
+    fn times_are_written_as_amule_writes_them() {
+        assert_eq!(seconds_to_hm(5), "05 secs");
+        assert_eq!(seconds_to_hm(245), "4:05 mins");
+        assert_eq!(seconds_to_hm(90_061), "1 days 01:01 hours");
     }
 
     /// Values go into data words only, never as one word split again.

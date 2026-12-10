@@ -89,25 +89,6 @@ pub fn out_of_space(free: u64, min_free: u64) -> bool {
     free < min_free.max(ed2k_types::ed2k::PARTSIZE)
 }
 
-/// `CastSecondsToHM`, as `%DLACTIVETIME` gives the time: "05 secs",
-/// "4:05 mins", "1:02 hours", "2 days 03:04 hours".
-pub fn seconds_to_hm(count: u64) -> String {
-    if count < 60 {
-        format!("{count:02} secs")
-    } else if count < 3600 {
-        format!("{}:{:02} mins", count / 60, count % 60)
-    } else if count < 86_400 {
-        format!("{}:{:02} hours", count / 3600, count % 3600 / 60)
-    } else {
-        format!(
-            "{} days {:02}:{:02} hours",
-            count / 86_400,
-            count % 86_400 / 3600,
-            count % 3600 / 60
-        )
-    }
-}
-
 /// `%FILE`, `%NAME`, `%HASH`, `%SIZE` and `%DLACTIVETIME` of a download
 /// completed into `path`.
 pub fn completed_values(
@@ -126,7 +107,10 @@ pub fn completed_values(
         ),
         ("HASH", hash.to_string().to_uppercase()),
         ("SIZE", size.to_string()),
-        ("DLACTIVETIME", seconds_to_hm(dl_active_secs)),
+        (
+            "DLACTIVETIME",
+            ed2k_formats::user_events::seconds_to_hm(dl_active_secs),
+        ),
     ]
 }
 
@@ -149,8 +133,6 @@ mod tests {
         assert_eq!(get("HASH"), "AB".repeat(16));
         assert_eq!(get("SIZE"), "1234");
         assert_eq!(get("DLACTIVETIME"), "1:02 hours");
-        assert_eq!(seconds_to_hm(5), "05 secs");
-        assert_eq!(seconds_to_hm(90_061), "1 days 01:01 hours");
     }
 
     /// Out of space under the least kept, never under a part.

@@ -102,6 +102,35 @@ pub struct Settings {
     /// Rows re-sorted as their values change (aMule's "Live column
     /// sorting"); off, they stay put until a header is clicked.
     pub live_sort: bool,
+    /// aMule's GUI commands for the user events this window sees: on or
+    /// off, and the command (`/UserEvents/<Event>/GUIEnabled`, `GUICommand`).
+    pub event_commands: Vec<EventCommand>,
+}
+
+/// A user event's GUI command.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct EventCommand {
+    /// `CUserEvents::GetKey`: "DownloadCompleted", "NewChatSession".
+    pub key: String,
+    pub enabled: bool,
+    pub command: String,
+}
+
+/// The events a remote GUI sees, as amulegui runs GUI commands for them.
+pub const GUI_EVENTS: [ed2k_formats::user_events::Event; 2] = [
+    ed2k_formats::user_events::Event::DownloadCompleted,
+    ed2k_formats::user_events::Event::NewChatSession,
+];
+
+impl Settings {
+    /// The command set and on for `event`.
+    pub fn event_command(&self, event: ed2k_formats::user_events::Event) -> Option<&str> {
+        self.event_commands
+            .iter()
+            .find(|c| c.key == event.key() && c.enabled && !c.command.trim().is_empty())
+            .map(|c| c.command.as_str())
+    }
 }
 
 /// What the Desktop menu offers to open with remule-gui.
@@ -205,6 +234,7 @@ impl Default for Settings {
             desktop_notify: false,
             force_zlib: false,
             live_sort: true,
+            event_commands: Vec::new(),
             sorting: Default::default(),
             hidden_columns: Default::default(),
             search_history: Vec::new(),
@@ -269,10 +299,17 @@ fn selected_links(app: &App, page: Page) -> Vec<String> {
 
 /// The downloads complete now that were known and not complete before.
 pub fn newly_completed(before: &[PartFile], now: &[PartFile]) -> Vec<String> {
+    completed_files(before, now)
+        .into_iter()
+        .map(|f| f.name.clone())
+        .collect()
+}
+
+/// The downloads complete in `now` that were not in `before`.
+pub fn completed_files<'a>(before: &[PartFile], now: &'a [PartFile]) -> Vec<&'a PartFile> {
     now.iter()
         .filter(|f| f.is_complete())
         .filter(|f| before.iter().any(|b| b.hash == f.hash && !b.is_complete()))
-        .map(|f| f.name.clone())
         .collect()
 }
 
@@ -729,6 +766,8 @@ pub struct App {
     pub confirm: Option<crate::pages::Confirm>,
     /// "Clear search history" asked, not yet answered.
     pub confirm_clear_history: bool,
+    /// The event commands window is open.
+    pub events_open: bool,
 
     pub shared: Vec<SharedFile>,
     pub shared_table: TableState,
@@ -962,6 +1001,7 @@ impl App {
             confirm_delete: None,
             confirm: None,
             confirm_clear_history: false,
+            events_open: false,
             shared: Vec::new(),
             // The media columns hidden until asked for, as aMule has them.
             shared_table: TableState::sorted_by(0, false).with_hidden(14..20),
@@ -1224,6 +1264,33 @@ impl App {
                     self.downloads_table
                         .retain(|id| d.iter().any(|f| u64::from(f.ecid) == id));
                     if self.downloads_seen {
+                        // amulegui's GUI command for Download completed,
+                        // %FILE empty as on a remote GUI.
+                        if let Some(cmd) = self
+                            .settings
+                            .event_command(ed2k_formats::user_events::Event::DownloadCompleted)
+                            .map(str::to_owned)
+                        {
+                            for f in completed_files(&self.downloads, &d) {
+                                let values = [
+                                    ("FILE", String::new()),
+                                    ("NAME", f.name.clone()),
+                                    ("HASH", remule_ec::model::hash_hex(&f.hash)),
+                                    ("SIZE", f.size.to_string()),
+                                    (
+                                        "DLACTIVETIME",
+                                        ed2k_formats::user_events::seconds_to_hm(f.download_active),
+                                    ),
+                                ];
+                                if let Err(e) = crate::local::run_event_command(
+                                    ed2k_formats::user_events::Event::DownloadCompleted,
+                                    &cmd,
+                                    &values,
+                                ) {
+                                    self.log.push_back(e);
+                                }
+                            }
+                        }
                         for name in newly_completed(&self.downloads, &d) {
                             self.log.push_back(format!("Download completed: {name}"));
                             self.notify(true, format!("Download completed: {name}"));
@@ -1472,6 +1539,10 @@ impl App {
                     ui.label(RichText::new("An empty name offers none.").weak());
                 });
                 // aMule's "Register aMule for ed2k:// links" and the like.
+                if ui.button("Event commands…").clicked() {
+                    self.events_open = true;
+                    ui.close_menu();
+                }
                 ui.menu_button("Desktop", |ui| {
                     // `AutostartManager`'s "Start aMule automatically when I
                     // log in".
@@ -1542,6 +1613,48 @@ impl App {
     /// An upload or download limit set (KiB/s, 0 for none): the core
     /// settings read afresh, only that limit changed, and the limits the
     /// daemon then has told (a low upload limit caps the download one).
+    /// aMule's Events page, the GUI's side: a command for each event the
+    /// window sees, with the variables it may use.
+    fn events_window(&mut self, ctx: &egui::Context) {
+        if !self.events_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Event commands")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                ui.label("A command run on this computer when an event happens; %VARIABLES are filled in, each as one argument (no shell).");
+                for e in GUI_EVENTS {
+                    let i = match self.settings.event_commands.iter().position(|c| c.key == e.key()) {
+                        Some(i) => i,
+                        None => {
+                            self.settings.event_commands.push(EventCommand {
+                                key: e.key().to_owned(),
+                                ..Default::default()
+                            });
+                            self.settings.event_commands.len() - 1
+                        }
+                    };
+                    let c = &mut self.settings.event_commands[i];
+                    ui.separator();
+                    ui.checkbox(&mut c.enabled, e.name());
+                    ui.add_enabled(
+                        c.enabled,
+                        egui::TextEdit::singleline(&mut c.command)
+                            .hint_text("command")
+                            .desired_width(f32::INFINITY),
+                    );
+                    let vars: Vec<String> = e.vars().iter().map(|v| format!("%{v}")).collect();
+                    ui.label(RichText::new(vars.join("  ")).weak());
+                }
+            });
+        if !open {
+            self.events_open = false;
+        }
+    }
+
     /// The dialog in front closed, nothing done: the questions first, then
     /// the editors, then the windows that only show. Whether one was.
     fn close_front_dialog(&mut self) -> bool {
@@ -2194,6 +2307,7 @@ impl eframe::App for App {
         self.delete_dialog(ctx);
         self.confirm_dialog(ctx);
         self.clear_history_dialog(ctx);
+        self.events_window(ctx);
         self.prefs_dialog(ctx);
         self.category_dialog(ctx);
         self.comment_dialog(ctx);
@@ -2327,6 +2441,28 @@ mod settings_tests {
             (f.text.as_str(), f.file_type, f.kind),
             ("", 0, remule_ec::model::SearchKind::Kad)
         );
+    }
+
+    /// Only a command set on and not blank is run.
+    #[test]
+    fn an_event_command_is_run_only_when_set() {
+        use ed2k_formats::user_events::Event;
+        let mut s = Settings::default();
+        s.event_commands.push(super::EventCommand {
+            key: "DownloadCompleted".into(),
+            enabled: true,
+            command: "notify-send %NAME".into(),
+        });
+        s.event_commands.push(super::EventCommand {
+            key: "NewChatSession".into(),
+            enabled: false,
+            command: "beep".into(),
+        });
+        assert_eq!(
+            s.event_command(Event::DownloadCompleted),
+            Some("notify-send %NAME")
+        );
+        assert_eq!(s.event_command(Event::NewChatSession), None);
     }
 
     /// Closing asks only when asked to, and once answered goes on.

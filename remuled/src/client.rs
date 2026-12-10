@@ -2797,6 +2797,15 @@ pub async fn run(
                 if last_disk_check.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(60)) {
                     last_disk_check = Some(now);
                     if let Some(free) = crate::disk::free_space(&c.temp) {
+                        // `CheckDiskspace`: below the least (a part at
+                        // least), the Out of space event, the temp
+                        // folder's partition named.
+                        if crate::user_events::out_of_space(free, c.min_free_space) {
+                            c.user_events.fire(
+                                ed2k_formats::user_events::Event::OutOfDiskSpace,
+                                &[("PARTITION", c.temp.display().to_string())],
+                            );
+                        }
                         let _ = cmd.send(Command::CheckDiskSpace { free, min_free: c.min_free_space });
                     }
                 }

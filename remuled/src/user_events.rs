@@ -83,6 +83,12 @@ impl UserEvents {
     }
 }
 
+/// `CheckDiskspace`'s test: free space under the least kept (`MinFreeDiskSpace`
+/// when set; a part, 9500 kB, at the least).
+pub fn out_of_space(free: u64, min_free: u64) -> bool {
+    free < min_free.max(ed2k_types::ed2k::PARTSIZE)
+}
+
 /// `CastSecondsToHM`, as `%DLACTIVETIME` gives the time: "05 secs",
 /// "4:05 mins", "1:02 hours", "2 days 03:04 hours".
 pub fn seconds_to_hm(count: u64) -> String {
@@ -145,6 +151,15 @@ mod tests {
         assert_eq!(get("DLACTIVETIME"), "1:02 hours");
         assert_eq!(seconds_to_hm(5), "05 secs");
         assert_eq!(seconds_to_hm(90_061), "1 days 01:01 hours");
+    }
+
+    /// Out of space under the least kept, never under a part.
+    #[test]
+    fn out_of_space_is_under_the_least() {
+        let part = ed2k_types::ed2k::PARTSIZE;
+        assert!(out_of_space(part - 1, 0));
+        assert!(!out_of_space(part, 0));
+        assert!(out_of_space(5 * part, 6 * part));
     }
 
     /// Only an event set on with a command has one.

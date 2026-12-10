@@ -9,8 +9,8 @@ use ed2k_types::tags::FileType;
 use ed2k_types::Md4Hash;
 
 use crate::publish::{
-    file_keywords, KadPublish, Publisher, SourceRoute, KEYWORD_REPUBLISH, NOTES_REPUBLISH,
-    SOURCE_REPUBLISH,
+    file_keywords, KadPublish, OfferLimits, Publisher, SourceRoute, KEYWORD_REPUBLISH,
+    NOTES_REPUBLISH, SOURCE_REPUBLISH,
 };
 use crate::shared::SharedFiles;
 use crate::tests_part_file::TempDir;
@@ -59,7 +59,7 @@ fn server_offers_go_in_batches_within_the_limits() {
     );
     let mut p = Publisher::new();
     // A server without large files, taking two at a time.
-    let first = p.server_offer(&s, flags::COMPRESSION, 2, 0);
+    let first = p.server_offer(&s, flags::COMPRESSION, OfferLimits::legacy(2, 0), false);
     assert_eq!(first.len(), 2);
     assert!(first.iter().all(|f| f.size < 5_000_000_000 && f.complete));
     assert_eq!(
@@ -67,14 +67,81 @@ fn server_offers_go_in_batches_within_the_limits() {
         Some(FileType::CdImage)
     );
     // Nothing left for it.
-    assert!(p.server_offer(&s, flags::COMPRESSION, 2, 0).is_empty());
+    assert!(p
+        .server_offer(&s, flags::COMPRESSION, OfferLimits::legacy(2, 0), false)
+        .is_empty());
     // A server with large files gets the rest.
-    let rest = p.server_offer(&s, flags::LARGEFILES, 2, 0);
+    let rest = p.server_offer(&s, flags::LARGEFILES, OfferLimits::legacy(2, 0), false);
     assert_eq!(rest.len(), 1);
     assert_eq!(rest[0].name, "big.mkv");
     // A new connection: everything again.
     p.server_connected();
-    assert_eq!(p.server_offer(&s, flags::LARGEFILES, 0, 0).len(), 3);
+    assert_eq!(
+        p.server_offer(&s, flags::LARGEFILES, OfferLimits::legacy(0, 0), false)
+            .len(),
+        3
+    );
+}
+
+/// With an advertisement: no more new files than its budget, the files
+/// already offered on the connection besides; offered again on request.
+#[test]
+fn advertised_offers_keep_to_the_new_file_budget() {
+    let dir = TempDir::new("publish-budget");
+    let s = shares(&dir, &[("a.txt", 10), ("b.txt", 20), ("c.txt", 30)]);
+    let mut p = Publisher::new();
+    let budget = |new_files| OfferLimits {
+        packet: 10,
+        new_files: Some(new_files),
+    };
+    let first = p.server_offer(&s, flags::COMPRESSION, budget(2), true);
+    assert_eq!(first.len(), 2);
+    assert_eq!(p.publication().count(), 2);
+    // An exhausted budget: nothing new.
+    assert!(p
+        .server_offer(&s, flags::COMPRESSION, budget(0), true)
+        .is_empty());
+    // Those offered go again, and do not count against the budget.
+    p.republish_offered();
+    let again = p.server_offer(&s, flags::COMPRESSION, budget(1), true);
+    assert_eq!(again.len(), 3);
+    assert_eq!(p.publication().count(), 3);
+    // Without recording (not asked for), nothing is kept.
+    let mut q = Publisher::new();
+    q.server_offer(&s, flags::COMPRESSION, OfferLimits::legacy(0, 0), false);
+    assert_eq!(q.publication().count(), 0);
+    q.server_connected();
+    assert_eq!(p.publication().count(), 3);
+}
+
+/// The packet and budget from an advertisement and the current limits.
+#[test]
+fn offer_limits_from_an_advertisement() {
+    use ed2k_codec::{Tag, TagValue};
+    use ed2k_server::offer_files::Advertisement;
+    let mut a = Advertisement::default();
+    for (n, v) in [
+        ("offerfiles_v", 1),
+        ("offerfiles_batch_max", 100),
+        ("offerfiles_min_interval_ms", 1000),
+    ] {
+        a.add_tag(&Tag::new(n, TagValue::U32(v)));
+    }
+    a.add_tag(&Tag::new(0x88u8, TagValue::U32(250)));
+    a.add_tag(&Tag::new(0x89u8, TagValue::U32(6000)));
+    let l = OfferLimits::advertised(&a, 200, [(0, 0), (0, 0)]);
+    assert_eq!((l.packet, l.new_files), (100, Some(50)));
+    let l = OfferLimits::advertised(&a, 0, [(0, 0), (30, 41)]);
+    assert_eq!((l.packet, l.new_files), (40, Some(30)));
+    let l = OfferLimits::advertised(&a, 0, [(20, 0), (0, 0)]);
+    assert_eq!(l.new_files, Some(20));
+    assert_eq!(
+        OfferLimits::legacy(0, 30),
+        OfferLimits {
+            packet: 29,
+            new_files: None
+        }
+    );
 }
 
 /// `WriteCompleteFilePartStatus` and `CreateSrcInfoPacket`'s markers: the
@@ -104,7 +171,8 @@ fn corrupt_parts_are_withheld() {
     );
     assert!(info.has_range(&(0..PARTSIZE)));
     assert!(!info.has_range(&(PARTSIZE - 10..PARTSIZE + 10)));
-    let offered = Publisher::new().server_offer(&s, flags::COMPRESSION, 0, 0);
+    let offered =
+        Publisher::new().server_offer(&s, flags::COMPRESSION, OfferLimits::legacy(0, 0), false);
     assert!(!offered[0].complete);
 }
 

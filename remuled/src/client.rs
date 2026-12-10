@@ -3080,7 +3080,7 @@ pub async fn run(
                         next_offer = now + OFFER_EVERY;
                         let files = {
                             let sh = sh.lock().unwrap_or_else(|e| e.into_inner());
-                            publisher.server_offer(&sh, s.info().tcp_flags, 0, 0)
+                            publisher.server_offer(&sh, s.info().tcp_flags, remule_core::publish::OfferLimits::legacy(0, 0), false)
                         };
                         if !files.is_empty() {
                             info!("[{:>5}s] offering {} files to the server", t.as_secs(), files.len());

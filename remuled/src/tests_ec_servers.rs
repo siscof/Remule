@@ -2089,3 +2089,95 @@ async fn a_new_tcp_port_is_listened_on_at_once() {
         .unwrap()
         .unwrap();
 }
+
+/// `RebindP2PSockets`: the client UDP port changed over EC is bound at
+/// once, the old one let go, and Kad runs on the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_udp_port_is_bound_at_once() {
+    use ed2k_formats::nodes_dat::{Contact, Format, KadUdpKey, NodesDat};
+    let d = TempDir::new("udp-rebind");
+    let ec_port = free_port();
+    let free_udp = || {
+        std::net::UdpSocket::bind("0.0.0.0:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let (old, new) = (free_udp(), free_udp());
+    std::fs::write(
+        d.0.join("amule.conf"),
+        format!(
+            "[eMule]\nPort={}\nUDPPort={old}\nConnectToKad=1\nConnectToED2K=0\n\
+             [ExternalConnect]\nAcceptExternalConnections=1\nECPort={ec_port}\nECPassword={SECRET}\n",
+            free_port()
+        ),
+    )
+    .unwrap();
+    let nodes = NodesDat {
+        format: Format::V2,
+        declared_count: 1,
+        contacts: vec![Contact {
+            id: ed2k_types::UInt128::new(0x1234),
+            ip: Ipv4Addr::new(127, 0, 0, 1),
+            udp_port: 1,
+            tcp_port: 1,
+            version: 8,
+            udp_key: Some(KadUdpKey { key: 0, ip: 0 }),
+            verified: Some(1),
+        }],
+        trailing: Vec::new(),
+    };
+    std::fs::write(d.0.join("nodes.dat"), nodes.write()).unwrap();
+    let loaded = config::load(&d.0).unwrap();
+    let daemon = tokio::spawn(crate::client::run(
+        loaded.client,
+        Vec::new(),
+        Vec::new(),
+        std::future::pending(),
+    ));
+    wait_for_ec(ec_port).await;
+    let held = |port: u16| std::net::UdpSocket::bind(("0.0.0.0", port)).is_err();
+    tokio::task::spawn_blocking(move || {
+        assert!(held(old));
+        let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        let set = Packet::new(EC_OP_SET_PREFERENCES)
+            .with_detail(EC_DETAIL_FULL)
+            .with(
+                Tag::empty(EC_TAG_PREFS_CONNECTIONS)
+                    .with(Tag::int(EC_TAG_CONN_UDP_PORT, new.into())),
+            );
+        assert_eq!(c.request(&set).unwrap().opcode, EC_OP_NOOP);
+        let mut moved = false;
+        for _ in 0..50 {
+            if held(new) && !held(old) {
+                moved = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(moved, "still on {old}");
+        // Kad running again.
+        let mut kad = false;
+        for _ in 0..50 {
+            let r = c
+                .request(&Packet::new(EC_OP_GET_CONNSTATE).with_detail(EC_DETAIL_CMD))
+                .unwrap();
+            if r.tag(EC_TAG_CONNSTATE).unwrap().as_int() & 0x10 != 0 {
+                kad = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(kad, "Kad running on the new port");
+        let bye = Packet::new(EC_OP_SHUTDOWN);
+        assert_eq!(c.request(&bye).unwrap().opcode, EC_OP_NOOP);
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
+}

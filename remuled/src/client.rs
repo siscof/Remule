@@ -2613,6 +2613,30 @@ pub async fn run(
                         info!("[{:>5}s] speed limits now {up_kbps} kB/s up, {down_kbps} kB/s down (0: none)", start.elapsed().as_secs());
                         let _ = cmd.send(Command::SetLimits { up_kbps, down_kbps });
                     }
+                    // `ApplyNetworkChange`: eD2k switched off stops trying
+                    // and hangs up; the server requests follow the switches.
+                    Some(Control::Networks { ed2k, kad }) => {
+                        let t = start.elapsed();
+                        let was_ed2k = c.ec.as_ref().is_some_and(|e| e.ed2k);
+                        if let Some(e) = c.ec.as_mut() {
+                            (e.ed2k, e.kad) = (ed2k, kad);
+                        }
+                        if was_ed2k && !ed2k {
+                            // `StopConnectionTry`, `DisconnectED2K`.
+                            connector.stop();
+                            attempting = Attempts::new();
+                            if connector.disconnect() || server.is_some() {
+                                info!("[{:>5}s] eD2k off: disconnected from the server", t.as_secs());
+                                server = None;
+                                server_since = None;
+                                our_id = 0;
+                                let _ = cmd.send(Command::SetOurId { id: 0, public_ip: None });
+                                let was = reach;
+                                reach.high_id = false;
+                                log_reach(t, was, reach);
+                            }
+                        }
+                    }
                     Some(Control::Switches(s)) => {
                         c.new_files_paused = s.new_files_paused;
                         c.add_servers_from_server = s.add_servers_from_server;

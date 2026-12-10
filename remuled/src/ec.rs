@@ -858,6 +858,12 @@ pub enum Control {
     /// `UpdateNotesDat`: `nodes.dat` fetched from this URL, then Kad
     /// started again from it.
     NodesUpdate(String),
+    /// `ApplyNetworkChange`: eD2k and Kad switched on or off in the
+    /// preferences.
+    Networks {
+        ed2k: bool,
+        kad: bool,
+    },
 }
 
 fn detail(req: &Packet) -> u8 {
@@ -1726,7 +1732,9 @@ pub async fn answer(
             let filter_before = prefs.ip_filter_settings();
             let proxy_before = prefs.proxy();
             let upnp_before = prefs.upnp().0;
+            let networks_before = prefs.networks();
             let reply = prefs.apply(req);
+            let networks = prefs.networks();
             let proxy = prefs.proxy();
             let upnp = prefs.upnp().0;
             let filter = prefs.ip_filter_settings();
@@ -1760,6 +1768,10 @@ pub async fn answer(
             }
             if upnp != upnp_before {
                 let _ = control.send(Control::Upnp(upnp));
+            }
+            if networks != networks_before {
+                let (ed2k, kad) = networks;
+                let _ = control.send(Control::Networks { ed2k, kad });
             }
             if (up, down) != before {
                 let _ = control.send(Control::Limits {

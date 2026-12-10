@@ -1224,3 +1224,54 @@ fn remote_passwords_are_kept_as_amule_keeps_them() {
     assert_eq!(t.child(EC_TAG_PASSWD_HASH).unwrap().as_hash(), Some(web));
     assert_eq!(crate::api_credentials::state(&d.0), (true, false));
 }
+
+/// `ApplyNetworkChange`: switching eD2k or Kad tells the running client,
+/// once per change.
+#[tokio::test]
+async fn switched_networks_reach_the_client() {
+    use crate::ec::{self, Control};
+    let d = TempDir::new("networks-live");
+    let prefs = std::sync::Mutex::new(store(&d.0, ""));
+    let history = std::sync::Mutex::new(crate::graphs::History::new());
+    let mut cv = ec::ConnView {
+        log: crate::applog::global().cursor(),
+        partial: false,
+        chat_hash: false,
+        search: Default::default(),
+        update: Default::default(),
+        prefs: &prefs,
+        history: &history,
+        version: "remuled test",
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let s = ec::Status::default();
+    assert_eq!(prefs.lock().unwrap().networks(), (true, true));
+    let conn = |ed2k: u64, kad: u64| {
+        Packet::new(EC_OP_SET_PREFERENCES)
+            .with_detail(EC_DETAIL_FULL)
+            .with(
+                Tag::empty(EC_TAG_PREFS_CONNECTIONS)
+                    .with(Tag::int(EC_TAG_NETWORK_ED2K, ed2k))
+                    .with(Tag::int(EC_TAG_NETWORK_KADEMLIA, kad)),
+            )
+    };
+    ec::answer(&conn(0, 1), &s, false, &tx, &mut cv).await;
+    match rx.try_recv() {
+        Ok(Control::Networks {
+            ed2k: false,
+            kad: true,
+        }) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(prefs.lock().unwrap().networks(), (false, true));
+    ec::answer(&conn(0, 1), &s, false, &tx, &mut cv).await;
+    assert!(rx.try_recv().is_err(), "nothing changed");
+    ec::answer(&conn(1, 0), &s, false, &tx, &mut cv).await;
+    match rx.try_recv() {
+        Ok(Control::Networks {
+            ed2k: true,
+            kad: false,
+        }) => {}
+        other => panic!("{other:?}"),
+    }
+}

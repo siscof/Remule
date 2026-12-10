@@ -1752,6 +1752,14 @@ impl PrefStore {
         }
     }
 
+    /// `GetNetworkED2K`, `GetNetworkKademlia`.
+    pub fn networks(&self) -> (bool, bool) {
+        (
+            self.int(EC_TAG_NETWORK_ED2K) != 0,
+            self.int(EC_TAG_NETWORK_KADEMLIA) != 0,
+        )
+    }
+
     /// The message filter.
     pub fn chat(&self) -> remule_core::chat::ChatPrefs {
         remule_core::chat::ChatPrefs {

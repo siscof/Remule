@@ -1752,6 +1752,27 @@ impl PrefStore {
         }
     }
 
+    /// `GetPort`, `GetUDPPort`.
+    pub fn ports(&self) -> (u16, u16) {
+        (
+            self.int(EC_TAG_CONN_TCP_PORT) as u16,
+            self.int(EC_TAG_CONN_UDP_PORT) as u16,
+        )
+    }
+
+    /// `GetAddress`, `GetNetworkInterface`: where the P2P sockets bind.
+    pub fn bind_to(&self) -> (String, String) {
+        (
+            self.text(EC_TAG_CONN_BIND_ADDRESS),
+            self.text(EC_TAG_CONN_BIND_INTERFACE),
+        )
+    }
+
+    /// The ports the daemon now holds, its own to keep when asked again.
+    pub fn set_listening(&mut self, tcp: u16, udp: u16) {
+        self.listening = (tcp, udp);
+    }
+
     /// `GetNetworkED2K`, `GetNetworkKademlia`.
     pub fn networks(&self) -> (bool, bool) {
         (

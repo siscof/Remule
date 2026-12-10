@@ -1903,7 +1903,16 @@ async fn ed2k_switched_on_reads_the_servers() {
             std::thread::sleep(Duration::from_millis(100));
         }
         assert_eq!(n, 1, "server.met read");
-        assert_eq!(networks(&mut c), 0x01);
+        // The connection state follows within a tick.
+        let mut on = 0;
+        for _ in 0..30 {
+            on = networks(&mut c);
+            if on == 0x01 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(on, 0x01);
         let r = c.request(&Packet::new(EC_OP_SERVER_CONNECT)).unwrap();
         assert_eq!(r.opcode, EC_OP_NOOP);
         let mut connected = false;
@@ -2011,6 +2020,64 @@ async fn kad_switched_off_stops_it() {
         running_until(&mut c, false);
         assert_eq!(c.request(&start).unwrap().opcode, EC_OP_NOOP);
         running_until(&mut c, true);
+        let bye = Packet::new(EC_OP_SHUTDOWN);
+        assert_eq!(c.request(&bye).unwrap().opcode, EC_OP_NOOP);
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
+}
+
+/// `RebindP2PSockets`: the P2P TCP port changed over EC is listened on at
+/// once, the old one let go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_tcp_port_is_listened_on_at_once() {
+    let d = TempDir::new("tcp-rebind");
+    let ec_port = free_port();
+    let old = free_port();
+    std::fs::write(
+        d.0.join("amule.conf"),
+        format!(
+            "[eMule]\nPort={old}\nConnectToKad=0\nConnectToED2K=0\n\
+             [ExternalConnect]\nAcceptExternalConnections=1\nECPort={ec_port}\nECPassword={SECRET}\n",
+        ),
+    )
+    .unwrap();
+    let loaded = config::load(&d.0).unwrap();
+    let daemon = tokio::spawn(crate::client::run(
+        loaded.client,
+        Vec::new(),
+        Vec::new(),
+        std::future::pending(),
+    ));
+    wait_for_ec(ec_port).await;
+    let new = free_port();
+    let accepts = |port: u16| std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+    tokio::task::spawn_blocking(move || {
+        assert!(accepts(old));
+        let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        let set = Packet::new(EC_OP_SET_PREFERENCES)
+            .with_detail(EC_DETAIL_FULL)
+            .with(
+                Tag::empty(EC_TAG_PREFS_CONNECTIONS)
+                    .with(Tag::int(EC_TAG_CONN_TCP_PORT, new.into())),
+            );
+        assert_eq!(c.request(&set).unwrap().opcode, EC_OP_NOOP);
+        let mut moved = false;
+        for _ in 0..50 {
+            if accepts(new) && !accepts(old) {
+                moved = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(moved, "still on {old}");
+        // Its own port again: no refusal.
+        assert_eq!(c.request(&set).unwrap().opcode, EC_OP_NOOP);
         let bye = Packet::new(EC_OP_SHUTDOWN);
         assert_eq!(c.request(&bye).unwrap().opcode, EC_OP_NOOP);
     })

@@ -1380,7 +1380,7 @@ pub async fn run(
             None
         }
     };
-    let listening = listener.is_some();
+    let mut listening = listener.is_some();
 
     // The client UDP port, Kad's too (`CClientUDPSocket`): reasks come and
     // go there.
@@ -1408,10 +1408,10 @@ pub async fn run(
     let (udp_out_tx, mut udp_out_rx) = mpsc::unbounded_channel::<UdpOut>();
     // The server UDP port (TCP + 3): global searches over the other servers.
     let (server_udp_tx, mut server_udp_rx) = mpsc::unbounded_channel();
-    let server_udp = match crate::server_udp::ServerUdp::bind(
+    let mut server_udp = match crate::server_udp::ServerUdp::bind(
         &c.egress,
         c.tcp_port.saturating_add(3),
-        server_udp_tx,
+        server_udp_tx.clone(),
         c.overhead.clone(),
     )
     .await
@@ -2622,6 +2622,57 @@ pub async fn run(
                     Some(Control::Limits { up_kbps, down_kbps }) => {
                         info!("[{:>5}s] speed limits now {up_kbps} kB/s up, {down_kbps} kB/s down (0: none)", start.elapsed().as_secs());
                         let _ = cmd.send(Command::SetLimits { up_kbps, down_kbps });
+                    }
+                    // `RebindP2PSockets`: the TCP port moved: the server UDP
+                    // socket (TCP+3) and the listener bound anew, the
+                    // connections up kept; then a server connection again,
+                    // so that the server tests the new port.
+                    Some(Control::Ports { tcp, udp: _ }) => {
+                        if tcp != c.tcp_port {
+                        let t = start.elapsed();
+                        let bound = match crate::server_udp::ServerUdp::bind(
+                            &c.egress,
+                            tcp.saturating_add(3),
+                            server_udp_tx.clone(),
+                            c.overhead.clone(),
+                        )
+                        .await
+                        {
+                            Ok(su) => match c.egress.listen(tcp).await {
+                                Ok(l) => Ok((su, l)),
+                                Err(e) => Err(format!("Could not rebind the P2P TCP port {tcp}: {e}")),
+                            },
+                            Err(e) => Err(format!("Could not rebind the server UDP port {}: {e}", tcp.saturating_add(3))),
+                        };
+                        match bound {
+                            Ok((su, l)) => {
+                                server_udp = Some(su);
+                                let _ = cmd.send(Command::SetListener { listener: Some(l), port: tcp });
+                                c.tcp_port = tcp;
+                                listening = true;
+                                info!("[{:>5}s] P2P TCP port now {tcp}", t.as_secs());
+                                let on_server = server.is_some() || connector.connecting().is_some();
+                                let ed2k = c.ec.as_ref().is_none_or(|e| e.ed2k);
+                                if ed2k && (on_server || c.autoconnect) {
+                                    // `ConnectToAnyServer`.
+                                    connector.stop();
+                                    attempting = Attempts::new();
+                                    if connector.disconnect() || server.is_some() {
+                                        server = None;
+                                        server_since = None;
+                                        our_id = 0;
+                                        let _ = cmd.send(Command::SetOurId { id: 0, public_ip: None });
+                                        let was = reach;
+                                        reach.high_id = false;
+                                        log_reach(t, was, reach);
+                                    }
+                                    let next = connector.start(Instant::now());
+                                    follow(next, &c, &server_list, &mut attempting, t);
+                                }
+                            }
+                            Err(e) => warn!("{e}"),
+                        }
+                        }
                     }
                     // `ApplyNetworkChange`: eD2k switched off stops trying
                     // and hangs up; the server requests follow the switches.

@@ -401,6 +401,7 @@ async fn ask(req: Packet, s: &Status, shutting_down: bool) -> (Packet, bool, Vec
                 Control::Tuning(t) => seen.push(format!("tuning {t:?}")),
                 Control::IpFilterSettings(f) => seen.push(format!("ipfilter settings {f:?}")),
                 Control::Networks { ed2k, kad } => seen.push(format!("networks {ed2k} {kad}")),
+                Control::Ports { tcp, udp } => seen.push(format!("ports {tcp} {udp}")),
                 Control::Limits { up_kbps, down_kbps } => {
                     seen.push(format!("limits {up_kbps}/{down_kbps}"))
                 }

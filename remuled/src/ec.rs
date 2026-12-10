@@ -858,6 +858,12 @@ pub enum Control {
     /// `UpdateNotesDat`: `nodes.dat` fetched from this URL, then Kad
     /// started again from it.
     NodesUpdate(String),
+    /// `RebindP2PSockets`: the P2P TCP or client UDP port changed (the
+    /// bind address staying): the sockets moved to the new ones.
+    Ports {
+        tcp: u16,
+        udp: u16,
+    },
     /// `ApplyNetworkChange`: eD2k and Kad switched on or off in the
     /// preferences.
     Networks {
@@ -1733,8 +1739,16 @@ pub async fn answer(
             let proxy_before = prefs.proxy();
             let upnp_before = prefs.upnp().0;
             let networks_before = prefs.networks();
+            let (ports_before, bind_before) = (prefs.ports(), prefs.bind_to());
             let reply = prefs.apply(req);
             let networks = prefs.networks();
+            let ports = prefs.ports();
+            // Rebound only with the address they bind to unchanged; else
+            // at the next start, as aMule.
+            let rebind = ports != ports_before && prefs.bind_to() == bind_before;
+            if rebind {
+                prefs.set_listening(ports.0, ports.1);
+            }
             let proxy = prefs.proxy();
             let upnp = prefs.upnp().0;
             let filter = prefs.ip_filter_settings();
@@ -1768,6 +1782,10 @@ pub async fn answer(
             }
             if upnp != upnp_before {
                 let _ = control.send(Control::Upnp(upnp));
+            }
+            if rebind {
+                let (tcp, udp) = ports;
+                let _ = control.send(Control::Ports { tcp, udp });
             }
             if networks != networks_before {
                 let (ed2k, kad) = networks;

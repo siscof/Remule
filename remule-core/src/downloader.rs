@@ -739,6 +739,28 @@ pub async fn run_with(
                         queue.forget(c);
                         vec![Action::Close { conn: c }]
                     }
+                    // `AttachToAlreadyKnown`: a peer connecting under the
+                    // user hash of a client connected already, from
+                    // elsewhere, is refused; banned when that client proved
+                    // the hash its own.
+                    NetEvent::Packet(c, p)
+                        if queue.is_unmatched_incoming(c)
+                            && incoming_hash_in_use(&p, c, &peer_addrs, &queue, uploader.as_ref()).is_some() =>
+                    {
+                        let (ip, v) = incoming_hash_in_use(&p, c, &peer_addrs, &queue, uploader.as_ref()).unwrap();
+                        let mut out = Vec::new();
+                        if v == HashInUse::Ban {
+                            if let IpAddr::V4(v4) = ip {
+                                queue.config().bans.ban(v4, now);
+                            }
+                            out.push(Action::Report(Report::Log(format!(
+                                "Client ({ip}), Banreason: Userhash invalid"
+                            ))));
+                        }
+                        queue.forget(c);
+                        out.push(Action::Close { conn: c });
+                        out
+                    }
                     // A Kad buddy link; callbacks through it are answered by
                     // the upload side.
                     NetEvent::Packet(c, p) if buddies.owns(c) => {
@@ -1268,6 +1290,84 @@ fn is_expected_buddy(
     }
 }
 
+/// What `AttachToAlreadyKnown` makes of a hello under a user hash that a
+/// client already connected uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HashInUse {
+    /// Nobody else, or the same client (same address and port).
+    Free,
+    /// Someone else: refused ("Found matching client, to a currently
+    /// connected client").
+    Refuse,
+    /// Someone else, from another address, and the one connected proved
+    /// the hash its own: the newcomer banned ("Banreason: Userhash invalid").
+    Ban,
+}
+
+/// `AttachToAlreadyKnown` for a hello from `ip`, giving `port`, against
+/// the clients connected under the same hash (each one's address when
+/// known, its port, whether it is identified). An empty hash is no one's.
+pub fn hash_in_use(
+    user_hash: &Md4Hash,
+    ip: IpAddr,
+    port: u16,
+    connected: &[(Option<IpAddr>, u16, bool)],
+) -> HashInUse {
+    if *user_hash == Md4Hash([0; 16]) {
+        return HashInUse::Free;
+    }
+    let mut verdict = HashInUse::Free;
+    for &(other_ip, other_port, identified) in connected {
+        let other_host = other_ip.is_some_and(|o| o != ip);
+        if !other_host && other_port == port {
+            continue;
+        }
+        if identified && other_host {
+            return HashInUse::Ban;
+        }
+        verdict = HashInUse::Refuse;
+    }
+    verdict
+}
+
+/// [`hash_in_use`] for the first packet of the incoming `conn`, when it is
+/// a hello: the clients under its hash looked for on every other
+/// connection, the uploader's and the queue's.
+fn incoming_hash_in_use(
+    p: &Packet,
+    conn: ConnId,
+    peer_addrs: &HashMap<ConnId, SocketAddr>,
+    queue: &DownloadQueue,
+    uploader: Option<&Uploader>,
+) -> Option<(IpAddr, HashInUse)> {
+    let ip = peer_addrs.get(&conn)?.ip();
+    let Ok(PeerPacket::Hello(h)) = PeerPacket::parse(p.clone(), Default::default()) else {
+        return None;
+    };
+    let mut connected: Vec<(Option<IpAddr>, u16, bool)> = queue
+        .connected_as(&h.user_hash)
+        .into_iter()
+        .filter(|&(c, _, _)| c != conn)
+        .map(|(c, src, port)| {
+            let ip = src
+                .map(IpAddr::V4)
+                .or_else(|| peer_addrs.get(&c).map(SocketAddr::ip));
+            (ip, port, false)
+        })
+        .collect();
+    if let Some(up) = uploader {
+        connected.extend(
+            up.connected_as(&h.user_hash)
+                .into_iter()
+                .map(|(ip, port, id)| (Some(ip), port, id)),
+        );
+    }
+    match hash_in_use(&h.user_hash, ip, h.port, &connected) {
+        HashInUse::Free => None,
+        v => Some((ip, v)),
+    }
+}
+
 /// `ParanoidHelloMismatch`: a hello whose HighID is not the IPv4 address
 /// it came from.
 pub fn paranoid_mismatch(p: &Packet, from: Option<&SocketAddr>) -> bool {
@@ -1297,6 +1397,48 @@ async fn accept(listener: Option<&TcpListener>) -> Option<TcpStream> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `AttachToAlreadyKnown`: the same client again is let in; another
+    /// under a hash in use is refused, banned when the one connected was
+    /// identified from another address; an empty hash is nobody's.
+    #[test]
+    fn a_user_hash_in_use_is_refused_or_banned() {
+        let h = Md4Hash([7; 16]);
+        let a: IpAddr = Ipv4Addr::new(10, 0, 0, 1).into();
+        let b: IpAddr = Ipv4Addr::new(10, 0, 0, 2).into();
+        assert_eq!(hash_in_use(&h, a, 4662, &[]), HashInUse::Free);
+        assert_eq!(
+            hash_in_use(&h, a, 4662, &[(Some(a), 4662, true)]),
+            HashInUse::Free
+        );
+        assert_eq!(
+            hash_in_use(&h, b, 4662, &[(Some(a), 4662, false)]),
+            HashInUse::Refuse
+        );
+        assert_eq!(
+            hash_in_use(&h, a, 4663, &[(Some(a), 4662, true)]),
+            HashInUse::Refuse,
+            "same host"
+        );
+        assert_eq!(
+            hash_in_use(&h, b, 4662, &[(None, 4000, true)]),
+            HashInUse::Refuse,
+            "address unknown"
+        );
+        assert_eq!(
+            hash_in_use(
+                &h,
+                b,
+                4662,
+                &[(Some(a), 4662, false), (Some(a), 4662, true)]
+            ),
+            HashInUse::Ban
+        );
+        assert_eq!(
+            hash_in_use(&Md4Hash([0; 16]), b, 1, &[(Some(a), 2, true)]),
+            HashInUse::Free
+        );
+    }
     use ed2k_types::ed2k::client_tcp::{Extended, Standard};
     use ed2k_types::Protocol;
 

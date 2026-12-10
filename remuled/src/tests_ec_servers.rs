@@ -1694,3 +1694,25 @@ fn a_changed_ip_filter_drops_the_servers_it_blocks() {
     assert!(e.is_empty(), "{e:?}");
     assert_eq!(list.entries().len(), 1);
 }
+
+/// `SendListToServer`'s legacy limit: the server list's soft and hard
+/// limits of the server we are on, 0 when it does not know them.
+#[test]
+fn a_servers_file_limits_come_from_the_list() {
+    let mut known = info(1);
+    known.soft_files = 300;
+    known.hard_files = 400;
+    let addrs: Vec<SocketAddr> = vec!["10.0.0.1:4661".parse().unwrap()];
+    let list = ServerList::new(&addrs, Some(&met(&[known])));
+    assert_eq!(
+        list.file_limits("10.0.0.1:4661".parse().unwrap()),
+        (300, 400)
+    );
+    assert_eq!(list.file_limits("10.0.0.9:4661".parse().unwrap()), (0, 0));
+    let l = remule_core::publish::OfferLimits::legacy(300, 400);
+    assert_eq!(l.packet, 200);
+    assert_eq!(
+        remule_core::publish::OfferLimits::legacy(300, 50).packet,
+        49
+    );
+}

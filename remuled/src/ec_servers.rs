@@ -426,6 +426,13 @@ impl ServerList {
             .find(|s| s.ip == Some(*a.ip()) && s.port == a.port())
     }
 
+    /// The soft and hard file limits known of a server (from `server.met`
+    /// or its UDP status), 0 when not known.
+    pub fn file_limits(&self, a: SocketAddrV4) -> (u32, u32) {
+        self.find(a)
+            .map_or((0, 0), |s| (s.soft_files, s.hard_files))
+    }
+
     fn find_mut(&mut self, a: SocketAddrV4) -> Option<&mut ServerInfo> {
         self.entries
             .iter_mut()

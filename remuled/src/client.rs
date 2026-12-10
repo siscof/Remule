@@ -36,7 +36,7 @@ use remule_core::credits::Credits;
 use remule_core::download_queue::{DownloadQueue, Endpoint, Origin, QueueConfig, Report};
 use remule_core::downloader::{self, Command, DownloaderConfig, FileOp};
 use remule_core::ip_filter::AddressFilter;
-use remule_core::publish::{KadPublish, Publisher};
+use remule_core::publish::{KadPublish, OfferLimits, Publisher};
 use remule_core::shared::{mtime, ScanOptions, SharedFiles};
 use remule_core::statistics::{Statistics, Totals};
 use remule_core::upload_queue::{UploadConfig, UploadQueue};
@@ -3074,13 +3074,18 @@ pub async fn run(
                 if let Some(a) = connector.more() {
                     follow(Next::Connect(a), &c, &server_list, &mut attempting, t);
                 }
-                // Offer what we share (new files as they come).
+                // Offer what we share (new files as they come), within
+                // the limits the server list knows of the server.
                 if let (Some(s), Some(sh)) = (&server, &shares) {
                     if now >= next_offer {
                         next_offer = now + OFFER_EVERY;
+                        let (soft, hard) = match server_since {
+                            Some((SocketAddr::V4(a), _)) => server_list.file_limits(a),
+                            _ => (0, 0),
+                        };
                         let files = {
                             let sh = sh.lock().unwrap_or_else(|e| e.into_inner());
-                            publisher.server_offer(&sh, s.info().tcp_flags, remule_core::publish::OfferLimits::legacy(0, 0), false)
+                            publisher.server_offer(&sh, s.info().tcp_flags, OfferLimits::legacy(soft, hard), false)
                         };
                         if !files.is_empty() {
                             info!("[{:>5}s] offering {} files to the server", t.as_secs(), files.len());

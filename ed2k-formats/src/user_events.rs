@@ -110,6 +110,150 @@ pub fn split(cmd: &str) -> Vec<String> {
     out
 }
 
+/// Why a command was not run (`ExternalCommand::RejectionReason`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rejection {
+    EmptyCommand,
+    EmbeddedNul,
+    ExecutableSubstitution,
+    InterpreterSubstitution,
+}
+
+impl Rejection {
+    /// `DescribeRejection`.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Rejection::EmptyCommand => "The command has no executable.",
+            Rejection::EmbeddedNul => "The command template or an argument contains a NUL character.",
+            Rejection::ExecutableSubstitution => "An event value cannot select the executable.",
+            Rejection::InterpreterSubstitution => {
+                "An event value would be used as interpreter code, a script name, or an unsupported launcher argument."
+            }
+        }
+    }
+}
+
+/// `ProgramName`: the program's file name, lower-cased, `.exe`/`.com` off.
+fn program_name(path: &str) -> String {
+    let name = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_lowercase();
+    match name
+        .strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".com"))
+    {
+        Some(n) => n.to_owned(),
+        None => name,
+    }
+}
+
+fn is_posix_shell(n: &str) -> bool {
+    matches!(n, "sh" | "bash" | "dash" | "ash" | "ksh" | "mksh" | "zsh")
+}
+
+fn is_interpreter(n: &str) -> bool {
+    is_posix_shell(n)
+        || matches!(
+            n,
+            "fish" | "csh" | "tcsh" | "py" | "perl" | "ruby" | "node" | "nodejs" | "php" | "lua"
+        )
+        || n.starts_with("python")
+}
+
+fn is_prohibited_launcher(n: &str) -> bool {
+    matches!(
+        n,
+        "cmd"
+            | "command"
+            | "powershell"
+            | "pwsh"
+            | "wscript"
+            | "cscript"
+            | "mshta"
+            | "rundll32"
+            | "regsvr32"
+            | "env"
+            | "busybox"
+    )
+}
+
+/// `ProtectedArguments`: how many leading words no value may go into: the
+/// program; an interpreter's script (or `sh -c`'s code); everything for a
+/// launcher that could run what follows.
+fn protected(args: &[String]) -> usize {
+    let name = program_name(&args[0]);
+    if is_prohibited_launcher(&name) {
+        return usize::MAX;
+    }
+    if !is_interpreter(&name) {
+        return 1;
+    }
+    if is_posix_shell(&name) && args.len() >= 3 && args[1] == "-c" {
+        return 3;
+    }
+    if args.len() >= 2
+        && !args[1].is_empty()
+        && !args[1].starts_with('-')
+        && !args[1].starts_with('+')
+    {
+        return 2;
+    }
+    usize::MAX
+}
+
+/// `ExternalCommand::Build`: the command split into its words, each
+/// `%VAR` of `values` (given with its `%`) put in. A value may not choose
+/// the program, nor become an interpreter's code or script, nor follow a
+/// launcher; a NUL anywhere refuses the whole.
+pub fn build(command: &str, values: &[(&str, &str)]) -> Result<Vec<String>, Rejection> {
+    if command.contains('\0') {
+        return Err(Rejection::EmbeddedNul);
+    }
+    let mut args = split(command);
+    if args.first().is_none_or(|a| a.is_empty()) {
+        return Err(Rejection::EmptyCommand);
+    }
+    let fixed = protected(&args);
+    for (index, arg) in args.iter_mut().enumerate() {
+        let mut out = String::new();
+        let mut rest = arg.as_str();
+        while !rest.is_empty() {
+            let hit = if rest.starts_with('%') || rest.starts_with('$') {
+                values
+                    .iter()
+                    .find(|(k, _)| !k.is_empty() && rest.starts_with(k))
+            } else {
+                None
+            };
+            match hit {
+                Some((k, v)) => {
+                    if index < fixed {
+                        return Err(if index == 0 {
+                            Rejection::ExecutableSubstitution
+                        } else {
+                            Rejection::InterpreterSubstitution
+                        });
+                    }
+                    if v.contains('\0') {
+                        return Err(Rejection::EmbeddedNul);
+                    }
+                    out.push_str(v);
+                    rest = &rest[k.len()..];
+                }
+                None => {
+                    let c = rest.chars().next().unwrap_or_default();
+                    out.push(c);
+                    rest = &rest[c.len_utf8()..];
+                }
+            }
+        }
+        *arg = out;
+    }
+    Ok(args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,6 +271,42 @@ mod tests {
         );
         assert_eq!(split(r#"echo pre"fix"post ''"#), ["echo", "prefixpost", ""]);
         assert!(split("   ").is_empty());
+    }
+
+    /// Values go into data words only, never as one word split again.
+    #[test]
+    fn values_go_where_they_may() {
+        let v = [("%NAME", "a b; rm -rf ~"), ("%SIZE", "10")];
+        assert_eq!(
+            build("notify-send Done %NAME(%SIZE)", &v).unwrap(),
+            ["notify-send", "Done", "a b; rm -rf ~(10)"]
+        );
+        assert_eq!(build("%NAME", &v), Err(Rejection::ExecutableSubstitution));
+        assert_eq!(
+            build("sh -c %NAME", &v),
+            Err(Rejection::InterpreterSubstitution)
+        );
+        assert_eq!(
+            build("sh -c 'echo \"$1\"' sh %NAME", &v).unwrap()[4],
+            "a b; rm -rf ~"
+        );
+        assert_eq!(
+            build("python3 %NAME", &v),
+            Err(Rejection::InterpreterSubstitution)
+        );
+        assert_eq!(
+            build("python3 hook.py %NAME", &v).unwrap()[2],
+            "a b; rm -rf ~"
+        );
+        assert_eq!(
+            build("env X=1 run %NAME", &v),
+            Err(Rejection::InterpreterSubstitution)
+        );
+        assert_eq!(build("  ", &v), Err(Rejection::EmptyCommand));
+        assert_eq!(
+            build("run %NAME", &[("%NAME", "a\0b")]),
+            Err(Rejection::EmbeddedNul)
+        );
     }
 
     /// Each event's key and variables, as `USEREVENTS_EVENTLIST` has them.

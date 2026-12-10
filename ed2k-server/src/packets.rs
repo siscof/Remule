@@ -323,6 +323,8 @@ pub enum ServerPacket {
         name: Option<String>,
         description: Option<String>,
         tags: Vec<Tag>,
+        /// Read to its last byte (else no advertisement is taken from it).
+        whole: bool,
     },
     ServerList(Vec<SocketAddrV4>),
     /// `OP_CALLBACKREQUESTED`: a LowID wants us to connect to it.
@@ -451,6 +453,13 @@ pub fn parse(mut packet: Packet) -> Result<ServerPacket, BadPacket> {
         }
         Opcode::ServerIdent => {
             let e = bad("server ident");
+            // "Unknown server info received! - too short"
+            if p.len() < 38 {
+                return Err(BadPacket {
+                    what: "server ident",
+                    why: "too short".into(),
+                });
+            }
             let hash = r.hash().map_err(&e)?;
             let ip = r.u32().map_err(&e)?;
             let port = r.u16().map_err(&e)?;
@@ -475,6 +484,7 @@ pub fn parse(mut packet: Packet) -> Result<ServerPacket, BadPacket> {
                 name,
                 description,
                 tags,
+                whole: r.is_eof(),
             }
         }
         Opcode::ServerList => {

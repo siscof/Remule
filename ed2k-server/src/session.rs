@@ -11,11 +11,12 @@
 //! starting with `ERROR` or `WARNING`, before it sends an ID of 0 or hangs up.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ed2k_codec::Packet;
 use ed2k_types::Md4Hash;
 
+use crate::offer_files::{Advertisement, ConnectionPolicy};
 use crate::packets::{self, is_low_id, IdChange, LoginInfo, ServerPacket, Source};
 use crate::search::SearchResult;
 
@@ -54,6 +55,9 @@ pub struct ServerInfo {
     pub files: u32,
     /// From an `[emDynIP: ...]` message.
     pub dyn_ip: Option<String>,
+    /// From the offer-files advertisement (0: not told).
+    pub soft_files: u32,
+    pub hard_files: u32,
 }
 
 /// Something for the application.
@@ -79,6 +83,10 @@ pub enum Event {
         files: u32,
     },
     Ident,
+    /// The first ident after asking for the offer-files advertisement:
+    /// what it said, or `None` when it said nothing valid (the legacy
+    /// pacing then applies).
+    OfferFiles(Option<Advertisement>),
     SearchResults {
         results: Vec<SearchResult>,
         more: Option<bool>,
@@ -124,6 +132,11 @@ pub struct Session {
     login: LoginInfo,
     options: SessionOptions,
     info: ServerInfo,
+    /// Whether the server's offer-files advertisement was asked for, and
+    /// what it said.
+    offer_policy: ConnectionPolicy,
+    /// What [`Session::now_ms`] counts from.
+    epoch: Instant,
 }
 
 /// What handling a packet produced.
@@ -140,6 +153,26 @@ impl Session {
             login,
             options,
             info: ServerInfo::default(),
+            offer_policy: ConnectionPolicy::default(),
+            epoch: Instant::now(),
+        }
+    }
+
+    /// Milliseconds since the session began, the clock of
+    /// [`Session::offer_policy`] (`GetTickCount64`).
+    pub fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    /// The offer-files advertisement: asked for, come, what it said.
+    pub fn offer_policy(&self) -> &ConnectionPolicy {
+        &self.offer_policy
+    }
+
+    /// An ident that could not be read: no advertisement from it.
+    pub fn ident_failed(&mut self) {
+        if matches!(self.state, State::WaitingForLogin | State::Connected { .. }) {
+            self.offer_policy.reject_advertisement();
         }
     }
 
@@ -173,6 +206,7 @@ impl Session {
     pub fn start(&mut self) -> Result<Packet, ed2k_codec::TagError> {
         let p = packets::login(&self.login)?;
         self.state = State::WaitingForLogin;
+        self.offer_policy.begin_login(self.login.offer_files_v1);
         Ok(p)
     }
 
@@ -181,6 +215,7 @@ impl Session {
         if !matches!(self.state, State::Closed(_)) {
             self.state = State::Closed(CloseReason::Closed);
         }
+        self.offer_policy.reset();
         Event::Closed(CloseReason::Closed)
     }
 
@@ -206,13 +241,33 @@ impl Session {
                 out.events.push(Event::Status { users, files });
             }
             ServerPacket::Ident {
-                name, description, ..
+                name,
+                description,
+                tags,
+                whole,
+                ..
             } => {
+                let first = matches!(self.state, State::WaitingForLogin | State::Connected { .. })
+                    && self.offer_policy.begin_advertisement();
                 if name.is_some() {
                     self.info.name = name;
                 }
                 if description.is_some() {
                     self.info.description = description;
+                }
+                if first {
+                    // Taken only from an ident read to its end.
+                    let mut a = Advertisement::default();
+                    if whole {
+                        tags.iter().for_each(|t| a.add_tag(t));
+                    }
+                    self.offer_policy.commit(&a);
+                    let got = self.offer_policy.get().cloned();
+                    if let Some(a) = &got {
+                        self.info.soft_files = a.soft_limit();
+                        self.info.hard_files = a.hard_limit();
+                    }
+                    out.events.push(Event::OfferFiles(got));
                 }
                 out.events.push(Event::Ident);
             }
@@ -275,12 +330,14 @@ impl Session {
             self.info.obfuscation_port = Some(p);
         }
         if c.id == 0 {
+            self.offer_policy.reset();
             self.state = State::Closed(CloseReason::Refused);
             out.events.push(Event::Closed(CloseReason::Refused));
             return;
         }
         let first = !matches!(self.state, State::Connected { .. });
         self.state = State::Connected { id: c.id };
+        self.offer_policy.id_assigned(self.now_ms());
         if first {
             let public_ip = c
                 .reported_ip

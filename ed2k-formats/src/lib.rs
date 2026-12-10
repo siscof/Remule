@@ -27,6 +27,7 @@ pub mod amule_conf;
 pub mod archive;
 pub mod canceled_met;
 pub mod clients_met;
+pub mod collection;
 pub mod cryptkey_dat;
 pub mod emfriends_met;
 pub mod ipfilter;

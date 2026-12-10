@@ -35,6 +35,47 @@ impl ProxyKind {
     }
 }
 
+impl std::str::FromStr for Proxy {
+    type Err = String;
+
+    /// `socks5://`, `socks4://`, `socks4a://` or `http://`, then
+    /// `[user:password@]host:port`.
+    fn from_str(url: &str) -> Result<Proxy, String> {
+        let bad = || {
+            format!(
+                "{url}: not a proxy (socks5://[user:password@]host:port, or socks4, socks4a, http)"
+            )
+        };
+        let (scheme, rest) = url.split_once("://").ok_or_else(bad)?;
+        let kind = match scheme.to_ascii_lowercase().as_str() {
+            "socks5" => ProxyKind::Socks5,
+            "socks4" => ProxyKind::Socks4,
+            "socks4a" => ProxyKind::Socks4a,
+            "http" => ProxyKind::Http,
+            _ => return Err(bad()),
+        };
+        let rest = rest.trim_end_matches('/');
+        let (auth, at) = match rest.rsplit_once('@') {
+            Some((cred, at)) => {
+                let (user, pass) = cred.split_once(':').unwrap_or((cred, ""));
+                (Some((user.to_owned(), pass.to_owned())), at)
+            }
+            None => (None, rest),
+        };
+        let (host, port) = at.rsplit_once(':').ok_or_else(bad)?;
+        let port = port.parse().map_err(|_| bad())?;
+        if host.is_empty() {
+            return Err(bad());
+        }
+        Ok(Proxy {
+            kind,
+            host: host.to_owned(),
+            port,
+            auth,
+        })
+    }
+}
+
 /// `CProxyData`: where the proxy is and how to talk to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proxy {
@@ -286,6 +327,37 @@ mod tests {
     }
 
     const TO: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(10, 1, 2, 3), 4662);
+
+    #[test]
+    fn proxies_are_read_from_urls() {
+        let p: Proxy = "socks5://bob:secret@127.0.0.1:1080".parse().unwrap();
+        assert_eq!(p, proxy(ProxyKind::Socks5, true).with_host("127.0.0.1"));
+        let p: Proxy = "http://proxy:3128/".parse().unwrap();
+        assert_eq!(
+            (p.kind, p.host.as_str(), p.port, p.auth),
+            (ProxyKind::Http, "proxy", 3128, None)
+        );
+        assert_eq!(
+            "SOCKS4a://h:1".parse::<Proxy>().unwrap().kind,
+            ProxyKind::Socks4a
+        );
+        for bad in [
+            "ftp://h:1",
+            "socks5://h",
+            "socks5://:1",
+            "h:1",
+            "socks5://h:99999",
+        ] {
+            assert!(bad.parse::<Proxy>().is_err(), "{bad}");
+        }
+    }
+
+    impl Proxy {
+        fn with_host(mut self, host: &str) -> Proxy {
+            self.host = host.into();
+            self
+        }
+    }
 
     #[test]
     fn base64_is_rfc4648() {

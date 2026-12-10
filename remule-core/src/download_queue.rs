@@ -1568,6 +1568,12 @@ impl DownloadQueue {
         self.files.remove(hash).map(|e| e.file)
     }
 
+    /// Whether the download has completed (moved out of the temp folder);
+    /// None when it is not in the queue.
+    pub fn is_done(&self, hash: &Md4Hash) -> Option<bool> {
+        self.files.get(hash).map(|e| e.done)
+    }
+
     /// Whether the file is stopped (`IsStopped`).
     pub fn is_stopped(&self, hash: &Md4Hash) -> bool {
         self.files.get(hash).is_some_and(|e| e.stopped)

@@ -145,6 +145,9 @@ pub fn category_tab_text(name: &str, files: &[&PartFile], infos: bool) -> String
     format!("{name} ({receiving}/{})", files.len())
 }
 
+/// The categories aMule supports, besides the default one.
+pub const MAX_CATEGORIES: usize = 99;
+
 fn category_label(c: &model::Category) -> String {
     if c.index == 0 {
         "All (none)".to_owned()
@@ -784,6 +787,17 @@ impl App {
         if !sel.is_empty() && table::delete_pressed(ui) {
             self.confirm_cancel = Some(sel.clone());
         }
+        // `CDownloadListCtrl::OnListKey`'s F2: one download still in
+        // progress renamed.
+        if let [(hash, _, name)] = sel.as_slice() {
+            let downloading = self
+                .downloads
+                .iter()
+                .any(|f| f.hash == *hash && !f.is_complete());
+            if downloading && table::key_free(ui, egui::Key::F2) {
+                self.rename_edit = Some((*hash, name.clone(), name.clone()));
+            }
+        }
         ui.horizontal(|ui| {
             ui.add_enabled_ui(!sel.is_empty(), |ui| {
                 self.partfile_buttons(ui, &sel);
@@ -849,6 +863,7 @@ impl App {
         let mut delete: Option<Vec<SharedFile>> = None;
         let kad_up = self.stats.as_ref().is_some_and(|s| s.conn.kad_connected());
         let mut show_comments: Option<u64> = None;
+        let mut comment: Option<(model::Hash, String, String, u8)> = None;
         let mut copy_links: Option<String> = None;
         let mut rename: Option<(model::Hash, String)> = None;
         let mut details: Option<PartFile> = None;
@@ -975,6 +990,21 @@ impl App {
                             .collect::<Vec<_>>();
                         if ui.button("Details…").clicked() {
                             details = Some(f.clone());
+                            ui.close_menu();
+                        }
+                        // `MP_CMT`: one's own comment and rating, for a
+                        // file that is shared (`CCommentDialog::CanEdit`).
+                        let mine = shared_now.iter().find(|s| s.hash == f.hash);
+                        let label = comment_menu_label(mine);
+                        if ui
+                            .add_enabled(one.len() == 1 && mine.is_some(), egui::Button::new(label))
+                            .on_disabled_hover_text("For one file, once it is shared")
+                            .clicked()
+                        {
+                            if let Some(sh) = mine {
+                                comment =
+                                    Some((sh.hash, sh.name.clone(), sh.comment.clone(), sh.rating));
+                            }
                             ui.close_menu();
                         }
                         // `MP_VIEWFILECOMMENTS`: its Comments tab, when
@@ -1128,14 +1158,13 @@ impl App {
             })
             .inner;
         if let Some(i) = dbl {
-            // Double-click toggles pause, like the download list's default action.
+            // `CDownloadListCtrl::OnItemActivated`: the file opened (or
+            // previewed) when it can be, its details otherwise.
             let f = &shown[i];
-            let cmd = if f.status == model::PS_PAUSED || f.stopped {
-                PartFileCmd::Resume
-            } else {
-                PartFileCmd::Pause
-            };
-            action = Some((cmd, vec![(f.hash, f.ecid)]));
+            match openable_download(f, here) {
+                Some(p) => preview = Some(p),
+                None => details = Some(f.clone()),
+            }
         }
         if let Some((cmd, t)) = action {
             self.worker
@@ -1154,6 +1183,9 @@ impl App {
         }
         if delete.is_some() {
             self.confirm_delete = delete;
+        }
+        if comment.is_some() {
+            self.comment_edit = comment;
         }
         if let Some(id) = show_comments {
             self.downloads_table.selected = [id].into();
@@ -1236,6 +1268,10 @@ impl App {
                     Some(h) => r.on_hover_text(h),
                     None => r,
                 };
+                // `CMuleNotebook`: a middle click closes the tab.
+                if r.middle_clicked() {
+                    close = Some(vec![t.id]);
+                }
                 if r.clicked() {
                     pick = Some(t.id);
                 }
@@ -1300,6 +1336,28 @@ impl App {
             });
         }
         ui.separator();
+    }
+
+    /// `CSearchDlg::OnBnClickedClear`: the search stopped, its results
+    /// and every tab gone (the daemon told to close them).
+    fn clear_search_results(&mut self) {
+        if self.search.running {
+            self.worker.search_stop();
+            self.search.running = false;
+        }
+        let ids: Vec<u32> = self.search_tabs.iter().map(|t| t.id).collect();
+        self.search_tabs.clear();
+        self.search_results.clear();
+        self.search_tab = 0;
+        self.worker.set_search_tab(0);
+        if !ids.is_empty() {
+            self.worker.job(move |c| {
+                for id in &ids {
+                    c.search_close(*id)?;
+                }
+                Ok(String::new())
+            });
+        }
     }
 
     /// The category tabs over the downloads (`CMuleNotebook` of
@@ -1374,8 +1432,15 @@ impl App {
                     .desired_width(120.0),
             );
             let title = self.new_category.trim().to_owned();
+            // `CTransferWnd::OnAddCategory`: 99 at most.
+            let full = self.categories.len() > MAX_CATEGORIES;
             if ui
-                .add_enabled(!title.is_empty(), egui::Button::new("Add"))
+                .add_enabled(!title.is_empty() && !full, egui::Button::new("Add"))
+                .on_disabled_hover_text(if full {
+                    "Only 99 categories are supported."
+                } else {
+                    "Name it first"
+                })
                 .clicked()
             {
                 self.worker.job(move |c| {
@@ -1553,7 +1618,8 @@ impl App {
             },
         ];
         let mut swap = None;
-        table::show(
+        let mut details = None;
+        let dbl = table::show(
             ui,
             "sources",
             &mut self.clients_table,
@@ -1561,6 +1627,10 @@ impl App {
             |(c, ..)| u64::from(c.ecid),
             &cols,
             |ui, (c, other, _), _sel| {
+                if ui.button("Details…").clicked() {
+                    details = Some(crate::details::client(c));
+                    ui.close_menu();
+                }
                 // `GenericClientListCtrl`'s "Swap to this file", for a
                 // source asked for another file.
                 if other.is_some() && ui.button("Swap to this file").clicked() {
@@ -1574,6 +1644,15 @@ impl App {
                 crate::bars::legend_menu(ui, &[crate::bars::Legend::SourceParts]);
             },
         );
+        // `CGenericClientListCtrl::OnItemActivated`, and a middle click
+        // (`OnMouseMiddleClick`): its details.
+        let picked = dbl.or(self.clients_table.middle_clicked);
+        if let Some((c, ..)) = picked.and_then(|i| shown.get(i)) {
+            details = Some(crate::details::client(c));
+        }
+        if details.is_some() {
+            self.details = details;
+        }
         if let Some(ecid) = swap {
             let (hash, name) = (f.hash, f.name.clone());
             self.worker.job(move |c| {
@@ -1943,7 +2022,7 @@ impl App {
                 total,
             );
         });
-        table::show(
+        let dbl = table::show(
             ui,
             "clients",
             &mut self.clients_table,
@@ -1983,6 +2062,12 @@ impl App {
                 }
             },
         );
+        // `CGenericClientListCtrl::OnItemActivated`, and a middle click
+        // (`OnMouseMiddleClick`): its details.
+        let picked = dbl.or(self.clients_table.middle_clicked);
+        if let Some((c, _)) = picked.and_then(|i| shown.get(i)) {
+            details = Some(crate::details::client(c));
+        }
         if let Some(ecid) = browse {
             self.worker.job(move |c| {
                 c.client_browse(ecid)
@@ -2110,7 +2195,8 @@ impl App {
         ];
         let mut copy_hash = None;
         let mut write = None;
-        table::show(
+        let mut details = None;
+        let dbl = table::show(
             ui,
             "known",
             &mut self.known_table,
@@ -2118,6 +2204,10 @@ impl App {
             |(k, _)| u64::from_le_bytes(k.hash[..8].try_into().expect("8 bytes")),
             &cols,
             |ui, (k, _), _sel| {
+                if ui.button("Details…").clicked() {
+                    details = Some(crate::details::known(k, crate::details::now()));
+                    ui.close_menu();
+                }
                 if self.chat_enabled && ui.button("Send message").clicked() {
                     write = Some((
                         remule_ec::chat::ChatTarget::new(Some(k.hash), k.ip, k.port),
@@ -2135,6 +2225,13 @@ impl App {
                 }
             },
         );
+        // `CClientRowListCtrl::OnItemActivated`: its details.
+        if let Some((k, _)) = dbl.and_then(|i| shown.get(i)) {
+            details = Some(crate::details::known(k, crate::details::now()));
+        }
+        if details.is_some() {
+            self.details = details;
+        }
         if let Some(h) = copy_hash {
             copy(ui, h);
         }
@@ -2205,8 +2302,21 @@ impl App {
                 ui.label("A remote control for aMule and remuled, after aMule's own (amulegui).");
                 ui.add_space(6.0);
                 match &daemon {
-                    Some(v) => ui.label(format!("Connected to aMule {v}")),
-                    None => ui.label(RichText::new("Not connected to a daemon").weak()),
+                    Some(v) => {
+                        ui.label(format!("Connected to aMule {v}"));
+                        // amuleDlg's "The core and aMuleGUI are the same
+                        // (different) versions.", for remuled, built with us.
+                        if let Some(same) = same_version(v, env!("CARGO_PKG_VERSION")) {
+                            ui.label(if same {
+                                "The daemon and remule-gui are the same version."
+                            } else {
+                                "The daemon and remule-gui are different versions."
+                            });
+                        }
+                    }
+                    None => {
+                        ui.label(RichText::new("Not connected to a daemon").weak());
+                    }
                 };
                 ui.add_space(6.0);
                 ui.label(
@@ -2490,6 +2600,32 @@ impl App {
         }
     }
 
+    /// "Clear the saved search history? This cannot be undone."
+    pub fn clear_history_dialog(&mut self, ctx: &egui::Context) {
+        if !self.confirm_clear_history {
+            return;
+        }
+        let (mut go, mut close) = (false, false);
+        egui::Window::new("Clear Search History")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("Clear the saved search history? This cannot be undone.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    go = ui.button("Clear").clicked();
+                    close = ui.button("Keep it").clicked();
+                });
+            });
+        if go {
+            self.settings.search_history.clear();
+        }
+        if go || close {
+            self.confirm_clear_history = false;
+        }
+    }
+
     /// Asked before deleting shared files from disk: it cannot be undone.
     pub fn delete_dialog(&mut self, ctx: &egui::Context) {
         let Some(files) = &self.confirm_delete else {
@@ -2623,7 +2759,7 @@ impl App {
         };
         // The files above, the selected one's comments below.
         let list_height = (ui.available_height() * 0.7).max(160.0);
-        ui.allocate_ui(egui::vec2(ui.available_width(), list_height), |ui| {
+        let dbl = ui.allocate_ui(egui::vec2(ui.available_width(), list_height), |ui| {
             table::show(
                 ui,
                 "shared",
@@ -2866,8 +3002,19 @@ impl App {
                         }
                     });
                 },
-            );
-        });
+            )
+        })
+        .inner;
+        // `CSharedFilesCtrl::OnItemActivated`: the file opened when it can
+        // be, its details otherwise.
+        if let Some(f) = dbl.and_then(|i| shared.get(i)) {
+            let file = std::path::Path::new(&f.path).join(&f.name);
+            if here && !f.path.is_empty() && file.exists() {
+                open_local = Some(file);
+            } else {
+                details = Some(crate::details::shared(f));
+            }
+        }
         if let Some(text) = copy_links {
             copy(ui, text);
             self.notify(true, "Link copied");
@@ -2914,6 +3061,12 @@ impl App {
                         .job(move |c| c.add_links(&links).map(|()| format!("Added {n} link(s)")));
                 }
                 Err(e) => self.notify(false, e),
+            }
+        }
+        // `CSharedFilesCtrl::OnListKey`'s F2: one shared file renamed.
+        if rename.is_none() && table::key_free(ui, egui::Key::F2) {
+            if let [f] = selected(shared, &self.shared_table.selected, sf_id).as_slice() {
+                rename = Some((f.hash, f.name.clone()));
             }
         }
         if let Some((hash, name)) = rename {
@@ -3090,13 +3243,18 @@ impl App {
                     .hint_text("name (optional)")
                     .desired_width(130.0),
             );
+            let check = server_addr_check(&self.new_server_addr);
             if ui
                 .add_enabled(
-                    self.new_server_addr.contains(':'),
+                    !self.new_server_addr.trim().is_empty(),
                     egui::Button::new("Add server"),
                 )
                 .clicked()
             {
+                if let Err(why) = check {
+                    self.notify(false, why);
+                    return;
+                }
                 let (addr, name) = (
                     self.new_server_addr.trim().to_owned(),
                     self.new_server_name.trim().to_owned(),
@@ -3456,16 +3614,20 @@ impl App {
                         .hint_text("ip:port")
                         .desired_width(150.0),
                 );
-                let node = parse_peer(&self.kad_node);
                 if ui
-                    .add_enabled(node.is_some(), egui::Button::new("Bootstrap"))
+                    .add_enabled(
+                        !self.kad_node.trim().is_empty(),
+                        egui::Button::new("Bootstrap"),
+                    )
                     .clicked()
                 {
-                    if let Some((ip, port)) = node {
-                        self.worker.job(move |c| {
+                    // `OnBnClickedBootstrapClient`: what is wrong, said.
+                    match kad_node_check(&self.kad_node) {
+                        Ok((ip, port)) => self.worker.job(move |c| {
                             c.kad_bootstrap(ip, port)
                                 .map(|()| "Bootstrapping Kad…".to_owned())
-                        });
+                        }),
+                        Err(why) => self.notify(false, why),
                     }
                 }
                 ui.separator();
@@ -3482,10 +3644,18 @@ impl App {
                     )
                     .clicked()
                 {
+                    // Asked first, as `CKadDlg::OnBnClickedUpdateNodeList`
+                    // asks: the nodes known are replaced.
                     let url = self.nodes_url.trim().to_owned();
-                    self.worker.job(move |c| {
-                        c.kad_nodes_update(&url)
-                            .map(|()| "Fetching nodes.dat…".to_owned())
+                    self.confirm = Some(Confirm {
+                        title: "Continue?",
+                        question: "Are you sure you want to download a new nodes.dat file?\nDoing so will remove your current nodes and restart Kademlia connection.".into(),
+                        names: vec![url.clone()],
+                        button: "Download",
+                        job: Box::new(move |c| {
+                            c.kad_nodes_update(&url)
+                                .map(|()| "Fetching nodes.dat…".to_owned())
+                        }),
                     });
                 }
             });
@@ -3812,8 +3982,9 @@ impl App {
                 if let Some(h) = again {
                     self.search.text = h;
                 }
+                // Asked first, as `CSearchDlg` asks.
                 if clear {
-                    self.settings.search_history.clear();
+                    self.confirm_clear_history = true;
                 }
             }
             egui::ComboBox::from_id_salt("kind")
@@ -3843,6 +4014,18 @@ impl App {
                         egui::Button::new("🔍 Start"),
                     )
                     .clicked();
+            }
+            // `OnBnClickedClear` ("Clear Search Results"): the search
+            // stopped and every tab closed.
+            if ui
+                .add_enabled(
+                    !self.search_results.is_empty() || !self.search_tabs.is_empty(),
+                    egui::Button::new("Clear results"),
+                )
+                .on_hover_text("Stop the search and close every search tab")
+                .clicked()
+            {
+                self.clear_search_results();
             }
             // `OnBnClickedReset`: the fields cleared, the search kind and
             // the category kept.
@@ -3937,6 +4120,18 @@ impl App {
                 }),
             ) {
                 (Some(min_size), Some(max_size), Ok(availability)) => {
+                    // `ReadSearchParams`: a maximum below the minimum is
+                    // dropped, so told.
+                    let max_size = match sizes_checked(min_size, max_size) {
+                        Ok(m) => m,
+                        Err(m) => {
+                            self.notify(
+                                false,
+                                "Min size must be smaller than max size. Max size ignored.",
+                            );
+                            m
+                        }
+                    };
                     let media = matches!(&self.conn, crate::app::Conn::Connected(i)
                         if i.echoed(remule_ec::codes::EC_TAG_CAN_SEARCH_METADATA));
                     let Some((min_length, min_bitrate)) = media_numbers(&self.search) else {
@@ -4427,8 +4622,16 @@ impl App {
         if let Some(hashes) = related {
             self.related_search(&hashes);
         }
-        if let Some(i) = dbl {
-            dl = Some(vec![results[i].hash]);
+        // `CSearchListCtrl::OnItemActivated`: a result with other names
+        // opened or closed, any other downloaded.
+        if let Some(r) = dbl.and_then(|i| results.get(i)) {
+            if r.child_count > 0 {
+                if !self.results_expanded.remove(&r.ecid) {
+                    self.results_expanded.insert(r.ecid);
+                }
+            } else {
+                dl = Some(vec![r.hash]);
+            }
         }
         // Enter: the selected results downloaded, as a double-click does.
         if dl.is_none() && self.keys_free && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -4916,6 +5119,23 @@ fn friend_filter_text(f: &remule_ec::updates::Friend) -> String {
 
 /// The downloads shown, summed: how many, their size and what is done of
 /// it, the speed, the sources and those transferring.
+/// What double-clicking a download opens: the completed file, or the
+/// `.part` of one aMule would preview, when the daemon is this machine and
+/// the file is there.
+pub fn openable_download(f: &PartFile, here: bool) -> Option<std::path::PathBuf> {
+    if !here {
+        return None;
+    }
+    let path = if f.is_complete() {
+        crate::local::completed_file(true, &f.path, &f.name)
+    } else {
+        crate::local::preview_available(&f.name, f.size, f.bars.as_ref().map(|b| b.gaps.as_slice()))
+            .ok()
+            .and_then(|()| crate::local::part_file(&f.path, &f.file_name, f.part_met_id))
+    }?;
+    path.exists().then_some(path)
+}
+
 /// The Preview entry's label, as `CDownloadListCtrl` sets it: the `.part`
 /// file named ("Preview [001.part]"), or "Open the file" once complete.
 pub fn preview_label(f: &PartFile) -> String {
@@ -4941,6 +5161,57 @@ pub fn log_file_name(now: u64) -> String {
     format!("remule-log-{day}-{time}{:02}.txt", now % 60)
 }
 
+/// Whether a remuled daemon is the same version as this GUI; None for
+/// another daemon (the C++ amuled has its own numbering).
+pub fn same_version(daemon: &str, ours: &str) -> Option<bool> {
+    let v = daemon.strip_prefix("remuled ")?;
+    Some(v.trim() == ours)
+}
+
+/// A Kad node to start from, checked as `CKadDlg::OnBnClickedBootstrapClient`
+/// checks it: a dotted IPv4 address (not 0.0.0.0) and a port.
+pub fn kad_node_check(s: &str) -> Result<([u8; 4], u16), &'static str> {
+    let s = s.trim();
+    let (ip, port) = s.rsplit_once(':').unwrap_or((s, ""));
+    let ip: std::net::Ipv4Addr = ip
+        .trim()
+        .parse()
+        .ok()
+        .filter(|ip: &std::net::Ipv4Addr| !ip.is_unspecified())
+        .ok_or("Invalid ip to bootstrap")?;
+    let port: u16 = port
+        .trim()
+        .parse()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or("Invalid port to bootstrap")?;
+    Ok((ip.octets(), port))
+}
+
+/// A server to add, checked as `CServerWnd::OnBnClickedAddserver` checks
+/// it: a host or address, and a port from 1 to 65535.
+pub fn server_addr_check(addr: &str) -> Result<(), &'static str> {
+    let addr = addr.trim();
+    let (host, port) = addr.rsplit_once(':').unwrap_or((addr, ""));
+    if host.trim().is_empty() {
+        return Err("Server not added: No IP or hostname specified.");
+    }
+    match port.trim().parse::<u16>() {
+        Ok(p) if p > 0 => Ok(()),
+        _ => Err("Server not added: Invalid server-port specified."),
+    }
+}
+
+/// A search's maximum size as aMule takes it: Err(0) when it is below the
+/// minimum (and not none), to be ignored with a warning.
+pub fn sizes_checked(min: u64, max: u64) -> Result<u64, u64> {
+    if max != 0 && max < min {
+        Err(0)
+    } else {
+        Ok(max)
+    }
+}
+
 /// The completed downloads among `files`, as the shared files they
 /// became (by hash): what deleting them from disk addresses.
 pub fn completed_shared(files: &[&PartFile], shared: &[SharedFile]) -> Vec<SharedFile> {
@@ -4949,6 +5220,15 @@ pub fn completed_shared(files: &[&PartFile], shared: &[SharedFile]) -> Vec<Share
         .filter(|f| f.is_complete())
         .filter_map(|f| shared.iter().find(|s| s.hash == f.hash).cloned())
         .collect()
+}
+
+/// `CCommentDialog::MenuLabel`: Add, or Edit once there is a comment or
+/// a rating.
+pub fn comment_menu_label(f: Option<&SharedFile>) -> &'static str {
+    match f {
+        Some(f) if !f.comment.is_empty() || f.rating > 0 => "Edit comment/rating…",
+        _ => "Add comment/rating…",
+    }
 }
 
 /// The priority a menu checks: Auto for one the daemon sets itself (told
@@ -5398,7 +5678,7 @@ impl App {
             .cloned()
             .collect();
         let friends = &friends;
-        table::show(
+        let dbl = table::show(
             ui,
             "friends",
             &mut self.friends_table,
@@ -5444,6 +5724,13 @@ impl App {
                 }
             },
         );
+        // `CFriendListCtrl::OnItemActivated`: a message to the friend.
+        if let Some(f) = dbl.and_then(|i| friends.get(i)).filter(|_| chat) {
+            write = Some((
+                remule_ec::chat::ChatTarget::new(f.hash, f.ip, f.port),
+                f.name.clone(),
+            ));
+        }
         if friend_details.is_some() {
             self.details = friend_details;
         }
@@ -5609,6 +5896,94 @@ mod state_tests {
             .collect();
         let out = super::completed_shared(&[&done, &going, &gone], &shared);
         assert_eq!(out.iter().map(|s| s.ecid).collect::<Vec<_>>(), [1]);
+    }
+
+    /// Nothing opens without a daemon here, or a file that is not there.
+    #[test]
+    fn a_download_opens_only_when_it_can() {
+        let f = PartFile {
+            status: PS_COMPLETE,
+            path: "/nowhere".into(),
+            name: "a.iso".into(),
+            ..Default::default()
+        };
+        assert_eq!(super::openable_download(&f, false), None);
+        assert_eq!(super::openable_download(&f, true), None);
+        let dir = std::env::temp_dir();
+        let name = format!("remule-gui-open-{}.iso", std::process::id());
+        std::fs::write(dir.join(&name), b"x").unwrap();
+        let here = PartFile {
+            path: dir.display().to_string(),
+            name: name.clone(),
+            ..f
+        };
+        assert_eq!(super::openable_download(&here, true), Some(dir.join(&name)));
+        std::fs::remove_file(dir.join(&name)).unwrap();
+    }
+
+    /// Add until there is something to edit.
+    #[test]
+    fn the_comment_entry_says_add_or_edit() {
+        let mut f = remule_ec::model::SharedFile::default();
+        assert_eq!(super::comment_menu_label(Some(&f)), "Add comment/rating…");
+        f.rating = 3;
+        assert_eq!(super::comment_menu_label(Some(&f)), "Edit comment/rating…");
+        assert_eq!(super::comment_menu_label(None), "Add comment/rating…");
+    }
+
+    /// remuled's version against ours; amuled's not compared.
+    #[test]
+    fn versions_are_compared_for_remuled() {
+        assert_eq!(super::same_version("remuled 0.1.0", "0.1.0"), Some(true));
+        assert_eq!(super::same_version("remuled 0.2.0", "0.1.0"), Some(false));
+        assert_eq!(super::same_version("3.3.0", "0.1.0"), None);
+    }
+
+    /// A node needs an address and a port, each so told.
+    #[test]
+    fn a_kad_node_is_checked() {
+        assert_eq!(
+            super::kad_node_check(" 10.0.0.1:4672 "),
+            Ok(([10, 0, 0, 1], 4672))
+        );
+        assert_eq!(
+            super::kad_node_check("0.0.0.0:4672"),
+            Err("Invalid ip to bootstrap")
+        );
+        assert_eq!(
+            super::kad_node_check("host:4672"),
+            Err("Invalid ip to bootstrap")
+        );
+        assert_eq!(
+            super::kad_node_check("10.0.0.1:x"),
+            Err("Invalid port to bootstrap")
+        );
+    }
+
+    /// A server needs a host and a port, as aMule's form checks.
+    #[test]
+    fn a_server_to_add_is_checked() {
+        assert_eq!(super::server_addr_check("srv.example.org:4661"), Ok(()));
+        assert!(super::server_addr_check(":4661")
+            .unwrap_err()
+            .contains("No IP"));
+        assert!(super::server_addr_check("10.0.0.1")
+            .unwrap_err()
+            .contains("port"));
+        assert!(super::server_addr_check("10.0.0.1:0")
+            .unwrap_err()
+            .contains("port"));
+        assert!(super::server_addr_check("10.0.0.1:70000")
+            .unwrap_err()
+            .contains("port"));
+    }
+
+    /// A maximum below the minimum is ignored; none is no limit.
+    #[test]
+    fn sizes_are_checked_as_amule_checks_them() {
+        assert_eq!(super::sizes_checked(10, 5), Err(0));
+        assert_eq!(super::sizes_checked(10, 0), Ok(0));
+        assert_eq!(super::sizes_checked(5, 10), Ok(10));
     }
 
     /// A saved log is named by when it was saved.

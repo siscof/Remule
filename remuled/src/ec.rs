@@ -1499,6 +1499,38 @@ async fn swap_client(req: &Packet, s: &Status, control: &mpsc::UnboundedSender<C
     }
 }
 
+/// `EC_OP_CLEAR_COMPLETED` (`ClearCompleted`): the completed downloads
+/// named by ECID taken off the list, their files kept; one not complete,
+/// or not known, left alone. Answered with `NOOP`, as aMule answers it.
+async fn clear_completed(
+    req: &Packet,
+    s: &Status,
+    control: &mpsc::UnboundedSender<Control>,
+) -> Packet {
+    for t in req.tags.iter().filter(|t| t.name == EC_TAG_ECID) {
+        let Some(d) = s
+            .downloads
+            .iter()
+            .find(|d| u64::from(d.ecid) == t.as_int() && d.status == ps::COMPLETE)
+        else {
+            continue;
+        };
+        let (reply, rx) = oneshot::channel();
+        if control
+            .send(Control::File {
+                file: d.hash,
+                op: FileOp::Clear,
+                reply,
+            })
+            .is_err()
+        {
+            break;
+        }
+        let _ = rx.await;
+    }
+    Packet::new(EC_OP_NOOP)
+}
+
 async fn partfile_cmd(
     req: &Packet,
     s: &Status,
@@ -1970,6 +2002,7 @@ pub async fn answer(
             let categories = lock(conn.prefs).category_count();
             (partfile_cmd(req, s, categories, control).await, false)
         }
+        EC_OP_CLEAR_COMPLETED => (clear_completed(req, s, control).await, false),
         EC_OP_CREATE_CATEGORY | EC_OP_UPDATE_CATEGORY => {
             // One category, or nothing to do.
             if req.tags.len() != 1 {
@@ -2168,6 +2201,7 @@ fn changes_downloads(opcode: u8) -> bool {
     matches!(
         opcode,
         EC_OP_ADD_LINK
+            | EC_OP_CLEAR_COMPLETED
             | EC_OP_PARTFILE_PAUSE
             | EC_OP_PARTFILE_RESUME
             | EC_OP_PARTFILE_STOP

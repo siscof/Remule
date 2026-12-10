@@ -243,6 +243,17 @@ fn befriend(c: &Chat) -> ChatAction {
     }
 }
 
+/// "Chat session started: NAME - DATE", from the conversation's first
+/// message; none before anything is said.
+pub fn session_header(c: &Chat) -> Option<String> {
+    let first = c.messages.iter().map(|m| m.timestamp).min()?;
+    Some(format!(
+        "Chat session started: {} - {}",
+        c.title(),
+        crate::fmt::date(first.into())
+    ))
+}
+
 /// The chat panel: the tabs, the transcript shown, the line to write.
 pub fn panel(ui: &mut Ui, st: &mut ChatState, enabled: bool) -> Option<ChatAction> {
     let mut action = None;
@@ -291,6 +302,10 @@ pub fn panel(ui: &mut Ui, st: &mut ChatState, enabled: bool) -> Option<ChatActio
             let r = ui.selectable_label(st.open == Some(i), text);
             if r.clicked() {
                 clicked = Some(i);
+            }
+            // `CMuleNotebook`: a middle click closes the tab.
+            if r.middle_clicked() {
+                action = Some(ChatAction::Close(vec![c.target]));
             }
             // `CChatWnd`'s tab menu: Close tab, Close other tabs, Close all.
             r.context_menu(|ui| {
@@ -426,6 +441,10 @@ pub fn panel(ui: &mut Ui, st: &mut ChatState, enabled: bool) -> Option<ChatActio
         .max_height((ui.available_height() - input_height).max(60.0))
         .show(ui, |ui| {
             let now = crate::details::now();
+            // `CChatSelector::StartSession`'s first line, in its red.
+            if let Some(h) = session_header(c) {
+                ui.colored_label(egui::Color32::from_rgb(200, 60, 60), h);
+            }
             for m in &c.messages {
                 let who = if m.outgoing {
                     "me".to_owned()
@@ -548,6 +567,24 @@ mod tests {
         assert_eq!(st.chats.len(), 1);
         assert!(!st.chats[0].local);
         assert_eq!(st.chats[0].name, "peer2");
+    }
+
+    /// The session's first line names the peer and when it began.
+    #[test]
+    fn a_session_starts_with_its_header() {
+        let mut c = Chat {
+            name: "bob".into(),
+            ..Default::default()
+        };
+        assert_eq!(session_header(&c), None);
+        c.messages.push(remule_ec::chat::ChatMessage {
+            timestamp: 86_400,
+            ..Default::default()
+        });
+        assert_eq!(
+            session_header(&c).as_deref(),
+            Some(format!("Chat session started: bob - {}", crate::fmt::date(86_400)).as_str())
+        );
     }
 
     /// A peer becomes a friend once, known by its hash or its address;

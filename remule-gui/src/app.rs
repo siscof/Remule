@@ -104,6 +104,22 @@ pub struct Settings {
     pub live_sort: bool,
 }
 
+/// What the Desktop menu offers to open with remule-gui.
+const DESKTOP_TARGETS: [(crate::desktop::Target, &str); 3] = [
+    (
+        crate::desktop::Target::Ed2k,
+        "Open ed2k:// links with remule-gui",
+    ),
+    (
+        crate::desktop::Target::Magnet,
+        "Open magnet: links with remule-gui",
+    ),
+    (
+        crate::desktop::Target::Collection,
+        "Open .emulecollection files with remule-gui",
+    ),
+];
+
 /// The graphs' line colours to start with.
 pub const GRAPH_COLOURS: [[u8; 3]; 3] = [[70, 140, 220], [220, 120, 50], [90, 170, 90]];
 
@@ -305,60 +321,148 @@ pub enum Action {
     Page(Page),
     Prefs,
     Refresh,
+    /// amuleDlg's Ctrl+Q: the window closed (asked first when so set).
+    Quit,
+    /// F1: aMule's documentation in the browser (`CamuleDlg::OnKeyPressed`).
+    Help,
 }
+
+/// What F1 opens, as aMule's F1 does.
+pub const DOCS_URL: &str = "https://amule-org.github.io/docs";
 
 /// A key, with Ctrl (Cmd on macOS) or not, and what it does.
 pub struct Shortcut {
     pub key: egui::Key,
     pub command: bool,
+    /// With Alt (aMule's Alt+letter page keys).
+    pub alt: bool,
     pub action: Action,
 }
 
 impl Shortcut {
     /// Ctrl+1 to Ctrl+6 the pages in the toolbar's order, Ctrl+P the
-    /// preferences, F5 everything fetched again.
-    pub const ALL: [Shortcut; 8] = [
+    /// preferences, F5 everything fetched again, Ctrl+Q quits.
+    pub const ALL: [Shortcut; 18] = [
         Shortcut {
             key: egui::Key::Num1,
             command: true,
+            alt: false,
             action: Action::Page(Page::Networks),
         },
         Shortcut {
             key: egui::Key::Num2,
             command: true,
+            alt: false,
             action: Action::Page(Page::Searches),
         },
         Shortcut {
             key: egui::Key::Num3,
             command: true,
+            alt: false,
             action: Action::Page(Page::Transfers),
         },
         Shortcut {
             key: egui::Key::Num4,
             command: true,
+            alt: false,
             action: Action::Page(Page::Shared),
         },
         Shortcut {
             key: egui::Key::Num5,
             command: true,
+            alt: false,
             action: Action::Page(Page::Statistics),
         },
         Shortcut {
             key: egui::Key::Num6,
             command: true,
+            alt: false,
             action: Action::Page(Page::Messages),
         },
         Shortcut {
             key: egui::Key::P,
             command: true,
+            alt: false,
             action: Action::Prefs,
         },
         Shortcut {
             key: egui::Key::F5,
             command: false,
+            alt: false,
             action: Action::Refresh,
         },
+        Shortcut {
+            key: egui::Key::Q,
+            command: true,
+            alt: false,
+            action: Action::Quit,
+        },
+        Shortcut {
+            key: egui::Key::F1,
+            command: false,
+            alt: false,
+            action: Action::Help,
+        },
+        // amuleDlg's Alt+letter keys: Networks, Searches, Transfers, shared
+        // Files, Messages, Clients (under the transfers here), Graphs,
+        // Preferences.
+        Shortcut {
+            key: egui::Key::N,
+            command: false,
+            alt: true,
+            action: Action::Page(Page::Networks),
+        },
+        Shortcut {
+            key: egui::Key::S,
+            command: false,
+            alt: true,
+            action: Action::Page(Page::Searches),
+        },
+        Shortcut {
+            key: egui::Key::T,
+            command: false,
+            alt: true,
+            action: Action::Page(Page::Transfers),
+        },
+        Shortcut {
+            key: egui::Key::F,
+            command: false,
+            alt: true,
+            action: Action::Page(Page::Shared),
+        },
+        Shortcut {
+            key: egui::Key::M,
+            command: false,
+            alt: true,
+            action: Action::Page(Page::Messages),
+        },
+        Shortcut {
+            key: egui::Key::C,
+            command: false,
+            alt: true,
+            action: Action::Page(Page::Transfers),
+        },
+        Shortcut {
+            key: egui::Key::G,
+            command: false,
+            alt: true,
+            action: Action::Page(Page::Statistics),
+        },
+        Shortcut {
+            key: egui::Key::P,
+            command: false,
+            alt: true,
+            action: Action::Prefs,
+        },
     ];
+}
+
+/// A page's Alt key, as the tooltips tell it.
+fn alt_key(page: Page) -> String {
+    Shortcut::ALL
+        .iter()
+        .find(|s| s.alt && s.action == Action::Page(page))
+        .map_or_else(String::new, |s| format!("Alt+{}", s.key.name()))
 }
 
 /// The tabs under the downloads, as aMule's transfer window has them.
@@ -623,6 +727,8 @@ pub struct App {
     /// Anything else asked before it is done (servers or friends removed
     /// with the Delete key).
     pub confirm: Option<crate::pages::Confirm>,
+    /// "Clear search history" asked, not yet answered.
+    pub confirm_clear_history: bool,
 
     pub shared: Vec<SharedFile>,
     pub shared_table: TableState,
@@ -851,6 +957,7 @@ impl App {
             about: false,
             confirm_delete: None,
             confirm: None,
+            confirm_clear_history: false,
             shared: Vec::new(),
             // The media columns hidden until asked for, as aMule has them.
             shared_table: TableState::sorted_by(0, false).with_hidden(14..20),
@@ -1290,7 +1397,7 @@ impl App {
                 };
                 if ui
                     .selectable_label(self.settings.page == page, RichText::new(label).size(15.0))
-                    .on_hover_text(format!("Ctrl+{}", page as u8 + 1))
+                    .on_hover_text(format!("Ctrl+{} or {}", page as u8 + 1, alt_key(page)))
                     .clicked()
                 {
                     self.show_page(page);
@@ -1358,6 +1465,26 @@ impl App {
                     });
                     ui.label(RichText::new("An empty name offers none.").weak());
                 });
+                // aMule's "Register aMule for ed2k:// links" and the like.
+                ui.menu_button("Desktop", |ui| {
+                    // `AutostartManager`'s "Start aMule automatically when I
+                    // log in".
+                    let mut at_login = crate::desktop::starts_at_login();
+                    if ui.checkbox(&mut at_login, "Start remule-gui when I log in").changed() {
+                        if let Err(e) = crate::desktop::set_start_at_login(at_login) {
+                            self.notify(false, e);
+                        }
+                    }
+                    for (t, label) in DESKTOP_TARGETS {
+                        let mut on = crate::desktop::is_handler(t);
+                        if ui.checkbox(&mut on, label).changed() {
+                            match crate::desktop::set_handler(t, on) {
+                                Ok(()) => self.notify(true, format!("{label}: {}", if on { "yes" } else { "no" })),
+                                Err(e) => self.notify(false, e),
+                            }
+                        }
+                    }
+                });
                 ui.checkbox(&mut self.settings.desktop_notify, "Notify the desktop of completed downloads")
                     .on_hover_text("A desktop notification for each download completed (notify-send, or macOS's notifications)");
                 ui.checkbox(&mut self.settings.attention, "Ask for attention")
@@ -1409,6 +1536,43 @@ impl App {
     /// An upload or download limit set (KiB/s, 0 for none): the core
     /// settings read afresh, only that limit changed, and the limits the
     /// daemon then has told (a low upload limit caps the download one).
+    /// The dialog in front closed, nothing done: the questions first, then
+    /// the editors, then the windows that only show. Whether one was.
+    fn close_front_dialog(&mut self) -> bool {
+        let flags: [&mut bool; 3] = [
+            &mut self.confirm_quit,
+            &mut self.confirm_clear_history,
+            &mut self.confirm_shutdown,
+        ];
+        if self.confirm.take().is_some()
+            || self.confirm_cancel.take().is_some()
+            || self.confirm_delete.take().is_some()
+        {
+            return true;
+        }
+        if let Some(f) = flags.into_iter().find(|f| **f) {
+            *f = false;
+            return true;
+        }
+        if self.rename_edit.take().is_some()
+            || self.comment_edit.take().is_some()
+            || self.category_edit.take().is_some()
+            || self.log_save.take().is_some()
+            || self.export.take().is_some()
+            || self.details.take().is_some()
+            || self.kad_lookups.take().is_some()
+            || self.kad_distribution.take().is_some()
+            || self.kad_buddy.take().is_some()
+        {
+            return true;
+        }
+        if self.about {
+            self.about = false;
+            return true;
+        }
+        false
+    }
+
     /// What the tray's menu asked.
     fn tray_action(&mut self, a: crate::tray::TrayAction) {
         use crate::tray::TrayAction;
@@ -1540,7 +1704,11 @@ impl App {
         let pressed = ctx.input(|i| {
             Shortcut::ALL
                 .iter()
-                .find(|s| i.key_pressed(s.key) && i.modifiers.command == s.command)
+                .find(|s| {
+                    i.key_pressed(s.key)
+                        && i.modifiers.command == s.command
+                        && i.modifiers.alt == s.alt
+                })
                 .map(|s| s.action)
         });
         match pressed {
@@ -1549,6 +1717,12 @@ impl App {
             Some(Action::Refresh) => {
                 self.worker.refresh_all();
                 self.notify(true, "Refreshing");
+            }
+            Some(Action::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Some(Action::Help) => {
+                if let Err(e) = crate::local::open_url(DOCS_URL) {
+                    self.notify(false, e);
+                }
             }
             None => {}
         }
@@ -1706,6 +1880,11 @@ impl App {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.label("The daemon keeps running; only this window closes.");
+                // amuleDlg's "Don't ask again": the prompt turned off.
+                let mut dont = !self.settings.prompt_on_exit;
+                if ui.checkbox(&mut dont, "Don't ask again").changed() {
+                    self.settings.prompt_on_exit = !dont;
+                }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     quit = ui.button("Quit").clicked();
@@ -1964,9 +2143,12 @@ impl eframe::App for App {
         let stats = self.stats.as_ref().filter(|_| self.connected());
         let host = self.settings.host.clone();
         let (nick, me) = (&self.nick, &self.identity);
-        self.tray.sync(ctx, self.settings.tray, || {
-            crate::tray::status(stats, &host, nick, me)
-        });
+        let minimized = ctx.input(|i| i.viewport().minimized);
+        self.tray
+            .sync(ctx, self.settings.tray, || crate::tray::TrayStatus {
+                minimized,
+                ..crate::tray::status(stats, &host, nick, me)
+            });
         for a in self.tray.take_actions() {
             self.tray_action(a);
         }
@@ -1991,6 +2173,10 @@ impl eframe::App for App {
             Page::Statistics => self.statistics_page(ui),
             Page::Messages => self.messages_page(ui),
         });
+        // Esc cancels the dialog in front, as a wx dialog's Cancel does.
+        if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.close_front_dialog();
+        }
         self.cancel_dialog(ctx);
         self.shutdown_dialog(ctx);
         self.quit_dialog(ctx);
@@ -2001,6 +2187,7 @@ impl eframe::App for App {
         self.about_window(ctx);
         self.delete_dialog(ctx);
         self.confirm_dialog(ctx);
+        self.clear_history_dialog(ctx);
         self.prefs_dialog(ctx);
         self.category_dialog(ctx);
         self.comment_dialog(ctx);
@@ -2399,20 +2586,30 @@ mod shortcut_tests {
             eframe::egui::Key::Num5,
             eframe::egui::Key::Num6,
         ];
-        for s in &Shortcut::ALL {
+        for s in Shortcut::ALL.iter().filter(|s| s.command) {
             if let Action::Page(p) = s.action {
                 assert_eq!(s.key, keys[p as usize], "{p:?}");
-                assert!(s.command);
             }
         }
         for (i, a) in Shortcut::ALL.iter().enumerate() {
             for b in &Shortcut::ALL[i + 1..] {
-                assert!(a.key != b.key || a.command != b.command, "{:?}", a.key);
+                assert!(
+                    a.key != b.key || a.command != b.command || a.alt != b.alt,
+                    "{:?}",
+                    a.key
+                );
             }
         }
+        // Alt+G the graphs, as in aMule.
+        assert!(Shortcut::ALL.iter().any(|s| s.alt
+            && s.key == eframe::egui::Key::G
+            && s.action == Action::Page(Page::Statistics)));
         assert!(Shortcut::ALL
             .iter()
             .any(|s| s.action == Action::Page(Page::Messages)));
+        assert!(Shortcut::ALL
+            .iter()
+            .any(|s| s.action == Action::Quit && s.key == eframe::egui::Key::Q && s.command));
     }
 }
 

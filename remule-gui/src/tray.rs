@@ -24,6 +24,15 @@ pub struct TrayStatus {
     /// The speed limits now, KiB/s (0: none), upload then download; None
     /// when no daemon.
     pub limits: Option<(u32, u32)>,
+    /// The window is minimized, as the backend tells it (None where it
+    /// cannot tell, as on Wayland).
+    pub minimized: Option<bool>,
+}
+
+/// Whether the window is hidden: as the backend tells it, else as the
+/// tray itself last left it.
+pub fn window_hidden(reported: Option<bool>, hidden_by_us: bool) -> bool {
+    reported.unwrap_or(hidden_by_us)
 }
 
 /// The limits the tray's menu offers, KiB/s: none first.
@@ -55,6 +64,7 @@ pub fn status(
             online: None,
             info: Vec::new(),
             limits: None,
+            minimized: None,
         };
     };
     let c = &s.conn;
@@ -81,6 +91,7 @@ pub fn status(
         "Kad: off"
     };
     TrayStatus {
+        minimized: None,
         limits: Some(((s.ul_limit / 1024) as u32, (s.dl_limit / 1024) as u32)),
         info: client_info(s, nick, me),
         online: Some(c.ed2k_connected() || c.ed2k_connecting() || c.kad_running()),
@@ -187,16 +198,30 @@ mod imp {
         ctx: egui::Context,
         status: TrayStatus,
         actions: Sender<TrayAction>,
+        /// What the tray last did to the window: hid it, or showed it.
+        hidden: bool,
     }
 
     impl RemuleTray {
+        fn hide(&mut self) {
+            self.hidden = true;
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            self.ctx.request_repaint();
+        }
+
+        fn is_hidden(&self) -> bool {
+            super::window_hidden(self.status.minimized, self.hidden)
+        }
+
         /// An action for the window, which wakes to take it.
         fn ask(&self, a: TrayAction) {
             let _ = self.actions.send(a);
             self.ctx.request_repaint();
         }
 
-        fn show(&self) {
+        fn show(&mut self) {
+            self.hidden = false;
             self.ctx
                 .send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -230,8 +255,13 @@ mod imp {
             }
         }
 
+        // `CMuleTrayIcon::SwitchShow`: shown when hidden, hidden when shown.
         fn activate(&mut self, _x: i32, _y: i32) {
-            self.show();
+            if self.is_hidden() {
+                self.show();
+            } else {
+                self.hide();
+            }
         }
 
         fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -312,23 +342,27 @@ mod imp {
                 );
                 items.push(MenuItem::Separator);
             }
+            // `TRAY_MENU_SHOW` or `TRAY_MENU_HIDE`, by the window's state.
+            let shown = StandardItem {
+                label: if self.is_hidden() {
+                    "Show remule-gui"
+                } else {
+                    "Hide remule-gui"
+                }
+                .into(),
+                activate: Box::new(
+                    |t: &mut Self| {
+                        if t.is_hidden() {
+                            t.show()
+                        } else {
+                            t.hide()
+                        }
+                    },
+                ),
+                ..Default::default()
+            };
             items.extend([
-                StandardItem {
-                    label: "Show remule-gui".into(),
-                    activate: Box::new(|t: &mut Self| t.show()),
-                    ..Default::default()
-                }
-                .into(),
-                StandardItem {
-                    label: "Minimize".into(),
-                    activate: Box::new(|t: &mut Self| {
-                        t.ctx
-                            .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                        t.ctx.request_repaint();
-                    }),
-                    ..Default::default()
-                }
-                .into(),
+                shown.into(),
                 MenuItem::Separator,
                 StandardItem {
                     label: "Quit".into(),
@@ -355,6 +389,7 @@ mod imp {
                 ctx: ctx.clone(),
                 status: TrayStatus::default(),
                 actions,
+                hidden: false,
             };
             tray.spawn().ok().map(|handle| Tray {
                 handle,
@@ -505,6 +540,15 @@ mod tests {
         assert_eq!(i[5], "TCP port: 4662");
         assert!(i.contains(&"Shared files: 3".to_owned()));
         assert!(i.contains(&"Queued clients: 2".to_owned()));
+    }
+
+    /// Where the backend cannot tell, the tray goes by what it did last.
+    #[test]
+    fn the_window_state_falls_back_to_the_trays_own() {
+        assert!(window_hidden(Some(true), false));
+        assert!(!window_hidden(Some(false), true));
+        assert!(window_hidden(None, true));
+        assert!(!window_hidden(None, false));
     }
 
     /// The icon is 32×32 ARGB, its corner clear, its middle drawn.

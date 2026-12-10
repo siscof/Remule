@@ -50,7 +50,12 @@ pub fn download(f: &PartFile, now: u64) -> Details {
                 f.sources, f.sources_xfer, f.sources_not_current, f.sources_a4af
             ),
         ),
-        ("Parts available", f.available_parts.to_string()),
+        // "Filepart-Count" and "Available": the parts some source has,
+        // of all the file's parts.
+        (
+            "Parts available",
+            format!("{} of {}", f.available_parts, part_count(f.size)),
+        ),
         ("Last seen complete", ago(f.last_seen_complete, now)),
         ("Last received", ago(f.last_received, now)),
         // FileDetailDialog's statistics.
@@ -68,6 +73,11 @@ pub fn download(f: &PartFile, now: u64) -> Details {
     }
     rows.push(("ed2k link", crate::links::plain(&f.ed2k_link).to_owned()));
     (format!("Download: {}", f.name), rows)
+}
+
+/// A file's part count (`GetPartCount`): 9500 kB parts, at least one.
+pub fn part_count(size: u64) -> u64 {
+    size.div_ceil(crate::bars::PARTSIZE).max(1)
 }
 
 /// What a shared file has sent in all, over its size.
@@ -127,14 +137,11 @@ fn or_never(d: String) -> String {
     }
 }
 
-/// A shared file's details.
-pub fn shared(f: &SharedFile) -> Details {
+/// What a shared file has been asked for and sent (`FileDetailDialog`'s
+/// sharing panel): for the shared files, and for a download being shared.
+pub fn sharing_rows(f: &SharedFile) -> Vec<(&'static str, String)> {
     let ratio = share_ratio(f);
-    let rows = vec![
-        ("Name", f.name.clone()),
-        ("Size", fmt::bytes(f.size)),
-        ("Folder", f.path.clone()),
-        ("Priority", model::priority_text(f.priority).to_owned()),
+    vec![
         (
             "Requests",
             format!("{} ({} in all)", f.requests, f.requests_all),
@@ -163,14 +170,12 @@ pub fn shared(f: &SharedFile) -> Details {
         ),
         ("Shared since", or_never(fmt::date(f.shared_since))),
         ("Last upload", or_never(fmt::date(f.last_upload))),
-        ("Comment", f.comment.clone()),
-        ("Rating", "★".repeat(usize::from(f.rating))),
-        ("Hash", model::hash_hex(&f.hash)),
-        ("AICH hash", or_unknown(&f.aich)),
-        ("Verified", verify_text(f)),
-    ];
-    let mut rows = rows;
-    // Its media metadata, once probed.
+    ]
+}
+
+/// `FileDetailDialog`'s media panel in one row: what was probed of the
+/// file, none when nothing was.
+pub fn media_row(f: &SharedFile) -> Option<(&'static str, String)> {
     let media: Vec<String> = [
         fmt::media_length(f.media_length),
         if f.media_bitrate > 0 {
@@ -186,9 +191,28 @@ pub fn shared(f: &SharedFile) -> Details {
     .into_iter()
     .filter(|m| !m.is_empty())
     .collect();
-    if !media.is_empty() {
-        rows.push(("Media", media.join(" · ")));
-    }
+    (!media.is_empty()).then(|| ("Media", media.join(" · ")))
+}
+
+/// A shared file's details.
+pub fn shared(f: &SharedFile) -> Details {
+    let rows = vec![
+        ("Name", f.name.clone()),
+        ("Size", fmt::bytes(f.size)),
+        ("Folder", f.path.clone()),
+        ("Priority", model::priority_text(f.priority).to_owned()),
+    ];
+    let mut rows = rows;
+    rows.extend(sharing_rows(f));
+    rows.extend([
+        ("Comment", f.comment.clone()),
+        ("Rating", "★".repeat(usize::from(f.rating))),
+        ("Hash", model::hash_hex(&f.hash)),
+        ("AICH hash", or_unknown(&f.aich)),
+        ("Verified", verify_text(f)),
+    ]);
+    // Its media metadata, once probed.
+    rows.extend(media_row(f));
     rows.push(("ed2k link", crate::links::plain(&f.ed2k_link).to_owned()));
     (format!("Shared file: {}", f.name), rows)
 }
@@ -221,8 +245,17 @@ pub fn client(c: &Peer) -> Details {
                 fmt::bytes(c.uploaded_total)
             ),
         ),
+        // `ID_DAVUR`, `ID_DAVDR`: the rates each way now.
+        ("Upload speed", fmt::speed(c.up_speed)),
+        ("Download speed", fmt::speed((c.down_speed * 1024.0) as u64)),
         ("Received from them", fmt::bytes(c.downloaded_total)),
         ("Received this session", fmt::bytes(c.transferred_down)),
+        // `ID_DRATIO`: what its credits earn it.
+        (
+            "DL/UP modifier",
+            c.score_ratio
+                .map_or_else(|| "-".into(), |r| format!("{r:.2}")),
+        ),
         ("Friend", if c.is_friend { "yes" } else { "no" }.into()),
         ("Connected", if c.connected { "yes" } else { "no" }.into()),
         // ClientDetailDialog's.
@@ -313,6 +346,33 @@ fn client_server(c: &Peer) -> String {
     }
 }
 
+/// A peer the credit store knows (`CClientHistoryListCtrl`'s details):
+/// who it is, what went each way and what that earns it, and when it was
+/// met.
+pub fn known(k: &model::KnownClient, now: u64) -> Details {
+    let rows = vec![
+        ("User name", k.name.clone()),
+        ("User hash", model::hash_hex(&k.hash)),
+        ("Software", k.software_text()),
+        ("Address", k.address()),
+        ("Sent to them", fmt::bytes(k.uploaded)),
+        ("Received from them", fmt::bytes(k.downloaded)),
+        (
+            "DL/UP modifier",
+            k.ratio.map_or_else(|| "-".into(), |r| format!("{r:.2}")),
+        ),
+        ("Sessions", k.sessions.to_string()),
+        (
+            "First seen",
+            k.first_seen
+                .filter(|&t| t > 0)
+                .map_or_else(|| "-".into(), |t| ago(t, now)),
+        ),
+        ("Last seen", ago(k.last_seen, now)),
+    ];
+    (format!("Known client: {}", k.name), rows)
+}
+
 /// A server's details.
 pub fn server(s: &Server) -> Details {
     let rows = vec![
@@ -390,7 +450,17 @@ pub fn friend(f: &updates::Friend, client: Option<&Peer>) -> Details {
 
 impl App {
     pub fn show_download(&mut self, f: &PartFile) {
-        self.details = Some(download(f, now()));
+        let mut d = download(f, now());
+        // `FileDetailDialog`'s sharing panel, for a download being shared.
+        if let Some(sh) = self.shared.iter().find(|s| s.hash == f.hash) {
+            d.1.push((
+                "Upload priority",
+                model::priority_text(sh.priority).to_owned(),
+            ));
+            d.1.extend(sharing_rows(sh));
+            d.1.extend(media_row(sh));
+        }
+        self.details = Some(d);
     }
 
     /// The details window, while one is open: its rows, each value
@@ -427,6 +497,31 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A known client's record, its modifier and when it was met.
+    #[test]
+    fn a_known_clients_details() {
+        let k = remule_ec::model::KnownClient {
+            name: "bob".into(),
+            ratio: Some(2.5),
+            sessions: 3,
+            ..Default::default()
+        };
+        let (title, rows) = super::known(&k, 1000);
+        assert_eq!(title, "Known client: bob");
+        let get = |n: &str| rows.iter().find(|r| r.0 == n).map(|r| r.1.clone());
+        assert_eq!(get("DL/UP modifier").as_deref(), Some("2.50"));
+        assert_eq!(get("Sessions").as_deref(), Some("3"));
+        assert_eq!(get("First seen").as_deref(), Some("-"));
+    }
+
+    /// Parts as aMule counts them: 9500 kB each, at least one.
+    #[test]
+    fn parts_are_counted_as_amule_counts_them() {
+        assert_eq!(super::part_count(0), 1);
+        assert_eq!(super::part_count(9_728_000), 1);
+        assert_eq!(super::part_count(9_728_001), 2);
+    }
 
     /// A result's comments, a row each, its other name told.
     #[test]

@@ -357,6 +357,16 @@ impl Uploader {
         self.ours.name = Some(nick.to_string());
     }
 
+    /// Our TCP and client UDP ports in our hellos, those given.
+    pub fn set_ports(&mut self, tcp: Option<u16>, udp: Option<u16>) {
+        if let Some(p) = tcp {
+            self.ours.port = p;
+        }
+        if let Some(p) = udp {
+            self.ours.udp_port = p;
+        }
+    }
+
     /// Our Kad UDP port in our hellos (0: Kad not connected).
     pub fn set_kad_port(&mut self, port: u16) {
         self.ours.kad_port = port;

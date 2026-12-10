@@ -114,6 +114,15 @@ pub enum Command {
     /// Our Kad UDP port, while Kad is connected, else 0 (`CT_EMULE_UDPPORTS`'
     /// upper half): the hellos from now on carry it.
     SetKadPort(u16),
+    /// `RebindP2PSockets`: our TCP port moved. Connections are taken on the
+    /// new listener (none: not listening), those already up stay, and the
+    /// hellos from now on carry the port.
+    SetListener {
+        listener: Option<TcpListener>,
+        port: u16,
+    },
+    /// Our client UDP port moved (0: none): the hellos from now on carry it.
+    SetUdpPort(u16),
     /// Our nick changed (`/eMule/Nick`): the hellos from now on carry it
     /// (`CT_NAME`, `GetUserNick` read for each hello).
     SetNick(String),
@@ -548,7 +557,7 @@ pub async fn run_with(
     mut queue: DownloadQueue,
     mut uploader: Option<Uploader>,
     config: DownloaderConfig,
-    listener: Option<TcpListener>,
+    mut listener: Option<TcpListener>,
     mut commands: mpsc::UnboundedReceiver<Command>,
     reports: mpsc::UnboundedSender<Report>,
 ) -> (DownloadQueue, Option<Uploader>) {
@@ -1026,6 +1035,25 @@ pub async fn run_with(
                         queue.set_obfuscation(o);
                         if let Some(up) = uploader.as_mut() {
                             up.set_obfuscation(o);
+                        }
+                        buddies.set_ours(queue.config().ours.clone());
+                        udp_checks.set_ours(queue.config().ours.clone());
+                        Vec::new()
+                    }
+                    Some(Command::SetListener { listener: l, port }) => {
+                        listener = l;
+                        queue.set_ports(Some(port), None);
+                        if let Some(up) = uploader.as_mut() {
+                            up.set_ports(Some(port), None);
+                        }
+                        buddies.set_ours(queue.config().ours.clone());
+                        udp_checks.set_ours(queue.config().ours.clone());
+                        Vec::new()
+                    }
+                    Some(Command::SetUdpPort(port)) => {
+                        queue.set_ports(None, Some(port));
+                        if let Some(up) = uploader.as_mut() {
+                            up.set_ports(None, Some(port));
                         }
                         buddies.set_ours(queue.config().ours.clone());
                         udp_checks.set_ours(queue.config().ours.clone());

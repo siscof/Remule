@@ -40,6 +40,21 @@ impl Record {
     }
 }
 
+/// `CBB_BANTHRESHOLD`: the share of corrupt data, in percent, above which
+/// a sender is banned.
+pub const BAN_THRESHOLD: u64 = 32;
+
+/// `EvaluateData`'s finding on one sender of corrupt data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Verdict {
+    pub sender: Ipv4Addr,
+    /// Its corrupt bytes, and all it sent that was checked.
+    pub bad: u64,
+    pub total: u64,
+    /// Over the threshold: to be banned; else only suspect.
+    pub ban: bool,
+}
+
 /// A download's black box.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BlackBox {
@@ -117,6 +132,29 @@ impl BlackBox {
         if list.is_empty() {
             self.records.remove(&part);
         }
+    }
+
+    /// `EvaluateData`: each sender of corrupt data, banned when more than
+    /// [`BAN_THRESHOLD`] percent of what it sent was corrupt, suspect
+    /// otherwise; in address order.
+    pub fn evaluate(&self) -> Vec<Verdict> {
+        let mut out: Vec<Verdict> = self
+            .bad
+            .iter()
+            .filter(|(_, &bad)| bad > 0)
+            .map(|(&sender, &bad)| {
+                let good = self.good.get(&sender).copied().unwrap_or(0);
+                let total = bad + good;
+                Verdict {
+                    sender,
+                    bad,
+                    total,
+                    ban: bad * 100 / total > BAN_THRESHOLD,
+                }
+            })
+            .collect();
+        out.sort_by_key(|v| v.sender);
+        out
     }
 
     /// Bytes `sender` sent that checked out, and that did not.
@@ -200,6 +238,26 @@ mod tests {
         );
         bb.verified(true, 0, 1500, 1999);
         assert!(bb.records(0).is_empty());
+    }
+
+    /// Over a third of corrupt data bans; less is only suspect.
+    #[test]
+    fn a_sender_of_too_much_bad_data_is_banned() {
+        let block = u64::from(EMBLOCKSIZE);
+        let mut bb = BlackBox::default();
+        // A: one bad block of four; B: all bad.
+        bb.transferred(0, 3 * block - 1, A);
+        bb.transferred(3 * block, 4 * block - 1, A);
+        bb.transferred(4 * block, 5 * block - 1, B);
+        bb.verified(true, 0, 0, (3 * block - 1) as u32);
+        bb.verified(false, 0, (3 * block) as u32, (5 * block - 1) as u32);
+        let v = bb.evaluate();
+        assert_eq!(v.len(), 2);
+        assert_eq!(
+            (v[0].sender, v[0].bad, v[0].total, v[0].ban),
+            (A, block, 4 * block, false)
+        );
+        assert_eq!((v[1].sender, v[1].ban), (B, true));
     }
 
     /// A range over a part's end is cut there, the rest in the next part.

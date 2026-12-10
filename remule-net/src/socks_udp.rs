@@ -152,6 +152,92 @@ impl Egress {
     }
 }
 
+/// How a UDP socket's datagrams go (`CDatagramSocketProxy`): straight,
+/// or through a SOCKS5 relay; while the association is being made, or when
+/// it could not be (`m_udpSocketOk` false), none go or come.
+#[derive(Debug, Clone)]
+pub struct Route(Arc<std::sync::Mutex<RouteState>>);
+
+#[derive(Debug)]
+enum RouteState {
+    Direct,
+    Waiting,
+    /// The association is held for as long as the route is.
+    Relay(SocketAddrV4, #[allow(dead_code)] Association),
+}
+
+impl Route {
+    /// Straight, no proxy in the way.
+    pub fn direct() -> Route {
+        Route(Arc::new(std::sync::Mutex::new(RouteState::Direct)))
+    }
+
+    /// For a socket at `local`: through the relay of the SOCKS5 proxy
+    /// `egress` has, asked for in the background, or straight without one.
+    pub fn for_socket(egress: &Egress, local: SocketAddrV4) -> Route {
+        if !egress.proxy.get().is_some_and(|p| p.relays_udp()) {
+            return Route::direct();
+        }
+        let route = Route(Arc::new(std::sync::Mutex::new(RouteState::Waiting)));
+        let (egress, weak) = (egress.clone(), Arc::downgrade(&route.0));
+        tokio::spawn(async move {
+            match egress.udp_associate(local).await {
+                Ok(Some(a)) => {
+                    tracing::info!(
+                        "UDP port {} relayed by the SOCKS5 proxy at {}",
+                        local.port(),
+                        a.relay()
+                    );
+                    if let Some(state) = weak.upgrade() {
+                        *state.lock().unwrap_or_else(|e| e.into_inner()) =
+                            RouteState::Relay(a.relay(), a);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!(
+                    "UDP port {}: no SOCKS5 UDP association ({e}): its datagrams are dropped",
+                    local.port()
+                ),
+            }
+        });
+        route
+    }
+
+    /// What to send, and where, for `payload` to `to`; `None` while no
+    /// datagram may go.
+    pub fn outgoing(&self, to: SocketAddrV4, payload: &[u8]) -> Option<(Vec<u8>, SocketAddrV4)> {
+        match &*self.0.lock().unwrap_or_else(|e| e.into_inner()) {
+            RouteState::Direct => Some((payload.to_vec(), to)),
+            RouteState::Waiting => None,
+            RouteState::Relay(relay, _) => Some((wrap(to, payload), *relay)),
+        }
+    }
+
+    /// Where a datagram that reached us from `source` came from, and its
+    /// payload; `None` for one to drop (not from the relay, or none may
+    /// come yet).
+    pub fn incoming<'a>(
+        &self,
+        source: SocketAddr,
+        datagram: &'a [u8],
+    ) -> Option<(SocketAddr, &'a [u8])> {
+        match &*self.0.lock().unwrap_or_else(|e| e.into_inner()) {
+            RouteState::Direct => Some((source, datagram)),
+            RouteState::Waiting => None,
+            RouteState::Relay(relay, _) => {
+                if from_relay(source, *relay) {
+                    unwrap(datagram)
+                } else {
+                    tracing::debug!(
+                        "Dropped a datagram from {source}; the SOCKS5 relay is {relay}"
+                    );
+                    None
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

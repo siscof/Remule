@@ -489,6 +489,36 @@ pub fn reload_ip_filter(dir: &Path, target: &AddressFilter) {
 }
 
 /// Load `dir` as `amuled` would.
+/// `CServerList::Init`: the servers of `server.met` (a `server_met.gz`
+/// left by aMule unpacked first) and `staticservers.dat`, in the order
+/// they are tried.
+pub fn ed2k_servers(dir: &Path, score: bool, notes: &mut Vec<String>) -> Vec<std::net::SocketAddr> {
+    crate::bootstrap::unpack_local_server_met(dir, notes);
+    let statics = crate::ec_servers::read_static_servers(dir);
+    let empty = ServerMet {
+        version: 0,
+        servers: Vec::new(),
+        legacy_counts: false,
+    };
+    match read_opt(&dir.join("server.met")) {
+        Some(b) => match ServerMet::read(&b) {
+            Ok(m) => with_statics(&m, &statics, score),
+            Err(e) => {
+                notes.push(format!("server.met: {e}"));
+                with_statics(
+                    &ServerMet {
+                        servers: e.salvaged,
+                        ..empty
+                    },
+                    &statics,
+                    score,
+                )
+            }
+        },
+        None => with_statics(&empty, &statics, score),
+    }
+}
+
 pub fn load(dir: &Path) -> Result<Loaded, String> {
     if !dir.is_dir() {
         return Err(format!("{}: not a directory", dir.display()));
@@ -517,30 +547,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         .and_then(ed2k_formats::amule_conf::parse_long)
         .is_none_or(|v| v != 0);
     let servers = if prefs.connect_to_ed2k {
-        crate::bootstrap::unpack_local_server_met(dir, &mut notes);
-        let statics = crate::ec_servers::read_static_servers(dir);
-        let empty = ServerMet {
-            version: 0,
-            servers: Vec::new(),
-            legacy_counts: false,
-        };
-        match read_opt(&dir.join("server.met")) {
-            Some(b) => match ServerMet::read(&b) {
-                Ok(m) => with_statics(&m, &statics, score),
-                Err(e) => {
-                    notes.push(format!("server.met: {e}"));
-                    with_statics(
-                        &ServerMet {
-                            servers: e.salvaged,
-                            ..empty
-                        },
-                        &statics,
-                        score,
-                    )
-                }
-            },
-            None => with_statics(&empty, &statics, score),
-        }
+        ed2k_servers(dir, score, &mut notes)
     } else {
         Vec::new()
     };

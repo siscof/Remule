@@ -1820,3 +1820,104 @@ async fn ed2k_switched_off_disconnects() {
         .unwrap()
         .unwrap();
 }
+
+/// `ApplyNetworkChange`: eD2k switched on in a daemon started without it
+/// reads `server.met`, and a server can then be connected to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ed2k_switched_on_reads_the_servers() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let d = TempDir::new("ed2k-on");
+    let ec_port = free_port();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_port = listener.local_addr().unwrap().port();
+    std::fs::write(
+        d.0.join("amule.conf"),
+        format!(
+            "[eMule]\nPort={}\nConnectToKad=0\nConnectToED2K=0\n\
+             [ExternalConnect]\nAcceptExternalConnections=1\nECPort={ec_port}\nECPassword={SECRET}\n",
+            free_port()
+        ),
+    )
+    .unwrap();
+    let met = ServerMet {
+        version: 0x0E,
+        servers: vec![ServerRecord {
+            ip: Ipv4Addr::LOCALHOST,
+            port: server_port,
+            tags: Vec::new(),
+        }],
+        legacy_counts: false,
+    };
+    std::fs::write(d.0.join("server.met"), met.write()).unwrap();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let mut answered = false;
+        while let Ok(n) = s.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            if !answered {
+                answered = true;
+                let _ = s.write_all(&[0xE3, 5, 0, 0, 0, 0x40, 127, 0, 0, 1]).await;
+            }
+        }
+    });
+    let loaded = config::load(&d.0).unwrap();
+    assert!(loaded.client.servers.is_empty());
+    let daemon = tokio::spawn(crate::client::run(
+        loaded.client,
+        Vec::new(),
+        Vec::new(),
+        std::future::pending(),
+    ));
+    wait_for_ec(ec_port).await;
+    tokio::task::spawn_blocking(move || {
+        let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        let list = |c: &mut Client| {
+            c.request(&Packet::new(EC_OP_GET_SERVER_LIST))
+                .unwrap()
+                .tags
+                .len()
+        };
+        assert_eq!(list(&mut c), 0, "eD2k off");
+        let on = Packet::new(EC_OP_SET_PREFERENCES)
+            .with_detail(EC_DETAIL_FULL)
+            .with(Tag::empty(EC_TAG_PREFS_CONNECTIONS).with(Tag::int(EC_TAG_NETWORK_ED2K, 1)));
+        assert_eq!(c.request(&on).unwrap().opcode, EC_OP_NOOP);
+        let mut n = 0;
+        for _ in 0..50 {
+            n = list(&mut c);
+            if n == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(n, 1, "server.met read");
+        let r = c.request(&Packet::new(EC_OP_SERVER_CONNECT)).unwrap();
+        assert_eq!(r.opcode, EC_OP_NOOP);
+        let mut connected = false;
+        for _ in 0..100 {
+            let r = c
+                .request(&Packet::new(EC_OP_GET_CONNSTATE).with_detail(EC_DETAIL_CMD))
+                .unwrap();
+            if r.tag(EC_TAG_CONNSTATE)
+                .is_some_and(|t| t.as_int() & 0x01 != 0)
+            {
+                connected = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(connected, "logged into the server");
+        let bye = Packet::new(EC_OP_SHUTDOWN);
+        assert_eq!(c.request(&bye).unwrap().opcode, EC_OP_NOOP);
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
+}

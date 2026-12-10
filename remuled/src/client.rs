@@ -982,6 +982,36 @@ fn allocate_in_background(path: PathBuf, size: u64) {
 /// the server's advertisement came or was waited for long enough
 /// (`CanPublishOfferFiles`), at its pace when it came (`legacy_due`, a
 /// batch a minute, otherwise); true when a batch went out.
+/// The servers the IP filter lets us try (`FilterServers`).
+fn unblocked_servers(c: &ClientConfig, servers: &[SocketAddr]) -> Vec<SocketAddr> {
+    servers
+        .iter()
+        .copied()
+        .filter(|a| {
+            let blocked = match (a, &c.ip_filter) {
+                (SocketAddr::V4(v4), Some(f)) => f.blocks_server(*v4.ip()),
+                _ => false,
+            };
+            if blocked {
+                info!("server {a}: blocked by the IP filter");
+            }
+            !blocked
+        })
+        .collect()
+}
+
+/// The static servers (`staticservers.dat`) marked for the connector.
+fn mark_statics(list: &ServerList, connector: &mut Connector) {
+    for e in list.entries() {
+        if let Some(ip) = e.ip {
+            let a = SocketAddrV4::new(ip, e.port);
+            if list.is_static(a) {
+                connector.set_static(SocketAddr::V4(a), true);
+            }
+        }
+    }
+}
+
 /// What [`offer_to_server`] needs of the moment.
 struct OfferTick {
     /// The server list's soft and hard limits of the server.
@@ -1252,33 +1282,12 @@ pub async fn run(
     let mut server: Option<ServerClient> = None;
     let mut our_id = 0u32;
     // Servers the IP filter blocks are not tried (`CServerList::AddServer`).
-    let servers: Vec<SocketAddr> = c
-        .servers
-        .iter()
-        .copied()
-        .filter(|a| {
-            let blocked = match (a, &c.ip_filter) {
-                (SocketAddr::V4(v4), Some(f)) => f.blocks_server(*v4.ip()),
-                _ => false,
-            };
-            if blocked {
-                info!("server {a}: blocked by the IP filter");
-            }
-            !blocked
-        })
-        .collect();
+    let servers = unblocked_servers(&c, &c.servers);
     // What is known of each, for the EC server list.
     let mut server_list = ServerList::load(&c.config, &servers);
     let mut connector = Connector::new(servers, c.obfuscate_server, c.reconnect);
     // Static servers (`staticservers.dat`), and whether only they are tried.
-    for e in server_list.entries() {
-        if let Some(ip) = e.ip {
-            let a = SocketAddrV4::new(ip, e.port);
-            if server_list.is_static(a) {
-                connector.set_static(SocketAddr::V4(a), true);
-            }
-        }
-    }
+    mark_statics(&server_list, &mut connector);
     connector.set_static_only(c.static_only);
     connector.set_obfuscation(c.obfuscate_server, c.obfuscation.required());
     connector.set_crypt_capable(crypt_capable_servers(
@@ -2620,6 +2629,23 @@ pub async fn run(
                         let was_ed2k = c.ec.as_ref().is_some_and(|e| e.ed2k);
                         if let Some(e) = c.ec.as_mut() {
                             (e.ed2k, e.kad) = (ed2k, kad);
+                        }
+                        // Switched on in a daemon started without eD2k:
+                        // its servers read now (`CServerList::Init`).
+                        if !was_ed2k && ed2k && connector.servers().is_empty() {
+                            let mut notes = Vec::new();
+                            let servers = crate::config::ed2k_servers(&c.config, c.score, &mut notes);
+                            notes.iter().for_each(|n| warn!("{n}"));
+                            let servers = unblocked_servers(&c, &servers);
+                            server_list = ServerList::load(&c.config, &servers);
+                            for a in &servers {
+                                connector.add(*a);
+                            }
+                            mark_statics(&server_list, &mut connector);
+                            for (host, port) in server_list.dyn_servers() {
+                                resolve_server(host, port, dns_tx.clone());
+                            }
+                            info!("[{:>5}s] eD2k on: {} servers", t.as_secs(), servers.len());
                         }
                         if was_ed2k && !ed2k {
                             // `StopConnectionTry`, `DisconnectED2K`.

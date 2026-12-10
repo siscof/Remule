@@ -1328,3 +1328,66 @@ async fn switched_networks_reach_the_client() {
         other => panic!("{other:?}"),
     }
 }
+
+/// `RebindP2PSockets` failed after the ports were found free: the old
+/// ports are put back and saved, the rest of the change stays, and the
+/// client is told why.
+#[tokio::test]
+async fn a_failed_rebind_puts_the_old_ports_back() {
+    use crate::ec::{self, Control};
+    let d = TempDir::new("rebind-fails");
+    let (tcp, udp) = (
+        crate::test_ports::free_port(),
+        crate::test_ports::free_port(),
+    );
+    let prefs = std::sync::Mutex::new(store(
+        &d.0,
+        &format!("[eMule]\nPort={tcp}\nUDPPort={udp}\n"),
+    ));
+    let history = std::sync::Mutex::new(crate::graphs::History::new());
+    let mut cv = ec::ConnView {
+        log: crate::applog::global().cursor(),
+        partial: false,
+        chat_hash: false,
+        search: Default::default(),
+        update: Default::default(),
+        prefs: &prefs,
+        history: &history,
+        version: "remuled test",
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    // The client: the rebind fails.
+    tokio::spawn(async move {
+        while let Some(c) = rx.recv().await {
+            if let Control::Ports { reply, .. } = c {
+                let _ = reply.send(Err("Could not rebind the P2P TCP port: taken.\n".into()));
+            }
+        }
+    });
+    let s = ec::Status::default();
+    let new = crate::test_ports::free_port();
+    let set = Packet::new(EC_OP_SET_PREFERENCES)
+        .with_detail(EC_DETAIL_FULL)
+        .with(
+            Tag::empty(EC_TAG_PREFS_CONNECTIONS)
+                .with(Tag::int(EC_TAG_CONN_TCP_PORT, new.into()))
+                .with(Tag::int(EC_TAG_CONN_MAX_UL, 66)),
+        );
+    let (r, _) = ec::answer(&set, &s, false, &tx, &mut cv).await;
+    assert_eq!(r.opcode, EC_OP_FAILED);
+    assert!(r.message().unwrap().contains("Could not rebind"), "{r:?}");
+    let p = prefs.lock().unwrap();
+    assert_eq!(p.ports(), (tcp, udp));
+    drop(p);
+    assert_eq!(
+        conf(&d.0).get("/eMule/Port"),
+        Some(tcp.to_string().as_str())
+    );
+    let c = get(&prefs.lock().unwrap(), EC_PREFS_CONNECTIONS);
+    assert_eq!(
+        c.tag(EC_TAG_PREFS_CONNECTIONS)
+            .unwrap()
+            .child_int(EC_TAG_CONN_MAX_UL),
+        66
+    );
+}

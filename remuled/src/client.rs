@@ -2627,86 +2627,90 @@ pub async fn run(
                     // socket (TCP+3) and the listener bound anew, the
                     // connections up kept; then a server connection again,
                     // so that the server tests the new port.
-                    Some(Control::Ports { tcp, udp }) => {
-                        // Kad, which runs on the client UDP port and names
-                        // our TCP port to others, started again once either
-                        // moved (a fresh firewall check too).
-                        let mut moved = false;
-                        // The client UDP port moved: the socket bound anew.
-                        if udp != c.udp_port && udp != 0 && !c.udp_disabled {
-                            let t = start.elapsed();
-                            match UdpPort::bind(&c.egress, udp, c.user_hash, ed2k_udp_tx.clone(), c.overhead.clone(), c.bans.clone()).await {
-                                Ok(p) => {
-                                    // Kad off the old socket first.
-                                    if let Some(k) = kad_node.take() {
-                                        carry_kad_counts(&k, &mut kad_carried).await;
-                                        if let Err(e) = k.save().await {
-                                            warn!("Kad: {e}");
-                                        }
-                                        moved = true;
-                                    }
-                                    udp_port = Some(p);
-                                    c.udp_port = udp;
-                                    let _ = cmd.send(Command::SetUdpPort(udp));
-                                    info!("[{:>5}s] client UDP port now {udp}", t.as_secs());
-                                }
-                                Err(e) => warn!("Could not rebind the client UDP port {udp}: {e}"),
-                            }
-                        }
-                        if tcp != c.tcp_port {
+                    Some(Control::Ports { tcp, udp, reply }) => 'ports: {
                         let t = start.elapsed();
-                        let bound = match crate::server_udp::ServerUdp::bind(
-                            &c.egress,
-                            tcp.saturating_add(3),
-                            server_udp_tx.clone(),
-                            c.overhead.clone(),
-                        )
-                        .await
-                        {
-                            Ok(su) => match c.egress.listen(tcp).await {
-                                Ok(l) => Ok((su, l)),
-                                Err(e) => Err(format!("Could not rebind the P2P TCP port {tcp}: {e}")),
-                            },
-                            Err(e) => Err(format!("Could not rebind the server UDP port {}: {e}", tcp.saturating_add(3))),
+                        // `RebindP2PSockets`: every new socket bound first;
+                        // if one cannot be, none is changed and the old
+                        // ports stay (the client is told, the preferences
+                        // put back).
+                        let move_udp = udp != c.udp_port && udp != 0 && !c.udp_disabled;
+                        let move_tcp = tcp != c.tcp_port;
+                        let new_tcp = if move_tcp {
+                            match crate::server_udp::ServerUdp::bind(&c.egress, tcp.saturating_add(3), server_udp_tx.clone(), c.overhead.clone()).await {
+                                Ok(su) => match c.egress.listen(tcp).await {
+                                    Ok(l) => Ok(Some((su, l))),
+                                    Err(e) => Err(format!("Could not rebind the P2P TCP port {tcp}: {e}. The previous listener and server UDP socket remain active.\n")),
+                                },
+                                Err(e) => Err(format!("Could not rebind the server UDP port {}; no sockets were changed: {e}\n", tcp.saturating_add(3))),
+                            }
+                        } else {
+                            Ok(None)
                         };
-                        match bound {
-                            Ok((su, l)) => {
-                                server_udp = Some(su);
-                                let _ = cmd.send(Command::SetListener { listener: Some(l), port: tcp });
-                                c.tcp_port = tcp;
-                                listening = true;
-                                info!("[{:>5}s] P2P TCP port now {tcp}", t.as_secs());
-                                if let Some(k) = kad_node.take() {
-                                    carry_kad_counts(&k, &mut kad_carried).await;
-                                    if let Err(e) = k.save().await {
-                                        warn!("Kad: {e}");
-                                    }
-                                    moved = true;
-                                }
-                                let on_server = server.is_some() || connector.connecting().is_some();
-                                let ed2k = c.ec.as_ref().is_none_or(|e| e.ed2k);
-                                if ed2k && (on_server || c.autoconnect) {
-                                    // `ConnectToAnyServer`.
-                                    connector.stop();
-                                    attempting = Attempts::new();
-                                    if connector.disconnect() || server.is_some() {
-                                        server = None;
-                                        server_since = None;
-                                        our_id = 0;
-                                        let _ = cmd.send(Command::SetOurId { id: 0, public_ip: None });
-                                        let was = reach;
-                                        reach.high_id = false;
-                                        log_reach(t, was, reach);
-                                    }
-                                    let next = connector.start(Instant::now());
-                                    follow(next, &c, &server_list, &mut attempting, t);
+                        let new_udp = match &new_tcp {
+                            Ok(_) if move_udp => {
+                                match UdpPort::bind(&c.egress, udp, c.user_hash, ed2k_udp_tx.clone(), c.overhead.clone(), c.bans.clone()).await {
+                                    Ok(p) => Ok(Some(p)),
+                                    Err(e) => Err(format!(
+                                        "Could not rebind the client UDP port {udp}: {e}. {}",
+                                        if move_tcp { "The previous P2P listeners remain active.\n" } else { "The previous client UDP socket remains active.\n" }
+                                    )),
                                 }
                             }
-                            Err(e) => warn!("{e}"),
+                            _ => Ok(None),
+                        };
+                        let (new_tcp, new_udp) = match (new_tcp, new_udp) {
+                            (Ok(a), Ok(b)) => (a, b),
+                            (Err(e), _) | (_, Err(e)) => {
+                                warn!("{}", e.trim_end());
+                                let _ = reply.send(Err(e));
+                                break 'ports;
+                            }
+                        };
+                        let _ = reply.send(Ok(()));
+                        // Kad, which runs on the client UDP port and names
+                        // our TCP port to others, is started again on the
+                        // new ones (a fresh firewall check too).
+                        let restart = kad_node.is_some() && (new_tcp.is_some() || new_udp.is_some());
+                        if restart {
+                            if let Some(k) = kad_node.take() {
+                                carry_kad_counts(&k, &mut kad_carried).await;
+                                if let Err(e) = k.save().await {
+                                    warn!("Kad: {e}");
+                                }
+                            }
                         }
+                        if let Some(p) = new_udp {
+                            udp_port = Some(p);
+                            c.udp_port = udp;
+                            let _ = cmd.send(Command::SetUdpPort(udp));
+                            info!("[{:>5}s] client UDP port now {udp}", t.as_secs());
                         }
-                        if moved {
-                            let t = start.elapsed();
+                        if let Some((su, l)) = new_tcp {
+                            server_udp = Some(su);
+                            let _ = cmd.send(Command::SetListener { listener: Some(l), port: tcp });
+                            c.tcp_port = tcp;
+                            listening = true;
+                            info!("[{:>5}s] P2P TCP port now {tcp}", t.as_secs());
+                            let on_server = server.is_some() || connector.connecting().is_some();
+                            let ed2k = c.ec.as_ref().is_none_or(|e| e.ed2k);
+                            if ed2k && (on_server || c.autoconnect) {
+                                // `ConnectToAnyServer`.
+                                connector.stop();
+                                attempting = Attempts::new();
+                                if connector.disconnect() || server.is_some() {
+                                    server = None;
+                                    server_since = None;
+                                    our_id = 0;
+                                    let _ = cmd.send(Command::SetOurId { id: 0, public_ip: None });
+                                    let was = reach;
+                                    reach.high_id = false;
+                                    log_reach(t, was, reach);
+                                }
+                                let next = connector.start(Instant::now());
+                                follow(next, &c, &server_list, &mut attempting, t);
+                            }
+                        }
+                        if restart {
                             let _ = cmd.send(Command::SetKadPort(0));
                             kad_connected = None;
                             kad_since = None;

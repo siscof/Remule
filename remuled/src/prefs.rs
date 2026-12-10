@@ -1773,6 +1773,15 @@ impl PrefStore {
         )
     }
 
+    /// `RebindP2PSockets` failed: the ports put back as they were, and
+    /// saved so.
+    pub fn restore_ports(&mut self, tcp: u16, udp: u16) {
+        self.values.insert(EC_TAG_CONN_TCP_PORT, Val::I(tcp.into()));
+        self.values.insert(EC_TAG_CONN_UDP_PORT, Val::I(udp.into()));
+        self.listening = (tcp, udp);
+        self.save(&[EC_TAG_CONN_TCP_PORT, EC_TAG_CONN_UDP_PORT]);
+    }
+
     /// The ports the daemon now holds, its own to keep when asked again.
     pub fn set_listening(&mut self, tcp: u16, udp: u16) {
         self.listening = (tcp, udp);

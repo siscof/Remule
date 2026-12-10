@@ -863,6 +863,8 @@ pub enum Control {
     Ports {
         tcp: u16,
         udp: u16,
+        /// Rebound, or why not (aMule's message; nothing was changed).
+        reply: oneshot::Sender<Result<(), String>>,
     },
     /// `ApplyNetworkChange`: eD2k and Kad switched on or off in the
     /// preferences.
@@ -1728,37 +1730,91 @@ pub async fn answer(
         }
         EC_OP_GET_PREFERENCES => (lock(conn.prefs).reply(req), false),
         EC_OP_SET_PREFERENCES => {
-            let mut prefs = lock(conn.prefs);
-            let before = prefs.limits();
-            let days_before = prefs.reverify_days();
-            let nick_before = prefs.nick();
-            let incoming_before = prefs.incoming();
-            let switches_before = prefs.switches();
-            let tuning_before = prefs.tuning();
-            let filter_before = prefs.ip_filter_settings();
-            let proxy_before = prefs.proxy();
-            let upnp_before = prefs.upnp().0;
-            let networks_before = prefs.networks();
-            let (ports_before, bind_before) = (prefs.ports(), prefs.bind_to());
-            let reply = prefs.apply(req);
-            let networks = prefs.networks();
-            let ports = prefs.ports();
-            // Rebound only with the address they bind to unchanged; else
-            // at the next start, as aMule.
-            let rebind = ports != ports_before && prefs.bind_to() == bind_before;
-            if rebind {
-                prefs.set_listening(ports.0, ports.1);
-            }
-            let proxy = prefs.proxy();
-            let upnp = prefs.upnp().0;
-            let filter = prefs.ip_filter_settings();
-            let tuning = prefs.tuning();
-            let nick = prefs.nick();
-            let incoming = prefs.incoming();
-            let switches = prefs.switches();
-            let (up, down) = prefs.limits();
-            let days = prefs.reverify_days();
-            drop(prefs);
+            let (
+                before,
+                days_before,
+                nick_before,
+                incoming_before,
+                switches_before,
+                tuning_before,
+                filter_before,
+                proxy_before,
+                upnp_before,
+                networks_before,
+                ports_before,
+                mut reply,
+                networks,
+                ports,
+                rebind,
+                proxy,
+                upnp,
+                filter,
+                tuning,
+                nick,
+                incoming,
+                switches,
+                up,
+                down,
+                days,
+            ) = {
+                let mut prefs = lock(conn.prefs);
+                let before = prefs.limits();
+                let days_before = prefs.reverify_days();
+                let nick_before = prefs.nick();
+                let incoming_before = prefs.incoming();
+                let switches_before = prefs.switches();
+                let tuning_before = prefs.tuning();
+                let filter_before = prefs.ip_filter_settings();
+                let proxy_before = prefs.proxy();
+                let upnp_before = prefs.upnp().0;
+                let networks_before = prefs.networks();
+                let (ports_before, bind_before) = (prefs.ports(), prefs.bind_to());
+                let reply = prefs.apply(req);
+                let networks = prefs.networks();
+                let ports = prefs.ports();
+                // Rebound only with the address they bind to unchanged; else
+                // at the next start, as aMule.
+                let rebind = ports != ports_before && prefs.bind_to() == bind_before;
+                if rebind {
+                    prefs.set_listening(ports.0, ports.1);
+                }
+                let proxy = prefs.proxy();
+                let upnp = prefs.upnp().0;
+                let filter = prefs.ip_filter_settings();
+                let tuning = prefs.tuning();
+                let nick = prefs.nick();
+                let incoming = prefs.incoming();
+                let switches = prefs.switches();
+                let (up, down) = prefs.limits();
+                let days = prefs.reverify_days();
+                (
+                    before,
+                    days_before,
+                    nick_before,
+                    incoming_before,
+                    switches_before,
+                    tuning_before,
+                    filter_before,
+                    proxy_before,
+                    upnp_before,
+                    networks_before,
+                    ports_before,
+                    reply,
+                    networks,
+                    ports,
+                    rebind,
+                    proxy,
+                    upnp,
+                    filter,
+                    tuning,
+                    nick,
+                    incoming,
+                    switches,
+                    up,
+                    down,
+                    days,
+                )
+            };
             if days != days_before {
                 let _ = control.send(Control::ReverifyDays(days));
             }
@@ -1785,7 +1841,32 @@ pub async fn answer(
             }
             if rebind {
                 let (tcp, udp) = ports;
-                let _ = control.send(Control::Ports { tcp, udp });
+                let (tx, rx) = oneshot::channel();
+                let failed = match control.send(Control::Ports {
+                    tcp,
+                    udp,
+                    reply: tx,
+                }) {
+                    Ok(()) => rx.await.ok().and_then(Result::err),
+                    Err(_) => None,
+                };
+                // A failed rebind: the old ports put back and saved, and
+                // the client told (the rest of the change stays).
+                if let Some(why) = failed {
+                    let mut prefs = lock(conn.prefs);
+                    prefs.restore_ports(ports_before.0, ports_before.1);
+                    let mut message = why;
+                    if reply.opcode == EC_OP_FAILED {
+                        if let Some(m) = reply.message() {
+                            message = format!("{m}\n{message}");
+                        }
+                    }
+                    let mut out = Packet::new(EC_OP_FAILED);
+                    for t in reply.tags.iter().filter(|t| t.name != EC_TAG_STRING) {
+                        out = out.with(t.clone());
+                    }
+                    reply = out.with(Tag::string(EC_TAG_STRING, &message));
+                }
             }
             if networks != networks_before {
                 let (ed2k, kad) = networks;

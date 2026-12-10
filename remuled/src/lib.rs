@@ -46,6 +46,7 @@ pub mod geoip;
 pub mod global_sources;
 pub mod graphs;
 pub mod http;
+pub mod instance_lock;
 pub mod kad;
 pub mod onlinesig;
 pub mod prefs;

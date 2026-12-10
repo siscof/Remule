@@ -83,6 +83,31 @@ async fn main() -> std::process::ExitCode {
         error!("no config directory: give --config-dir");
         return std::process::ExitCode::from(2);
     };
+    // `CheckOtherInstance`: one daemon per config directory, before
+    // anything in it is touched.
+    let _lock = if dir.is_dir() {
+        match remuled::instance_lock::acquire(&dir, "remuled") {
+            remuled::instance_lock::Taken::Acquired(l) => Some(l),
+            remuled::instance_lock::Taken::Held { pid, kind } => {
+                let who = match (pid, kind.is_empty()) {
+                    (Some(p), false) => format!(" ({kind}, pid {p})"),
+                    (Some(p), true) => format!(" (pid {p})"),
+                    _ => String::new(),
+                };
+                error!(
+                    "There is an instance of remuled already running{who} (lock file: {})",
+                    dir.join(remuled::instance_lock::FILE).display()
+                );
+                return std::process::ExitCode::from(2);
+            }
+            remuled::instance_lock::Taken::Error(e) => {
+                warn!("Could not access lock file ({e}); continuing without the single instance check.");
+                None
+            }
+        }
+    } else {
+        None
+    };
     // What amuled fetches before the networks start: a nodes.dat, server lists.
     if dir.is_dir() {
         let conf = std::fs::read(dir.join("amule.conf"))

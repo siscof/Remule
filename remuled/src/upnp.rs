@@ -356,6 +356,8 @@ pub struct Upnp {
     task: tokio::task::JoinHandle<()>,
     maps: Vec<Mapping>,
     current: Current,
+    /// Where SSDP is asked.
+    at: SocketAddr,
 }
 
 impl Upnp {
@@ -367,6 +369,43 @@ impl Upnp {
             task,
             maps,
             current,
+            at,
+        }
+    }
+
+    /// `RebindP2PSockets`' UPnP part: the gateway found is kept (no
+    /// discovery again); the forwards of the ports that moved are removed
+    /// there and the new ones added.
+    pub fn remap(self, maps: Vec<Mapping>) -> Upnp {
+        self.task.abort();
+        let gone: Vec<Mapping> = self
+            .maps
+            .iter()
+            .filter(|m| !maps.contains(m))
+            .cloned()
+            .collect();
+        let gw = self
+            .current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(gw) = gw {
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(10), stop(&gw, &gone)).await;
+            });
+        }
+        let task = tokio::spawn(keep(
+            self.at,
+            maps.clone(),
+            self.current.clone(),
+            RETRY,
+            REFRESH,
+        ));
+        Upnp {
+            task,
+            maps,
+            current: self.current,
+            at: self.at,
         }
     }
 
@@ -596,6 +635,35 @@ mod tests {
         }
         u.stop().await;
         assert_eq!(count("DeletePortMapping"), maps.len());
+    }
+
+    /// The ports moved: the forwards that changed removed at the gateway
+    /// already found, the new ones added there.
+    #[tokio::test]
+    async fn moved_ports_are_forwarded_anew() {
+        let (ssdp_at, _, calls) = fake_gateway(0).await;
+        let u = Upnp::start(ssdp_at, mappings(4662, 4672, None));
+        let has = |what: &str, port: u16| {
+            calls.lock().unwrap().iter().any(|(a, b)| {
+                a.contains(what)
+                    && b.contains(&format!("<NewExternalPort>{port}</NewExternalPort>"))
+            })
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !has("AddPortMapping", 4672) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let u = u.remap(mappings(4700, 4672, None));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !(has("AddPortMapping", 4700) && has("DeletePortMapping", 4662))
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(has("AddPortMapping", 4703) && has("AddPortMapping", 4700));
+        assert!(has("DeletePortMapping", 4665) && has("DeletePortMapping", 4662));
+        assert!(!has("DeletePortMapping", 4672), "the UDP port stayed");
+        u.task.abort();
     }
 
     #[test]

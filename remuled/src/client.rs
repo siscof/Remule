@@ -1364,7 +1364,7 @@ pub async fn run(
     // `StartUPnP`: the gateway asked to forward our ports, in the
     // background (finding it takes seconds); removed at shutdown, or when
     // `UPnPEnabled` is turned off.
-    let upnp_maps = c.ec.as_ref().map(|e| {
+    let mut upnp_maps = c.ec.as_ref().map(|e| {
         let (_, ec_on) = e.prefs.upnp();
         crate::upnp::mappings(c.tcp_port, c.udp_port, ec_on.then_some(e.addr.port()))
     });
@@ -2709,6 +2709,17 @@ pub async fn run(
                             }
                             Err(e) => warn!("{e}"),
                         }
+                        }
+                        // The UPnP forwards follow the ports.
+                        if let Some(e) = c.ec.as_ref() {
+                            let (_, ec_on) = e.prefs.upnp();
+                            let maps = crate::upnp::mappings(c.tcp_port, c.udp_port, ec_on.then_some(e.addr.port()));
+                            if upnp_maps.as_ref() != Some(&maps) {
+                                upnp_maps = Some(maps.clone());
+                                if let Some(u) = upnp.take() {
+                                    upnp = Some(u.remap(maps));
+                                }
+                            }
                         }
                     }
                     // `ApplyNetworkChange`: eD2k switched off stops trying

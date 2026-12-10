@@ -200,6 +200,10 @@ pub struct PartFile {
     part_path: PathBuf,
     /// The `.part`, open while the download is.
     file: Option<File>,
+    /// Closed for being idle (`CFileAutoClose`): opened again when next
+    /// used. Unix seconds the file was last used.
+    idle_closed: bool,
+    last_access: u64,
     /// What the met stores. Its `gaps` stay empty: [`GapList`] has them.
     info: part_met::PartFile,
     gaps: GapList,
@@ -375,6 +379,8 @@ impl PartFile {
             met_path,
             part_path,
             file: Some(file),
+            idle_closed: false,
+            last_access: u64::from(unix_now()),
             info,
             gaps,
             requested: Vec::new(),
@@ -479,9 +485,40 @@ impl PartFile {
     }
 
     fn handle(&mut self) -> io::Result<&mut File> {
+        // `CFileAutoClose::Reopen`: one closed for being idle, back.
+        if self.file.is_none() && self.idle_closed {
+            self.file = Some(
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&self.part_path)?,
+            );
+            self.idle_closed = false;
+        }
+        self.last_access = u64::from(unix_now());
         self.file
             .as_mut()
             .ok_or_else(|| io::Error::other("the part file is closed"))
+    }
+
+    /// `CFileAutoClose::Release`: the `.part` closed after ten minutes of
+    /// not being used (`ReleaseTime`), so idle downloads hold no file
+    /// handle; nothing buffered is left behind. Whether it was closed.
+    pub fn close_if_idle(&mut self, now: u64) -> bool {
+        if self.file.is_none()
+            || !self.buffered.is_empty()
+            || now.saturating_sub(self.last_access) < IDLE_CLOSE_SECS
+        {
+            return false;
+        }
+        self.file = None;
+        self.idle_closed = true;
+        true
+    }
+
+    /// Whether the `.part` is open now.
+    pub fn is_open(&self) -> bool {
+        self.file.is_some()
     }
 
     // ---- accessors ----
@@ -1545,6 +1582,9 @@ enum Rehash {
     Corrupt(Vec<u16>),
     AwaitingHashSet,
 }
+
+/// `ReleaseTime`: a `.part` not used for this long is closed.
+pub const IDLE_CLOSE_SECS: u64 = 600;
 
 /// A part file as one download session sees it: the file, and which part
 /// the session's source is being asked for (`m_lastPartAsked`).

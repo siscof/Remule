@@ -673,6 +673,32 @@ fn files_over_4_gb_get_the_large_file_met() {
 
 // ---- AICH recovery ----
 
+/// `CFileAutoClose`: an idle `.part` is closed after ten minutes, and
+/// opened again when next used; one with data buffered is not.
+#[test]
+fn an_idle_part_file_is_closed_and_reopened() {
+    let dir = TempDir::new("autoclose");
+    let mut pf = PartFile::create(&dir.temp(), "x.bin", Md4Hash([3; 16]), 100).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(!pf.close_if_idle(now), "used just now");
+    assert!(pf.close_if_idle(now + crate::part_file::IDLE_CLOSE_SECS + 1));
+    assert!(!pf.is_open());
+    // Data comes: written through the reopened file.
+    let mut last = None;
+    let block = pf.reserve_blocks(&mut last, &parts(1, &[0]), 1).remove(0);
+    let data = vec![7u8; (block.end - block.start) as usize];
+    pf.write(block.start, &data).unwrap();
+    pf.flush().unwrap();
+    assert!(pf.is_open(), "opened again");
+    assert_eq!(
+        std::fs::read(dir.temp().join("001.part")).unwrap()[..data.len()],
+        data[..]
+    );
+}
+
 mod aich_recovery {
     use std::net::Ipv4Addr;
 

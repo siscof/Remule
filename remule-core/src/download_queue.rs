@@ -2197,6 +2197,15 @@ impl DownloadQueue {
 
         self.udp_reasks(now, &mut out);
 
+        // `CFileAutoClose`: downloads idle for ten minutes let their
+        // `.part` go until they are used again.
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        for e in self.files.values_mut().filter(|e| !e.done) {
+            e.file.close_if_idle(unix);
+        }
+
         self.a4af_auto_swaps(now);
         self.update_average_conns();
         if self

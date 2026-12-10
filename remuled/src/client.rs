@@ -667,8 +667,9 @@ fn ec_status(i: EcInputs<'_>) -> Status {
     let (files, q) = i.queue.unwrap_or_default();
     let downloads = i.download_ids.view(&files, &i.c.temp);
     Status {
-        ed2k_enabled: !i.c.servers.is_empty(),
-        kad_enabled: i.c.kad.is_some(),
+        // `GetNetworkED2K`, `GetNetworkKademlia`, as now set.
+        ed2k_enabled: i.c.ec.as_ref().map_or(!i.c.servers.is_empty(), |e| e.ed2k),
+        kad_enabled: i.c.ec.as_ref().map_or(i.c.kad.is_some(), |e| e.kad),
         server,
         connecting: i.connecting,
         ed2k_id: i.our_id,

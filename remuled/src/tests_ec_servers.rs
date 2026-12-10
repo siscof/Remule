@@ -1881,6 +1881,15 @@ async fn ed2k_switched_on_reads_the_servers() {
                 .len()
         };
         assert_eq!(list(&mut c), 0, "eD2k off");
+        // `EC_TAG_NETWORKS_ENABLED`: eD2k 0x01, Kad 0x02, as now set.
+        let networks = |c: &mut Client| {
+            c.request(&Packet::new(EC_OP_GET_CONNSTATE).with_detail(EC_DETAIL_CMD))
+                .unwrap()
+                .tag(EC_TAG_CONNSTATE)
+                .unwrap()
+                .child_int(EC_TAG_NETWORKS_ENABLED)
+        };
+        assert_eq!(networks(&mut c), 0);
         let on = Packet::new(EC_OP_SET_PREFERENCES)
             .with_detail(EC_DETAIL_FULL)
             .with(Tag::empty(EC_TAG_PREFS_CONNECTIONS).with(Tag::int(EC_TAG_NETWORK_ED2K, 1)));
@@ -1894,6 +1903,7 @@ async fn ed2k_switched_on_reads_the_servers() {
             std::thread::sleep(Duration::from_millis(100));
         }
         assert_eq!(n, 1, "server.met read");
+        assert_eq!(networks(&mut c), 0x01);
         let r = c.request(&Packet::new(EC_OP_SERVER_CONNECT)).unwrap();
         assert_eq!(r.opcode, EC_OP_NOOP);
         let mut connected = false;

@@ -2628,39 +2628,27 @@ pub async fn run(
                     // connections up kept; then a server connection again,
                     // so that the server tests the new port.
                     Some(Control::Ports { tcp, udp }) => {
-                        // The client UDP port moved: Kad stopped, the socket
-                        // bound anew, Kad started again on it.
+                        // Kad, which runs on the client UDP port and names
+                        // our TCP port to others, started again once either
+                        // moved (a fresh firewall check too).
+                        let mut moved = false;
+                        // The client UDP port moved: the socket bound anew.
                         if udp != c.udp_port && udp != 0 && !c.udp_disabled {
                             let t = start.elapsed();
                             match UdpPort::bind(&c.egress, udp, c.user_hash, ed2k_udp_tx.clone(), c.overhead.clone(), c.bans.clone()).await {
                                 Ok(p) => {
-                                    let kad_was = kad_node.take();
-                                    let restart = kad_was.is_some();
-                                    if let Some(k) = kad_was {
+                                    // Kad off the old socket first.
+                                    if let Some(k) = kad_node.take() {
                                         carry_kad_counts(&k, &mut kad_carried).await;
                                         if let Err(e) = k.save().await {
                                             warn!("Kad: {e}");
                                         }
+                                        moved = true;
                                     }
-                                    let _ = cmd.send(Command::SetKadPort(0));
-                                    kad_connected = None;
-                                    kad_since = None;
-                                    next_kad_ask = None;
-                                    kad_searches.clear();
                                     udp_port = Some(p);
                                     c.udp_port = udp;
                                     let _ = cmd.send(Command::SetUdpPort(udp));
                                     info!("[{:>5}s] client UDP port now {udp}", t.as_secs());
-                                    if restart {
-                                        match restart_kad(&c, udp_port.as_ref(), listening, Vec::new()).await {
-                                            Ok(n) => {
-                                                info!("[{:>5}s] Kad started again on UDP port {udp}", t.as_secs());
-                                                let _ = cmd.send(Command::SetKadId(Some(n.prefs.kad_id)));
-                                                kad_node = Some(n);
-                                            }
-                                            Err(e) => warn!("Kad: {e}"),
-                                        }
-                                    }
                                 }
                                 Err(e) => warn!("Could not rebind the client UDP port {udp}: {e}"),
                             }
@@ -2688,6 +2676,13 @@ pub async fn run(
                                 c.tcp_port = tcp;
                                 listening = true;
                                 info!("[{:>5}s] P2P TCP port now {tcp}", t.as_secs());
+                                if let Some(k) = kad_node.take() {
+                                    carry_kad_counts(&k, &mut kad_carried).await;
+                                    if let Err(e) = k.save().await {
+                                        warn!("Kad: {e}");
+                                    }
+                                    moved = true;
+                                }
                                 let on_server = server.is_some() || connector.connecting().is_some();
                                 let ed2k = c.ec.as_ref().is_none_or(|e| e.ed2k);
                                 if ed2k && (on_server || c.autoconnect) {
@@ -2709,6 +2704,22 @@ pub async fn run(
                             }
                             Err(e) => warn!("{e}"),
                         }
+                        }
+                        if moved {
+                            let t = start.elapsed();
+                            let _ = cmd.send(Command::SetKadPort(0));
+                            kad_connected = None;
+                            kad_since = None;
+                            next_kad_ask = None;
+                            kad_searches.clear();
+                            match restart_kad(&c, udp_port.as_ref(), listening, Vec::new()).await {
+                                Ok(n) => {
+                                    info!("[{:>5}s] Kad started again on the new ports", t.as_secs());
+                                    let _ = cmd.send(Command::SetKadId(Some(n.prefs.kad_id)));
+                                    kad_node = Some(n);
+                                }
+                                Err(e) => warn!("Kad: {e}"),
+                            }
                         }
                         // The UPnP forwards follow the ports.
                         if let Some(e) = c.ec.as_ref() {

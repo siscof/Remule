@@ -1948,11 +1948,7 @@ async fn kad_switched_off_stops_it() {
     use ed2k_formats::nodes_dat::{Contact, Format, KadUdpKey, NodesDat};
     let d = TempDir::new("kad-off");
     let ec_port = free_port();
-    let udp = std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let udp = free_port();
     std::fs::write(
         d.0.join("amule.conf"),
         format!(
@@ -2165,6 +2161,28 @@ async fn a_new_udp_port_is_bound_at_once() {
             std::thread::sleep(Duration::from_millis(100));
         }
         assert!(kad, "Kad running on the new port");
+        // The TCP port moved too: Kad, which names it to others, runs again.
+        let tcp = free_port();
+        let set = Packet::new(EC_OP_SET_PREFERENCES)
+            .with_detail(EC_DETAIL_FULL)
+            .with(
+                Tag::empty(EC_TAG_PREFS_CONNECTIONS)
+                    .with(Tag::int(EC_TAG_CONN_TCP_PORT, tcp.into())),
+            );
+        assert_eq!(c.request(&set).unwrap().opcode, EC_OP_NOOP);
+        let mut kad = false;
+        for _ in 0..50 {
+            let accepting = std::net::TcpStream::connect(("127.0.0.1", tcp)).is_ok();
+            let r = c
+                .request(&Packet::new(EC_OP_GET_CONNSTATE).with_detail(EC_DETAIL_CMD))
+                .unwrap();
+            if accepting && r.tag(EC_TAG_CONNSTATE).unwrap().as_int() & 0x10 != 0 {
+                kad = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(kad, "Kad running after the TCP port moved");
         let bye = Packet::new(EC_OP_SHUTDOWN);
         assert_eq!(c.request(&bye).unwrap().opcode, EC_OP_NOOP);
     })

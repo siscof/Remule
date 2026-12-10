@@ -2860,6 +2860,13 @@ pub async fn run(
                         // `GetED2KAcceleratedPublication`: read at each
                         // offer, and at the next login.
                         c.accelerated_publication = s.accelerated_publication;
+                        // `IsUDPDisabled`, read when Kad is started: off, Kad
+                        // is not started again (one running goes on);
+                        // back on, it may be once the port is open (the
+                        // port itself is opened at the next start).
+                        if s.udp_disabled != c.udp_disabled && (s.udp_disabled || udp_port.is_some()) {
+                            c.udp_disabled = s.udp_disabled;
+                        }
                         // `IsSecureIdentEnabled`, read as each peer comes.
                         if c.sec_ident != s.sec_ident {
                             c.sec_ident = s.sec_ident;

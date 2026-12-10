@@ -1353,6 +1353,8 @@ pub struct Switches {
     pub accelerated_publication: bool,
     /// `/ExternalConnect/UseSecIdent`
     pub sec_ident: bool,
+    /// `IsUDPDisabled` (`/eMule/UDPEnable` off).
+    pub udp_disabled: bool,
 }
 
 impl PrefStore {
@@ -1716,6 +1718,7 @@ impl PrefStore {
             ),
             accelerated_publication: self.int(EC_TAG_SERVERS_ED2K_ACCELERATED_PUBLICATION) != 0,
             sec_ident: self.int(EC_TAG_SECURITY_USE_SECIDENT) != 0,
+            udp_disabled: self.int(EC_TAG_CONN_UDP_DISABLE) != 0,
         }
     }
 

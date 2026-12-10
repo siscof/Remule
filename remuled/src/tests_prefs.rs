@@ -971,6 +971,20 @@ fn secure_identification_follows_the_preference() {
     assert!(!s.switches().sec_ident);
 }
 
+/// `UDPEnable` (EC carries its opposite): followed by the running client.
+#[test]
+fn udp_disabled_follows_the_preference() {
+    let d = TempDir::new("udp-disable");
+    let mut s = store(&d.0, "");
+    assert!(!s.switches().udp_disabled);
+    set(
+        &mut s,
+        Tag::empty(EC_TAG_PREFS_CONNECTIONS).with(Tag::int(EC_TAG_CONN_UDP_DISABLE, 1)),
+    );
+    assert!(s.switches().udp_disabled);
+    assert_eq!(conf(&d.0).get("/eMule/UDPEnable"), Some("0"));
+}
+
 /// `SetKadMaxSourceSearches`: kept within 5 to 50 when changed.
 #[test]
 fn kad_source_searches_at_once_are_kept_in_range() {

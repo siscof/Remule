@@ -2016,6 +2016,23 @@ async fn kad_switched_off_stops_it() {
         running_until(&mut c, false);
         assert_eq!(c.request(&start).unwrap().opcode, EC_OP_NOOP);
         running_until(&mut c, true);
+        // The client UDP port disabled: Kad runs on, but once stopped is
+        // not started again (`StartKad`: "cannot be used if UDP port is
+        // disabled").
+        let no_udp = Packet::new(EC_OP_SET_PREFERENCES)
+            .with_detail(EC_DETAIL_FULL)
+            .with(Tag::empty(EC_TAG_PREFS_CONNECTIONS).with(Tag::int(EC_TAG_CONN_UDP_DISABLE, 1)));
+        assert_eq!(c.request(&no_udp).unwrap().opcode, EC_OP_NOOP);
+        std::thread::sleep(Duration::from_millis(300));
+        running_until(&mut c, true);
+        assert_eq!(
+            c.request(&Packet::new(EC_OP_KAD_STOP)).unwrap().opcode,
+            EC_OP_NOOP
+        );
+        running_until(&mut c, false);
+        assert_eq!(c.request(&start).unwrap().opcode, EC_OP_NOOP);
+        std::thread::sleep(Duration::from_millis(500));
+        running_until(&mut c, false);
         let bye = Packet::new(EC_OP_SHUTDOWN);
         assert_eq!(c.request(&bye).unwrap().opcode, EC_OP_NOOP);
     })

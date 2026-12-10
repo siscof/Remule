@@ -1226,7 +1226,28 @@ impl App {
                 Update::KnownClients(k) => self.known_clients = k,
                 Update::Chat(s) => {
                     let here = self.settings.page == Page::Messages;
-                    for m in self.chat.merge(s, here) {
+                    let before: Vec<remule_ec::chat::ChatTarget> =
+                        self.chat.chats.iter().map(|c| c.target).collect();
+                    let new_messages = self.chat.merge(s, here);
+                    // `CChatSelector::StartSession`: a conversation a peer
+                    // began, the GUI command for New chat session, %SENDER
+                    // its name.
+                    if let Some(cmd) = self
+                        .settings
+                        .event_command(ed2k_formats::user_events::Event::NewChatSession)
+                        .map(str::to_owned)
+                    {
+                        for sender in crate::chat::new_sessions(&before, &self.chat.chats) {
+                            if let Err(e) = crate::local::run_event_command(
+                                ed2k_formats::user_events::Event::NewChatSession,
+                                &cmd,
+                                &[("SENDER", sender)],
+                            ) {
+                                self.log.push_back(e);
+                            }
+                        }
+                    }
+                    for m in new_messages {
                         if !here {
                             self.notify(true, format!("New message from {}: {}", m.from, m.text));
                         }

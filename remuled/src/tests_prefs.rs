@@ -901,6 +901,23 @@ async fn a_changed_incoming_folder_reaches_the_client() {
     assert!(rx.try_recv().is_err());
 }
 
+/// `ED2KAcceleratedPublication`: on unless stored off, and changed for the
+/// running client.
+#[test]
+fn accelerated_publication_follows_the_preference() {
+    let d = TempDir::new("accelerated");
+    let mut s = store(&d.0, "");
+    assert!(s.switches().accelerated_publication);
+    set(
+        &mut s,
+        Tag::empty(EC_TAG_PREFS_SERVERS)
+            .with(Tag::int(EC_TAG_SERVERS_ED2K_ACCELERATED_PUBLICATION, 0)),
+    );
+    assert!(!s.switches().accelerated_publication);
+    let s = store(&d.0, "[eMule]\nED2KAcceleratedPublication=0\n");
+    assert!(!s.switches().accelerated_publication);
+}
+
 /// `SetKadMaxSourceSearches`: kept within 5 to 50 when changed.
 #[test]
 fn kad_source_searches_at_once_are_kept_in_range() {

@@ -1864,6 +1864,19 @@ pub async fn run(
                     Some((SocketAddr::V4(a), _)) if server.is_some() => Some(a),
                     _ => None,
                 };
+                // `ProcessED2K(true)`: accelerated, the server's pace is
+                // kept between the seconds too.
+                if let (Some(s), Some(sh), Some(a), true) = (&server, &shares, connected, c.accelerated_publication) {
+                    if s.offer_policy().0.get().is_some() {
+                        let tick = OfferTick {
+                            listed: server_list.file_limits(a),
+                            our_id,
+                            legacy_due: false,
+                            t: start.elapsed(),
+                        };
+                        offer_to_server(s, sh, &mut publisher, &c, tick).await;
+                    }
+                }
                 if let Some(ask) = searches.sweep(Instant::now(), server_list.entries(), connected) {
                     if let Some(u) = &server_udp {
                         u.send(&ask.packet, &ask.server, server_crypt_ip(&c, public_ip)).await;
@@ -2644,6 +2657,9 @@ pub async fn run(
                             last_disk_check = None;
                         }
                         c.server_keepalive = s.server_keepalive;
+                        // `GetED2KAcceleratedPublication`: read at each
+                        // offer, and at the next login.
+                        c.accelerated_publication = s.accelerated_publication;
                         c.smart_id.on = s.smart_id_check;
                         if s.obfuscation != c.obfuscation {
                             c.obfuscation = s.obfuscation;

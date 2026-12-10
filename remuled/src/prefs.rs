@@ -1346,6 +1346,9 @@ pub struct Switches {
     pub kad_reask: std::time::Duration,
     /// `/eMule/KadMaxSourceSearches`
     pub kad_max_searches: usize,
+    /// `/eMule/ED2KAcceleratedPublication`: the pace at once, the asking
+    /// from the next login.
+    pub accelerated_publication: bool,
 }
 
 impl PrefStore {
@@ -1707,6 +1710,7 @@ impl PrefStore {
             server_keepalive: std::time::Duration::from_millis(
                 self.int(EC_TAG_CORETW_SRV_KEEPALIVE_TIMEOUT),
             ),
+            accelerated_publication: self.int(EC_TAG_SERVERS_ED2K_ACCELERATED_PUBLICATION) != 0,
         }
     }
 

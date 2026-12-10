@@ -217,8 +217,9 @@ enum Command {
         /// default nobody may.
         #[arg(long)]
         show_shares: bool,
-        /// Connect through this proxy: socks5://[user:password@]host:port,
-        /// or socks4://, socks4a://, http://. Through SOCKS5 the UDP
+        /// Connect through this proxy: socks5://host:port, or with a user
+        /// name and password socks5://user:password@host:port; socks4://,
+        /// socks4a:// and http:// alike. Through SOCKS5 the UDP
         /// datagrams (reasks, Kad, server UDP) go by its relay too.
         #[arg(long, value_parser = parse_proxy)]
         proxy: Option<Box<remule_net::proxy::Proxy>>,

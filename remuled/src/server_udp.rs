@@ -16,6 +16,7 @@ use ed2k_formats::server_met::ServerInfo;
 use ed2k_server::udp;
 use ed2k_types::ed2k::server_udp::flags;
 use remule_net::overhead::{self, Dir, Overhead};
+use remule_net::socks_udp::Route;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -24,6 +25,9 @@ use tracing::warn;
 /// The bound port.
 pub struct ServerUdp {
     socket: Arc<UdpSocket>,
+    /// Straight, or through the SOCKS5 proxy's relay (`CServerUDPSocket`
+    /// over `CDatagramSocketProxy`).
+    route: Route,
     trace: bool,
     overhead: Arc<Overhead>,
     task: JoinHandle<()>,
@@ -119,9 +123,11 @@ impl ServerUdp {
         let socket = Arc::new(socket);
         let port = socket.local_addr()?.port();
         let trace = crate::kad::trace_from_env();
-        let task = tokio::spawn(receive(socket.clone(), incoming));
+        let route = Route::for_socket(egress, SocketAddrV4::new(egress.listen_ip(), port));
+        let task = tokio::spawn(receive(socket.clone(), route.clone(), incoming));
         Ok(ServerUdp {
             socket,
+            route,
             trace,
             overhead,
             task,
@@ -147,7 +153,14 @@ impl ServerUdp {
                 if obfuscated { "obfuscated" } else { "plain" }
             );
         }
-        let _ = self.socket.send_to(&bytes, to).await;
+        self.send_to(&bytes, to).await;
+    }
+
+    /// Straight, or wrapped for the relay; dropped while none may go.
+    async fn send_to(&self, bytes: &[u8], to: SocketAddrV4) {
+        if let Some((bytes, at)) = self.route.outgoing(to, bytes) {
+            let _ = self.socket.send_to(&bytes, at).await;
+        }
     }
 
     /// Send a raw datagram (the obfuscated ping).
@@ -157,7 +170,7 @@ impl ServerUdp {
         if self.trace {
             eprintln!("server udp -> {to} crypt ping");
         }
-        let _ = self.socket.send_to(bytes, to).await;
+        self.send_to(bytes, to).await;
     }
 
     pub fn trace(&self) -> bool {
@@ -181,16 +194,23 @@ impl ServerUdp {
     }
 }
 
-async fn receive(socket: Arc<UdpSocket>, incoming: mpsc::UnboundedSender<(SocketAddrV4, Vec<u8>)>) {
+async fn receive(
+    socket: Arc<UdpSocket>,
+    route: Route,
+    incoming: mpsc::UnboundedSender<(SocketAddrV4, Vec<u8>)>,
+) {
     let mut buf = vec![0u8; 65536];
     loop {
-        let (n, from) = match socket.recv_from(&mut buf).await {
+        let (n, source) = match socket.recv_from(&mut buf).await {
             Ok(x) => x,
             // Windows reports ICMP port-unreachable as a recv error: ignore.
             Err(_) => continue,
         };
+        let Some((from, datagram)) = route.incoming(source, &buf[..n]) else {
+            continue;
+        };
         let SocketAddr::V4(from) = from else { continue };
-        if incoming.send((from, buf[..n].to_vec())).is_err() {
+        if incoming.send((from, datagram.to_vec())).is_err() {
             return;
         }
     }
@@ -245,5 +265,67 @@ mod tests {
             assert_eq!(to, SocketAddrV4::new(srv.ip.unwrap(), 4246));
             assert_eq!(bytes, p.to_udp_bytes());
         }
+    }
+
+    /// Through a SOCKS5 proxy: global search requests go to its relay for
+    /// the server, and the answers come back from it as from the server.
+    #[tokio::test]
+    async fn server_datagrams_go_through_a_socks5_relay() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_at = relay.local_addr().unwrap();
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut c, _) = proxy.accept().await.unwrap();
+            let mut b = [0u8; 3];
+            c.read_exact(&mut b).await.unwrap();
+            c.write_all(&[5, 0]).await.unwrap();
+            let mut r = [0u8; 10];
+            c.read_exact(&mut r).await.unwrap();
+            // Relayed at the proxy's own address (0.0.0.0 in the answer).
+            let mut answer = vec![5, 0, 0, 1, 0, 0, 0, 0];
+            answer.extend_from_slice(&relay_at.port().to_be_bytes());
+            c.write_all(&answer).await.unwrap();
+            let mut rest = [0u8; 1];
+            let _ = c.read(&mut rest).await;
+        });
+        let egress = remule_net::Egress::default().with_proxy(Some(remule_net::proxy::Proxy {
+            kind: remule_net::proxy::ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port: proxy_port,
+            auth: None,
+        }));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let u = ServerUdp::bind(&egress, 0, tx, Arc::default())
+            .await
+            .unwrap();
+        let srv = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 4), 4246);
+        let mut b = [0u8; 256];
+        let (got, ours) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                u.send_raw(srv, b"ask").await;
+                if let Ok(Ok((n, from))) = tokio::time::timeout(
+                    std::time::Duration::from_millis(100),
+                    relay.recv_from(&mut b),
+                )
+                .await
+                {
+                    return (b[..n].to_vec(), from);
+                }
+            }
+        })
+        .await
+        .expect("relayed");
+        assert_eq!(got, remule_net::socks_udp::wrap(srv, b"ask"));
+        relay
+            .send_to(&remule_net::socks_udp::wrap(srv, b"answer"), ours)
+            .await
+            .unwrap();
+        let (from, d) = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((from, d), (srv, b"answer".to_vec()));
     }
 }

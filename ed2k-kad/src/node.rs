@@ -595,6 +595,22 @@ impl Kad {
         }
     }
 
+    /// `CSearchManager::RequestMoreResults`: the lookup `id` asks one node
+    /// that answered for more (see [`Search::request_more`]). Whether it
+    /// can be asked again afterwards, and what to send; None when no such
+    /// lookup runs.
+    pub fn request_more(&mut self, id: u32, now: u64) -> Option<(bool, Vec<Datagram>)> {
+        let s = self.searches.get_mut(&id)?;
+        let target = s.target;
+        let action = s.request_more();
+        let again = s.can_reask_more();
+        let out = action
+            .into_iter()
+            .map(|a| self.action(a, target, now))
+            .collect();
+        Some((again, out))
+    }
+
     /// Start a `NODEFWCHECKUDP` lookup (`FindNodeFWCheckUDP`).
     fn start_udp_check_lookup(&mut self, now: u64, out: &mut Output) {
         let ids: Vec<u32> = self

@@ -289,6 +289,44 @@ fn amule_s_rules_for_ports_and_limits() {
     assert_eq!(ul_dl_ratio(10, 100), 100);
 }
 
+/// `RebindP2PSockets`: ports that would clash are refused, the old ones
+/// kept and the rest applied.
+#[test]
+fn clashing_ports_are_refused() {
+    let d = TempDir::new("port-clash");
+    let mut s = store(
+        &d.0,
+        "[eMule]\nPort=4662\nUDPPort=4672\n[ExternalConnect]\nECPort=4712\n",
+    );
+    let conn = |s: &PrefStore, tag: u16| {
+        get(s, EC_PREFS_CONNECTIONS)
+            .tag(EC_TAG_PREFS_CONNECTIONS)
+            .unwrap()
+            .child_int(tag)
+    };
+    for (tcp, udp, why) in [
+        (4712, 4672, "conflicts with the External Connections port"),
+        (4669, 4672, "conflicts with the server UDP port (TCP+3)"),
+        (4662, 4665, "conflicts with the server UDP port (TCP+3)"),
+    ] {
+        let r = set(
+            &mut s,
+            Tag::empty(EC_TAG_PREFS_CONNECTIONS)
+                .with(Tag::int(EC_TAG_CONN_TCP_PORT, tcp))
+                .with(Tag::int(EC_TAG_CONN_UDP_PORT, udp))
+                .with(Tag::int(EC_TAG_CONN_MAX_UL, 55)),
+        );
+        assert_eq!(r.opcode, EC_OP_FAILED);
+        assert!(r.message().unwrap().contains(why), "{r:?}");
+        assert!(r.message().unwrap().contains("No sockets were changed."));
+        assert_eq!(conn(&s, EC_TAG_CONN_TCP_PORT), 4662);
+        assert_eq!(conn(&s, EC_TAG_CONN_UDP_PORT), 4672);
+        assert_eq!(conn(&s, EC_TAG_CONN_MAX_UL), 55);
+    }
+    assert!(crate::prefs::rebind_refusal(65533, 0, 4712).is_some());
+    assert!(crate::prefs::rebind_refusal(4662, 4672, 4712).is_none());
+}
+
 #[test]
 fn a_port_in_use_is_refused_and_the_rest_applied() {
     let d = TempDir::new("port");

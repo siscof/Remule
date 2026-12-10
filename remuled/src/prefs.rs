@@ -2128,7 +2128,11 @@ impl PrefStore {
             let (tcp_in_use, udp_in_use) = self.listening;
             let check_tcp = tcp != old_tcp && tcp != u64::from(tcp_in_use);
             let check_udp = udp != old_udp && udp != u64::from(udp_in_use);
-            if let Err(e) = ports_free(tcp as u16, udp as u16, check_tcp, check_udp) {
+            let checked = match rebind_refusal(tcp, udp, self.int(EC_TAG_EXTERNALCONN_PORT)) {
+                Some(why) => Err(why.to_owned()),
+                None => ports_free(tcp as u16, udp as u16, check_tcp, check_udp),
+            };
+            if let Err(e) = checked {
                 self.values.insert(EC_TAG_CONN_TCP_PORT, Val::I(old_tcp));
                 self.values.insert(EC_TAG_CONN_UDP_PORT, Val::I(old_udp));
                 changed.retain(|&t| t != EC_TAG_CONN_TCP_PORT && t != EC_TAG_CONN_UDP_PORT);
@@ -2311,6 +2315,30 @@ pub fn ul_dl_ratio(up: u64, down: u64) -> u64 {
 
 /// Whether the P2P sockets could listen on these ports: TCP, the client
 /// UDP port and the server UDP port (TCP+3).
+/// `RebindP2PSockets`' refusals, before any socket is touched: the TCP
+/// port on the EC port, the server UDP port (TCP+3) past 65535 or on the
+/// client UDP port.
+pub(crate) fn rebind_refusal(tcp: u64, udp: u64, ec_port: u64) -> Option<&'static str> {
+    if tcp == ec_port {
+        Some(
+            "The P2P TCP port conflicts with the External Connections port. \
+             No sockets were changed.\n",
+        )
+    } else if tcp + 3 > 65535 {
+        Some(
+            "The P2P TCP port is too high for its associated server UDP port. \
+             No sockets were changed.\n",
+        )
+    } else if tcp + 3 == udp {
+        Some(
+            "The client UDP port conflicts with the server UDP port (TCP+3). \
+             No sockets were changed.\n",
+        )
+    } else {
+        None
+    }
+}
+
 fn ports_free(tcp: u16, udp: u16, tcp_changed: bool, udp_changed: bool) -> Result<(), String> {
     if tcp_changed {
         std::net::TcpListener::bind(("0.0.0.0", tcp))

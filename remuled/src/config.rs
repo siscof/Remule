@@ -706,6 +706,8 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
             state: conf_int(&conf, "/eMule/SmartIdState").map_or(0, |v| v.clamp(0, 3) as u8),
         },
         kad_strict_aich: conf_int(&conf, "/eMule/KadStrictAichPublishers").is_some_and(|v| v != 0),
+        accelerated_publication: conf_int(&conf, "/eMule/ED2KAcceleratedPublication")
+            .is_none_or(|v| v != 0),
         kad_protocol10: conf_int(&conf, "/eMule/KadProtocol10").is_none_or(|v| v != 0),
         share_hidden: conf_int(&conf, "/eMule/ShareHiddenFiles").is_some_and(|v| v != 0),
         auto_rescan: conf_int(&conf, "/eMule/AutoRescanSharedDirs").is_none_or(|v| v != 0),

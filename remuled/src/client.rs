@@ -213,6 +213,9 @@ pub struct ClientConfig {
     /// `KadStrictAichPublishers`: AICH hashes from keyword publishers known
     /// at a Kad version before 0x09 are refused.
     pub kad_strict_aich: bool,
+    /// `ED2KAcceleratedPublication`: servers asked how fast they take our
+    /// files, and offered them at that pace.
+    pub accelerated_publication: bool,
     /// `KadProtocol10`: Kad version 0x0a and AICH hashes on keyword
     /// storage (on by default).
     pub kad_protocol10: bool,
@@ -434,6 +437,7 @@ type Attempts = tokio::task::JoinSet<(Attempt, Result<(ServerClient, Login), (St
 /// Connect to and log into `a.addr`, within [`ATTEMPT_TIMEOUT`].
 fn attempt(dial: SocketAddr, obfuscate: bool, c: &ClientConfig) -> Attempting {
     let mut login = LoginInfo::new(c.user_hash, c.tcp_port, c.nick.clone());
+    login.offer_files_v1 = c.accelerated_publication;
     // `SRVCAP_SUPPORTCRYPT` and the rest, as the preferences say.
     login.crypt_supported = c.obfuscation.supported();
     login.crypt_requested = c.obfuscation.requested();
@@ -974,6 +978,80 @@ fn allocate_in_background(path: PathBuf, size: u64) {
 
 /// `IsFileExisting`, then a new download in the temp directory. `None`
 /// (logged as aMule logs it) when nothing is to be done.
+/// `ProcessED2K` and `SendListToServer`: the files not yet offered, once
+/// the server's advertisement came or was waited for long enough
+/// (`CanPublishOfferFiles`), at its pace when it came (`legacy_due`, a
+/// batch a minute, otherwise); true when a batch went out.
+/// What [`offer_to_server`] needs of the moment.
+struct OfferTick {
+    /// The server list's soft and hard limits of the server.
+    listed: (u32, u32),
+    our_id: u32,
+    /// The legacy minute is over.
+    legacy_due: bool,
+    t: Duration,
+}
+
+async fn offer_to_server(
+    s: &ServerClient,
+    shares: &Arc<Mutex<SharedFiles>>,
+    publisher: &mut Publisher,
+    c: &ClientConfig,
+    tick: OfferTick,
+) -> bool {
+    let OfferTick {
+        listed,
+        our_id,
+        legacy_due,
+        t,
+    } = tick;
+    let (policy, ms) = s.offer_policy();
+    if !policy.can_publish(ms) {
+        return false;
+    }
+    let advertisement = policy.get();
+    let due = match advertisement {
+        Some(a) => publisher.publication().due(
+            ms,
+            a.publication_interval_ms(
+                c.accelerated_publication,
+                ed2k_server::offer_files::LEGACY_INTERVAL_MS,
+            ),
+        ),
+        None => legacy_due,
+    };
+    if !due {
+        return false;
+    }
+    let info = s.info();
+    let limits = match advertisement {
+        Some(a) => OfferLimits::advertised(
+            a,
+            publisher.publication().count(),
+            [(info.soft_files, info.hard_files), listed],
+        ),
+        None => OfferLimits::legacy(listed.0, listed.1),
+    };
+    let files = {
+        let sh = shares.lock().unwrap_or_else(|e| e.into_inner());
+        publisher.server_offer(&sh, info.tcp_flags, limits, policy.requested())
+    };
+    if files.is_empty() || s.offer_files(&files, our_id, c.tcp_port).await.is_err() {
+        return false;
+    }
+    info!(
+        "[{:>5}s] offering {} files to the server",
+        t.as_secs(),
+        files.len()
+    );
+    let p = publisher.publication_mut();
+    p.sent(ms);
+    if policy.awaiting_advertisement() {
+        p.sent_before_advertisement(files.len() as u32);
+    }
+    true
+}
+
 fn new_download(
     c: &ClientConfig,
     wanted: &[(Md4Hash, u64)],
@@ -3077,20 +3155,13 @@ pub async fn run(
                 // Offer what we share (new files as they come), within
                 // the limits the server list knows of the server.
                 if let (Some(s), Some(sh)) = (&server, &shares) {
-                    if now >= next_offer {
+                    let listed = match server_since {
+                        Some((SocketAddr::V4(a), _)) => server_list.file_limits(a),
+                        _ => (0, 0),
+                    };
+                    let tick = OfferTick { listed, our_id, legacy_due: now >= next_offer, t };
+                    if offer_to_server(s, sh, &mut publisher, &c, tick).await {
                         next_offer = now + OFFER_EVERY;
-                        let (soft, hard) = match server_since {
-                            Some((SocketAddr::V4(a), _)) => server_list.file_limits(a),
-                            _ => (0, 0),
-                        };
-                        let files = {
-                            let sh = sh.lock().unwrap_or_else(|e| e.into_inner());
-                            publisher.server_offer(&sh, s.info().tcp_flags, OfferLimits::legacy(soft, hard), false)
-                        };
-                        if !files.is_empty() {
-                            info!("[{:>5}s] offering {} files to the server", t.as_secs(), files.len());
-                            let _ = s.offer_files(&files, our_id, c.tcp_port).await;
-                        }
                     }
                 }
                 // Publish on Kad, when others can reach us.

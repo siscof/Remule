@@ -2128,9 +2128,11 @@ async fn a_new_udp_port_is_bound_at_once() {
         std::future::pending(),
     ));
     wait_for_ec(ec_port).await;
+    // Whether a port is held can be told on Unix only: Windows lets
+    // another socket bind a UDP port the daemon holds.
     let held = |port: u16| std::net::UdpSocket::bind(("0.0.0.0", port)).is_err();
     tokio::task::spawn_blocking(move || {
-        assert!(held(old));
+        assert!(cfg!(not(unix)) || held(old));
         let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
         let set = Packet::new(EC_OP_SET_PREFERENCES)
             .with_detail(EC_DETAIL_FULL)
@@ -2141,7 +2143,7 @@ async fn a_new_udp_port_is_bound_at_once() {
         assert_eq!(c.request(&set).unwrap().opcode, EC_OP_NOOP);
         let mut moved = false;
         for _ in 0..50 {
-            if held(new) && !held(old) {
+            if cfg!(not(unix)) || (held(new) && !held(old)) {
                 moved = true;
                 break;
             }

@@ -4,6 +4,7 @@
 
 pub mod browse;
 pub mod download;
+pub mod import;
 pub mod inspect;
 pub mod kad;
 pub mod server;

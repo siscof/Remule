@@ -18,8 +18,10 @@
 //! ask with what, the client sends it, and the answers of servers asked
 //! come back through [`Searches::udp_results`].
 //!
-//! Not yet: filtering results by file type, stopping a running Kad lookup (its later results are ignored),
-//! re-asking Kad for more results, browsing a peer's files.
+//! Results are filtered by the file type asked for (by name, as
+//! `GetFileTypeByName`), a Kad search can be asked for more, and a peer's
+//! files are browsed as a search of their own. A Kad lookup stopped is not
+//! cut short: its later answers are ignored.
 
 use std::collections::{HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddrV4};

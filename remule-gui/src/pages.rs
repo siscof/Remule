@@ -227,6 +227,66 @@ fn pf_id(f: &PartFile) -> u64 {
     u64::from(f.ecid)
 }
 
+/// `CPartFile::UpdateFileRatingCommentAvail`: the sources' ratings
+/// averaged (whole), or a mark that some comment on it; with its words.
+pub fn rating_mark(f: &PartFile) -> Option<(String, String)> {
+    let rated: Vec<u32> = f
+        .comments
+        .iter()
+        .filter(|c| c.rating > 0)
+        .map(|c| u32::from(c.rating))
+        .collect();
+    if !rated.is_empty() {
+        let avg = (rated.iter().sum::<u32>() / rated.len() as u32) as u8;
+        return Some((
+            format!("★{avg}"),
+            format!(
+                "Rated {} by {} source(s)",
+                model::rate_string(avg),
+                rated.len()
+            ),
+        ));
+    }
+    f.comments
+        .iter()
+        .any(|c| !c.comment.is_empty())
+        .then(|| ("💬".to_owned(), "Commented on by its sources".to_owned()))
+}
+
+/// The download whose sources are shown: its name, for theirs to be
+/// told apart.
+static SOURCES_OF: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// Whether a source names the file otherwise than we do (case aside); a
+/// source that names none does not.
+fn names_differ(theirs: &str, ours: &str) -> bool {
+    !theirs.is_empty() && theirs.to_lowercase() != ours.to_lowercase()
+}
+
+/// The categories' colours (index, `0x00RRGGBB`), set each frame for the
+/// download cells, drawn by plain functions.
+static CATEGORY_COLOURS: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// A download's colour, as `CDownloadListCtrl::GetItemAttr` gives it: its
+/// category's, for one in a category whose colour was chosen (0 is unset).
+fn category_colour(cat: u64) -> Option<Color32> {
+    colour_of(
+        &CATEGORY_COLOURS.lock().unwrap_or_else(|e| e.into_inner()),
+        cat,
+    )
+}
+
+fn colour_of(colours: &[(u32, u32)], cat: u64) -> Option<Color32> {
+    if cat == 0 {
+        return None;
+    }
+    let &(_, c) = colours
+        .iter()
+        .find(|(i, c)| u64::from(*i) == cat && *c != 0)?;
+    let [_, r, g, b] = c.to_be_bytes();
+    Some(Color32::from_rgb(r, g, b))
+}
+
 fn download_cols() -> Vec<Col<PartFile>> {
     vec![
         Col {
@@ -234,7 +294,16 @@ fn download_cols() -> Vec<Col<PartFile>> {
             width: Column::remainder().at_least(200.0).clip(true),
             cmp: |a, b| by_name(&a.name, &b.name),
             show: |ui, f| {
-                ui.label(&f.name).on_hover_text(&f.name);
+                // `GetItemIcon`: what its sources rate it, or that they
+                // comment on it, before its name.
+                if let Some((mark, says)) = rating_mark(f) {
+                    ui.label(mark).on_hover_text(says);
+                }
+                let mut t = RichText::new(&f.name);
+                if let Some(c) = category_colour(f.category) {
+                    t = t.color(c);
+                }
+                ui.label(t).on_hover_text(&f.name);
             },
         },
         Col {
@@ -317,11 +386,8 @@ fn download_cols() -> Vec<Col<PartFile>> {
                 if f.is_complete() || f.status == model::PS_COMPLETING {
                     return;
                 }
-                let left = f.size.saturating_sub(f.completed);
-                let text = f.time_remaining().map_or_else(String::new, fmt::duration);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(text)
-                        .on_hover_text(format!("{} left", fmt::bytes(left)));
+                    ui.label(time_left_text(f));
                 });
             },
         },
@@ -360,6 +426,28 @@ fn download_cols() -> Vec<Col<PartFile>> {
             show: |ui, f| right(ui, fmt::bytes(f.transferred)),
         },
     ]
+}
+
+/// `ColumnUserQueueRankLocal`: where a peer stands for our upload: its
+/// place in the queue, waiting for a slot, uploading, or none.
+pub fn upload_status_text(c: &remule_ec::updates::Peer) -> String {
+    use remule_ec::updates::upload_state;
+    match c.upload_state {
+        upload_state::ON_QUEUE if c.waiting_position == 0 => "Waiting for upload slot".into(),
+        upload_state::ON_QUEUE => format!("On Queue: {}", c.waiting_position),
+        upload_state::UPLOADING => "Uploading".into(),
+        _ => "None".into(),
+    }
+}
+
+/// `COLUMN_DL_TIMEREMAINING`: the time left, or Unknown while nothing
+/// comes, then what is left to get ("1h 5m (230.0 MB)").
+pub fn time_left_text(f: &PartFile) -> String {
+    let left = f.size.saturating_sub(f.completed);
+    let time = f
+        .time_remaining()
+        .map_or_else(|| "Unknown".to_owned(), fmt::duration);
+    format!("{time} ({})", fmt::bytes(left))
 }
 
 /// `COLUMN_DL_PART`: the `.part.met` number, while it downloads.
@@ -588,6 +676,21 @@ fn shared_cols() -> Vec<Col<SharedFile>> {
     ]
 }
 
+/// The server we are on, by [`server_id`] (0: none), for its row to stand
+/// out: set each frame, as the cells are drawn by plain functions.
+static CURRENT_SERVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A server's cell text, bold when it is the one we are on, as
+/// `CServerListCtrl::GetItemAttr` makes its row.
+fn on_server_text(s: &Server, text: &str) -> RichText {
+    let t = RichText::new(text);
+    if server_id(s) == CURRENT_SERVER.load(std::sync::atomic::Ordering::Relaxed) {
+        t.strong()
+    } else {
+        t
+    }
+}
+
 fn server_cols() -> Vec<Col<Server>> {
     vec![
         Col {
@@ -595,7 +698,8 @@ fn server_cols() -> Vec<Col<Server>> {
             width: Column::remainder().at_least(160.0).clip(true),
             cmp: |a, b| by_name(&a.name, &b.name),
             show: |ui, s| {
-                ui.label(&s.name).on_hover_text(&s.description);
+                ui.label(on_server_text(s, &s.name))
+                    .on_hover_text(&s.description);
             },
         },
         Col {
@@ -603,7 +707,7 @@ fn server_cols() -> Vec<Col<Server>> {
             width: Column::initial(150.0),
             cmp: |a, b| server_id(a).cmp(&server_id(b)),
             show: |ui, s| {
-                ui.label(s.address());
+                ui.label(on_server_text(s, &s.address()));
             },
         },
         Col {
@@ -853,6 +957,8 @@ impl App {
         });
         ui.separator();
 
+        *CATEGORY_COLOURS.lock().unwrap_or_else(|e| e.into_inner()) =
+            self.categories.iter().map(|c| (c.index, c.color)).collect();
         let cols = download_cols();
         let mut action: Option<(PartFileCmd, Vec<(model::Hash, u32)>)> = None;
         let mut prio: Option<u8> = None;
@@ -1367,6 +1473,10 @@ impl App {
         let mut delete = None;
         let mut edit = None;
         let mut all: Option<(PartFileCmd, u32)> = None;
+        let mut cancel_all: Option<u32> = None;
+        let mut open_folder: Option<std::path::PathBuf> = None;
+        let mut add_asked = false;
+        let here = crate::local::daemon_is_here(&self.settings.host);
         ui.horizontal(|ui| {
             for c in &self.categories {
                 let (name, color) = if c.index == 0 {
@@ -1412,6 +1522,33 @@ impl App {
                             ui.close_menu();
                         }
                     }
+                    // `MP_SHOWINFOLDER`: the category's folder, where the
+                    // daemon is this machine.
+                    let folder = std::path::PathBuf::from(&c.path);
+                    let can = here && !c.path.is_empty() && folder.is_dir();
+                    if ui
+                        .add_enabled(can, egui::Button::new("Show in file manager"))
+                        .on_disabled_hover_text(
+                            "Only a category with a folder, with a daemon on this machine",
+                        )
+                        .clicked()
+                    {
+                        open_folder = Some(folder);
+                        ui.close_menu();
+                    }
+                    // `MP_CAT_ADD`: the new category's name to type.
+                    if ui.button("Add category…").clicked() {
+                        add_asked = true;
+                        ui.close_menu();
+                    }
+                    // `OnSetCatStatus`'s MP_CANCEL, asked first.
+                    if ui
+                        .add_enabled(n > 0, egui::Button::new("Cancel all…"))
+                        .clicked()
+                    {
+                        cancel_all = Some(c.index);
+                        ui.close_menu();
+                    }
                     if c.index != 0 {
                         ui.separator();
                         if ui.button("Edit…").clicked() {
@@ -1426,11 +1563,14 @@ impl App {
                 });
             }
             ui.separator();
-            ui.add(
+            let field = ui.add(
                 egui::TextEdit::singleline(&mut self.new_category)
                     .hint_text("new category")
                     .desired_width(120.0),
             );
+            if add_asked {
+                field.request_focus();
+            }
             let title = self.new_category.trim().to_owned();
             // `CTransferWnd::OnAddCategory`: 99 at most.
             let full = self.categories.len() > MAX_CATEGORIES;
@@ -1458,6 +1598,30 @@ impl App {
         });
         if edit.is_some() {
             self.category_edit = edit;
+        }
+        if let Some(p) = open_folder {
+            if let Err(e) = crate::local::open(&p) {
+                self.notify(false, e);
+            }
+        }
+        if let Some(cat) = cancel_all {
+            let files: Vec<&PartFile> = self
+                .downloads
+                .iter()
+                .filter(|f| in_category(f, cat) && !f.is_complete())
+                .collect();
+            let t: Vec<_> = files.iter().map(|f| (f.hash, f.ecid)).collect();
+            self.confirm = Some(Confirm {
+                title: "Confirmation Required",
+                question: "Are you sure you wish to cancel and delete all files in this category?"
+                    .into(),
+                names: files.iter().map(|f| f.name.clone()).collect(),
+                button: "Cancel them",
+                job: Box::new(move |c| {
+                    c.partfile_cmd(PartFileCmd::Cancel, &t)
+                        .map(|()| format!("Cancelled {} download(s)", t.len()))
+                }),
+            });
         }
         if let Some((cmd, cat)) = all {
             let t: Vec<_> = self
@@ -1488,6 +1652,7 @@ impl App {
             ui.label("Select a download to see its sources.");
             return;
         };
+        *SOURCES_OF.lock().unwrap_or_else(|e| e.into_inner()) = f.name.clone();
         // Its sources, then those asked for another file (A4AF).
         let shown: Vec<Peer> = self
             .clients
@@ -1545,8 +1710,19 @@ impl App {
                 title: "Their file name",
                 width: Column::remainder().at_least(120.0).clip(true),
                 cmp: |(a, ..), (b, ..)| by_name(&a.remote_filename, &b.remote_filename),
-                show: |ui, (c, ..)| {
-                    ui.label(&c.remote_filename);
+                show: |ui, (c, other, _)| {
+                    // `ColumnUserFileNameDownloadRemote`'s warning: the
+                    // peer names the file otherwise, in red.
+                    let ours = SOURCES_OF.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let mut t = RichText::new(&c.remote_filename);
+                    if other.is_none() && names_differ(&c.remote_filename, &ours) {
+                        t = t.color(if ui.visuals().dark_mode {
+                            Color32::from_rgb(255, 100, 100)
+                        } else {
+                            Color32::from_rgb(220, 0, 0)
+                        });
+                    }
+                    ui.label(t);
                 },
             },
             Col {
@@ -1614,6 +1790,60 @@ impl App {
                             r.on_hover_text(format!("{n} of {parts} parts"));
                         }
                     }
+                },
+            },
+            // `ColumnUserDownloaded`: what it sent us this session.
+            Col {
+                title: "Downloaded",
+                width: Column::initial(85.0),
+                cmp: |(a, ..), (b, ..)| a.transferred_down.cmp(&b.transferred_down),
+                show: |ui, (c, other, _)| {
+                    if other.is_none() && c.transferred_down > 0 {
+                        right(ui, fmt::bytes(c.transferred_down));
+                    }
+                },
+            },
+            // `ColumnUserUploaded`: what we sent it this session.
+            Col {
+                title: "Uploaded",
+                width: Column::initial(80.0),
+                cmp: |(a, ..), (b, ..)| a.session_up.cmp(&b.session_up),
+                show: |ui, (c, other, _)| {
+                    if other.is_none() && c.session_up > 0 {
+                        right(ui, fmt::bytes(c.session_up));
+                    }
+                },
+            },
+            // `ColumnUserOrigin`: where we learnt of it.
+            Col {
+                title: "Origin",
+                width: Column::initial(100.0),
+                cmp: |(a, ..), (b, ..)| {
+                    remule_ec::updates::source_from_text(a.source_from)
+                        .cmp(remule_ec::updates::source_from_text(b.source_from))
+                },
+                show: |ui, (c, ..)| {
+                    ui.label(remule_ec::updates::source_from_text(c.source_from));
+                },
+            },
+            // `ColumnUserSharedFiles`: whether it lets us view its files.
+            Col {
+                title: "Shares file list",
+                width: Column::initial(70.0),
+                cmp: |(a, ..), (b, ..)| a.hides_shared.cmp(&b.hides_shared),
+                show: |ui, (c, ..)| {
+                    ui.label(if c.hides_shared { "No" } else { "Yes" });
+                },
+            },
+            // `ColumnUserFileNameDownload`: the download it is asked for,
+            // this one or, for an A4AF row, the other.
+            Col {
+                title: "Local file name",
+                width: Column::initial(160.0).clip(true),
+                cmp: |(_, a, _), (_, b, _)| a.cmp(b),
+                show: |ui, (_, other, _)| {
+                    let ours = SOURCES_OF.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    ui.label(other.clone().unwrap_or(ours));
                 },
             },
         ];
@@ -3106,7 +3336,200 @@ impl App {
             });
         }
         ui.separator();
-        self.shared_comments(ui);
+        // `CSharedFilesWnd`'s two views of the file chosen.
+        let peers = selected(&self.shared, &self.shared_table.selected, sf_id)
+            .first()
+            .map_or(0, |f| {
+                self.clients
+                    .iter()
+                    .filter(|c| c.upload_file_id == f.ecid)
+                    .count()
+            });
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.shared_peers, false, "Comments");
+            ui.selectable_value(&mut self.shared_peers, true, format!("Peers ({peers})"));
+        });
+        if self.shared_peers {
+            self.shared_file_peers(ui);
+        } else {
+            self.shared_comments(ui);
+        }
+    }
+
+    /// `SharedFilePeersListCtrl`: the peers asking for the selected shared
+    /// file, uploading it or waiting for it.
+    fn shared_file_peers(&mut self, ui: &mut Ui) {
+        use remule_ec::updates::Peer;
+        let Some(f) = selected(&self.shared, &self.shared_table.selected, sf_id)
+            .first()
+            .map(|f| (*f).clone())
+        else {
+            ui.label("Select a file to see who asks for it.");
+            return;
+        };
+        let shown: Vec<(Peer, crate::bars::Bar)> = self
+            .clients
+            .iter()
+            .filter(|c| c.upload_file_id == f.ecid)
+            .map(|c| (c.clone(), crate::bars::peer_spans(c, f.size)))
+            .collect();
+        let cols: Vec<Col<(Peer, crate::bars::Bar)>> = vec![
+            Col {
+                title: "User name",
+                width: Column::initial(150.0).clip(true),
+                cmp: |(a, _), (b, _)| by_name(&a.name, &b.name),
+                show: |ui, (c, _)| {
+                    ui.label(&c.name).on_hover_text(c.address());
+                },
+            },
+            Col {
+                title: "Upload status",
+                width: Column::initial(140.0),
+                cmp: |(a, _), (b, _)| {
+                    (a.upload_state, a.waiting_position).cmp(&(b.upload_state, b.waiting_position))
+                },
+                show: |ui, (c, _)| {
+                    ui.label(upload_status_text(c));
+                },
+            },
+            Col {
+                title: "Upload speed",
+                width: Column::initial(85.0),
+                cmp: |(a, _), (b, _)| a.up_speed.cmp(&b.up_speed),
+                show: |ui, (c, _)| {
+                    if c.up_speed >= 1024 {
+                        right(ui, fmt::speed(c.up_speed));
+                    }
+                },
+            },
+            Col {
+                title: "Uploaded",
+                width: Column::initial(80.0),
+                cmp: |(a, _), (b, _)| a.session_up.cmp(&b.session_up),
+                show: |ui, (c, _)| {
+                    if c.session_up > 0 {
+                        right(ui, fmt::bytes(c.session_up));
+                    }
+                },
+            },
+            // The download side (`SharedFilePeersListCtrl`'s Downloaded,
+            // Download Speed and Download Status).
+            Col {
+                title: "Downloaded",
+                width: Column::initial(85.0),
+                cmp: |(a, _), (b, _)| a.transferred_down.cmp(&b.transferred_down),
+                show: |ui, (c, _)| {
+                    if c.transferred_down > 0 {
+                        right(ui, fmt::bytes(c.transferred_down));
+                    }
+                },
+            },
+            Col {
+                title: "Download speed",
+                width: Column::initial(90.0),
+                cmp: |(a, _), (b, _)| a.down_speed.total_cmp(&b.down_speed),
+                show: |ui, (c, _)| {
+                    if c.down_speed > 0.001 {
+                        right(ui, fmt::speed((c.down_speed * 1024.0) as u64));
+                    }
+                },
+            },
+            Col {
+                title: "Download status",
+                width: Column::initial(130.0),
+                cmp: |(a, _), (b, _)| a.download_state.cmp(&b.download_state),
+                show: |ui, (c, _)| {
+                    ui.label(c.download_state_text());
+                },
+            },
+            // `ColumnUserAvailable` ("Parts on Peer"): what it has of the
+            // file.
+            Col {
+                title: "Parts on peer",
+                width: Column::initial(150.0),
+                cmp: |(a, _), (b, _)| {
+                    let n = |p: &Peer| {
+                        p.upload_part_status
+                            .as_ref()
+                            .map_or(0, |b| b.iter().map(|x| x.count_ones()).sum::<u32>())
+                    };
+                    n(a).cmp(&n(b))
+                },
+                show: |ui, (_, bar)| {
+                    if let Some((size, spans)) = bar.as_ref().filter(|_| crate::bars::bars_shown())
+                    {
+                        crate::bars::cell(ui, *size, spans);
+                    }
+                },
+            },
+            // Version, Origin and Shares File List.
+            Col {
+                title: "Version",
+                width: Column::initial(120.0).clip(true),
+                cmp: |(a, _), (b, _)| a.software_text().cmp(&b.software_text()),
+                show: |ui, (c, _)| {
+                    ui.label(c.software_text());
+                },
+            },
+            Col {
+                title: "Origin",
+                width: Column::initial(100.0),
+                cmp: |(a, _), (b, _)| {
+                    remule_ec::updates::source_from_text(a.source_from)
+                        .cmp(remule_ec::updates::source_from_text(b.source_from))
+                },
+                show: |ui, (c, _)| {
+                    ui.label(remule_ec::updates::source_from_text(c.source_from));
+                },
+            },
+            Col {
+                title: "Shares file list",
+                width: Column::initial(70.0),
+                cmp: |(a, _), (b, _)| a.hides_shared.cmp(&b.hides_shared),
+                show: |ui, (c, _)| {
+                    ui.label(if c.hides_shared { "No" } else { "Yes" });
+                },
+            },
+        ];
+        let mut details = None;
+        let mut write = None;
+        let chat = self.chat_enabled;
+        let dbl = table::show(
+            ui,
+            "shared_peers",
+            &mut self.shared_peers_table,
+            &shown,
+            |(c, _)| u64::from(c.ecid),
+            &cols,
+            |ui, (c, _), _sel| {
+                if ui.button("Details…").clicked() {
+                    details = Some(crate::details::client(c));
+                    ui.close_menu();
+                }
+                if chat && ui.button("Send message").clicked() {
+                    write = Some((
+                        remule_ec::chat::ChatTarget::new(Some(c.hash), c.ip, c.port),
+                        c.name.clone(),
+                    ));
+                    ui.close_menu();
+                }
+                if ui.button("Copy address").clicked() {
+                    copy(ui, c.address());
+                    ui.close_menu();
+                }
+            },
+        );
+        // As the client lists: details on a double or middle click.
+        let picked = dbl.or(self.shared_peers_table.middle_clicked);
+        if let Some((c, _)) = picked.and_then(|i| shown.get(i)) {
+            details = Some(crate::details::client(c));
+        }
+        if details.is_some() {
+            self.details = details;
+        }
+        if let Some((to, name)) = write {
+            self.write_to(to, &name);
+        }
     }
 
     /// The selected shared file's comments: ours, and others' Kad notes,
@@ -3325,6 +3748,7 @@ impl App {
             .as_ref()
             .filter(|_| conn.ed2k_connected())
             .map(server_id);
+        CURRENT_SERVER.store(current.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
         let cols = server_cols();
 
         let log_height = (ui.available_height() * 0.35).max(120.0);
@@ -5614,7 +6038,17 @@ impl App {
                     } else {
                         &f.name
                     };
-                    ui.label(name);
+                    // `CFriendListCtrl::GetItemAttr`: a friend linked to a
+                    // client the daemon sees now, in blue.
+                    let mut t = RichText::new(name);
+                    if f.client != 0 {
+                        t = t.color(if ui.visuals().dark_mode {
+                            Color32::from_rgb(120, 170, 255)
+                        } else {
+                            Color32::BLUE
+                        });
+                    }
+                    ui.label(t);
                 },
             },
             Col {
@@ -6017,6 +6451,82 @@ mod state_tests {
             "Films (1/2)"
         );
         assert_eq!(super::category_tab_text("Films", &[&a, &b], false), "Films");
+    }
+
+    /// A peer's place for our upload, as aMule words it.
+    #[test]
+    fn a_peers_upload_status() {
+        use remule_ec::updates::{upload_state, Peer};
+        let p = |state, pos| Peer {
+            upload_state: state,
+            waiting_position: pos,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::upload_status_text(&p(upload_state::ON_QUEUE, 3)),
+            "On Queue: 3"
+        );
+        assert_eq!(
+            super::upload_status_text(&p(upload_state::ON_QUEUE, 0)),
+            "Waiting for upload slot"
+        );
+        assert_eq!(
+            super::upload_status_text(&p(upload_state::UPLOADING, 0)),
+            "Uploading"
+        );
+        assert_eq!(super::upload_status_text(&p(upload_state::NONE, 0)), "None");
+    }
+
+    /// The time left with what is left, Unknown while nothing comes.
+    #[test]
+    fn the_time_left_says_what_is_left() {
+        let f = PartFile {
+            size: 2048,
+            completed: 1024,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::time_left_text(&f),
+            format!("Unknown ({})", crate::fmt::bytes(1024))
+        );
+    }
+
+    /// The sources' ratings averaged, whole; a comment alone marked.
+    #[test]
+    fn a_downloads_rating_is_marked() {
+        let c = |rating, comment: &str| remule_ec::model::FileComment {
+            rating,
+            comment: comment.into(),
+            ..Default::default()
+        };
+        let mut f = PartFile::default();
+        assert_eq!(super::rating_mark(&f), None);
+        f.comments = vec![c(0, "nice")];
+        assert_eq!(super::rating_mark(&f).unwrap().0, "💬");
+        f.comments = vec![c(5, ""), c(2, ""), c(0, "x")];
+        let (mark, says) = super::rating_mark(&f).unwrap();
+        assert_eq!(mark, "★3");
+        assert!(says.contains("Fair") && says.contains("2 source"));
+    }
+
+    /// Another name stands out; case and no name do not.
+    #[test]
+    fn a_sources_other_name_is_told() {
+        assert!(super::names_differ("b.iso", "a.iso"));
+        assert!(!super::names_differ("A.ISO", "a.iso"));
+        assert!(!super::names_differ("", "a.iso"));
+    }
+
+    /// A download takes its category's colour, unless none was chosen.
+    #[test]
+    fn downloads_take_their_categorys_colour() {
+        let colours = [(1, 0x00FF_8000), (2, 0)];
+        assert_eq!(
+            super::colour_of(&colours, 1),
+            Some(eframe::egui::Color32::from_rgb(255, 128, 0))
+        );
+        assert_eq!(super::colour_of(&colours, 2), None, "unset");
+        assert_eq!(super::colour_of(&colours, 0), None, "no category");
     }
 
     /// The part number as aMule shows it, none once complete.

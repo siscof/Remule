@@ -14,8 +14,8 @@
 //! A friend's record follows it when it says hello ([`FriendList::seen`],
 //! `CFriend::LinkClient`): its name, a hash it lacked, its address.
 //!
-//! Not yet: browsing a friend's files, refused as for a client that is
-//! gone.
+//! A friend's files are browsed ("View Files", `EC_TAG_FRIEND_SHARED`) as
+//! a search of their own, through [`FriendList::browse`].
 
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};

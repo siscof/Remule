@@ -17,7 +17,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use ed2k_types::tags::FileType;
 use remule_cli::inspect::{self, Outcome};
-use remule_cli::{download, kad, server, share};
+use remule_cli::{download, import, kad, server, share};
 
 #[derive(Parser)]
 #[command(
@@ -236,6 +236,28 @@ enum Command {
         #[arg(long)]
         links: bool,
     },
+    /// Bring another client's downloads (aMule, eMule, eDonkey) into a temp
+    /// folder, as aMule's part file importer does.
+    Import {
+        /// The folder holding the other client's .part.met files.
+        from: PathBuf,
+        /// Only list what is there.
+        #[arg(long)]
+        list: bool,
+        /// The temp folder to bring them into (remuled's or aMule's Temp).
+        #[arg(long)]
+        temp: Option<PathBuf>,
+        /// Move them, removing what is left of each where it was.
+        #[arg(long)]
+        remove_source: bool,
+        /// Add them paused, to be resumed by hand.
+        #[arg(long)]
+        paused: bool,
+        /// Put them in this download category (its number; 0, the default,
+        /// keeps each one's own).
+        #[arg(long, default_value_t = 0)]
+        category: u32,
+    },
     /// List a peer's shared files ("View Files"), folder by folder when it
     /// shares by folder.
     Browse {
@@ -453,6 +475,29 @@ fn main() -> ExitCode {
             reask,
             show_shares,
         })),
+        Command::Import {
+            from,
+            list,
+            temp,
+            remove_source,
+            paused,
+            category,
+        } => {
+            match import::run(import::ImportArgs {
+                from,
+                list,
+                temp,
+                remove_source,
+                paused,
+                category,
+            }) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("remule: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         Command::Share {
             dirs,
             config,

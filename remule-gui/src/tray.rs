@@ -27,6 +27,52 @@ pub struct TrayStatus {
     /// The window is minimized, as the backend tells it (None where it
     /// cannot tell, as on Wayland).
     pub minimized: Option<bool>,
+    /// The icon's state, as `CMuleTrayIcon`'s: disconnected, LowID, HighID.
+    pub state: IconState,
+    /// The download rate as a share of the line, 0 to 100: the icon's bar
+    /// (`UpdateTrayIcon(percentDown)`).
+    pub down_percent: u8,
+}
+
+/// The download rate's share of the line's capacity (KiB/s; none set,
+/// no bar), at most 100, as `BandwidthRateConversion::ToPercent`.
+pub fn down_percent(bytes_per_sec: u64, capacity_kib: u32) -> u8 {
+    if capacity_kib == 0 {
+        return 0;
+    }
+    (bytes_per_sec * 100 / (u64::from(capacity_kib) * 1024)).min(100) as u8
+}
+
+/// `TRAY_ICON_DISCONNECTED`, `_LOWID`, `_HIGHID`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IconState {
+    #[default]
+    Disconnected,
+    LowId,
+    HighId,
+}
+
+impl IconState {
+    /// As amuleDlg picks the tray icon: a HighID (eD2k, or Kad open), a
+    /// LowID while connected otherwise, disconnected else.
+    pub fn of(c: &remule_ec::model::ConnState) -> IconState {
+        if crate::links::reachable(c) {
+            IconState::HighId
+        } else if c.ed2k_connected() || c.kad_connected() {
+            IconState::LowId
+        } else {
+            IconState::Disconnected
+        }
+    }
+
+    /// The ring's colour for the state.
+    fn colour(self) -> [u8; 3] {
+        match self {
+            IconState::Disconnected => [150, 150, 150],
+            IconState::LowId => [230, 160, 40],
+            IconState::HighId => [70, 140, 220],
+        }
+    }
 }
 
 /// Whether the window is hidden: as the backend tells it, else as the
@@ -65,6 +111,8 @@ pub fn status(
             info: Vec::new(),
             limits: None,
             minimized: None,
+            state: IconState::Disconnected,
+            down_percent: 0,
         };
     };
     let c = &s.conn;
@@ -91,6 +139,8 @@ pub fn status(
         "Kad: off"
     };
     TrayStatus {
+        down_percent: down_percent(s.dl_speed, me.download_capacity),
+        state: IconState::of(c),
         minimized: None,
         limits: Some(((s.ul_limit / 1024) as u32, (s.dl_limit / 1024) as u32)),
         info: client_info(s, nick, me),
@@ -159,9 +209,13 @@ pub fn client_info(
     v
 }
 
-/// A 32×32 icon: a ring in remule's blue with a down arrow, ARGB32 in
-/// network byte order as the StatusNotifierItem wants it.
-pub fn icon_argb() -> (i32, i32, Vec<u8>) {
+/// A 32×32 icon: a ring with a down arrow, in the state's colour, ARGB32
+/// in network byte order as the StatusNotifierItem wants it.
+pub fn icon_argb(state: IconState, percent: u8) -> (i32, i32, Vec<u8>) {
+    let colour = state.colour();
+    // `MakeIconBundle`'s bar: at the right edge, as tall as the share.
+    let bar_w = 3;
+    let bar_h = 32 * i32::from(percent.min(100)) / 100;
     const N: i32 = 32;
     let mut data = Vec::with_capacity((N * N * 4) as usize);
     let c = (N as f32 - 1.0) / 2.0;
@@ -173,8 +227,11 @@ pub fn icon_argb() -> (i32, i32, Vec<u8>) {
             // The arrow: a stem and a head, inside the ring.
             let stem = dx.abs() <= 2.0 && (-8.0..=3.0).contains(&dy);
             let head = (3.0..=9.0).contains(&dy) && dx.abs() <= 9.0 - dy;
-            let (a, rgb) = if ring || stem || head {
-                (255, [70, 140, 220])
+            let bar = x >= 32 - bar_w && y >= 32 - bar_h;
+            let (a, rgb) = if bar {
+                (255, [90, 200, 90])
+            } else if ring || stem || head {
+                (255, colour)
             } else if r < 12.0 {
                 (255, [255, 255, 255])
             } else {
@@ -184,6 +241,22 @@ pub fn icon_argb() -> (i32, i32, Vec<u8>) {
         }
     }
     (N, N, data)
+}
+
+/// The window's icon: the HighID artwork without a bar, as RGBA.
+pub fn window_icon() -> egui::IconData {
+    let (width, height, argb) = icon_argb(IconState::HighId, 0);
+    let rgba = argb
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|&[a, r, g, b]| [r, g, b, a])
+        .collect();
+    egui::IconData {
+        rgba,
+        width: width as u32,
+        height: height as u32,
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -239,7 +312,7 @@ mod imp {
         }
 
         fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-            let (width, height, data) = icon_argb();
+            let (width, height, data) = icon_argb(self.status.state, self.status.down_percent);
             vec![ksni::Icon {
                 width,
                 height,
@@ -551,10 +624,57 @@ mod tests {
         assert!(!window_hidden(None, false));
     }
 
+    /// The icon follows the connection: grey, amber for a LowID, blue for
+    /// a HighID.
+    #[test]
+    fn the_icon_follows_the_connection() {
+        use remule_ec::model::ConnState;
+        assert_eq!(
+            IconState::of(&ConnState::default()),
+            IconState::Disconnected
+        );
+        let low = ConnState {
+            bits: 0x01,
+            ed2k_id: 5,
+            ..Default::default()
+        };
+        assert_eq!(IconState::of(&low), IconState::LowId);
+        let high = ConnState {
+            ed2k_id: 0x0A00_0001,
+            ..low
+        };
+        assert_eq!(IconState::of(&high), IconState::HighId);
+        // The ring's pixel takes the state's colour.
+        let (_, _, d) = icon_argb(IconState::LowId, 0);
+        let ring = ((16 * 32 + 2) * 4) as usize;
+        assert_eq!(&d[ring..ring + 4], &[255, 230, 160, 40]);
+    }
+
+    /// The bar rises with the rate's share of the line, at the right edge.
+    #[test]
+    fn the_icon_shows_the_download_rate() {
+        assert_eq!(down_percent(512 * 1024, 1024), 50);
+        assert_eq!(down_percent(9 << 20, 1024), 100);
+        assert_eq!(down_percent(1 << 20, 0), 0, "no capacity, no bar");
+        let (_, _, d) = icon_argb(IconState::HighId, 50);
+        let px = |x: usize, y: usize| d[(y * 32 + x) * 4];
+        assert_eq!(px(31, 31), 255, "bottom of the bar");
+        assert_eq!(px(31, 10), 0, "above half: clear");
+    }
+
+    /// The window's icon is the same artwork in RGBA.
+    #[test]
+    fn the_window_icon_is_rgba() {
+        let i = window_icon();
+        assert_eq!((i.width, i.height, i.rgba.len()), (32, 32, 32 * 32 * 4));
+        let mid = (16 * 32 + 16) * 4;
+        assert_eq!(i.rgba[mid + 3], 255, "alpha last");
+    }
+
     /// The icon is 32×32 ARGB, its corner clear, its middle drawn.
     #[test]
     fn the_icon_is_argb() {
-        let (w, h, d) = icon_argb();
+        let (w, h, d) = icon_argb(IconState::HighId, 0);
         assert_eq!((w, h, d.len()), (32, 32, 32 * 32 * 4));
         assert_eq!(d[0], 0);
         let mid = ((16 * 32 + 16) * 4) as usize;

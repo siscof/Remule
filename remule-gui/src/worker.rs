@@ -125,6 +125,7 @@ fn identity_of(c: &mut Client) -> (String, crate::links::Identity) {
             port: core.tcp_port,
             user_hash: core.user_hash,
             crypt,
+            download_capacity: core.download_capacity,
         },
     )
 }

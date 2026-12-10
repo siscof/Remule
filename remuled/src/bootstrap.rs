@@ -11,8 +11,9 @@
 //! the downloaded name and description. Files are written to `*.download`
 //! first and only then replace the real ones.
 //!
-//! Not here: zip or gzip lists (unpacking is not ported), conditional
-//! requests (aMule asks only for the IP filter), the IP filter update.
+//! A list that comes packed (zip, gzip or tar) is unpacked first
+//! (`UnpackArchive`). The IP filter's update, asked with `If-Modified-Since`
+//! as aMule asks it, is the client's ([`crate::client`]).
 
 use std::path::Path;
 

@@ -15,6 +15,9 @@ pub struct Identity {
     pub user_hash: Option<Hash>,
     /// Protocol obfuscation supported, asked for, required.
     pub crypt: (bool, bool, bool),
+    /// The line's download capacity, KiB/s (`MaxGraphDownloadRate`), for
+    /// the tray icon's bar.
+    pub download_capacity: u32,
 }
 
 /// How the link names us as a source.
@@ -156,6 +159,7 @@ mod tests {
             port: 4662,
             user_hash: Some([0xab; 16]),
             crypt: (true, true, false),
+            download_capacity: 0,
         }
     }
 

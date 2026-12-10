@@ -766,6 +766,211 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         debug.lines().count()
     );
 
+    // A category, as the transfers' tabs make one: created, its title and
+    // comment edited, deleted.
+    let before = c.categories().map_err(e)?;
+    let cat = remule_ec::model::Category {
+        title: "GUI check".into(),
+        comment: "made by gui_check".into(),
+        ..Default::default()
+    };
+    c.create_category(&cat).map_err(e)?;
+    let made = |c: &mut Client, title: &str| -> R<Option<remule_ec::model::Category>> {
+        Ok(c.categories()
+            .map_err(e)?
+            .into_iter()
+            .find(|x| x.title == title))
+    };
+    until(&mut c, 10, "the category listed", &|c| {
+        Ok(made(c, "GUI check")?.is_some())
+    })?;
+    let mut mine = made(&mut c, "GUI check")?.unwrap();
+    mine.title = "GUI check edited".into();
+    mine.comment = "edited".into();
+    c.update_category(&mine).map_err(e)?;
+    until(&mut c, 10, "the category edited", &|c| {
+        Ok(made(c, "GUI check edited")?.is_some_and(|x| x.comment == "edited"))
+    })?;
+    c.delete_category(mine.index).map_err(e)?;
+    until(&mut c, 10, "the category deleted", &|c| {
+        Ok(c.categories().map_err(e)?.len() == before.len())
+    })?;
+    println!("ok: a category created, edited and deleted");
+
+    // A download put into a category and back, as its menu's Set
+    // category does.
+    c.create_category(&remule_ec::model::Category {
+        title: "GUI check downloads".into(),
+        ..Default::default()
+    })
+    .map_err(e)?;
+    let cat_index = |c: &mut Client| -> R<Option<u32>> {
+        Ok(c.categories()
+            .map_err(e)?
+            .into_iter()
+            .find(|x| x.title == "GUI check downloads")
+            .map(|x| x.index))
+    };
+    until(&mut c, 10, "the downloads' category listed", &|c| {
+        Ok(cat_index(c)?.is_some())
+    })?;
+    let index = cat_index(&mut c)?.unwrap();
+    const CAT_LINK_NAME: &str = "GUI Category.iso";
+    let chash = [0x5Au8; 16];
+    c.add_links(&[format!(
+        "ed2k://|file|{}|4000000|{}|/",
+        CAT_LINK_NAME.replace(' ', "%20"),
+        "5A".repeat(16)
+    )])
+    .map_err(e)?;
+    let in_queue = |c: &mut Client| -> R<Option<remule_ec::model::PartFile>> {
+        Ok(c.download_queue()
+            .map_err(e)?
+            .into_iter()
+            .find(|f| f.hash == chash))
+    };
+    until(&mut c, 10, "the category's download in the queue", &|c| {
+        Ok(in_queue(c)?.is_some())
+    })?;
+    let d = in_queue(&mut c)?.unwrap();
+    let target = [(d.hash, d.ecid)];
+    c.set_download_category(&target, index).map_err(e)?;
+    until(&mut c, 10, "the download in the category", &|c| {
+        Ok(in_queue(c)?.is_some_and(|f| f.category == u64::from(index)))
+    })?;
+    c.set_download_category(&target, 0).map_err(e)?;
+    until(&mut c, 10, "the download out of the category", &|c| {
+        Ok(in_queue(c)?.is_some_and(|f| f.category == 0))
+    })?;
+    c.partfile_cmd(PartFileCmd::Cancel, &target).map_err(e)?;
+    until(&mut c, 10, "the category's download cancelled", &|c| {
+        Ok(in_queue(c)?.is_none())
+    })?;
+    c.delete_category(index).map_err(e)?;
+    println!("ok: a download put into a category and back");
+
+    // A friend added with its user hash, as the friends' form adds one,
+    // given the friend slot and back, then removed.
+    let fhash = [0x3Cu8; 16];
+    c.friend_add_peer(fhash, [198, 51, 100, 23], 4662, "GUI check friend")
+        .map_err(e)?;
+    let mut fu = Updates::default();
+    let friend = |c: &mut Client, fu: &mut Updates| -> R<Option<remule_ec::updates::Friend>> {
+        Ok(c.update(fu)
+            .map_err(e)?
+            .friends
+            .into_iter()
+            .find(|f| f.name == "GUI check friend"))
+    };
+    let mut found = None;
+    for _ in 0..40 {
+        found = friend(&mut c, &mut fu)?;
+        if found.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let f = found.ok_or("never: the friend listed")?;
+    check(
+        f.hash == Some(fhash),
+        format!("the friend's hash {:?}", f.hash),
+    )?;
+    c.friend_slot(f.ecid, true).map_err(e)?;
+    let mut slotted = false;
+    for _ in 0..40 {
+        if friend(&mut c, &mut fu)?.is_some_and(|f| f.friend_slot) {
+            slotted = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    check(slotted, "never: the friend slot given")?;
+    c.friend_slot(f.ecid, false).map_err(e)?;
+    c.friend_remove(f.ecid).map_err(e)?;
+    let mut gone = false;
+    for _ in 0..40 {
+        if friend(&mut c, &mut fu)?.is_none() {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    check(gone, "never: the friend removed")?;
+    println!("ok: a friend added with its hash, given the slot, removed");
+
+    // A server added by its address, as the Networks page's form adds one
+    // (`EC_OP_SERVER_ADD`), then removed. TEST-NET-3, never reached.
+    const ADDED: [u8; 4] = [203, 0, 113, 11];
+    c.server_add("203.0.113.11:4667", "GUI check server")
+        .map_err(e)?;
+    let added = |c: &mut Client| -> R<bool> {
+        Ok(c.servers()
+            .map_err(e)?
+            .iter()
+            .any(|s| s.ip == ADDED && s.port == 4667))
+    };
+    until(&mut c, 10, "the server added by address", &|c| added(c))?;
+    c.server_remove(ADDED, 4667).map_err(e)?;
+    until(&mut c, 10, "the added server removed", &|c| Ok(!added(c)?))?;
+    println!("ok: a server added by address, then removed");
+
+    // The IP filter reloaded, as the Networks page's button asks.
+    c.ipfilter_reload().map_err(e)?;
+    println!("ok: the IP filter reloaded");
+
+    // The log cleared, as the Networks page's Clear does: shorter after.
+    let full = c.log().map_err(e)?;
+    c.reset_log().map_err(e)?;
+    let cleared = c.log().map_err(e)?;
+    check(
+        cleared.len() < full.len(),
+        format!(
+            "{} bytes after clearing, {} before",
+            cleared.len(),
+            full.len()
+        ),
+    )?;
+    println!("ok: the log cleared");
+
+    // The shared file deleted from disk, as the shared files' Delete from
+    // disk does (`EC_OP_KNOWNFILE_DELETE`, the file named by hash, ECID,
+    // folder and name as the daemon told them): gone from the list and the
+    // disk.
+    let gone_name = "gui check renamed.bin";
+    let sf = c
+        .shared_files()
+        .map_err(e)?
+        .into_iter()
+        .find(|f| f.name == gone_name)
+        .ok_or("the renamed shared file not listed")?;
+    c.delete_from_disk(&sf).map_err(e)?;
+    until(&mut c, 10, "the shared file unshared", &|c| {
+        Ok(!c
+            .shared_files()
+            .map_err(e)?
+            .iter()
+            .any(|f| f.hash == sf.hash))
+    })?;
+    check(
+        !incoming.join(gone_name).exists(),
+        "the shared file still on disk",
+    )?;
+    println!("ok: a shared file deleted from disk");
+
+    // Off the server and back on it, as the Networks page's Disconnect and
+    // "Connect to this server" do: a HighID again.
+    let srv = c.servers().map_err(e)?.remove(0);
+    c.server_disconnect().map_err(e)?;
+    until(&mut c, 20, "off the server", &|c| {
+        Ok(!c.stats().map_err(e)?.conn.ed2k_connected())
+    })?;
+    c.server_connect(Some((srv.ip, srv.port))).map_err(e)?;
+    until(&mut c, 40, "on the server again", &|c| {
+        let conn = c.stats().map_err(e)?.conn;
+        Ok(conn.ed2k_connected() && !conn.low_id())
+    })?;
+    println!("ok: off the server and back on it, with a HighID");
+
     if shutdown {
         // As the GUI's ⏻ asks it.
         c.shutdown().map_err(e)?;

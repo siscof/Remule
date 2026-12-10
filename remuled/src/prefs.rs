@@ -19,9 +19,11 @@
 //! the incoming and category folders, the switches (new downloads paused,
 //! servers added from servers and clients, reconnecting, static servers
 //! only, the score system), the queues' tuning, the reverification days,
-//! UPnP, the proxy and the IP filter's settings take effect at once (each
-//! sent to the client as a `Control`); everything is saved, and what is
-//! read only at start (the ports among them) takes effect at the next one.
+//! UPnP, the proxy, the IP filter's settings, the networks switched on or
+//! off and the P2P ports (moved as `RebindP2PSockets` moves them, the bind
+//! address unchanged) take effect at once (each sent to the client as a
+//! `Control`); everything is saved, and what is read only at start takes
+//! effect at the next one.
 //! A few are kept for aMule's sake only, as aMule itself keeps them
 //! (`ManualHighPrio`, which aMule stores and never applies).
 

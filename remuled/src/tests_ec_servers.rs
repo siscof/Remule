@@ -2097,14 +2097,9 @@ async fn a_new_udp_port_is_bound_at_once() {
     use ed2k_formats::nodes_dat::{Contact, Format, KadUdpKey, NodesDat};
     let d = TempDir::new("udp-rebind");
     let ec_port = free_port();
-    let free_udp = || {
-        std::net::UdpSocket::bind("0.0.0.0:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    };
-    let (old, new) = (free_udp(), free_udp());
+    // Ports outside the ephemeral range (`test_ports`), so no other test
+    // takes them meanwhile.
+    let (old, new) = (free_port(), free_port());
     std::fs::write(
         d.0.join("amule.conf"),
         format!(

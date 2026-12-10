@@ -538,6 +538,12 @@ pub enum Report {
         file: Md4Hash,
         error: String,
     },
+    /// The finished file could not be moved out of the temp folder
+    /// (`CompleteFileEnded` with an error): it stays a download.
+    CompletionError {
+        file: Md4Hash,
+        error: String,
+    },
     /// A peer got an upload slot for a file of ours.
     UploadStarted {
         user: Md4Hash,
@@ -3161,7 +3167,7 @@ impl DownloadQueue {
                 self.file_events(file, now, out);
             }
             Ok(Completion::AwaitingHashSet) => {}
-            Err(err) => out.push(Action::Report(Report::FileError {
+            Err(err) => out.push(Action::Report(Report::CompletionError {
                 file,
                 error: err.to_string(),
             })),

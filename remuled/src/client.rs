@@ -389,6 +389,9 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
             )
         }
         Report::FileError { file, error } => format!("{}: ERROR {error}", name(file)),
+        Report::CompletionError { file, error } => {
+            format!("{}: could not be completed: {error}", name(file))
+        }
         Report::UploadStarted { user, file } => {
             format!("uploading {} to {user}", name(file))
         }
@@ -1782,6 +1785,20 @@ pub async fn run(
                 }
                 if let (Report::KadFirewallAck { ip }, Some(k)) = (&r, &kad_node) {
                     k.handle.firewall_ack(*ip).await;
+                }
+                // `ErrorOnCompletion`: %FILE the download's .part.met.
+                if let Report::CompletionError { file, .. } = &r {
+                    let met = ec_view.as_ref().and_then(|v| {
+                        v.borrow()
+                            .downloads
+                            .iter()
+                            .find(|d| d.hash == *file)
+                            .map(|d| std::path::Path::new(&d.dir).join(format!("{:03}.part.met", d.part_met_id)))
+                    });
+                    c.user_events.fire(
+                        ed2k_formats::user_events::Event::ErrorOnCompletion,
+                        &[("FILE", met.map_or_else(|| c.temp.display().to_string(), |m| m.display().to_string()))],
+                    );
                 }
                 if let Report::Completed { file, path } = &r {
                     done += 1;

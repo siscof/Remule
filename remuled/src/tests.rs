@@ -607,17 +607,39 @@ async fn the_daemon_logs_in_again_when_the_server_drops_it() {
 }
 
 /// A scripted eD2k server that answers the login with a HighID and an
-/// ident advertising `offerfiles_v` 1 with batches of `batch`, then
-/// reports each `OP_OFFERFILES`' file count and when it came.
+/// ident advertising `offerfiles_v` 1 with batches of `batch` (`late`:
+/// only after the first `OP_OFFERFILES`), then reports each
+/// `OP_OFFERFILES`' file count and when it came.
 async fn advertising_server(
     listener: tokio::net::TcpListener,
     batch: u32,
+    late: bool,
     seen: tokio::sync::mpsc::UnboundedSender<(u8, u32, std::time::Instant)>,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let Ok((mut s, _)) = listener.accept().await else {
         return;
     };
+    let ident = |batch: u32| {
+        let mut w = ed2k_codec::Writer::new();
+        w.hash(Md4Hash([4; 16])).u32(0x0100_007F).u16(4661).u32(5);
+        for t in [
+            Tag::new("offerfiles_v", TagValue::U32(1)),
+            Tag::new("offerfiles_batch_max", TagValue::U32(batch)),
+            Tag::new("offerfiles_min_interval_ms", TagValue::U32(100)),
+            Tag::new(ServerTag::SoftFiles.value(), TagValue::U32(1000)),
+            Tag::new(ServerTag::HardFiles.value(), TagValue::U32(2000)),
+        ] {
+            t.write_kad(&mut w).unwrap();
+        }
+        let ident = w.into_bytes();
+        let mut p = vec![0xE3];
+        p.extend_from_slice(&(ident.len() as u32 + 1).to_le_bytes());
+        p.push(0x41);
+        p.extend_from_slice(&ident);
+        p
+    };
+    let mut told = false;
     loop {
         let mut head = [0u8; 5];
         if s.read_exact(&mut head).await.is_err() {
@@ -639,28 +661,22 @@ async fn advertising_server(
                 let _ = seen.send((0x01, u32::from(asked), std::time::Instant::now()));
                 let mut p = vec![0xE3, 5, 0, 0, 0, 0x40];
                 p.extend_from_slice(&[127, 0, 0, 1]);
-                let mut w = ed2k_codec::Writer::new();
-                w.hash(Md4Hash([4; 16])).u32(0x0100_007F).u16(4661).u32(5);
-                for t in [
-                    Tag::new("offerfiles_v", TagValue::U32(1)),
-                    Tag::new("offerfiles_batch_max", TagValue::U32(batch)),
-                    Tag::new("offerfiles_min_interval_ms", TagValue::U32(100)),
-                    Tag::new(ServerTag::SoftFiles.value(), TagValue::U32(1000)),
-                    Tag::new(ServerTag::HardFiles.value(), TagValue::U32(2000)),
-                ] {
-                    t.write_kad(&mut w).unwrap();
+                if !late {
+                    p.extend(ident(batch));
+                    told = true;
                 }
-                let ident = w.into_bytes();
-                p.push(0xE3);
-                p.extend_from_slice(&(ident.len() as u32 + 1).to_le_bytes());
-                p.push(0x41);
-                p.extend_from_slice(&ident);
                 if s.write_all(&p).await.is_err() {
                     return;
                 }
             }
             0x15 => {
                 let _ = seen.send((0x15, count, std::time::Instant::now()));
+                if !told && count > 0 {
+                    told = true;
+                    if s.write_all(&ident(batch)).await.is_err() {
+                        return;
+                    }
+                }
             }
             _ => {}
         }
@@ -699,7 +715,7 @@ async fn files_are_offered_at_the_pace_the_server_advertises() {
     assert!(loaded.client.accelerated_publication, "on by default");
 
     let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
-    tokio::spawn(advertising_server(listener, 2, seen_tx));
+    tokio::spawn(advertising_server(listener, 2, false, seen_tx));
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let daemon = tokio::spawn(client::run(loaded.client, Vec::new(), Vec::new(), async {
         let _ = stop_rx.await;
@@ -729,6 +745,64 @@ async fn files_are_offered_at_the_pace_the_server_advertises() {
         assert!(gap >= Duration::from_millis(450), "{gap:?}");
         assert!(gap < Duration::from_secs(30), "{gap:?}");
     }
+    stop_tx.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
+}
+
+/// `RepublishOffered`: without an advertisement five seconds after the
+/// ID, the files go in one batch; when it then comes allowing fewer, they
+/// are offered again in its batches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_early_batch_too_large_is_offered_again() {
+    let d = TempDir::new("offerfiles-late");
+    let amule = d.0.join("amule");
+    let incoming = amule.join("Incoming");
+    std::fs::create_dir_all(&incoming).unwrap();
+    for i in 0..3u8 {
+        std::fs::write(incoming.join(format!("shared{i}.bin")), vec![i; 3000]).unwrap();
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_port = listener.local_addr().unwrap().port();
+    std::fs::write(
+        amule.join("amule.conf"),
+        format!(
+            "[eMule]\nNick=daemon\nPort={}\nConnectToKad=0\nConnectToED2K=1\n",
+            free_port()
+        ),
+    )
+    .unwrap();
+    let met = ServerMet {
+        version: 0x0E,
+        servers: vec![server([127, 0, 0, 1], server_port, None)],
+        legacy_counts: false,
+    };
+    std::fs::write(amule.join("server.met"), met.write()).unwrap();
+    let loaded = config::load(&amule).unwrap();
+    let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(advertising_server(listener, 1, true, seen_tx));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let daemon = tokio::spawn(client::run(loaded.client, Vec::new(), Vec::new(), async {
+        let _ = stop_rx.await;
+    }));
+
+    let mut login = None;
+    let mut offers = Vec::new();
+    tokio::time::timeout(Duration::from_secs(25), async {
+        while offers.iter().map(|(n, _)| n).sum::<u32>() < 6 {
+            let (op, n, at) = seen.recv().await.unwrap();
+            match op {
+                0x01 => login = Some(at),
+                0x15 if n > 0 => offers.push((n, at)),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("offered only {offers:?}"));
+    // The first batch waited for the advertisement.
+    assert!(offers[0].1 - login.unwrap() >= Duration::from_millis(4500));
+    // Then each file again, one a batch.
+    assert!(offers[1..].iter().all(|(n, _)| *n == 1), "{offers:?}");
     stop_tx.send(()).unwrap();
     daemon.await.unwrap().unwrap();
 }

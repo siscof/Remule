@@ -1709,6 +1709,14 @@ fn a_servers_file_limits_come_from_the_list() {
         (300, 400)
     );
     assert_eq!(list.file_limits("10.0.0.9:4661".parse().unwrap()), (0, 0));
+    // What the server advertises replaces them.
+    let mut list = list;
+    list.set_file_limits("10.0.0.1:4661".parse().unwrap(), 1000, 2000);
+    assert_eq!(
+        list.file_limits("10.0.0.1:4661".parse().unwrap()),
+        (1000, 2000)
+    );
+    assert!(list.changed());
     let l = remule_core::publish::OfferLimits::legacy(300, 400);
     assert_eq!(l.packet, 200);
     assert_eq!(

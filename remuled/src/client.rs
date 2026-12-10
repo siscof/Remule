@@ -2049,6 +2049,31 @@ pub async fn run(
                         server_list.save(&c.config);
                         info!("Saving of server-list completed.");
                     }
+                    // The first ident after asking: the server's offer-files
+                    // advertisement, or none (`CServerSocket::ProcessPacket`).
+                    Some(ServerEvent::OfferFiles(Some(a))) => {
+                        debug!(
+                            "OFFERFILES v1: soft={} hard={} advertised batch={} interval={} ms; bounded batch={} interval={} ms; acceleration {}",
+                            a.soft_limit(),
+                            a.hard_limit(),
+                            a.advertised_batch_limit(),
+                            a.advertised_interval_ms(),
+                            a.batch_limit(publisher.publication().count(), 0, 0),
+                            a.interval_ms(),
+                            if c.accelerated_publication { "enabled (experimental)" } else { "disabled" },
+                        );
+                        // Files offered before it came, in a batch larger
+                        // than it allows, are offered again.
+                        if publisher.publication().early_batch_exceeds(a.advertised_batch_limit()) {
+                            publisher.republish_offered();
+                        }
+                        if let Some((SocketAddr::V4(at), _)) = server_since {
+                            server_list.set_file_limits(at, a.soft_limit(), a.hard_limit());
+                        }
+                    }
+                    Some(ServerEvent::OfferFiles(None)) => {
+                        debug!("OFFERFILES: legacy pacing (absent or invalid advertisement)");
+                    }
                     Some(ServerEvent::FoundSources { hash, sources }) => {
                         let eps: Vec<Endpoint> = sources.iter().filter_map(Endpoint::from_server).collect();
                         info!("[{:>5}s] server: {} sources ({} reachable) for {}",

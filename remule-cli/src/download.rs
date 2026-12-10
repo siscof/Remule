@@ -89,7 +89,6 @@ async fn stopped(duration: u64) {
     }
 }
 
-/// Run.
 /// `muleLock` taken on `config` as remuled takes it (made first if
 /// missing); refused when a daemon holds it.
 pub fn take_lock(
@@ -116,6 +115,35 @@ pub fn take_lock(
     }
 }
 
+/// `ExpandPassedCollection`: each `.emulecollection` among `links` (a
+/// path, or a `file://` URL of one) stands for the links in it; one that
+/// is missing or holds none is told and left out.
+pub fn expand_collections(links: &[String]) -> Vec<String> {
+    use ed2k_formats::collection;
+    let mut out = Vec::new();
+    for l in links {
+        let path = l.strip_prefix("file://").unwrap_or(l);
+        if !collection::is_collection_path(path) {
+            out.push(l.clone());
+            continue;
+        }
+        let path = Path::new(path);
+        if !path.exists() {
+            eprintln!("Collection file not found: {}", path.display());
+            continue;
+        }
+        match collection::open(path) {
+            Some(found) => {
+                println!("{}: {} links", path.display(), found.len());
+                out.extend(found);
+            }
+            None => eprintln!("Invalid or empty collection file: {}", path.display()),
+        }
+    }
+    out
+}
+
+/// Run.
 pub async fn run(a: DownloadArgs) -> Result<(), String> {
     for d in [&a.temp, &a.incoming] {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
@@ -134,7 +162,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         );
     }
     let mut link_sources: Vec<(Md4Hash, SocketAddrV4)> = Vec::new();
-    for l in &a.links {
+    for l in &expand_collections(&a.links) {
         let l = link::parse(l)?;
         link_sources.extend(l.sources.iter().map(|s| (l.hash, *s)));
         if files.iter().any(|f| f.hash() == l.hash) {
@@ -242,4 +270,38 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
     };
     client::run(c, files, link_sources, stopped(a.duration)).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A collection given stands for its links; links pass as they are; a
+    /// missing or empty one is left out.
+    #[test]
+    fn collections_given_stand_for_their_links() {
+        let dir = std::env::temp_dir().join(format!("remule-coll-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = format!("ed2k://|file|one.iso|1000|{}|/", "ab".repeat(16));
+        let b = format!("ed2k://|file|two.iso|2000|{}|/", "cd".repeat(16));
+        let coll = dir.join("set.emulecollection");
+        std::fs::write(
+            &coll,
+            ed2k_formats::collection::write_text(&[a.clone(), b.clone()]),
+        )
+        .unwrap();
+        let empty = dir.join("empty.emulecollection");
+        std::fs::write(&empty, "nothing\n").unwrap();
+        let given = [
+            "ed2k://|server|1.2.3.4|4661|/".to_owned(),
+            format!("file://{}", coll.display()),
+            empty.display().to_string(),
+            dir.join("gone.emulecollection").display().to_string(),
+        ];
+        assert_eq!(
+            expand_collections(&given),
+            ["ed2k://|server|1.2.3.4|4661|/".to_owned(), a, b]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

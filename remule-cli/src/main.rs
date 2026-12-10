@@ -144,7 +144,8 @@ enum Command {
     /// Download files from ed2k links, with sources from servers and Kad. Downloads
     /// already in the temp directory (remule's or aMule's) are resumed.
     Download {
-        /// ed2k://|file|NAME|SIZE|HASH|/ links (none: just resume the temp directory).
+        /// ed2k://|file|NAME|SIZE|HASH|/ links, or .emulecollection files standing
+        /// for the links in them (none: just resume the temp directory).
         links: Vec<String>,
         /// Where the .part / .part.met files are (aMule's Temp directory works too).
         #[arg(long, default_value = "remule-temp")]

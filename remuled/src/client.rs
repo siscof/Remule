@@ -389,17 +389,20 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
             )
         }
         Report::FileError { file, error } => format!("{}: ERROR {error}", name(file)),
-        Report::CorruptSender { file, verdict } => format!(
-            "CorruptionBlackBox({}): {} sent {} corrupt of {} checked{}",
-            name(file),
+        // `EvaluateData`'s words.
+        Report::CorruptSender { file, verdict } if verdict.ban => format!(
+            "Banned client {} for sending {} corrupt data of {} total for the file '{}'",
             verdict.sender,
             human(verdict.bad),
             human(verdict.total),
-            if verdict.ban {
-                ", to be banned"
-            } else {
-                ", within the limit"
-            }
+            name(file)
+        ),
+        Report::CorruptSender { file, verdict } => format!(
+            "CorruptionBlackBox({}): {} probably sent {} of {} corrupted data, but it is within the acceptable limit",
+            name(file),
+            verdict.sender,
+            human(verdict.bad),
+            human(verdict.total)
         ),
         Report::CompletionError { file, error } => {
             format!("{}: could not be completed: {error}", name(file))

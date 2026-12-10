@@ -3082,6 +3082,21 @@ impl DownloadQueue {
                 }
                 FileEvent::ReadyToComplete => self.complete_file(file, now, out),
                 FileEvent::CorruptSender(verdict) => {
+                    // `EvaluateData`: one over the limit banned
+                    // (`pEvilClient->Ban()`) and its connections as a
+                    // source dropped ("Upload of corrupted data").
+                    if verdict.ban {
+                        self.config.bans.ban(verdict.sender, now);
+                        let evil: Vec<u64> = self
+                            .sources
+                            .iter()
+                            .filter(|(_, s)| *s.endpoint.addr.ip() == verdict.sender)
+                            .map(|(&id, _)| id)
+                            .collect();
+                        for id in evil {
+                            self.drop_source(id, "Upload of corrupted data", now, out);
+                        }
+                    }
                     out.push(Action::Report(Report::CorruptSender { file, verdict }))
                 }
                 FileEvent::Error(error) => {

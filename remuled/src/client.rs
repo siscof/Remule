@@ -2830,6 +2830,11 @@ pub async fn run(
                         // `GetED2KAcceleratedPublication`: read at each
                         // offer, and at the next login.
                         c.accelerated_publication = s.accelerated_publication;
+                        // `IsSecureIdentEnabled`, read as each peer comes.
+                        if c.sec_ident != s.sec_ident {
+                            c.sec_ident = s.sec_ident;
+                            let _ = cmd.send(Command::SetIdentity(s.sec_ident.then(|| c.identity.clone())));
+                        }
                         c.smart_id.on = s.smart_id_check;
                         if s.obfuscation != c.obfuscation {
                             c.obfuscation = s.obfuscation;

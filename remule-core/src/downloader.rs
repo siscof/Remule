@@ -123,6 +123,9 @@ pub enum Command {
     },
     /// Our client UDP port moved (0: none): the hellos from now on carry it.
     SetUdpPort(u16),
+    /// `UseSecIdent` switched: secure identification offered and done
+    /// with this key from now on, or not at all (`CryptoAvailable`).
+    SetIdentity(Option<Arc<ed2k_peer::secident::Identity>>),
     /// Our nick changed (`/eMule/Nick`): the hellos from now on carry it
     /// (`CT_NAME`, `GetUserNick` read for each hello).
     SetNick(String),
@@ -1045,6 +1048,15 @@ pub async fn run_with(
                         queue.set_ports(Some(port), None);
                         if let Some(up) = uploader.as_mut() {
                             up.set_ports(Some(port), None);
+                        }
+                        buddies.set_ours(queue.config().ours.clone());
+                        udp_checks.set_ours(queue.config().ours.clone());
+                        Vec::new()
+                    }
+                    Some(Command::SetIdentity(id)) => {
+                        queue.set_identity(id.clone());
+                        if let Some(up) = uploader.as_mut() {
+                            up.set_identity(id);
                         }
                         buddies.set_ours(queue.config().ours.clone());
                         udp_checks.set_ours(queue.config().ours.clone());

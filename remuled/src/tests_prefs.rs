@@ -956,6 +956,21 @@ fn accelerated_publication_follows_the_preference() {
     assert!(!s.switches().accelerated_publication);
 }
 
+/// `UseSecIdent`: on unless stored off, and changed for the running client.
+#[test]
+fn secure_identification_follows_the_preference() {
+    let d = TempDir::new("secident");
+    let mut s = store(&d.0, "");
+    assert!(s.switches().sec_ident);
+    set(
+        &mut s,
+        Tag::empty(EC_TAG_PREFS_SECURITY).with(Tag::int(EC_TAG_SECURITY_USE_SECIDENT, 0)),
+    );
+    assert!(!s.switches().sec_ident);
+    let s = store(&d.0, "[ExternalConnect]\nUseSecIdent=0\n");
+    assert!(!s.switches().sec_ident);
+}
+
 /// `SetKadMaxSourceSearches`: kept within 5 to 50 when changed.
 #[test]
 fn kad_source_searches_at_once_are_kept_in_range() {

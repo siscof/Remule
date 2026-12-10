@@ -1349,6 +1349,8 @@ pub struct Switches {
     /// `/eMule/ED2KAcceleratedPublication`: the pace at once, the asking
     /// from the next login.
     pub accelerated_publication: bool,
+    /// `/ExternalConnect/UseSecIdent`
+    pub sec_ident: bool,
 }
 
 impl PrefStore {
@@ -1711,6 +1713,7 @@ impl PrefStore {
                 self.int(EC_TAG_CORETW_SRV_KEEPALIVE_TIMEOUT),
             ),
             accelerated_publication: self.int(EC_TAG_SERVERS_ED2K_ACCELERATED_PUBLICATION) != 0,
+            sec_ident: self.int(EC_TAG_SECURITY_USE_SECIDENT) != 0,
         }
     }
 

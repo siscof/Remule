@@ -1787,6 +1787,11 @@ impl PrefStore {
         self.listening = (tcp, udp);
     }
 
+    /// `AutoServerlist` (`/eMule/Serverlist`).
+    pub fn auto_serverlist(&self) -> bool {
+        self.int(EC_TAG_SERVERS_AUTO_UPDATE) != 0
+    }
+
     /// `GetNetworkED2K`, `GetNetworkKademlia`.
     pub fn networks(&self) -> (bool, bool) {
         (

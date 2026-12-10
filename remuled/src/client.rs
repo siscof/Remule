@@ -2739,7 +2739,7 @@ pub async fn run(
                     }
                     // `ApplyNetworkChange`: eD2k switched off stops trying
                     // and hangs up; the server requests follow the switches.
-                    Some(Control::Networks { ed2k, kad }) => {
+                    Some(Control::Networks { ed2k, kad, auto_serverlist }) => {
                         let t = start.elapsed();
                         let was_ed2k = c.ec.as_ref().is_some_and(|e| e.ed2k);
                         let was_kad = c.ec.as_ref().is_some_and(|e| e.kad);
@@ -2762,6 +2762,21 @@ pub async fn run(
                                 resolve_server(host, port, dns_tx.clone());
                             }
                             info!("[{:>5}s] eD2k on: {} servers", t.as_secs(), servers.len());
+                            // `StartAutoUpdate`: and from the list's URLs.
+                            let urls = crate::ec_servers::list_sources(&c.config);
+                            if auto_serverlist && !urls.is_empty() && !server_met_busy {
+                                server_met_busy = true;
+                                server_met_loaded = false;
+                                let tx = met_tx.clone();
+                                tokio::spawn(async move {
+                                    for url in urls {
+                                        info!("Start downloading server list from {url}");
+                                        let body = crate::http::fetch(&url).await;
+                                        let _ = tx.send(MetFetch::Got { url, body });
+                                    }
+                                    let _ = tx.send(MetFetch::Done);
+                                });
+                            }
                         }
                         // Kad switched off: stopped (`StopKad`); switched
                         // on, it may be started again.

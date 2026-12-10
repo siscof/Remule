@@ -871,6 +871,9 @@ pub enum Control {
     Networks {
         ed2k: bool,
         kad: bool,
+        /// `AutoServerlist`: a server list read anew is updated from its
+        /// URLs.
+        auto_serverlist: bool,
     },
 }
 
@@ -1744,6 +1747,7 @@ pub async fn answer(
                 ports_before,
                 mut reply,
                 networks,
+                auto_serverlist,
                 ports,
                 rebind,
                 proxy,
@@ -1771,6 +1775,7 @@ pub async fn answer(
                 let (ports_before, bind_before) = (prefs.ports(), prefs.bind_to());
                 let reply = prefs.apply(req);
                 let networks = prefs.networks();
+                let auto_serverlist = prefs.auto_serverlist();
                 let ports = prefs.ports();
                 // Rebound only with the address they bind to unchanged; else
                 // at the next start, as aMule.
@@ -1801,6 +1806,7 @@ pub async fn answer(
                     ports_before,
                     reply,
                     networks,
+                    auto_serverlist,
                     ports,
                     rebind,
                     proxy,
@@ -1870,7 +1876,11 @@ pub async fn answer(
             }
             if networks != networks_before {
                 let (ed2k, kad) = networks;
-                let _ = control.send(Control::Networks { ed2k, kad });
+                let _ = control.send(Control::Networks {
+                    ed2k,
+                    kad,
+                    auto_serverlist,
+                });
             }
             if (up, down) != before {
                 let _ = control.send(Control::Limits {

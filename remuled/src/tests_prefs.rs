@@ -1313,6 +1313,7 @@ async fn switched_networks_reach_the_client() {
         Ok(Control::Networks {
             ed2k: false,
             kad: true,
+            ..
         }) => {}
         other => panic!("{other:?}"),
     }
@@ -1324,6 +1325,7 @@ async fn switched_networks_reach_the_client() {
         Ok(Control::Networks {
             ed2k: true,
             kad: false,
+            ..
         }) => {}
         other => panic!("{other:?}"),
     }

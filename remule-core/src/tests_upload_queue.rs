@@ -427,6 +427,7 @@ fn a_shared_file_uploads_into_a_part_file() {
             file: &mut pf,
             last_part: &mut last,
             wants_sources: false,
+            sender: None,
         };
         Session::connect(hello(0x11, 0x0100_000A), &view, now).unwrap()
     };
@@ -454,6 +455,7 @@ fn a_shared_file_uploads_into_a_part_file() {
             file: &mut pf,
             last_part: &mut last,
             wants_sources: false,
+            sender: None,
         };
         let out = down.handle(wire(p, down.parse_context()), &mut view, now);
         done |= out.events.contains(&DownEvent::NoNeededParts);
@@ -517,6 +519,7 @@ impl Downloader {
             file: &mut self.pf,
             last_part: &mut self.last,
             wants_sources: false,
+            sender: None,
         }
     }
 

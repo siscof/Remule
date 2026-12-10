@@ -576,6 +576,7 @@ fn the_session_view_reserves_writes_and_reports() {
         file: &mut pf,
         last_part: &mut last,
         wants_sources: false,
+        sender: None,
     };
     assert!(view.hash_set_needed());
     assert!(view.set_hash_set(h.part_hashes.clone()));
@@ -752,6 +753,56 @@ mod aich_recovery {
         assert_eq!(pf.status(), Status::Ready);
     }
 
+    /// The black box: the client that sent the corrupt block is judged
+    /// once AICH tells which block was bad; the one whose blocks checked
+    /// out is not.
+    #[test]
+    fn the_sender_of_a_corrupt_block_is_found() {
+        const A: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+        const B: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
+        let dir = TempDir::new("aich-blackbox");
+        let (mut pf, d, h) = new_multi(&dir);
+        let root = h.aich_root.unwrap();
+        assert!(pf.set_hash_set(h.part_hashes.clone()));
+        trust(&mut pf, root);
+        let block = u64::from(EMBLOCKSIZE);
+        let bad = PARTSIZE + 3 * block + 17;
+        let mut last = None;
+        let peer = parts(3, &[1]);
+        loop {
+            let blocks = pf.reserve_blocks(&mut last, &peer, 3);
+            if blocks.is_empty() {
+                break;
+            }
+            for b in blocks {
+                let mut piece = d[b.start as usize..b.end as usize].to_vec();
+                let from = if b.contains(&bad) {
+                    piece[(bad - b.start) as usize] ^= 0xFF;
+                    B
+                } else {
+                    A
+                };
+                pf.write_from(b.start, &piece, Some(from)).unwrap();
+                pf.release_block(b);
+            }
+        }
+        pf.flush().unwrap();
+        pf.take_events();
+        let mut full = AichTree::from_blocks(MULTI, &h.aich_blocks).unwrap();
+        let data = full.part_recovery_data(PARTSIZE).unwrap();
+        pf.aich_recovery_data(1, root, &data).unwrap();
+        let judged: Vec<_> = pf
+            .take_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                FileEvent::CorruptSender(v) => Some(v),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(judged.len(), 1, "{judged:?}");
+        assert_eq!((judged[0].sender, judged[0].ban), (B, true));
+    }
+
     #[test]
     fn recovery_data_under_another_root_is_refused() {
         let dir = TempDir::new("aich-root");
@@ -833,6 +884,7 @@ mod aich_recovery {
             file: &mut pf,
             last_part: &mut last,
             wants_sources: true,
+            sender: None,
         };
         assert!(view.wants_sources());
     }

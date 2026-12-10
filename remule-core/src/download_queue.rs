@@ -538,6 +538,12 @@ pub enum Report {
         file: Md4Hash,
         error: String,
     },
+    /// The corruption black box's finding on a sender of corrupt data for
+    /// the file (`EvaluateData`).
+    CorruptSender {
+        file: Md4Hash,
+        verdict: crate::black_box::Verdict,
+    },
     /// The finished file could not be moved out of the temp folder
     /// (`CompleteFileEnded` with an error): it stays a download.
     CompletionError {
@@ -2365,6 +2371,7 @@ impl DownloadQueue {
             file: &mut e.file,
             last_part: &mut s.last_part,
             wants_sources: false,
+            sender: Some(*s.endpoint.addr.ip()),
         };
         match Session::connect(ours, &view, now) {
             Ok((session, hello)) => {
@@ -2631,6 +2638,7 @@ impl DownloadQueue {
             file: &mut e.file,
             last_part: &mut s.last_part,
             wants_sources: false,
+            sender: Some(*s.endpoint.addr.ip()),
         };
         match Session::accepted(ours, hello, &view, queued, now) {
             Ok((session, output)) => {
@@ -2682,6 +2690,7 @@ impl DownloadQueue {
             file: &mut e.file,
             last_part: &mut s.last_part,
             wants_sources: wants,
+            sender: Some(*s.endpoint.addr.ip()),
         };
         let output = f(session, &mut view, now);
         self.handle_output(conn, output, now, out);
@@ -3072,6 +3081,9 @@ impl DownloadQueue {
                     self.ask_aich(file, part, root, out)
                 }
                 FileEvent::ReadyToComplete => self.complete_file(file, now, out),
+                FileEvent::CorruptSender(verdict) => {
+                    out.push(Action::Report(Report::CorruptSender { file, verdict }))
+                }
                 FileEvent::Error(error) => {
                     out.push(Action::Report(Report::FileError { file, error }));
                     self.close_file_conns(file, now, out);

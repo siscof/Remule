@@ -19,9 +19,10 @@
 //! come back through [`Searches::udp_results`].
 //!
 //! Results are filtered by the file type asked for (by name, as
-//! `GetFileTypeByName`), a Kad search can be asked for more, and a peer's
-//! files are browsed as a search of their own. A Kad lookup stopped is not
-//! cut short: its later answers are ignored.
+//! `GetFileTypeByName`), a search with a Kad lookup running can be widened
+//! ("More": nodes that answered asked again for more contacts,
+//! `RequestMoreResults`), a stopped search ends its Kad lookup
+//! (`StopSearch`), and a peer's files are browsed as a search of their own.
 
 use std::collections::{HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -794,6 +795,12 @@ impl SearchList {
             self.answer_due = None;
             self.local_end();
         }
+    }
+
+    /// The Kad lookup feeding the search, while one runs.
+    pub fn kad_lookup(&self) -> Option<u32> {
+        self.kad_id
+            .filter(|_| !(self.kind == Kind::Kad && self.kad_finished))
     }
 
     /// `StopSearch()`: no more results, the results kept. The Kad lookup
@@ -1727,10 +1734,16 @@ impl Searches {
                 (Packet::new(EC_OP_MISC_DATA), None)
             }
             EC_OP_SEARCH_REQUEST_MORE => {
-                // Re-asking Kad's peers is not done yet: nothing to widen.
+                // `RequestMoreResults`: the search's Kad lookup widened, if
+                // it has one still running; whether it can be again.
                 let id = self.asked(req, ctx);
-                let mut p =
-                    Packet::new(EC_OP_MISC_DATA).with(Tag::int(EC_TAG_SEARCH_MORE_REASKABLE, 0));
+                let kad = self.touch(id).and_then(|s| s.list.kad_lookup());
+                let reaskable = match (kad, net.kad) {
+                    (Some(k), Some(handle)) => handle.request_more(k).await.unwrap_or(false),
+                    _ => false,
+                };
+                let mut p = Packet::new(EC_OP_MISC_DATA)
+                    .with(Tag::int(EC_TAG_SEARCH_MORE_REASKABLE, reaskable.into()));
                 if id != 0 {
                     p = p.with(Tag::int(EC_TAG_SEARCH_ID, id.into()));
                 }
@@ -1778,9 +1791,13 @@ pub async fn serve(
         EC_OP_SEARCH_RESULTS => searches.legacy.results_reply(req, status),
         EC_OP_SEARCH_PROGRESS => searches.legacy.progress_reply(now),
         EC_OP_SEARCH_REQUEST_MORE => {
-            // Only multi-search has searches to widen.
-            let mut p =
-                Packet::new(EC_OP_MISC_DATA).with(Tag::int(EC_TAG_SEARCH_MORE_REASKABLE, 0));
+            // The one search's Kad lookup, as amuled widens its default one.
+            let reaskable = match (searches.legacy.kad_lookup(), net.kad) {
+                (Some(k), Some(handle)) => handle.request_more(k).await.unwrap_or(false),
+                _ => false,
+            };
+            let mut p = Packet::new(EC_OP_MISC_DATA)
+                .with(Tag::int(EC_TAG_SEARCH_MORE_REASKABLE, reaskable.into()));
             if let Some(id) = req.tag(EC_TAG_SEARCH_ID) {
                 p = p.with(Tag::int(EC_TAG_SEARCH_ID, id.as_int()));
             }

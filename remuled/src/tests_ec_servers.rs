@@ -1921,3 +1921,94 @@ async fn ed2k_switched_on_reads_the_servers() {
         .unwrap()
         .unwrap();
 }
+
+/// `ApplyNetworkChange`: Kad switched off in the preferences stops it, and
+/// it cannot be started until switched on again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kad_switched_off_stops_it() {
+    use ed2k_formats::nodes_dat::{Contact, Format, KadUdpKey, NodesDat};
+    let d = TempDir::new("kad-off");
+    let ec_port = free_port();
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    std::fs::write(
+        d.0.join("amule.conf"),
+        format!(
+            "[eMule]\nPort={}\nUDPPort={udp}\nConnectToKad=1\nConnectToED2K=0\n\
+             [ExternalConnect]\nAcceptExternalConnections=1\nECPort={ec_port}\nECPassword={SECRET}\n",
+            free_port()
+        ),
+    )
+    .unwrap();
+    let nodes = NodesDat {
+        format: Format::V2,
+        declared_count: 1,
+        contacts: vec![Contact {
+            id: ed2k_types::UInt128::new(0x1234),
+            ip: Ipv4Addr::new(127, 0, 0, 1),
+            udp_port: 1,
+            tcp_port: 1,
+            version: 8,
+            udp_key: Some(KadUdpKey { key: 0, ip: 0 }),
+            verified: Some(1),
+        }],
+        trailing: Vec::new(),
+    };
+    std::fs::write(d.0.join("nodes.dat"), nodes.write()).unwrap();
+    let loaded = config::load(&d.0).unwrap();
+    let daemon = tokio::spawn(crate::client::run(
+        loaded.client,
+        Vec::new(),
+        Vec::new(),
+        std::future::pending(),
+    ));
+    wait_for_ec(ec_port).await;
+    tokio::task::spawn_blocking(move || {
+        let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        let running_until = |c: &mut Client, on: bool| {
+            for _ in 0..100 {
+                let r = c
+                    .request(&Packet::new(EC_OP_GET_CONNSTATE).with_detail(EC_DETAIL_CMD))
+                    .unwrap();
+                if (r.tag(EC_TAG_CONNSTATE).unwrap().as_int() & 0x10 != 0) == on {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            panic!("Kad never got to running={on}");
+        };
+        let kad = |on: u64| {
+            Packet::new(EC_OP_SET_PREFERENCES)
+                .with_detail(EC_DETAIL_FULL)
+                .with(
+                    Tag::empty(EC_TAG_PREFS_CONNECTIONS)
+                        .with(Tag::int(EC_TAG_NETWORK_KADEMLIA, on)),
+                )
+        };
+        running_until(&mut c, true);
+        assert_eq!(c.request(&kad(0)).unwrap().opcode, EC_OP_NOOP);
+        running_until(&mut c, false);
+        let start = Packet::new(EC_OP_KAD_START);
+        let r = c.request(&start).unwrap();
+        assert_eq!(r.opcode, EC_OP_FAILED);
+        assert_eq!(r.message().unwrap(), "Kad is disabled in preferences.");
+        // Switched on, Kad is not started by itself, but may be.
+        assert_eq!(c.request(&kad(1)).unwrap().opcode, EC_OP_NOOP);
+        std::thread::sleep(Duration::from_millis(300));
+        running_until(&mut c, false);
+        assert_eq!(c.request(&start).unwrap().opcode, EC_OP_NOOP);
+        running_until(&mut c, true);
+        let bye = Packet::new(EC_OP_SHUTDOWN);
+        assert_eq!(c.request(&bye).unwrap().opcode, EC_OP_NOOP);
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
+}

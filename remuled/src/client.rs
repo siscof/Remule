@@ -2627,6 +2627,7 @@ pub async fn run(
                     Some(Control::Networks { ed2k, kad }) => {
                         let t = start.elapsed();
                         let was_ed2k = c.ec.as_ref().is_some_and(|e| e.ed2k);
+                        let was_kad = c.ec.as_ref().is_some_and(|e| e.kad);
                         if let Some(e) = c.ec.as_mut() {
                             (e.ed2k, e.kad) = (ed2k, kad);
                         }
@@ -2646,6 +2647,25 @@ pub async fn run(
                                 resolve_server(host, port, dns_tx.clone());
                             }
                             info!("[{:>5}s] eD2k on: {} servers", t.as_secs(), servers.len());
+                        }
+                        // Kad switched off: stopped (`StopKad`); switched
+                        // on, it may be started again.
+                        if was_kad && !kad {
+                            if let Some(k) = kad_node.take() {
+                                carry_kad_counts(&k, &mut kad_carried).await;
+                                if let Err(e) = k.save().await {
+                                    warn!("Kad: {e}");
+                                }
+                                info!("[{:>5}s] Kad off: stopped", t.as_secs());
+                            }
+                            let _ = cmd.send(Command::SetKadPort(0));
+                            kad_connected = None;
+                            kad_since = None;
+                            next_kad_ask = None;
+                            kad_searches.clear();
+                            let was = reach;
+                            reach.kad_open = false;
+                            log_reach(t, was, reach);
                         }
                         if was_ed2k && !ed2k {
                             // `StopConnectionTry`, `DisconnectED2K`.

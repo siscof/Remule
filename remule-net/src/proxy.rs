@@ -64,11 +64,52 @@ impl Proxy {
         }
     }
 
-    async fn socks5<S: AsyncRead + AsyncWrite + Unpin>(
+    /// `ProxyIsCapableOf(PROXY_CMD_UDP_ASSOCIATE)`: SOCKS5 only.
+    pub fn relays_udp(&self) -> bool {
+        self.kind == ProxyKind::Socks5
+    }
+
+    /// `PROXY_CMD_UDP_ASSOCIATE` over `s`, a connection to the proxy, for
+    /// datagrams from `local` (our UDP socket's address): the relay's
+    /// address as the proxy answers it (`BND.ADDR`, 0.0.0.0 allowed). The
+    /// association lasts as long as `s` stays open. A relay named by a
+    /// domain or an IPv6 address is refused, as aMule refuses it.
+    pub async fn udp_associate<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         s: &mut S,
-        to: SocketAddrV4,
-    ) -> io::Result<()> {
+        local: SocketAddrV4,
+    ) -> io::Result<SocketAddrV4> {
+        if !self.relays_udp() {
+            return Err(refused("only a SOCKS5 proxy relays UDP"));
+        }
+        self.socks5_greet(s).await?;
+        let mut req = vec![5, 3, 0, 1];
+        req.extend_from_slice(&local.ip().octets());
+        req.extend_from_slice(&local.port().to_be_bytes());
+        s.write_all(&req).await?;
+        let mut head = [0u8; 4];
+        s.read_exact(&mut head).await?;
+        if head[0] != 5 || head[1] != 0 {
+            return Err(refused(format!(
+                "the SOCKS5 proxy answered {:#04x}",
+                head[1]
+            )));
+        }
+        if head[3] != 1 {
+            return Err(refused(
+                "the SOCKS5 proxy named its UDP relay other than by an IPv4 address",
+            ));
+        }
+        let mut a = [0u8; 6];
+        s.read_exact(&mut a).await?;
+        Ok(SocketAddrV4::new(
+            std::net::Ipv4Addr::new(a[0], a[1], a[2], a[3]),
+            u16::from_be_bytes([a[4], a[5]]),
+        ))
+    }
+
+    /// The SOCKS5 greeting and, when asked for, the user name and password.
+    async fn socks5_greet<S: AsyncRead + AsyncWrite + Unpin>(&self, s: &mut S) -> io::Result<()> {
         // The methods we offer: none, and user/password when we have one.
         let methods: &[u8] = if self.auth.is_some() {
             &[0x00, 0x02]
@@ -102,6 +143,15 @@ impl Proxy {
             }
             _ => return Err(refused("no SOCKS5 authentication method acceptable")),
         }
+        Ok(())
+    }
+
+    async fn socks5<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        s: &mut S,
+        to: SocketAddrV4,
+    ) -> io::Result<()> {
+        self.socks5_greet(s).await?;
         let mut req = vec![5, 1, 0, 1];
         req.extend_from_slice(&to.ip().octets());
         req.extend_from_slice(&to.port().to_be_bytes());
@@ -274,6 +324,55 @@ mod tests {
         us.read_exact(&mut d).await.unwrap();
         assert_eq!(&d, b"data", "the tunnel, untouched");
         side.await.unwrap();
+    }
+
+    /// `UDP ASSOCIATE` for our socket's address: the relay as answered.
+    #[tokio::test]
+    async fn socks5_associates_udp() {
+        let (mut us, mut them) = duplex(1024);
+        let side = tokio::spawn(async move {
+            let mut b = [0u8; 3];
+            them.read_exact(&mut b).await.unwrap();
+            them.write_all(&[5, 0]).await.unwrap();
+            let mut c = [0u8; 10];
+            them.read_exact(&mut c).await.unwrap();
+            assert_eq!(c, [5, 3, 0, 1, 0, 0, 0, 0, 0x12, 0x40]);
+            them.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0x04, 0x38])
+                .await
+                .unwrap();
+            them
+        });
+        let local = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 4672);
+        let relay = proxy(ProxyKind::Socks5, false)
+            .udp_associate(&mut us, local)
+            .await
+            .unwrap();
+        assert_eq!(relay, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 1080));
+        let _them = side.await.unwrap();
+
+        // A relay named by a domain: refused.
+        let (mut us, mut them) = duplex(1024);
+        tokio::spawn(async move {
+            let mut b = [0u8; 3];
+            them.read_exact(&mut b).await.unwrap();
+            them.write_all(&[5, 0]).await.unwrap();
+            let mut c = [0u8; 10];
+            them.read_exact(&mut c).await.unwrap();
+            them.write_all(&[5, 0, 0, 3, 1, b'r', 0, 1]).await.unwrap();
+            them
+        });
+        let e = proxy(ProxyKind::Socks5, false)
+            .udp_associate(&mut us, local)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused);
+        // Not SOCKS5: nothing asked.
+        let (mut us, _them) = duplex(16);
+        assert!(proxy(ProxyKind::Http, false)
+            .udp_associate(&mut us, local)
+            .await
+            .is_err());
+        assert!(!proxy(ProxyKind::Socks4, false).relays_udp());
     }
 
     #[tokio::test]

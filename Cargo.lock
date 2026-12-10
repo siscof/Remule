@@ -1163,9 +1163,11 @@ dependencies = [
  "ed2k-codec",
  "ed2k-types",
  "flate2",
+ "libc",
  "md4",
  "rand 0.8.5",
  "rsa",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

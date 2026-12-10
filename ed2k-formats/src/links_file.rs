@@ -183,7 +183,7 @@ mod tests {
     /// break is refused.
     #[test]
     fn appended_links_are_taken_once() {
-        let dir = std::env::temp_dir().join(format!("remuled-links-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ed2k-formats-links-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         assert!(take(&dir).unwrap().is_empty());
         append(&dir, &["ed2k://|file|a|1|00|/".into()], 0).unwrap();

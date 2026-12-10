@@ -83,9 +83,69 @@ impl UserEvents {
     }
 }
 
+/// `CastSecondsToHM`, as `%DLACTIVETIME` gives the time: "05 secs",
+/// "4:05 mins", "1:02 hours", "2 days 03:04 hours".
+pub fn seconds_to_hm(count: u64) -> String {
+    if count < 60 {
+        format!("{count:02} secs")
+    } else if count < 3600 {
+        format!("{}:{:02} mins", count / 60, count % 60)
+    } else if count < 86_400 {
+        format!("{}:{:02} hours", count / 3600, count % 3600 / 60)
+    } else {
+        format!(
+            "{} days {:02}:{:02} hours",
+            count / 86_400,
+            count % 86_400 / 3600,
+            count % 3600 / 60
+        )
+    }
+}
+
+/// `%FILE`, `%NAME`, `%HASH`, `%SIZE` and `%DLACTIVETIME` of a download
+/// completed into `path`.
+pub fn completed_values(
+    path: &std::path::Path,
+    hash: &ed2k_types::Md4Hash,
+    size: u64,
+    dl_active_secs: u64,
+) -> Vec<(&'static str, String)> {
+    vec![
+        ("FILE", path.display().to_string()),
+        (
+            "NAME",
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        ),
+        ("HASH", hash.to_string().to_uppercase()),
+        ("SIZE", size.to_string()),
+        ("DLACTIVETIME", seconds_to_hm(dl_active_secs)),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The values of a completed download, as aMule fills them.
+    #[test]
+    fn a_completed_download_gives_its_values() {
+        let v = completed_values(
+            std::path::Path::new("/in/a b.iso"),
+            &ed2k_types::Md4Hash([0xab; 16]),
+            1234,
+            3_725,
+        );
+        let get = |k: &str| v.iter().find(|(n, _)| *n == k).unwrap().1.clone();
+        assert_eq!(get("FILE"), "/in/a b.iso");
+        assert_eq!(get("NAME"), "a b.iso");
+        assert_eq!(get("HASH"), "AB".repeat(16));
+        assert_eq!(get("SIZE"), "1234");
+        assert_eq!(get("DLACTIVETIME"), "1:02 hours");
+        assert_eq!(seconds_to_hm(5), "05 secs");
+        assert_eq!(seconds_to_hm(90_061), "1 days 01:01 hours");
+    }
 
     /// Only an event set on with a command has one.
     #[test]

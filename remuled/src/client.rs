@@ -1783,8 +1783,24 @@ pub async fn run(
                 if let (Report::KadFirewallAck { ip }, Some(k)) = (&r, &kad_node) {
                     k.handle.firewall_ack(*ip).await;
                 }
-                if matches!(r, Report::Completed { .. }) {
+                if let Report::Completed { file, path } = &r {
                     done += 1;
+                    // `CUserEvents::DownloadCompleted`, with what the view
+                    // last told of it.
+                    let (size, active) = ec_view
+                        .as_ref()
+                        .and_then(|v| {
+                            v.borrow()
+                                .downloads
+                                .iter()
+                                .find(|d| d.hash == *file)
+                                .map(|d| (d.size, u64::from(d.dl_active_time)))
+                        })
+                        .unwrap_or_else(|| (std::fs::metadata(path).map_or(0, |m| m.len()), 0));
+                    c.user_events.fire(
+                        ed2k_formats::user_events::Event::DownloadCompleted,
+                        &crate::user_events::completed_values(path, file, size, active),
+                    );
                 }
                 // `StartNextFile` resumed it: asked for sources again.
                 if let Report::NextStarted { file } | Report::DiskSpaceAgain { file } = &r {

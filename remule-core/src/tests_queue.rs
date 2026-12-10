@@ -889,6 +889,50 @@ fn a_corrupt_part_is_recovered_through_aich() {
     }));
 }
 
+/// `CCorruptionBlackBox`: a seeder that spoils every block it sends of
+/// a part is found out once AICH tells the blocks apart, banned, and
+/// dropped as a source ("Upload of corrupted data").
+#[test]
+fn a_sender_of_corrupt_data_is_banned_and_dropped() {
+    let (_dir, d, h, mut q) = setup("q-blackbox");
+    q.set_tuning(&crate::downloader::Tuning {
+        aich_trust_every_hash: true,
+        ..tuning()
+    });
+    let mut w = World::new(q);
+    let evil = seeder_at(1, &d, &h, parts(3, &[0]));
+    {
+        let mut bad = evil.corrupt.lock().unwrap();
+        for b in 0..PARTSIZE.div_ceil(u64::from(EMBLOCKSIZE)) {
+            bad.insert(b * u64::from(EMBLOCKSIZE) + 7);
+        }
+    }
+    let ep = evil.endpoint();
+    w.add_seeder(evil);
+    w.add_source(h.ed2k, ep);
+    w.tick_until(20, |w| {
+        w.reports
+            .iter()
+            .any(|r| matches!(r, Report::CorruptSender { .. }))
+    });
+    let verdict = w
+        .reports
+        .iter()
+        .find_map(|r| match r {
+            Report::CorruptSender { verdict, .. } => Some(*verdict),
+            _ => None,
+        })
+        .expect("judged");
+    assert_eq!((verdict.sender, verdict.ban), (*ep.addr.ip(), true));
+    assert!(w.q.config().bans.is_banned(*ep.addr.ip(), w.now));
+    assert!(w.reports.contains(&Report::SourceDropped {
+        file: h.ed2k,
+        addr: ep.addr,
+        why: "Upload of corrupted data".into(),
+    }));
+    assert!(w.q.sources_of(&h.ed2k).is_empty());
+}
+
 // ---- over TCP ----
 
 /// Serve `seeder` on a local port until the test ends.

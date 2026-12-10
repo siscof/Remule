@@ -117,6 +117,14 @@ impl InstanceLock {
     }
 }
 
+/// `InstanceLock::Release`: the file removed first, so a fresh start does
+/// not read a stale holder, then closed, which lets the lock go with it.
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,7 +166,13 @@ mod tests {
             std::fs::read_to_string(lock.path()).unwrap(),
             format!("{}\nremuled\n", std::process::id())
         );
+        let path = lock.path().to_owned();
         drop(lock);
+        assert!(!path.exists(), "removed once let go");
+        assert!(
+            matches!(acquire(&dir, "remuled"), Taken::Acquired(_)),
+            "free again"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -438,18 +438,35 @@ pub fn paint(ui: &Ui, rect: Rect, size: u64, spans: &[Span]) {
 /// The Progress column: the bar, the completed strip along its top while
 /// it is still assembling, and the percentage, as `CDownloadBarRenderer`
 /// draws them. A plain bar when the daemon sent none.
+/// The percentage written on the downloads' bars (aMule's `ShowPercent`),
+/// set from the settings each frame: the cells are drawn by plain
+/// functions.
+pub static SHOW_PERCENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// The progress bars drawn at all, on the downloads and the clients
+/// (aMule's `ShowProgBar`): without them the cells stay empty.
+pub static SHOW_BARS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn bars_shown() -> bool {
+    SHOW_BARS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn download_cell(ui: &mut Ui, f: &PartFile) {
+    if !bars_shown() {
+        return;
+    }
+    let show_percent = SHOW_PERCENT.load(std::sync::atomic::Ordering::Relaxed);
     let Some(spans) = download_spans(f) else {
         let color = if f.stopped || f.status == model::PS_PAUSED {
             Color32::GRAY
         } else {
             Color32::from_rgb(70, 140, 220)
         };
-        ui.add(
-            egui::ProgressBar::new(f.progress())
-                .fill(color)
-                .text(format!("{:.1}%", f.progress() * 100.0)),
-        );
+        let mut bar = egui::ProgressBar::new(f.progress()).fill(color);
+        if show_percent {
+            bar = bar.text(format!("{:.1}%", f.progress() * 100.0));
+        }
+        ui.add(bar);
         return;
     };
     let h = ui
@@ -486,7 +503,7 @@ pub fn download_cell(ui: &mut Ui, f: &PartFile) {
     let text = format!("{percent:.1}%");
     let font = egui::TextStyle::Small.resolve(ui.style());
     let c = rect.center();
-    if f.hashed_parts == 0 {
+    if show_percent && f.hashed_parts == 0 {
         for d in [[-1.0, 0.0], [1.0, 0.0], [0.0, -1.0], [0.0, 1.0]] {
             p.text(
                 c + egui::vec2(d[0], d[1]),
@@ -497,17 +514,19 @@ pub fn download_cell(ui: &mut Ui, f: &PartFile) {
             );
         }
     }
-    p.text(
-        c,
-        egui::Align2::CENTER_CENTER,
-        &text,
-        font,
-        if f.hashed_parts == 0 {
-            Color32::WHITE
-        } else {
-            Color32::BLACK
-        },
-    );
+    if show_percent {
+        p.text(
+            c,
+            egui::Align2::CENTER_CENTER,
+            &text,
+            font,
+            if f.hashed_parts == 0 {
+                Color32::WHITE
+            } else {
+                Color32::BLACK
+            },
+        );
+    }
     resp.on_hover_text(format!(
         "{} of {} ({:.1}%)",
         crate::fmt::bytes(f.completed),

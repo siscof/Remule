@@ -12,20 +12,49 @@
 
 use eframe::egui;
 
-/// What the tray shows: its tooltip's title and lines.
+/// What the tray shows: its tooltip's title and lines; whether the
+/// networks are on (Connect or Disconnect offered), None when no daemon.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrayStatus {
     pub title: String,
     pub lines: Vec<String>,
+    pub online: Option<bool>,
+    /// The "Client Information" submenu's lines; empty when no daemon.
+    pub info: Vec<String>,
+    /// The speed limits now, KiB/s (0: none), upload then download; None
+    /// when no daemon.
+    pub limits: Option<(u32, u32)>,
+}
+
+/// The limits the tray's menu offers, KiB/s: none first.
+pub const LIMIT_PRESETS: [u32; 8] = [0, 10, 25, 50, 100, 250, 500, 1000];
+
+/// What the tray's menu asks of the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayAction {
+    /// `TRAY_MENU_CONNECT`, `TRAY_MENU_DISCONNECT`: eD2k and Kad.
+    Connect,
+    Disconnect,
+    /// `TRAY_ACTION_SET_UPLOAD_LIMIT` (true) or `_DOWNLOAD_LIMIT`: KiB/s,
+    /// 0 for none.
+    Limit(bool, u32),
 }
 
 /// The tray's tooltip for the daemon's state, as `CMuleTrayIcon::SetTrayToolTip`
 /// lists it: the networks, then the rates.
-pub fn status(stats: Option<&remule_ec::model::Stats>, host: &str) -> TrayStatus {
+pub fn status(
+    stats: Option<&remule_ec::model::Stats>,
+    host: &str,
+    nick: &str,
+    me: &crate::links::Identity,
+) -> TrayStatus {
     let Some(s) = stats else {
         return TrayStatus {
             title: "remule-gui".into(),
             lines: vec!["Not connected to a daemon".into()],
+            online: None,
+            info: Vec::new(),
+            limits: None,
         };
     };
     let c = &s.conn;
@@ -52,6 +81,9 @@ pub fn status(stats: Option<&remule_ec::model::Stats>, host: &str) -> TrayStatus
         "Kad: off"
     };
     TrayStatus {
+        limits: Some(((s.ul_limit / 1024) as u32, (s.dl_limit / 1024) as u32)),
+        info: client_info(s, nick, me),
+        online: Some(c.ed2k_connected() || c.ed2k_connecting() || c.kad_running()),
         title: format!("remule-gui — {host}"),
         lines: vec![
             ed2k,
@@ -63,6 +95,57 @@ pub fn status(stats: Option<&remule_ec::model::Stats>, host: &str) -> TrayStatus
             ),
         ],
     }
+}
+
+/// `CMuleTrayIcon`'s "Client Information": the nick, our ID, the server
+/// we are on, our address and port, the uptime, what we share and queue,
+/// and the totals.
+pub fn client_info(
+    s: &remule_ec::model::Stats,
+    nick: &str,
+    me: &crate::links::Identity,
+) -> Vec<String> {
+    let c = &s.conn;
+    let mut v = vec![if nick.is_empty() {
+        "Nickname: No Nickname Selected!".to_owned()
+    } else {
+        format!("Nickname: {nick}")
+    }];
+    v.push(if c.ed2k_connected() {
+        format!("ClientID: {}", c.ed2k_id)
+    } else {
+        "ClientID: Not connected".into()
+    });
+    match c.server.as_ref().filter(|_| c.ed2k_connected()) {
+        Some(sv) => {
+            v.push(format!("ServerName: {}", sv.name));
+            v.push(format!("ServerIP: {}", sv.address()));
+        }
+        None => {
+            v.push("ServerName: Not connected".into());
+            v.push("ServerIP: Not Connected".into());
+        }
+    }
+    // Our public address: our ID when it is one (a HighID).
+    v.push(if c.client_id >= 0x0100_0000 {
+        format!(
+            "IP: {}",
+            std::net::Ipv4Addr::from(c.client_id.to_le_bytes())
+        )
+    } else {
+        "IP: Unknown".into()
+    });
+    v.push(if me.port > 0 {
+        format!("TCP port: {}", me.port)
+    } else {
+        "TCP port: Not ready".into()
+    });
+    v.push(format!("Uptime: {}", crate::fmt::duration(s.uptime_secs)));
+    v.push(format!("Shared files: {}", s.shared_files));
+    v.push(format!("Queued clients: {}", s.queue_len));
+    v.push(format!("Total DL: {}", crate::fmt::bytes(s.total_received)));
+    v.push(format!("Total UL: {}", crate::fmt::bytes(s.total_sent)));
+    v
 }
 
 /// A 32×32 icon: a ring in remule's blue with a down arrow, ARGB32 in
@@ -94,17 +177,25 @@ pub fn icon_argb() -> (i32, i32, Vec<u8>) {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{icon_argb, TrayStatus};
+    use super::{icon_argb, TrayAction, TrayStatus};
     use eframe::egui;
     use ksni::blocking::TrayMethods;
-    use ksni::menu::{MenuItem, StandardItem};
+    use ksni::menu::{CheckmarkItem, MenuItem, StandardItem, SubMenu};
+    use std::sync::mpsc::Sender;
 
     struct RemuleTray {
         ctx: egui::Context,
         status: TrayStatus,
+        actions: Sender<TrayAction>,
     }
 
     impl RemuleTray {
+        /// An action for the window, which wakes to take it.
+        fn ask(&self, a: TrayAction) {
+            let _ = self.actions.send(a);
+            self.ctx.request_repaint();
+        }
+
         fn show(&self) {
             self.ctx
                 .send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -144,7 +235,84 @@ mod imp {
         }
 
         fn menu(&self) -> Vec<MenuItem<Self>> {
-            vec![
+            let mut items: Vec<MenuItem<Self>> = Vec::new();
+            // `CMuleTrayIcon`'s Connect or Disconnect, by the networks' state.
+            if let Some(online) = self.status.online {
+                let (label, a) = if online {
+                    ("Disconnect", TrayAction::Disconnect)
+                } else {
+                    ("Connect", TrayAction::Connect)
+                };
+                items.push(
+                    StandardItem {
+                        label: label.into(),
+                        activate: Box::new(move |t: &mut Self| t.ask(a)),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+                items.push(MenuItem::Separator);
+            }
+            // "Upload limit", "Download limit": the presets, the one set
+            // checked.
+            if let Some((up_now, down_now)) = self.status.limits {
+                for (label, up, now) in [
+                    ("Upload limit", true, up_now),
+                    ("Download limit", false, down_now),
+                ] {
+                    items.push(
+                        SubMenu {
+                            label: label.into(),
+                            submenu: super::LIMIT_PRESETS
+                                .iter()
+                                .map(|&kib| {
+                                    CheckmarkItem {
+                                        label: if kib == 0 {
+                                            "Unlimited".into()
+                                        } else {
+                                            format!("{kib} kB/s")
+                                        },
+                                        checked: kib == now,
+                                        activate: Box::new(move |t: &mut Self| {
+                                            t.ask(TrayAction::Limit(up, kib))
+                                        }),
+                                        ..Default::default()
+                                    }
+                                    .into()
+                                })
+                                .collect(),
+                            ..Default::default()
+                        }
+                        .into(),
+                    );
+                }
+                items.push(MenuItem::Separator);
+            }
+            // "Client Information": lines to read, not to click.
+            if !self.status.info.is_empty() {
+                items.push(
+                    SubMenu {
+                        label: "Client information".into(),
+                        submenu: self
+                            .status
+                            .info
+                            .iter()
+                            .map(|l| {
+                                StandardItem {
+                                    label: l.clone(),
+                                    enabled: false,
+                                    ..Default::default()
+                                }
+                                .into()
+                            })
+                            .collect(),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+                items.push(MenuItem::Separator);
+            }
+            items.extend([
                 StandardItem {
                     label: "Show remule-gui".into(),
                     activate: Box::new(|t: &mut Self| t.show()),
@@ -171,7 +339,8 @@ mod imp {
                     ..Default::default()
                 }
                 .into(),
-            ]
+            ]);
+            items
         }
     }
 
@@ -181,10 +350,11 @@ mod imp {
     }
 
     impl Tray {
-        pub fn start(ctx: &egui::Context) -> Option<Tray> {
+        pub fn start(ctx: &egui::Context, actions: Sender<TrayAction>) -> Option<Tray> {
             let tray = RemuleTray {
                 ctx: ctx.clone(),
                 status: TrayStatus::default(),
+                actions,
             };
             tray.spawn().ok().map(|handle| Tray {
                 handle,
@@ -210,13 +380,16 @@ mod imp {
 
 #[cfg(not(target_os = "linux"))]
 mod imp {
-    use super::TrayStatus;
+    use super::{TrayAction, TrayStatus};
     use eframe::egui;
 
     pub struct Tray;
 
     impl Tray {
-        pub fn start(_ctx: &egui::Context) -> Option<Tray> {
+        pub fn start(
+            _ctx: &egui::Context,
+            _actions: std::sync::mpsc::Sender<TrayAction>,
+        ) -> Option<Tray> {
             None
         }
 
@@ -228,10 +401,24 @@ pub use imp::Tray;
 
 /// The tray as the settings want it: started once when wanted (not tried
 /// again if no tray host answered), dropped when not.
-#[derive(Default)]
 pub struct TrayState {
     tray: Option<Tray>,
     tried: bool,
+    /// What the menu asked, for the window to do.
+    actions: (
+        std::sync::mpsc::Sender<TrayAction>,
+        std::sync::mpsc::Receiver<TrayAction>,
+    ),
+}
+
+impl Default for TrayState {
+    fn default() -> Self {
+        TrayState {
+            tray: None,
+            tried: false,
+            actions: std::sync::mpsc::channel(),
+        }
+    }
 }
 
 impl TrayState {
@@ -243,11 +430,16 @@ impl TrayState {
         }
         if self.tray.is_none() && !self.tried {
             self.tried = true;
-            self.tray = Tray::start(ctx);
+            self.tray = Tray::start(ctx, self.actions.0.clone());
         }
         if let Some(t) = &mut self.tray {
             t.set(status());
         }
+    }
+
+    /// What the menu asked since the last frame.
+    pub fn take_actions(&self) -> Vec<TrayAction> {
+        self.actions.1.try_iter().collect()
     }
 
     pub fn running(&self) -> bool {
@@ -262,7 +454,11 @@ mod tests {
     /// Not connected; connected with the rates.
     #[test]
     fn the_tooltip_tells_the_state() {
-        assert_eq!(status(None, "h").lines, ["Not connected to a daemon"]);
+        let me = crate::links::Identity::default();
+        assert_eq!(
+            status(None, "h", "", &me).lines,
+            ["Not connected to a daemon"]
+        );
         let s = remule_ec::model::Stats {
             dl_speed: 2048,
             conn: remule_ec::model::ConnState {
@@ -272,11 +468,43 @@ mod tests {
             },
             ..Default::default()
         };
-        let t = status(Some(&s), "box");
+        let t = status(Some(&s), "box", "", &me);
         assert_eq!(t.title, "remule-gui — box");
         assert!(t.lines[0].starts_with("eD2k: HighID"));
         assert_eq!(t.lines[1], "Kad: connected");
         assert!(t.lines[2].starts_with(&format!("Download: {}", crate::fmt::speed(2048))));
+        // Connected: Disconnect offered; no daemon: neither.
+        assert_eq!(t.online, Some(true));
+        assert_eq!(status(None, "h", "", &me).online, None);
+        assert_eq!(t.limits, Some((0, 0)), "none set");
+    }
+
+    /// The client information as aMule's tray lists it.
+    #[test]
+    fn the_client_information_is_listed() {
+        let s = remule_ec::model::Stats {
+            shared_files: 3,
+            queue_len: 2,
+            uptime_secs: 3_660,
+            conn: remule_ec::model::ConnState {
+                bits: 0x01,
+                ed2k_id: 42,
+                client_id: u32::from_le_bytes([192, 0, 2, 9]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let me = crate::links::Identity {
+            port: 4662,
+            ..Default::default()
+        };
+        let i = client_info(&s, "", &me);
+        assert_eq!(i[0], "Nickname: No Nickname Selected!");
+        assert_eq!(i[1], "ClientID: 42");
+        assert_eq!(i[4], "IP: 192.0.2.9");
+        assert_eq!(i[5], "TCP port: 4662");
+        assert!(i.contains(&"Shared files: 3".to_owned()));
+        assert!(i.contains(&"Queued clients: 2".to_owned()));
     }
 
     /// The icon is 32×32 ARGB, its corner clear, its middle drawn.

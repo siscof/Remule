@@ -2,6 +2,22 @@
 //! Number formatting, after `CastItoXBytes` / `CastSecondsToHM` in
 //! aMule's `OtherFunctions.cpp` (binary units, short labels).
 
+/// `GetFiletypeByName`: a file's kind, by its extension, as the Type
+/// columns name it.
+pub fn file_type(name: &str) -> &'static str {
+    use ed2k_types::tags::FileType;
+    match FileType::of_name(name) {
+        Some(FileType::Video) => "Videos",
+        Some(FileType::Audio) => "Audio",
+        Some(FileType::Archive) => "Archives",
+        Some(FileType::CdImage) => "Disc images",
+        Some(FileType::Image) => "Pictures",
+        Some(FileType::Document) => "Texts",
+        Some(FileType::Program) => "Programs",
+        None => "Any",
+    }
+}
+
 pub fn bytes(n: u64) -> String {
     const UNITS: [&str; 6] = ["bytes", "kB", "MB", "GB", "TB", "PB"];
     if n < 1024 {
@@ -84,6 +100,15 @@ pub fn parse_mb(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Kinds as aMule names them, Any for the rest.
+    #[test]
+    fn file_types_are_named_as_amule_names_them() {
+        assert_eq!(file_type("a.MKV"), "Videos");
+        assert_eq!(file_type("b.iso"), "Disc images");
+        assert_eq!(file_type("c.txt"), "Texts");
+        assert_eq!(file_type("noext"), "Any");
+    }
 
     #[test]
     fn formats() {

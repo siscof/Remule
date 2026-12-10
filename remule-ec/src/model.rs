@@ -1987,6 +1987,19 @@ impl RemotePrefs {
     }
 }
 
+/// The remote-control page's tags with the new EC password's digest added
+/// to its group; the other pages as they are.
+pub fn with_ec_password(mut pages: Vec<Tag>, digest: [u8; 16]) -> Vec<Tag> {
+    for p in pages
+        .iter_mut()
+        .filter(|p| p.name == EC_TAG_PREFS_REMOTECTRL)
+    {
+        p.children
+            .push(Tag::hash(EC_TAG_EXTERNALCONN_PASSWD, digest));
+    }
+    pages
+}
+
 /// A download category (`Category_Struct`): 0 is the default, "all".
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Category {
@@ -2052,14 +2065,19 @@ pub struct FileComment {
 impl FileComment {
     /// `GetRateString`
     pub fn rating_text(&self) -> &'static str {
-        match self.rating {
-            1 => "Invalid / Corrupt / Fake",
-            2 => "Poor",
-            3 => "Fair",
-            4 => "Good",
-            5 => "Excellent",
-            _ => "Not rated",
-        }
+        rate_string(self.rating)
+    }
+}
+
+/// `GetRateString`: a rating, 0 to 5, in words.
+pub fn rate_string(rating: u8) -> &'static str {
+    match rating {
+        1 => "Invalid / Corrupt / Fake",
+        2 => "Poor",
+        3 => "Fair",
+        4 => "Good",
+        5 => "Excellent",
+        _ => "Not rated",
     }
 }
 
@@ -2605,6 +2623,9 @@ pub struct SearchResult {
     pub media_artist: String,
     pub media_album: String,
     pub media_title: String,
+    /// The rating its sources give it, 0 (none) to 5
+    /// (`EC_TAG_KNOWNFILE_RATING`, `UserRating`).
+    pub rating: u8,
 }
 
 /// Each result's count of children (its other names).
@@ -2660,6 +2681,7 @@ impl SearchResult {
             media_artist: t.child_str(EC_TAG_KNOWNFILE_MEDIA_ARTIST),
             media_album: t.child_str(EC_TAG_KNOWNFILE_MEDIA_ALBUM),
             media_title: t.child_str(EC_TAG_KNOWNFILE_MEDIA_TITLE),
+            rating: t.child_int(EC_TAG_KNOWNFILE_RATING).min(5) as u8,
         }
     }
 
@@ -3652,6 +3674,19 @@ impl Client {
         self.set_prefs_pages(r.to_tags())
     }
 
+    /// The EC password changed (`EC_TAG_EXTERNALCONN_PASSWD`, the MD5 of
+    /// the new one as a hash): the next login needs it. Only a session that
+    /// logged in with the password may.
+    ///
+    /// Sent inside the remote-control page as just read, as amulegui sends
+    /// it: at full detail a flag left out reads as off, so a group holding
+    /// the password alone would also stop the web server and amuleapi.
+    pub fn set_ec_password(&mut self, digest: &str) -> Result<(), Error> {
+        let h = crate::srp::unhex_digest(digest)?;
+        let page = self.remote_prefs()?;
+        self.set_prefs_pages(with_ec_password(page.to_tags(), h))
+    }
+
     /// `server.met` fetched and merged (`EC_OP_SERVER_UPDATE_FROM_URL`):
     /// from `url`, or from the configured sources when it is empty.
     /// `Ok(false)` when one is already being fetched
@@ -4381,6 +4416,43 @@ mod search_progress_tests {
             assert_eq!(SearchKind::from_code(k.code()), Some(k));
         }
         assert_eq!(SearchKind::from_code(200), None);
+    }
+
+    /// The new EC password rides in the remote-control page as read, its
+    /// other settings kept.
+    #[test]
+    fn the_ec_password_goes_with_the_page_as_read() {
+        let r = RemotePrefs {
+            web_enabled: true,
+            api_enabled: true,
+            ..Default::default()
+        };
+        let pages = with_ec_password(r.to_tags(), [7; 16]);
+        let rc = pages
+            .iter()
+            .find(|p| p.name == EC_TAG_PREFS_REMOTECTRL)
+            .unwrap();
+        assert_eq!(
+            rc.child(EC_TAG_EXTERNALCONN_PASSWD).and_then(Tag::as_hash),
+            Some([7; 16])
+        );
+        assert_eq!(
+            rc.child_int(EC_TAG_WEBSERVER_AUTORUN),
+            1,
+            "the web server left running"
+        );
+        assert_eq!(rc.child_int(EC_TAG_AMULEAPI_AUTORUN), 1);
+        assert!(pages.iter().any(|p| p.name == EC_TAG_PREFS_ONLINESIG));
+    }
+
+    /// A result's rating as its sources give it, in aMule's words.
+    #[test]
+    fn a_result_carries_its_rating() {
+        let r = SearchResult::from_tag(
+            &Tag::int(EC_TAG_SEARCHFILE, 1).with(Tag::int(EC_TAG_KNOWNFILE_RATING, 4)),
+        );
+        assert_eq!((r.rating, rate_string(r.rating)), (4, "Good"));
+        assert_eq!(rate_string(0), "Not rated");
     }
 
     /// A browsed result names its peer: by address for a HighID.

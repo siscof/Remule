@@ -83,6 +83,49 @@ pub fn open(path: &Path) -> Result<(), String> {
     launch(path.as_os_str()).map_err(|e| format!("Could not open {}: {e}", path.display()))
 }
 
+/// A desktop notification (aMule's "Show notifications when finished
+/// downloading"): `notify-send` on Linux and the BSDs, AppleScript's
+/// `display notification` on macOS; started, and waited for on a thread
+/// of its own. None on Windows yet.
+pub fn desktop_notify(title: &str, body: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (title, body);
+        Err("Desktop notifications are not available on Windows yet".into())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        #[cfg(target_os = "macos")]
+        let mut cmd = {
+            let mut c = std::process::Command::new("osascript");
+            c.arg("-e").arg(format!(
+                "display notification {} with title {}",
+                applescript_string(body),
+                applescript_string(title)
+            ));
+            c
+        };
+        #[cfg(not(target_os = "macos"))]
+        let mut cmd = {
+            let mut c = std::process::Command::new("notify-send");
+            c.args(["--app-name=remule-gui", "--", title, body]);
+            c
+        };
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Could not show a desktop notification: {e}"))?;
+        std::thread::spawn(move || child.wait());
+        Ok(())
+    }
+}
+
+/// `text` as an AppleScript string literal: quoted, its backslashes and
+/// quotes escaped.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn applescript_string(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
 /// What the desktop opens `what` with, started and not waited for.
 fn launch(what: &std::ffi::OsStr) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
@@ -108,6 +151,12 @@ pub fn stats_url(base: &str, hash_hex: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name with quotes stays one AppleScript string.
+    #[test]
+    fn an_applescript_string_is_escaped() {
+        assert_eq!(applescript_string(r#"a "b" \c"#), r#""a \"b\" \\c""#);
+    }
 
     /// Only a completed download is found where it was moved.
     #[test]

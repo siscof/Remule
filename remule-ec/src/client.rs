@@ -39,6 +39,10 @@ pub struct ConnectOptions {
     /// More `EC_TAG_CAN_*` capabilities to advertise at login, for a
     /// caller that speaks them (none by default).
     pub capabilities: Vec<u16>,
+    /// Compression asked for even on this machine or the LAN, where the
+    /// daemon is otherwise asked to leave replies plain (amulegui's
+    /// "Force ZLIB compression").
+    pub force_zlib: bool,
 }
 
 impl ConnectOptions {
@@ -52,8 +56,16 @@ impl ConnectOptions {
             connect_timeout: Duration::from_secs(10),
             io_timeout: Duration::from_secs(60),
             capabilities: Vec::new(),
+            force_zlib: false,
         }
     }
+}
+
+/// Whether the login asks the daemon to leave replies uncompressed
+/// (`EC_TAG_PREFER_NO_ZLIB`): for a daemon on this machine or the LAN,
+/// unless compression is forced (`RemoteConnect`'s `m_forceZlib`).
+pub fn prefers_no_zlib(local: bool, force_zlib: bool) -> bool {
+    local && !force_zlib
 }
 
 /// What the daemon told us in `EC_OP_AUTH_OK`.
@@ -193,7 +205,7 @@ impl Client {
             .with(Tag::empty(EC_TAG_CAN_ZLIB))
             .with(Tag::empty(EC_TAG_CAN_UTF8_NUMBERS))
             .with(Tag::empty(EC_TAG_CAN_LARGE_TAG_COUNT));
-        if local {
+        if prefers_no_zlib(local, opts.force_zlib) {
             req = req.with(Tag::empty(EC_TAG_PREFER_NO_ZLIB));
         }
         for &cap in &opts.capabilities {
@@ -455,6 +467,15 @@ mod tests {
             .unwrap();
         });
         (port, h)
+    }
+
+    /// A daemon here or on the LAN is asked for plain replies, unless
+    /// compression is forced; a remote one is not asked.
+    #[test]
+    fn compression_is_forced_as_amulegui_forces_it() {
+        assert!(prefers_no_zlib(true, false));
+        assert!(!prefers_no_zlib(true, true));
+        assert!(!prefers_no_zlib(false, false));
     }
 
     fn opts(port: u16, password: &str) -> ConnectOptions {

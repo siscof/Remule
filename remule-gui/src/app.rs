@@ -60,7 +60,52 @@ pub struct Settings {
     /// How many client versions each list of the statistics tree shows
     /// (aMule's `MaxClientVersions`; 0: all).
     pub client_versions: u8,
+    /// The version after the name in the window title (aMule's
+    /// `ShowVersionOnTitle`).
+    pub version_in_title: bool,
+    /// Ask before the window closes (aMule's `ConfirmExit`, "Prompt on
+    /// exit").
+    pub prompt_on_exit: bool,
+    /// Start with the window minimized (aMule's `StartMinimized`).
+    pub start_minimized: bool,
+    /// The protocol overhead after each rate in the status bar (aMule's
+    /// `ShowOverhead`).
+    pub show_overhead: bool,
+    /// The percentage on the downloads' bars (aMule's `ShowPercent`).
+    pub show_percent: bool,
+    /// The progress bars on the downloads and clients (`ShowProgBar`).
+    pub show_bars: bool,
+    /// The category tabs count their downloads, receiving and all
+    /// (aMule's `ShowCatTabInfos`).
+    pub category_infos: bool,
+    /// The searches remembered at all (aMule's "Remember search
+    /// history"); turned off, the list is forgotten.
+    pub keep_search_history: bool,
+    /// How often the graphs take new points, seconds (aMule's
+    /// `StatGraphsInterval`, 3; 0 stops them).
+    pub graph_seconds: u8,
+    /// How often the statistics tree is read while shown, seconds (aMule's
+    /// `statsInterval`: 5 to 100, 30 by default).
+    pub tree_seconds: u8,
+    /// The connections graph's top (aMule's `VariousStatisticsMaxValue`:
+    /// 2 to 200, 100 by default).
+    pub connections_scale: u8,
+    /// The graphs' line colours, first to third line.
+    pub graph_colours: [[u8; 3]; 3],
+    /// A desktop notification for each download completed (aMule's
+    /// `NotifyOnDownloadComplete`, "Show notifications when finished
+    /// downloading").
+    pub desktop_notify: bool,
+    /// Replies compressed even from a daemon on this machine or the LAN
+    /// (amulegui's "Force ZLIB compression", `/EC/ForceZLIB`).
+    pub force_zlib: bool,
+    /// Rows re-sorted as their values change (aMule's "Live column
+    /// sorting"); off, they stay put until a header is clicked.
+    pub live_sort: bool,
 }
+
+/// The graphs' line colours to start with.
+pub const GRAPH_COLOURS: [[u8; 3]; 3] = [[70, 140, 220], [220, 120, 50], [90, 170, 90]];
 
 /// How many searches are remembered.
 pub const SEARCH_HISTORY: usize = 10;
@@ -129,6 +174,21 @@ impl Default for Settings {
             stats_site_name: "Shorty's ED2K stats".into(),
             stats_site_url: "https://ed2k.shortypower.org/?hash=".into(),
             client_versions: 0,
+            version_in_title: false,
+            prompt_on_exit: false,
+            start_minimized: false,
+            show_overhead: false,
+            show_percent: true,
+            show_bars: true,
+            category_infos: true,
+            keep_search_history: true,
+            graph_seconds: 3,
+            tree_seconds: 30,
+            connections_scale: 100,
+            graph_colours: GRAPH_COLOURS,
+            desktop_notify: false,
+            force_zlib: false,
+            live_sort: true,
             sorting: Default::default(),
             hidden_columns: Default::default(),
             search_history: Vec::new(),
@@ -228,7 +288,7 @@ pub fn add_profile(list: &mut Vec<Profile>, host: &str, port: u16) {
 }
 
 /// The limits the status bar offers, KiB/s (0: none).
-const LIMIT_PRESETS: [u32; 8] = [0, 10, 25, 50, 100, 250, 500, 1000];
+use crate::tray::LIMIT_PRESETS;
 
 /// A speed's limit as the status bar adds it: none, or " (max N)".
 fn limit_suffix(bytes_per_sec: u64) -> String {
@@ -496,6 +556,9 @@ pub struct App {
     /// An export of shared files to a collection being saved: where, the
     /// links, and whether a file there may be replaced.
     pub export: Option<(String, Vec<String>, bool)>,
+    /// The log being saved: where, its text, and whether to replace a file
+    /// there.
+    pub log_save: Option<(String, String, bool)>,
     /// The daemon's user nick, read at login.
     pub nick: String,
     /// What our links name us by, read at login.
@@ -549,6 +612,9 @@ pub struct App {
     pub kad_buddy: Option<Option<Vec<remule_ec::model::BuddyCounter>>>,
     /// Asking whether to shut the daemon down.
     pub confirm_shutdown: bool,
+    /// "Quit remule-gui?" asked; and answered yes, so the close goes on.
+    pub confirm_quit: bool,
+    pub quit_confirmed: bool,
     pub tray: crate::tray::TrayState,
     /// The About window is open.
     pub about: bool,
@@ -633,6 +699,7 @@ pub struct App {
     /// "Add a friend" chosen: the address field takes the keys.
     pub add_friend_asked: bool,
     pub new_friend_name: String,
+    pub new_friend_hash: String,
 
     pub search_results: Vec<SearchResult>,
     pub search_progress: SearchProgress,
@@ -640,6 +707,7 @@ pub struct App {
     pub search: SearchForm,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct SearchForm {
     pub text: String,
     pub kind: SearchKind,
@@ -660,6 +728,50 @@ pub struct SearchForm {
     pub running: bool,
 }
 
+impl Default for SearchForm {
+    fn default() -> Self {
+        SearchForm {
+            text: String::new(),
+            kind: SearchKind::All,
+            file_type: 0,
+            extension: String::new(),
+            min_mb: String::new(),
+            max_mb: String::new(),
+            availability: String::new(),
+            min_length: String::new(),
+            length_in_seconds: false,
+            min_bitrate: String::new(),
+            codec: String::new(),
+            title: String::new(),
+            album: String::new(),
+            artist: String::new(),
+            running: false,
+        }
+    }
+}
+
+impl SearchForm {
+    /// `OnBnClickedReset`: the name, the type and every filter cleared;
+    /// the search kind kept, as the running state.
+    pub fn reset(&mut self) {
+        *self = SearchForm {
+            kind: self.kind,
+            running: self.running,
+            ..SearchForm::default()
+        };
+    }
+
+    /// Whether there is anything to reset.
+    pub fn is_reset(&self) -> bool {
+        let blank = SearchForm {
+            kind: self.kind,
+            running: self.running,
+            ..SearchForm::default()
+        };
+        *self == blank
+    }
+}
+
 const MAX_LOG: usize = 5000;
 
 impl App {
@@ -668,6 +780,14 @@ impl App {
             .storage
             .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
             .unwrap_or_default();
+        // Not for a run told what to show (a page or the preferences).
+        if starts_minimized(
+            settings.start_minimized,
+            args.page.is_some() || args.prefs.is_some(),
+        ) {
+            cc.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
         if let Some(h) = args.host {
             settings.host = h;
         }
@@ -681,6 +801,8 @@ impl App {
         let worker = Worker::spawn(cc.egui_ctx.clone());
         worker.set_page(settings.page);
         worker.set_tree_cap(settings.client_versions);
+        worker.set_graph_every(settings.graph_seconds);
+        worker.set_tree_every(settings.tree_seconds);
         let mut app = App {
             settings,
             worker,
@@ -697,6 +819,7 @@ impl App {
             nick: String::new(),
             identity: Default::default(),
             export: None,
+            log_save: None,
             notices: VecDeque::new(),
             downloads: Vec::new(),
             downloads_table: TableState::sorted_by(0, false),
@@ -722,6 +845,8 @@ impl App {
             kad_distribution: None,
             kad_buddy: None,
             confirm_shutdown: false,
+            confirm_quit: false,
+            quit_confirmed: false,
             tray: Default::default(),
             about: false,
             confirm_delete: None,
@@ -772,10 +897,11 @@ impl App {
             friends_filter: String::new(),
             chat: Default::default(),
             chat_enabled: false,
-            title: window_title(0, 0, None),
+            title: window_title(0, 0, None, false),
             new_friend_addr: String::new(),
             add_friend_asked: false,
             new_friend_name: String::new(),
+            new_friend_hash: String::new(),
             search_results: Vec::new(),
             search_progress: SearchProgress::default(),
             search_table: TableState::sorted_by(2, true),
@@ -842,6 +968,7 @@ impl App {
         self.password.clear();
         self.conn = Conn::Connecting;
         let mut o = ConnectOptions::new(self.settings.host.trim(), self.settings.port, digest);
+        o.force_zlib = self.settings.force_zlib;
         // Searches by ID, as amulegui: tabs, and the browses of peers'
         // files among them.
         o.capabilities
@@ -988,6 +1115,13 @@ impl App {
                             self.log.push_back(format!("Download completed: {name}"));
                             self.notify(true, format!("Download completed: {name}"));
                             self.attention_due = true;
+                            if self.settings.desktop_notify {
+                                if let Err(e) =
+                                    crate::local::desktop_notify("Download completed", &name)
+                                {
+                                    self.log.push_back(e);
+                                }
+                            }
                         }
                     }
                     self.downloads_seen = true;
@@ -1035,6 +1169,17 @@ impl App {
                 Update::LastLog(l) => self.last_log = l,
                 Update::Nick(n) => self.nick = n,
                 Update::Identity(i) => self.identity = i,
+                // The next login needs the new one: kept as the saved one
+                // when a password is kept.
+                Update::EcPassword(d) => {
+                    // A reconnect logs in with the new one too.
+                    if let Some(o) = &mut self.session {
+                        o.password_digest = d.clone();
+                    }
+                    if self.settings.remember_password {
+                        self.settings.password_digest = Some(d);
+                    }
+                }
                 Update::Friends(f) => {
                     self.friends_table
                         .retain(|id| f.iter().any(|x| u64::from(x.ecid) == id));
@@ -1173,6 +1318,26 @@ impl App {
                 for (m, label) in [(0, "Not shown"), (1, "After the name"), (2, "Before the name")] {
                     ui.radio_value(&mut self.settings.rates_in_title, m, label);
                 }
+                ui.checkbox(&mut self.settings.version_in_title, "Version in the title");
+                ui.checkbox(&mut self.settings.prompt_on_exit, "Ask before quitting");
+                ui.checkbox(&mut self.settings.start_minimized, "Start minimized");
+                ui.checkbox(&mut self.settings.live_sort, "Live sorting")
+                    .on_hover_text("Rows move as their values change; off, they stay put until a header is clicked");
+                ui.checkbox(&mut self.settings.show_bars, "Progress bars");
+                ui.add_enabled_ui(self.settings.show_bars, |ui| {
+                    ui.checkbox(&mut self.settings.show_percent, "Percentage on the progress bars");
+                });
+                if ui
+                    .checkbox(&mut self.settings.keep_search_history, "Remember searches")
+                    .changed()
+                    && !self.settings.keep_search_history
+                {
+                    self.settings.search_history.clear();
+                }
+                ui.checkbox(&mut self.settings.category_infos, "Counts on the category tabs")
+                    .on_hover_text("Downloads receiving / all, after each category's name");
+                ui.checkbox(&mut self.settings.show_overhead, "Overhead in the status bar")
+                    .on_hover_text("The protocol's own traffic, KiB/s, after each rate");
                 ui.separator();
                 ui.checkbox(&mut self.settings.tray, "Tray icon").on_hover_text(
                     if self.tray.running() || !self.settings.tray {
@@ -1193,6 +1358,8 @@ impl App {
                     });
                     ui.label(RichText::new("An empty name offers none.").weak());
                 });
+                ui.checkbox(&mut self.settings.desktop_notify, "Notify the desktop of completed downloads")
+                    .on_hover_text("A desktop notification for each download completed (notify-send, or macOS's notifications)");
                 ui.checkbox(&mut self.settings.attention, "Ask for attention")
                     .on_hover_text(
                         "When a download completes or a message comes while the window is behind others",
@@ -1242,6 +1409,21 @@ impl App {
     /// An upload or download limit set (KiB/s, 0 for none): the core
     /// settings read afresh, only that limit changed, and the limits the
     /// daemon then has told (a low upload limit caps the download one).
+    /// What the tray's menu asked.
+    fn tray_action(&mut self, a: crate::tray::TrayAction) {
+        use crate::tray::TrayAction;
+        if !self.connected() {
+            return;
+        }
+        match a {
+            TrayAction::Connect => self.worker.job(|c| c.connect_all().map(|()| String::new())),
+            TrayAction::Disconnect => self
+                .worker
+                .job(|c| c.disconnect_all().map(|()| String::new())),
+            TrayAction::Limit(up, kib) => self.set_limit(up, kib),
+        }
+    }
+
     fn set_limit(&self, up: bool, kib: u32) {
         self.worker.job(move |c| {
             let mut p = c.core_prefs()?;
@@ -1437,12 +1619,15 @@ impl App {
                 };
                 dot(ui, c.ed2k_connected(), c.low_id(), &ed2k, c.ed2k_since);
                 ui.separator();
+                let overhead = self.settings.show_overhead;
                 ui.menu_button(
                     format!(
-                        "Up: {}{}  Down: {}{}",
+                        "Up: {}{}{}  Down: {}{}{}",
                         crate::fmt::speed(s.ul_speed),
+                        overhead_suffix(overhead, s.ul_overhead),
                         limit_suffix(s.ul_limit),
                         crate::fmt::speed(s.dl_speed),
+                        overhead_suffix(overhead, s.dl_overhead),
                         limit_suffix(s.dl_limit)
                     ),
                     |ui| {
@@ -1503,6 +1688,39 @@ impl App {
 
     /// Shutting the daemon down, once confirmed: it exits, and the GUI
     /// does not log in again (as after its own disconnect).
+    /// `ConfirmExit`: the window's close held until confirmed.
+    fn quit_dialog(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested())
+            && closing_asks(self.settings.prompt_on_exit, self.quit_confirmed)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_quit = true;
+        }
+        if !self.confirm_quit {
+            return;
+        }
+        let (mut quit, mut stay) = (false, false);
+        egui::Window::new("Quit remule-gui?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("The daemon keeps running; only this window closes.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    quit = ui.button("Quit").clicked();
+                    stay = ui.button("Cancel").clicked();
+                });
+            });
+        if quit {
+            self.quit_confirmed = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if quit || stay {
+            self.confirm_quit = false;
+        }
+    }
+
     fn shutdown_dialog(&mut self, ctx: &egui::Context) {
         if !self.confirm_shutdown {
             return;
@@ -1616,6 +1834,8 @@ impl App {
                     }
                     ui.end_row();
                     ui.label("");
+                    ui.checkbox(&mut self.settings.force_zlib, "Force compression")
+                        .on_hover_text("Compressed replies even from a daemon on this machine or the LAN");
                     ui.checkbox(&mut self.settings.remember_password, "Remember password")
                         .on_hover_text("Stores the password's MD5 digest, which is enough to log in, in remule's settings.");
                     ui.end_row();
@@ -1695,6 +1915,14 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.keys_free = !ctx.wants_keyboard_input();
+        crate::bars::SHOW_PERCENT.store(
+            self.settings.show_percent,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        crate::bars::SHOW_BARS.store(
+            self.settings.show_bars,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         ctx.set_theme(match self.settings.theme {
             Theme::System => egui::ThemePreference::System,
             Theme::Light => egui::ThemePreference::Light,
@@ -1722,7 +1950,12 @@ impl eframe::App for App {
             .as_ref()
             .filter(|_| self.connected())
             .map(|s| title_rates(s.ul_speed, s.dl_speed));
-        let title = window_title(self.chat.unread(), self.settings.rates_in_title, rates);
+        let title = window_title(
+            self.chat.unread(),
+            self.settings.rates_in_title,
+            rates,
+            self.settings.version_in_title,
+        );
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
@@ -1730,9 +1963,13 @@ impl eframe::App for App {
         // The tray icon, as wanted, with the state on hover.
         let stats = self.stats.as_ref().filter(|_| self.connected());
         let host = self.settings.host.clone();
+        let (nick, me) = (&self.nick, &self.identity);
         self.tray.sync(ctx, self.settings.tray, || {
-            crate::tray::status(stats, &host)
+            crate::tray::status(stats, &host, nick, me)
         });
+        for a in self.tray.take_actions() {
+            self.tray_action(a);
+        }
         self.reconnect_if_due(ctx);
         if !self.connected() {
             self.connect_dialog(ctx);
@@ -1756,6 +1993,8 @@ impl eframe::App for App {
         });
         self.cancel_dialog(ctx);
         self.shutdown_dialog(ctx);
+        self.quit_dialog(ctx);
+        self.log_save_dialog(ctx);
         self.kad_lookups_window(ctx);
         self.kad_distribution_window(ctx);
         self.kad_buddy_window(ctx);
@@ -1808,14 +2047,40 @@ fn apply_hidden_columns<'a>(
     }
 }
 
+/// The overhead after a rate, as aMule's status bar shows it with
+/// `ShowOverhead`: its KiB/s in brackets; nothing when not asked for.
+fn overhead_suffix(shown: bool, bytes_per_sec: u64) -> String {
+    if shown {
+        format!(" ({:.1})", bytes_per_sec as f64 / 1024.0)
+    } else {
+        String::new()
+    }
+}
+
+/// Whether the window starts minimized: when asked to, unless the run was
+/// told what to show.
+fn starts_minimized(asked: bool, told_what_to_show: bool) -> bool {
+    asked && !told_what_to_show
+}
+
+/// Whether closing the window asks first: when asked to, until answered.
+fn closing_asks(prompt: bool, confirmed: bool) -> bool {
+    prompt && !confirmed
+}
+
 /// The window title: the messages waiting, when there are some; the
 /// rates after the name (`rates_at` 1) or before it (2), as aMule's
 /// `ShowRatesOnTitle` puts them.
-fn window_title(unread: usize, rates_at: u8, rates: Option<String>) -> String {
+fn window_title(unread: usize, rates_at: u8, rates: Option<String>, version: bool) -> String {
+    let app = if version {
+        concat!("remule ", env!("CARGO_PKG_VERSION"))
+    } else {
+        "remule"
+    };
     let name = match unread {
-        0 => "remule".to_owned(),
-        1 => "remule (1 new message)".to_owned(),
-        n => format!("remule ({n} new messages)"),
+        0 => app.to_owned(),
+        1 => format!("{app} (1 new message)"),
+        n => format!("{app} ({n} new messages)"),
     };
     match (rates_at, rates) {
         (1, Some(r)) => format!("{name} -- {r}"),
@@ -1844,6 +2109,62 @@ fn title_rates(up: u64, down: u64) -> String {
 mod settings_tests {
     use super::{add_profile, can_save_profile, Settings};
     use crate::table::TableState;
+
+    /// The overhead in brackets, in KiB/s, only when asked for.
+    #[test]
+    fn the_overhead_follows_the_rates() {
+        assert_eq!(super::overhead_suffix(true, 1536), " (1.5)");
+        assert_eq!(super::overhead_suffix(false, 1536), "");
+    }
+
+    /// Reset clears the fields and keeps the kind of search.
+    #[test]
+    fn the_search_form_is_reset_as_amule_resets_it() {
+        let mut f = super::SearchForm {
+            text: "x".into(),
+            kind: remule_ec::model::SearchKind::Kad,
+            file_type: 2,
+            min_mb: "5".into(),
+            ..Default::default()
+        };
+        assert!(!f.is_reset());
+        f.reset();
+        assert!(f.is_reset());
+        assert_eq!(
+            (f.text.as_str(), f.file_type, f.kind),
+            ("", 0, remule_ec::model::SearchKind::Kad)
+        );
+    }
+
+    /// Closing asks only when asked to, and once answered goes on.
+    #[test]
+    fn closing_asks_once_when_asked_to() {
+        assert!(!super::closing_asks(false, false));
+        assert!(super::closing_asks(true, false));
+        assert!(!super::closing_asks(true, true));
+        let s: Settings = ron::from_str("(host:\"h\")").unwrap();
+        assert!(
+            !s.prompt_on_exit && !s.version_in_title,
+            "off for older settings"
+        );
+    }
+
+    /// The columns hidden by default are still the media and flag ones:
+    /// new columns go after them.
+    #[test]
+    fn the_default_hidden_columns_keep_their_titles() {
+        let titles = |cols: Vec<&'static str>,
+                      hidden: std::ops::Range<usize>|
+         -> Vec<&'static str> { cols[hidden].to_vec() };
+        assert_eq!(
+            titles(crate::pages::shared_titles(), 14..20),
+            ["Length", "Bitrate", "Codec", "Artist", "Album", "Title"]
+        );
+        assert_eq!(
+            titles(crate::pages::server_titles(), 12..14),
+            ["TCP flags", "UDP flags"]
+        );
+    }
 
     /// A list showing every column stays so; one never saved keeps its
     /// defaults.
@@ -2099,20 +2420,30 @@ mod shortcut_tests {
 mod title_tests {
     #[test]
     fn the_title_counts_the_messages_waiting() {
-        assert_eq!(super::window_title(0, 0, None), "remule");
-        assert_eq!(super::window_title(1, 0, None), "remule (1 new message)");
-        assert_eq!(super::window_title(3, 0, None), "remule (3 new messages)");
+        assert_eq!(super::window_title(0, 0, None, false), "remule");
+        assert_eq!(
+            super::window_title(1, 0, None, false),
+            "remule (1 new message)"
+        );
+        assert_eq!(
+            super::window_title(3, 0, None, false),
+            "remule (3 new messages)"
+        );
         let r = super::title_rates(2048, 3 * 1024 * 1024);
         assert_eq!(r, "Up: 2.0 KiB/s | Down: 3.0 MiB/s");
         assert_eq!(super::title_rates(0, 0), "Up: 0.0 | Down: 0.0");
         assert_eq!(
-            super::window_title(0, 1, Some(r.clone())),
+            super::window_title(0, 1, Some(r.clone()), false),
             format!("remule -- {r}")
         );
         assert_eq!(
-            super::window_title(1, 2, Some(r.clone())),
+            super::window_title(1, 2, Some(r.clone()), false),
             format!("{r} -- remule (1 new message)")
         );
-        assert_eq!(super::window_title(0, 0, Some(r)), "remule");
+        assert_eq!(super::window_title(0, 0, Some(r), false), "remule");
+        assert_eq!(
+            super::window_title(1, 0, None, true),
+            format!("remule {} (1 new message)", env!("CARGO_PKG_VERSION"))
+        );
     }
 }

@@ -2111,7 +2111,7 @@ pub async fn serve(
     applied: Arc<DownloadChanges>,
 ) {
     let limiter = Arc::new(Mutex::new(AuthLimiter::new(settings.limits)));
-    let creds = Arc::new(settings.credentials);
+    let creds = Arc::new(std::sync::RwLock::new(settings.credentials));
     let prefs = Arc::new(Mutex::new(settings.prefs));
     // The daily version check, on while the preference is.
     {
@@ -2187,7 +2187,8 @@ fn changes_downloads(opcode: u8) -> bool {
 
 /// What every connection shares.
 struct Shared<'a> {
-    creds: &'a Credentials,
+    /// Changed when a client sets a new EC password.
+    creds: &'a std::sync::RwLock<Credentials>,
     identity: &'a Identity,
     limiter: &'a Mutex<AuthLimiter>,
     shutting_down: &'a AtomicBool,
@@ -2262,7 +2263,8 @@ async fn connection(
         }
         let received = {
             let mut l = sh.limiter.lock().unwrap_or_else(|e| e.into_inner());
-            conn.receive(flags, body, sh.creds, sh.identity, &mut l, unix_now())
+            let creds = sh.creds.read().unwrap_or_else(|e| e.into_inner());
+            conn.receive(flags, body, &creds, sh.identity, &mut l, unix_now())
         };
         for line in conn.take_log() {
             info!("{line}");
@@ -2277,7 +2279,29 @@ async fn connection(
                 cv.chat_hash = conn.chat_peer_hash();
                 cv.search.multi = conn.multi_search();
                 cv.search.union = conn.progress_union();
-                let (reply, stops) = answer(&req, &view, down, &control, &mut cv).await;
+                let password = crate::ec_password::check(&req, conn.password_login());
+                let (reply, stops, verifier) = match password {
+                    crate::ec_password::Check::Refuse(r) => (r, false, None),
+                    crate::ec_password::Check::Change(v) => {
+                        let (r, s) = answer(&req, &view, down, &control, &mut cv).await;
+                        (r, s, Some(v))
+                    }
+                    crate::ec_password::Check::Keep => {
+                        let (r, s) = answer(&req, &view, down, &control, &mut cv).await;
+                        (r, s, None)
+                    }
+                };
+                // The new password takes over once the rest applied, kept in
+                // `amule.conf` as its verifier.
+                if let Some(v) = verifier {
+                    if reply.opcode != EC_OP_FAILED {
+                        if let Err(e) = lock(sh.prefs).save_ec_verifier(&v.encode()) {
+                            warn!("Could not save the new EC password: {e}");
+                        }
+                        sh.creds.write().unwrap_or_else(|e| e.into_inner()).password = Some(v);
+                        info!("The EC password was changed.");
+                    }
+                }
                 // A change to the downloads is answered once the view shows
                 // it, as aMule's are: what the client asks next sees it.
                 if changes_downloads(req.opcode) && reply.opcode != EC_OP_FAILED {

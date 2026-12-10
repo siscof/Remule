@@ -135,6 +135,16 @@ impl DownloadGates {
 }
 
 /// A category as a choice: the default one is "All (none)".
+/// A category tab's text: with `ShowCatTabInfos`, how many of its
+/// downloads are receiving and how many it has ("Films (2/5)").
+pub fn category_tab_text(name: &str, files: &[&PartFile], infos: bool) -> String {
+    if !infos {
+        return name.to_owned();
+    }
+    let receiving = files.iter().filter(|f| f.sources_xfer > 0).count();
+    format!("{name} ({receiving}/{})", files.len())
+}
+
 fn category_label(c: &model::Category) -> String {
     if c.index == 0 {
         "All (none)".to_owned()
@@ -331,7 +341,412 @@ fn download_cols() -> Vec<Col<PartFile>> {
                 ui.label(crate::details::ago(f.last_received, crate::details::now()));
             },
         },
+        // New columns go last: the columns hidden and sorted by are kept
+        // by their place.
+        Col {
+            title: "Part",
+            width: Column::initial(50.0),
+            cmp: |a, b| a.part_met_id.cmp(&b.part_met_id),
+            show: |ui, f| right(ui, part_text(f)),
+        },
+        // `COLUMN_DL_TRANSFERRED`: what came in, corrupt data included.
+        Col {
+            title: "Transferred",
+            width: Column::initial(90.0),
+            cmp: |a, b| a.transferred.cmp(&b.transferred),
+            show: |ui, f| right(ui, fmt::bytes(f.transferred)),
+        },
     ]
+}
+
+/// `COLUMN_DL_PART`: the `.part.met` number, while it downloads.
+pub fn part_text(f: &PartFile) -> String {
+    if f.is_complete() {
+        String::new()
+    } else {
+        format!("{:03}", f.part_met_id)
+    }
+}
+
+fn shared_cols() -> Vec<Col<SharedFile>> {
+    vec![
+        Col {
+            title: "File name",
+            width: Column::remainder().at_least(200.0).clip(true),
+            cmp: |a, b| by_name(&a.name, &b.name),
+            show: |ui, f| {
+                ui.label(&f.name).on_hover_text(&f.path);
+            },
+        },
+        Col {
+            title: "Size",
+            width: Column::initial(80.0),
+            cmp: |a, b| a.size.cmp(&b.size),
+            show: |ui, f| right(ui, fmt::bytes(f.size)),
+        },
+        Col {
+            title: "Transferred",
+            width: Column::initial(130.0),
+            cmp: |a, b| a.transferred_all.cmp(&b.transferred_all),
+            show: |ui, f| {
+                right(
+                    ui,
+                    format!(
+                        "{} ({})",
+                        fmt::bytes(f.transferred),
+                        fmt::bytes(f.transferred_all)
+                    ),
+                )
+            },
+        },
+        Col {
+            title: "Ratio",
+            width: Column::initial(60.0),
+            cmp: |a, b| crate::details::share_ratio(a).total_cmp(&crate::details::share_ratio(b)),
+            show: |ui, f| right(ui, format!("{:.2}", crate::details::share_ratio(f))),
+        },
+        Col {
+            title: "Requests",
+            width: Column::initial(80.0),
+            cmp: |a, b| a.requests_all.cmp(&b.requests_all),
+            show: |ui, f| right(ui, format!("{} ({})", f.requests, f.requests_all)),
+        },
+        Col {
+            title: "Accepted",
+            width: Column::initial(80.0),
+            cmp: |a, b| a.accepts_all.cmp(&b.accepts_all),
+            show: |ui, f| right(ui, format!("{} ({})", f.accepts, f.accepts_all)),
+        },
+        Col {
+            title: "Priority",
+            width: Column::initial(90.0),
+            cmp: |a, b| a.priority.cmp(&b.priority),
+            show: |ui, f| {
+                ui.label(model::priority_text(f.priority));
+            },
+        },
+        Col {
+            title: "Complete sources",
+            width: Column::initial(70.0),
+            cmp: |a, b| {
+                (a.complete_sources_low, a.complete_sources_high)
+                    .cmp(&(b.complete_sources_low, b.complete_sources_high))
+            },
+            show: |ui, f| right(ui, f.complete_sources_text()),
+        },
+        Col {
+            title: "Folder",
+            width: Column::initial(220.0).clip(true),
+            cmp: |a, b| a.path.cmp(&b.path),
+            show: |ui, f| {
+                ui.label(RichText::new(&f.path).weak());
+            },
+        },
+        Col {
+            title: "Rating",
+            width: Column::initial(70.0),
+            cmp: |a, b| a.rating.cmp(&b.rating),
+            show: |ui, f| {
+                let stars = "★".repeat(usize::from(f.rating));
+                let r = ui.label(stars);
+                if !f.comment.is_empty() {
+                    r.on_hover_text(&f.comment);
+                }
+            },
+        },
+        Col {
+            title: "Speed",
+            width: Column::initial(80.0),
+            cmp: |a, b| a.upload_speed.cmp(&b.upload_speed),
+            show: |ui, f| {
+                // Blank under 1 kB/s, as aMule shows it.
+                let text = if f.upload_speed >= 1024 {
+                    fmt::speed(f.upload_speed)
+                } else {
+                    String::new()
+                };
+                let hint = format!("Uploading to {}, {} queued", f.uploading, f.on_queue);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(text).on_hover_text(hint);
+                });
+            },
+        },
+        Col {
+            title: "Shared since",
+            width: Column::initial(120.0),
+            cmp: |a, b| a.shared_since.cmp(&b.shared_since),
+            show: |ui, f| {
+                ui.label(fmt::date(f.shared_since)).on_hover_text("UTC");
+            },
+        },
+        Col {
+            title: "Last upload",
+            width: Column::initial(120.0),
+            cmp: |a, b| a.last_upload.cmp(&b.last_upload),
+            show: |ui, f| {
+                ui.label(fmt::date(f.last_upload)).on_hover_text("UTC");
+            },
+        },
+        Col {
+            title: "Verified",
+            width: Column::initial(150.0),
+            cmp: |a, b| {
+                (a.verify_date, a.verify_corrupt()).cmp(&(b.verify_date, b.verify_corrupt()))
+            },
+            show: |ui, f| {
+                let text = crate::details::verify_cell(f);
+                if f.verify_corrupt() {
+                    ui.colored_label(Color32::from_rgb(220, 60, 60), text)
+                        .on_hover_text(f.verify_corrupt_text());
+                } else {
+                    ui.label(text);
+                }
+            },
+        },
+        Col {
+            title: "Length",
+            width: Column::initial(80.0),
+            cmp: |a, b| a.media_length.cmp(&b.media_length),
+            show: |ui, f| {
+                ui.label(fmt::media_length(f.media_length));
+            },
+        },
+        Col {
+            title: "Bitrate",
+            width: Column::initial(80.0),
+            cmp: |a, b| a.media_bitrate.cmp(&b.media_bitrate),
+            show: |ui, f| {
+                if f.media_bitrate > 0 {
+                    ui.label(format!("{} kbps", f.media_bitrate));
+                }
+            },
+        },
+        Col {
+            title: "Codec",
+            width: Column::initial(80.0),
+            cmp: |a, b| a.media_codec.cmp(&b.media_codec),
+            show: |ui, f| {
+                ui.label(model::media_codec_label(&f.media_codec));
+            },
+        },
+        Col {
+            title: "Artist",
+            width: Column::initial(120.0).clip(true),
+            cmp: |a, b| by_name(&a.media_artist, &b.media_artist),
+            show: |ui, f| {
+                ui.label(&f.media_artist);
+            },
+        },
+        Col {
+            title: "Album",
+            width: Column::initial(120.0).clip(true),
+            cmp: |a, b| by_name(&a.media_album, &b.media_album),
+            show: |ui, f| {
+                ui.label(&f.media_album);
+            },
+        },
+        Col {
+            title: "Title",
+            width: Column::initial(140.0).clip(true),
+            cmp: |a, b| by_name(&a.media_title, &b.media_title),
+            show: |ui, f| {
+                ui.label(&f.media_title);
+            },
+        },
+        Col {
+            title: "Parts",
+            width: Column::initial(140.0),
+            cmp: |a, b| a.hashed_parts.cmp(&b.hashed_parts),
+            show: |ui, f| {
+                if let Some((mode, spans)) = crate::bars::shared_spans(f) {
+                    let hint = match mode {
+                        crate::bars::SharedBar::Hashing(done, all) => {
+                            format!("Hashing again: {done} of {all} parts")
+                        }
+                        crate::bars::SharedBar::Availability => {
+                            "Each part's sources: red none, darker blue more".to_owned()
+                        }
+                    };
+                    ui.scope(|ui| crate::bars::cell(ui, f.size, &spans))
+                        .response
+                        .on_hover_text(hint);
+                }
+            },
+        },
+        // `COLUMN_SHARED_TYPE`: its kind, by its extension.
+        Col {
+            title: "Type",
+            width: Column::initial(80.0),
+            cmp: |a, b| fmt::file_type(&a.name).cmp(fmt::file_type(&b.name)),
+            show: |ui, f| {
+                ui.label(fmt::file_type(&f.name));
+            },
+        },
+    ]
+}
+
+fn server_cols() -> Vec<Col<Server>> {
+    vec![
+        Col {
+            title: "Server name",
+            width: Column::remainder().at_least(160.0).clip(true),
+            cmp: |a, b| by_name(&a.name, &b.name),
+            show: |ui, s| {
+                ui.label(&s.name).on_hover_text(&s.description);
+            },
+        },
+        Col {
+            title: "Address",
+            width: Column::initial(150.0),
+            cmp: |a, b| server_id(a).cmp(&server_id(b)),
+            show: |ui, s| {
+                ui.label(s.address());
+            },
+        },
+        Col {
+            title: "Country",
+            width: Column::initial(60.0),
+            cmp: |a, b| a.country.cmp(&b.country),
+            show: |ui, s| {
+                ui.label(&s.country);
+            },
+        },
+        Col {
+            title: "Users",
+            width: Column::initial(80.0),
+            cmp: |a, b| a.users.cmp(&b.users),
+            show: |ui, s| right(ui, s.users.to_string()),
+        },
+        Col {
+            title: "Max users",
+            width: Column::initial(80.0),
+            cmp: |a, b| a.max_users.cmp(&b.max_users),
+            show: |ui, s| right(ui, s.max_users.to_string()),
+        },
+        Col {
+            title: "Files",
+            width: Column::initial(90.0),
+            cmp: |a, b| a.files.cmp(&b.files),
+            show: |ui, s| right(ui, s.files.to_string()),
+        },
+        Col {
+            title: "Ping",
+            width: Column::initial(60.0),
+            cmp: |a, b| a.ping.cmp(&b.ping),
+            show: |ui, s| {
+                right(
+                    ui,
+                    if s.ping > 0 {
+                        s.ping.to_string()
+                    } else {
+                        String::new()
+                    },
+                )
+            },
+        },
+        Col {
+            title: "Priority",
+            width: Column::initial(70.0),
+            cmp: |a, b| a.priority.cmp(&b.priority),
+            show: |ui, s| {
+                ui.label(s.priority_text());
+            },
+        },
+        Col {
+            title: "Failed",
+            width: Column::initial(50.0),
+            cmp: |a, b| a.failed.cmp(&b.failed),
+            show: |ui, s| right(ui, s.failed.to_string()),
+        },
+        Col {
+            title: "Version",
+            width: Column::initial(80.0),
+            cmp: |a, b| a.version.cmp(&b.version),
+            show: |ui, s| {
+                ui.label(&s.version);
+            },
+        },
+        Col {
+            title: "Soft files",
+            width: Column::initial(70.0),
+            cmp: |a, b| a.soft_files.cmp(&b.soft_files),
+            show: |ui, s| {
+                if s.soft_files > 0 {
+                    right(ui, s.soft_files.to_string());
+                }
+            },
+        },
+        Col {
+            title: "Hard files",
+            width: Column::initial(70.0),
+            cmp: |a, b| a.hard_files.cmp(&b.hard_files),
+            show: |ui, s| {
+                if s.hard_files > 0 {
+                    right(ui, s.hard_files.to_string());
+                }
+            },
+        },
+        Col {
+            title: "TCP flags",
+            width: Column::initial(70.0),
+            cmp: |a, b| a.tcp_flags.cmp(&b.tcp_flags),
+            show: |ui, s| {
+                ui.monospace(s.tcp_flags_text()).on_hover_text(
+                    "c compression, n new tags, u Unicode, r related search, \
+                     t type tags as integers, l large files, o obfuscation",
+                );
+            },
+        },
+        Col {
+            title: "UDP flags",
+            width: Column::initial(70.0),
+            cmp: |a, b| a.udp_flags.cmp(&b.udp_flags),
+            show: |ui, s| {
+                ui.monospace(s.udp_flags_text()).on_hover_text(
+                    "g extended get sources, f extended get files, n new tags, \
+                     u Unicode, G get sources 2, l large files, o UDP obfuscation, \
+                     O TCP obfuscation",
+                );
+            },
+        },
+        // `COLUMN_SERVER_DESC`: what the server says of itself.
+        Col {
+            title: "Description",
+            width: Column::initial(180.0).clip(true),
+            cmp: |a, b| table::by_name(&a.description, &b.description),
+            show: |ui, s| {
+                ui.label(&s.description);
+            },
+        },
+        // `COLUMN_SERVER_STATIC`: kept in the static list.
+        Col {
+            title: "Static",
+            width: Column::initial(50.0),
+            cmp: |a, b| a.is_static.cmp(&b.is_static),
+            show: |ui, s| {
+                ui.label(if s.is_static { "Yes" } else { "No" });
+            },
+        },
+        // `COLUMN_SERVER_PORT`: sorted as a number.
+        Col {
+            title: "Port",
+            width: Column::initial(55.0),
+            cmp: |a, b| a.port.cmp(&b.port),
+            show: |ui, s| right(ui, s.port.to_string()),
+        },
+    ]
+}
+
+/// The shared files' column titles, in their order.
+#[cfg(test)]
+pub fn shared_titles() -> Vec<&'static str> {
+    shared_cols().iter().map(|c| c.title).collect()
+}
+
+/// The servers' column titles, in their order.
+#[cfg(test)]
+pub fn server_titles() -> Vec<&'static str> {
+    server_cols().iter().map(|c| c.title).collect()
 }
 
 impl App {
@@ -902,12 +1317,17 @@ impl App {
                     let [_, r, g, b] = c.color.to_be_bytes();
                     (c.title.clone(), Some(Color32::from_rgb(r, g, b)))
                 };
-                let n = self
+                let files: Vec<&PartFile> = self
                     .downloads
                     .iter()
                     .filter(|f| in_category(f, c.index))
-                    .count();
-                let mut text = RichText::new(format!("{name} ({n})"));
+                    .collect();
+                let n = files.len();
+                let mut text = RichText::new(category_tab_text(
+                    &name,
+                    &files,
+                    self.settings.category_infos,
+                ));
                 if let Some(col) = color.filter(|_| c.color != 0) {
                     text = text.color(col);
                 }
@@ -1121,7 +1541,8 @@ impl App {
                 // progress column (`GetAvailablePartCount`).
                 cmp: |(a, ..), (b, ..)| a.parts_had(u64::MAX).cmp(&b.parts_had(u64::MAX)),
                 show: |ui, (c, _, bar)| {
-                    if let Some((size, spans)) = bar {
+                    if let Some((size, spans)) = bar.as_ref().filter(|_| crate::bars::bars_shown())
+                    {
                         let parts = size.div_ceil(crate::bars::PARTSIZE).max(1);
                         let r = crate::bars::cell(ui, *size, spans);
                         if let Some(n) = c.parts_had(parts) {
@@ -1442,9 +1863,69 @@ impl App {
                     n(a).cmp(&n(b))
                 },
                 show: |ui, (_, bar)| {
-                    if let Some((size, spans)) = bar {
+                    if let Some((size, spans)) = bar.as_ref().filter(|_| crate::bars::bars_shown())
+                    {
                         crate::bars::cell(ui, *size, spans);
                     }
+                },
+            },
+            // `COLUMN_CLIENTS_DOWN_SPEED`: what it sends us now.
+            Col {
+                title: "Download speed",
+                width: Column::initial(90.0),
+                cmp: |(a, _), (b, _)| a.down_speed.total_cmp(&b.down_speed),
+                show: |ui, (c, _)| {
+                    if c.down_speed > 0.001 {
+                        right(ui, fmt::speed((c.down_speed * 1024.0) as u64));
+                    }
+                },
+            },
+            // `COLUMN_CLIENTS_SESSION_DOWN`: what it sent us this session.
+            Col {
+                title: "Downloaded",
+                width: Column::initial(85.0),
+                cmp: |(a, _), (b, _)| a.transferred_down.cmp(&b.transferred_down),
+                show: |ui, (c, _)| right(ui, fmt::bytes(c.transferred_down)),
+            },
+            // `COLUMN_CLIENTS_TOTAL_UP`: what we sent it, all sessions.
+            Col {
+                title: "Total uploaded",
+                width: Column::initial(95.0),
+                cmp: |(a, _), (b, _)| a.uploaded_total.cmp(&b.uploaded_total),
+                show: |ui, (c, _)| right(ui, fmt::bytes(c.uploaded_total)),
+            },
+            // `COLUMN_CLIENTS_TOTAL_DOWN`: what it sent us, all sessions.
+            Col {
+                title: "Total downloaded",
+                width: Column::initial(105.0),
+                cmp: |(a, _), (b, _)| a.downloaded_total.cmp(&b.downloaded_total),
+                show: |ui, (c, _)| right(ui, fmt::bytes(c.downloaded_total)),
+            },
+            // `COLUMN_CLIENTS_RATIO`: the DL/UP modifier its credits earn.
+            Col {
+                title: "DL/UP modifier",
+                width: Column::initial(90.0),
+                cmp: |(a, _), (b, _)| {
+                    a.score_ratio
+                        .partial_cmp(&b.score_ratio)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                },
+                show: |ui, (c, _)| {
+                    if let Some(r) = c.score_ratio {
+                        right(ui, format!("{r:.2}"));
+                    }
+                },
+            },
+            // `COLUMN_CLIENTS_ORIGIN`: where we learnt of it.
+            Col {
+                title: "Origin",
+                width: Column::initial(100.0),
+                cmp: |(a, _), (b, _)| {
+                    remule_ec::updates::source_from_text(a.source_from)
+                        .cmp(remule_ec::updates::source_from_text(b.source_from))
+                },
+                show: |ui, (c, _)| {
+                    ui.label(remule_ec::updates::source_from_text(c.source_from));
                 },
             },
         ];
@@ -1613,6 +2094,17 @@ impl App {
                 cmp: |a, b| (a.0.ip, a.0.port).cmp(&(b.0.ip, b.0.port)),
                 show: |ui, (k, _)| {
                     ui.label(k.address());
+                },
+            },
+            // `COLUMN_HISTORY_FIRST_SEEN`: blank for an older record.
+            Col {
+                title: "First seen",
+                width: Column::initial(100.0),
+                cmp: |a, b| a.0.first_seen.cmp(&b.0.first_seen),
+                show: |ui, (k, _)| {
+                    if let Some(t) = k.first_seen.filter(|&t| t > 0) {
+                        ui.label(crate::details::ago(t, crate::details::now()));
+                    }
                 },
             },
         ];
@@ -2086,213 +2578,7 @@ impl App {
             });
         });
         ui.separator();
-        let cols: Vec<Col<SharedFile>> = vec![
-            Col {
-                title: "File name",
-                width: Column::remainder().at_least(200.0).clip(true),
-                cmp: |a, b| by_name(&a.name, &b.name),
-                show: |ui, f| {
-                    ui.label(&f.name).on_hover_text(&f.path);
-                },
-            },
-            Col {
-                title: "Size",
-                width: Column::initial(80.0),
-                cmp: |a, b| a.size.cmp(&b.size),
-                show: |ui, f| right(ui, fmt::bytes(f.size)),
-            },
-            Col {
-                title: "Transferred",
-                width: Column::initial(130.0),
-                cmp: |a, b| a.transferred_all.cmp(&b.transferred_all),
-                show: |ui, f| {
-                    right(
-                        ui,
-                        format!(
-                            "{} ({})",
-                            fmt::bytes(f.transferred),
-                            fmt::bytes(f.transferred_all)
-                        ),
-                    )
-                },
-            },
-            Col {
-                title: "Ratio",
-                width: Column::initial(60.0),
-                cmp: |a, b| {
-                    crate::details::share_ratio(a).total_cmp(&crate::details::share_ratio(b))
-                },
-                show: |ui, f| right(ui, format!("{:.2}", crate::details::share_ratio(f))),
-            },
-            Col {
-                title: "Requests",
-                width: Column::initial(80.0),
-                cmp: |a, b| a.requests_all.cmp(&b.requests_all),
-                show: |ui, f| right(ui, format!("{} ({})", f.requests, f.requests_all)),
-            },
-            Col {
-                title: "Accepted",
-                width: Column::initial(80.0),
-                cmp: |a, b| a.accepts_all.cmp(&b.accepts_all),
-                show: |ui, f| right(ui, format!("{} ({})", f.accepts, f.accepts_all)),
-            },
-            Col {
-                title: "Priority",
-                width: Column::initial(90.0),
-                cmp: |a, b| a.priority.cmp(&b.priority),
-                show: |ui, f| {
-                    ui.label(model::priority_text(f.priority));
-                },
-            },
-            Col {
-                title: "Complete sources",
-                width: Column::initial(70.0),
-                cmp: |a, b| {
-                    (a.complete_sources_low, a.complete_sources_high)
-                        .cmp(&(b.complete_sources_low, b.complete_sources_high))
-                },
-                show: |ui, f| right(ui, f.complete_sources_text()),
-            },
-            Col {
-                title: "Folder",
-                width: Column::initial(220.0).clip(true),
-                cmp: |a, b| a.path.cmp(&b.path),
-                show: |ui, f| {
-                    ui.label(RichText::new(&f.path).weak());
-                },
-            },
-            Col {
-                title: "Rating",
-                width: Column::initial(70.0),
-                cmp: |a, b| a.rating.cmp(&b.rating),
-                show: |ui, f| {
-                    let stars = "★".repeat(usize::from(f.rating));
-                    let r = ui.label(stars);
-                    if !f.comment.is_empty() {
-                        r.on_hover_text(&f.comment);
-                    }
-                },
-            },
-            Col {
-                title: "Speed",
-                width: Column::initial(80.0),
-                cmp: |a, b| a.upload_speed.cmp(&b.upload_speed),
-                show: |ui, f| {
-                    // Blank under 1 kB/s, as aMule shows it.
-                    let text = if f.upload_speed >= 1024 {
-                        fmt::speed(f.upload_speed)
-                    } else {
-                        String::new()
-                    };
-                    let hint = format!("Uploading to {}, {} queued", f.uploading, f.on_queue);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(text).on_hover_text(hint);
-                    });
-                },
-            },
-            Col {
-                title: "Shared since",
-                width: Column::initial(120.0),
-                cmp: |a, b| a.shared_since.cmp(&b.shared_since),
-                show: |ui, f| {
-                    ui.label(fmt::date(f.shared_since)).on_hover_text("UTC");
-                },
-            },
-            Col {
-                title: "Last upload",
-                width: Column::initial(120.0),
-                cmp: |a, b| a.last_upload.cmp(&b.last_upload),
-                show: |ui, f| {
-                    ui.label(fmt::date(f.last_upload)).on_hover_text("UTC");
-                },
-            },
-            Col {
-                title: "Verified",
-                width: Column::initial(150.0),
-                cmp: |a, b| {
-                    (a.verify_date, a.verify_corrupt()).cmp(&(b.verify_date, b.verify_corrupt()))
-                },
-                show: |ui, f| {
-                    let text = crate::details::verify_cell(f);
-                    if f.verify_corrupt() {
-                        ui.colored_label(Color32::from_rgb(220, 60, 60), text)
-                            .on_hover_text(f.verify_corrupt_text());
-                    } else {
-                        ui.label(text);
-                    }
-                },
-            },
-            Col {
-                title: "Length",
-                width: Column::initial(80.0),
-                cmp: |a, b| a.media_length.cmp(&b.media_length),
-                show: |ui, f| {
-                    ui.label(fmt::media_length(f.media_length));
-                },
-            },
-            Col {
-                title: "Bitrate",
-                width: Column::initial(80.0),
-                cmp: |a, b| a.media_bitrate.cmp(&b.media_bitrate),
-                show: |ui, f| {
-                    if f.media_bitrate > 0 {
-                        ui.label(format!("{} kbps", f.media_bitrate));
-                    }
-                },
-            },
-            Col {
-                title: "Codec",
-                width: Column::initial(80.0),
-                cmp: |a, b| a.media_codec.cmp(&b.media_codec),
-                show: |ui, f| {
-                    ui.label(model::media_codec_label(&f.media_codec));
-                },
-            },
-            Col {
-                title: "Artist",
-                width: Column::initial(120.0).clip(true),
-                cmp: |a, b| by_name(&a.media_artist, &b.media_artist),
-                show: |ui, f| {
-                    ui.label(&f.media_artist);
-                },
-            },
-            Col {
-                title: "Album",
-                width: Column::initial(120.0).clip(true),
-                cmp: |a, b| by_name(&a.media_album, &b.media_album),
-                show: |ui, f| {
-                    ui.label(&f.media_album);
-                },
-            },
-            Col {
-                title: "Title",
-                width: Column::initial(140.0).clip(true),
-                cmp: |a, b| by_name(&a.media_title, &b.media_title),
-                show: |ui, f| {
-                    ui.label(&f.media_title);
-                },
-            },
-            Col {
-                title: "Parts",
-                width: Column::initial(140.0),
-                cmp: |a, b| a.hashed_parts.cmp(&b.hashed_parts),
-                show: |ui, f| {
-                    if let Some((mode, spans)) = crate::bars::shared_spans(f) {
-                        let hint = match mode {
-                            crate::bars::SharedBar::Hashing(done, all) => {
-                                format!("Hashing again: {done} of {all} parts")
-                            }
-                            crate::bars::SharedBar::Availability => {
-                                "Each part's sources: red none, darker blue more".to_owned()
-                            }
-                        };
-                        ui.scope(|ui| crate::bars::cell(ui, f.size, &spans))
-                            .response
-                            .on_hover_text(hint);
-                    }
-                },
-            },
-        ];
+        let cols = shared_cols();
         let mut copy_links = None;
         let mut prio = None;
         let mut comment = None;
@@ -2881,130 +3167,7 @@ impl App {
             .as_ref()
             .filter(|_| conn.ed2k_connected())
             .map(server_id);
-        let cols: Vec<Col<Server>> = vec![
-            Col {
-                title: "Server name",
-                width: Column::remainder().at_least(160.0).clip(true),
-                cmp: |a, b| by_name(&a.name, &b.name),
-                show: |ui, s| {
-                    ui.label(&s.name).on_hover_text(&s.description);
-                },
-            },
-            Col {
-                title: "Address",
-                width: Column::initial(150.0),
-                cmp: |a, b| server_id(a).cmp(&server_id(b)),
-                show: |ui, s| {
-                    ui.label(s.address());
-                },
-            },
-            Col {
-                title: "Country",
-                width: Column::initial(60.0),
-                cmp: |a, b| a.country.cmp(&b.country),
-                show: |ui, s| {
-                    ui.label(&s.country);
-                },
-            },
-            Col {
-                title: "Users",
-                width: Column::initial(80.0),
-                cmp: |a, b| a.users.cmp(&b.users),
-                show: |ui, s| right(ui, s.users.to_string()),
-            },
-            Col {
-                title: "Max users",
-                width: Column::initial(80.0),
-                cmp: |a, b| a.max_users.cmp(&b.max_users),
-                show: |ui, s| right(ui, s.max_users.to_string()),
-            },
-            Col {
-                title: "Files",
-                width: Column::initial(90.0),
-                cmp: |a, b| a.files.cmp(&b.files),
-                show: |ui, s| right(ui, s.files.to_string()),
-            },
-            Col {
-                title: "Ping",
-                width: Column::initial(60.0),
-                cmp: |a, b| a.ping.cmp(&b.ping),
-                show: |ui, s| {
-                    right(
-                        ui,
-                        if s.ping > 0 {
-                            s.ping.to_string()
-                        } else {
-                            String::new()
-                        },
-                    )
-                },
-            },
-            Col {
-                title: "Priority",
-                width: Column::initial(70.0),
-                cmp: |a, b| a.priority.cmp(&b.priority),
-                show: |ui, s| {
-                    ui.label(s.priority_text());
-                },
-            },
-            Col {
-                title: "Failed",
-                width: Column::initial(50.0),
-                cmp: |a, b| a.failed.cmp(&b.failed),
-                show: |ui, s| right(ui, s.failed.to_string()),
-            },
-            Col {
-                title: "Version",
-                width: Column::initial(80.0),
-                cmp: |a, b| a.version.cmp(&b.version),
-                show: |ui, s| {
-                    ui.label(&s.version);
-                },
-            },
-            Col {
-                title: "Soft files",
-                width: Column::initial(70.0),
-                cmp: |a, b| a.soft_files.cmp(&b.soft_files),
-                show: |ui, s| {
-                    if s.soft_files > 0 {
-                        right(ui, s.soft_files.to_string());
-                    }
-                },
-            },
-            Col {
-                title: "Hard files",
-                width: Column::initial(70.0),
-                cmp: |a, b| a.hard_files.cmp(&b.hard_files),
-                show: |ui, s| {
-                    if s.hard_files > 0 {
-                        right(ui, s.hard_files.to_string());
-                    }
-                },
-            },
-            Col {
-                title: "TCP flags",
-                width: Column::initial(70.0),
-                cmp: |a, b| a.tcp_flags.cmp(&b.tcp_flags),
-                show: |ui, s| {
-                    ui.monospace(s.tcp_flags_text()).on_hover_text(
-                        "c compression, n new tags, u Unicode, r related search, \
-                         t type tags as integers, l large files, o obfuscation",
-                    );
-                },
-            },
-            Col {
-                title: "UDP flags",
-                width: Column::initial(70.0),
-                cmp: |a, b| a.udp_flags.cmp(&b.udp_flags),
-                show: |ui, s| {
-                    ui.monospace(s.udp_flags_text()).on_hover_text(
-                        "g extended get sources, f extended get files, n new tags, \
-                         u Unicode, G get sources 2, l large files, o UDP obfuscation, \
-                         O TCP obfuscation",
-                    );
-                },
-            },
-        ];
+        let cols = server_cols();
 
         let log_height = (ui.available_height() * 0.35).max(120.0);
         let table_height = ui.available_height() - log_height - 40.0;
@@ -3347,6 +3510,23 @@ impl App {
                 copy(ui, lines.join("\n"));
                 self.notify(true, format!("{} line(s) copied", lines.len()));
             }
+            // The lines shown, to a text file (in the home folder to start).
+            if ui
+                .add_enabled(!lines.is_empty(), egui::Button::new("Save…"))
+                .on_hover_text("Save the lines shown to a text file")
+                .clicked()
+            {
+                let dir = std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_default();
+                let name = log_file_name(crate::details::now());
+                self.log_save = Some((
+                    dir.join(name).display().to_string(),
+                    lines.join("\n") + "\n",
+                    false,
+                ));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Clear").clicked() {
                     if self.show_server_info {
@@ -3452,6 +3632,60 @@ impl App {
     }
 
     // ------------------------------------------------------- Searches ---
+
+    /// Where the log's lines go: a file there replaced only when told to.
+    pub fn log_save_dialog(&mut self, ctx: &egui::Context) {
+        let Some((path, text, overwrite)) = &mut self.log_save else {
+            return;
+        };
+        let mut done = None;
+        let mut close = false;
+        egui::Window::new("Save the log")
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(format!("{} line(s).", text.lines().count()));
+                ui.horizontal(|ui| {
+                    ui.label("Save as");
+                    ui.add(egui::TextEdit::singleline(path).desired_width(360.0));
+                });
+                let target = std::path::PathBuf::from(path.trim());
+                let exists = target.exists();
+                if exists {
+                    ui.checkbox(overwrite, format!("Replace '{}'", target.display()));
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !path.trim().is_empty() && (!exists || *overwrite),
+                            egui::Button::new("Save"),
+                        )
+                        .clicked()
+                    {
+                        done = Some(
+                            std::fs::write(&target, text.as_bytes())
+                                .map(|()| format!("The log was saved to {}", target.display()))
+                                .map_err(|e| format!("Could not save {}: {e}", target.display())),
+                        );
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if let Some(r) = done {
+            match r {
+                Ok(t) => {
+                    self.notify(true, t);
+                    close = true;
+                }
+                Err(e) => self.notify(false, e),
+            }
+        }
+        if close {
+            self.log_save = None;
+        }
+    }
 
     /// `OnExportCollection`'s dialog: where the selected shared files'
     /// links go, as a text collection; a file there replaced only when
@@ -3610,6 +3844,15 @@ impl App {
                     )
                     .clicked();
             }
+            // `OnBnClickedReset`: the fields cleared, the search kind and
+            // the category kept.
+            if ui
+                .add_enabled(!self.search.is_reset(), egui::Button::new("Reset"))
+                .on_hover_text("Clear the name and the filters")
+                .clicked()
+            {
+                self.search.reset();
+            }
         });
         ui.collapsing("Filters", |ui| {
             ui.horizontal(|ui| {
@@ -3729,10 +3972,12 @@ impl App {
                         max_size,
                         availability,
                     };
-                    crate::app::remember_search(
-                        &mut self.settings.search_history,
-                        &self.search.text,
-                    );
+                    if self.settings.keep_search_history {
+                        crate::app::remember_search(
+                            &mut self.settings.search_history,
+                            &self.search.text,
+                        );
+                    }
                     self.search_results.clear();
                     self.queued_here.clear();
                     self.search.running = true;
@@ -3981,6 +4226,26 @@ impl App {
                 show: |ui, r| {
                     if let Some(p) = r.from_peer() {
                         ui.label(RichText::new(p).weak());
+                    }
+                },
+            },
+            // `COL_TYPE`: its kind, by its extension.
+            Col {
+                title: "Type",
+                width: Column::initial(80.0),
+                cmp: |a, b| fmt::file_type(&a.name).cmp(fmt::file_type(&b.name)),
+                show: |ui, r| {
+                    ui.label(fmt::file_type(&r.name));
+                },
+            },
+            // `COL_RATING`: what its sources rate it, blank when none do.
+            Col {
+                title: "Rating",
+                width: Column::initial(90.0),
+                cmp: |a, b| a.rating.cmp(&b.rating),
+                show: |ui, r| {
+                    if r.rating > 0 {
+                        ui.label(model::rate_string(r.rating));
                     }
                 },
             },
@@ -4244,6 +4509,46 @@ impl App {
                         ui.selectable_value(&mut self.graph_span, secs, label);
                     }
                 });
+            // The lines' colours, first, second and third line of each
+            // graph (`CStatisticsDlg`'s colour list).
+            ui.separator();
+            ui.label("colours");
+            for c in self.settings.graph_colours.iter_mut() {
+                ui.color_edit_button_srgb(c);
+            }
+            if ui
+                .small_button("↺")
+                .on_hover_text("The colours as they were")
+                .clicked()
+            {
+                self.settings.graph_colours = crate::app::GRAPH_COLOURS;
+            }
+            if self.graph_kind == crate::app::GraphKind::Connections {
+                ui.separator();
+                ui.label("scale");
+                ui.add(egui::DragValue::new(&mut self.settings.connections_scale).range(2..=200))
+                    .on_hover_text("The connections shown at the top of the graph, at least");
+            }
+            // aMule's graph "Update delay" (`StatGraphsInterval`).
+            ui.separator();
+            ui.label("new points every");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut self.settings.graph_seconds)
+                        .range(0..=120)
+                        .custom_formatter(|v, _| {
+                            if v == 0.0 {
+                                "never".to_owned()
+                            } else {
+                                format!("{v} s")
+                            }
+                        }),
+                )
+                .on_hover_text("How often the graphs ask the daemon for new points (0: they stop)")
+                .changed()
+            {
+                self.worker.set_graph_every(self.settings.graph_seconds);
+            }
             if self.graph_kind.has_running_average() {
                 ui.separator();
                 ui.label("running average over");
@@ -4271,11 +4576,16 @@ impl App {
             .graph_session
             .map(|t| kind.averages(&t))
             .unwrap_or_default();
-        const COLORS: [Color32; 3] = [
-            Color32::from_rgb(70, 140, 220),
-            Color32::from_rgb(220, 120, 50),
-            Color32::from_rgb(90, 170, 90),
-        ];
+        // The lines' colours, as chosen (aMule's graph colours).
+        let colours = self.settings.graph_colours;
+        let line_colours: [Color32; 3] = colours.map(|[r, g, b]| Color32::from_rgb(r, g, b));
+        // aMule's "Connections Graph Scale" (`VariousStatisticsMaxValue`):
+        // the connections graph's height at least that many.
+        let top = if kind == crate::app::GraphKind::Connections {
+            f64::from(self.settings.connections_scale)
+        } else {
+            0.0
+        };
         Plot::new(("graph", kind.label()))
             .height(graph_h)
             .legend(Legend::default())
@@ -4283,6 +4593,7 @@ impl App {
             .allow_zoom(false)
             .allow_scroll(false)
             .include_y(0.0)
+            .include_y(top)
             .y_axis_label(kind.unit())
             .x_axis_formatter(|m, _| {
                 let s = m.value.max(0.0) as u64;
@@ -4299,7 +4610,7 @@ impl App {
                     p.line(
                         Line::new(points)
                             .name(*name)
-                            .color(COLORS[i % COLORS.len()])
+                            .color(line_colours[i % line_colours.len()])
                             .width(2.0_f32),
                     );
                 }
@@ -4316,7 +4627,7 @@ impl App {
                         p.line(
                             Line::new(avg)
                                 .name(format!("{name} (running average)"))
-                                .color(COLORS[i % COLORS.len()].gamma_multiply(0.6))
+                                .color(line_colours[i % line_colours.len()].gamma_multiply(0.6))
                                 .width(1.0_f32),
                         );
                     }
@@ -4327,7 +4638,7 @@ impl App {
                     p.hline(
                         HLine::new(*v)
                             .name(*name)
-                            .color(COLORS[i % COLORS.len()].gamma_multiply(0.7))
+                            .color(line_colours[i % line_colours.len()].gamma_multiply(0.7))
                             .style(LineStyle::dashed_loose()),
                     );
                 }
@@ -4487,6 +4798,20 @@ impl App {
             if r.changed() {
                 self.worker.set_tree_cap(self.settings.client_versions);
             }
+            // aMule's tree "Update delay" (`statsInterval`).
+            ui.separator();
+            ui.label("Read every");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut self.settings.tree_seconds)
+                        .range(5..=100)
+                        .suffix(" s"),
+                )
+                .on_hover_text("How often the tree is read again while it is shown")
+                .changed()
+            {
+                self.worker.set_tree_every(self.settings.tree_seconds);
+            }
         });
         match &self.stats_tree {
             None => {
@@ -4603,6 +4928,17 @@ pub fn preview_label(f: &PartFile) -> String {
         f.file_name.clone()
     };
     format!("Preview [{part}]")
+}
+
+/// The name a saved log is offered under: timestamped (UTC), so saves
+/// sit side by side.
+pub fn log_file_name(now: u64) -> String {
+    let stamp: String = crate::fmt::date(now)
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect();
+    let (day, time) = stamp.split_at(stamp.len().min(8));
+    format!("remule-log-{day}-{time}{:02}.txt", now % 60)
 }
 
 /// The completed downloads among `files`, as the shared files they
@@ -4862,6 +5198,23 @@ fn friend_id(f: &remule_ec::updates::Friend) -> u64 {
 }
 
 /// "a.b.c.d:port" as the four bytes and the port.
+/// A user hash typed: 32 hex digits, or none (all zero, as an unknown
+/// one is sent); None for anything else.
+pub(crate) fn parse_user_hash(s: &str) -> Option<model::Hash> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Some([0; 16]);
+    }
+    if s.len() != 32 || !s.is_ascii() {
+        return None;
+    }
+    let mut h = [0u8; 16];
+    for (i, b) in h.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(h)
+}
+
 pub(crate) fn parse_peer(s: &str) -> Option<([u8; 4], u16)> {
     let a: std::net::SocketAddrV4 = s.trim().parse().ok()?;
     Some((a.ip().octets(), a.port()))
@@ -4939,20 +5292,34 @@ impl App {
                     .hint_text("name (optional)")
                     .desired_width(130.0),
             );
+            // `CAddFriend`'s user hash: optional, 32 hex digits.
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_friend_hash)
+                    .hint_text("user hash (optional)")
+                    .desired_width(150.0),
+            );
             let peer = parse_peer(&self.new_friend_addr);
+            let hash = parse_user_hash(&self.new_friend_hash);
             if ui
-                .add_enabled(peer.is_some(), egui::Button::new("Add friend"))
+                .add_enabled(
+                    peer.is_some() && hash.is_some(),
+                    egui::Button::new("Add friend"),
+                )
+                .on_disabled_hover_text(
+                    "An address as ip:port, and a user hash of 32 hex digits or none",
+                )
                 .clicked()
             {
-                if let Some((ip, port)) = peer {
+                if let (Some((ip, port)), Some(hash)) = (peer, hash) {
                     let name = self.new_friend_name.trim().to_owned();
                     self.worker.job(move |c| {
-                        c.friend_add(ip, port, &name)
+                        c.friend_add_peer(hash, ip, port, &name)
                             .map(|()| "Friend added".to_owned())
                     });
                 }
                 self.new_friend_addr.clear();
                 self.new_friend_name.clear();
+                self.new_friend_hash.clear();
             }
         });
         ui.separator();
@@ -5242,6 +5609,51 @@ mod state_tests {
             .collect();
         let out = super::completed_shared(&[&done, &going, &gone], &shared);
         assert_eq!(out.iter().map(|s| s.ecid).collect::<Vec<_>>(), [1]);
+    }
+
+    /// A saved log is named by when it was saved.
+    #[test]
+    fn a_saved_log_is_named_by_its_time() {
+        assert_eq!(
+            super::log_file_name(86_400 + 3_661),
+            "remule-log-19700102-010101.txt"
+        );
+    }
+
+    /// A user hash is 32 hex digits, or left out.
+    #[test]
+    fn a_friends_hash_is_read() {
+        assert_eq!(super::parse_user_hash(""), Some([0; 16]));
+        assert_eq!(super::parse_user_hash(&"aB".repeat(16)), Some([0xab; 16]));
+        assert_eq!(super::parse_user_hash("abc"), None);
+        assert_eq!(super::parse_user_hash(&"zz".repeat(16)), None);
+    }
+
+    /// A tab counts its receiving downloads and all of them, when asked.
+    #[test]
+    fn category_tabs_count_as_amule_counts() {
+        let a = PartFile {
+            sources_xfer: 2,
+            ..Default::default()
+        };
+        let b = PartFile::default();
+        assert_eq!(
+            super::category_tab_text("Films", &[&a, &b], true),
+            "Films (1/2)"
+        );
+        assert_eq!(super::category_tab_text("Films", &[&a, &b], false), "Films");
+    }
+
+    /// The part number as aMule shows it, none once complete.
+    #[test]
+    fn the_part_number_is_shown_while_downloading() {
+        let mut f = PartFile {
+            part_met_id: 7,
+            ..Default::default()
+        };
+        assert_eq!(super::part_text(&f), "007");
+        f.status = PS_COMPLETE;
+        assert_eq!(super::part_text(&f), "");
     }
 
     /// Auto checked for a priority the daemon sets itself.

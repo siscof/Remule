@@ -78,6 +78,8 @@ pub enum Update {
     Nick(String),
     /// What our links name us by, asked at login.
     Identity(crate::links::Identity),
+    /// The EC password changed to this digest.
+    EcPassword(String),
     /// "More" asked of a search (0: the current one): whether it can be
     /// widened again, when the daemon tells.
     SearchMore {
@@ -102,6 +104,31 @@ pub enum Update {
     },
 }
 
+/// The nick, and what our links name us by: the general and connection
+/// settings and the obfuscation ones (left empty where not told).
+fn identity_of(c: &mut Client) -> (String, crate::links::Identity) {
+    let core = c.core_prefs().unwrap_or_default();
+    let crypt = c
+        .security_prefs()
+        .map(|p| {
+            (
+                p.obfuscation_supported,
+                p.obfuscation_requested,
+                p.obfuscation_required,
+            )
+        })
+        .unwrap_or_default();
+    (
+        core.nick,
+        crate::links::Identity {
+            hostname: core.hostname,
+            port: core.tcp_port,
+            user_hash: core.user_hash,
+            crypt,
+        },
+    )
+}
+
 /// A command to run against the daemon. Returns the text to show on success.
 pub type Job = Box<dyn FnOnce(&mut Client) -> Result<String, Error> + Send>;
 
@@ -117,6 +144,8 @@ enum Cmd {
     /// Everything fetched again at the next poll.
     RefreshAll,
     LoadPrefs,
+    EcPassword(String),
+    Identity,
     ClientHistory,
     KadLookups,
     KadDistribution,
@@ -124,6 +153,8 @@ enum Cmd {
     /// Show this search's results (0: the current search's).
     SearchTab(u32),
     TreeCap(u8),
+    GraphEvery(u8),
+    TreeEvery(u8),
     ChatSend(remule_ec::chat::ChatTarget, String),
     ChatClose(remule_ec::chat::ChatTarget),
     ChatCaptcha(remule_ec::chat::ChatTarget, u32, String),
@@ -187,6 +218,18 @@ impl Worker {
 
     /// The client versions each list of the statistics tree shows (0:
     /// all), the tree asked again.
+    /// How often the graphs are asked for, seconds (aMule's
+    /// `StatGraphsInterval`; 0: not at all).
+    pub fn set_graph_every(&self, secs: u8) {
+        let _ = self.tx.send(Cmd::GraphEvery(secs));
+    }
+
+    /// How often the statistics tree is asked for while shown, seconds
+    /// (aMule's `statsInterval`).
+    pub fn set_tree_every(&self, secs: u8) {
+        let _ = self.tx.send(Cmd::TreeEvery(secs));
+    }
+
     pub fn set_tree_cap(&self, cap: u8) {
         let _ = self.tx.send(Cmd::TreeCap(cap));
     }
@@ -194,6 +237,18 @@ impl Worker {
     /// The search tab shown (0: the current search).
     pub fn set_search_tab(&self, id: u32) {
         let _ = self.tx.send(Cmd::SearchTab(id));
+    }
+
+    /// Our nick and what our links name us by, read again (after the
+    /// preferences changed).
+    pub fn reload_identity(&self) {
+        let _ = self.tx.send(Cmd::Identity);
+    }
+
+    /// The EC password changed to `digest` (answered with
+    /// [`Update::EcPassword`] once the daemon took it).
+    pub fn set_ec_password(&self, digest: String) {
+        let _ = self.tx.send(Cmd::EcPassword(digest));
     }
 
     /// Read the settings (answered with [`Update::Prefs`]).
@@ -271,6 +326,8 @@ struct Loop {
     search_tab: u32,
     /// The client versions each list of the statistics tree shows (0: all).
     tree_cap: u8,
+    graph_every: u8,
+    tree_every: u8,
     /// The newest graph point had (0: none yet, so all the daemon has).
     graphs_last: f64,
     /// How many points to ask for: what the daemon says it can answer,
@@ -311,6 +368,8 @@ impl Loop {
             updates: Default::default(),
             search_tab: 0,
             tree_cap: 0,
+            graph_every: 3,
+            tree_every: 30,
             graphs_last: 0.0,
             graph_width: GRAPH_WIDTH,
             chat: false,
@@ -382,24 +441,7 @@ impl Loop {
                     Ok(mut c) => {
                         let info = c.info().clone();
                         let last = c.last_log_entry().unwrap_or_default();
-                        let core = c.core_prefs().unwrap_or_default();
-                        let nick = core.nick.clone();
-                        let crypt = c
-                            .security_prefs()
-                            .map(|p| {
-                                (
-                                    p.obfuscation_supported,
-                                    p.obfuscation_requested,
-                                    p.obfuscation_required,
-                                )
-                            })
-                            .unwrap_or_default();
-                        let identity = crate::links::Identity {
-                            hostname: core.hostname,
-                            port: core.tcp_port,
-                            user_hash: core.user_hash,
-                            crypt,
-                        };
+                        let (nick, identity) = identity_of(&mut c);
                         self.client = Some(c);
                         self.due = Due::default();
                         // A new connection: the daemon sends everything anew.
@@ -471,6 +513,12 @@ impl Loop {
                 self.search_tab = id;
                 self.due.search = None;
             }
+            Cmd::GraphEvery(secs) => {
+                self.graph_every = secs;
+            }
+            Cmd::TreeEvery(secs) => {
+                self.tree_every = secs.max(5);
+            }
             Cmd::TreeCap(cap) => {
                 self.tree_cap = cap;
                 self.due.tree = None;
@@ -525,6 +573,31 @@ impl Loop {
                     self.due.chat = None;
                 }
             }
+            Cmd::Identity => {
+                if let Some(c) = self.client.as_mut() {
+                    let (nick, identity) = identity_of(c);
+                    self.send(Update::Nick(nick));
+                    self.send(Update::Identity(identity));
+                }
+            }
+            Cmd::EcPassword(digest) => {
+                let Some(c) = self.client.as_mut() else {
+                    return;
+                };
+                match c.set_ec_password(&digest) {
+                    Ok(()) => {
+                        self.send(Update::EcPassword(digest));
+                        self.send(Update::Notice {
+                            ok: true,
+                            text: "The EC password was changed".into(),
+                        });
+                    }
+                    Err(e) => self.send(Update::Notice {
+                        ok: false,
+                        text: format!("The EC password was not changed: {e}"),
+                    }),
+                }
+            }
             Cmd::LoadPrefs => {
                 let shared_config = self.shared_config;
                 let read = |c: &mut Client| {
@@ -546,6 +619,8 @@ impl Loop {
                         core,
                         network,
                         proxy_password: String::new(),
+                        new_ec_password: String::new(),
+                        new_ec_password_again: String::new(),
                         files,
                         servers,
                         security,
@@ -583,7 +658,7 @@ impl Loop {
             self.due.stats = Some(Instant::now());
             let _ = self.out.send(Update::Stats(Box::new(s)));
         }
-        if stale(self.due.graphs, secs(1)) {
+        if self.graph_every > 0 && stale(self.due.graphs, secs(self.graph_every.into())) {
             let g = c.stats_graphs(self.graphs_last, 1, self.graph_width)?;
             self.due.graphs = Some(Instant::now());
             if let Some(g) = g {
@@ -640,7 +715,7 @@ impl Loop {
             let _ = self.out.send(Update::Categories(cats));
         }
         // The statistics tree, for its page.
-        if page == Page::Statistics && stale(self.due.tree, secs(5)) {
+        if page == Page::Statistics && stale(self.due.tree, secs(self.tree_every.into())) {
             let t = c.stats_tree_capped(self.tree_cap)?;
             self.due.tree = Some(Instant::now());
             let _ = self.out.send(Update::StatsTree(Box::new(t)));

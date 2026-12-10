@@ -67,6 +67,9 @@ pub struct PrefsEdit {
     pub tweaks: TweakPrefs,
     pub kad_geo: KadGeoPrefs,
     pub remote: RemotePrefs,
+    /// A new EC password typed twice: sent on its own once both agree.
+    pub new_ec_password: String,
+    pub new_ec_password_again: String,
     /// "Update now" pressed: fetched once applied.
     pub geoip_fetch: bool,
     /// Whether the daemon lets its shared folders be read and set
@@ -797,6 +800,46 @@ pub fn remote_fields(ui: &mut Ui, r: &mut RemotePrefs) {
     });
 }
 
+/// The EC password: a new one typed twice, as `amuled --ec-config` asks
+/// for it.
+pub fn ec_password_fields(ui: &mut Ui, new: &mut String, again: &mut String) {
+    ui.separator();
+    ui.strong("EC password (this link's)");
+    egui::Grid::new("prefs_ec_password")
+        .num_columns(2)
+        .show(ui, |ui| {
+            ui.label("New password");
+            ui.add(
+                egui::TextEdit::singleline(new)
+                    .password(true)
+                    .hint_text("unchanged"),
+            );
+            ui.end_row();
+            ui.label("Again");
+            ui.add(egui::TextEdit::singleline(again).password(true));
+            ui.end_row();
+        });
+    match ec_password_typed(new, again) {
+        Err(why) => {
+            ui.colored_label(ui.visuals().error_fg_color, why);
+        }
+        Ok(Some(_)) => {
+            ui.label(egui::RichText::new("Changed on Apply; the next login needs it.").weak());
+        }
+        Ok(None) => {}
+    }
+}
+
+/// The new EC password's digest, when one is typed the same twice; why
+/// not when the two differ.
+pub fn ec_password_typed(new: &str, again: &str) -> Result<Option<String>, &'static str> {
+    match (new.is_empty(), new == again) {
+        (true, true) => Ok(None),
+        (false, true) => Ok(Some(remule_ec::srp::password_digest(new))),
+        _ => Err("The two passwords differ"),
+    }
+}
+
 /// The EC listener, as told.
 fn listener_text(r: &RemotePrefs) -> String {
     if !r.ec_enabled {
@@ -1237,7 +1280,14 @@ impl App {
                         PrefsPage::Security => security_fields(ui, &mut p.security),
                         PrefsPage::Messages => message_fields(ui, &mut p.messages),
                         PrefsPage::Tweaks => tweak_fields(ui, &mut p.tweaks),
-                        PrefsPage::Remote => remote_fields(ui, &mut p.remote),
+                        PrefsPage::Remote => {
+                            remote_fields(ui, &mut p.remote);
+                            ec_password_fields(
+                                ui,
+                                &mut p.new_ec_password,
+                                &mut p.new_ec_password_again,
+                            );
+                        }
                         PrefsPage::KadGeo => kad_geo_fields(ui, &mut p.kad_geo, &mut p.geoip_fetch),
                     }
                     ui.separator();
@@ -1265,6 +1315,15 @@ impl App {
                 if !p.proxy_password.is_empty() {
                     p.network.proxy_password = Some(std::mem::take(&mut p.proxy_password));
                 }
+                // The EC password last and on its own, once typed alike twice.
+                let ec_password =
+                    match ec_password_typed(&p.new_ec_password, &p.new_ec_password_again) {
+                        Ok(d) => d,
+                        Err(why) => {
+                            self.notify(false, format!("The EC password was not changed: {why}"));
+                            None
+                        }
+                    };
                 self.worker.job(move |c| {
                     if !ch.any() {
                         return Ok("Nothing changed".to_owned());
@@ -1315,6 +1374,12 @@ impl App {
                         Err(remule_ec::Error::Failed(told.trim().to_owned()))
                     }
                 });
+                if let Some(d) = ec_password {
+                    self.worker.set_ec_password(d);
+                }
+                // The port, host name or obfuscation may have changed: the
+                // links copied name us as the daemon now has it.
+                self.worker.reload_identity();
                 self.prefs_open = false;
             }
         }
@@ -1338,6 +1403,22 @@ fn choice(ui: &mut Ui, id: &str, value: &mut u32, names: &[&str]) {
                 ui.selectable_value(value, i as u32, *n);
             }
         });
+}
+
+#[cfg(test)]
+mod ec_password_tests {
+    /// Sent only typed alike twice, as its digest.
+    #[test]
+    fn a_new_ec_password_is_typed_twice() {
+        use super::ec_password_typed as t;
+        assert_eq!(t("", ""), Ok(None));
+        assert_eq!(
+            t("secret", "secret"),
+            Ok(Some("5ebe2294ecd0e0f08eab7690d2a6ee69".into()))
+        );
+        assert!(t("secret", "secreT").is_err());
+        assert!(t("", "x").is_err());
+    }
 }
 
 #[cfg(test)]
@@ -1421,6 +1502,8 @@ mod tests {
     fn only_the_pages_changed_are_sent() {
         use super::{Changed, PrefsEdit, PrefsPage};
         let read = PrefsEdit {
+            new_ec_password: String::new(),
+            new_ec_password_again: String::new(),
             core: Default::default(),
             network: Default::default(),
             proxy_password: String::new(),

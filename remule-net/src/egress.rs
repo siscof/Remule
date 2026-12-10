@@ -165,6 +165,11 @@ impl Egress {
         Ok(s)
     }
 
+    /// A direct TCP connection to the proxy, from our address.
+    pub(crate) async fn connect_to_proxy(&self, to: SocketAddr) -> io::Result<TcpStream> {
+        self.connect_direct(to).await
+    }
+
     async fn connect_direct(&self, to: SocketAddr) -> io::Result<TcpStream> {
         let s = TcpSocket::new_v4()?;
         self.bind_device(&s);

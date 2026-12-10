@@ -7,7 +7,15 @@
 //! address, twenty-two for an IPv6 one. Fragments are not reassembled, as in
 //! aMule: a fragmented datagram is dropped.
 
+use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use tokio::io::AsyncReadExt;
+use tokio::task::JoinHandle;
+
+use crate::Egress;
 
 /// `PROXY_UDP_OVERHEAD_IPV4`
 pub const OVERHEAD_IPV4: usize = 10;
@@ -78,6 +86,72 @@ pub fn from_relay(source: SocketAddr, relay: SocketAddrV4) -> bool {
     source.port() == relay.port() && (relay.ip().is_unspecified() || ip == *relay.ip())
 }
 
+/// A UDP association held open (`CDatagramSocketProxy`'s
+/// `m_proxyTCPSocket`): it lasts while its TCP connection to the proxy
+/// does, and ends when this is dropped.
+#[derive(Debug)]
+pub struct Association {
+    relay: SocketAddrV4,
+    alive: Arc<AtomicBool>,
+    task: JoinHandle<()>,
+}
+
+impl Association {
+    /// Where datagrams go, and come from.
+    pub fn relay(&self) -> SocketAddrV4 {
+        self.relay
+    }
+
+    /// The proxy has not closed the association.
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Association {
+    fn drop(&mut self) {
+        // "A UDP association terminates when the TCP connection that the
+        // UDP ASSOCIATE request arrived terminates."
+        self.task.abort();
+    }
+}
+
+impl Egress {
+    /// A UDP association for our socket at `local`, when the proxy set is
+    /// a SOCKS5 one (none without a proxy, or with one that cannot relay
+    /// UDP).
+    pub async fn udp_associate(&self, local: SocketAddrV4) -> io::Result<Option<Association>> {
+        let Some(proxy) = self.proxy.get().filter(|p| p.relays_udp()) else {
+            return Ok(None);
+        };
+        let at = tokio::net::lookup_host((proxy.host.as_str(), proxy.port))
+            .await?
+            .find_map(|a| match a {
+                SocketAddr::V4(a) => Some(a),
+                SocketAddr::V6(_) => None,
+            })
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("proxy {} not found", proxy.host),
+                )
+            })?;
+        let mut s = self.connect_to_proxy(SocketAddr::V4(at)).await?;
+        let bound = proxy.udp_associate(&mut s, local).await?;
+        let relay = expected_relay(bound, *at.ip());
+        let alive = Arc::new(AtomicBool::new(true));
+        let flag = alive.clone();
+        let task = tokio::spawn(async move {
+            // Nothing more comes on it; it closes when the proxy ends it.
+            let mut b = [0u8; 64];
+            while matches!(s.read(&mut b).await, Ok(n) if n > 0) {}
+            flag.store(false, Ordering::Relaxed);
+            tracing::warn!("the SOCKS5 proxy ended the UDP association");
+        });
+        Ok(Some(Association { relay, alive, task }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,5 +219,55 @@ mod tests {
             "10.0.0.5:1080".parse().unwrap()
         );
         assert_eq!(expected_relay(relay, Ipv4Addr::new(10, 0, 0, 5)), relay);
+    }
+
+    /// Through a SOCKS5 proxy on localhost: associated, the relay its own
+    /// address when it answers 0.0.0.0; ended when the proxy hangs up.
+    #[tokio::test]
+    async fn an_association_lasts_while_its_connection_does() {
+        use tokio::io::AsyncWriteExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (hang_up, hung) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut c, _) = l.accept().await.unwrap();
+            let mut b = [0u8; 3];
+            c.read_exact(&mut b).await.unwrap();
+            c.write_all(&[5, 0]).await.unwrap();
+            let mut r = [0u8; 10];
+            c.read_exact(&mut r).await.unwrap();
+            assert_eq!(r[1], 3, "UDP ASSOCIATE");
+            c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0x30, 0x39])
+                .await
+                .unwrap();
+            let _ = hung.await;
+        });
+        let egress = Egress::default().with_proxy(Some(crate::proxy::Proxy {
+            kind: crate::proxy::ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port,
+            auth: None,
+        }));
+        let a = egress
+            .udp_associate("0.0.0.0:4672".parse().unwrap())
+            .await
+            .unwrap()
+            .expect("associated");
+        assert_eq!(a.relay(), "127.0.0.1:12345".parse().unwrap());
+        assert!(a.is_alive());
+        hang_up.send(()).unwrap();
+        for _ in 0..50 {
+            if !a.is_alive() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(!a.is_alive());
+        // No proxy, or one that cannot relay UDP: no association.
+        assert!(Egress::default()
+            .udp_associate("0.0.0.0:1".parse().unwrap())
+            .await
+            .unwrap()
+            .is_none());
     }
 }

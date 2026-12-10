@@ -48,6 +48,7 @@ pub mod graphs;
 pub mod http;
 pub mod instance_lock;
 pub mod kad;
+pub mod links_file;
 pub mod onlinesig;
 pub mod prefs;
 pub mod process_usage;

@@ -7,10 +7,10 @@
 //! Here, what is recorded: each transfer, as a range of a part and the
 //! address it came from, ranges from the same sender that touch merged.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::Ipv4Addr;
 
-use ed2k_types::ed2k::PARTSIZE;
+use ed2k_types::ed2k::{EMBLOCKSIZE, PARTSIZE};
 
 /// `CCBBRecord`: bytes `start..=end` of a part (offsets within it) and
 /// who sent them.
@@ -45,6 +45,9 @@ impl Record {
 pub struct BlackBox {
     /// The records not yet verified, by part.
     records: BTreeMap<u16, Vec<Record>>,
+    /// Bytes each client sent that checked out, and that did not.
+    good: HashMap<Ipv4Addr, u64>,
+    bad: HashMap<Ipv4Addr, u64>,
 }
 
 impl BlackBox {
@@ -71,6 +74,57 @@ impl BlackBox {
                 sender,
             });
         }
+    }
+
+    /// `VerifiedData`: bytes `start..=end` of `part` checked, `ok` or
+    /// corrupt. Each record's bytes within the range count for its sender
+    /// (a corrupt one at least a block, `EMBLOCKSIZE`, as aMule counts
+    /// them) and leave the records; what lies outside stays.
+    pub fn verified(&mut self, ok: bool, part: u16, start: u32, end: u32) {
+        if start > end {
+            return;
+        }
+        let Some(list) = self.records.get_mut(&part) else {
+            return;
+        };
+        let mut kept = Vec::with_capacity(list.len());
+        for r in list.drain(..) {
+            let (from, to) = (r.start.max(start), r.end.min(end));
+            if from > to {
+                kept.push(r);
+                continue;
+            }
+            let data = u64::from(to - from) + 1;
+            if ok {
+                *self.good.entry(r.sender).or_default() += data;
+            } else {
+                *self.bad.entry(r.sender).or_default() += data.max(u64::from(EMBLOCKSIZE));
+            }
+            if r.start < start {
+                kept.push(Record {
+                    end: start - 1,
+                    ..r
+                });
+            }
+            if r.end > end {
+                kept.push(Record {
+                    start: end + 1,
+                    ..r
+                });
+            }
+        }
+        *list = kept;
+        if list.is_empty() {
+            self.records.remove(&part);
+        }
+    }
+
+    /// Bytes `sender` sent that checked out, and that did not.
+    pub fn tally(&self, sender: Ipv4Addr) -> (u64, u64) {
+        (
+            self.good.get(&sender).copied().unwrap_or(0),
+            self.bad.get(&sender).copied().unwrap_or(0),
+        )
     }
 
     /// The records of `part` not yet verified.
@@ -119,6 +173,33 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// Verified bytes count for their senders and leave the records; a
+    /// corrupt record counts at least a block; what lies outside stays.
+    #[test]
+    fn verified_bytes_count_for_their_senders() {
+        let mut bb = BlackBox::default();
+        bb.transferred(0, 999, A);
+        bb.transferred(1000, 1999, B);
+        bb.verified(true, 0, 500, 1499);
+        assert_eq!(bb.tally(A), (500, 0));
+        assert_eq!(bb.tally(B), (500, 0));
+        assert_eq!(
+            bb.records(0)
+                .iter()
+                .map(|r| (r.start, r.end))
+                .collect::<Vec<_>>(),
+            [(0, 499), (1500, 1999)]
+        );
+        bb.verified(false, 0, 0, 499);
+        assert_eq!(
+            bb.tally(A),
+            (500, u64::from(EMBLOCKSIZE)),
+            "a block at least"
+        );
+        bb.verified(true, 0, 1500, 1999);
+        assert!(bb.records(0).is_empty());
     }
 
     /// A range over a part's end is cut there, the rest in the next part.

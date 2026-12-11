@@ -26,6 +26,7 @@ mod desktop;
 mod details;
 mod fmt;
 mod geometry;
+mod handlers;
 mod links;
 mod local;
 mod pages;
@@ -49,6 +50,9 @@ pub struct Args {
     pub skip: bool,
     /// `--geometry`: the window's size and place.
     pub geometry: Option<geometry::Geometry>,
+    /// `--configure-protocols`, `--configure-file-assoc`: what to make
+    /// remule-gui open, or no longer; then exit.
+    pub configure: Vec<(handlers::Target, bool)>,
 }
 
 /// A collection file named on the command line: a path, or a `file://`
@@ -124,6 +128,20 @@ fn parse_from(args: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "-P" | "--password" => a.password = Some(value()?),
             "-s" | "--skip" => a.skip = true,
+            "--configure-protocols" => {
+                let v = value()?;
+                a.configure.extend(handlers::parse_protocols(&v).ok_or_else(|| {
+                    "--configure-protocols is on, off, ed2k:on, ed2k:off, magnet:on or magnet:off"
+                        .to_owned()
+                })?)
+            }
+            "--configure-file-assoc" => {
+                let v = value()?;
+                a.configure.extend(
+                    handlers::parse_file_assoc(&v)
+                        .ok_or_else(|| "--configure-file-assoc is on or off".to_owned())?,
+                )
+            }
             "--geometry" => {
                 let v = value()?;
                 a.geometry = Some(geometry::parse(&v).ok_or_else(|| {
@@ -151,7 +169,7 @@ fn parse_from(args: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "--help" => {
                 return Err(
-                    "usage: remule-gui [-h HOST] [-p PORT] [-P PASSWORD] [-s] [--geometry WxH+X+Y] [--page PAGE] [--prefs PREFS_PAGE]"
+                    "usage: remule-gui [-h HOST] [-p PORT] [-P PASSWORD] [-s] [--geometry WxH+X+Y] [--configure-protocols on|off] [--configure-file-assoc on|off] [--page PAGE] [--prefs PREFS_PAGE]"
                         .into(),
                 )
             }
@@ -169,6 +187,16 @@ fn main() -> eframe::Result {
             std::process::exit(2);
         }
     };
+    // One-shots: done, and out.
+    if !args.configure.is_empty() {
+        match handlers::configure(&args.configure) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("Could not register remule-gui: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     let size = args
         .geometry
         .map_or([1180.0, 720.0], |g| [g.width as f32, g.height as f32]);

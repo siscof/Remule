@@ -2793,9 +2793,11 @@ impl DownloadQueue {
         let wants = wants_sources(&self.config, e, s, count, now);
         // `GetDropSlowSources() || (nearCompletion && GetEndgame())`: out of
         // blocks, a slower source's are taken.
-        session.set_endgame(
-            self.config.drop_slow_sources || (self.config.endgame && near_completion(&e.file)),
-        );
+        let near = near_completion(&e.file);
+        session.set_endgame(self.config.drop_slow_sources || (self.config.endgame && near));
+        // Not gated on `Endgame`: requeuing neither cancels another source
+        // nor asks for a block twice.
+        session.set_near_completion(near);
         let mut view = SourceView {
             file: &mut e.file,
             last_part: &mut s.last_part,
@@ -2947,6 +2949,11 @@ impl DownloadQueue {
                 }
                 Event::NoNeededParts => {
                     s.state = SourceState::NoNeededParts;
+                    nothing_needed = true;
+                }
+                // Asked again at the reask time, as a queued source is.
+                Event::Requeue => {
+                    s.state = SourceState::OnQueue;
                     nothing_needed = true;
                 }
                 Event::Starved { speed } => starved = Some(speed),

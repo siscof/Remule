@@ -2458,12 +2458,17 @@ fn dropping_slow_sources_takes_their_blocks_without_the_endgame() {
 
 #[test]
 fn without_the_endgame_a_slow_source_keeps_its_blocks() {
-    let (_dir, mut w, _, _) = endgame_run(false);
+    let (_dir, mut w, file, slow) = endgame_run(false);
     for _ in 0..30 {
         w.tick();
     }
     assert!(!w.completed());
     assert!(w.q.stats().received < ENDGAME_SIZE);
+    // aMule #1651: the fast one, out of blocks this near the end, is
+    // requeued (asked again at the reask time), not parked with nothing
+    // needed (twice that).
+    let fast = w.q.sources_of(&file).into_iter().find(|s| s.0 != slow);
+    assert_eq!(fast.map(|s| s.2), Some(SourceState::OnQueue), "{fast:?}");
 }
 
 /// `IsClientCryptLayerSupported` off: a source that requires obfuscation

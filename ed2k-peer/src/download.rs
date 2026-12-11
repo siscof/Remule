@@ -128,6 +128,11 @@ pub enum Event {
         rank: Option<u32>,
     },
     NoNeededParts,
+    /// Out of blocks to ask for while downloading near the end of the file
+    /// ([`Session::set_near_completion`]): the transfer is cancelled, and
+    /// the source is to be asked again as one we queue at, not left with
+    /// nothing needed (aMule #1651).
+    Requeue,
     /// Out of blocks to ask for while downloading, with the endgame on
     /// ([`Session::set_endgame`]): the application may take blocks from a
     /// slower source, then calls [`Session::endgame_done`]. `speed` is how
@@ -236,6 +241,8 @@ pub struct Session {
     /// Near the end of the file with `Endgame` on: running out of blocks
     /// asks the application first ([`Event::Starved`]).
     endgame: bool,
+    /// The file has at most 4 parts left (`nearCompletion`).
+    near_completion: bool,
     /// Blocks were not asked for while writes were held: ask again.
     held: bool,
     /// When the block being received began (`m_last_block_start`), and
@@ -280,6 +287,7 @@ impl Session {
             peer_os: None,
             os_sent: false,
             endgame: false,
+            near_completion: false,
             held: false,
             block_start: now,
             last_average: 0,
@@ -544,9 +552,17 @@ impl Session {
                     });
                     return;
                 }
+                // `SetDownloadState(DS_ONQUEUE)` near the end: parked with
+                // nothing needed, the last sources were asked again only
+                // after twice the reask time, and the file froze at 99.9%.
+                let requeue = self.near_completion && self.state == State::Downloading;
                 self.send_cancel(out);
                 self.state = State::NoNeededParts;
-                out.events.push(Event::NoNeededParts);
+                out.events.push(if requeue {
+                    Event::Requeue
+                } else {
+                    Event::NoNeededParts
+                });
             }
             return;
         }
@@ -1011,6 +1027,13 @@ impl Session {
     /// downloading, say [`Event::Starved`] rather than end the transfer.
     pub fn set_endgame(&mut self, on: bool) {
         self.endgame = on;
+    }
+
+    /// The file is near completion (more than 4 parts, at most 4 left):
+    /// running out of blocks while downloading requeues the source
+    /// ([`Event::Requeue`]).
+    pub fn set_near_completion(&mut self, near: bool) {
+        self.near_completion = near;
     }
 
     /// `HasUsefulBlocksFor`: a block we asked for is in a part `parts`

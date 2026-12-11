@@ -66,7 +66,39 @@ async fn main() -> std::process::ExitCode {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
     use tracing_subscriber::Layer;
-    // To the console, and to the log External Connections read.
+    let args = Args::parse();
+    let dir = args.config_dir.clone().or_else(default_config_dir);
+    // The log file, in the config directory (made if missing, as aMule's
+    // `CheckMuleDirectory` does).
+    // `CheckOtherInstance` first: a second daemon must not touch the
+    // first one's log.
+    let taken = dir
+        .as_deref()
+        .filter(|d| d.is_dir())
+        .map(|d| remuled::instance_lock::acquire(d, "remuled"));
+    let running = matches!(taken, Some(remuled::instance_lock::Taken::Held { .. }));
+    let mut earlier = None;
+    let file = match &dir {
+        Some(d) if !running && std::fs::create_dir_all(d).is_ok() => {
+            let conf = std::fs::read(d.join("amule.conf"))
+                .map(|b| ed2k_formats::amule_conf::ConfFile::from_bytes(&b))
+                .unwrap_or_else(|_| ed2k_formats::amule_conf::ConfFile::new());
+            let opened = remuled::logfile::path(d, &conf, None)
+                .and_then(|p| remuled::logfile::open(&p).map(|(f, e)| (p, f, e)));
+            match opened {
+                Ok((p, f, e)) => {
+                    earlier = Some((p, e));
+                    Some(f)
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    return std::process::ExitCode::FAILURE;
+                }
+            }
+        }
+        _ => None,
+    };
+    // To the console, the log file, and the log External Connections read.
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
@@ -76,17 +108,37 @@ async fn main() -> std::process::ExitCode {
                     remuled::applog::shown,
                 )),
         )
+        .with(file.map(|f| {
+            tracing_subscriber::fmt::layer()
+                .with_target(false)
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(f))
+                .with_filter(tracing_subscriber::filter::filter_fn(
+                    remuled::applog::shown,
+                ))
+        }))
         .with(remuled::applog::EcLogLayer)
         .init();
-    let args = Args::parse();
-    let Some(dir) = args.config_dir.or_else(default_config_dir) else {
+    if let Some((p, remuled::logfile::Earlier::Appended)) = &earlier {
+        warn!(
+            "WARNING: unable to back up log file '{}'; appending to the existing log",
+            p.display()
+        );
+    }
+    let Some(dir) = dir else {
         error!("no config directory: give --config-dir");
         return std::process::ExitCode::from(2);
     };
     // `CheckOtherInstance`: one daemon per config directory, before
     // anything in it is touched.
-    let _lock = if dir.is_dir() {
-        match remuled::instance_lock::acquire(&dir, "remuled") {
+    let taken = match taken {
+        Some(t) => Some(t),
+        // Made just now, for the log.
+        None if dir.is_dir() => Some(remuled::instance_lock::acquire(&dir, "remuled")),
+        None => None,
+    };
+    let _lock = if let Some(taken) = taken {
+        match taken {
             remuled::instance_lock::Taken::Acquired(l) => Some(l),
             remuled::instance_lock::Taken::Held { pid, kind } => {
                 let who = match (pid, kind.is_empty()) {

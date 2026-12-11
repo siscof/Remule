@@ -138,7 +138,45 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "linux")))]
+/// Windows: `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`.
+/// The state belongs to the thread that set it, so a thread of its own
+/// sets it, waits, and clears it when told to let go.
+#[cfg(windows)]
+mod platform {
+    use std::sync::mpsc;
+    use windows_sys::Win32::System::Power::{
+        SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
+    };
+
+    /// Dropping it ends the thread, which lets go.
+    pub struct Hold(#[allow(dead_code)] mpsc::Sender<()>);
+
+    pub fn hold(_while_running: bool) -> Result<Hold, String> {
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let (ok_tx, ok_rx) = mpsc::channel::<bool>();
+        std::thread::Builder::new()
+            .name("keep awake".into())
+            .spawn(move || {
+                // SAFETY: a plain Win32 call with constant flags.
+                let set = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+                let _ = ok_tx.send(set != 0);
+                if set == 0 {
+                    return;
+                }
+                // Until the Hold is dropped.
+                let _ = stop_rx.recv();
+                // SAFETY: as above.
+                unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+            })
+            .map_err(|e| e.to_string())?;
+        match ok_rx.recv() {
+            Ok(true) => Ok(Hold(stop_tx)),
+            _ => Err("SetThreadExecutionState failed".into()),
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 mod platform {
     /// What keeps the request alive: dropping it lets go.
     pub struct Hold;
@@ -192,6 +230,17 @@ mod tests {
         );
         assert!(!should_prevent(WhileDownloading, false, 2, 2));
         assert!(!should_prevent(Off, true, 0, 10));
+    }
+
+    /// On Windows the request is always granted; held, then let go.
+    #[cfg(windows)]
+    #[test]
+    fn windows_holds_the_computer_awake() {
+        let mut i = Inhibitor::default();
+        i.set(Some(true));
+        assert!(i.holding());
+        i.set(None);
+        assert!(!i.holding());
     }
 
     /// Where logind answers: the inhibitor is listed while held and gone

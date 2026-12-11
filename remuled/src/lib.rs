@@ -31,6 +31,7 @@ pub mod chat_store;
 pub mod client;
 pub mod cmdline;
 pub mod config;
+pub mod daemon;
 pub mod dir_watch;
 pub mod disk;
 pub mod ec;

@@ -34,6 +34,9 @@ struct Args {
     /// and turns External Connections on
     #[arg(short = 'e', long = "ec-config")]
     ec_config: bool,
+    /// Fork to background (Unix)
+    #[arg(short = 'f', long = "full-daemon")]
+    full_daemon: bool,
     /// Stop after this many seconds (0: run until stopped)
     #[arg(long, default_value_t = 0)]
     duration: u64,
@@ -76,13 +79,36 @@ async fn stopped(duration: u64) {
     }
 }
 
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
+fn main() -> std::process::ExitCode {
+    let args = Args::parse();
+    // `--full-daemon` forks before the runtime's threads exist.
+    #[cfg(unix)]
+    if args.full_daemon {
+        remuled::daemon::fork_early();
+    }
+    #[cfg(not(unix))]
+    if args.full_daemon {
+        eprintln!("--full-daemon: not on this platform; running in the foreground");
+    }
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            remuled::daemon::report(Err(&e.to_string()));
+            eprintln!("{e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    rt.block_on(run(args))
+}
+
+async fn run(args: Args) -> std::process::ExitCode {
     use std::io::IsTerminal;
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
     use tracing_subscriber::Layer;
-    let args = Args::parse();
     // Logged to the console either way.
     let _ = args.log_stdout;
     let dir = args.config_dir.clone().or_else(default_config_dir);
@@ -113,6 +139,7 @@ async fn main() -> std::process::ExitCode {
                     Some(f)
                 }
                 Err(e) => {
+                    remuled::daemon::report(Err(&e));
                     eprintln!("{e}");
                     return std::process::ExitCode::FAILURE;
                 }
@@ -141,6 +168,15 @@ async fn main() -> std::process::ExitCode {
         }))
         .with(remuled::applog::EcLogLayer)
         .init();
+    if running {
+        remuled::daemon::report(Err(
+            "ERROR: there is an instance of remuled already running",
+        ));
+    }
+    if earlier.is_none() {
+        remuled::daemon::report(Err("ERROR: no usable config directory for the log file"));
+    }
+    remuled::daemon::report(Ok(()));
     if let Some((p, remuled::logfile::Earlier::Appended)) = &earlier {
         warn!(
             "WARNING: unable to back up log file '{}'; appending to the existing log",

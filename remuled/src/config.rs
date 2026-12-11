@@ -723,6 +723,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         sleep_mode: crate::power::SleepMode::load(&conf),
         kad_udp_key: kad_udp_key(dir, &conf),
         drop_slow_sources: conf_int(&conf, "/eMule/DropSlowSources").is_some_and(|v| v != 0),
+        helpers: crate::helpers::HelperSettings::load(&conf),
         crypt_padding: crypt_padding(&conf),
         accelerated_publication: conf_int(&conf, "/eMule/ED2KAcceleratedPublication")
             .is_none_or(|v| v != 0),

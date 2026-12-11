@@ -224,6 +224,8 @@ pub struct ClientConfig {
     pub kad_udp_key: u32,
     /// `/Obfuscation/CryptoPaddingLenght` (aMule's spelling): the most
     /// random padding an obfuscated handshake carries, 254 by default.
+    /// amuleweb and amuleapi, started with the daemon when asked.
+    pub helpers: crate::helpers::HelperSettings,
     pub crypt_padding: u8,
     /// `/PowerManagement/PreventSleep`: the computer kept awake.
     pub sleep_mode: crate::power::SleepMode,
@@ -1747,6 +1749,8 @@ pub async fn run(
     let download_changes = Arc::new(ec::DownloadChanges::new(0));
     // What external connections ask, and the links handed over in
     // `ED2KLinks`: one channel, there with EC or without.
+    // Set when shutting down: the helpers (amuleapi, amuleweb) let go of.
+    let (helpers_stop, _) = watch::channel(false);
     let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
     let mut ec_control: Option<mpsc::UnboundedReceiver<Control>> = Some(ctl_rx);
     // `AddLinksFromFile`, once a second: each link added as one given
@@ -1759,6 +1763,21 @@ pub async fn run(
         // preferences read (`StartNextFile`) among them.
         let _ = cmd.send(Command::SetTuning(e.prefs.tuning()));
         if let Some(l) = ec::listen(e).await {
+            // Shared with the helpers, whose tokens it accepts.
+            let creds = Arc::new(std::sync::RwLock::new(e.credentials.clone()));
+            let ec_addr = match l.local_addr() {
+                Ok(SocketAddr::V4(a)) => Some(a),
+                _ => None,
+            };
+            if c.helpers.api_enabled {
+                tokio::spawn(crate::helpers::run_amuleapi(
+                    c.helpers.clone(),
+                    c.config.clone(),
+                    ec_addr,
+                    creds.clone(),
+                    helpers_stop.subscribe(),
+                ));
+            }
             let (tx, rx) = watch::channel(Status::default());
             let identity = remule_ec::server::Identity {
                 version: concat!("remuled ", env!("CARGO_PKG_VERSION")).into(),
@@ -1770,8 +1789,11 @@ pub async fn run(
                 identity,
                 rx,
                 ctl_tx,
-                history.clone(),
-                download_changes.clone(),
+                ec::EcShared {
+                    history: history.clone(),
+                    applied: download_changes.clone(),
+                    creds,
+                },
             ));
             ec_view = Some(tx);
         }
@@ -2505,6 +2527,7 @@ pub async fn run(
             _ = &mut shutdown => {
                 // The hashing stops before everything is saved.
                 hashing_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = helpers_stop.send(true);
                 break;
             }
             ctl = async { match &mut ec_control { Some(r) => r.recv().await, None => std::future::pending().await } } => {

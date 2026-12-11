@@ -247,6 +247,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         accelerated_publication: false,
         remember_searches: false,
         sleep_mode: Default::default(),
+        helpers: Default::default(),
         crypt_padding: remule_net::conn::DEFAULT_MAX_PADDING,
         kad_udp_key: rand::random(),
         drop_slow_sources: false,

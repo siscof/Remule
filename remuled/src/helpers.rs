@@ -354,3 +354,223 @@ mod tests {
         assert_eq!(r.due(), None);
     }
 }
+
+/// Where a token goes, and what is set in the credentials for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Which {
+    Api,
+    Web,
+}
+
+impl Which {
+    fn file(self) -> &'static str {
+        match self {
+            Which::Api => API_TOKEN_FILE,
+            Which::Web => WEB_TOKEN_FILE,
+        }
+    }
+}
+
+type SharedCreds = std::sync::Arc<std::sync::RwLock<remule_ec::server::Credentials>>;
+
+/// `ClearAmuleApiToken` / `ClearAmulewebToken`: the token no longer
+/// accepted and its file gone.
+pub fn clear_token(config_dir: &Path, creds: &SharedCreds, which: Which) {
+    let mut c = creds.write().unwrap_or_else(|e| e.into_inner());
+    match which {
+        Which::Api => c.api_token = None,
+        Which::Web => c.web_token = None,
+    }
+    let _ = std::fs::remove_file(config_dir.join(which.file()));
+}
+
+/// A fresh token written for the helper and accepted from now on; false
+/// when it could not be (the helper then falls back to its own settings).
+pub fn issue_token(config_dir: &Path, creds: &SharedCreds, which: Which) -> bool {
+    clear_token(config_dir, creds, which);
+    let token = new_token();
+    let Ok(v) = remule_ec::srp::Verifier::create_random(&token) else {
+        return false;
+    };
+    let path = config_dir.join(which.file());
+    if write_token(&path, &token).is_err() {
+        return false;
+    }
+    {
+        let mut c = creds.write().unwrap_or_else(|e| e.into_inner());
+        match which {
+            Which::Api => c.api_token = Some(v),
+            Which::Web => c.web_token = Some(v),
+        }
+    }
+    // Not taken within the time allowed: removed all the same.
+    tokio::spawn(async move {
+        tokio::time::sleep(TOKEN_FILE_TTL).await;
+        let _ = std::fs::remove_file(path);
+    });
+    true
+}
+
+/// A helper started: its process, `None` (said why) when it could not be.
+fn spawn(exe: &Path, args: &[String]) -> std::io::Result<tokio::process::Child> {
+    tokio::process::Command::new(exe)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+}
+
+/// Until `stop` is set (never, once its sender is gone).
+async fn stopped(stop: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *stop.borrow_and_update() {
+            return;
+        }
+        if stop.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// This program, for helpers beside it.
+fn self_exe() -> PathBuf {
+    std::env::current_exe().unwrap_or_default()
+}
+
+/// `StartAmuleApi` with the daemon: amuleapi run (its token issued), and
+/// let go of (its token cleared) when `stop` says so or it ends.
+pub async fn run_amuleapi(
+    s: HelperSettings,
+    config_dir: PathBuf,
+    ec: Option<std::net::SocketAddrV4>,
+    creds: SharedCreds,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let Some(exe) = resolve(
+        &s.api_path,
+        &self_exe(),
+        &std::env::var("PATH").unwrap_or_default(),
+    ) else {
+        tracing::warn!(
+            "Not starting {}: it is neither next to aMule nor on PATH.",
+            s.api_path
+        );
+        return;
+    };
+    let args = amuleapi_args(&config_dir, &s.api_bind, s.api_port, ec);
+    if !issue_token(&config_dir, &creds, Which::Api) {
+        tracing::warn!(
+            "Could not write the amuleapi EC token to {}; amuleapi will fall back to its configured password.",
+            config_dir.join(API_TOKEN_FILE).display()
+        );
+    }
+    let mut child = match spawn(&exe, &args) {
+        Ok(c) => c,
+        Err(e) => {
+            clear_token(&config_dir, &creds, Which::Api);
+            tracing::warn!(
+                "You requested to run amuleapi on startup, but the amuleapi binary cannot be run ({e}). Please install the package containing aMule's REST API server."
+            );
+            return;
+        }
+    };
+    tracing::info!("amuleapi running on pid {}", child.id().unwrap_or(0));
+    tokio::select! {
+        status = child.wait() => {
+            clear_token(&config_dir, &creds, Which::Api);
+            if let Ok(st) = status {
+                if !st.success() {
+                    tracing::warn!("amuleapi stopped: {st}");
+                }
+            }
+        }
+        _ = stopped(&mut stop) => {
+            let _ = child.kill().await;
+            clear_token(&config_dir, &creds, Which::Api);
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod run_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A stand-in helper: it writes its arguments and the token it was
+    /// handed (deleting the file, as amuleapi does), then waits.
+    pub fn fake_helper(dir: &Path, name: &str, token_file: &str) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\necho \"$@\" > \"{d}/{name}.args\"\ncat \"{d}/{token_file}\" > \"{d}/{name}.token\" && rm -f \"{d}/{token_file}\"\nexec sleep 30\n",
+                d = dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    pub async fn wait_for(p: &Path) -> String {
+        for _ in 0..100 {
+            if let Ok(t) = std::fs::read_to_string(p) {
+                if !t.is_empty() {
+                    return t;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{} never came", p.display());
+    }
+
+    #[tokio::test]
+    async fn amuleapi_is_started_with_its_token_and_let_go_of() {
+        let d = std::env::temp_dir().join(format!("remuled-run-api-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let exe = fake_helper(&d, "amuleapi", API_TOKEN_FILE);
+        let creds: SharedCreds = std::sync::Arc::new(std::sync::RwLock::new(
+            remule_ec::server::Credentials::new(None),
+        ));
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let s = HelperSettings {
+            api_enabled: true,
+            api_path: exe.display().to_string(),
+            ..Default::default()
+        };
+        let run = tokio::spawn(run_amuleapi(
+            s,
+            d.clone(),
+            Some("127.0.0.1:4712".parse().unwrap()),
+            creds.clone(),
+            rx,
+        ));
+        let args = wait_for(&d.join("amuleapi.args")).await;
+        assert_eq!(
+            args.trim(),
+            format!(
+                "--config-dir={} --bind=127.0.0.1 --http-port=4713 --host=127.0.0.1 --port=4712",
+                d.display()
+            )
+        );
+        let token = wait_for(&d.join("amuleapi.token")).await;
+        let token = token.trim();
+        assert_eq!(token.len(), 32);
+        {
+            let c = creds.read().unwrap();
+            assert!(c.api_token.as_ref().unwrap().matches(token), "accepted");
+            assert!(c.web_token.is_none());
+        }
+        tx.send(true).unwrap();
+        run.await.unwrap();
+        assert!(
+            creds.read().unwrap().api_token.is_none(),
+            "no longer accepted"
+        );
+        assert!(!d.join(API_TOKEN_FILE).exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}

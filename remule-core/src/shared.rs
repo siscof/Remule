@@ -92,6 +92,9 @@ pub struct SharedFiles {
     /// The user's comment and rating of files (`GetFileComment`,
     /// `GetFileRating`), told to the peers that download them.
     comments: HashMap<Md4Hash, (String, u8)>,
+    /// `knownhistory.met`: files `known.met` no longer keeps, still known
+    /// to have been had (`m_history`).
+    history: std::collections::BTreeSet<Md4Hash>,
 }
 
 /// A file's upload statistics for a session (`CStatisticFile`): peers
@@ -201,7 +204,13 @@ impl SharedFiles {
             exclude: Default::default(),
             dirs: Vec::new(),
             comments: HashMap::new(),
+            history: Default::default(),
         };
+        if let Ok(b) = fs::read(dir.join(ed2k_formats::canceled_met::HISTORY_FILE_NAME)) {
+            if let Ok(h) = ed2k_formats::canceled_met::CanceledMet::read(&b) {
+                s.history = h.set();
+            }
+        }
         match fs::read(dir.join(KNOWN_MET)) {
             Ok(b) => {
                 let records = match KnownMet::read(&b) {
@@ -236,6 +245,12 @@ impl SharedFiles {
     fn push(&mut self, f: KnownFile) {
         self.by_hash.insert(f.hash, self.records.len());
         self.records.push(f);
+    }
+
+    /// `CKnownFileList::WasKnown`: a file had once, shared or not now:
+    /// in `known.met`, or in its history (`knownhistory.met`).
+    pub fn was_known(&self, hash: &Md4Hash) -> bool {
+        self.by_hash.contains_key(hash) || self.history.contains(hash)
     }
 
     /// How many files `known.met` holds.

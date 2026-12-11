@@ -2476,7 +2476,8 @@ pub async fn run(
                         let status = |h: &Md4Hash| {
                             if wanted.iter().any(|(w, _)| w == h) {
                                 ec_search::download_status::QUEUED
-                            } else if shares.as_ref().is_some_and(|s| s.lock().unwrap_or_else(|e| e.into_inner()).files().iter().any(|(f, _)| f.hash == *h)) {
+                            } else if shares.as_ref().is_some_and(|s| s.lock().unwrap_or_else(|e| e.into_inner()).was_known(h)) {
+                                // `WasKnown`: had once, shared now or not.
                                 ec_search::download_status::DOWNLOADED
                             } else {
                                 ec_search::download_status::NEW

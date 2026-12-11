@@ -37,7 +37,7 @@ use remule_core::download_queue::{DownloadQueue, Endpoint, Origin, QueueConfig, 
 use remule_core::downloader::{self, Command, DownloaderConfig, FileOp};
 use remule_core::ip_filter::AddressFilter;
 use remule_core::publish::{KadPublish, OfferLimits, Publisher};
-use remule_core::shared::{mtime, ScanOptions, SharedFiles};
+use remule_core::shared::{ScanOptions, SharedFiles};
 use remule_core::statistics::{Statistics, Totals};
 use remule_core::upload_queue::{UploadConfig, UploadQueue};
 use remule_core::uploader::Uploader;
@@ -1311,9 +1311,10 @@ fn category_folders(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Scan the shared directories (and incoming), hashing what known.met does
-/// not know, as aMule does at start-up.
-fn share_files(c: &ClientConfig) -> Result<Arc<Mutex<SharedFiles>>, String> {
+/// Scan the shared directories (and incoming), as aMule does at start-up:
+/// what known.met knows is shared at once; the files to hash are returned,
+/// for the hashing to run beside everything else (`CHashingTask`).
+fn share_files(c: &ClientConfig) -> Result<(Arc<Mutex<SharedFiles>>, Vec<PathBuf>), String> {
     let mut s = SharedFiles::load(&c.config).map_err(|e| format!("{}: {e}", c.config.display()))?;
     s.set_new_auto_up(c.new_auto_up);
     s.set_exclude(c.share_exclude.clone());
@@ -1341,23 +1342,13 @@ fn share_files(c: &ClientConfig) -> Result<Arc<Mutex<SharedFiles>>, String> {
     for (d, why) in &r.skipped {
         warn!("{}: not shared ({why})", d.display());
     }
-    for p in &r.to_hash {
-        let date = match std::fs::metadata(p) {
-            Ok(m) => mtime(&m),
-            Err(_) => continue,
-        };
-        match SharedFiles::hash(p) {
-            Ok(h) => {
-                s.add_hashed(p, &h, date, unix_now());
-                info!("hashed {}", p.display());
-            }
-            Err(e) => warn!("{}: {e}", p.display()),
-        }
-    }
     s.save(unix_now())
         .map_err(|e| format!("{}: {e}", c.config.display()))?;
     info!("sharing {} files", s.shared_count());
-    Ok(Arc::new(Mutex::new(s)))
+    if !r.to_hash.is_empty() {
+        info!("{} new files to hash", r.to_hash.len());
+    }
+    Ok((Arc::new(Mutex::new(s)), r.to_hash))
 }
 
 /// Run with `files` to download (and these sources for them) until
@@ -1374,7 +1365,21 @@ pub async fn run(
     }
     // What we share: the shared directories and the incoming one.
     let shares = if c.upload {
-        Some(share_files(&c)?)
+        let (shares, to_hash) = share_files(&c)?;
+        // New files hashed while the networks start; each shared once
+        // hashed, known.met saved when all are.
+        if !to_hash.is_empty() {
+            let s = shares.clone();
+            tokio::task::spawn_blocking(move || {
+                let new = crate::ec_shared::hash_new(&s, &to_hash);
+                let mut s = s.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(e) = s.save(unix_now()) {
+                    warn!("known.met: {e}");
+                }
+                info!("hashed {new} new files: sharing {} files", s.shared_count());
+            });
+        }
+        Some(shares)
     } else {
         None
     };

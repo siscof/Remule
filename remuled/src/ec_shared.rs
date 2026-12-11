@@ -1163,6 +1163,31 @@ fn unix_now() -> u32 {
         .map_or(0, |d| d.as_secs() as u32)
 }
 
+/// `CHashingTask`: each file hashed without holding the list, then
+/// recorded and shared at once. How many were. Blocking.
+pub fn hash_new(shares: &Mutex<SharedFiles>, to_hash: &[std::path::PathBuf]) -> usize {
+    let mut new = 0usize;
+    for p in to_hash {
+        let Ok(date) = std::fs::metadata(p).map(|m| mtime(&m)) else {
+            continue;
+        };
+        match SharedFiles::hash(p) {
+            Ok(h) => {
+                shares.lock().unwrap_or_else(|e| e.into_inner()).add_hashed(
+                    p,
+                    &h,
+                    date,
+                    unix_now(),
+                );
+                info!("hashed {}", p.display());
+                new += 1;
+            }
+            Err(e) => warn!("{}: {e}", p.display()),
+        }
+    }
+    new
+}
+
 /// One walk: blocking.
 pub fn reload_now(shares: &Mutex<SharedFiles>, dirs: &ReloadDirs) {
     info!("Reloading shared files...");
@@ -1182,25 +1207,7 @@ pub fn reload_now(shares: &Mutex<SharedFiles>, dirs: &ReloadDirs) {
         }
         (before, r.to_hash)
     };
-    let mut new = 0usize;
-    for p in &to_hash {
-        let Ok(date) = std::fs::metadata(p).map(|m| mtime(&m)) else {
-            continue;
-        };
-        match SharedFiles::hash(p) {
-            Ok(h) => {
-                shares.lock().unwrap_or_else(|e| e.into_inner()).add_hashed(
-                    p,
-                    &h,
-                    date,
-                    unix_now(),
-                );
-                info!("hashed {}", p.display());
-                new += 1;
-            }
-            Err(e) => warn!("{}: {e}", p.display()),
-        }
-    }
+    let new = hash_new(shares, &to_hash);
     let mut s = shares.lock().unwrap_or_else(|e| e.into_inner());
     if let Err(e) = s.save(crate::client::unix_now()) {
         warn!("known.met: {e}");

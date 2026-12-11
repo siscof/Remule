@@ -287,6 +287,28 @@ fn colour_of(colours: &[(u32, u32)], cat: u64) -> Option<Color32> {
     Some(Color32::from_rgb(r, g, b))
 }
 
+/// `COLUMN_DL_SOURCES`: the current sources, then `/` all of them when
+/// some are not current, `+` those asked for another file (A4AF), and the
+/// transferring ones in brackets: `8/10+2 (3)`.
+pub fn sources_text(f: &PartFile) -> String {
+    let mut s = if f.sources_not_current > 0 {
+        format!(
+            "{}/{}",
+            f.sources.saturating_sub(f.sources_not_current),
+            f.sources
+        )
+    } else {
+        f.sources.to_string()
+    };
+    if f.sources_a4af > 0 {
+        s += &format!("+{}", f.sources_a4af);
+    }
+    if f.sources_xfer > 0 {
+        s += &format!(" ({})", f.sources_xfer);
+    }
+    s
+}
+
 fn download_cols() -> Vec<Col<PartFile>> {
     vec![
         Col {
@@ -343,19 +365,7 @@ fn download_cols() -> Vec<Col<PartFile>> {
             title: "Sources",
             width: Column::initial(80.0),
             cmp: |a, b| a.sources.cmp(&b.sources),
-            show: |ui, f| {
-                let mut s = format!("{}", f.sources.saturating_sub(f.sources_not_current));
-                if f.sources_not_current > 0 {
-                    s += &format!("/{}", f.sources);
-                }
-                if f.sources_xfer > 0 {
-                    s += &format!(" ({})", f.sources_xfer);
-                }
-                if f.sources_a4af > 0 {
-                    s += &format!(" +{}", f.sources_a4af);
-                }
-                right(ui, s)
-            },
+            show: |ui, f| right(ui, sources_text(f)),
         },
         Col {
             title: "Priority",
@@ -7173,6 +7183,26 @@ fn client_name_cell(ui: &mut egui::Ui, c: &remule_ec::updates::Peer, name: &str)
         hover.push_str(&t);
     }
     ui.label(text).on_hover_text(hover);
+}
+
+#[cfg(test)]
+mod sources_text_tests {
+    #[test]
+    fn source_counts_read_as_amule_writes_them() {
+        let mut f = remule_ec::model::PartFile {
+            sources: 10,
+            sources_not_current: 2,
+            sources_a4af: 2,
+            sources_xfer: 3,
+            ..Default::default()
+        };
+        assert_eq!(super::sources_text(&f), "8/10+2 (3)");
+        f.sources_not_current = 0;
+        f.sources_a4af = 0;
+        assert_eq!(super::sources_text(&f), "10 (3)");
+        f.sources_xfer = 0;
+        assert_eq!(super::sources_text(&f), "10");
+    }
 }
 
 #[cfg(test)]

@@ -386,6 +386,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         kad_strict_aich: false,
         accelerated_publication: false,
         remember_searches: false,
+        sleep_mode: Default::default(),
         kad_protocol10: true,
         src_seeds: false,
         endgame: true,

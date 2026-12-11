@@ -282,6 +282,7 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         kad_strict_aich: false,
         accelerated_publication: false,
         remember_searches: false,
+        sleep_mode: Default::default(),
         kad_protocol10: true,
         src_seeds: false,
         endgame: true,

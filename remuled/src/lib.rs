@@ -51,6 +51,7 @@ pub mod kad;
 /// `ED2KLinks`, read by the client (kept here under its old path).
 pub use ed2k_formats::links_file;
 pub mod onlinesig;
+pub mod power;
 pub mod prefs;
 pub mod process_usage;
 pub mod server_conn;

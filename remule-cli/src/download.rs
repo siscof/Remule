@@ -246,6 +246,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         kad_strict_aich: false,
         accelerated_publication: false,
         remember_searches: false,
+        sleep_mode: Default::default(),
         kad_protocol10: true,
         src_seeds: false,
         endgame: true,

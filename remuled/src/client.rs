@@ -216,6 +216,8 @@ pub struct ClientConfig {
     /// `ED2KAcceleratedPublication`: servers asked how fast they take our
     /// files, and offered them at that pace.
     pub accelerated_publication: bool,
+    /// `/PowerManagement/PreventSleep`: the computer kept awake.
+    pub sleep_mode: crate::power::SleepMode,
     /// `RememberSearchHistory` (`/eMule/SearchHistoryEnabled`): the
     /// searches kept across restarts in `StoredSearches.met`.
     pub remember_searches: bool,
@@ -1557,6 +1559,8 @@ pub async fn run(
     // `StoreSearchesIfDirty`: the searches saved at most every 30 s when
     // they changed.
     let mut next_store_searches = Instant::now() + STORE_SEARCHES_EVERY;
+    // The computer kept awake (`PreventSleepMode`), let go when dropped.
+    let mut power = crate::power::Inhibitor::default();
     for f in files {
         let _ = cmd.send(Command::AddFile(Box::new(f)));
     }
@@ -3285,6 +3289,24 @@ pub async fn run(
                 if cmd.send(Command::Traffic(tx)).is_ok() {
                     if let Ok(traffic) = rx.await {
                         statistics.update(traffic, now);
+                        // `ShouldPreventSleep`, then `PreventSleepMode` or
+                        // `AllowSleepMode`.
+                        if c.sleep_mode != crate::power::SleepMode::Off || power.holding() {
+                            let pending = c.sleep_mode == crate::power::SleepMode::WhileDownloading && {
+                                let (tx, rx) = oneshot::channel();
+                                match cmd.send(Command::Progress(tx)) {
+                                    Ok(()) => rx.await.is_ok_and(|(files, _)| {
+                                        files.iter().any(|f| {
+                                            !(f.done || f.paused || f.stopped || f.insufficient
+                                                || f.status == remule_core::part_file::Status::Error)
+                                        })
+                                    }),
+                                    Err(_) => false,
+                                }
+                            };
+                            let prevent = crate::power::should_prevent(c.sleep_mode, pending, traffic.sent, traffic.received);
+                            power.set(prevent.then_some(c.sleep_mode == crate::power::SleepMode::WhileRunning));
+                        }
                         let sig_due = c.online_sig
                             && last_sig.is_none_or(|at| now.saturating_duration_since(at) >= c.online_sig_every);
                         if ec_view.is_some() || sig_due {

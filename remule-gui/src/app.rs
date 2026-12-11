@@ -24,6 +24,9 @@ use crate::worker::{Page, Update, Worker};
 #[serde(default)]
 pub struct Settings {
     pub host: String,
+    /// The daemon's folders as reached from here (aMule's path mappings,
+    /// `/PathMapping#n`), for opening its files from another machine.
+    pub path_mappings: Vec<crate::local::PathMapping>,
     pub port: u16,
     pub remember_password: bool,
     /// MD5 hex of the EC password, only when `remember_password`. It is a
@@ -205,6 +208,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             host: "localhost".into(),
+            path_mappings: Vec::new(),
             port: 4712,
             remember_password: false,
             password_digest: None,

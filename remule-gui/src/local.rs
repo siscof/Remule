@@ -14,6 +14,48 @@ pub fn daemon_is_here(host: &str) -> bool {
         || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+/// `PathMapping`: a daemon's folder (`remote`) as it is reached from this
+/// machine (`local`), a share mounted here, say.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PathMapping {
+    pub remote: String,
+    pub local: String,
+}
+
+/// `TrimRemotePrefix`: a remote prefix without trailing separators.
+pub fn trim_remote_prefix(p: &str) -> String {
+    p.trim_end_matches(['/', '\\']).to_owned()
+}
+
+/// `ApplyPathMapping`: the first mapping whose remote prefix the path
+/// starts with, as a whole folder ("/mnt/data" maps "/mnt/data/f", not
+/// "/mnt/data-old/f"; either separator), its local folder put in its place.
+pub fn apply_mapping(maps: &[PathMapping], remote: &str) -> Option<String> {
+    maps.iter().find_map(|m| {
+        let prefix = trim_remote_prefix(&m.remote);
+        let rest = remote.strip_prefix(prefix.as_str())?;
+        if prefix.is_empty() || !(rest.is_empty() || rest.starts_with(['/', '\\'])) {
+            return None;
+        }
+        let local = m.local.trim_end_matches(['/', '\\']);
+        let mapped = format!("{local}{rest}");
+        // A daemon's '/' handed to Windows as '\\' (never the other way:
+        // '\\' is an ordinary character in a POSIX name).
+        #[cfg(windows)]
+        let mapped = mapped.replace('/', "\\");
+        Some(mapped)
+    })
+}
+
+/// `LocalDirectory`: where a daemon's folder is on this machine: through a
+/// path mapping, else itself with a daemon on this machine, else nowhere.
+pub fn local_dir(here: bool, maps: &[PathMapping], remote: &str) -> Option<String> {
+    if remote.is_empty() {
+        return None;
+    }
+    apply_mapping(maps, remote).or_else(|| here.then(|| remote.to_owned()))
+}
+
 /// A download's `.part` file: in its temp folder (`EC_TAG_KNOWNFILE_PATH`),
 /// named as the daemon tells (`EC_TAG_KNOWNFILE_FILENAME`), else from its
 /// `.part.met` number as aMule names it (`%03u.part`).
@@ -245,5 +287,45 @@ mod tests {
             Some(PathBuf::from("/t/012.part"))
         );
         assert_eq!(part_file("", "", 7), None);
+    }
+
+    #[test]
+    fn remote_folders_are_mapped_as_amule_maps_them() {
+        let maps = vec![
+            PathMapping {
+                remote: "/mnt/data/".into(),
+                local: "/home/me/data".into(),
+            },
+            PathMapping {
+                remote: "C:\\Downloads".into(),
+                local: "/srv/dl/".into(),
+            },
+        ];
+        if !cfg!(windows) {
+            assert_eq!(
+                apply_mapping(&maps, "/mnt/data/incoming/a.avi").as_deref(),
+                Some("/home/me/data/incoming/a.avi")
+            );
+        }
+        assert_eq!(
+            apply_mapping(&maps, "/mnt/data-old/f"),
+            None,
+            "a whole folder only"
+        );
+        assert_eq!(
+            apply_mapping(&maps, "/mnt/data").as_deref(),
+            Some("/home/me/data")
+        );
+        if !cfg!(windows) {
+            assert_eq!(
+                apply_mapping(&maps, "C:\\Downloads\\x.iso").as_deref(),
+                Some("/srv/dl\\x.iso")
+            );
+        }
+        // Without a mapping: the folder itself only with a daemon here.
+        assert_eq!(local_dir(true, &[], "/a").as_deref(), Some("/a"));
+        assert_eq!(local_dir(false, &[], "/a"), None);
+        assert_eq!(local_dir(false, &maps, "").as_deref(), None);
+        assert_eq!(trim_remote_prefix("/x//"), "/x");
     }
 }

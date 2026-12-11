@@ -657,7 +657,8 @@ fn sources_that_fail_are_dropped_for_a_while() {
     assert_eq!(w.q.source_count(&h.ed2k), 0);
     // Not taken back until the dead delay is over.
     assert!(w.q.add_source(h.ed2k, b, Origin::Kad, w.now).is_empty());
-    let later = w.now + w.q.config().dead_delay + Duration::from_secs(1);
+    let later =
+        w.now + crate::dead_sources::DeadSources::delay(false, false) + Duration::from_secs(1);
     w.q.tick(later);
     assert!(!w.q.add_source(h.ed2k, b, Origin::Kad, later).is_empty());
 }

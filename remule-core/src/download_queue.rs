@@ -34,6 +34,7 @@ use ed2k_peer::{Hello, PartStatus, PeerPacket};
 use ed2k_types::ed2k::MAX_SOURCES_FILE_SOFT;
 use ed2k_types::{AichHash, Md4Hash};
 
+use crate::dead_sources::{DeadKey, DeadSources};
 use crate::ip_filter::AddressFilter;
 use crate::part_file::{Completion, FileEvent, PartFile, SourceView};
 use crate::source_seeds;
@@ -98,6 +99,11 @@ pub struct BuddyRoute {
     pub kad: SocketAddrV4,
     /// The ID callbacks for the source go by (aMule's layout).
     pub id: ed2k_types::UInt128,
+}
+
+/// A source's `CDeadSourceKey`: its address (a HighID's ID is its IP).
+fn dead_key(ep: &Endpoint) -> DeadKey {
+    DeadKey::high_id(*ep.addr.ip(), ep.addr.port())
 }
 
 impl Endpoint {
@@ -304,8 +310,6 @@ pub struct QueueConfig {
     /// Before asking a source again (`GetSourceReaskTime`, 15 minutes);
     /// twice that for one with nothing we need.
     pub reask: Duration,
-    /// How long a source that failed is not taken back (`DeadSourceDelay`).
-    pub dead_delay: Duration,
     /// Write buffered data and check parts at least this often.
     pub flush_every: Duration,
     /// The obfuscation preferences: when to obfuscate what we send a
@@ -353,7 +357,6 @@ impl QueueConfig {
             src_seeds: false,
             endgame: true,
             reask: Duration::from_secs(15 * 60),
-            dead_delay: Duration::from_secs(45 * 60),
             flush_every: Duration::from_secs(60),
             obfuscation: Default::default(),
             filter_lan: true,
@@ -842,8 +845,8 @@ pub struct DownloadQueue {
     files: HashMap<Md4Hash, FileEntry>,
     sources: HashMap<u64, Source>,
     conns: HashMap<ConnId, Conn>,
-    /// Endpoints that failed, per file, and until when they stay out.
-    dead: HashMap<(Md4Hash, SocketAddrV4), Instant>,
+    /// Each download's dead sources (`CPartFile::m_deadSources`).
+    dead: HashMap<Md4Hash, DeadSources>,
     next_id: u64,
     last_flush: Option<Instant>,
     /// The write budget is spent (`WriteBufferBudget::IsPressured`).
@@ -1612,7 +1615,7 @@ impl DownloadQueue {
         }
         self.close_file_conns(*hash, now, out);
         self.forget_sources(hash);
-        self.dead.retain(|(f, _), _| f != hash);
+        self.dead.remove(hash);
         self.files.remove(hash).map(|e| e.file)
     }
 
@@ -1961,9 +1964,13 @@ impl DownloadQueue {
             s.endpoint.crypt |= ep.crypt;
             return false;
         }
-        match self.dead.get(&(file, ep.addr)) {
-            Some(&until) if until > now => return false,
-            _ => {}
+        // `IsDeadSource`: known to be dead or useless.
+        if self
+            .dead
+            .get_mut(&file)
+            .is_some_and(|d| d.is_dead(&dead_key(&ep), now))
+        {
+            return false;
         }
         if self.source_count(&file) >= self.config.max_sources_per_file {
             return false;
@@ -2034,8 +2041,11 @@ impl DownloadQueue {
         if let (Some(parts), Some(e)) = (&s.parts, self.files.get_mut(&s.file)) {
             e.file.remove_source(parts);
         }
+        // `AddDeadSource`
         self.dead
-            .insert((s.file, s.endpoint.addr), now + self.config.dead_delay);
+            .entry(s.file)
+            .or_insert_with(|| DeadSources::new(false, now))
+            .add(dead_key(&s.endpoint), now);
         out.push(Action::Report(Report::SourceDropped {
             file: s.file,
             addr: s.endpoint.addr,
@@ -2192,7 +2202,6 @@ impl DownloadQueue {
     /// the files, and connecting to the sources that are due.
     pub fn tick(&mut self, now: Instant) -> Vec<Action> {
         let mut out = Vec::new();
-        self.dead.retain(|_, until| *until > now);
         self.count_active(now);
 
         let ids: Vec<ConnId> = self.conns.keys().copied().collect();

@@ -1364,6 +1364,9 @@ pub struct Ctx {
     pub union: bool,
     /// The last search it started (`m_currentSearchId`), 0 for none.
     pub current: u32,
+    /// It reads a result missing from the union poll as unchanged
+    /// (`EC_TAG_CAN_PARTIAL_SEARCH`).
+    pub partial: bool,
 }
 
 impl Searches {

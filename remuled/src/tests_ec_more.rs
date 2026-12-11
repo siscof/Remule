@@ -251,6 +251,7 @@ async fn ask(s: &mut crate::ec_search::Searches, p: Packet) -> Packet {
         multi: true,
         union: false,
         current: 0,
+        partial: false,
     };
     let net = crate::ec_search::Net {
         server: None,

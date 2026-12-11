@@ -2111,7 +2111,7 @@ pub async fn answer(
                 && detail(req) == EC_DETAIL_INC_UPDATE
                 && p.opcode == EC_OP_SEARCH_RESULTS
             {
-                conn.update.search_union(p)
+                conn.update.search_union(p, conn.search.partial)
             } else {
                 p
             };
@@ -2445,6 +2445,7 @@ async fn connection(
                 cv.chat_hash = conn.chat_peer_hash();
                 cv.search.multi = conn.multi_search();
                 cv.search.union = conn.progress_union();
+                cv.search.partial = conn.partial_search();
                 let password = crate::ec_password::check(&req, conn.password_login());
                 let (reply, stops, verifier) = match password {
                     crate::ec_password::Check::Refuse(r) => (r, false, None),

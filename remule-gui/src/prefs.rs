@@ -1002,6 +1002,35 @@ pub fn fields(ui: &mut Ui, p: &mut CorePrefs) {
             1 << 20,
             "KiB/s, 0: no limit",
         );
+        // `OnBandwidthCalculator`: the two limits in Mbit/s.
+        ui.collapsing("Bandwidth calculator (Mbit/s)", |ui| {
+            ui.label("Enter limits in Mbit/s. Zero means unlimited.");
+            for (label, rate) in [
+                ("Download (Mbit/s)", &mut p.max_download),
+                ("Upload (Mbit/s)", &mut p.max_upload),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    let mut mbit = to_megabits(*rate);
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut mbit)
+                                .speed(0.1)
+                                .max_decimals(4)
+                                .range(0.0..=to_megabits(RATE_MAX)),
+                        )
+                        .changed()
+                    {
+                        *rate = from_megabits(mbit, RATE_MAX);
+                    }
+                    ui.label(if *rate == 0 {
+                        "Unlimited".to_owned()
+                    } else {
+                        format!("{} KiB/s ({:.2} MiB/s)", *rate, f64::from(*rate) / 1024.0)
+                    });
+                });
+            }
+        });
         number(
             ui,
             "Upload capacity",
@@ -1431,8 +1460,37 @@ mod ec_password_tests {
     }
 }
 
+/// The largest rate the limit fields take, in KiB/s.
+const RATE_MAX: u32 = 1 << 20;
+
+/// `BandwidthRateConversion::ToMegabits`: KiB/s as Mbit/s.
+pub fn to_megabits(rate: u32) -> f64 {
+    f64::from(rate) * 8192.0 / 1_000_000.0
+}
+
+/// `FromMegabits`: Mbit/s as KiB/s, at most `maximum`; 0 (unlimited) only
+/// for nothing, anything above it at least 1.
+pub fn from_megabits(rate: f64, maximum: u32) -> u32 {
+    if !rate.is_finite() || rate <= 0.0 {
+        return 0;
+    }
+    ((rate.min(to_megabits(maximum)) * 1_000_000.0 / 8192.0).round() as u32).max(1)
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{from_megabits, to_megabits};
+
+    #[test]
+    fn megabits_convert_as_amules_calculator() {
+        assert_eq!(from_megabits(100.0, 1 << 20), 12207);
+        assert_eq!(from_megabits(0.0, 1 << 20), 0);
+        assert_eq!(from_megabits(0.001, 1 << 20), 1, "never 0 above nothing");
+        assert_eq!(from_megabits(1e9, 100), 100, "capped");
+        assert_eq!(from_megabits(f64::NAN, 100), 0);
+        assert!((to_megabits(12207) - 99.999744).abs() < 1e-6);
+    }
+
     /// The category priorities as `CatDialog` lists them.
     #[test]
     fn category_priorities_are_amules() {

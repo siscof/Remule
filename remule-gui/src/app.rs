@@ -1143,6 +1143,9 @@ impl App {
         o.capabilities.extend([
             remule_ec::codes::EC_TAG_CAN_SEARCH_LIST,
             remule_ec::codes::EC_TAG_CAN_SHAREDDIRS_CONFIG,
+            // Every search's results in one poll, unchanged ones not sent
+            // again (amulegui's union with partial search).
+            remule_ec::codes::EC_TAG_CAN_PARTIAL_SEARCH,
         ]);
         self.reconnect = None;
         self.session = Some(o.clone());

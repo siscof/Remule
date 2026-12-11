@@ -342,6 +342,11 @@ struct Loop {
     /// on them, so they are not sent.
     search_list: bool,
     shared_config: bool,
+    /// The daemon skips unchanged results in its union poll
+    /// (`EC_TAG_CAN_PARTIAL_SEARCH` echoed): a tab's results are read from
+    /// [`Self::union`], kept from those polls.
+    partial_search: bool,
+    union: remule_ec::model::SearchUnion,
     /// The newest chat message had.
     chat_cursor: u32,
     /// The captchas whose images were told, not to be sent again.
@@ -376,6 +381,8 @@ impl Loop {
             chat: false,
             search_list: false,
             shared_config: false,
+            partial_search: false,
+            union: Default::default(),
             chat_cursor: 0,
             chat_captchas: Vec::new(),
         }
@@ -450,6 +457,9 @@ impl Loop {
                         self.graphs_last = 0.0;
                         self.chat = info.echoed(remule_ec::codes::EC_TAG_CAN_CHAT_SESSIONS);
                         self.search_list = info.echoed(remule_ec::codes::EC_TAG_CAN_SEARCH_LIST);
+                        self.partial_search =
+                            info.echoed(remule_ec::codes::EC_TAG_CAN_PARTIAL_SEARCH);
+                        self.union = Default::default();
                         self.shared_config =
                             info.echoed(remule_ec::codes::EC_TAG_CAN_SHAREDDIRS_CONFIG);
                         self.chat_cursor = 0;
@@ -764,7 +774,14 @@ impl Loop {
         {
             let tab = (self.search_tab != 0).then_some(self.search_tab);
             let progress = c.search_progress_of(tab)?;
-            let results = c.search_results_of(tab)?;
+            let results = match tab {
+                // By the union: one request for every tab, only what changed.
+                Some(id) if self.partial_search => {
+                    c.poll_search_union(&mut self.union)?;
+                    self.union.results(id)
+                }
+                _ => c.search_results_of(tab)?,
+            };
             self.due.search = Some(Instant::now());
             if progress.finished {
                 self.search_active = false;

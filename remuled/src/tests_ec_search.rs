@@ -2394,3 +2394,27 @@ fn stored_searches_come_back() {
     assert_eq!(back.restored_lifecycle(41), Some(Lifecycle::Finished));
     assert!(back.next_search_id() > 41);
 }
+
+/// `EC_TAG_CAN_PARTIAL_SEARCH`: echoed to a client that asks for it, not
+/// to one that does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_search_is_echoed_when_asked() {
+    let (_d, ec_port, daemon) = searching_daemon("partial-echo", Vec::new()).await;
+    tokio::task::spawn_blocking(move || {
+        let mut opts = ConnectOptions::new("127.0.0.1", ec_port, SECRET);
+        opts.capabilities = vec![EC_TAG_CAN_MULTI_SEARCH, EC_TAG_CAN_PARTIAL_SEARCH];
+        let c = Client::connect(&opts).unwrap();
+        assert!(c.info().echoed(EC_TAG_CAN_PARTIAL_SEARCH));
+        let plain = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        assert!(!plain.info().echoed(EC_TAG_CAN_PARTIAL_SEARCH));
+        let mut c = c;
+        c.request(&Packet::new(EC_OP_SHUTDOWN)).unwrap();
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
+}

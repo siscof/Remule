@@ -40,6 +40,7 @@ pub mod gap_list;
 pub mod geoip;
 pub mod ip_filter;
 pub mod link;
+pub mod mojibake;
 pub mod obfuscation;
 pub mod part_file;
 pub mod publish;

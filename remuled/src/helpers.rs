@@ -187,14 +187,31 @@ pub fn write_token(path: &Path, token: &str) -> std::io::Result<()> {
 }
 
 /// `AmuleApiRestart`: when to start amuleapi again after it failed.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct Restart {
     started: Option<Instant>,
     due: Option<Instant>,
     delay: Duration,
+    /// The policy's second (shorter in tests, as `AmuleApiRestart`'s).
+    second: Duration,
+}
+
+impl Default for Restart {
+    fn default() -> Self {
+        Restart::with_second(Duration::from_secs(1))
+    }
 }
 
 impl Restart {
+    pub fn with_second(second: Duration) -> Restart {
+        Restart {
+            started: None,
+            due: None,
+            delay: Duration::ZERO,
+            second,
+        }
+    }
+
     pub fn started(&mut self, now: Instant) {
         self.started = Some(now);
         self.due = None;
@@ -203,25 +220,26 @@ impl Restart {
     /// It stopped with a failure: the next try scheduled.
     pub fn failed(&mut self, now: Instant) {
         // A minute of stable running ends the earlier streak.
+        let sec = self.second;
         if self
             .started
-            .is_some_and(|s| now.duration_since(s) >= Duration::from_secs(60))
+            .is_some_and(|s| now.duration_since(s) >= sec * 60)
         {
             self.delay = Duration::ZERO;
         }
         self.started = None;
         self.delay = if self.delay.is_zero() {
-            Duration::from_secs(5)
-        } else if self.delay < Duration::from_secs(30) {
+            sec * 5
+        } else if self.delay < sec * 30 {
             self.delay * 2
         } else {
-            Duration::from_secs(60)
+            sec * 60
         };
         self.due = Some(now + self.delay);
     }
 
     pub fn cancel(&mut self) {
-        *self = Restart::default();
+        *self = Restart::with_second(self.second);
     }
 
     pub fn due(&self) -> Option<Instant> {
@@ -446,7 +464,19 @@ pub async fn run_amuleapi(
     config_dir: PathBuf,
     ec: Option<std::net::SocketAddrV4>,
     creds: SharedCreds,
+    stop: tokio::sync::watch::Receiver<bool>,
+) {
+    run_amuleapi_paced(s, config_dir, ec, creds, stop, Duration::from_secs(1)).await
+}
+
+/// [`run_amuleapi`], its restart policy's second given.
+async fn run_amuleapi_paced(
+    s: HelperSettings,
+    config_dir: PathBuf,
+    ec: Option<std::net::SocketAddrV4>,
+    creds: SharedCreds,
     mut stop: tokio::sync::watch::Receiver<bool>,
+    second: Duration,
 ) {
     let Some(exe) = resolve(
         &s.api_path,
@@ -460,35 +490,67 @@ pub async fn run_amuleapi(
         return;
     };
     let args = amuleapi_args(&config_dir, &s.api_bind, s.api_port, ec);
-    if !issue_token(&config_dir, &creds, Which::Api) {
-        tracing::warn!(
-            "Could not write the amuleapi EC token to {}; amuleapi will fall back to its configured password.",
-            config_dir.join(API_TOKEN_FILE).display()
-        );
-    }
-    let mut child = match spawn(&exe, &args) {
-        Ok(c) => c,
-        Err(e) => {
-            clear_token(&config_dir, &creds, Which::Api);
+    let mut restart = Restart::with_second(second);
+    let mut startup = true;
+    loop {
+        if !issue_token(&config_dir, &creds, Which::Api) {
             tracing::warn!(
-                "You requested to run amuleapi on startup, but the amuleapi binary cannot be run ({e}). Please install the package containing aMule's REST API server."
+                "Could not write the amuleapi EC token to {}; amuleapi will fall back to its configured password.",
+                config_dir.join(API_TOKEN_FILE).display()
             );
-            return;
         }
-    };
-    tracing::info!("amuleapi running on pid {}", child.id().unwrap_or(0));
-    tokio::select! {
-        status = child.wait() => {
-            clear_token(&config_dir, &creds, Which::Api);
-            if let Ok(st) = status {
-                if !st.success() {
-                    tracing::warn!("amuleapi stopped: {st}");
+        let failed = match spawn(&exe, &args) {
+            Err(e) => {
+                clear_token(&config_dir, &creds, Which::Api);
+                if startup {
+                    tracing::warn!(
+                        "You requested to run amuleapi on startup, but the amuleapi binary cannot be run ({e}). Please install the package containing aMule's REST API server."
+                    );
+                    return;
+                }
+                tracing::info!("Could not launch amuleapi during automatic restart.");
+                true
+            }
+            Ok(mut child) => {
+                restart.started(Instant::now());
+                tracing::info!("amuleapi running on pid {}", child.id().unwrap_or(0));
+                tokio::select! {
+                    status = child.wait() => {
+                        clear_token(&config_dir, &creds, Which::Api);
+                        // `OnAmuleApiTerminated`: a failure is started again,
+                        // a clean exit is left at that.
+                        match status {
+                            Ok(st) if st.success() => false,
+                            Ok(st) => {
+                                tracing::warn!("amuleapi stopped: {st}");
+                                true
+                            }
+                            Err(_) => true,
+                        }
+                    }
+                    _ = stopped(&mut stop) => {
+                        let _ = child.kill().await;
+                        clear_token(&config_dir, &creds, Which::Api);
+                        return;
+                    }
                 }
             }
+        };
+        startup = false;
+        if !failed {
+            restart.cancel();
+            return;
         }
-        _ = stopped(&mut stop) => {
-            let _ = child.kill().await;
-            clear_token(&config_dir, &creds, Which::Api);
+        // `ScheduleAmuleApiRestart`.
+        restart.failed(Instant::now());
+        tracing::info!(
+            "Restarting amuleapi in {} seconds.",
+            restart.delay().as_secs()
+        );
+        let due = restart.due().unwrap_or_else(Instant::now);
+        tokio::select! {
+            _ = tokio::time::sleep_until(due.into()) => {}
+            _ = stopped(&mut stop) => return,
         }
     }
 }
@@ -524,6 +586,60 @@ mod run_tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("{} never came", p.display());
+    }
+
+    /// `OnAmuleApiTerminated`: a failed amuleapi is started again, after
+    /// the backoff's first 5 "seconds".
+    #[tokio::test]
+    async fn a_failed_amuleapi_is_started_again() {
+        let d = std::env::temp_dir().join(format!("remuled-restart-api-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // It counts its starts and fails the first time.
+        let exe = d.join("amuleapi");
+        std::fs::write(
+            &exe,
+            format!(
+                "#!/bin/sh
+echo x >> \"{d}/starts\"
+[ $(wc -l < \"{d}/starts\") -ge 2 ] && exec sleep 30
+exit 3
+",
+                d = d.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let creds: SharedCreds = std::sync::Arc::new(std::sync::RwLock::new(
+            remule_ec::server::Credentials::new(None),
+        ));
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let s = HelperSettings {
+            api_enabled: true,
+            api_path: exe.display().to_string(),
+            ..Default::default()
+        };
+        // A policy second of 20 ms: started again 100 ms after failing.
+        let run = tokio::spawn(run_amuleapi_paced(
+            s,
+            d.clone(),
+            None,
+            creds.clone(),
+            rx,
+            Duration::from_millis(20),
+        ));
+        let mut starts = 0;
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            starts = std::fs::read_to_string(d.join("starts")).map_or(0, |t| t.lines().count());
+            if starts >= 2 {
+                break;
+            }
+        }
+        assert_eq!(starts, 2, "started again after failing");
+        tx.send(true).unwrap();
+        run.await.unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[tokio::test]

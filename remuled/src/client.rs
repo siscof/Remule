@@ -927,6 +927,7 @@ fn add_link(
             kad_aich: None,
             sources,
             origin: Origin::Manual,
+            part_hashes: l.part_hashes.clone(),
             sources_if_downloading: true,
         },
     )
@@ -944,6 +945,8 @@ struct NewDownload<'a> {
     kad_aich: Option<(ed2k_types::AichHash, std::net::Ipv4Addr)>,
     sources: Vec<Endpoint>,
     origin: Origin,
+    /// A link's part hashes (`p=`), when it had them.
+    part_hashes: Vec<Md4Hash>,
     /// Hand the sources on when the file is already being downloaded
     /// (`AddED2KLink` does, `AddSearchToDownload` does not).
     sources_if_downloading: bool,
@@ -1236,6 +1239,12 @@ fn new_download(
             return None;
         }
     };
+    // `LoadHashsetFromFile(checkhash)` for a link's part hashes: taken
+    // when they are as many as the file has and hash to the file hash, so
+    // no peer has to send them; else said so and left out.
+    if !d.part_hashes.is_empty() && !f.set_hash_set(d.part_hashes.clone()) {
+        tracing::debug!("eD2K link contained invalid hashset: {}", d.name);
+    }
     if let Some(root) = d.aich {
         f.set_aich_root(root);
     } else if let Some((root, node)) = d.kad_aich {
@@ -2606,7 +2615,7 @@ pub async fn run(
                             let add = new_download(&c, &wanted, shares.as_ref(), NewDownload {
                                 name: &d.name, hash: d.hash, size: d.size, aich: None, kad_aich: d.kad_aich,
                                 sources: d.sources.into_iter().map(Endpoint::new).collect(),
-                                origin: Origin::Server, sources_if_downloading: false,
+                                origin: Origin::Server, part_hashes: Vec::new(), sources_if_downloading: false,
                             });
                             if let Some(add) = add {
                                 take_download(add, Starting {

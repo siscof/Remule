@@ -22,6 +22,9 @@ pub struct FileLink {
     pub aich: Option<AichHash>,
     /// Sources given with the link (`|sources,IP:PORT,...|`).
     pub sources: Vec<SocketAddrV4>,
+    /// The part hashes given with it (`p=HASH:HASH...`), not checked
+    /// here: the download checks them against the file hash.
+    pub part_hashes: Vec<Md4Hash>,
 }
 
 /// `%XX` decoding, as `UnescapeHTML` (bytes, then UTF-8, Latin-1 if not).
@@ -135,8 +138,15 @@ pub fn parse(link: &str) -> Result<FileLink, String> {
     let hash: Md4Hash = fields[4].parse().map_err(|_| bad("bad hash"))?;
     let mut aich = None;
     let mut sources = Vec::new();
+    let mut part_hashes = Vec::new();
     for f in &fields[5..] {
-        if let Some(h) = f.strip_prefix("h=") {
+        if let Some(list) = f.strip_prefix("p=") {
+            part_hashes = list
+                .split(':')
+                .map(|h| h.trim().parse::<Md4Hash>())
+                .collect::<Result<_, _>>()
+                .map_err(|_| bad("Invalid hash in part-hashes list"))?;
+        } else if let Some(h) = f.strip_prefix("h=") {
             aich = Some(h.parse().map_err(|_| bad("bad AICH hash"))?);
         } else if let Some(list) = f.strip_prefix("sources,") {
             sources.extend(
@@ -151,6 +161,7 @@ pub fn parse(link: &str) -> Result<FileLink, String> {
         hash,
         aich,
         sources,
+        part_hashes,
     })
 }
 

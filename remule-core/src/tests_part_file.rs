@@ -933,3 +933,41 @@ fn a_download_remembers_when_data_last_came() {
     download(&mut pf, &d, &PartStatus::Complete, None);
     assert!(pf.last_changed() >= before);
 }
+
+/// `CED2KFileLink`'s `p=` and `LoadHashsetFromFile(checkhash)`: a link's
+/// part hashes give a new download its hash set, so no peer has to send
+/// it; a wrong set is refused and the download still needs one.
+#[test]
+fn a_links_part_hashes_give_the_download_its_hash_set() {
+    use ed2k_types::ed2k::PARTSIZE;
+    let d = data(2 * PARTSIZE + 99, 3);
+    let h = hashes(&d);
+    let parts: Vec<String> = h.part_hashes.iter().map(|p| p.to_string()).collect();
+    let link = format!(
+        "ed2k://|file|f.bin|{}|{}|p={}|/",
+        d.len(),
+        h.ed2k,
+        parts.join(":")
+    );
+    let l = crate::link::parse(&link).unwrap();
+    assert_eq!(l.part_hashes, h.part_hashes);
+    let dir = TempDir::new("pf-link-hashset");
+    let mut pf = PartFile::create(&dir.temp(), "f.bin", h.ed2k, d.len() as u64).unwrap();
+    assert!(pf.hash_set_needed());
+    assert!(pf.set_hash_set(l.part_hashes));
+    assert!(!pf.hash_set_needed());
+    // One hash wrong: refused.
+    let mut wrong = h.part_hashes.clone();
+    wrong[0] = ed2k_types::Md4Hash([1; 16]);
+    let mut pf2 = PartFile::create(&dir.temp(), "g.bin", h.ed2k, d.len() as u64).unwrap();
+    assert!(!pf2.set_hash_set(wrong));
+    assert!(pf2.hash_set_needed());
+    // A part hash that is not one: the link is refused.
+    assert!(crate::link::parse(&format!(
+        "ed2k://|file|f.bin|{}|{}|p=XYZ|/",
+        d.len(),
+        h.ed2k
+    ))
+    .unwrap_err()
+    .contains("part-hashes"));
+}

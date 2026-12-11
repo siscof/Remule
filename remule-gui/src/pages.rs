@@ -2621,6 +2621,71 @@ impl App {
         }
     }
 
+    /// The path mappings (amulegui's Preferences, "Path mappings"): each a
+    /// daemon folder and where it is reached here; kept once saved, a
+    /// remote prefix's trailing separators trimmed, an empty row dropped.
+    pub fn path_mappings_window(&mut self, ctx: &egui::Context) {
+        let Some(edit) = self.path_mappings_edit.as_mut() else {
+            return;
+        };
+        let (mut open, mut save, mut close) = (true, false, false);
+        egui::Window::new("Path mappings")
+            .open(&mut open)
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.label(
+                    "With the daemon on another machine, its folders as this machine reaches \
+                     them (a mounted share): files are then opened and shown from here.",
+                );
+                let mut remove = None;
+                egui::Grid::new("path_mappings")
+                    .num_columns(3)
+                    .show(ui, |ui| {
+                        ui.strong("Daemon folder");
+                        ui.strong("Here");
+                        ui.end_row();
+                        for (i, m) in edit.iter_mut().enumerate() {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut m.remote)
+                                    .hint_text("/srv/amule/Incoming"),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut m.local)
+                                    .hint_text("/mnt/amule/Incoming"),
+                            );
+                            if ui.button("Remove").clicked() {
+                                remove = Some(i);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                if let Some(i) = remove {
+                    edit.remove(i);
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Add").clicked() {
+                        edit.push(crate::local::PathMapping {
+                            remote: String::new(),
+                            local: String::new(),
+                        });
+                    }
+                    if ui.button("Save").clicked() {
+                        save = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if save {
+            if let Some(edit) = self.path_mappings_edit.take() {
+                self.settings.path_mappings = crate::local::kept_mappings(edit);
+            }
+        } else if close || !open {
+            self.path_mappings_edit = None;
+        }
+    }
+
     /// `KadDlg`'s contact distribution: how the routing table's contacts
     /// spread over the ID space (by the twelve most significant ID bits,
     /// here in 64 groups), the verified ones darker, our own ID marked.

@@ -27,6 +27,20 @@ pub fn trim_remote_prefix(p: &str) -> String {
     p.trim_end_matches(['/', '\\']).to_owned()
 }
 
+/// What is kept of edited mappings (`LoadPathMappings`' rule): the remote
+/// prefix without trailing separators, the local one without them either;
+/// a row missing either side dropped ("Invalid path mapping").
+pub fn kept_mappings(edited: Vec<PathMapping>) -> Vec<PathMapping> {
+    edited
+        .into_iter()
+        .map(|m| PathMapping {
+            remote: trim_remote_prefix(m.remote.trim()),
+            local: m.local.trim().trim_end_matches(['/', '\\']).to_owned(),
+        })
+        .filter(|m| !m.remote.is_empty() && !m.local.is_empty())
+        .collect()
+}
+
 /// `ApplyPathMapping`: the first mapping whose remote prefix the path
 /// starts with, as a whole folder ("/mnt/data" maps "/mnt/data/f", not
 /// "/mnt/data-old/f"; either separator), its local folder put in its place.
@@ -327,5 +341,22 @@ mod tests {
         assert_eq!(local_dir(false, &[], "/a"), None);
         assert_eq!(local_dir(false, &maps, "").as_deref(), None);
         assert_eq!(trim_remote_prefix("/x//"), "/x");
+        let kept = kept_mappings(vec![
+            PathMapping {
+                remote: " /srv/in/ ".into(),
+                local: "/mnt/in/".into(),
+            },
+            PathMapping {
+                remote: "/only/remote".into(),
+                local: " ".into(),
+            },
+        ]);
+        assert_eq!(
+            kept,
+            [PathMapping {
+                remote: "/srv/in".into(),
+                local: "/mnt/in".into(),
+            }]
+        );
     }
 }

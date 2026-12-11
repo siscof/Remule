@@ -18,6 +18,14 @@ struct Args {
     /// on Windows)
     #[arg(short = 'c', long = "config-dir")]
     config_dir: Option<PathBuf>,
+    /// Write logs to <file> instead of the default log file (relative to
+    /// the config directory)
+    #[arg(long = "log-file", value_name = "file")]
+    log_file: Option<PathBuf>,
+    /// Print log messages to stdout (remuled always does; accepted as
+    /// amuled's)
+    #[arg(short = 'o', long = "log-stdout")]
+    log_stdout: bool,
     /// Stop after this many seconds (0: run until stopped)
     #[arg(long, default_value_t = 0)]
     duration: u64,
@@ -67,6 +75,8 @@ async fn main() -> std::process::ExitCode {
     use tracing_subscriber::util::SubscriberInitExt;
     use tracing_subscriber::Layer;
     let args = Args::parse();
+    // Logged to the console either way.
+    let _ = args.log_stdout;
     let dir = args.config_dir.clone().or_else(default_config_dir);
     // The log file, in the config directory (made if missing, as aMule's
     // `CheckMuleDirectory` does).
@@ -83,7 +93,7 @@ async fn main() -> std::process::ExitCode {
             let conf = std::fs::read(d.join("amule.conf"))
                 .map(|b| ed2k_formats::amule_conf::ConfFile::from_bytes(&b))
                 .unwrap_or_else(|_| ed2k_formats::amule_conf::ConfFile::new());
-            let opened = remuled::logfile::path(d, &conf, None)
+            let opened = remuled::logfile::path(d, &conf, args.log_file.as_deref())
                 .and_then(|p| remuled::logfile::open(&p).map(|(f, e)| (p, f, e)));
             match opened {
                 Ok((p, f, e)) => {

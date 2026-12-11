@@ -1312,7 +1312,7 @@ impl App {
             }
         }
         if let Some(url) = stats_page {
-            if let Err(e) = crate::local::open_url(&url) {
+            if let Err(e) = crate::local::open_url_in(&self.settings.browser, &url) {
                 self.notify(false, e);
             }
         }
@@ -3338,7 +3338,7 @@ impl App {
             }
         }
         if let Some(url) = stats_page {
-            if let Err(e) = crate::local::open_url(&url) {
+            if let Err(e) = crate::local::open_url_in(&self.settings.browser, &url) {
                 self.notify(false, e);
             }
         }
@@ -5114,7 +5114,7 @@ impl App {
             }
         }
         if let Some(url) = stats_page {
-            if let Err(e) = crate::local::open_url(&url) {
+            if let Err(e) = crate::local::open_url_in(&self.settings.browser, &url) {
                 self.notify(false, e);
             }
         }

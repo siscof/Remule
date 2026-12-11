@@ -92,6 +92,46 @@ pub fn completed_file(complete: bool, dir: &str, name: &str) -> Option<PathBuf> 
     (complete && !dir.is_empty() && !name.is_empty()).then(|| Path::new(dir).join(name))
 }
 
+/// `LaunchUrl` with `CustomBrowserString`: the browser command, the URL
+/// (its `|` written `%7C`) in place of `%s` or added at the end; the
+/// desktop's browser when no command is set. An http or https URL only.
+pub fn open_url_in(browser: &str, url: &str) -> Result<(), String> {
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err(format!("Not a web address: {url}"));
+    }
+    let Some(args) = browser_command(browser, url) else {
+        return open_url(url);
+    };
+    let mut c = std::process::Command::new(&args[0]);
+    c.args(&args[1..]);
+    let mut child = c.spawn().map_err(|e| {
+        format!("Unable to launch browser ({e}). Please set correct browser executable path in Preferences.")
+    })?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+/// The custom browser's command line for `url`; None when none is set.
+pub fn browser_command(browser: &str, url: &str) -> Option<Vec<String>> {
+    let url = url.replace('|', "%7C");
+    let mut args = ed2k_formats::user_events::split(browser);
+    if args.is_empty() {
+        return None;
+    }
+    let mut used = false;
+    for a in &mut args {
+        if a.contains("%s") {
+            *a = a.replace("%s", &url);
+            used = true;
+        }
+    }
+    if !used {
+        args.push(url);
+    }
+    Some(args)
+}
+
 /// A web page opened in the desktop's browser (`LaunchUrl`): an http or
 /// https URL only.
 pub fn open_url(url: &str) -> Result<(), String> {
@@ -360,6 +400,20 @@ mod tests {
             stats_url("https://ed2k.shortypower.org/?hash=", "AB"),
             "https://ed2k.shortypower.org/?hash=AB"
         );
+    }
+
+    #[test]
+    fn the_custom_browser_gets_the_url() {
+        assert_eq!(
+            browser_command("firefox --new-tab", "https://a.org/x|y").unwrap(),
+            ["firefox", "--new-tab", "https://a.org/x%7Cy"]
+        );
+        assert_eq!(
+            browser_command("'my browser' --url=%s --private", "https://a.org").unwrap(),
+            ["my browser", "--url=https://a.org", "--private"]
+        );
+        assert_eq!(browser_command("", "https://a.org"), None);
+        assert!(open_url_in("firefox", "file:///etc/passwd").is_err());
     }
 
     #[test]

@@ -102,6 +102,10 @@ pub struct Settings {
     /// `VideoPlayer`: previews and media files opened with this command
     /// (`%PARTFILE`, `%PARTNAME`; the path added when neither is there).
     pub video_player: String,
+    /// `CustomBrowserString`: web pages opened with this command (`%s` is
+    /// the address; added at the end without it); the desktop's browser
+    /// when empty.
+    pub browser: String,
     /// Replies compressed even from a daemon on this machine or the LAN
     /// (amulegui's "Force ZLIB compression", `/EC/ForceZLIB`).
     pub force_zlib: bool,
@@ -240,6 +244,7 @@ impl Default for Settings {
             graph_colours: GRAPH_COLOURS,
             desktop_notify: false,
             video_player: String::new(),
+            browser: String::new(),
             force_zlib: false,
             live_sort: true,
             event_commands: Vec::new(),
@@ -1622,6 +1627,11 @@ impl App {
                     ui.text_edit_singleline(&mut self.settings.video_player)
                         .on_hover_text("For previews of unfinished downloads and for finished video and audio files. %PARTFILE is the file, %PARTNAME its name; with neither, the file is added at the end.");
                 });
+                ui.horizontal(|ui| {
+                    ui.label("Browser:");
+                    ui.text_edit_singleline(&mut self.settings.browser)
+                        .on_hover_text("The command web pages are opened with; %s is the address (added at the end without it). Empty: the desktop's browser.");
+                });
                 ui.checkbox(&mut self.settings.desktop_notify, "Notify the desktop of completed downloads")
                     .on_hover_text("A desktop notification for each download completed (notify-send, or macOS's notifications)");
                 ui.checkbox(&mut self.settings.attention, "Ask for attention")
@@ -1899,7 +1909,7 @@ impl App {
             }
             Some(Action::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Some(Action::Help) => {
-                if let Err(e) = crate::local::open_url(DOCS_URL) {
+                if let Err(e) = crate::local::open_url_in(&self.settings.browser, DOCS_URL) {
                     self.notify(false, e);
                 }
             }

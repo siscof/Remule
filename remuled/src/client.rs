@@ -1654,6 +1654,25 @@ pub async fn run(
     let mut download_ids = DownloadIds::default();
     // The search external connections run.
     let mut searches = ec_search::Searches::default();
+    // `LoadSearches`: the daemon's searches back from the last run; with
+    // the history not remembered, the file left behind is removed.
+    if c.ec.is_some() {
+        let path = c.config.join(STORED_SEARCHES);
+        if !c.remember_searches {
+            let _ = std::fs::remove_file(&path);
+        } else if let Ok(bytes) = std::fs::read(&path) {
+            match ed2k_formats::stored_searches::read(&bytes) {
+                Ok(l) => {
+                    if let Some(w) = l.warning {
+                        warn!("{w}");
+                    }
+                    info!("{} stored searches restored", l.searches.len());
+                    searches.restore(l.searches);
+                }
+                Err(e) => warn!("WARNING: {e}"),
+            }
+        }
+    }
     let mut shared_state = crate::ec_shared::SharedState::default();
     shared_state.load_comments(&c.config);
     if let Some(s) = &shares {

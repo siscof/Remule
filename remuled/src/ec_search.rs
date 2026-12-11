@@ -433,6 +433,19 @@ fn parser_error(e: impl std::fmt::Display) -> String {
 }
 
 impl SearchList {
+    /// A search read back from `StoredSearches.met`: over, with its
+    /// results (a Kad part cannot outlive the restart).
+    pub fn restored(kind: Kind, results: Vec<SearchFile>) -> SearchList {
+        SearchList {
+            results,
+            kind,
+            current: true,
+            ed2k_finished: true,
+            kad_finished: true,
+            ..Default::default()
+        }
+    }
+
     /// A result's `CECID`: unique across every search, as aMule's are.
     fn ecid(&mut self) -> u32 {
         crate::ec_shared::next_ecid()
@@ -1269,6 +1282,47 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// A result read back (`CSearchFile::LoadFromFile`), with a new ECID; its
+/// children name it as their parent.
+fn restored_result(
+    r: &ed2k_formats::stored_searches::StoredResult,
+    parent: Option<u32>,
+) -> SearchFile {
+    let count = |n: u32| match (r.network_sources, r.kademlia) {
+        (Some((e, k)), _) if n == r.sources => Count { ed2k: e, kad: k },
+        (_, true) => Count { ed2k: 0, kad: n },
+        _ => Count { ed2k: n, kad: 0 },
+    };
+    let ecid = crate::ec_shared::next_ecid();
+    SearchFile {
+        ecid,
+        hash: r.hash,
+        name: r.name.clone(),
+        size: r.size,
+        sources: count(r.sources),
+        complete: count(r.complete_sources),
+        rating: r.rating.max(0) as u8,
+        clients: r
+            .clients
+            .iter()
+            .map(|c| SocketAddrV4::new(Ipv4Addr::from(c.ip.to_le_bytes()), c.port))
+            .collect(),
+        children: r
+            .children
+            .iter()
+            .map(|c| restored_result(c, Some(ecid)))
+            .collect(),
+        parent,
+        media: Media::of_tags(&r.tags),
+        kad_aich: None,
+        kad_notes: Vec::new(),
+        notes_shown: Vec::new(),
+        kad_comment_searching: false,
+        directory: r.directory.clone(),
+        client: (r.client_id != 0 || r.client_port != 0).then_some((r.client_id, r.client_port)),
+    }
+}
+
 /// A result as `StoredSearches.met` keeps it (`CSearchFile::WriteToFile`).
 fn stored_result(f: &SearchFile, kind: Kind) -> ed2k_formats::stored_searches::StoredResult {
     use ed2k_formats::stored_searches::{ResultClient, StoredResult};
@@ -1329,6 +1383,21 @@ impl Searches {
                 started_unix: unix_now(),
             },
         );
+    }
+
+    /// A search by ID's lifecycle, for tests.
+    #[cfg(test)]
+    pub(crate) fn restored_lifecycle(&self, id: u32) -> Option<Lifecycle> {
+        self.by_id
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.list.lifecycle())
+    }
+
+    /// The ID the next search would take, for tests.
+    #[cfg(test)]
+    pub(crate) fn next_search_id(&self) -> u32 {
+        self.next_id.wrapping_add(1).max(1)
     }
 
     /// Whether the search by this ID still waits for the server.
@@ -1525,6 +1594,56 @@ impl Searches {
         for l in self.all_mut() {
             l.poll(now);
         }
+    }
+
+    /// `LoadSearches`' commit: the stored searches back, finished, with
+    /// their results and start parameters; new searches take IDs after
+    /// theirs.
+    pub fn restore(&mut self, stored: Vec<ed2k_formats::stored_searches::StoredSearch>) {
+        for st in stored {
+            let kind = match st.kind {
+                1 => Kind::Global,
+                2 => Kind::Kad,
+                5 => Kind::All,
+                _ => Kind::Local,
+            };
+            let p = st.params.clone().unwrap_or_default();
+            let params = SearchParams {
+                query: st.query.clone(),
+                extension: p.extension,
+                min_size: p.min_size,
+                max_size: p.max_size,
+                availability: p.availability.into(),
+                min_bitrate: p.min_bitrate.into(),
+                min_length: p.min_length.into(),
+                codec: p.codec,
+                title: p.title,
+                album: p.album,
+                artist: p.artist,
+                ..SearchParams::default()
+            };
+            if st.id != 0xffff_ffff && st.id & 0x8000_0000 == 0 {
+                self.next_id = self.next_id.max(st.id);
+            }
+            let results = st
+                .results
+                .iter()
+                .map(|r| restored_result(r, None))
+                .collect();
+            self.by_id.push(ByIdSearch {
+                id: st.id,
+                name: st.query,
+                type_text: p.file_type,
+                params,
+                list: SearchList::restored(kind, results),
+                browse: None,
+                started_unix: st.start_time,
+            });
+        }
+        // Most recently used first, as kept.
+        self.by_id
+            .sort_by_key(|s| std::cmp::Reverse(s.started_unix));
+        self.by_id.truncate(MAX_EC_SEARCHES);
     }
 
     /// `StoreSearchesIfDirty`'s question: changed since asked last.

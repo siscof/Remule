@@ -2373,3 +2373,24 @@ fn searches_are_stored_as_amule_stores_them() {
     assert!(!dir.join("StoredSearches.met.new").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `LoadSearches`: what was stored comes back as it was, the search over,
+/// and a new search takes an ID after it.
+#[test]
+fn stored_searches_come_back() {
+    use crate::ec_search::{Lifecycle, Searches};
+    let mut s = Searches::default();
+    let mut l = SearchList::default();
+    local(&mut l, Instant::now());
+    s.insert_by_id(41, l);
+    s.server_results(vec![
+        result(1, "a.avi", 1000, 3, 1),
+        result(2, "b.avi", 2000, 5, 0),
+    ]);
+    let stored = s.stored();
+    let mut back = Searches::default();
+    back.restore(stored.clone());
+    assert_eq!(back.stored(), stored);
+    assert_eq!(back.restored_lifecycle(41), Some(Lifecycle::Finished));
+    assert!(back.next_search_id() > 41);
+}

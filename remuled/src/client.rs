@@ -320,6 +320,11 @@ pub fn existing_downloads(temp: &Path) -> Result<Vec<PartFile>, String> {
 fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
     let name = |h: &Md4Hash| names.get(h).cloned().unwrap_or_else(|| h.to_string());
     let line = match r {
+        // `LogDroppedSource`, on the download queue's debug log.
+        Report::SourceRefused { file, addr, why } => {
+            debug!("Dropped source {}:{} of '{}': {why}", addr.ip(), addr.port(), name(file));
+            return;
+        }
         Report::VerifyDue(_)
         | Report::PeerMet { .. }
         | Report::PeerServer(_)

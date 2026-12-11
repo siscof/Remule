@@ -488,6 +488,14 @@ pub enum Report {
         addr: SocketAddrV4,
         origin: Origin,
     },
+    /// A source found and not taken (`LogDroppedSource`): the file is
+    /// stopped, it is on a dead source list, or its encryption settings
+    /// do not match ours.
+    SourceRefused {
+        file: Md4Hash,
+        addr: SocketAddrV4,
+        why: &'static str,
+    },
     /// A source dropped: the reason in words.
     SourceDropped {
         file: Md4Hash,
@@ -1946,9 +1954,18 @@ impl DownloadQueue {
         now: Instant,
         out: &mut Vec<Action>,
     ) -> bool {
+        let refused = |why, out: &mut Vec<Action>| {
+            out.push(Action::Report(Report::SourceRefused {
+                file,
+                addr: ep.addr,
+                why,
+            }));
+            false
+        };
         // `CheckAndAddSource`: none for a stopped file.
         match self.files.get(&file) {
             Some(e) if !e.done && !e.stopped => {}
+            Some(e) if e.stopped => return refused("the file is stopped", out),
             _ => return false,
         }
         if ep.addr.port() == 0 || !is_good_ip(*ep.addr.ip(), self.config.filter_lan) {
@@ -1957,13 +1974,12 @@ impl DownloadQueue {
         if self.refuses(*ep.addr.ip(), now) {
             return false;
         }
-        // "encryption settings do not match"
         if self
             .config
             .obfuscation
             .refuses_source(ep.crypt, ep.user_hash.is_some())
         {
-            return false;
+            return refused("encryption settings do not match", out);
         }
         let our_ip = Ipv4Addr::from(self.config.ours.id.to_le_bytes());
         if (*ep.addr.ip() == our_ip && ep.addr.port() == self.config.ours.port)
@@ -1991,7 +2007,7 @@ impl DownloadQueue {
                 .get_mut(&file)
                 .is_some_and(|d| d.is_dead(&key, now))
         {
-            return false;
+            return refused("on the dead source list", out);
         }
         if self.source_count(&file) >= self.config.max_sources_per_file {
             return false;

@@ -949,6 +949,38 @@ struct NewDownload<'a> {
     sources_if_downloading: bool,
 }
 
+/// `IsFileExisting`'s shared half: the file is shared and on the disk
+/// (logged as aMule logs it); one shared but gone from the disk is unshared
+/// so it can be downloaded again without a reload of the shares.
+pub(crate) fn already_have(sh: &mut SharedFiles, hash: &Md4Hash, requested: &str) -> bool {
+    let had = sh
+        .files()
+        .into_iter()
+        .find(|(f, _)| f.hash == *hash)
+        .map(|(f, path)| (f.name.clone(), path.to_path_buf()));
+    let Some((name, path)) = had else {
+        return false;
+    };
+    if !path.exists() {
+        sh.unshare(hash);
+        info!(
+            "'{}' is no longer on the disk: unshared, downloading it again",
+            path.display()
+        );
+        return false;
+    }
+    if !requested.is_empty() && requested != name {
+        warn!(
+            "You already have the file '{}' (requested as '{}')",
+            path.display(),
+            requested
+        );
+    } else {
+        warn!("You already have the file '{}'", path.display());
+    }
+    true
+}
+
 /// What a new download starts with: paused (`AddDownload(file,
 /// AddNewFilesPaused())`), and its priority as `CPartFile`'s constructor
 /// sets it from `GetNewAutoDown` (automatic, starting high; else normal).
@@ -1192,16 +1224,8 @@ fn new_download(
         });
     }
     if let Some(sh) = shares {
-        let sh = sh.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((f, _)) = sh.files().into_iter().find(|(f, _)| f.hash == d.hash) {
-            if d.name != f.name {
-                warn!(
-                    "You already have the file '{}' (requested as '{}')",
-                    f.name, d.name
-                );
-            } else {
-                warn!("You already have the file '{}'", f.name);
-            }
+        let mut sh = sh.lock().unwrap_or_else(|e| e.into_inner());
+        if already_have(&mut sh, &d.hash, d.name) {
             return None;
         }
     }

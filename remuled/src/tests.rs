@@ -1639,3 +1639,23 @@ fn cancelled_downloads_are_remembered() {
     c.remove(&a);
     assert!(!Canceled::load(&d.0).contains(&a));
 }
+
+/// `IsFileExisting`: a shared file on the disk is not downloaded again; one
+/// deleted from the disk is unshared and may be (aMule #815).
+#[test]
+fn a_shared_file_gone_from_the_disk_can_be_downloaded_again() {
+    use remule_core::shared::SharedFiles;
+    let d = TempDir::new("gone");
+    let file = d.0.join("a.bin");
+    std::fs::write(&file, vec![1u8; 1000]).unwrap();
+    let hashes = ed2k_hash::hash_reader(std::fs::File::open(&file).unwrap()).unwrap();
+    let mut sh = SharedFiles::load(&d.0).unwrap();
+    sh.add_hashed(&file, &hashes, 1, 1);
+    assert!(client::already_have(&mut sh, &hashes.ed2k, "a.bin"));
+    std::fs::remove_file(&file).unwrap();
+    assert!(!client::already_have(&mut sh, &hashes.ed2k, "a.bin"));
+    assert!(
+        sh.files().iter().all(|(f, _)| f.hash != hashes.ed2k),
+        "unshared"
+    );
+}

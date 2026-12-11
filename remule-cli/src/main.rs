@@ -306,6 +306,14 @@ enum Command {
         links: bool,
     },
     /// Ping an eD2k server over UDP (its TCP port + 4) for its user and file counts.
+    /// Decode aMule files by their names and print what they hold, as
+    /// aMule's fileview does
+    View {
+        /// The files (known.met, server.met, *.part.met, nodes.dat,
+        /// preferencesKad.dat, key_index.dat, statistics.dat...)
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
     /// Print the statistics of the online signature (amulesig.dat), as
     /// aMule's cas does
     Cas {
@@ -568,6 +576,13 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        Command::View { files } => {
+            if remule_cli::view::run(&files) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
         Command::Cas { config_dir, html } => {
             let Some(dir) = config_dir.or_else(default_config_dir) else {
                 eprintln!("Unable to get aMule settings path");

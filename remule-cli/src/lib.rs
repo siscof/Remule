@@ -11,3 +11,4 @@ pub mod inspect;
 pub mod kad;
 pub mod server;
 pub mod share;
+pub mod view;

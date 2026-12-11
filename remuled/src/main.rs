@@ -40,6 +40,13 @@ struct Args {
     /// After fork, create a pid-file in the given fullname file
     #[arg(short = 'p', long = "pid-file", value_name = "file")]
     pid_file: Option<PathBuf>,
+    /// Set category for passed ED2K links
+    #[arg(short = 't', long = "category", default_value_t = 0)]
+    category: u32,
+    /// ED2K links (or magnets, or .emulecollection files) for the client
+    /// running on the config directory, or for this one once it runs
+    #[arg(value_name = "ED2K link")]
+    links: Vec<String>,
     /// Stop after this many seconds (0: run until stopped)
     #[arg(long, default_value_t = 0)]
     duration: u64,
@@ -121,6 +128,17 @@ async fn run(args: Args) -> std::process::ExitCode {
     let dir = args.config_dir.clone().or_else(default_config_dir);
     // The log file, in the config directory (made if missing, as aMule's
     // `CheckMuleDirectory` does).
+    // Links given are left in `ED2KLinks` for whichever client runs there.
+    let passed = match (&dir, args.links.is_empty()) {
+        (Some(d), false) if std::fs::create_dir_all(d).is_ok() => {
+            let (n, errors) = remuled::cmdline::pass_links(d, &args.links, args.category);
+            for e in errors {
+                eprintln!("{e}");
+            }
+            Some(n)
+        }
+        _ => None,
+    };
     // `CheckOtherInstance` first: a second daemon must not touch the
     // first one's log.
     let taken = dir
@@ -175,6 +193,21 @@ async fn run(args: Args) -> std::process::ExitCode {
         }))
         .with(remuled::applog::EcLogLayer)
         .init();
+    if let (true, Some(n)) = (running, passed) {
+        // Handed over: the running client takes them.
+        let what = if args.links.len() == 1 {
+            "link"
+        } else {
+            "links"
+        };
+        println!("passed {n} {what} to it, finished");
+        remuled::daemon::report(Ok(()));
+        return if n > 0 {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::FAILURE
+        };
+    }
     if running {
         remuled::daemon::report(Err(
             "ERROR: there is an instance of remuled already running",

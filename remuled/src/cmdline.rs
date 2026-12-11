@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! What amuled's command line does before it runs (`CamuleAppCommon::
-//! InitCommon`, `CamuleApp::OnInit`): `--reset-config`, `--ec-config`.
+//! InitCommon`, `CamuleApp::OnInit`): `--reset-config`, `--ec-config`,
+//! and links given to it.
 
 use std::path::Path;
 
@@ -25,6 +26,71 @@ pub fn reset_config(dir: &Path) -> Result<(), String> {
 
 /// What `--reset-config` tells (aMule's words).
 pub const RESET_NOTE: &str = "Your settings have been reset to default values.\nThe old config file has been saved as amule.conf.backup";
+
+/// `CheckPassedLink`: the line `ED2KLinks` gets for a link given on the
+/// command line. A magnet becomes its ed2k link; a file link is kept as
+/// given (sources and hashes too) with `:category` always added, as the
+/// reader takes a trailing number for one; a server or server list link
+/// as given.
+pub fn passed_link(given: &str, category: u32) -> Result<String, String> {
+    use remule_core::link;
+    let l = if link::is_magnet(given) {
+        link::magnet_to_ed2k(given)
+            .ok_or_else(|| format!("Cannot convert magnet link to eD2k: {given}"))?
+    } else {
+        given.to_owned()
+    };
+    let parsed =
+        link::parse_any(&l).map_err(|e| format!("Invalid eD2k link \"{l}\" - ERROR: {e}"))?;
+    let out = match parsed {
+        link::Link::File(_) => format!("{l}:{category}"),
+        _ => l.clone(),
+    };
+    if out.contains(['\r', '\n']) {
+        return Err(format!(
+            "Invalid eD2k link \"{l}\" - ERROR: line break in link"
+        ));
+    }
+    Ok(out)
+}
+
+/// The links given on the command line (an `.emulecollection` standing
+/// for every link in it) added to `dir`'s `ED2KLinks` for the client that
+/// runs there; how many were, and what was wrong with the others.
+pub fn pass_links(dir: &Path, given: &[String], category: u32) -> (usize, Vec<String>) {
+    let mut lines = Vec::new();
+    let mut errors = Vec::new();
+    for g in given {
+        let path = Path::new(g);
+        if g.to_ascii_lowercase().ends_with(".emulecollection") && path.is_file() {
+            match ed2k_formats::collection::open(path) {
+                Some(links) if !links.is_empty() => {
+                    for l in links {
+                        match passed_link(&l, category) {
+                            Ok(line) => lines.push(line),
+                            Err(e) => errors.push(e),
+                        }
+                    }
+                }
+                _ => errors.push(format!("No usable links in collection: {g}")),
+            }
+            continue;
+        }
+        match passed_link(g, category) {
+            Ok(line) => lines.push(line),
+            Err(e) => errors.push(e),
+        }
+    }
+    if !lines.is_empty() {
+        if let Err(e) = crate::links_file::append(dir, &lines, 0) {
+            errors.push(format!(
+                "Failed to open 'ED2KLinks', cannot add links. ({e})"
+            ));
+            return (0, errors);
+        }
+    }
+    (lines.len(), errors)
+}
 
 /// `GetPassword(false)`: the MD5 digest of a password, `None` for the
 /// empty one ("No empty password allowed.").
@@ -108,6 +174,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn links_given_are_handed_to_the_client() {
+        let d = temp("links");
+        let hash = "ab".repeat(16);
+        let file = format!("ed2k://|file|one.iso|1000|{hash}|/");
+        let (n, errors) = pass_links(
+            &d,
+            &[
+                file.clone(),
+                "ed2k://|server|1.2.3.4|4661|/".into(),
+                "http://not.ed2k/".into(),
+            ],
+            3,
+        );
+        assert_eq!(n, 2);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let text = std::fs::read_to_string(d.join(crate::links_file::FILE)).unwrap();
+        assert_eq!(
+            text,
+            format!("{file}:3\ned2k://|server|1.2.3.4|4661|/\n"),
+            "a file link always carries its category"
+        );
+        assert_eq!(
+            crate::links_file::take(&d).unwrap(),
+            vec![
+                (file.clone(), 3),
+                ("ed2k://|server|1.2.3.4|4661|/".into(), 0)
+            ]
+        );
+        assert!(passed_link(&file, 0).unwrap().ends_with("|/:0"));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

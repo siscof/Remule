@@ -110,6 +110,35 @@ impl Inhibitor {
     }
 }
 
+/// Linux: a "sleep" block inhibitor from logind (`org.freedesktop.login1.
+/// Manager.Inhibit`), held as long as its file descriptor stays open.
+#[cfg(target_os = "linux")]
+mod platform {
+    /// The inhibitor's file descriptor: closing it lets go.
+    pub struct Hold(#[allow(dead_code)] zbus::zvariant::OwnedFd);
+
+    pub fn hold(while_running: bool) -> Result<Hold, String> {
+        let why = if while_running {
+            "remuled is running"
+        } else {
+            "remuled is transferring files"
+        };
+        let conn = zbus::blocking::Connection::system().map_err(|e| e.to_string())?;
+        let reply = conn
+            .call_method(
+                Some("org.freedesktop.login1"),
+                "/org/freedesktop/login1",
+                Some("org.freedesktop.login1.Manager"),
+                "Inhibit",
+                &("sleep", "remuled", why, "block"),
+            )
+            .map_err(|e| e.to_string())?;
+        let fd: zbus::zvariant::OwnedFd = reply.body().deserialize().map_err(|e| e.to_string())?;
+        Ok(Hold(fd))
+    }
+}
+
+#[cfg(not(any(target_os = "linux")))]
 mod platform {
     /// What keeps the request alive: dropping it lets go.
     pub struct Hold;
@@ -163,5 +192,32 @@ mod tests {
         );
         assert!(!should_prevent(WhileDownloading, false, 2, 2));
         assert!(!should_prevent(Off, true, 0, 10));
+    }
+
+    /// Where logind answers: the inhibitor is listed while held and gone
+    /// once let go. Elsewhere (no system bus, or not allowed) it says why.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn logind_holds_the_computer_awake() {
+        let listed = || {
+            std::process::Command::new("systemd-inhibit")
+                .arg("--list")
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).contains("remuled is transferring"))
+        };
+        let mut i = Inhibitor::default();
+        i.set(Some(false));
+        if !i.holding() {
+            return;
+        }
+        if let Some(on) = listed() {
+            assert!(on, "listed while held");
+        }
+        i.set(None);
+        assert!(!i.holding());
+        if let Some(on) = listed() {
+            assert!(!on, "gone once let go");
+        }
     }
 }

@@ -2339,3 +2339,37 @@ fn search_results_take_their_kad_notes() {
     assert_eq!(t.child(EC_TAG_PARTFILE_COMMENTS).unwrap().children.len(), 4);
     assert_eq!(t.child_int(EC_TAG_PARTFILE_KAD_COMMENT_SEARCHING), 0);
 }
+
+/// `StoreSearches`: the searches by ID (not browses) with their results,
+/// saved when they changed, written whole and read back.
+#[test]
+fn searches_are_stored_as_amule_stores_them() {
+    use crate::ec_search::Searches;
+    let mut s = Searches::default();
+    let mut l = SearchList::default();
+    local(&mut l, Instant::now());
+    s.insert_by_id(9, l);
+    s.server_results(vec![result(1, "a.avi", 1000, 3, 1)]);
+    assert!(s.take_dirty(), "results came");
+    assert!(!s.take_dirty());
+    s.start_browse("a friend", 1, "10.0.0.1:4662".parse().unwrap());
+    let stored = s.stored();
+    assert_eq!(stored.len(), 1, "the browse is not kept");
+    let st = &stored[0];
+    assert_eq!((st.id, st.kind), (9, Kind::Local as u8));
+    let r = &st.results[0];
+    assert_eq!(
+        (r.name.as_str(), r.size, r.sources, r.complete_sources),
+        ("a.avi", 1000, 3, 1)
+    );
+    let dir = std::env::temp_dir().join(format!("remuled-stored-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::client::store_searches(&dir, &stored).unwrap();
+    let back = std::fs::read(dir.join(crate::client::STORED_SEARCHES)).unwrap();
+    assert_eq!(
+        ed2k_formats::stored_searches::read(&back).unwrap().searches,
+        stored
+    );
+    assert!(!dir.join("StoredSearches.met.new").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -216,6 +216,9 @@ pub struct ClientConfig {
     /// `ED2KAcceleratedPublication`: servers asked how fast they take our
     /// files, and offered them at that pace.
     pub accelerated_publication: bool,
+    /// `RememberSearchHistory` (`/eMule/SearchHistoryEnabled`): the
+    /// searches kept across restarts in `StoredSearches.met`.
+    pub remember_searches: bool,
     /// `KadProtocol10`: Kad version 0x0a and AICH hashes on keyword
     /// storage (on by default).
     pub kad_protocol10: bool,
@@ -988,6 +991,24 @@ fn allocate_in_background(path: PathBuf, size: u64) {
 /// the server's advertisement came or was waited for long enough
 /// (`CanPublishOfferFiles`), at its pace when it came (`legacy_due`, a
 /// batch a minute, otherwise); true when a batch went out.
+/// `STORE_INTERVAL_MS`
+const STORE_SEARCHES_EVERY: Duration = Duration::from_secs(30);
+
+/// `s_storedSearchesFilename`
+pub const STORED_SEARCHES: &str = "StoredSearches.met";
+
+/// `StoreSearches`: written whole beside the old file, then put in its place
+/// (`CFile::write_safe`).
+pub(crate) fn store_searches(
+    dir: &Path,
+    searches: &[ed2k_formats::stored_searches::StoredSearch],
+) -> std::io::Result<()> {
+    let path = dir.join(STORED_SEARCHES);
+    let tmp = dir.join(format!("{STORED_SEARCHES}.new"));
+    std::fs::write(&tmp, ed2k_formats::stored_searches::write(searches))?;
+    std::fs::rename(&tmp, &path)
+}
+
 /// The servers the IP filter lets us try (`FilterServers`).
 fn unblocked_servers(c: &ClientConfig, servers: &[SocketAddr]) -> Vec<SocketAddr> {
     servers
@@ -1533,6 +1554,9 @@ pub async fn run(
         publisher.update_keywords(&s.lock().unwrap_or_else(|e| e.into_inner()));
     }
     let mut next_offer = Instant::now();
+    // `StoreSearchesIfDirty`: the searches saved at most every 30 s when
+    // they changed.
+    let mut next_store_searches = Instant::now() + STORE_SEARCHES_EVERY;
     for f in files {
         let _ = cmd.send(Command::AddFile(Box::new(f)));
     }
@@ -3193,6 +3217,17 @@ pub async fn run(
                 }
             }
             _ = tick.tick() => {
+                if c.remember_searches && c.ec.is_some() && Instant::now() >= next_store_searches {
+                    next_store_searches = Instant::now() + STORE_SEARCHES_EVERY;
+                    if searches.take_dirty() {
+                        let (dir, stored) = (c.config.clone(), searches.stored());
+                        tokio::task::spawn_blocking(move || {
+                            if let Err(e) = store_searches(&dir, &stored) {
+                                warn!("IO error while saving {STORED_SEARCHES}: {e}");
+                            }
+                        });
+                    }
+                }
                 let now = Instant::now();
                 // `CSharedDirWatcher`: changes in the shared folders bring
                 // a reload once quiet.
@@ -3587,6 +3622,13 @@ pub async fn run(
     // ~CUPnPControlPoint: the mappings removed.
     if let Some(u) = upnp {
         u.stop().await;
+    }
+    // `StoreSearches` at exit (the daemon's searches; remule's own commands
+    // have none).
+    if c.remember_searches && c.ec.is_some() {
+        if let Err(e) = store_searches(&c.config, &searches.stored()) {
+            warn!("IO error while saving {STORED_SEARCHES}: {e}");
+        }
     }
     // ~CServerList: written at every shutdown while eD2k is on (a client
     // without external connections, as remule's own commands run it, only

@@ -1092,7 +1092,10 @@ impl App {
         if let Some(pw) = args.password {
             app.password = pw;
             app.connect();
-        } else if app.settings.remember_password && app.settings.password_digest.is_some() {
+        } else if (app.settings.remember_password && app.settings.password_digest.is_some())
+            || args.skip
+        {
+            // `--skip`: the dialog's saved values as they are, once.
             app.connect();
         }
         let sorting = app.settings.sorting.clone();

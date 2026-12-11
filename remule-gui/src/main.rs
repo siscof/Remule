@@ -43,6 +43,9 @@ pub struct Args {
     pub prefs: Option<prefs::PrefsPage>,
     /// Links to add once logged in.
     pub links: Vec<String>,
+    /// `-s`/`--skip`: connect with the saved settings at once, without
+    /// waiting at the connection dialog (once: a failure shows it).
+    pub skip: bool,
 }
 
 /// A collection file named on the command line: a path, or a `file://`
@@ -117,6 +120,7 @@ fn parse_from(args: impl Iterator<Item = String>) -> Result<Args, String> {
                 )
             }
             "-P" | "--password" => a.password = Some(value()?),
+            "-s" | "--skip" => a.skip = true,
             "--page" => a.page = Some(match value()?.as_str() {
                 "networks" => worker::Page::Networks,
                 "searches" => worker::Page::Searches,
@@ -138,7 +142,7 @@ fn parse_from(args: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "--help" => {
                 return Err(
-                    "usage: remule-gui [-h HOST] [-p PORT] [-P PASSWORD] [--page PAGE] [--prefs PREFS_PAGE]"
+                    "usage: remule-gui [-h HOST] [-p PORT] [-P PASSWORD] [-s] [--page PAGE] [--prefs PREFS_PAGE]"
                         .into(),
                 )
             }
@@ -217,5 +221,6 @@ mod tests {
         );
         assert!(parse(&["http://example.org"]).is_err());
         assert!(parse(&["--page=shared"]).unwrap().page.is_some());
+        assert!(parse(&["-s"]).unwrap().skip && !parse(&[]).unwrap().skip);
     }
 }

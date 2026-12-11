@@ -130,6 +130,96 @@ pub fn preview_available(
     Ok(())
 }
 
+/// The video player's command line for `path` (`LaunchWithPlayer`): the
+/// template split as a shell would, `%PARTFILE` (and the older `$file`)
+/// the full path and `%PARTNAME` the bare name, each within its own
+/// argument and not expanded again; with neither, the path is added at
+/// the end. None for an empty template.
+pub fn player_command(player: &str, path: &Path) -> Option<Vec<String>> {
+    let full = path.display().to_string();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut args = ed2k_formats::user_events::split(player);
+    if args.is_empty() {
+        return None;
+    }
+    let mut used = false;
+    for a in &mut args {
+        let mut out = String::new();
+        let mut rest = a.as_str();
+        while !rest.is_empty() {
+            let hit = [("%PARTFILE", &full), ("%PARTNAME", &name), ("$file", &full)]
+                .into_iter()
+                .find(|(k, _)| rest.starts_with(k));
+            match hit {
+                Some((k, v)) => {
+                    out.push_str(v);
+                    rest = &rest[k.len()..];
+                    used = true;
+                }
+                None => {
+                    let c = rest.chars().next().unwrap_or_default();
+                    out.push(c);
+                    rest = &rest[c.len_utf8()..];
+                }
+            }
+        }
+        *a = out;
+    }
+    if !used {
+        args.push(full);
+    }
+    Some(args)
+}
+
+/// `FileLaunch::Open`: an unfinished download (a `.part`) can only be
+/// previewed with the video player, which must then be set; a finished
+/// video or audio file goes to the player when there is one (the desktop's
+/// handler if it cannot be started); anything else, and folders, to the
+/// desktop.
+pub fn open_with_player(player: &str, path: &Path) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let incomplete = name.ends_with(".part") && !path.is_dir();
+    let spawn = |args: Vec<String>| -> Result<(), String> {
+        let mut c = std::process::Command::new(&args[0]);
+        c.args(&args[1..]);
+        let mut child = c
+            .spawn()
+            .map_err(|e| format!("Media-player command '{player}' was not run: {e}"))?;
+        std::thread::spawn(move || child.wait());
+        Ok(())
+    };
+    if incomplete {
+        if !path.exists() {
+            return Err(format!("{} is not on this machine", path.display()));
+        }
+        let args = player_command(player, path).ok_or(
+            "Previewing an unfinished download needs a video player: the partly-downloaded \
+             file has no type the system can open on its own. One can be set in Preferences \
+             -> General.",
+        )?;
+        return spawn(args);
+    }
+    use ed2k_types::tags::FileType;
+    let media = matches!(
+        FileType::of_name(&name),
+        Some(FileType::Video | FileType::Audio)
+    );
+    if media && path.exists() {
+        if let Some(args) = player_command(player, path) {
+            if spawn(args).is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    open(path)
+}
+
 /// `path` opened by the desktop (`xdg-open`, `open`, `start`), not waited
 /// for.
 pub fn open(path: &Path) -> Result<(), String> {
@@ -270,6 +360,32 @@ mod tests {
             stats_url("https://ed2k.shortypower.org/?hash=", "AB"),
             "https://ed2k.shortypower.org/?hash=AB"
         );
+    }
+
+    #[test]
+    fn the_player_is_given_the_file_as_amule_gives_it() {
+        let p = Path::new("/tmp/My Files/001.part");
+        assert_eq!(
+            player_command("vlc --play-and-exit", p).unwrap(),
+            ["vlc", "--play-and-exit", "/tmp/My Files/001.part"]
+        );
+        assert_eq!(
+            player_command("'my player' --title=%PARTNAME %PARTFILE", p).unwrap(),
+            ["my player", "--title=001.part", "/tmp/My Files/001.part"]
+        );
+        assert_eq!(
+            player_command("mpv $file", p).unwrap(),
+            ["mpv", "/tmp/My Files/001.part"]
+        );
+        assert_eq!(player_command("  ", p), None);
+        // A .part with no player set: said why.
+        let tmp =
+            std::env::temp_dir().join(format!("remule-gui-player-{}.part", std::process::id()));
+        std::fs::write(&tmp, b"x").unwrap();
+        assert!(open_with_player("", &tmp)
+            .unwrap_err()
+            .contains("needs a video player"));
+        std::fs::remove_file(&tmp).unwrap();
     }
 
     #[test]

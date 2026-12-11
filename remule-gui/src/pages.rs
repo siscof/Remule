@@ -1307,7 +1307,7 @@ impl App {
                 .job(move |c| c.set_download_category(&t, cat).map(|()| String::new()));
         }
         if let Some(p) = preview {
-            if let Err(e) = crate::local::open(&p) {
+            if let Err(e) = crate::local::open_with_player(&self.settings.video_player, &p) {
                 self.notify(false, e);
             }
         }
@@ -3333,7 +3333,7 @@ impl App {
             self.comment_edit = comment;
         }
         if let Some(p) = open_local {
-            if let Err(e) = crate::local::open(&p) {
+            if let Err(e) = crate::local::open_with_player(&self.settings.video_player, &p) {
                 self.notify(false, e);
             }
         }

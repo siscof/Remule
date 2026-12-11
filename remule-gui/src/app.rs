@@ -99,6 +99,9 @@ pub struct Settings {
     /// `NotifyOnDownloadComplete`, "Show notifications when finished
     /// downloading").
     pub desktop_notify: bool,
+    /// `VideoPlayer`: previews and media files opened with this command
+    /// (`%PARTFILE`, `%PARTNAME`; the path added when neither is there).
+    pub video_player: String,
     /// Replies compressed even from a daemon on this machine or the LAN
     /// (amulegui's "Force ZLIB compression", `/EC/ForceZLIB`).
     pub force_zlib: bool,
@@ -236,6 +239,7 @@ impl Default for Settings {
             connections_scale: 100,
             graph_colours: GRAPH_COLOURS,
             desktop_notify: false,
+            video_player: String::new(),
             force_zlib: false,
             live_sort: true,
             event_commands: Vec::new(),
@@ -1612,6 +1616,11 @@ impl App {
                             }
                         }
                     }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Video player:");
+                    ui.text_edit_singleline(&mut self.settings.video_player)
+                        .on_hover_text("For previews of unfinished downloads and for finished video and audio files. %PARTFILE is the file, %PARTNAME its name; with neither, the file is added at the end.");
                 });
                 ui.checkbox(&mut self.settings.desktop_notify, "Notify the desktop of completed downloads")
                     .on_hover_text("A desktop notification for each download completed (notify-send, or macOS's notifications)");

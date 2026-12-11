@@ -839,3 +839,24 @@ fn hidden_files_are_shared_only_when_asked() {
     ec_shared::reload_now(&shares, &dirs);
     assert_eq!(names(&mut st), [".hidden.bin", "seen.bin"]);
 }
+
+/// The hashing failsafe: known.met saved once 30 GiB were hashed, never
+/// twice within 5 minutes; the bytes keep counting meanwhile.
+#[test]
+fn known_met_is_saved_now_and_then_while_hashing() {
+    use crate::ec_shared::HashFailsafe;
+    use std::time::{Duration, Instant};
+    let t = Instant::now();
+    let mut f = HashFailsafe::new(t);
+    let gib = 1024 * 1024 * 1024;
+    assert!(!f.hashed(29 * gib, t + Duration::from_secs(600)));
+    assert!(f.hashed(gib, t + Duration::from_secs(601)), "30 GiB");
+    assert!(
+        !f.hashed(40 * gib, t + Duration::from_secs(700)),
+        "within 5 minutes of the last save"
+    );
+    assert!(
+        f.hashed(0, t + Duration::from_secs(901)),
+        "held back, then saved"
+    );
+}

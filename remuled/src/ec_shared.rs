@@ -1163,24 +1163,61 @@ fn unix_now() -> u32 {
         .map_or(0, |d| d.as_secs() as u32)
 }
 
+/// The "failsafe for crash on file hashing": known.met saved once 30 GiB
+/// of new hashes would be lost to a crash, at most once in 5 minutes
+/// (each save rewrites the whole file).
+#[derive(Debug)]
+pub struct HashFailsafe {
+    bytes: u64,
+    last_save: std::time::Instant,
+}
+
+impl HashFailsafe {
+    pub const BYTES: u64 = 30 * 1024 * 1024 * 1024;
+    pub const WINDOW: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+    pub fn new(now: std::time::Instant) -> HashFailsafe {
+        HashFailsafe {
+            bytes: 0,
+            last_save: now,
+        }
+    }
+
+    /// A file of `size` hashed: whether to save now. The bytes keep
+    /// counting while the window holds a save back.
+    pub fn hashed(&mut self, size: u64, now: std::time::Instant) -> bool {
+        self.bytes += size;
+        if self.bytes >= Self::BYTES && now.duration_since(self.last_save) >= Self::WINDOW {
+            self.bytes = 0;
+            self.last_save = now;
+            return true;
+        }
+        false
+    }
+}
+
 /// `CHashingTask`: each file hashed without holding the list, then
-/// recorded and shared at once. How many were. Blocking.
+/// recorded and shared at once, known.met saved now and then
+/// ([`HashFailsafe`]). How many were. Blocking.
 pub fn hash_new(shares: &Mutex<SharedFiles>, to_hash: &[std::path::PathBuf]) -> usize {
     let mut new = 0usize;
+    let mut failsafe = HashFailsafe::new(std::time::Instant::now());
     for p in to_hash {
         let Ok(date) = std::fs::metadata(p).map(|m| mtime(&m)) else {
             continue;
         };
         match SharedFiles::hash(p) {
             Ok(h) => {
-                shares.lock().unwrap_or_else(|e| e.into_inner()).add_hashed(
-                    p,
-                    &h,
-                    date,
-                    unix_now(),
-                );
+                let mut s = shares.lock().unwrap_or_else(|e| e.into_inner());
+                s.add_hashed(p, &h, date, unix_now());
                 info!("hashed {}", p.display());
                 new += 1;
+                if failsafe.hashed(h.size, std::time::Instant::now()) {
+                    tracing::debug!("Failsafe for crash on file hashing creation");
+                    if let Err(e) = s.save(unix_now()) {
+                        warn!("known.met: {e}");
+                    }
+                }
             }
             Err(e) => warn!("{}: {e}", p.display()),
         }

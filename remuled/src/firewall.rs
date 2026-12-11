@@ -82,6 +82,7 @@ pub async fn connect_back(
     connect_options: u8,
     ours: Hello,
     overhead: Arc<remule_net::Overhead>,
+    max_padding: u8,
 ) -> Result<Ack, String> {
     let within =
         |what: &'static str| move |_| format!("{to}: no {what} within {CONNECTION_TIMEOUT:?}");
@@ -93,7 +94,7 @@ pub async fn connect_back(
     let handshake = if connect_options & 0x01 != 0 && user_hash != Md4Hash::default() {
         Handshake::Client {
             target: user_hash,
-            max_padding: remule_net::conn::DEFAULT_MAX_PADDING,
+            max_padding,
         }
     } else {
         Handshake::Plain

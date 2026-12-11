@@ -216,6 +216,9 @@ pub struct ClientConfig {
     /// `ED2KAcceleratedPublication`: servers asked how fast they take our
     /// files, and offered them at that pace.
     pub accelerated_publication: bool,
+    /// `/Obfuscation/CryptoPaddingLenght` (aMule's spelling): the most
+    /// random padding an obfuscated handshake carries, 254 by default.
+    pub crypt_padding: u8,
     /// `/PowerManagement/PreventSleep`: the computer kept awake.
     pub sleep_mode: crate::power::SleepMode,
     /// `RememberSearchHistory` (`/eMule/SearchHistoryEnabled`): the
@@ -1514,6 +1517,9 @@ pub async fn run(
     dc.test_ips = c.test_ips.clone();
     dc.egress = c.egress.clone();
     dc.chat = c.chat.clone();
+    // `CryptoPaddingLenght`: at most this much random padding in an
+    // obfuscated handshake.
+    dc.max_padding = c.crypt_padding;
     // Our friends, for the chat filters and `SeeShare`; filled once the
     // list is read, and after each change.
     let friend_set = remule_core::friends::Friends::default();
@@ -2276,8 +2282,9 @@ pub async fn run(
                             };
                             let overhead = c.overhead.clone();
                             let egress = c.egress.clone();
+                            let padding = c.crypt_padding;
                             connect_backs.spawn(async move {
-                                match firewall::connect_back(&egress, tcp, user_hash, connect_options, hello, overhead).await {
+                                match firewall::connect_back(&egress, tcp, user_hash, connect_options, hello, overhead, padding).await {
                                     Ok(firewall::Ack::Tcp) => None,
                                     Ok(firewall::Ack::Udp) => Some(udp),
                                     Err(e) => {

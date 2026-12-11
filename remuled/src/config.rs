@@ -715,6 +715,10 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         kad_strict_aich: conf_int(&conf, "/eMule/KadStrictAichPublishers").is_some_and(|v| v != 0),
         remember_searches: conf_int(&conf, "/eMule/SearchHistoryEnabled").is_none_or(|v| v != 0),
         sleep_mode: crate::power::SleepMode::load(&conf),
+        crypt_padding: conf_int(&conf, "/Obfuscation/CryptoPaddingLenght")
+            .map_or(remule_net::conn::DEFAULT_MAX_PADDING, |v| {
+                v.clamp(0, 255) as u8
+            }),
         accelerated_publication: conf_int(&conf, "/eMule/ED2KAcceleratedPublication")
             .is_none_or(|v| v != 0),
         kad_protocol10: conf_int(&conf, "/eMule/KadProtocol10").is_none_or(|v| v != 0),

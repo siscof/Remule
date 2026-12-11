@@ -387,6 +387,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         accelerated_publication: false,
         remember_searches: false,
         sleep_mode: Default::default(),
+        crypt_padding: remule_net::conn::DEFAULT_MAX_PADDING,
         kad_protocol10: true,
         src_seeds: false,
         endgame: true,
@@ -1519,4 +1520,17 @@ fn the_proxy_is_read_as_amule_stores_it() {
     assert!(p("[Proxy]\nProxyEnableProxy=0\nProxyName=proxy.lan\n").is_none());
     assert!(p("[Proxy]\nProxyEnableProxy=1\n").is_none(), "no host");
     assert!(p(&format!("{on}ProxyType=9\n")).is_none(), "unknown type");
+}
+
+/// `CryptoPaddingLenght` (aMule's spelling): read at start, 254 without it.
+#[test]
+fn the_obfuscation_padding_is_read_as_amule_keeps_it() {
+    let d = TempDir::new("padding");
+    assert_eq!(config::load(&d.0).unwrap().client.crypt_padding, 254);
+    std::fs::write(
+        d.0.join("amule.conf"),
+        "[Obfuscation]\nCryptoPaddingLenght=16\n",
+    )
+    .unwrap();
+    assert_eq!(config::load(&d.0).unwrap().client.crypt_padding, 16);
 }

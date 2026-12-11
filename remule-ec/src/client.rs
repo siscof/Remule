@@ -43,6 +43,10 @@ pub struct ConnectOptions {
     /// daemon is otherwise asked to leave replies plain (amulegui's
     /// "Force ZLIB compression").
     pub force_zlib: bool,
+    /// What `password_digest` is (`EC_TAG_SRP_CREDENTIAL`): the EC
+    /// password's digest, or a token a daemon handed its amuleapi or
+    /// amuleweb.
+    pub credential: Credential,
 }
 
 impl ConnectOptions {
@@ -57,6 +61,7 @@ impl ConnectOptions {
             io_timeout: Duration::from_secs(60),
             capabilities: Vec::new(),
             force_zlib: false,
+            credential: Credential::Password,
         }
     }
 }
@@ -222,7 +227,7 @@ impl Client {
             .with(Tag::custom(EC_TAG_SRP_A, srp.public().to_vec()))
             .with(Tag::custom(
                 EC_TAG_SRP_CREDENTIAL,
-                vec![Credential::Password as u8],
+                vec![opts.credential as u8],
             ));
         self.send(&req)?;
 
@@ -284,7 +289,7 @@ impl Client {
         // SRP proof, sealed.
         let m1 = srp.respond(
             &opts.password_digest,
-            Credential::Password,
+            opts.credential,
             &salt,
             &b_pub,
             &transcript,

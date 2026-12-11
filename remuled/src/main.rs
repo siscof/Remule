@@ -289,6 +289,11 @@ async fn run(args: Args) -> std::process::ExitCode {
         }
         info!("Password set and external connections enabled.");
     }
+    if remuled::cmdline::running_as_root() {
+        let line = "-".repeat(50);
+        eprintln!("\n{line}\n{}\n{line}\n", remuled::cmdline::ROOT_WARNING);
+        warn!("{}", remuled::cmdline::ROOT_WARNING.replace('\n', " "));
+    }
     // `lastversion`: a version run here for the first time says so.
     match remuled::cmdline::first_run_of(&dir, &remuled::cmdline::version_line()) {
         Ok(true) => info!(

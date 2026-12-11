@@ -92,6 +92,22 @@ pub fn pass_links(dir: &Path, given: &[String], category: u32) -> (usize, Vec<St
     (lines.len(), errors)
 }
 
+/// aMule's warning for a client run by the superuser.
+pub const ROOT_WARNING: &str = "Warning! You are running remuled as root.\nDoing so is not recommended for security reasons,\nand you are advised to run remuled as an normal\nuser instead.";
+
+/// Whether the process runs as root (Unix; never elsewhere).
+pub fn running_as_root() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: getuid cannot fail.
+        unsafe { libc::getuid() == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 /// The `lastversion` file: the versions run on this config directory,
 /// newest first. aMule keeps its own there too.
 pub const LAST_VERSION: &str = "lastversion";

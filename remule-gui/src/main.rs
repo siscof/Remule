@@ -52,7 +52,9 @@ pub struct Args {
     pub geometry: Option<geometry::Geometry>,
     /// `--configure-protocols`, `--configure-file-assoc`: what to make
     /// remule-gui open, or no longer; then exit.
-    pub configure: Vec<(handlers::Target, bool)>,
+    pub configure: Vec<(desktop::Target, bool)>,
+    /// `--configure-autostart`: started at login or not; then exit.
+    pub autostart: Option<bool>,
 }
 
 /// A collection file named on the command line: a path, or a `file://`
@@ -135,6 +137,13 @@ fn parse_from(args: impl Iterator<Item = String>) -> Result<Args, String> {
                         .to_owned()
                 })?)
             }
+            "--configure-autostart" => {
+                let v = value()?;
+                a.autostart = Some(
+                    handlers::parse_autostart(&v)
+                        .ok_or_else(|| "--configure-autostart is on or off".to_owned())?,
+                )
+            }
             "--configure-file-assoc" => {
                 let v = value()?;
                 a.configure.extend(
@@ -169,7 +178,7 @@ fn parse_from(args: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "--help" => {
                 return Err(
-                    "usage: remule-gui [-h HOST] [-p PORT] [-P PASSWORD] [-s] [--geometry WxH+X+Y] [--configure-protocols on|off] [--configure-file-assoc on|off] [--page PAGE] [--prefs PREFS_PAGE]"
+                    "usage: remule-gui [-h HOST] [-p PORT] [-P PASSWORD] [-s] [--geometry WxH+X+Y] [--configure-protocols on|off] [--configure-file-assoc on|off] [--configure-autostart on|off] [--page PAGE] [--prefs PREFS_PAGE]"
                         .into(),
                 )
             }
@@ -188,8 +197,10 @@ fn main() -> eframe::Result {
         }
     };
     // One-shots: done, and out.
-    if !args.configure.is_empty() {
-        match handlers::configure(&args.configure) {
+    if !args.configure.is_empty() || args.autostart.is_some() {
+        let done = handlers::configure(&args.configure)
+            .and_then(|()| args.autostart.map_or(Ok(()), desktop::set_start_at_login));
+        match done {
             Ok(()) => std::process::exit(0),
             Err(e) => {
                 eprintln!("Could not register remule-gui: {e}");

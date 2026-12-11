@@ -418,20 +418,69 @@ pub fn cell(ui: &mut Ui, size: u64, spans: &[Span]) -> egui::Response {
     r
 }
 
-/// Paint `spans` over a file of `size` bytes in `rect`.
+/// `3DDepth`: 0 draws the bars flat; 1 to 5 round them, 5 the most
+/// (aMule's default 3). Set from the settings each frame.
+pub static DEPTH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(3);
+
+/// `CBarShader::BuildModifiers`: how bright each row of the top half of a
+/// rounded bar `height` rows tall is (the bottom half mirrors it).
+pub fn modifiers(level: u8, height: usize) -> Vec<f64> {
+    let depth = f64::from(7 - level.clamp(1, 5));
+    let count = (height / 2).max(1);
+    let pi_over = std::f64::consts::PI / depth;
+    let base = pi_over * (depth / 2.0 - 1.0);
+    let inc = if count > 1 {
+        pi_over / (count - 1) as f64
+    } else {
+        0.0
+    };
+    (0..count).map(|i| (base + i as f64 * inc).sin()).collect()
+}
+
+/// A colour shaded by a modifier, each channel capped at 255.
+fn shade(c: Color32, m: f64) -> Color32 {
+    let f = |v: u8| (f64::from(v) * m).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
+}
+
+/// Paint `spans` over a file of `size` bytes in `rect`: flat, or rounded
+/// with a black border ([`DEPTH`]), as `CMuleBarRenderer` draws them.
 pub fn paint(ui: &Ui, rect: Rect, size: u64, spans: &[Span]) {
     let p = ui.painter_at(rect);
     p.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
     if size == 0 {
         return;
     }
-    let x = |off: u64| rect.left() + rect.width() * (off as f64 / size as f64) as f32;
+    let level = DEPTH.load(std::sync::atomic::Ordering::Relaxed);
+    let bar = if level == 0 { rect } else { rect.shrink(1.0) };
+    let x = |off: u64| bar.left() + bar.width() * (off as f64 / size as f64) as f32;
+    let rows = bar.height().round().max(1.0) as usize;
+    let m = (level > 0).then(|| modifiers(level, rows));
     for s in spans {
         if s.end < s.start || s.start >= size {
             continue;
         }
-        let r = Rect::from_x_y_ranges(x(s.start)..=x(s.end.min(size - 1) + 1), rect.y_range());
-        p.rect_filled(r, 0.0, s.colour);
+        let xs = x(s.start)..=x(s.end.min(size - 1) + 1);
+        match &m {
+            None => {
+                p.rect_filled(Rect::from_x_y_ranges(xs, bar.y_range()), 0.0, s.colour);
+            }
+            Some(m) => {
+                let h = bar.height() / rows as f32;
+                for y in 0..rows {
+                    let k = m[y.min(rows - 1 - y).min(m.len() - 1)];
+                    let top = bar.top() + y as f32 * h;
+                    p.rect_filled(
+                        Rect::from_x_y_ranges(xs.clone(), top..=top + h),
+                        0.0,
+                        shade(s.colour, k),
+                    );
+                }
+            }
+        }
+    }
+    if level > 0 {
+        p.rect_stroke(rect, 0.0, egui::Stroke::new(1.0_f32, Color32::BLACK));
     }
 }
 
@@ -714,5 +763,28 @@ mod tests {
         );
         // No bars sent: none drawn.
         assert!(download_spans(&PartFile { bars: None, ..f }).is_none());
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    /// `BuildModifiers`: rows brighten towards the middle, the middle
+    /// row at full brightness; deeper levels darken the edges more.
+    #[test]
+    fn rounded_bars_shade_as_amule_shades_them() {
+        let m = modifiers(3, 16);
+        assert_eq!(m.len(), 8);
+        assert!(m.windows(2).all(|w| w[0] <= w[1]), "{m:?}");
+        assert!((m[7] - 1.0).abs() < 1e-9, "the middle at full brightness");
+        let shallow = modifiers(1, 16)[0];
+        let deep = modifiers(5, 16)[0];
+        assert!(deep < shallow, "{deep} {shallow}");
+        assert_eq!(
+            shade(Color32::from_rgb(200, 100, 0), 0.5),
+            Color32::from_rgb(100, 50, 0)
+        );
+        assert_eq!(modifiers(9, 1).len(), 1, "clamped, never empty");
     }
 }

@@ -114,6 +114,8 @@ pub struct Settings {
     /// `DefaultSearchType`: the search kind last chosen, as its
     /// `EC_SEARCH_*` code; All when none was.
     pub search_kind: Option<u8>,
+    /// `3DDepth`: the progress bars' roundness, 0 (flat) to 5.
+    pub bar_depth: u8,
     /// Replies compressed even from a daemon on this machine or the LAN
     /// (amulegui's "Force ZLIB compression", `/EC/ForceZLIB`).
     pub force_zlib: bool,
@@ -255,6 +257,7 @@ impl Default for Settings {
             browser: String::new(),
             tooltip_delay: 1,
             search_kind: None,
+            bar_depth: 3,
             force_zlib: false,
             live_sort: true,
             event_commands: Vec::new(),
@@ -1580,6 +1583,11 @@ impl App {
                 ui.checkbox(&mut self.settings.show_bars, "Progress bars");
                 ui.add_enabled_ui(self.settings.show_bars, |ui| {
                     ui.checkbox(&mut self.settings.show_percent, "Percentage on the progress bars");
+                    ui.horizontal(|ui| {
+                        ui.label("3D depth:");
+                        ui.add(egui::DragValue::new(&mut self.settings.bar_depth).range(0..=5))
+                            .on_hover_text("0 draws the bars flat; 1 to 5 round them, 5 the most");
+                    });
                 });
                 if ui
                     .checkbox(&mut self.settings.keep_search_history, "Remember searches")
@@ -2369,6 +2377,10 @@ impl eframe::App for App {
         );
         crate::bars::SHOW_BARS.store(
             self.settings.show_bars,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        crate::bars::DEPTH.store(
+            self.settings.bar_depth.min(5),
             std::sync::atomic::Ordering::Relaxed,
         );
         ctx.set_theme(match self.settings.theme {

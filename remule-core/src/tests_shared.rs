@@ -415,7 +415,8 @@ fn known_met_forgets_files_unseen_for_thirty_days() {
         s.prune(NOW),
         Pruned {
             live: 1,
-            duplicates_ttl: 1
+            duplicates_ttl: 1,
+            duplicates_cap: 0
         }
     );
     assert!(s.get(&kept).is_some());
@@ -427,4 +428,51 @@ fn known_met_forgets_files_unseen_for_thirty_days() {
     .unwrap();
     assert!(h.contains(&old) && !h.contains(&recent));
     assert_eq!(s.prune(NOW), Pruned::default(), "once");
+}
+
+/// `KNOWN_DUPLICATE_HASH_CAP`: at most 8 older records of a hash, the
+/// newest file times kept.
+#[test]
+fn a_hash_keeps_eight_older_records() {
+    use crate::shared::{DUPLICATE_CAP, KNOWN_TTL};
+    let dir = TempDir::new("shared-cap");
+    let inc = dir.incoming();
+    let cfg = dir.0.join("config");
+    fs::write(inc.join("f.txt"), b"touched often").unwrap();
+    let mut s = SharedFiles::load(&cfg).unwrap();
+    let r = s.scan(&opts(&dir), NOW);
+    hash_all(&mut s, &r.to_hash);
+    s.save().unwrap();
+    let hash = SharedFiles::hash(&inc.join("f.txt")).unwrap().ed2k;
+    let mut met = KnownMet::read(&fs::read(cfg.join(KNOWN_MET)).unwrap()).unwrap();
+    // Twelve older records, all seen lately, before the answering one.
+    let older: Vec<_> = (1..=12u32)
+        .map(|d| {
+            KnownFile {
+                hash,
+                name: "f.txt".into(),
+                size: 13,
+                date: d,
+                last_seen: NOW - KNOWN_TTL / 2,
+                ..Default::default()
+            }
+            .to_record()
+        })
+        .collect();
+    met.records.splice(0..0, older);
+    fs::write(cfg.join(KNOWN_MET), met.write()).unwrap();
+    let mut s = SharedFiles::load(&cfg).unwrap();
+    s.scan(&opts(&dir), NOW);
+    assert_eq!(s.prune(NOW).duplicates_cap, 12 - DUPLICATE_CAP);
+    s.save().unwrap();
+    let met = KnownMet::read(&fs::read(cfg.join(KNOWN_MET)).unwrap()).unwrap();
+    let mut dates: Vec<u32> = met
+        .records
+        .iter()
+        .map(|r| KnownFile::from_record(r).unwrap())
+        .filter(|k| k.date <= 12)
+        .map(|k| k.date)
+        .collect();
+    dates.sort();
+    assert_eq!(dates, (5..=12).collect::<Vec<_>>(), "the newest eight");
 }

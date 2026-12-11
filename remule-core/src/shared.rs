@@ -72,6 +72,10 @@ pub struct ScanResult {
 /// `knownhistory.met`.
 pub const KNOWN_TTL: u32 = 30 * 24 * 60 * 60;
 
+/// `KNOWN_DUPLICATE_HASH_CAP`: older records kept per hash at most (those
+/// a scan found this session not counted); the newest file times stay.
+pub const DUPLICATE_CAP: usize = 8;
+
 /// What a prune of `known.met` dropped.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Pruned {
@@ -79,6 +83,8 @@ pub struct Pruned {
     pub live: usize,
     /// Older records of a hash, unseen too long or of a hash that went.
     pub duplicates_ttl: usize,
+    /// Older records over [`DUPLICATE_CAP`] for their hash.
+    pub duplicates_cap: usize,
 }
 
 /// The shared files.
@@ -643,7 +649,8 @@ impl SharedFiles {
     /// answering record no scan has seen for [`KNOWN_TTL`] and that is not
     /// shared is forgotten (all its records), and kept in
     /// `knownhistory.met`; an older record of a hash goes when unseen as
-    /// long, unless a scan found it this session.
+    /// long, unless a scan found it this session; past [`DUPLICATE_CAP`]
+    /// of them, the oldest files' go.
     pub fn prune(&mut self, now: u32) -> Pruned {
         let mut out = Pruned::default();
         if !self.scanned {
@@ -671,6 +678,26 @@ impl SharedFiles {
             if dead.contains(&f.hash) || f.last_seen < cutoff {
                 keep[i] = false;
                 out.duplicates_ttl += 1;
+            }
+        }
+        // The cap on what is left of each hash's older records.
+        let mut buckets: HashMap<Md4Hash, Vec<usize>> = HashMap::new();
+        for (i, f) in self.records.iter().enumerate() {
+            if keep[i]
+                && self.by_hash.get(&f.hash) != Some(&i)
+                && !self.pinned.contains(&(f.hash, f.name.clone(), f.date))
+            {
+                buckets.entry(f.hash).or_default().push(i);
+            }
+        }
+        for (_, mut b) in buckets {
+            if b.len() <= DUPLICATE_CAP {
+                continue;
+            }
+            b.sort_by_key(|&i| std::cmp::Reverse(self.records[i].date));
+            for &i in &b[DUPLICATE_CAP..] {
+                keep[i] = false;
+                out.duplicates_cap += 1;
             }
         }
         if out == Pruned::default() {

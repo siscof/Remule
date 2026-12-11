@@ -92,6 +92,38 @@ pub fn pass_links(dir: &Path, given: &[String], category: u32) -> (usize, Vec<St
     (lines.len(), errors)
 }
 
+/// The `lastversion` file: the versions run on this config directory,
+/// newest first. aMule keeps its own there too.
+pub const LAST_VERSION: &str = "lastversion";
+
+/// How this program is named in `lastversion`.
+pub fn version_line() -> String {
+    format!("remuled {}", env!("CARGO_PKG_VERSION"))
+}
+
+/// `lastversion` updated for `version`: whether this is its first run on
+/// the directory (it is then put first; at most 10 lines are kept).
+pub fn first_run_of(dir: &Path, version: &str) -> std::io::Result<bool> {
+    let path = dir.join(LAST_VERSION);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let mut lines: Vec<&str> = text.lines().collect();
+    let first = !lines.contains(&version);
+    if first {
+        lines.insert(0, version);
+    }
+    lines.truncate(10);
+    let mut out = lines.join("\n");
+    out.push('\n');
+    if out != text {
+        std::fs::write(&path, out)?;
+    }
+    Ok(first)
+}
+
 /// `GetPassword(false)`: the MD5 digest of a password, `None` for the
 /// empty one ("No empty password allowed.").
 pub fn digest(password: &str) -> Option<String> {
@@ -206,6 +238,26 @@ mod tests {
             ]
         );
         assert!(passed_link(&file, 0).unwrap().ends_with("|/:0"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn lastversion_tells_a_first_run() {
+        let d = temp("lastversion");
+        std::fs::write(d.join(LAST_VERSION), "3.2.0\n").unwrap();
+        assert!(first_run_of(&d, "remuled 1").unwrap());
+        assert!(!first_run_of(&d, "remuled 1").unwrap());
+        assert_eq!(
+            std::fs::read_to_string(d.join(LAST_VERSION)).unwrap(),
+            "remuled 1\n3.2.0\n",
+            "newest first, aMule's kept"
+        );
+        for i in 2..15 {
+            first_run_of(&d, &format!("remuled {i}")).unwrap();
+        }
+        let text = std::fs::read_to_string(d.join(LAST_VERSION)).unwrap();
+        assert_eq!(text.lines().count(), 10);
+        assert!(text.starts_with("remuled 14\n"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

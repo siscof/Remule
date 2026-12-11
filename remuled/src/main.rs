@@ -289,6 +289,15 @@ async fn run(args: Args) -> std::process::ExitCode {
         }
         info!("Password set and external connections enabled.");
     }
+    // `lastversion`: a version run here for the first time says so.
+    match remuled::cmdline::first_run_of(&dir, &remuled::cmdline::version_line()) {
+        Ok(true) => info!(
+            " --- This is the first time you run {} --- More information, support and new releases can be found at https://github.com/siscof/Remule.",
+            remuled::cmdline::version_line()
+        ),
+        Ok(false) => {}
+        Err(e) => warn!("lastversion: {e}"),
+    }
     // What amuled fetches before the networks start: a nodes.dat, server lists.
     if dir.is_dir() {
         let conf = std::fs::read(dir.join("amule.conf"))

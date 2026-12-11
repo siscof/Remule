@@ -51,6 +51,18 @@ struct Args {
     /// exit with status 0, or 1 on failure
     #[arg(long = "configure-autostart", value_name = "on|off")]
     configure_autostart: Option<String>,
+    /// Don't catch fatal exceptions or block exit on assertions (accepted
+    /// as amuled's: remuled never does either)
+    #[arg(short = 'd', long = "disable-fatal")]
+    disable_fatal: bool,
+    /// Do not disable stdin (Unix; without it, stdin is pointed at
+    /// /dev/null once the daemon runs)
+    #[arg(short = 'i', long = "enable-stdin")]
+    enable_stdin: bool,
+    /// Specify location of amuleweb binary (accepted as amuled's; remuled
+    /// does not start amuleweb)
+    #[arg(short = 'w', long = "use-amuleweb", value_name = "path")]
+    use_amuleweb: Option<PathBuf>,
     /// Stop after this many seconds (0: run until stopped)
     #[arg(long, default_value_t = 0)]
     duration: u64,
@@ -141,8 +153,8 @@ async fn run(args: Args) -> std::process::ExitCode {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
     use tracing_subscriber::Layer;
-    // Logged to the console either way.
-    let _ = args.log_stdout;
+    // Logged to the console either way; nothing fatal is caught.
+    let _ = (args.log_stdout, args.disable_fatal);
     let dir = args.config_dir.clone().or_else(default_config_dir);
     // The log file, in the config directory (made if missing, as aMule's
     // `CheckMuleDirectory` does).
@@ -320,6 +332,30 @@ async fn run(args: Args) -> std::process::ExitCode {
         ),
         Ok(false) => {}
         Err(e) => warn!("lastversion: {e}"),
+    }
+    // Without `--enable-stdin`, stdin is let go (Unix; a forked daemon has
+    // let go of it already), after anything asked on the terminal.
+    #[cfg(unix)]
+    if !args.enable_stdin && !forked {
+        // SAFETY: /dev/null opened and put on descriptor 0, as aMule's
+        // close(0) means, without freeing 0 for the next file opened.
+        unsafe {
+            let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
+            if null >= 0 {
+                libc::dup2(null, 0);
+                if null != 0 {
+                    libc::close(null);
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = args.enable_stdin;
+    if let Some(p) = &args.use_amuleweb {
+        warn!(
+            "Using amuleweb in '{}': remuled does not start amuleweb; run it on its own",
+            p.display()
+        );
     }
     // What amuled fetches before the networks start: a nodes.dat, server lists.
     if dir.is_dir() {

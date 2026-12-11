@@ -531,6 +531,9 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
             ConfFile::new()
         }
     };
+    let mut conf = conf;
+    migrate_exec_on_completion(dir, &mut conf);
+    let conf = conf;
     let prefs = Preferences::read(&conf);
     let filter_lan = conf
         .get("/eMule/FilterLanIPs")
@@ -771,6 +774,41 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
 
 /// `amule.conf` read again, changed by `f` and written back: for what the
 /// daemon itself changes while it runs.
+/// aMule 2.x's `ExecOnCompletion` and `ExecOnCompletionCommand`, taken as
+/// the download-completed event's core switch and command where those are
+/// not set (`CPreferences::LoadAllItems` assigns them as their defaults),
+/// then removed, here and in `amule.conf`.
+pub fn migrate_exec_on_completion(dir: &Path, conf: &mut ConfFile) {
+    let on = conf.get("/eMule/ExecOnCompletion").map(str::to_owned);
+    let cmd = conf
+        .get("/eMule/ExecOnCompletionCommand")
+        .map(str::to_owned);
+    if on.is_none() && cmd.is_none() {
+        return;
+    }
+    let edit = |c: &mut ConfFile| {
+        if let Some(v) = &on {
+            let key = "/UserEvents/DownloadCompleted/CoreEnabled";
+            if c.get(key).is_none() {
+                let set = ed2k_formats::amule_conf::parse_long(v).is_some_and(|n| n != 0);
+                c.set(key, if set { "1" } else { "0" });
+            }
+            c.remove("/eMule/ExecOnCompletion");
+        }
+        if let Some(v) = &cmd {
+            let key = "/UserEvents/DownloadCompleted/CoreCommand";
+            if c.get(key).is_none() {
+                c.set(key, v);
+            }
+            c.remove("/eMule/ExecOnCompletionCommand");
+        }
+    };
+    edit(conf);
+    if let Err(e) = update_conf(dir, edit) {
+        tracing::warn!("{e}");
+    }
+}
+
 /// `CryptoKadUDPKey`: as stored, or (aMule's default, `GetRandomUint32`)
 /// made now and saved, so it stays the same from one start to the next.
 pub fn kad_udp_key(dir: &Path, conf: &ConfFile) -> u32 {

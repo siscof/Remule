@@ -1550,3 +1550,43 @@ fn the_kad_udp_key_is_kept_across_starts() {
     );
     assert_eq!(config::load(&d.0).unwrap().client.kad_udp_key, first);
 }
+
+/// aMule 2.x's `ExecOnCompletion` and its command: the download-completed
+/// event's core command where it is not set, the old keys removed.
+#[test]
+fn exec_on_completion_becomes_the_download_completed_event() {
+    let d = TempDir::new("exec-on-completion");
+    std::fs::write(
+        d.0.join("amule.conf"),
+        "[eMule]\nExecOnCompletion=1\nExecOnCompletionCommand=notify %NAME\n\
+         [Obfuscation]\nCryptoKadUDPKey=7\n",
+    )
+    .unwrap();
+    let loaded = config::load(&d.0).unwrap();
+    assert_eq!(
+        loaded
+            .client
+            .user_events
+            .command(ed2k_formats::user_events::Event::DownloadCompleted),
+        Some("notify %NAME")
+    );
+    let saved = std::fs::read_to_string(d.0.join("amule.conf")).unwrap();
+    assert!(!saved.contains("ExecOnCompletion"), "{saved}");
+    assert!(saved.contains("CoreCommand=notify %NAME"), "{saved}");
+    // Set already: the event's own settings win.
+    std::fs::write(
+        d.0.join("amule.conf"),
+        "[eMule]\nExecOnCompletion=1\nExecOnCompletionCommand=old\n\
+         [UserEvents/DownloadCompleted]\nCoreEnabled=0\nCoreCommand=new\n\
+         [Obfuscation]\nCryptoKadUDPKey=7\n",
+    )
+    .unwrap();
+    let loaded = config::load(&d.0).unwrap();
+    assert_eq!(
+        loaded
+            .client
+            .user_events
+            .command(ed2k_formats::user_events::Event::DownloadCompleted),
+        None
+    );
+}

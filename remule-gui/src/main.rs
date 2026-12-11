@@ -25,6 +25,7 @@ mod collection;
 mod desktop;
 mod details;
 mod fmt;
+mod geometry;
 mod links;
 mod local;
 mod pages;
@@ -46,6 +47,8 @@ pub struct Args {
     /// `-s`/`--skip`: connect with the saved settings at once, without
     /// waiting at the connection dialog (once: a failure shows it).
     pub skip: bool,
+    /// `--geometry`: the window's size and place.
+    pub geometry: Option<geometry::Geometry>,
 }
 
 /// A collection file named on the command line: a path, or a `file://`
@@ -121,6 +124,12 @@ fn parse_from(args: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "-P" | "--password" => a.password = Some(value()?),
             "-s" | "--skip" => a.skip = true,
+            "--geometry" => {
+                let v = value()?;
+                a.geometry = Some(geometry::parse(&v).ok_or_else(|| {
+                    "--geometry is [=]<width>x<height>[{+-}<x>{+-}<y>]".to_owned()
+                })?)
+            }
             "--page" => a.page = Some(match value()?.as_str() {
                 "networks" => worker::Page::Networks,
                 "searches" => worker::Page::Searches,
@@ -142,7 +151,7 @@ fn parse_from(args: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "--help" => {
                 return Err(
-                    "usage: remule-gui [-h HOST] [-p PORT] [-P PASSWORD] [-s] [--page PAGE] [--prefs PREFS_PAGE]"
+                    "usage: remule-gui [-h HOST] [-p PORT] [-P PASSWORD] [-s] [--geometry WxH+X+Y] [--page PAGE] [--prefs PREFS_PAGE]"
                         .into(),
                 )
             }
@@ -160,10 +169,13 @@ fn main() -> eframe::Result {
             std::process::exit(2);
         }
     };
+    let size = args
+        .geometry
+        .map_or([1180.0, 720.0], |g| [g.width as f32, g.height as f32]);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("remule")
-            .with_inner_size([1180.0, 720.0])
+            .with_inner_size(size)
             .with_min_inner_size([760.0, 420.0])
             .with_icon(std::sync::Arc::new(tray::window_icon())),
         ..Default::default()

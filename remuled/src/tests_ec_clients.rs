@@ -430,3 +430,58 @@ fn a_client_tells_its_mod_capabilities() {
     assert_eq!(t.child_int(EC_TAG_CLIENT_MOD_CAPABILITIES), 0x05);
     assert_eq!(v.uploads[1].mod_capabilities, 0);
 }
+
+/// `TransmitOnlyUploadingClients`: the incremental update lists only the
+/// clients we upload to; otherwise those waiting and the sources too.
+#[tokio::test]
+async fn only_uploading_clients_are_sent_when_asked() {
+    use crate::ec::{self, Control};
+    use remule_ec::codes::*;
+    let mut ids = ClientIds::default();
+    let on_queue = |n| {
+        let mut w = slot(n, 0);
+        w.on_queue = true;
+        w
+    };
+    let v = view(
+        &mut ids,
+        vec![slot(1, 500), on_queue(2)],
+        vec![peer(4, None)],
+    );
+    let mut s = ec::Status::default();
+    v.into_status(&mut s);
+    let dir = std::env::temp_dir().join(format!("remuled-only-up-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let prefs = std::sync::Mutex::new(crate::prefs::PrefStore::load(
+        &dir,
+        &ed2k_formats::amule_conf::ConfFile::new(),
+        &Default::default(),
+    ));
+    let history = std::sync::Mutex::new(crate::graphs::History::new());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(c) = rx.recv().await {
+            if let Control::Update(reply) = c {
+                let _ = reply.send(Default::default());
+            }
+        }
+    });
+    let req = remule_ec::Packet::new(EC_OP_GET_UPDATE).with_detail(EC_DETAIL_INC_UPDATE);
+    for (only, want) in [(false, 3), (true, 1)] {
+        s.only_uploading_clients = only;
+        let mut cv = ec::ConnView {
+            log: crate::applog::global().cursor(),
+            partial: false,
+            chat_hash: false,
+            search: Default::default(),
+            update: Default::default(),
+            prefs: &prefs,
+            history: &history,
+            version: "remuled test",
+        };
+        let (r, _) = ec::answer(&req, &s, false, &tx, &mut cv).await;
+        let clients = r.tag(EC_TAG_CLIENT).map_or(0, |t| t.children.len());
+        assert_eq!(clients, want, "only uploading: {only}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

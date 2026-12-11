@@ -168,6 +168,7 @@ fn external_connect_is_read_as_amule_reads_it() {
 
 fn busy() -> Status {
     Status {
+        only_uploading_clients: false,
         ed2k_enabled: true,
         kad_enabled: true,
         server: Some(ServerStatus {

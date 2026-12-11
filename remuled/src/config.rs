@@ -984,6 +984,10 @@ fn ec_settings(
     };
     Some(EcSettings {
         addr: SocketAddrV4::new(ip, prefs.ec_port as u16),
+        only_uploading_clients: conf
+            .get("/ExternalConnect/TransmitOnlyUploadingClients")
+            .and_then(ed2k_formats::amule_conf::parse_long)
+            .is_some_and(|v| v != 0),
         interface: conf
             .get("/ExternalConnect/ECNetworkInterface")
             .map(str::trim)

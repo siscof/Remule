@@ -686,6 +686,7 @@ fn ec_status(i: EcInputs<'_>) -> Status {
     let (files, q) = i.queue.unwrap_or_default();
     let downloads = i.download_ids.view(&files, &i.c.temp);
     Status {
+        only_uploading_clients: i.c.ec.as_ref().is_some_and(|e| e.only_uploading_clients),
         // `GetNetworkED2K`, `GetNetworkKademlia`, as now set.
         ed2k_enabled: i.c.ec.as_ref().map_or(!i.c.servers.is_empty(), |e| e.ed2k),
         kad_enabled: i.c.ec.as_ref().map_or(i.c.kad.is_some(), |e| e.kad),

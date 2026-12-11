@@ -185,6 +185,14 @@ pub fn player_command(player: &str, path: &Path) -> Option<Vec<String>> {
     if args.is_empty() {
         return None;
     }
+    // `ExternalCommand::Build` refuses a substituted executable: the
+    // downloaded file is never the program run.
+    if ["%PARTFILE", "%PARTNAME", "$file"]
+        .iter()
+        .any(|k| args[0].contains(k))
+    {
+        return None;
+    }
     let mut used = false;
     for a in &mut args {
         let mut out = String::new();
@@ -238,11 +246,18 @@ pub fn open_with_player(player: &str, path: &Path) -> Result<(), String> {
         if !path.exists() {
             return Err(format!("{} is not on this machine", path.display()));
         }
-        let args = player_command(player, path).ok_or(
-            "Previewing an unfinished download needs a video player: the partly-downloaded \
-             file has no type the system can open on its own. One can be set in Preferences \
-             -> General.",
-        )?;
+        let args = player_command(player, path).ok_or_else(|| {
+            if player.trim().is_empty() {
+                "Previewing an unfinished download needs a video player: the partly-downloaded \
+                 file has no type the system can open on its own. One can be set in Preferences \
+                 -> General."
+                    .to_owned()
+            } else {
+                format!(
+                    "Media-player command '{player}' was not run: the file cannot be the program"
+                )
+            }
+        })?;
         return spawn(args);
     }
     use ed2k_types::tags::FileType;
@@ -432,6 +447,12 @@ mod tests {
             ["mpv", "/tmp/My Files/001.part"]
         );
         assert_eq!(player_command("  ", p), None);
+        assert_eq!(
+            player_command("%PARTFILE", p),
+            None,
+            "never the file as the program"
+        );
+        assert_eq!(player_command("$file --x", p), None);
         // A .part with no player set: said why.
         let tmp =
             std::env::temp_dir().join(format!("remule-gui-player-{}.part", std::process::id()));

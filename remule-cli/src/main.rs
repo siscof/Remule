@@ -347,13 +347,17 @@ fn run_async(f: impl std::future::Future<Output = Result<(), String>>) -> ExitCo
             return ExitCode::from(2);
         }
     };
-    match rt.block_on(f) {
+    let code = match rt.block_on(f) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("remule: {e}");
             ExitCode::from(1)
         }
-    }
+    };
+    // Background hashing is told to stop; a file still being hashed is
+    // not waited for to the end.
+    rt.shutdown_timeout(Duration::from_secs(5));
+    code
 }
 
 fn hash_files(files: &[PathBuf], verbose: bool, part_hashes: bool) -> ExitCode {

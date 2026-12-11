@@ -456,6 +456,7 @@ pub fn paint(ui: &Ui, rect: Rect, size: u64, spans: &[Span]) {
     let x = |off: u64| bar.left() + bar.width() * (off as f64 / size as f64) as f32;
     let rows = bar.height().round().max(1.0) as usize;
     let m = (level > 0).then(|| modifiers(level, rows));
+    let mut mesh = egui::Mesh::default();
     for s in spans {
         if s.end < s.start || s.start >= size {
             continue;
@@ -466,18 +467,22 @@ pub fn paint(ui: &Ui, rect: Rect, size: u64, spans: &[Span]) {
                 p.rect_filled(Rect::from_x_y_ranges(xs, bar.y_range()), 0.0, s.colour);
             }
             Some(m) => {
+                // One mesh for the whole bar, no feathering: a row of
+                // rectangles per span would be many shapes a frame.
                 let h = bar.height() / rows as f32;
                 for y in 0..rows {
                     let k = m[y.min(rows - 1 - y).min(m.len() - 1)];
                     let top = bar.top() + y as f32 * h;
-                    p.rect_filled(
+                    mesh.add_colored_rect(
                         Rect::from_x_y_ranges(xs.clone(), top..=top + h),
-                        0.0,
                         shade(s.colour, k),
                     );
                 }
             }
         }
+    }
+    if !mesh.is_empty() {
+        p.add(egui::Shape::mesh(mesh));
     }
     if level > 0 {
         p.rect_stroke(rect, 0.0, egui::Stroke::new(1.0_f32, Color32::BLACK));

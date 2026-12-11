@@ -1200,9 +1200,22 @@ impl HashFailsafe {
 /// recorded and shared at once, known.met saved now and then
 /// ([`HashFailsafe`]). How many were. Blocking.
 pub fn hash_new(shares: &Mutex<SharedFiles>, to_hash: &[std::path::PathBuf]) -> usize {
+    hash_new_until(shares, to_hash, &AtomicBool::new(false))
+}
+
+/// [`hash_new`], given up between two files once `stop` is set (the
+/// daemon shutting down: what was hashed is saved with the rest).
+pub fn hash_new_until(
+    shares: &Mutex<SharedFiles>,
+    to_hash: &[std::path::PathBuf],
+    stop: &AtomicBool,
+) -> usize {
     let mut new = 0usize;
     let mut failsafe = HashFailsafe::new(std::time::Instant::now());
     for p in to_hash {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
         let Ok(date) = std::fs::metadata(p).map(|m| mtime(&m)) else {
             continue;
         };

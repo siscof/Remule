@@ -1311,6 +1311,15 @@ fn category_folders(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Sets its flag when dropped: `run` returning, however it returns.
+struct StopOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Scan the shared directories (and incoming), as aMule does at start-up:
 /// what known.met knows is shared at once; the files to hash are returned,
 /// for the hashing to run beside everything else (`CHashingTask`).
@@ -1364,14 +1373,22 @@ pub async fn run(
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
     // What we share: the shared directories and the incoming one.
+    // Set when shutting down: the startup hashing stops between files.
+    let hashing_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _stop_hashing = StopOnDrop(hashing_stop.clone());
     let shares = if c.upload {
         let (shares, to_hash) = share_files(&c)?;
         // New files hashed while the networks start; each shared once
         // hashed, known.met saved when all are.
         if !to_hash.is_empty() {
             let s = shares.clone();
+            let stop = hashing_stop.clone();
             tokio::task::spawn_blocking(move || {
-                let new = crate::ec_shared::hash_new(&s, &to_hash);
+                let new = crate::ec_shared::hash_new_until(&s, &to_hash, &stop);
+                if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    // Shutting down: saved with everything else.
+                    return;
+                }
                 let mut s = s.lock().unwrap_or_else(|e| e.into_inner());
                 if let Err(e) = s.save(unix_now()) {
                     warn!("known.met: {e}");
@@ -2466,7 +2483,11 @@ pub async fn run(
                 finished = Some(r.map_err(|e| e.to_string())?);
                 break;
             }
-            _ = &mut shutdown => break,
+            _ = &mut shutdown => {
+                // The hashing stops before everything is saved.
+                hashing_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                break;
+            }
             ctl = async { match &mut ec_control { Some(r) => r.recv().await, None => std::future::pending().await } } => {
                 match ctl {
                     Some(Control::Shutdown) => {

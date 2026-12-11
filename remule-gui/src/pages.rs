@@ -1698,9 +1698,7 @@ impl App {
                 title: "User name",
                 width: Column::initial(150.0).clip(true),
                 cmp: |(a, ..), (b, ..)| by_name(&a.name, &b.name),
-                show: |ui, (c, ..)| {
-                    ui.label(&c.name).on_hover_text(c.address());
-                },
+                show: |ui, (c, ..)| client_name_cell(ui, c, &c.name),
             },
             Col {
                 title: "Client software",
@@ -2094,7 +2092,7 @@ impl App {
                     } else {
                         c.name.clone()
                     };
-                    ui.label(name).on_hover_text(c.address());
+                    client_name_cell(ui, c, &name);
                 },
             },
             Col {
@@ -3453,9 +3451,7 @@ impl App {
                 title: "User name",
                 width: Column::initial(150.0).clip(true),
                 cmp: |(a, _), (b, _)| by_name(&a.name, &b.name),
-                show: |ui, (c, _)| {
-                    ui.label(&c.name).on_hover_text(c.address());
-                },
+                show: |ui, (c, _)| client_name_cell(ui, c, &c.name),
             },
             Col {
                 title: "Upload status",
@@ -7127,5 +7123,102 @@ mod tests {
         });
         let rows = kad_info_rows(&conn, Some(&stats), 1000);
         assert_eq!(get(&rows, "Indexed sources").unwrap(), "12");
+    }
+}
+
+/// `ClientNameCell`'s badges before a client's name: secure ident verified
+/// (✔) or failed or a bad guy (✖), an obfuscated connection (🔒), credits
+/// that move it up our queue faster (▲); and `ClientNameCellToolTip`'s
+/// lines for them, in the Client Details dialog's words.
+pub fn client_badges(c: &remule_ec::updates::Peer) -> (String, Vec<String>) {
+    let mut badges = String::new();
+    let mut tips = Vec::new();
+    match c.ident_state {
+        2 => badges.push('✔'),
+        3 | 4 => badges.push('✖'),
+        _ => {}
+    }
+    if matches!(c.ident_state, 2..=4) {
+        tips.push(format!(
+            "Secure ident: {}",
+            remule_ec::updates::ident_text(c.ident_state)
+        ));
+    }
+    if c.obfuscation == 1 {
+        badges.push('🔒');
+        tips.push("Obfuscation: Enabled".to_owned());
+    }
+    if c.score_ratio.is_some_and(|r| r > 1.0) {
+        badges.push('▲');
+        tips.push("Credits: Moves up faster in our upload queue".to_owned());
+    }
+    if !c.ext_protocol {
+        tips.push("Does not support the eMule extended protocol".to_owned());
+    }
+    (badges, tips)
+}
+
+/// A client's name with its badges, its address and their meaning on
+/// hover.
+fn client_name_cell(ui: &mut egui::Ui, c: &remule_ec::updates::Peer, name: &str) {
+    let (badges, tips) = client_badges(c);
+    let text = if badges.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{badges} {name}")
+    };
+    let mut hover = c.address();
+    for t in tips {
+        hover.push('\n');
+        hover.push_str(&t);
+    }
+    ui.label(text).on_hover_text(hover);
+}
+
+#[cfg(test)]
+mod badge_tests {
+    use super::client_badges;
+    use remule_ec::updates::Peer;
+
+    /// The badges and their words, as aMule's client-name cell shows them.
+    #[test]
+    fn client_names_carry_amules_badges() {
+        let verified = Peer {
+            ident_state: 2,
+            obfuscation: 1,
+            ext_protocol: true,
+            score_ratio: Some(1.5),
+            ..Default::default()
+        };
+        let (b, tips) = client_badges(&verified);
+        assert_eq!(b, "✔🔒▲");
+        assert_eq!(
+            tips,
+            [
+                "Secure ident: Verified - OK",
+                "Obfuscation: Enabled",
+                "Credits: Moves up faster in our upload queue"
+            ]
+        );
+        let bad = Peer {
+            ident_state: 4,
+            obfuscation: 2,
+            score_ratio: Some(1.0),
+            ..Default::default()
+        };
+        let (b, tips) = client_badges(&bad);
+        assert_eq!(b, "✖");
+        assert_eq!(
+            tips,
+            [
+                "Secure ident: Bad Guy",
+                "Does not support the eMule extended protocol"
+            ]
+        );
+        let plain = Peer {
+            ext_protocol: true,
+            ..Default::default()
+        };
+        assert_eq!(client_badges(&plain), (String::new(), Vec::new()));
     }
 }

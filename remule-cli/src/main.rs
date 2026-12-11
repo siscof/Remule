@@ -302,6 +302,13 @@ enum Command {
         links: bool,
     },
     /// Ping an eD2k server over UDP (its TCP port + 4) for its user and file counts.
+    /// Print the statistics of the online signature (amulesig.dat), as
+    /// aMule's cas does
+    Cas {
+        /// The config directory holding amulesig.dat (default: ~/.aMule)
+        #[arg(short = 'c', long = "config-dir")]
+        config_dir: Option<PathBuf>,
+    },
     Ping {
         /// The server, IP:PORT (its TCP port).
         server: SocketAddr,
@@ -544,6 +551,22 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        Command::Cas { config_dir } => {
+            let Some(dir) = config_dir.or_else(default_config_dir) else {
+                eprintln!("Unable to get aMule settings path");
+                return ExitCode::from(1);
+            };
+            match remule_cli::cas::run(&dir) {
+                Ok(text) => {
+                    print!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{}", e.message);
+                    ExitCode::from(e.status)
+                }
+            }
+        }
         Command::Ping {
             server,
             wait,

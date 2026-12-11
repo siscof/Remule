@@ -3578,6 +3578,7 @@ dependencies = [
  "ed2k-peer",
  "ed2k-server",
  "ed2k-types",
+ "libc",
  "rand 0.8.5",
  "remule-core",
  "remule-net",

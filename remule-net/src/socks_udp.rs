@@ -93,6 +93,8 @@ pub fn from_relay(source: SocketAddr, relay: SocketAddrV4) -> bool {
 pub struct Association {
     relay: SocketAddrV4,
     alive: Arc<AtomicBool>,
+    /// Told when the proxy ends it.
+    ended: Arc<tokio::sync::Notify>,
     task: JoinHandle<()>,
 }
 
@@ -105,6 +107,11 @@ impl Association {
     /// The proxy has not closed the association.
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
+    }
+
+    /// Something to wait on for the proxy ending it.
+    pub fn ended(&self) -> Arc<tokio::sync::Notify> {
+        self.ended.clone()
     }
 }
 
@@ -140,17 +147,28 @@ impl Egress {
         let bound = proxy.udp_associate(&mut s, local).await?;
         let relay = expected_relay(bound, *at.ip());
         let alive = Arc::new(AtomicBool::new(true));
-        let flag = alive.clone();
+        let ended = Arc::new(tokio::sync::Notify::new());
+        let (flag, tell) = (alive.clone(), ended.clone());
         let task = tokio::spawn(async move {
             // Nothing more comes on it; it closes when the proxy ends it.
             let mut b = [0u8; 64];
             while matches!(s.read(&mut b).await, Ok(n) if n > 0) {}
             flag.store(false, Ordering::Relaxed);
             tracing::warn!("the SOCKS5 proxy ended the UDP association");
+            tell.notify_one();
         });
-        Ok(Some(Association { relay, alive, task }))
+        Ok(Some(Association {
+            relay,
+            alive,
+            ended,
+            task,
+        }))
     }
 }
+
+/// How long after an association ended, or could not be made, it is asked
+/// for again.
+pub const REASSOCIATE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How a UDP socket's datagrams go (`CDatagramSocketProxy`): straight,
 /// or through a SOCKS5 relay; while the association is being made, or when
@@ -174,30 +192,58 @@ impl Route {
 
     /// For a socket at `local`: through the relay of the SOCKS5 proxy
     /// `egress` has, asked for in the background, or straight without one.
+    /// An association that cannot be made, or that the proxy ends, is asked
+    /// for again every [`REASSOCIATE_EVERY`]; meanwhile no datagram goes.
     pub fn for_socket(egress: &Egress, local: SocketAddrV4) -> Route {
+        Route::for_socket_retrying(egress, local, REASSOCIATE_EVERY)
+    }
+
+    fn for_socket_retrying(
+        egress: &Egress,
+        local: SocketAddrV4,
+        retry: std::time::Duration,
+    ) -> Route {
         if !egress.proxy.get().is_some_and(|p| p.relays_udp()) {
             return Route::direct();
         }
         let route = Route(Arc::new(std::sync::Mutex::new(RouteState::Waiting)));
         let (egress, weak) = (egress.clone(), Arc::downgrade(&route.0));
         tokio::spawn(async move {
-            match egress.udp_associate(local).await {
-                Ok(Some(a)) => {
-                    tracing::info!(
-                        "UDP port {} relayed by the SOCKS5 proxy at {}",
-                        local.port(),
-                        a.relay()
-                    );
-                    if let Some(state) = weak.upgrade() {
-                        *state.lock().unwrap_or_else(|e| e.into_inner()) =
-                            RouteState::Relay(a.relay(), a);
+            loop {
+                match egress.udp_associate(local).await {
+                    Ok(Some(a)) => {
+                        tracing::info!(
+                            "UDP port {} relayed by the SOCKS5 proxy at {}",
+                            local.port(),
+                            a.relay()
+                        );
+                        let ended = a.ended();
+                        match weak.upgrade() {
+                            Some(state) => {
+                                *state.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    RouteState::Relay(a.relay(), a)
+                            }
+                            None => return,
+                        }
+                        ended.notified().await;
+                        match weak.upgrade() {
+                            Some(state) => {
+                                *state.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    RouteState::Waiting
+                            }
+                            None => return,
+                        }
                     }
+                    Ok(None) => return,
+                    Err(e) => tracing::warn!(
+                        "UDP port {}: no SOCKS5 UDP association ({e}): its datagrams are dropped",
+                        local.port()
+                    ),
                 }
-                Ok(None) => {}
-                Err(e) => tracing::warn!(
-                    "UDP port {}: no SOCKS5 UDP association ({e}): its datagrams are dropped",
-                    local.port()
-                ),
+                if weak.strong_count() == 0 {
+                    return;
+                }
+                tokio::time::sleep(retry).await;
             }
         });
         route
@@ -355,5 +401,70 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    /// An association the proxy ends is asked for again: datagrams wait
+    /// meanwhile, then go by the new relay.
+    #[tokio::test]
+    async fn an_ended_association_is_made_again() {
+        use tokio::io::AsyncWriteExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (hang_up, hung) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let mut hung = Some(hung);
+            for relay_port in [0x3039u16, 0x303A] {
+                let (mut c, _) = l.accept().await.unwrap();
+                let mut b = [0u8; 3];
+                c.read_exact(&mut b).await.unwrap();
+                c.write_all(&[5, 0]).await.unwrap();
+                let mut r = [0u8; 10];
+                c.read_exact(&mut r).await.unwrap();
+                let mut answer = vec![5, 0, 0, 1, 127, 0, 0, 1];
+                answer.extend_from_slice(&relay_port.to_be_bytes());
+                c.write_all(&answer).await.unwrap();
+                match hung.take() {
+                    // The first: ended when told.
+                    Some(h) => {
+                        let _ = h.await;
+                    }
+                    // The second: kept.
+                    None => {
+                        let mut rest = [0u8; 1];
+                        let _ = c.read(&mut rest).await;
+                    }
+                }
+            }
+        });
+        let egress = Egress::default().with_proxy(Some(crate::proxy::Proxy {
+            kind: crate::proxy::ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port,
+            auth: None,
+        }));
+        let route = Route::for_socket_retrying(
+            &egress,
+            "0.0.0.0:4672".parse().unwrap(),
+            std::time::Duration::from_millis(50),
+        );
+        let to: SocketAddrV4 = "1.2.3.4:1".parse().unwrap();
+        let relay_now = |r: &Route| r.outgoing(to, b"x").map(|(_, at)| at.port());
+        for _ in 0..100 {
+            if relay_now(&route).is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(relay_now(&route), Some(0x3039));
+        hang_up.send(()).unwrap();
+        let mut last = None;
+        for _ in 0..200 {
+            last = relay_now(&route);
+            if last == Some(0x303A) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(last, Some(0x303A));
     }
 }

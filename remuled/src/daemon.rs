@@ -99,6 +99,12 @@ fn parent_waits(read_end: i32) -> i32 {
     }
 }
 
+/// `--pid-file`: the daemon's own process ID and a newline, so a service
+/// manager can follow it.
+pub fn write_pid_file(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::write(path, format!("{}\n", std::process::id()))
+}
+
 /// Whether this process is a forked daemon that has not reported yet.
 pub fn pending() -> bool {
     STARTUP.lock().unwrap().is_some()
@@ -124,4 +130,18 @@ pub fn report(outcome: Result<(), &str>) {
     }
     #[cfg(not(unix))]
     let _ = (fd, outcome);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_pid_file_holds_the_process_id() {
+        let p = std::env::temp_dir().join(format!("remuled-pid-{}", std::process::id()));
+        super::write_pid_file(&p).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            format!("{}\n", std::process::id())
+        );
+        std::fs::remove_file(&p).unwrap();
+    }
 }

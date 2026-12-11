@@ -37,6 +37,9 @@ struct Args {
     /// Fork to background (Unix)
     #[arg(short = 'f', long = "full-daemon")]
     full_daemon: bool,
+    /// After fork, create a pid-file in the given fullname file
+    #[arg(short = 'p', long = "pid-file", value_name = "file")]
+    pid_file: Option<PathBuf>,
     /// Stop after this many seconds (0: run until stopped)
     #[arg(long, default_value_t = 0)]
     duration: u64,
@@ -81,6 +84,10 @@ async fn stopped(duration: u64) {
 
 fn main() -> std::process::ExitCode {
     let args = Args::parse();
+    // An old pid file goes at once; the daemon writes its own.
+    if let Some(p) = &args.pid_file {
+        let _ = std::fs::remove_file(p);
+    }
     // `--full-daemon` forks before the runtime's threads exist.
     #[cfg(unix)]
     if args.full_daemon {
@@ -176,7 +183,13 @@ async fn run(args: Args) -> std::process::ExitCode {
     if earlier.is_none() {
         remuled::daemon::report(Err("ERROR: no usable config directory for the log file"));
     }
+    let forked = remuled::daemon::pending();
     remuled::daemon::report(Ok(()));
+    if let (true, Some(p)) = (forked, &args.pid_file) {
+        if remuled::daemon::write_pid_file(p).is_err() {
+            warn!("Cannot Create Pid File");
+        }
+    }
     if let Some((p, remuled::logfile::Earlier::Appended)) = &earlier {
         warn!(
             "WARNING: unable to back up log file '{}'; appending to the existing log",

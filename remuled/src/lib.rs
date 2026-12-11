@@ -26,6 +26,7 @@
 
 pub mod api_credentials;
 pub mod applog;
+pub mod autostart;
 pub mod bootstrap;
 pub mod chat_store;
 pub mod client;

@@ -47,6 +47,10 @@ struct Args {
     /// running on the config directory, or for this one once it runs
     #[arg(value_name = "ED2K link")]
     links: Vec<String>,
+    /// Enable or disable starting this binary on user login (on|off), then
+    /// exit with status 0, or 1 on failure
+    #[arg(long = "configure-autostart", value_name = "on|off")]
+    configure_autostart: Option<String>,
     /// Stop after this many seconds (0: run until stopped)
     #[arg(long, default_value_t = 0)]
     duration: u64,
@@ -91,6 +95,20 @@ async fn stopped(duration: u64) {
 
 fn main() -> std::process::ExitCode {
     let args = Args::parse();
+    // A one-shot: done, and out.
+    if let Some(v) = &args.configure_autostart {
+        let Some(on) = remuled::autostart::parse(v) else {
+            eprintln!("--configure-autostart takes on or off");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match remuled::autostart::configure(on) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Could not configure autostart: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     // An old pid file goes at once; the daemon writes its own.
     if let Some(p) = &args.pid_file {
         let _ = std::fs::remove_file(p);

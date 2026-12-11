@@ -716,6 +716,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         remember_searches: conf_int(&conf, "/eMule/SearchHistoryEnabled").is_none_or(|v| v != 0),
         sleep_mode: crate::power::SleepMode::load(&conf),
         kad_udp_key: kad_udp_key(dir, &conf),
+        drop_slow_sources: conf_int(&conf, "/eMule/DropSlowSources").is_some_and(|v| v != 0),
         crypt_padding: conf_int(&conf, "/Obfuscation/CryptoPaddingLenght")
             .map_or(remule_net::conn::DEFAULT_MAX_PADDING, |v| {
                 v.clamp(0, 255) as u8

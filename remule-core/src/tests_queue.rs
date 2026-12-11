@@ -2403,11 +2403,20 @@ const ENDGAME_SIZE: u64 = 4 * PARTSIZE + 12_345;
 /// `Endgame`, the fast one takes the stalled blocks at the end and the
 /// file completes; without, it stops and the file waits on the slow one.
 fn endgame_run(on: bool) -> (TempDir, World, Md4Hash, SocketAddrV4) {
-    let dir = TempDir::new(if on { "q-endgame" } else { "q-no-endgame" });
+    endgame_run_with(on, false)
+}
+
+fn endgame_run_with(on: bool, drop_slow: bool) -> (TempDir, World, Md4Hash, SocketAddrV4) {
+    let dir = TempDir::new(match (on, drop_slow) {
+        (true, _) => "q-endgame",
+        (false, false) => "q-no-endgame",
+        (false, true) => "q-drop-slow",
+    });
     let d = Arc::new(data(ENDGAME_SIZE, 23));
     let h = Arc::new(hashes(&d));
     let mut c = config(&dir);
     c.endgame = on;
+    c.drop_slow_sources = drop_slow;
     let mut q = DownloadQueue::new(c);
     let pf = PartFile::create(&dir.temp(), "test file.bin", h.ed2k, ENDGAME_SIZE).unwrap();
     assert!(q.add_file(pf));
@@ -2436,6 +2445,15 @@ fn the_endgame_takes_a_slow_sources_blocks() {
         slow_state.is_none_or(|s| s.2 == SourceState::NoNeededParts),
         "{slow_state:?}"
     );
+}
+
+/// `DropSlowSources`: with the endgame off, a slower source's blocks are
+/// taken all the same.
+#[test]
+fn dropping_slow_sources_takes_their_blocks_without_the_endgame() {
+    let (_dir, mut w, _, _) = endgame_run_with(false, true);
+    w.tick_until(5, World::completed);
+    assert_eq!(w.q.stats().received, ENDGAME_SIZE);
 }
 
 #[test]

@@ -320,6 +320,9 @@ pub struct QueueConfig {
     /// `Endgame`: near the end of a file, a source out of blocks takes
     /// them from one less than half as fast.
     pub endgame: bool,
+    /// `DropSlowSources`: a source out of blocks takes a slower one's at
+    /// any point of the download, not only near its end.
+    pub drop_slow_sources: bool,
     /// Before asking a source again (`GetSourceReaskTime`, 15 minutes);
     /// twice that for one with nothing we need.
     pub reask: Duration,
@@ -369,6 +372,7 @@ impl QueueConfig {
             aich_trust_every_hash: false,
             src_seeds: false,
             endgame: true,
+            drop_slow_sources: false,
             reask: Duration::from_secs(15 * 60),
             flush_every: Duration::from_secs(60),
             obfuscation: Default::default(),
@@ -2787,7 +2791,11 @@ impl DownloadQueue {
             return;
         };
         let wants = wants_sources(&self.config, e, s, count, now);
-        session.set_endgame(self.config.endgame && near_completion(&e.file));
+        // `GetDropSlowSources() || (nearCompletion && GetEndgame())`: out of
+        // blocks, a slower source's are taken.
+        session.set_endgame(
+            self.config.drop_slow_sources || (self.config.endgame && near_completion(&e.file)),
+        );
         let mut view = SourceView {
             file: &mut e.file,
             last_part: &mut s.last_part,

@@ -389,6 +389,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         sleep_mode: Default::default(),
         crypt_padding: remule_net::conn::DEFAULT_MAX_PADDING,
         kad_udp_key: 1,
+        drop_slow_sources: false,
         kad_protocol10: true,
         src_seeds: false,
         endgame: true,

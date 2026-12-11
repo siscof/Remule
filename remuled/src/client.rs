@@ -216,6 +216,9 @@ pub struct ClientConfig {
     /// `ED2KAcceleratedPublication`: servers asked how fast they take our
     /// files, and offered them at that pace.
     pub accelerated_publication: bool,
+    /// `/eMule/DropSlowSources`: a slower source's blocks taken whenever a
+    /// source runs out, not only near the end with `Endgame`.
+    pub drop_slow_sources: bool,
     /// `/Obfuscation/CryptoKadUDPKey`: the secret of our Kad UDP verify
     /// keys, made once and kept in `amule.conf`.
     pub kad_udp_key: u32,
@@ -1502,6 +1505,7 @@ pub async fn run(
     qc.min_free = c.min_free_space;
     qc.max_connections = c.max_connections;
     qc.max_sources_per_file = c.max_sources_per_file;
+    qc.drop_slow_sources = c.drop_slow_sources;
     qc.identity = c.sec_ident.then(|| c.identity.clone());
     qc.filter_lan = !c.allow_lan;
     qc.reask = c.reask;

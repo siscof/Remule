@@ -19,6 +19,9 @@ use remule_ec::{srp, ConnectOptions, ServerInfo};
 use crate::table::TableState;
 use crate::worker::{Page, Update, Worker};
 
+/// The downloads list's Part column, by its place.
+pub const DOWNLOAD_PART_COLUMN: usize = 11;
+
 /// The longest tooltip delay offered, in seconds (aMule's spin control).
 pub const MAX_TOOLTIP_DELAY: u8 = 9;
 
@@ -1009,7 +1012,9 @@ impl App {
             log_save: None,
             notices: VecDeque::new(),
             downloads: Vec::new(),
-            downloads_table: TableState::sorted_by(0, false),
+            // #1592: the Part column (the .part.met's number) hidden in a
+            // new profile, as aMule hides it.
+            downloads_table: TableState::sorted_by(0, false).with_hidden([DOWNLOAD_PART_COLUMN]),
             link_input: String::new(),
             downloads_filter: String::new(),
             shared_filter: String::new(),

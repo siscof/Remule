@@ -7176,6 +7176,16 @@ fn client_name_cell(ui: &mut egui::Ui, c: &remule_ec::updates::Peer, name: &str)
 }
 
 #[cfg(test)]
+mod part_column_tests {
+    /// The column hidden by default is the Part column.
+    #[test]
+    fn the_part_column_is_hidden_by_default() {
+        let cols = super::download_cols();
+        assert_eq!(cols[crate::app::DOWNLOAD_PART_COLUMN].title, "Part");
+    }
+}
+
+#[cfg(test)]
 mod badge_tests {
     use super::client_badges;
     use remule_ec::updates::Peer;

@@ -78,6 +78,9 @@ pub mod download_status {
     pub const NEW: u8 = 0;
     pub const DOWNLOADED: u8 = 1;
     pub const QUEUED: u8 = 2;
+    pub const CANCELED: u8 = 3;
+    /// Cancelled once, downloading again.
+    pub const QUEUED_CANCELED: u8 = 4;
 }
 
 /// `CSearchSourceCount`: the eD2k counts add up, Kad's is the largest seen.

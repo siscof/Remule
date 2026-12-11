@@ -1618,3 +1618,24 @@ fn old_defaults_are_bumped_once() {
     let kept = std::fs::read_to_string(d.0.join("amule.conf")).unwrap();
     assert!(kept.contains("MaxConnectionsPerFiveSeconds=20"), "{kept}");
 }
+
+/// `CCanceledFileList`: a cancelled download is kept in canceled.met,
+/// sorted, across starts; completed, it leaves the list.
+#[test]
+fn cancelled_downloads_are_remembered() {
+    use crate::client::Canceled;
+    let d = TempDir::new("canceled");
+    let (a, b) = (Md4Hash([2; 16]), Md4Hash([1; 16]));
+    let mut c = Canceled::load(&d.0);
+    c.add(a);
+    c.add(b);
+    let again = Canceled::load(&d.0);
+    assert!(again.contains(&a) && again.contains(&b));
+    let m = ed2k_formats::canceled_met::CanceledMet::read(
+        &std::fs::read(d.0.join("canceled.met")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(m.hashes, [b, a], "sorted, as aMule's set writes them");
+    c.remove(&a);
+    assert!(!Canceled::load(&d.0).contains(&a));
+}

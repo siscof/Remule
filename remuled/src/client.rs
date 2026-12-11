@@ -1003,6 +1003,60 @@ fn allocate_in_background(path: PathBuf, size: u64) {
 /// the server's advertisement came or was waited for long enough
 /// (`CanPublishOfferFiles`), at its pace when it came (`legacy_due`, a
 /// batch a minute, otherwise); true when a batch went out.
+/// `CCanceledFileList`: `canceled.met`, the hashes of downloads the user
+/// cancelled, saved as each comes or goes.
+pub(crate) struct Canceled {
+    dir: PathBuf,
+    set: std::collections::BTreeSet<Md4Hash>,
+}
+
+impl Canceled {
+    pub(crate) fn load(dir: &Path) -> Canceled {
+        use ed2k_formats::canceled_met::{CanceledMet, FILE_NAME};
+        let set = std::fs::read(dir.join(FILE_NAME))
+            .ok()
+            .and_then(|b| CanceledMet::read(&b).ok())
+            .map(|m| m.set())
+            .unwrap_or_default();
+        Canceled {
+            dir: dir.to_owned(),
+            set,
+        }
+    }
+
+    pub(crate) fn contains(&self, h: &Md4Hash) -> bool {
+        self.set.contains(h)
+    }
+
+    pub(crate) fn add(&mut self, h: Md4Hash) {
+        if self.set.insert(h) {
+            self.save();
+        }
+    }
+
+    pub(crate) fn remove(&mut self, h: &Md4Hash) {
+        if self.set.remove(h) {
+            self.save();
+        }
+    }
+
+    /// `CHashListFile::Save`: sorted, one each.
+    fn save(&self) {
+        use ed2k_formats::canceled_met::{CanceledMet, FILE_NAME, VERSION};
+        if self.dir.as_os_str().is_empty() {
+            return;
+        }
+        let m = CanceledMet {
+            version: VERSION,
+            hashes: self.set.iter().copied().collect(),
+            trailing: Vec::new(),
+        };
+        if let Err(e) = std::fs::write(self.dir.join(FILE_NAME), m.write()) {
+            warn!("{FILE_NAME}: {e}");
+        }
+    }
+}
+
 /// `STORE_INTERVAL_MS`
 const STORE_SEARCHES_EVERY: Duration = Duration::from_secs(30);
 
@@ -1301,6 +1355,8 @@ pub async fn run(
         None
     };
     let mut wanted: Vec<(Md4Hash, u64)> = files.iter().map(|f| (f.hash(), f.size())).collect();
+    // `CCanceledFileList`: the downloads the user cancelled.
+    let mut canceled = Canceled::load(&c.config);
     // Paused or stopped downloads: no sources are asked for them.
     let mut paused: HashSet<Md4Hash> = files
         .iter()
@@ -2034,6 +2090,8 @@ pub async fn run(
                 }
                 if let Report::Completed { file, path } = &r {
                     done += 1;
+                    // "in case it was canceled once upon a time".
+                    canceled.remove(file);
                     // `CUserEvents::DownloadCompleted`, with what the view
                     // last told of it.
                     let (size, active) = ec_view
@@ -2450,6 +2508,7 @@ pub async fn run(
                                     paused.remove(&file);
                                     wanted.retain(|(h, _)| *h != file);
                                     info!("[{t:>5}s] {name}: cancelled");
+                                    canceled.add(file);
                                 }
                                 FileOp::Clear => {
                                     paused.remove(&file);
@@ -2474,7 +2533,14 @@ pub async fn run(
                     Some(Control::Search { req, ctx, reply }) => {
                         let net = ec_search::Net { server: server.as_ref(), kad: kad_node.as_ref().map(|k| &k.handle) };
                         let status = |h: &Md4Hash| {
-                            if wanted.iter().any(|(w, _)| w == h) {
+                            let queued = wanted.iter().any(|(w, _)| w == h);
+                            if canceled.contains(h) {
+                                if queued {
+                                    ec_search::download_status::QUEUED_CANCELED
+                                } else {
+                                    ec_search::download_status::CANCELED
+                                }
+                            } else if queued {
                                 ec_search::download_status::QUEUED
                             } else if shares.as_ref().is_some_and(|s| s.lock().unwrap_or_else(|e| e.into_inner()).was_known(h)) {
                                 // `WasKnown`: had once, shared now or not.

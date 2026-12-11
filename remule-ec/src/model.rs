@@ -2660,7 +2660,11 @@ impl SearchUnion {
                 EC_TAG_SEARCHFILE => {
                     let ecid = t.as_int() as u32;
                     seen.insert(ecid);
-                    let sid = t.child(EC_TAG_SEARCH_ID).map(|c| c.as_int() as u32);
+                    // 0 is "not told" (aMule omits it, but be safe).
+                    let sid = t
+                        .child(EC_TAG_SEARCH_ID)
+                        .map(|c| c.as_int() as u32)
+                        .filter(|&s| s != 0);
                     match self.tags.get_mut(&ecid) {
                         Some((id, held)) => {
                             if let Some(sid) = sid {

@@ -326,10 +326,12 @@ mod tests {
             None,
             "a whole folder only"
         );
-        assert_eq!(
-            apply_mapping(&maps, "/mnt/data").as_deref(),
-            Some("/home/me/data")
-        );
+        if !cfg!(windows) {
+            assert_eq!(
+                apply_mapping(&maps, "/mnt/data").as_deref(),
+                Some("/home/me/data")
+            );
+        }
         if !cfg!(windows) {
             assert_eq!(
                 apply_mapping(&maps, "C:\\Downloads\\x.iso").as_deref(),

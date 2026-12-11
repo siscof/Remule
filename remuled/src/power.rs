@@ -62,8 +62,10 @@ pub fn should_prevent(mode: SleepMode, pending_download: bool, sent: u64, receiv
 pub struct Inhibitor {
     /// What is held, and whether for running (the reason told differs).
     held: Option<(platform::Hold, bool)>,
-    /// A failure logged once until it works again.
+    /// A failure logged once until it works again; asked again at most
+    /// once a minute while still wanted.
     failing: bool,
+    last_try: Option<std::time::Instant>,
 }
 
 impl Inhibitor {
@@ -78,6 +80,18 @@ impl Inhibitor {
             }
             (Some(running), Some((_, held_running))) if running == *held_running => {}
             (Some(running), _) => {
+                // A refusal (polkit, no system bus) is not asked again
+                // every second.
+                let now = std::time::Instant::now();
+                if self.failing
+                    && self.held.is_none()
+                    && self
+                        .last_try
+                        .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(60))
+                {
+                    return;
+                }
+                self.last_try = Some(now);
                 // A change of reason: let go first, then ask anew.
                 self.held = None;
                 match platform::hold(running) {

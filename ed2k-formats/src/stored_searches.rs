@@ -237,6 +237,250 @@ impl StoredResult {
     }
 }
 
+/// `STOREDSEARCHES_VERSION`
+pub const VERSION: u8 = 0x01;
+/// `MAX_STORED_SEARCHES`: the most recent this many are saved.
+pub const MAX_SEARCHES: usize = 20;
+/// `MAX_STORED_RESULTS_PER_SEARCH`
+pub const MAX_RESULTS: usize = 5000;
+/// `kStoredSearchesParamsMarker`, "SMPR": the start parameters' block.
+const PARAMS_MARKER: u32 = 0x534D_5052;
+
+/// `CSearchParams`: what the search was started with beyond its words
+/// (zero and empty are "not set").
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StoredParams {
+    pub file_type: String,
+    pub extension: String,
+    pub min_size: u64,
+    pub max_size: u64,
+    pub availability: u32,
+    pub min_bitrate: u32,
+    pub min_length: u32,
+    pub codec: String,
+    pub title: String,
+    pub album: String,
+    pub artist: String,
+}
+
+const P_FILE_TYPE: &str = "search.file_type";
+const P_EXTENSION: &str = "search.extension";
+const P_MIN_SIZE: &str = "search.min_size_bytes";
+const P_MAX_SIZE: &str = "search.max_size_bytes";
+const P_AVAILABILITY: &str = "search.min_source_count";
+const P_MIN_BITRATE: &str = "search.min_bitrate_kbps";
+const P_MIN_LENGTH: &str = "search.min_length";
+const P_CODEC: &str = "search.codec";
+const P_TITLE: &str = "search.title";
+const P_ALBUM: &str = "search.album";
+const P_ARTIST: &str = "search.artist";
+
+impl StoredParams {
+    /// `WriteSearchParams`: a tag list, only the values that are set.
+    fn write(&self, w: &mut Writer) {
+        let mut tags = Vec::new();
+        let mut text = |name: &str, v: &str| {
+            if !v.is_empty() {
+                tags.push(Tag::string(name, v));
+            }
+        };
+        text(P_FILE_TYPE, &self.file_type);
+        text(P_EXTENSION, &self.extension);
+        let mut ints = Vec::new();
+        for (name, v) in [
+            (P_MIN_SIZE, self.min_size),
+            (P_MAX_SIZE, self.max_size),
+            (P_AVAILABILITY, self.availability.into()),
+            (P_MIN_BITRATE, self.min_bitrate.into()),
+            (P_MIN_LENGTH, self.min_length.into()),
+        ] {
+            if v != 0 {
+                ints.push(Tag::int(name, v));
+            }
+        }
+        // In aMule's order: type, extension, the numbers, then the media.
+        tags.extend(ints);
+        for (name, v) in [
+            (P_CODEC, &self.codec),
+            (P_TITLE, &self.title),
+            (P_ALBUM, &self.album),
+            (P_ARTIST, &self.artist),
+        ] {
+            if !v.is_empty() {
+                tags.push(Tag::string(name, v.as_str()));
+            }
+        }
+        w.u8(tags.len() as u8);
+        for t in &tags {
+            t.write_kad(w).expect("a parameter tag is writable");
+        }
+    }
+
+    /// `ReadSearchParams`: unknown names are skipped; a known one of the
+    /// wrong type is an error.
+    fn read(r: &mut Reader<'_>) -> Result<StoredParams, String> {
+        let mut p = StoredParams::default();
+        let n = r.u8().map_err(|e| e.to_string())?;
+        for _ in 0..n {
+            let t = Tag::read_ed2k(r, true, true).map_err(|e| e.to_string())?;
+            let name = String::from_utf8_lossy(t.name.as_bytes()).into_owned();
+            let text = || {
+                t.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("Search parameter tag '{name}' is not a string"))
+            };
+            let int = || {
+                t.as_int()
+                    .ok_or_else(|| format!("Search parameter tag '{name}' is not an integer"))
+            };
+            let int32 = || {
+                int().and_then(|v| {
+                    u32::try_from(v)
+                        .map_err(|_| format!("Search parameter tag '{name}' is out of range"))
+                })
+            };
+            match name.as_str() {
+                P_FILE_TYPE => p.file_type = text()?,
+                P_EXTENSION => p.extension = text()?,
+                P_MIN_SIZE => p.min_size = int()?,
+                P_MAX_SIZE => p.max_size = int()?,
+                P_AVAILABILITY => p.availability = int32()?,
+                P_MIN_BITRATE => p.min_bitrate = int32()?,
+                P_MIN_LENGTH => p.min_length = int32()?,
+                P_CODEC => p.codec = text()?,
+                P_TITLE => p.title = text()?,
+                P_ALBUM => p.album = text()?,
+                P_ARTIST => p.artist = text()?,
+                _ => {}
+            }
+        }
+        Ok(p)
+    }
+}
+
+/// One stored search.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredSearch {
+    pub id: u32,
+    pub query: String,
+    /// `SearchType`, as aMule numbers it.
+    pub kind: u8,
+    /// When it started, seconds since 1970.
+    pub start_time: u64,
+    /// What it was started with, when that was recorded.
+    pub params: Option<StoredParams>,
+    pub results: Vec<StoredResult>,
+}
+
+/// What `LoadSearches` made of a file: the searches, and a note when the
+/// parameters' block was damaged (the searches are kept without them).
+#[derive(Debug, Default, PartialEq)]
+pub struct Loaded {
+    pub searches: Vec<StoredSearch>,
+    pub warning: Option<String>,
+}
+
+/// `LoadSearches`. A wrong version, a count beyond twice the caps or a bad
+/// record loses the whole file, as in aMule; a damaged parameters' block
+/// only the parameters, and an unknown trailing block nothing.
+pub fn read(bytes: &[u8]) -> Result<Loaded, String> {
+    let mut r = Reader::new(bytes);
+    let corrupt = || "Stored search list corrupted, contains invalid header.".to_owned();
+    let bad = |e: String| format!("Invalid entry in stored search list, file may be corrupt: {e}");
+    if r.u8().map_err(|_| corrupt())? != VERSION {
+        return Err(corrupt());
+    }
+    let count = r.u32().map_err(|_| corrupt())? as usize;
+    if count > MAX_SEARCHES * 2 {
+        return Err(corrupt());
+    }
+    let mut out = Loaded::default();
+    for _ in 0..count {
+        let id = r.u32().map_err(|e| bad(e.to_string()))?;
+        let query = r
+            .string(true, ed2k_codec::io::LenField::U16, false)
+            .map_err(|e| bad(e.to_string()))?;
+        let kind = r.u8().map_err(|e| bad(e.to_string()))?;
+        let start_time = r.u64().map_err(|e| bad(e.to_string()))?;
+        let n = r.u32().map_err(|e| bad(e.to_string()))? as usize;
+        if n > MAX_RESULTS * 2 {
+            return Err(corrupt());
+        }
+        let mut results = Vec::with_capacity(n.min(1024));
+        for _ in 0..n {
+            results.push(StoredResult::read(&mut r, true).map_err(|e| bad(e.to_string()))?);
+        }
+        out.searches.push(StoredSearch {
+            id,
+            query,
+            kind,
+            start_time,
+            params: None,
+            results,
+        });
+    }
+    // A trailing block: the parameters, or a layout this build does not
+    // know, skipped.
+    if !r.is_eof() && r.u32().ok() == Some(PARAMS_MARKER) {
+        if let Err(e) = read_params(&mut r, &mut out.searches) {
+            out.searches.iter_mut().for_each(|s| s.params = None);
+            out.warning = Some(bad(e));
+        }
+    }
+    Ok(out)
+}
+
+/// `ReadStoredSearchParams`
+fn read_params(r: &mut Reader<'_>, searches: &mut [StoredSearch]) -> Result<(), String> {
+    let n = r.u32().map_err(|e| e.to_string())? as usize;
+    if n > searches.len() {
+        return Err(format!(
+            "Parameter block holds {n} forms for {} searches",
+            searches.len()
+        ));
+    }
+    for _ in 0..n {
+        let id = r.u32().map_err(|e| e.to_string())?;
+        let p = StoredParams::read(r)?;
+        let s = searches
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| format!("Parameter block references unknown search id {id}"))?;
+        s.params = Some(p);
+    }
+    Ok(())
+}
+
+/// `StoreSearches`' bytes for these searches, oldest first: the caps are
+/// the caller's (the most recent [`MAX_SEARCHES`], [`MAX_RESULTS`] each).
+pub fn write(searches: &[StoredSearch]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u8(VERSION).u32(searches.len() as u32);
+    for s in searches {
+        w.u32(s.id);
+        w.string(
+            &s.query,
+            ed2k_codec::io::StrEncoding::Utf8,
+            ed2k_codec::io::LenField::U16,
+        );
+        w.u8(s.kind).u64(s.start_time).u32(s.results.len() as u32);
+        for r in &s.results {
+            r.write(&mut w);
+        }
+    }
+    let with_params: Vec<&StoredSearch> = searches.iter().filter(|s| s.params.is_some()).collect();
+    if !with_params.is_empty() {
+        w.u32(PARAMS_MARKER).u32(with_params.len() as u32);
+        for s in with_params {
+            w.u32(s.id);
+            if let Some(p) = &s.params {
+                p.write(&mut w);
+            }
+        }
+    }
+    w.into_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,5 +560,66 @@ mod tests {
         twice.tags.push(Tag::string(FileTag::MediaCodec as u8, "b"));
         let back = StoredResult::read(&mut Reader::new(&bytes(&twice)), true).unwrap();
         assert_eq!(back.tags, [Tag::string(FileTag::MediaCodec as u8, "b")]);
+    }
+
+    fn search(id: u32, params: Option<StoredParams>) -> StoredSearch {
+        StoredSearch {
+            id,
+            query: format!("words {id}"),
+            kind: 1,
+            start_time: 1_700_000_000 + u64::from(id),
+            params,
+            results: vec![result()],
+        }
+    }
+
+    #[test]
+    fn a_file_round_trips_with_its_parameters() {
+        let params = StoredParams {
+            file_type: "Video".into(),
+            min_size: 1 << 20,
+            availability: 3,
+            codec: "xvid".into(),
+            ..Default::default()
+        };
+        let searches = vec![search(1, Some(params)), search(0x8000_0002, None)];
+        let b = write(&searches);
+        assert_eq!(b[0], VERSION);
+        let back = read(&b).unwrap();
+        assert_eq!(back.searches, searches);
+        assert_eq!(back.warning, None);
+        // Without any parameters, no block.
+        let plain = vec![search(1, None)];
+        let pb = write(&plain);
+        assert_eq!(read(&pb).unwrap().searches, plain);
+        assert!(!pb.ends_with(&PARAMS_MARKER.to_le_bytes()));
+    }
+
+    #[test]
+    fn damage_costs_what_amule_loses() {
+        // A wrong version, or a count past twice the cap: nothing.
+        let mut b = write(&[search(1, None)]);
+        b[0] = 2;
+        assert!(read(&b).is_err());
+        let mut w = Writer::new();
+        w.u8(VERSION).u32(41);
+        assert!(read(&w.into_bytes()).is_err());
+        // A damaged parameters block: the searches, without parameters.
+        let mut b = write(&[search(1, Some(StoredParams::default()))]);
+        let n = b.len();
+        b[n - 5..n - 1].copy_from_slice(&99u32.to_le_bytes());
+        let l = read(&b).unwrap();
+        assert_eq!(l.searches.len(), 1);
+        assert_eq!(l.searches[0].params, None);
+        assert!(l.warning.is_some());
+        // An unknown trailing block: skipped.
+        let mut b = write(&[search(1, None)]);
+        b.extend_from_slice(&[1, 2, 3, 4, 5]);
+        assert_eq!(read(&b).unwrap().searches.len(), 1);
+        // A known parameter of the wrong type spoils the block.
+        let mut w = Writer::new();
+        w.u8(1);
+        Tag::int(P_CODEC, 5).write_kad(&mut w).unwrap();
+        assert!(StoredParams::read(&mut Reader::new(&w.into_bytes())).is_err());
     }
 }

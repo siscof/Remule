@@ -534,6 +534,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
     let mut conf = conf;
     migrate_exec_on_completion(dir, &mut conf);
     bump_max_conn_per_five(dir, &mut conf);
+    migrate_udp_disable(dir, &mut conf);
     let conf = conf;
     let prefs = Preferences::read(&conf);
     let filter_lan = conf
@@ -820,6 +821,23 @@ fn crypt_padding(conf: &ConfFile) -> u8 {
                 v
             }
         }
+    }
+}
+
+/// "Preserve old value of UDPDisable": an older profile's
+/// `/eMule/UDPDisable` becomes `UDPEnable`'s opposite, and is removed.
+pub fn migrate_udp_disable(dir: &Path, conf: &mut ConfFile) {
+    let Some(v) = conf.get("/eMule/UDPDisable").map(str::to_owned) else {
+        return;
+    };
+    let disabled = ed2k_formats::amule_conf::parse_long(&v).is_some_and(|n| n != 0);
+    let edit = |c: &mut ConfFile| {
+        c.set("/eMule/UDPEnable", if disabled { "0" } else { "1" });
+        c.remove("/eMule/UDPDisable");
+    };
+    edit(conf);
+    if let Err(e) = update_conf(dir, edit) {
+        tracing::warn!("{e}");
     }
 }
 

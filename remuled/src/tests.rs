@@ -124,10 +124,23 @@ fn udp_enable_off_leaves_no_udp_port_and_no_kad() {
         l.notes
     );
     assert!(l.info.iter().any(|i| i.contains("disabled on preferences")));
-    // The key aMule never writes changes nothing.
+    // An older profile's UDPDisable is taken over ("Preserve old value of
+    // UDPDisable") as UDPEnable's opposite, and removed.
     std::fs::write(
         dir.join("amule.conf"),
         "[eMule]\nUDPPort=4998\nUDPDisable=1\n",
+    )
+    .unwrap();
+    let l = config::load(dir).unwrap();
+    assert!(l.client.udp_disabled);
+    let saved = std::fs::read_to_string(dir.join("amule.conf")).unwrap();
+    assert!(
+        saved.contains("UDPEnable=0") && !saved.contains("UDPDisable"),
+        "{saved}"
+    );
+    std::fs::write(
+        dir.join("amule.conf"),
+        "[eMule]\nUDPPort=4998\nUDPDisable=0\n",
     )
     .unwrap();
     let l = config::load(dir).unwrap();

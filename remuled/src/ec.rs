@@ -2104,6 +2104,17 @@ pub async fn answer(
         EC_OP_ADD_LINK => (add_links(req, control).await, false),
         op if crate::ec_search::is_search(op) => {
             let (p, started) = crate::ec_search::forward(req, conn.search, control).await;
+            // amulegui's union poll: diffed against what this connection
+            // was told (`m_obj_tagmap`).
+            let p = if req.opcode == EC_OP_SEARCH_RESULTS
+                && conn.search.multi
+                && detail(req) == EC_DETAIL_INC_UPDATE
+                && p.opcode == EC_OP_SEARCH_RESULTS
+            {
+                conn.update.search_union(p)
+            } else {
+                p
+            };
             if let Some(id) = started {
                 conn.search.current = id;
             }

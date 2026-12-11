@@ -594,3 +594,28 @@ fn part_frequency_counts_the_clients_with_each_part() {
     assert_eq!(part_count(9_728_000), 1);
     assert_eq!(part_count(9_728_001), 2);
 }
+
+/// The search results' union poll, diffed per connection: the first poll
+/// tells every field, the next only what changed; the search ID always.
+#[test]
+fn the_search_union_tells_only_what_changed() {
+    let union = |sources: u64| {
+        Packet::new(EC_OP_SEARCH_RESULTS).with(
+            Tag::int(EC_TAG_SEARCHFILE, 77)
+                .with(Tag::int(EC_TAG_SEARCH_ID, 3))
+                .with(Tag::string(EC_TAG_PARTFILE_NAME, "a.avi"))
+                .with(Tag::int(EC_TAG_PARTFILE_SOURCE_COUNT, sources)),
+        )
+    };
+    let mut st = crate::ec_update::UpdateState::default();
+    let first = st.search_union(union(3));
+    assert_eq!(first.tags[0].children.len(), 3);
+    let same = st.search_union(union(3));
+    let t = &same.tags[0];
+    assert_eq!(t.as_int(), 77, "the result still told");
+    assert_eq!(t.children.len(), 1);
+    assert_eq!(t.children[0].name, EC_TAG_SEARCH_ID);
+    let more = st.search_union(union(4));
+    let names: Vec<u16> = more.tags[0].children.iter().map(|c| c.name).collect();
+    assert_eq!(names, [EC_TAG_SEARCH_ID, EC_TAG_PARTFILE_SOURCE_COUNT]);
+}

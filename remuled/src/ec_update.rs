@@ -179,6 +179,36 @@ pub struct UpdateState {
     last_sent: Vec<u32>,
     /// The clients of the last update, whose value maps go with them.
     last_clients: std::collections::HashSet<u32>,
+    /// What the search results' union poll last told, by result ECID.
+    search_maps: HashMap<u32, ValueMap>,
+}
+
+impl UpdateState {
+    /// `Get_EC_Response_Search_Results_Union`'s value maps: of each result
+    /// in `reply` (every search's, each with its search's ID first), only
+    /// the fields changed since this connection's last poll; the search ID
+    /// is sent with every one.
+    pub fn search_union(&mut self, reply: Packet) -> Packet {
+        let mut out = Packet::new(reply.opcode);
+        for mut t in reply.tags {
+            if t.name != EC_TAG_SEARCHFILE {
+                out = out.with(t);
+                continue;
+            }
+            let ecid = t.as_int() as u32;
+            let sid = t
+                .children
+                .iter()
+                .position(|c| c.name == EC_TAG_SEARCH_ID)
+                .map(|i| t.children.remove(i));
+            let mut f = self.search_maps.entry(ecid).or_default().filter(t);
+            if let Some(sid) = sid {
+                f.children.insert(0, sid);
+            }
+            out = out.with(f);
+        }
+        out
+    }
 }
 
 /// `CEC_Server_Tag(server, valuemap)`: every field, by ECID.

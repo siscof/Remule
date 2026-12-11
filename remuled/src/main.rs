@@ -26,6 +26,14 @@ struct Args {
     /// amuled's)
     #[arg(short = 'o', long = "log-stdout")]
     log_stdout: bool,
+    /// Resets config to default values (amule.conf kept as
+    /// amule.conf.backup)
+    #[arg(short = 'r', long = "reset-config")]
+    reset_config: bool,
+    /// Configure EC (External Connections): asks for a password, saves it
+    /// and turns External Connections on
+    #[arg(short = 'e', long = "ec-config")]
+    ec_config: bool,
     /// Stop after this many seconds (0: run until stopped)
     #[arg(long, default_value_t = 0)]
     duration: u64,
@@ -87,6 +95,10 @@ async fn main() -> std::process::ExitCode {
         .filter(|d| d.is_dir())
         .map(|d| remuled::instance_lock::acquire(d, "remuled"));
     let running = matches!(taken, Some(remuled::instance_lock::Taken::Held { .. }));
+    // `--reset-config`, before anything reads the settings.
+    let reset = (args.reset_config && !running)
+        .then(|| dir.as_deref().map(remuled::cmdline::reset_config))
+        .flatten();
     let mut earlier = None;
     let file = match &dir {
         Some(d) if !running && std::fs::create_dir_all(d).is_ok() => {
@@ -135,6 +147,11 @@ async fn main() -> std::process::ExitCode {
             p.display()
         );
     }
+    match reset {
+        Some(Ok(())) => info!("{}", remuled::cmdline::RESET_NOTE),
+        Some(Err(e)) => warn!("{e}"),
+        None => {}
+    }
     let Some(dir) = dir else {
         error!("no config directory: give --config-dir");
         return std::process::ExitCode::from(2);
@@ -170,6 +187,26 @@ async fn main() -> std::process::ExitCode {
     } else {
         None
     };
+    // `--ec-config`: a password asked for and saved, External
+    // Connections on; then the daemon runs.
+    if args.ec_config {
+        info!("EC configuration");
+        let password = loop {
+            match remuled::cmdline::ask_password() {
+                Ok(p) if p.is_empty() => println!("No empty password allowed."),
+                Ok(p) => break p,
+                Err(e) => {
+                    error!("{e}");
+                    return std::process::ExitCode::FAILURE;
+                }
+            }
+        };
+        if let Err(e) = remuled::cmdline::ec_config(&dir, &password) {
+            error!("{e}");
+            return std::process::ExitCode::FAILURE;
+        }
+        info!("Password set and external connections enabled.");
+    }
     // What amuled fetches before the networks start: a nodes.dat, server lists.
     if dir.is_dir() {
         let conf = std::fs::read(dir.join("amule.conf"))

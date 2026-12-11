@@ -29,6 +29,7 @@ pub mod applog;
 pub mod bootstrap;
 pub mod chat_store;
 pub mod client;
+pub mod cmdline;
 pub mod config;
 pub mod dir_watch;
 pub mod disk;

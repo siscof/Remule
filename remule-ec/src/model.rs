@@ -2639,6 +2639,81 @@ pub fn count_children(results: &mut [SearchResult]) {
     }
 }
 
+/// Every search's results as amulegui keeps them from its union poll
+/// (`EC_OP_SEARCH_RESULTS` at `EC_DETAIL_INC_UPDATE`, multi-search): each
+/// result's tag as last merged (a poll tells only what changed), and the
+/// search it belongs to.
+#[derive(Debug, Default)]
+pub struct SearchUnion {
+    tags: std::collections::BTreeMap<u32, (u32, Tag)>,
+}
+
+impl SearchUnion {
+    /// One poll's answer, merged. `partial`: the daemon echoed
+    /// `EC_TAG_CAN_PARTIAL_SEARCH`, so a result missing from the answer is
+    /// unchanged and a removed one is named; otherwise a missing one is
+    /// gone.
+    pub fn merge(&mut self, reply: &Packet, partial: bool) {
+        let mut seen = std::collections::HashSet::new();
+        for t in &reply.tags {
+            match t.name {
+                EC_TAG_SEARCHFILE => {
+                    let ecid = t.as_int() as u32;
+                    seen.insert(ecid);
+                    let sid = t.child(EC_TAG_SEARCH_ID).map(|c| c.as_int() as u32);
+                    match self.tags.get_mut(&ecid) {
+                        Some((id, held)) => {
+                            if let Some(sid) = sid {
+                                *id = sid;
+                            }
+                            for c in t.children.iter().filter(|c| c.name != EC_TAG_SEARCH_ID) {
+                                match held.children.iter_mut().find(|h| h.name == c.name) {
+                                    Some(h) => *h = c.clone(),
+                                    None => held.children.push(c.clone()),
+                                }
+                            }
+                        }
+                        // A result is first told with its search's ID.
+                        None => {
+                            if let Some(sid) = sid {
+                                self.tags.insert(ecid, (sid, t.clone()));
+                            }
+                        }
+                    }
+                }
+                EC_TAG_FILE_REMOVED if partial => {
+                    self.tags.remove(&(t.as_int() as u32));
+                }
+                _ => {}
+            }
+        }
+        if !partial {
+            self.tags.retain(|ecid, _| seen.contains(ecid));
+        }
+    }
+
+    /// The results of the search by this ID, children counted.
+    pub fn results(&self, search: u32) -> Vec<SearchResult> {
+        let mut v: Vec<SearchResult> = self
+            .tags
+            .values()
+            .filter(|(id, _)| *id == search)
+            .map(|(_, t)| SearchResult::from_tag(t))
+            .collect();
+        count_children(&mut v);
+        v
+    }
+
+    /// How many results are held in all.
+    pub fn len(&self) -> usize {
+        self.tags.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tags.is_empty()
+    }
+}
+
 impl SearchResult {
     /// The peer it came from: its address for a HighID (the ID being the
     /// IPv4 address, first octet lowest), "LowID n" for a LowID; None when
@@ -3442,6 +3517,18 @@ impl Client {
             .collect();
         count_children(&mut results);
         Ok(results)
+    }
+
+    /// amulegui's union poll: every search's results, merged into
+    /// `union`; with the daemon's `EC_TAG_CAN_PARTIAL_SEARCH` echo,
+    /// unchanged results are not sent again and removals are named.
+    pub fn poll_search_union(&mut self, union: &mut SearchUnion) -> Result<(), Error> {
+        let partial = self.info().echoed(EC_TAG_CAN_PARTIAL_SEARCH);
+        let reply = check(
+            self.request(&Packet::new(EC_OP_SEARCH_RESULTS).with_detail(EC_DETAIL_INC_UPDATE))?,
+        )?;
+        union.merge(&reply, partial);
+        Ok(())
     }
 
     /// The searches this daemon keeps (multi-search, `EC_OP_SEARCH_LIST`),

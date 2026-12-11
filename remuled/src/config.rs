@@ -535,6 +535,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
     migrate_exec_on_completion(dir, &mut conf);
     bump_max_conn_per_five(dir, &mut conf);
     migrate_udp_disable(dir, &mut conf);
+    drop_unused_keys(dir, &mut conf);
     let conf = conf;
     let prefs = Preferences::read(&conf);
     let filter_lan = conf
@@ -821,6 +822,29 @@ fn crypt_padding(conf: &ConfFile) -> u8 {
                 v
             }
         }
+    }
+}
+
+/// Keys aMule no longer uses and removes at load (#1596).
+pub const UNUSED_KEYS: [&str; 3] = [
+    "/eMule/DateTimeFormat",
+    "/eMule/ShowAllNotCats",
+    "/eMule/SplitterbarPosition",
+];
+
+/// `DeleteEntry` of each of [`UNUSED_KEYS`] found, saved when any was.
+pub fn drop_unused_keys(dir: &Path, conf: &mut ConfFile) {
+    if !UNUSED_KEYS.iter().any(|k| conf.get(k).is_some()) {
+        return;
+    }
+    let edit = |c: &mut ConfFile| {
+        for k in UNUSED_KEYS {
+            c.remove(k);
+        }
+    };
+    edit(conf);
+    if let Err(e) = update_conf(dir, edit) {
+        tracing::warn!("{e}");
     }
 }
 

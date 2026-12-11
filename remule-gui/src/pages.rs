@@ -4490,7 +4490,13 @@ impl App {
                 .selected_text(self.search.kind.label())
                 .show_ui(ui, |ui| {
                     for k in SearchKind::ALL {
-                        ui.selectable_value(&mut self.search.kind, k, k.label());
+                        // `OnSearchTypeChanged`: the choice kept for next time.
+                        if ui
+                            .selectable_value(&mut self.search.kind, k, k.label())
+                            .changed()
+                        {
+                            self.settings.search_kind = Some(k.code());
+                        }
                     }
                 });
             egui::ComboBox::from_id_salt("ftype")

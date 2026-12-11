@@ -111,6 +111,9 @@ pub struct Settings {
     pub browser: String,
     /// `ToolTipDelay`: seconds before a tooltip shows (aMule's default 1).
     pub tooltip_delay: u8,
+    /// `DefaultSearchType`: the search kind last chosen, as its
+    /// `EC_SEARCH_*` code; All when none was.
+    pub search_kind: Option<u8>,
     /// Replies compressed even from a daemon on this machine or the LAN
     /// (amulegui's "Force ZLIB compression", `/EC/ForceZLIB`).
     pub force_zlib: bool,
@@ -251,6 +254,7 @@ impl Default for Settings {
             video_player: String::new(),
             browser: String::new(),
             tooltip_delay: 1,
+            search_kind: None,
             force_zlib: false,
             live_sort: true,
             event_commands: Vec::new(),
@@ -979,6 +983,10 @@ impl App {
         worker.set_tree_cap(settings.client_versions);
         worker.set_graph_every(settings.graph_seconds);
         worker.set_tree_every(settings.tree_seconds);
+        let search_kind = settings
+            .search_kind
+            .and_then(SearchKind::from_code)
+            .unwrap_or(SearchKind::All);
         let mut app = App {
             settings,
             worker,
@@ -1090,7 +1098,7 @@ impl App {
             search_table: TableState::sorted_by(2, true),
             search: SearchForm {
                 text: String::new(),
-                kind: SearchKind::All,
+                kind: search_kind,
                 file_type: 0,
                 extension: String::new(),
                 min_mb: String::new(),

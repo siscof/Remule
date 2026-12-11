@@ -2853,7 +2853,8 @@ impl SearchKind {
         SearchKind::ALL.into_iter().find(|k| k.code() == code)
     }
 
-    fn code(self) -> u8 {
+    /// Its `EC_SEARCH_*` code.
+    pub fn code(self) -> u8 {
         match self {
             SearchKind::Local => EC_SEARCH_LOCAL,
             SearchKind::Global => EC_SEARCH_GLOBAL,

@@ -2800,3 +2800,14 @@ fn refused(actions: &[Action]) -> Option<&'static str> {
         _ => None,
     })
 }
+
+/// aMule #1854 (`CanCancelDownload`): a download may be cancelled until it
+/// completes; a finished one, never.
+#[test]
+fn a_finished_download_cannot_be_cancelled() {
+    let (_dir, mut w, file, _) = endgame_run(true);
+    assert_eq!(w.q.can_cancel(&file), Some(true));
+    w.tick_until(5, World::completed);
+    assert_eq!(w.q.can_cancel(&file), Some(false));
+    assert_eq!(w.q.can_cancel(&Md4Hash([9; 16])), None);
+}

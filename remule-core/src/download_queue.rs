@@ -1649,6 +1649,19 @@ impl DownloadQueue {
         self.files.remove(hash).map(|e| e.file)
     }
 
+    /// `CanCancelDownload`: not completing or complete. `None` when the
+    /// file is not here.
+    pub fn can_cancel(&self, hash: &Md4Hash) -> Option<bool> {
+        let e = self.files.get(hash)?;
+        Some(
+            !e.done
+                && !matches!(
+                    e.file.status(),
+                    crate::part_file::Status::Completing | crate::part_file::Status::Complete
+                ),
+        )
+    }
+
     /// Whether the download has completed (moved out of the temp folder);
     /// None when it is not in the queue.
     pub fn is_done(&self, hash: &Md4Hash) -> Option<bool> {

@@ -7,6 +7,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use ed2k_formats::known2_met::Known2Met;
 use ed2k_formats::known_met::{KnownFile, KnownMet, VERSION};
 use ed2k_types::ed2k::PARTSIZE;
+use ed2k_types::Md4Hash;
 
 use crate::shared::{mtime, ScanOptions, SharedFiles, KNOWN2_MET, KNOWN_MET};
 use crate::tests_part_file::{data, hashes, TempDir};
@@ -357,4 +358,73 @@ fn files_had_once_are_known() {
     let s = SharedFiles::load(&dir.0).unwrap();
     assert!(s.was_known(&old));
     assert!(!s.was_known(&ed2k_types::Md4Hash([6; 16])));
+}
+
+/// `PruneDuplicates`: after a scan, a file no scan has seen for 30 days
+/// and not shared goes to `knownhistory.met`; a recent one, a shared one
+/// and an older record a scan found stay. Nothing before a scan.
+#[test]
+fn known_met_forgets_files_unseen_for_thirty_days() {
+    use crate::shared::{Pruned, KNOWN_TTL};
+    let dir = TempDir::new("shared-prune");
+    let inc = dir.incoming();
+    let cfg = dir.0.join("config");
+    fs::write(inc.join("kept.txt"), b"still here").unwrap();
+    let mut s = SharedFiles::load(&cfg).unwrap();
+    let r = s.scan(&opts(&dir), NOW);
+    hash_all(&mut s, &r.to_hash);
+    let kept = SharedFiles::hash(&inc.join("kept.txt")).unwrap().ed2k;
+    // Two files had once, gone from disk: one seen long ago, one lately.
+    let old = Md4Hash([1; 16]);
+    let recent = Md4Hash([2; 16]);
+    let rec = |hash, name: &str, seen| {
+        KnownFile {
+            hash,
+            name: name.into(),
+            size: 10,
+            date: 1,
+            last_seen: seen,
+            ..Default::default()
+        }
+        .to_record()
+    };
+    let mut met = KnownMet::read(
+        &fs::read({
+            s.save().unwrap();
+            cfg.join(KNOWN_MET)
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    met.records.push(rec(old, "old.bin", NOW - KNOWN_TTL - 1));
+    met.records.push(rec(recent, "recent.bin", NOW - 60));
+    // The shared file's older record, unseen too long.
+    let mut stale = rec(kept, "kept-before.txt", NOW - KNOWN_TTL - 5);
+    stale = {
+        let mut k = KnownFile::from_record(&stale).unwrap();
+        k.date = 2;
+        k.to_record()
+    };
+    met.records.insert(0, stale);
+    fs::write(cfg.join(KNOWN_MET), met.write()).unwrap();
+
+    let mut s = SharedFiles::load(&cfg).unwrap();
+    assert_eq!(s.prune(NOW), Pruned::default(), "not before a scan");
+    s.scan(&opts(&dir), NOW);
+    assert_eq!(
+        s.prune(NOW),
+        Pruned {
+            live: 1,
+            duplicates_ttl: 1
+        }
+    );
+    assert!(s.get(&kept).is_some());
+    assert_eq!(s.known_count(), 2, "kept.txt and recent.bin");
+    assert!(s.was_known(&old), "remembered in knownhistory.met");
+    let h = ed2k_formats::canceled_met::CanceledMet::read(
+        &fs::read(cfg.join(ed2k_formats::canceled_met::HISTORY_FILE_NAME)).unwrap(),
+    )
+    .unwrap();
+    assert!(h.contains(&old) && !h.contains(&recent));
+    assert_eq!(s.prune(NOW), Pruned::default(), "once");
 }

@@ -19,6 +19,9 @@ use remule_ec::{srp, ConnectOptions, ServerInfo};
 use crate::table::TableState;
 use crate::worker::{Page, Update, Worker};
 
+/// The longest tooltip delay offered, in seconds (aMule's spin control).
+pub const MAX_TOOLTIP_DELAY: u8 = 9;
+
 /// What survives a restart (eframe storage).
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -106,6 +109,8 @@ pub struct Settings {
     /// the address; added at the end without it); the desktop's browser
     /// when empty.
     pub browser: String,
+    /// `ToolTipDelay`: seconds before a tooltip shows (aMule's default 1).
+    pub tooltip_delay: u8,
     /// Replies compressed even from a daemon on this machine or the LAN
     /// (amulegui's "Force ZLIB compression", `/EC/ForceZLIB`).
     pub force_zlib: bool,
@@ -245,6 +250,7 @@ impl Default for Settings {
             desktop_notify: false,
             video_player: String::new(),
             browser: String::new(),
+            tooltip_delay: 1,
             force_zlib: false,
             live_sort: true,
             event_commands: Vec::new(),
@@ -1632,6 +1638,14 @@ impl App {
                     ui.text_edit_singleline(&mut self.settings.browser)
                         .on_hover_text("The command web pages are opened with; %s is the address (added at the end without it). Empty: the desktop's browser.");
                 });
+                ui.horizontal(|ui| {
+                    ui.label("Tooltip delay:");
+                    ui.add(
+                        egui::DragValue::new(&mut self.settings.tooltip_delay)
+                            .range(0..=MAX_TOOLTIP_DELAY)
+                            .suffix(" s"),
+                    );
+                });
                 ui.checkbox(&mut self.settings.desktop_notify, "Notify the desktop of completed downloads")
                     .on_hover_text("A desktop notification for each download completed (notify-send, or macOS's notifications)");
                 ui.checkbox(&mut self.settings.attention, "Ask for attention")
@@ -2354,6 +2368,11 @@ impl eframe::App for App {
             Theme::Light => egui::ThemePreference::Light,
             Theme::Dark => egui::ThemePreference::Dark,
         });
+        // `wxToolTip::SetDelay(GetToolTipDelay() * 1000)`.
+        let delay = f32::from(self.settings.tooltip_delay.min(MAX_TOOLTIP_DELAY));
+        if (ctx.style().interaction.tooltip_delay - delay).abs() > f32::EPSILON {
+            ctx.style_mut(|s| s.interaction.tooltip_delay = delay);
+        }
         let zoom = clamp_zoom(self.settings.zoom);
         if (ctx.zoom_factor() - zoom).abs() > f32::EPSILON {
             ctx.set_zoom_factor(zoom);

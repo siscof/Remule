@@ -168,7 +168,15 @@ pub fn ask_password() -> std::io::Result<String> {
     std::io::stdout().flush()?;
     let _quiet = NoEcho::new();
     let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
+    // No input at all (a script, /dev/null): an error, not an empty
+    // password to ask again for forever.
+    if std::io::stdin().read_line(&mut line)? == 0 {
+        println!();
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "no password given: stdin is closed",
+        ));
+    }
     println!();
     Ok(line.trim_end_matches(['\r', '\n']).to_owned())
 }

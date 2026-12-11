@@ -343,7 +343,11 @@ async fn priorities_are_set_as_amule_sets_them() {
     // Automatic: high, as for a file nobody is queued for.
     assert_eq!(set(priority::AUTO as u8), (priority::HIGH, true));
     // Kept in known.met.
-    shares.lock().unwrap().save().unwrap();
+    shares
+        .lock()
+        .unwrap()
+        .save(crate::client::unix_now())
+        .unwrap();
     let met = KnownMet::read(&std::fs::read(d.0.join("known.met")).unwrap()).unwrap();
     let f = KnownFile::from_record(&met.records[0]).unwrap();
     assert_eq!((f.up_priority, f.auto_priority), (priority::HIGH, true));

@@ -723,12 +723,10 @@ impl SharedFiles {
     }
 
     /// `CKnownFileList::Save` and the AICH hash sets: write both files,
-    /// each through a temporary file, the list pruned first.
-    pub fn save(&mut self) -> io::Result<()> {
+    /// each through a temporary file, the list pruned first as of `now`
+    /// (Unix time).
+    pub fn save(&mut self, now: u32) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
-        let now = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as u32);
         self.prune(now);
         let mut met = KnownMet {
             version: VERSION,

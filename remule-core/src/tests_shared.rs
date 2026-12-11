@@ -58,7 +58,7 @@ fn new_files_are_hashed_recorded_and_known_next_time() {
     assert_eq!(f.part_hashes, h.part_hashes);
     assert_eq!(f.aich_hash, h.aich_root.map(|r| r.to_string()));
     assert_eq!(s.aich_set(&h.ed2k).unwrap().block_hashes, h.aich_blocks);
-    s.save().unwrap();
+    s.save(NOW).unwrap();
 
     // What aMule would read.
     let met = KnownMet::read(&fs::read(cfg.join(KNOWN_MET)).unwrap()).unwrap();
@@ -187,7 +187,7 @@ fn a_damaged_known_met_keeps_what_it_can() {
     let mut s = SharedFiles::load(&cfg).unwrap();
     let r = s.scan(&opts(&dir), NOW);
     hash_all(&mut s, &r.to_hash);
-    s.save().unwrap();
+    s.save(NOW).unwrap();
     // Cut the second record short.
     let mut b = fs::read(cfg.join(KNOWN_MET)).unwrap();
     b.truncate(b.len() - 10);
@@ -247,7 +247,7 @@ fn a_shared_file_is_renamed_in_its_folder() {
     let (f, path) = s.get(&hash).unwrap();
     assert_eq!((f.name.as_str(), path), ("b.bin", p.as_path()));
     // known.met follows: the next scan finds it known, nothing to hash.
-    s.save().unwrap();
+    s.save(NOW).unwrap();
     let mut again = SharedFiles::load(&dir.0).unwrap();
     assert!(again.scan(&opts(&dir), 2).to_hash.is_empty());
 }
@@ -390,7 +390,7 @@ fn known_met_forgets_files_unseen_for_thirty_days() {
     };
     let mut met = KnownMet::read(
         &fs::read({
-            s.save().unwrap();
+            s.save(NOW).unwrap();
             cfg.join(KNOWN_MET)
         })
         .unwrap(),
@@ -442,7 +442,7 @@ fn a_hash_keeps_eight_older_records() {
     let mut s = SharedFiles::load(&cfg).unwrap();
     let r = s.scan(&opts(&dir), NOW);
     hash_all(&mut s, &r.to_hash);
-    s.save().unwrap();
+    s.save(NOW).unwrap();
     let hash = SharedFiles::hash(&inc.join("f.txt")).unwrap().ed2k;
     let mut met = KnownMet::read(&fs::read(cfg.join(KNOWN_MET)).unwrap()).unwrap();
     // Twelve older records, all seen lately, before the answering one.
@@ -464,7 +464,7 @@ fn a_hash_keeps_eight_older_records() {
     let mut s = SharedFiles::load(&cfg).unwrap();
     s.scan(&opts(&dir), NOW);
     assert_eq!(s.prune(NOW).duplicates_cap, 12 - DUPLICATE_CAP);
-    s.save().unwrap();
+    s.save(NOW).unwrap();
     let met = KnownMet::read(&fs::read(cfg.join(KNOWN_MET)).unwrap()).unwrap();
     let mut dates: Vec<u32> = met
         .records

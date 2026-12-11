@@ -64,7 +64,7 @@ pub fn run(a: ShareArgs) -> Result<(), String> {
             Err(e) => println!("{}: {e}", p.display()),
         }
     }
-    s.save()
+    s.save(now)
         .map_err(|e| format!("{}: {e}", a.config.display()))?;
     for (f, path) in s.files() {
         println!("{:>12}  {}  {}", f.size, f.hash, path.display());

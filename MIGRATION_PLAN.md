@@ -64,7 +64,7 @@ Compatibility contract, which every phase must keep:
 2. **Network protocols**: remule interoperates with real eMule/aMule peers, ed2k servers, and the Kad network.
 3. **EC protocol** (the strangler step): once remule speaks EC, the existing `amulegui`, `amulecmd` and web UI can drive `remuled` in place of `amuled`. The C++ frontends keep working while the core underneath is replaced.
 
-Out of scope, at least at first: porting the wxWidgets code itself, libutp/QUIC transports, mediaprobe, geoip, wxCas/aLinkCreator, AppImage/autostart integration. The GUI is instead rebuilt natively in Rust (egui) on top of EC; it was brought forward from Phase 13 on 2026-11-10 (see Phase 13).
+Out of scope, at least at first: porting the wxWidgets code itself, libutp/QUIC transports, mediaprobe, geoip, wxCas/aLinkCreator, AppImage integration. The GUI is instead rebuilt natively in Rust (egui) on top of EC; it was brought forward from Phase 13 on 2026-11-10 (see Phase 13).
 
 ## 3. How each step works
 

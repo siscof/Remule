@@ -977,7 +977,7 @@ fn rename(shares: &Mutex<SharedFiles>, hash: &Md4Hash, name: &str) -> Result<(),
     match s.rename(hash, name) {
         Ok(path) => {
             info!("Renamed '{old}' to '{}'.", path.display());
-            if let Err(e) = s.save() {
+            if let Err(e) = s.save(crate::client::unix_now()) {
                 warn!("known.met: {e}");
             }
             Ok(())
@@ -1051,7 +1051,7 @@ pub fn verify_local_data_then(
         };
         let mut s = shares.lock().unwrap_or_else(|e| e.into_inner());
         if s.record_verify(&hash, &target.path, target.size, unix_now(), record) {
-            if let Err(e) = s.save() {
+            if let Err(e) = s.save(crate::client::unix_now()) {
                 warn!("known.met: {e}");
             }
         }
@@ -1202,7 +1202,7 @@ pub fn reload_now(shares: &Mutex<SharedFiles>, dirs: &ReloadDirs) {
         }
     }
     let mut s = shares.lock().unwrap_or_else(|e| e.into_inner());
-    if let Err(e) = s.save() {
+    if let Err(e) = s.save(crate::client::unix_now()) {
         warn!("known.met: {e}");
     }
     if new > 0 {

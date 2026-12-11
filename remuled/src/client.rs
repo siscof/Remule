@@ -1296,7 +1296,7 @@ async fn stats_out(
     }
 }
 
-fn unix_now() -> u32 {
+pub(crate) fn unix_now() -> u32 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as u32)
@@ -1354,7 +1354,7 @@ fn share_files(c: &ClientConfig) -> Result<Arc<Mutex<SharedFiles>>, String> {
             Err(e) => warn!("{}: {e}", p.display()),
         }
     }
-    s.save()
+    s.save(unix_now())
         .map_err(|e| format!("{}: {e}", c.config.display()))?;
     info!("sharing {} files", s.shared_count());
     Ok(Arc::new(Mutex::new(s)))

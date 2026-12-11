@@ -2225,6 +2225,16 @@ pub async fn run(
                     (Report::BuddyLost { serving: true, .. }, Some(k)) => k.handle.set_serving_buddy(false).await,
                     _ => {}
                 }
+                // A file shared since the start (hashed later, or by a
+                // reload) known by its shared name from its first upload.
+                if let (Report::UploadStarted { file, .. }, Some(sh)) = (&r, &shares) {
+                    if !names.contains_key(file) {
+                        let sh = sh.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some((f, _)) = sh.get(file) {
+                            names.insert(*file, f.name.clone());
+                        }
+                    }
+                }
                 log_report(start.elapsed(), &r, &names);
             }
             ev = async { match &mut server { Some(s) => s.next_event().await, None => std::future::pending().await } } => {
@@ -3514,7 +3524,15 @@ pub async fn run(
                                 let clients = client_ids.view(slots, peers, crate::ec_clients::Files {
                                     upload: &mut |h| {
                                         let ecid = download_ids.ecid_of(h).unwrap_or_else(|| shared_state.ecid(h));
-                                        (ecid, names.get(h).cloned().unwrap_or_default())
+                                        // A file shared since the start (hashed
+                                        // later, or by a reload) by its shared name.
+                                        let name = names.get(h).cloned().or_else(|| {
+                                            shares.as_ref().and_then(|s| {
+                                                let s = s.lock().unwrap_or_else(|e| e.into_inner());
+                                                s.get(h).map(|(f, _)| f.name.clone())
+                                            })
+                                        });
+                                        (ecid, name.unwrap_or_default())
                                     },
                                     download: &|h| download_ids.ecid_of(h).unwrap_or(0),
                                 });

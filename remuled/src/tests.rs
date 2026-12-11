@@ -292,7 +292,8 @@ async fn the_daemon_shares_from_an_amule_directory() {
     // touched, as in today's aMule.
     let conf = format!(
         "[eMule]\nNick=daemon\nPort={port}\nConnectToKad=0\nConnectToED2K=0\n\
-         [Statistics]\r\nTotalUploadedBytes=5\nMaxClientVersions=0\n[Obfuscation]\nCryptoKadUDPKey=7\n"
+         [Statistics]\r\nTotalUploadedBytes=5\nMaxClientVersions=0\n[Obfuscation]\nCryptoKadUDPKey=7\n\
+         [eMule]\nMaxConPerFiveDefaultBumped=1\n"
     );
     std::fs::write(amule.join("amule.conf"), &conf).unwrap();
     // The totals of earlier sessions, as aMule left them.
@@ -1589,4 +1590,31 @@ fn exec_on_completion_becomes_the_download_completed_event() {
             .command(ed2k_formats::user_events::Event::DownloadCompleted),
         None
     );
+}
+
+/// Load-time fix-ups as aMule makes them: `MaxConnectionsPerFiveSeconds`
+/// at the old default 20 bumped to 50 once (a marker keeps a later 20), and
+/// a padding past 254 made a random length below it.
+#[test]
+fn old_defaults_are_bumped_once() {
+    let d = TempDir::new("bump");
+    std::fs::write(
+        d.0.join("amule.conf"),
+        "[eMule]\nMaxConnectionsPerFiveSeconds=20\n[Obfuscation]\nCryptoPaddingLenght=255\n",
+    )
+    .unwrap();
+    let l = config::load(&d.0).unwrap();
+    assert!(l.client.crypt_padding < 254);
+    let saved = std::fs::read_to_string(d.0.join("amule.conf")).unwrap();
+    assert!(saved.contains("MaxConnectionsPerFiveSeconds=50"), "{saved}");
+    assert!(saved.contains("MaxConPerFiveDefaultBumped=1"), "{saved}");
+    // Set to 20 again by the user: left.
+    let again = saved.replace(
+        "MaxConnectionsPerFiveSeconds=50",
+        "MaxConnectionsPerFiveSeconds=20",
+    );
+    std::fs::write(d.0.join("amule.conf"), &again).unwrap();
+    config::load(&d.0).unwrap();
+    let kept = std::fs::read_to_string(d.0.join("amule.conf")).unwrap();
+    assert!(kept.contains("MaxConnectionsPerFiveSeconds=20"), "{kept}");
 }

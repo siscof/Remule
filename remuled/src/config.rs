@@ -533,6 +533,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
     };
     let mut conf = conf;
     migrate_exec_on_completion(dir, &mut conf);
+    bump_max_conn_per_five(dir, &mut conf);
     let conf = conf;
     let prefs = Preferences::read(&conf);
     let filter_lan = conf
@@ -720,10 +721,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         sleep_mode: crate::power::SleepMode::load(&conf),
         kad_udp_key: kad_udp_key(dir, &conf),
         drop_slow_sources: conf_int(&conf, "/eMule/DropSlowSources").is_some_and(|v| v != 0),
-        crypt_padding: conf_int(&conf, "/Obfuscation/CryptoPaddingLenght")
-            .map_or(remule_net::conn::DEFAULT_MAX_PADDING, |v| {
-                v.clamp(0, 255) as u8
-            }),
+        crypt_padding: crypt_padding(&conf),
         accelerated_publication: conf_int(&conf, "/eMule/ED2KAcceleratedPublication")
             .is_none_or(|v| v != 0),
         kad_protocol10: conf_int(&conf, "/eMule/KadProtocol10").is_none_or(|v| v != 0),
@@ -802,6 +800,42 @@ pub fn migrate_exec_on_completion(dir: &Path, conf: &mut ConfFile) {
             }
             c.remove("/eMule/ExecOnCompletionCommand");
         }
+    };
+    edit(conf);
+    if let Err(e) = update_conf(dir, edit) {
+        tracing::warn!("{e}");
+    }
+}
+
+/// `CryptoPaddingLenght` as aMule loads it: 254 by default, kept in a byte,
+/// and past 254 a random length below it.
+fn crypt_padding(conf: &ConfFile) -> u8 {
+    match conf_int(conf, "/Obfuscation/CryptoPaddingLenght") {
+        None => remule_net::conn::DEFAULT_MAX_PADDING,
+        Some(v) => {
+            let v = v as u8;
+            if v > 254 {
+                rand::random::<u8>() % 254
+            } else {
+                v
+            }
+        }
+    }
+}
+
+/// The one-time bump of `MaxConnectionsPerFiveSeconds`' default from 20 to
+/// 50: a profile without `MaxConPerFiveDefaultBumped` that still holds 20
+/// gets 50, and the marker, so a 20 the user sets later stays.
+pub fn bump_max_conn_per_five(dir: &Path, conf: &mut ConfFile) {
+    if conf.get("/eMule/MaxConPerFiveDefaultBumped").is_some() {
+        return;
+    }
+    let bump = conf_int(conf, "/eMule/MaxConnectionsPerFiveSeconds") == Some(20);
+    let edit = |c: &mut ConfFile| {
+        if bump {
+            c.set("/eMule/MaxConnectionsPerFiveSeconds", "50");
+        }
+        c.set("/eMule/MaxConPerFiveDefaultBumped", "1");
     };
     edit(conf);
     if let Err(e) = update_conf(dir, edit) {

@@ -101,6 +101,19 @@ pub struct BuddyRoute {
     pub id: ed2k_types::UInt128,
 }
 
+/// Which dead source list a dropped source goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dead {
+    /// The download's: it lacks the file (`OP_FILEREQANSNOFIL`, a UDP
+    /// file-not-found).
+    File,
+    /// Every download's: unreachable, silent, in error or banned
+    /// (`CClientList::AddDeadSource`).
+    Global,
+    /// None: dropped for another reason (the IP filter).
+    No,
+}
+
 /// A source's `CDeadSourceKey`: its address (a HighID's ID is its IP).
 fn dead_key(ep: &Endpoint) -> DeadKey {
     DeadKey::high_id(*ep.addr.ip(), ep.addr.port())
@@ -845,8 +858,12 @@ pub struct DownloadQueue {
     files: HashMap<Md4Hash, FileEntry>,
     sources: HashMap<u64, Source>,
     conns: HashMap<ConnId, Conn>,
-    /// Each download's dead sources (`CPartFile::m_deadSources`).
+    /// Each download's dead sources (`CPartFile::m_deadSources`): those
+    /// that said they lack the file.
     dead: HashMap<Md4Hash, DeadSources>,
+    /// Sources dead for every download (`CClientList::m_deadSources`):
+    /// those that could not be reached, gave no answer, or were banned.
+    global_dead: DeadSources,
     next_id: u64,
     last_flush: Option<Instant>,
     /// The write budget is spent (`WriteBufferBudget::IsPressured`).
@@ -892,6 +909,7 @@ impl DownloadQueue {
             sources: HashMap::new(),
             conns: HashMap::new(),
             dead: HashMap::new(),
+            global_dead: DeadSources::new(true, Instant::now()),
             next_id: 1,
             last_flush: None,
             write_pressured: false,
@@ -1964,11 +1982,14 @@ impl DownloadQueue {
             s.endpoint.crypt |= ep.crypt;
             return false;
         }
-        // `IsDeadSource`: known to be dead or useless.
-        if self
-            .dead
-            .get_mut(&file)
-            .is_some_and(|d| d.is_dead(&dead_key(&ep), now))
+        // `IsDeadSource`: known to be dead or useless, for every download
+        // or for this one.
+        let key = dead_key(&ep);
+        if self.global_dead.is_dead(&key, now)
+            || self
+                .dead
+                .get_mut(&file)
+                .is_some_and(|d| d.is_dead(&key, now))
         {
             return false;
         }
@@ -2030,22 +2051,27 @@ impl DownloadQueue {
             if let Some(conn) = self.sources.get(&id).and_then(|s| s.conn) {
                 out.push(Action::Close { conn });
             }
-            self.drop_source(id, "Filtered by IPFilter", now, out);
+            self.drop_source(id, "Filtered by IPFilter", Dead::No, now, out);
         }
     }
 
-    fn drop_source(&mut self, id: u64, why: &str, now: Instant, out: &mut Vec<Action>) {
+    fn drop_source(&mut self, id: u64, why: &str, dead: Dead, now: Instant, out: &mut Vec<Action>) {
         let Some(s) = self.sources.remove(&id) else {
             return;
         };
         if let (Some(parts), Some(e)) = (&s.parts, self.files.get_mut(&s.file)) {
             e.file.remove_source(parts);
         }
-        // `AddDeadSource`
-        self.dead
-            .entry(s.file)
-            .or_insert_with(|| DeadSources::new(false, now))
-            .add(dead_key(&s.endpoint), now);
+        // `AddDeadSource`, on the download's list or the client list's.
+        match dead {
+            Dead::File => self
+                .dead
+                .entry(s.file)
+                .or_insert_with(|| DeadSources::new(false, now))
+                .add(dead_key(&s.endpoint), now),
+            Dead::Global => self.global_dead.add(dead_key(&s.endpoint), now),
+            Dead::No => {}
+        }
         out.push(Action::Report(Report::SourceDropped {
             file: s.file,
             addr: s.endpoint.addr,
@@ -2178,7 +2204,7 @@ impl DownloadQueue {
             }
             // `UDPReaskFNF`
             Ok(UdpPacket::FileNotFound) => {
-                self.drop_source(id, "file not found (UDP)", now, &mut out);
+                self.drop_source(id, "file not found (UDP)", Dead::File, now, &mut out);
             }
             _ => {}
         }
@@ -2298,7 +2324,7 @@ impl DownloadQueue {
             }
             // Banned since it was taken (`TryToConnect`): the source goes.
             if self.config.bans.is_banned(*addr.ip(), now) {
-                self.drop_source(id, "banned", now, &mut out);
+                self.drop_source(id, "banned", Dead::Global, now, &mut out);
                 continue;
             }
             busy.push(addr);
@@ -2467,7 +2493,7 @@ impl DownloadQueue {
             Err(e) => {
                 self.close_conn(conn, now, &mut out);
                 if let Some(id) = self.source_of(conn) {
-                    self.drop_source(id, &e.to_string(), now, &mut out);
+                    self.drop_source(id, &e.to_string(), Dead::Global, now, &mut out);
                 }
             }
         }
@@ -3108,13 +3134,15 @@ impl DownloadQueue {
         let never_connected = s.state == SourceState::Connecting;
         match reason {
             Some(CloseReason::NoSuchFile) => {
-                self.drop_source(id, "does not have the file", now, out)
+                self.drop_source(id, "does not have the file", Dead::File, now, out)
             }
-            Some(CloseReason::Protocol(why)) => self.drop_source(id, &why, now, out),
+            Some(CloseReason::Protocol(why)) => self.drop_source(id, &why, Dead::Global, now, out),
             Some(CloseReason::HandshakeTimeout) => {
-                self.drop_source(id, "no hello answer", now, out)
+                self.drop_source(id, "no hello answer", Dead::Global, now, out)
             }
-            _ if never_connected => self.drop_source(id, "could not connect", now, out),
+            _ if never_connected => {
+                self.drop_source(id, "could not connect", Dead::Global, now, out)
+            }
             _ => {
                 // Ask again later; queued and needless sources keep their state.
                 if s.state == SourceState::Connected {
@@ -3154,7 +3182,13 @@ impl DownloadQueue {
                             .map(|(&id, _)| id)
                             .collect();
                         for id in evil {
-                            self.drop_source(id, "Upload of corrupted data", now, out);
+                            self.drop_source(
+                                id,
+                                "Upload of corrupted data",
+                                Dead::Global,
+                                now,
+                                out,
+                            );
                         }
                     }
                     out.push(Action::Report(Report::CorruptSender { file, verdict }))

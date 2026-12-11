@@ -627,7 +627,7 @@ fn a_queued_source_calls_back_with_a_slot() {
 
 #[test]
 fn sources_that_fail_are_dropped_for_a_while() {
-    let (_dir, d, h, q) = setup("q-dead");
+    let (dir, d, h, q) = setup("q-dead");
     let mut w = World::new(q);
     let mut nofile = seeder_at(1, &d, &h, PartStatus::Complete);
     nofile.no_file = true;
@@ -655,6 +655,14 @@ fn sources_that_fail_are_dropped_for_a_while() {
         "{dropped:?}"
     );
     assert_eq!(w.q.source_count(&h.ed2k), 0);
+    // Another download: the unreachable one is dead for it too (the client
+    // list's), the one that lacked the first file is not (that download's).
+    let other = Md4Hash([0x99; 16]);
+    assert!(w
+        .q
+        .add_file(PartFile::create(&dir.temp(), "other.bin", other, SIZE).unwrap()));
+    assert!(w.q.add_source(other, b, Origin::Kad, w.now).is_empty());
+    assert!(!w.q.add_source(other, a, Origin::Kad, w.now).is_empty());
     // Not taken back until the dead delay is over.
     assert!(w.q.add_source(h.ed2k, b, Origin::Kad, w.now).is_empty());
     let later =

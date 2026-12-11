@@ -216,6 +216,9 @@ pub struct ClientConfig {
     /// `ED2KAcceleratedPublication`: servers asked how fast they take our
     /// files, and offered them at that pace.
     pub accelerated_publication: bool,
+    /// `/Obfuscation/CryptoKadUDPKey`: the secret of our Kad UDP verify
+    /// keys, made once and kept in `amule.conf`.
+    pub kad_udp_key: u32,
     /// `/Obfuscation/CryptoPaddingLenght` (aMule's spelling): the most
     /// random padding an obfuscated handshake carries, 254 by default.
     pub crypt_padding: u8,
@@ -1603,6 +1606,7 @@ pub async fn run(
                     test_ips: c.test_ips.clone(),
                     egress: c.egress.clone(),
                     ip_filter: c.ip_filter.clone(),
+                    udp_key: c.kad_udp_key,
                 },
             )
             .await?,
@@ -3828,6 +3832,7 @@ async fn restart_kad(
                 test_ips: c.test_ips.clone(),
                 egress: c.egress.clone(),
                 ip_filter: c.ip_filter.clone(),
+                udp_key: c.kad_udp_key,
             },
         )
         .await;

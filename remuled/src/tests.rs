@@ -292,7 +292,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
     // touched, as in today's aMule.
     let conf = format!(
         "[eMule]\nNick=daemon\nPort={port}\nConnectToKad=0\nConnectToED2K=0\n\
-         [Statistics]\r\nTotalUploadedBytes=5\nMaxClientVersions=0\n"
+         [Statistics]\r\nTotalUploadedBytes=5\nMaxClientVersions=0\n[Obfuscation]\nCryptoKadUDPKey=7\n"
     );
     std::fs::write(amule.join("amule.conf"), &conf).unwrap();
     // The totals of earlier sessions, as aMule left them.
@@ -388,6 +388,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         remember_searches: false,
         sleep_mode: Default::default(),
         crypt_padding: remule_net::conn::DEFAULT_MAX_PADDING,
+        kad_udp_key: 1,
         kad_protocol10: true,
         src_seeds: false,
         endgame: true,
@@ -1533,4 +1534,18 @@ fn the_obfuscation_padding_is_read_as_amule_keeps_it() {
     )
     .unwrap();
     assert_eq!(config::load(&d.0).unwrap().client.crypt_padding, 16);
+}
+
+/// `CryptoKadUDPKey`: made once and kept, so the keys others hold for us
+/// stay good from one start to the next.
+#[test]
+fn the_kad_udp_key_is_kept_across_starts() {
+    let d = TempDir::new("kadkey");
+    let first = config::load(&d.0).unwrap().client.kad_udp_key;
+    let saved = std::fs::read_to_string(d.0.join("amule.conf")).unwrap();
+    assert!(
+        saved.contains(&format!("CryptoKadUDPKey={first}")),
+        "{saved}"
+    );
+    assert_eq!(config::load(&d.0).unwrap().client.kad_udp_key, first);
 }

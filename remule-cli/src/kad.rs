@@ -179,6 +179,7 @@ pub async fn run(a: KadArgs) -> Result<(), String> {
         test_ips: Default::default(),
         egress: Default::default(),
         ip_filter: None,
+        udp_key: rand::random(),
     })
     .await?;
     let mut h = node.handle;

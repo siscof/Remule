@@ -284,6 +284,7 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         remember_searches: false,
         sleep_mode: Default::default(),
         crypt_padding: remule_net::conn::DEFAULT_MAX_PADDING,
+        kad_udp_key: 1,
         kad_protocol10: true,
         src_seeds: false,
         endgame: true,

@@ -715,6 +715,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         kad_strict_aich: conf_int(&conf, "/eMule/KadStrictAichPublishers").is_some_and(|v| v != 0),
         remember_searches: conf_int(&conf, "/eMule/SearchHistoryEnabled").is_none_or(|v| v != 0),
         sleep_mode: crate::power::SleepMode::load(&conf),
+        kad_udp_key: kad_udp_key(dir, &conf),
         crypt_padding: conf_int(&conf, "/Obfuscation/CryptoPaddingLenght")
             .map_or(remule_net::conn::DEFAULT_MAX_PADDING, |v| {
                 v.clamp(0, 255) as u8
@@ -769,6 +770,21 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
 
 /// `amule.conf` read again, changed by `f` and written back: for what the
 /// daemon itself changes while it runs.
+/// `CryptoKadUDPKey`: as stored, or (aMule's default, `GetRandomUint32`)
+/// made now and saved, so it stays the same from one start to the next.
+pub fn kad_udp_key(dir: &Path, conf: &ConfFile) -> u32 {
+    if let Some(k) = conf_int(conf, "/Obfuscation/CryptoKadUDPKey") {
+        return k as u32;
+    }
+    let k: u32 = rand::random();
+    if let Err(e) = update_conf(dir, |c| {
+        c.set("/Obfuscation/CryptoKadUDPKey", &k.to_string())
+    }) {
+        tracing::warn!("{e}");
+    }
+    k
+}
+
 pub fn update_conf(dir: &Path, f: impl FnOnce(&mut ConfFile)) -> Result<(), String> {
     let mut conf = match std::fs::read(dir.join("amule.conf")) {
         Ok(b) => ConfFile::from_bytes(&b),

@@ -55,6 +55,10 @@ enum Command {
         /// Also list the part hashes.
         #[arg(short, long)]
         verbose: bool,
+        /// Add the part hashes to the link (`p=`), as aLinkCreator's
+        /// `--parthashes`
+        #[arg(short = 'p', long = "parthashes")]
+        part_hashes: bool,
     },
     /// Log into an eD2k server, search it and print the results.
     Search {
@@ -344,7 +348,7 @@ fn run_async(f: impl std::future::Future<Output = Result<(), String>>) -> ExitCo
     }
 }
 
-fn hash_files(files: &[PathBuf], verbose: bool) -> ExitCode {
+fn hash_files(files: &[PathBuf], verbose: bool, part_hashes: bool) -> ExitCode {
     let mut failed = false;
     for path in files {
         let start = std::time::Instant::now();
@@ -363,7 +367,11 @@ fn hash_files(files: &[PathBuf], verbose: bool) -> ExitCode {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        println!("{}", h.ed2k_link(&name));
+        if part_hashes {
+            println!("{}", h.ed2k_link_with_parts(&name));
+        } else {
+            println!("{}", h.ed2k_link(&name));
+        }
         println!("  size {}  ed2k {}", h.size, h.ed2k);
         if let Some(root) = h.aich_root {
             println!("  AICH {root} ({} blocks)", h.aich_blocks.len());
@@ -404,7 +412,11 @@ fn main() -> ExitCode {
         .init();
     let cli = Cli::parse();
     match cli.command {
-        Command::Hash { files, verbose } => hash_files(&files, verbose),
+        Command::Hash {
+            files,
+            verbose,
+            part_hashes,
+        } => hash_files(&files, verbose, part_hashes),
         Command::Search {
             query,
             server,

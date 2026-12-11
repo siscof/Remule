@@ -32,6 +32,7 @@ pub mod buddy;
 pub mod captcha;
 pub mod chat;
 pub mod credits;
+pub mod dead_sources;
 pub mod download_queue;
 pub mod downloader;
 pub mod friends;

@@ -24,8 +24,9 @@ use crate::table::{self, by_name, right, Col};
 
 /// The downloads shown by their state, as aMule's download list filter
 /// offers it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum StateFilter {
+    #[default]
     All,
     /// In the All tab, those in no category (`acfAllOthers`).
     AllOthers,
@@ -937,7 +938,13 @@ impl App {
                 )
                 .show_ui(ui, |ui| {
                     for (s, label) in StateFilter::ALL {
-                        ui.selectable_value(&mut self.downloads_state, s, label);
+                        // `AllcatType` written when it changes.
+                        if ui
+                            .selectable_value(&mut self.downloads_state, s, label)
+                            .changed()
+                        {
+                            self.settings.downloads_state = s;
+                        }
                     }
                 });
             let shown = self

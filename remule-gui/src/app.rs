@@ -121,6 +121,8 @@ pub struct Settings {
     pub bar_depth: u8,
     /// `VerticalToolbar`: the toolbar down the left side.
     pub vertical_toolbar: bool,
+    /// `AllcatType`: the downloads' state filter, kept for next time.
+    pub downloads_state: crate::pages::StateFilter,
     /// Replies compressed even from a daemon on this machine or the LAN
     /// (amulegui's "Force ZLIB compression", `/EC/ForceZLIB`).
     pub force_zlib: bool,
@@ -264,6 +266,7 @@ impl Default for Settings {
             search_kind: None,
             bar_depth: 3,
             vertical_toolbar: false,
+            downloads_state: crate::pages::StateFilter::All,
             force_zlib: false,
             live_sort: true,
             event_commands: Vec::new(),
@@ -992,6 +995,7 @@ impl App {
         worker.set_tree_cap(settings.client_versions);
         worker.set_graph_every(settings.graph_seconds);
         worker.set_tree_every(settings.tree_seconds);
+        let downloads_state = settings.downloads_state;
         let search_kind = settings
             .search_kind
             .and_then(SearchKind::from_code)
@@ -1034,7 +1038,7 @@ impl App {
             pending_links: args.links.clone(),
             downloads_seen: false,
             details: None,
-            downloads_state: crate::pages::StateFilter::All,
+            downloads_state,
             confirm_cancel: None,
             kad_lookups: None,
             kad_distribution: None,

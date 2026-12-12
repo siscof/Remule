@@ -366,6 +366,8 @@ pub struct Kad {
     recent_lookups: crate::lookups::Recent,
     /// The time of the last tick, seconds: when a lookup stopped ended.
     last_now: u64,
+    /// What we send each node, kept under its flood limits.
+    budgets: crate::send_budget::Shared,
     by_target: HashMap<UInt128, u32>,
     next_search: u32,
     tracked: Vec<(u32, u8, u64)>,
@@ -453,6 +455,7 @@ impl Kad {
             searches: BTreeMap::new(),
             recent_lookups: Default::default(),
             last_now: 0,
+            budgets: Default::default(),
             by_target: HashMap::new(),
             next_search: 1,
             tracked: Vec::new(),
@@ -1216,6 +1219,8 @@ impl Kad {
         let id = self.next_search;
         self.next_search += 1;
         let mut s = Search::new(id, kind, target, now);
+        s.budgets = Some(self.budgets.clone());
+        self.set_budget_clock(now);
         let actions = s.go(&self.routing);
         self.searches.insert(id, s);
         self.by_target.insert(target, id);
@@ -1358,6 +1363,7 @@ impl Kad {
     pub fn tick(&mut self, now: u64) -> Output {
         let mut out = Output::default();
         self.last_now = now;
+        self.set_budget_clock(now);
         self.account_buddy_time(now);
         if self.last_contact != 0 && !self.is_connected(now) && !self.lost_told {
             self.lost_told = true;
@@ -1465,7 +1471,24 @@ impl Kad {
     // ------------------------------------------------------------ receiving
 
     /// Handle a datagram from `from`.
+    /// The budgets count with the node's time.
+    fn set_budget_clock(&self, now: u64) {
+        self.budgets.lock().unwrap_or_else(|e| e.into_inner()).now = now;
+    }
+
+    /// Lookups and stores passed over this run for want of budget
+    /// (lookups, keyword stores, source stores).
+    pub fn budget_skips(&self) -> (u64, u64, u64) {
+        let b = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            b.lookups.skipped,
+            b.keyword_stores.skipped,
+            b.source_stores.skipped,
+        )
+    }
+
     pub fn handle(&mut self, from: SocketAddrV4, datagram: &[u8], now: u64) -> Output {
+        self.set_budget_clock(now);
         let mut out = Output::default();
         let ip = ip_of(&from);
         let port = from.port();

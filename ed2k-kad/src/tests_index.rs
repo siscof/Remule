@@ -878,3 +878,48 @@ fn our_keyword_publishes_carry_the_aich_root_to_nodes_that_store_it() {
     );
     assert!(!has(&keyword_publish_tags("remule.iso", 1000, 1, None)));
 }
+
+/// `CKadSendBudgets` (aMule-org #2533): four source publishes with one
+/// node to store on reach it only twice a minute (its flood limit); the
+/// rest are passed over, not sent to be dropped.
+#[test]
+fn source_stores_keep_to_a_nodes_flood_limit() {
+    use crate::node::source_publish_tags;
+    use ed2k_types::Md4Hash;
+
+    let mut rng = StdRng::seed_from_u64(29);
+    let ids: Vec<UInt128> = (0..2).map(|_| UInt128::new(rng.gen())).collect();
+    let mut net = Net::new(&ids, &mut rng);
+    let addr = net.addrs[1];
+    let mut v = true;
+    net.nodes[0].routing.add(
+        ids[1],
+        u32::from(*addr.ip()),
+        addr.port(),
+        4662,
+        8,
+        Default::default(),
+        &mut v,
+        false,
+        false,
+        1000,
+    );
+    let now = net.now;
+    for n in 0..4u8 {
+        // Close to the peer, so it stores them.
+        let mut h = ids[1].to_be_bytes();
+        h[15] ^= n + 1;
+        let (_, out) = net.nodes[0]
+            .store_source(Md4Hash(h), 1000, source_publish_tags(1000, 4662, 1), now)
+            .unwrap();
+        net.post(0, out);
+    }
+    net.deliver();
+    net.run(20);
+    assert_eq!(net.nodes[1].index.stats().sources, 2);
+    assert!(
+        net.nodes[0].budget_skips().2 >= 2,
+        "{:?}",
+        net.nodes[0].budget_skips()
+    );
+}

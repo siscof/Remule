@@ -28,6 +28,7 @@ pub mod packets;
 pub mod prefs;
 pub mod routing;
 pub mod search;
+pub mod send_budget;
 pub mod terms;
 pub mod tracking;
 pub mod udp_firewall;

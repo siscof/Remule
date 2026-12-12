@@ -296,6 +296,9 @@ pub struct Search {
     pub keyword: String,
     /// What it asked and heard, for its lookup report.
     pub trace: crate::lookups::LookupTrace,
+    /// The node's send budgets ([`crate::send_budget`]); none, nothing
+    /// held back.
+    pub budgets: Option<crate::send_budget::Shared>,
 }
 
 impl Search {
@@ -317,6 +320,7 @@ impl Search {
             closest_found: None,
             keyword: String::new(),
             trace: Default::default(),
+            budgets: None,
         }
     }
 
@@ -391,6 +395,15 @@ impl Search {
         if more {
             self.requested_more.insert(c.id);
             count = FindType::FIND_VALUE_MORE.into();
+        }
+        // No requests left for it this minute: passed over, as if dead
+        // (asked for more, it counts as asked, or it is picked again).
+        if let Some(b) = &self.budgets {
+            let mut b = b.lock().unwrap_or_else(|e| e.into_inner());
+            let now = b.now;
+            if !b.lookups.take(c.ip, now, 1) {
+                return None;
+            }
         }
         Some(Action::FindNodes {
             to: c.clone(),
@@ -590,6 +603,26 @@ impl Search {
         // Kad2 publishing needs version 2.
         if from.version < 2 {
             return None;
+        }
+        // No stores left for it this minute: the next node in takes it.
+        if let Some(b) = &self.budgets {
+            let mut b = b.lock().unwrap_or_else(|e| e.into_inner());
+            let now = b.now;
+            let ok = match &self.kind {
+                SearchKind::StoreKeyword { files } => b.keyword_stores.take(
+                    from.ip,
+                    now,
+                    files
+                        .len()
+                        .min(STORE_KEYWORD_FILES)
+                        .div_ceil(STORE_KEYWORD_PER_PACKET),
+                ),
+                SearchKind::StoreSource { .. } => b.source_stores.take(from.ip, now, 1),
+                _ => true,
+            };
+            if !ok {
+                return None;
+            }
         }
         let a = match &self.kind {
             SearchKind::StoreKeyword { files } => {

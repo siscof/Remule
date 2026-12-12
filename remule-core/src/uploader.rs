@@ -291,7 +291,15 @@ impl Uploader {
         let IpAddr::V4(v4) = ip else { return false };
         let banned = self.bans.is_banned(v4, now);
         let evil = self.aggressive.entry(user).or_default().request(now);
-        if evil && !banned && !self.downloading.contains(&user) {
+        // Spared when we download from it, known by its hello's hash (the
+        // queue's key is its address for a peer with no hash).
+        let real = self
+            .peers
+            .values()
+            .find(|p| p.user_hash == user)
+            .and_then(|p| p.session.peer())
+            .map_or(user, |h| h.user_hash);
+        if evil && !banned && !self.downloading.contains(&real) {
             self.bans.ban(v4, now);
             self.queue.remove(&user);
             return true;
@@ -897,7 +905,7 @@ impl Uploader {
                         crypt_udp,
                         friend_slot: match p.ip {
                             IpAddr::V4(v4) => self.friends.has_friend_slot(
-                                p.user_hash,
+                                hello.as_ref().map_or(p.user_hash, |h| h.user_hash),
                                 v4,
                                 hello.as_ref().map_or(0, |h| h.port),
                             ),

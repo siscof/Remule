@@ -195,7 +195,9 @@ impl ClientIds {
             };
             let (file_ecid, file_name) = (files.upload)(&v.slot.file);
             let mut c = Client {
-                user_hash: hash,
+                // As the peer said it (the queue keys a peer with no hash
+                // by its address).
+                user_hash: v.hello.as_ref().map_or(hash, |h| h.user_hash),
                 ip: ip.octets(),
                 speed: now.saturating_sub(before),
                 session_up: now,

@@ -59,8 +59,8 @@ struct Args {
     /// /dev/null once the daemon runs)
     #[arg(short = 'i', long = "enable-stdin")]
     enable_stdin: bool,
-    /// Specify location of amuleweb binary (accepted as amuled's; remuled
-    /// does not start amuleweb)
+    /// Specify location of amuleweb binary (for this run, instead of
+    /// /WebServer/Path)
     #[arg(short = 'w', long = "use-amuleweb", value_name = "path")]
     use_amuleweb: Option<PathBuf>,
     /// Stop after this many seconds (0: run until stopped)
@@ -354,12 +354,6 @@ async fn run(args: Args) -> std::process::ExitCode {
     }
     #[cfg(not(unix))]
     let _ = args.enable_stdin;
-    if let Some(p) = &args.use_amuleweb {
-        warn!(
-            "Using amuleweb in '{}': remuled does not start amuleweb; run it on its own",
-            p.display()
-        );
-    }
     // What amuled fetches before the networks start: a nodes.dat, server lists.
     if dir.is_dir() {
         let conf = std::fs::read(dir.join("amule.conf"))
@@ -372,7 +366,7 @@ async fn run(args: Args) -> std::process::ExitCode {
         }
         remuled::bootstrap::run(&dir, &plan).await;
     }
-    let loaded = match remuled::config::load(&dir) {
+    let mut loaded = match remuled::config::load(&dir) {
         Ok(l) => l,
         Err(e) => {
             error!("{e}");
@@ -381,6 +375,11 @@ async fn run(args: Args) -> std::process::ExitCode {
     };
     for n in &loaded.info {
         info!("{n}");
+    }
+    // `SetWSPath`: amuleweb from here this run.
+    if let Some(p) = &args.use_amuleweb {
+        loaded.client.helpers.web_path = p.display().to_string();
+        info!("Using amuleweb in '{}'.", p.display());
     }
     for n in &loaded.notes {
         warn!("{n}");

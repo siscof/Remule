@@ -158,6 +158,10 @@ impl OfferLimits {
 pub struct Publisher {
     /// Offered to the server on this connection (`GetPublishedED2K`).
     offered: HashSet<Md4Hash>,
+    /// Of those, the ones offered as incomplete (a download's parts): when
+    /// it completes, it is offered again (`CompleteFile`'s republish, for
+    /// the server's complete-sources count).
+    offered_incomplete: HashSet<Md4Hash>,
     /// The connection's record, when the advertisement was asked for
     /// (`COfferFilesPublication`).
     publication: Publication,
@@ -191,6 +195,7 @@ impl Publisher {
     /// A new server connection: everything is offered again.
     pub fn server_connected(&mut self) {
         self.offered.clear();
+        self.offered_incomplete.clear();
         self.publication.reset();
     }
 
@@ -224,21 +229,53 @@ impl Publisher {
     ) -> Vec<OfferedFile> {
         let large_ok = tcp_flags & flags::LARGEFILES != 0;
         let publication = &self.publication;
-        let mut candidates: Vec<_> = shared
+        // The complete files, then the downloads with parts to give (aMule
+        // offers its part files too, marked incomplete; their upload
+        // priority is automatic, so high).
+        let mut all: Vec<Candidate> = shared
             .files()
             .into_iter()
-            .map(|(f, _)| f)
+            .map(|(f, _)| Candidate {
+                hash: f.hash,
+                name: f.name.clone(),
+                size: f.size,
+                // A file with parts a check found corrupt is offered as
+                // incomplete: peers are told we lack those parts.
+                complete: matches!(
+                    crate::shared::complete_file_parts(f),
+                    ed2k_peer::PartStatus::Complete
+                ),
+                prio: if f.auto_priority {
+                    priority::HIGH
+                } else {
+                    f.up_priority
+                },
+            })
+            .collect();
+        all.extend(
+            shared
+                .partials()
+                .filter(|p| shared.get(&p.info.hash).is_none())
+                .map(|p| Candidate {
+                    hash: p.info.hash,
+                    name: p.info.name.clone(),
+                    size: p.info.size,
+                    complete: false,
+                    prio: priority::HIGH,
+                }),
+        );
+        for f in all.iter().filter(|f| f.complete) {
+            if self.offered_incomplete.remove(&f.hash) {
+                self.offered.remove(&f.hash);
+            }
+        }
+        let mut candidates: Vec<Candidate> = all
+            .into_iter()
             .filter(|f| !self.offered.contains(&f.hash))
             .filter(|f| limits.new_files != Some(0) || publication.contains(&f.hash))
             .filter(|f| large_ok || f.size <= u64::from(u32::MAX))
             .collect();
-        candidates.sort_by_key(|f| {
-            real_priority(if f.auto_priority {
-                priority::HIGH
-            } else {
-                f.up_priority
-            })
-        });
+        candidates.sort_by_key(|f| real_priority(f.prio));
         let mut new_files = 0;
         let chosen: Vec<_> = candidates
             .into_iter()
@@ -254,20 +291,18 @@ impl Publisher {
             .into_iter()
             .map(|f| {
                 self.offered.insert(f.hash);
+                if !f.complete {
+                    self.offered_incomplete.insert(f.hash);
+                }
                 if record {
                     self.publication.record(f.hash);
                 }
                 OfferedFile {
                     hash: f.hash,
-                    name: f.name.clone(),
-                    size: f.size,
-                    // A file with parts a check found corrupt is offered
-                    // as incomplete: peers are told we lack those parts.
-                    complete: matches!(
-                        crate::shared::complete_file_parts(f),
-                        ed2k_peer::PartStatus::Complete
-                    ),
                     file_type: FileType::of_name(&f.name),
+                    name: f.name,
+                    size: f.size,
+                    complete: f.complete,
                 }
             })
             .collect()
@@ -462,4 +497,13 @@ impl Publisher {
         }
         out
     }
+}
+
+/// A file that may be offered to the server.
+struct Candidate {
+    hash: Md4Hash,
+    name: String,
+    size: u64,
+    complete: bool,
+    prio: u32,
 }

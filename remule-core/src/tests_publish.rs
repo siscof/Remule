@@ -418,3 +418,55 @@ fn a_shared_files_comment_goes_to_its_downloaders() {
     s.set_comment(hash, String::new(), 0);
     assert_eq!(s.shared_info(&hash).unwrap().comment, None);
 }
+
+/// aMule offers its part files too: a download with parts to give goes to
+/// the server as incomplete, after the complete files of a higher
+/// priority and never twice.
+#[test]
+fn downloads_with_parts_are_offered_as_incomplete() {
+    let dir = TempDir::new("publish-partial");
+    let mut s = shares(&dir, &[("done.txt", 10)]);
+    s.set_partial(vec![crate::shared::PartialShare {
+        info: ed2k_peer::upload::SharedInfo {
+            hash: Md4Hash([0x55; 16]),
+            name: "coming.mkv".into(),
+            size: 30_000_000,
+            part_hashes: Vec::new(),
+            parts: ed2k_peer::PartStatus::Parts(vec![true, false, false, false]),
+            aich_root: None,
+            comment: None,
+        },
+        path: dir.temp().join("001.part"),
+    }]);
+    let mut p = Publisher::new();
+    let offered = p.server_offer(&s, flags::COMPRESSION, OfferLimits::legacy(0, 0), false);
+    assert_eq!(offered.len(), 2);
+    let coming = offered
+        .iter()
+        .find(|o| o.hash == Md4Hash([0x55; 16]))
+        .unwrap();
+    assert!(!coming.complete, "offered as incomplete");
+    assert_eq!(coming.file_type, Some(FileType::Video));
+    assert!(offered.iter().any(|o| o.name == "done.txt" && o.complete));
+    assert!(p
+        .server_offer(&s, flags::COMPRESSION, OfferLimits::legacy(0, 0), false)
+        .is_empty());
+    // Completed and shared: offered again, as complete.
+    let path = dir.incoming().join("coming.mkv");
+    fs::write(&path, b"x").unwrap();
+    s.add_hashed(
+        &path,
+        &FileHashes {
+            size: 30_000_000,
+            ed2k: Md4Hash([0x55; 16]),
+            part_hashes: Vec::new(),
+            aich_root: None,
+            aich_blocks: Vec::new(),
+        },
+        1,
+        1,
+    );
+    let again = p.server_offer(&s, flags::COMPRESSION, OfferLimits::legacy(0, 0), false);
+    assert_eq!(again.len(), 1);
+    assert!(again[0].complete && again[0].hash == Md4Hash([0x55; 16]));
+}

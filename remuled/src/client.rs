@@ -624,6 +624,13 @@ struct EcInputs<'a> {
     overhead: remule_net::overhead::Totals,
 }
 
+/// `GetFileCount() != 0`, which the buddy search waits for (aMule-org
+/// #2459): aMule's shared list has its part files from a download's start,
+/// so a client that only downloads has one.
+pub(crate) fn has_shared_file(complete_shared: usize, downloads: usize) -> bool {
+    complete_shared > 0 || downloads > 0
+}
+
 /// `IsFirewalledKadUDP` (aMule-org #2599): what Kad Info and EC tell of
 /// Kad's UDP: firewalled while not connected, and until the UDP test has a
 /// verified answer, as TCP reads firewalled until two peers confirm it.
@@ -3936,7 +3943,8 @@ pub async fn run(
                 // not be answered (`!IsClientCryptLayerRequired`).
                 let may_find_buddy = !c.obfuscation.required();
                 if let (Some(k), Some(_), true) = (&kad_node, kad_connected, may_find_buddy) {
-                    let sharing = shares.as_ref().is_some_and(|s| s.lock().unwrap_or_else(|e| e.into_inner()).shared_count() > 0);
+                    let shared = shares.as_ref().map_or(0, |s| s.lock().unwrap_or_else(|e| e.into_inner()).shared_count());
+                    let sharing = has_shared_file(shared, wanted.len());
                     if k.handle.buddy_search(own_buddy.is_some(), sharing).await.is_some() {
                         info!("[{:>5}s] Kad: looking for a buddy", t.as_secs());
                     }

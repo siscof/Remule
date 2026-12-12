@@ -1769,8 +1769,8 @@ impl PrefStore {
             new_auto_down: self.int(EC_TAG_FILES_NEW_AUTO_DL_PRIO) != 0,
             alloc_full: self.int(EC_TAG_FILES_ALLOC_FULL_SIZE) != 0,
             sparse: self.int(EC_TAG_FILES_CREATE_NORMAL) == 0,
-            verbose: self.int(EC_TAG_CORETW_LOG_LEVEL) == LOG_DEBUG,
-            log_level: self.int(EC_TAG_CORETW_LOG_LEVEL).min(3) as u8,
+            verbose: self.log_level() == LOG_DEBUG,
+            log_level: self.log_level().min(3) as u8,
             verbose_logfile: self.int(EC_TAG_CORETW_VERBOSE_LOGFILE) != 0,
             obfuscation: remule_core::obfuscation::Obfuscation {
                 supported: self.int(EC_TAG_SECURITY_OBFUSCATION_SUPPORTED) != 0,
@@ -1893,9 +1893,17 @@ impl PrefStore {
         }
     }
 
+    /// `/eMule/LogLevel`; INFO when none is held.
+    fn log_level(&self) -> u64 {
+        match self.values.get(&EC_TAG_CORETW_LOG_LEVEL) {
+            Some(Val::I(n)) => *n,
+            _ => LOG_INFO,
+        }
+    }
+
     /// The verbose flag told to clients that know only it: on at DEBUG.
     fn sync_verbose(&mut self) {
-        let debug = self.int(EC_TAG_CORETW_LOG_LEVEL) == LOG_DEBUG;
+        let debug = self.log_level() == LOG_DEBUG;
         self.values
             .insert(EC_TAG_CORETW_VERBOSE, Val::I(debug.into()));
     }
@@ -2259,10 +2267,10 @@ impl PrefStore {
             } else if changed.contains(&EC_TAG_CORETW_VERBOSE) {
                 let level = if self.int(EC_TAG_CORETW_VERBOSE) != 0 {
                     LOG_DEBUG
-                } else if self.int(EC_TAG_CORETW_LOG_LEVEL) == LOG_DEBUG {
+                } else if self.log_level() == LOG_DEBUG {
                     LOG_INFO
                 } else {
-                    self.int(EC_TAG_CORETW_LOG_LEVEL)
+                    self.log_level()
                 };
                 self.values.insert(EC_TAG_CORETW_LOG_LEVEL, Val::I(level));
                 if !changed.contains(&EC_TAG_CORETW_LOG_LEVEL) {

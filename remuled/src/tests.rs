@@ -1724,3 +1724,13 @@ fn kad_udp_reads_firewalled_until_verified() {
     assert!(kad_udp_firewalled(true, true, true));
     assert!(!kad_udp_firewalled(true, true, false));
 }
+
+/// The buddy search waits for a shared file, a download counting as one
+/// as aMule's part files do (aMule-org #2459).
+#[test]
+fn a_download_counts_as_a_shared_file_for_the_buddy_search() {
+    use crate::client::has_shared_file;
+    assert!(!has_shared_file(0, 0));
+    assert!(has_shared_file(0, 1), "only downloading");
+    assert!(has_shared_file(3, 0));
+}

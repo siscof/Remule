@@ -1453,3 +1453,11 @@ fn the_log_level_replaces_verbose() {
     );
     assert_eq!(tweaks(&again).child_int(EC_TAG_CORETW_LOG_LEVEL), 1);
 }
+
+/// A store with no level held reads INFO, never DEBUG.
+#[test]
+fn no_log_level_held_is_info() {
+    let s = PrefStore::default();
+    assert_eq!(s.switches().log_level, 1);
+    assert!(!s.switches().verbose);
+}

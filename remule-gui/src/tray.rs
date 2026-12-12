@@ -558,10 +558,10 @@ mod imp {
     /// uses.
     fn icon(status: &TrayStatus) -> Option<Icon> {
         let (w, h, argb) = icon_argb(status.state, status.down_percent);
-        let rgba: Vec<u8> = argb
-            .chunks_exact(4)
-            .flat_map(|p| [p[1], p[2], p[3], p[0]])
-            .collect();
+        let mut rgba = argb;
+        for i in (0..rgba.len() / 4).map(|i| i * 4) {
+            rgba[i..i + 4].rotate_left(1);
+        }
         Icon::from_rgba(rgba, w as u32, h as u32).ok()
     }
 

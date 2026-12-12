@@ -1494,6 +1494,61 @@ fn callback_requests_reach_the_application() {
     );
 }
 
+/// The source storer (aMule-org #2542, #2543): a publisher's own
+/// `TAG_SOURCEIP` is dropped (also one named "\xFE\0", which aMule reads
+/// as it), the address stored being the packet's; a known tag sent twice is
+/// kept once. A result with two source IPs is skipped by a searcher.
+#[test]
+fn a_source_publish_keeps_one_of_each_tag_and_our_ip() {
+    use crate::packets::SizedTag;
+    use crate::search::source_result;
+    use ed2k_types::tags::kad as t;
+    let mut rng = StdRng::seed_from_u64(23);
+    let ids = [UInt128::new(rng.gen()), UInt128::new(rng.gen())];
+    let mut net = Net::new(&ids, &mut rng);
+    // Our own ID: as close as a publish can be.
+    let file = ids[0];
+    let named =
+        |n: &[u8], v: u64| SizedTag::new(Tag::new(TagName::Str(n.to_vec()), TagValue::int(v)));
+    let mut spoof_name = t::SOURCEIP.to_vec();
+    spoof_name.push(0);
+    let tags = vec![
+        named(t::SOURCETYPE, 1),
+        named(t::SOURCEPORT, 4662),
+        named(t::SOURCEIP, 0x0102_0304),
+        named(&spoof_name, 0x0102_0304),
+        named(t::ENCRYPTION, 3),
+        named(t::ENCRYPTION, 3),
+        named(t::FILESIZE, 1000),
+    ];
+    let req = KadPacket::PublishSourceReq {
+        file,
+        source: ids[1],
+        tags,
+    };
+    let to = net.nodes[0].config().kad_id;
+    let d = net.nodes[1].send_to_test(&req, net.addrs[0], 9, Some(to), net.now);
+    net.nodes[0].handle(net.addrs[1], &d.bytes, net.now);
+    let found = net.nodes[0].index.source_results(file, 0, 0, net.now);
+    assert_eq!(found.len(), 1, "stored");
+    let tags = &found[0].tags;
+    let count = |n: &[u8]| {
+        tags.iter()
+            .filter(|x| x.name.as_bytes().starts_with(n))
+            .count()
+    };
+    assert_eq!(count(t::SOURCEIP), 1, "{tags:?}");
+    assert_eq!(count(t::ENCRYPTION), 1, "{tags:?}");
+    let r = source_result(UInt128::new(1), tags).unwrap();
+    assert_eq!(r.ip, *net.addrs[1].ip(), "the packet's address");
+    let mut twice = tags.clone();
+    twice.push(Tag::new(
+        TagName::Str(t::SOURCEIP.to_vec()),
+        TagValue::int(0x0102_0304),
+    ));
+    assert!(source_result(UInt128::new(1), &twice).is_none());
+}
+
 /// A firewalled source published through its buddy (`TAG_SOURCETYPE` 3,
 /// `TAG_SERVERIP`/`PORT`, `TAG_BUDDYHASH`) reads back as published: the
 /// buddy's IP in network order, the ID in aMule's layout though written

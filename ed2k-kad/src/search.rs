@@ -864,12 +864,20 @@ pub fn source_result(answer: UInt128, tags: &[Tag]) -> Option<SourceResult> {
         buddy_id: None,
         crypt_options: 0,
     };
+    let mut ip_seen = false;
     for t in tags {
         let n = &t.name;
         let int = t.as_int().unwrap_or(0);
         if n.is(tag::SOURCETYPE) {
             r.source_type = int as u8;
         } else if n.is(tag::SOURCEIP) {
+            // The storer writes one, from the packet's address: another is
+            // a publisher's, let through by a storer that keeps it
+            // (aMule-org #2543). Such a result is skipped.
+            if ip_seen {
+                return None;
+            }
+            ip_seen = true;
             r.ip = Ipv4Addr::from(int as u32);
         } else if n.is(tag::SOURCEPORT) {
             r.tcp_port = int as u16;

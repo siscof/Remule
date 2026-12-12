@@ -2378,9 +2378,32 @@ impl Kad {
         };
         let mut udp_tag_pending = true;
         let (mut extra, mut extra_full) = (0u32, false);
-        for SizedTag { tag: t, bytes } in tags {
+        // The known tags skip the extra budget, so each is kept once, the
+        // first usable one (aMule-org #2542).
+        let mut kept: Vec<Vec<u8>> = Vec::new();
+        let mut first = |name: &[u8]| {
+            if kept.iter().any(|k| k == name) {
+                false
+            } else {
+                kept.push(name.to_vec());
+                true
+            }
+        };
+        for SizedTag { tag: mut t, bytes } in tags {
+            // aMule's `ReadTag` cuts a name at its first NUL, as it writes
+            // names up to it: "\xFE\0" is `TAG_SOURCEIP` to it.
+            if let TagName::Str(b) = &mut t.name {
+                if let Some(i) = b.iter().position(|&c| c == 0) {
+                    b.truncate(i);
+                }
+            }
             let n = &t.name;
-            if n.is(tag::SOURCETYPE) {
+            if n.is(tag::SOURCEIP) {
+                // Ours is the packet's address; searchers take the last
+                // one, so a publisher's would send them anywhere
+                // (aMule-org #2543).
+                continue;
+            } else if n.is(tag::SOURCETYPE) {
                 if !e.is_source {
                     e.add_tag(int_tag(tag::SOURCEIP, ip as u64));
                     e.add_tag(t);
@@ -2402,12 +2425,13 @@ impl Kad {
                     udp_tag_pending = false;
                 }
             } else if n.is(tag::SERVERIP) || n.is(tag::SERVERPORT) || n.is(tag::ENCRYPTION) {
-                if t.as_int().is_some() {
+                if t.as_int().is_some() && first(n.as_bytes()) {
                     e.add_tag(t);
                 }
             } else if n.is(tag::BUDDYHASH) || n.is(tag::IPV6) || n.is(tag::SERVINGBUDDYIPV6) {
                 if t.as_str()
                     .is_some_and(|s| s.chars().count() <= KADEMLIAMAXSOURCESTRLEN)
+                    && first(n.as_bytes())
                 {
                     e.add_tag(t);
                 }

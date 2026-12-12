@@ -476,3 +476,17 @@ fn a_hash_keeps_eight_older_records() {
     dates.sort();
     assert_eq!(dates, (5..=12).collect::<Vec<_>>(), "the newest eight");
 }
+
+/// aMule-org #2731: the folders are read without the shared list, then
+/// matched under it; the two steps give what one scan gives.
+#[test]
+fn a_walk_read_apart_gives_the_scans_result() {
+    let dir = TempDir::new("scan-listing");
+    std::fs::write(dir.incoming().join("one.txt"), b"one").unwrap();
+    std::fs::write(dir.incoming().join("two.txt"), b"two two").unwrap();
+    let mut a = SharedFiles::load(&dir.0.join("config")).unwrap();
+    let mut b = SharedFiles::load(&dir.0.join("config")).unwrap();
+    let listing = crate::shared::ScanListing::read(&opts(&dir));
+    assert_eq!(listing.files.len(), 2);
+    assert_eq!(b.apply_listing(listing, NOW), a.scan(&opts(&dir), NOW));
+}

@@ -1319,10 +1319,14 @@ pub fn reload_now(shares: &Mutex<SharedFiles>, dirs: &ReloadDirs) {
         no_follow_symlinks: !dirs.follow_symlinks,
         exclude: dirs.exclude.clone(),
     };
+    // The folders walked without the shared list (aMule-org #2731): peers
+    // and clients keep being answered meanwhile; only the match against
+    // known.met holds it.
+    let listing = remule_core::shared::ScanListing::read(&opts);
     let (before, to_hash) = {
         let mut s = shares.lock().unwrap_or_else(|e| e.into_inner());
         let before = s.shared_count();
-        let r = s.scan(&opts, unix_now());
+        let r = s.apply_listing(listing, unix_now());
         for (d, why) in &r.skipped {
             warn!("{}: not shared ({why})", d.display());
         }

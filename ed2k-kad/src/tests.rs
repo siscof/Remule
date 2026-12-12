@@ -1361,17 +1361,26 @@ fn a_firewalled_node_finds_a_buddy() {
     }
     net.run(60);
     // Not before five minutes, nor with a buddy.
-    assert!(net.nodes[0].buddy_search(false, net.now).is_none());
+    assert!(net.nodes[0].buddy_search(false, true, net.now).is_none());
     net.run(250);
-    assert!(net.nodes[0].buddy_search(true, net.now).is_none());
+    assert!(net.nodes[0].buddy_search(true, true, net.now).is_none());
     let now = net.now;
+    // Nothing shared: held (counted once), still due (aMule-org #2459).
+    assert!(net.nodes[0].buddy_search(false, false, now).is_none());
+    assert!(net.nodes[0].buddy_search(false, false, now).is_none());
+    assert_eq!(net.nodes[0].stats.buddy.searches_held, 1);
     let (_, out) = net.nodes[0]
-        .buddy_search(false, now)
+        .buddy_search(false, true, now)
         .expect("a buddy search");
-    // Once: the next waits 20 minutes.
-    assert!(net.nodes[0].buddy_search(false, now).is_none());
+    // The first of a hunt looks up our BuddyID.
+    let own = UInt128::new(u128::MAX) ^ net.nodes[0].config().kad_id;
+    assert!(net.nodes[0]
+        .searches()
+        .any(|s| matches!(s.kind, crate::search::SearchKind::FindBuddy) && s.target == own));
+    // Once: the next waits 10 minutes.
+    assert!(net.nodes[0].buddy_search(false, true, now).is_none());
     // An open node that is not firewalled does not search.
-    assert!(net.nodes[1].buddy_search(false, now).is_none());
+    assert!(net.nodes[1].buddy_search(false, true, now).is_none());
     net.post(0, out);
     let mut events = net.deliver();
     events.extend(net.run(30));
@@ -1769,7 +1778,7 @@ fn udp_open_means_direct_callbacks_and_no_buddy() {
     let later = plain.now + 400;
     assert_eq!(plain.nodes[0].direct_callback(later), None);
     assert!(
-        plain.nodes[0].buddy_search(false, later).is_some(),
+        plain.nodes[0].buddy_search(false, true, later).is_some(),
         "needs a buddy"
     );
 
@@ -1789,7 +1798,7 @@ fn udp_open_means_direct_callbacks_and_no_buddy() {
     t.result(true, false, c.ip, 4672, 4672, later);
     assert_eq!(net.nodes[0].direct_callback(later), Some(Some(4672)));
     assert!(
-        net.nodes[0].buddy_search(false, later).is_none(),
+        net.nodes[0].buddy_search(false, true, later).is_none(),
         "no buddy needed"
     );
 }

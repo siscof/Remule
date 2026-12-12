@@ -62,6 +62,9 @@ pub fn advertised_version(protocol10: bool) -> u8 {
 pub const TRACK_TIME: u64 = 180;
 /// `KADEMLIADISCONNECTDELAY`: no packet for this long and we are offline.
 pub const DISCONNECT_DELAY: u64 = 20 * 60;
+/// `BuddySearchRetrySeconds`: a buddy search is due again this long after
+/// the last (aMule-org #2459: 10 minutes, not 20).
+pub const BUDDY_SEARCH_RETRY: u64 = 10 * 60;
 /// `CLIENTBANTIME`: how long a flooder is ignored.
 pub const BAN_TIME: u64 = 2 * 3600;
 /// Answers per `KADEMLIA2_SEARCH_RES`.
@@ -277,6 +280,8 @@ pub struct BuddyStats {
     pub callback_requests_peak: u64,
     /// Buddy searches started.
     pub searches: u64,
+    /// Due searches held for want of a shared file (`searchesHeld`).
+    pub searches_held: u64,
     /// `KADEMLIA_FINDBUDDY_REQ` sent by them.
     pub requests_sent: u64,
     /// Offers for our buddy ID.
@@ -414,6 +419,11 @@ pub struct Kad {
     /// `m_nextFindBuddy`, and the flag it sets (`SetFindBuddy`).
     next_find_buddy: u64,
     find_buddy: bool,
+    /// `CBuddyHunt`: the next buddy search is the first of a stretch
+    /// without a buddy (it looks up our BuddyID).
+    buddy_hunt_first: bool,
+    /// A due search is held, nothing being shared.
+    buddy_search_held: bool,
     /// We have a buddy, as the last buddy search was told.
     have_buddy: bool,
     /// When the buddy time was last accounted.
@@ -476,6 +486,8 @@ impl Kad {
             // firewalled answer is not a false one.
             next_find_buddy: now + 5 * 60,
             find_buddy: false,
+            buddy_hunt_first: true,
+            buddy_search_held: false,
             have_buddy: false,
             buddy_accounted: None,
             callback_requests: MinutePeak::default(),
@@ -655,11 +667,21 @@ impl Kad {
     /// get `KADEMLIA_FINDBUDDY_REQ`; offers come back as
     /// [`Event::BuddyOffer`]. Not with obfuscation required (callbacks do
     /// not support it): the application does not call it then.
-    pub fn buddy_search(&mut self, have_buddy: bool, now: u64) -> Option<(u32, Vec<Datagram>)> {
+    pub fn buddy_search(
+        &mut self,
+        have_buddy: bool,
+        shared: bool,
+        now: u64,
+    ) -> Option<(u32, Vec<Datagram>)> {
+        // `CBuddyHunt::BuddyLost`: the next hunt starts at our BuddyID.
+        if self.have_buddy && !have_buddy {
+            self.buddy_hunt_first = true;
+        }
         self.have_buddy = have_buddy;
         if self.next_find_buddy <= now {
             self.find_buddy = true;
-            self.next_find_buddy = now + 20 * 60;
+            // `BuddySearchRetrySeconds` (aMule-org #2459).
+            self.next_find_buddy = now + BUDDY_SEARCH_RETRY;
         }
         if !self.find_buddy || have_buddy || !self.is_connected(now) || !self.is_firewalled(now) {
             return None;
@@ -668,10 +690,28 @@ impl Kad {
         if self.direct_callback(now).is_some() {
             return None;
         }
-        let target = UInt128::new(u128::MAX) ^ self.cfg.kad_id;
+        // With nothing shared no one calls us back: the search stays due
+        // until a file is (also when Kad connects before hashing ends).
+        if !shared {
+            if !self.buddy_search_held {
+                self.buddy_search_held = true;
+                self.stats.buddy.searches_held += 1;
+            }
+            return None;
+        }
+        self.buddy_search_held = false;
+        // `BuddySearchTarget`: our BuddyID for the first search of a hunt,
+        // so the buddy sits near the key our sources publish; a random
+        // target after, to reach other nodes.
+        let target = if self.buddy_hunt_first {
+            UInt128::new(u128::MAX) ^ self.cfg.kad_id
+        } else {
+            UInt128::new(self.rng.gen())
+        };
         // Already going: try again next time.
         let started = self.start(SearchKind::FindBuddy, target, now)?;
         self.find_buddy = false;
+        self.buddy_hunt_first = false;
         self.stats.buddy.searches += 1;
         Some(started)
     }

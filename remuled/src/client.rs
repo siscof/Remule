@@ -3929,7 +3929,8 @@ pub async fn run(
                 // not be answered (`!IsClientCryptLayerRequired`).
                 let may_find_buddy = !c.obfuscation.required();
                 if let (Some(k), Some(_), true) = (&kad_node, kad_connected, may_find_buddy) {
-                    if k.handle.buddy_search(own_buddy.is_some()).await.is_some() {
+                    let sharing = shares.as_ref().is_some_and(|s| s.lock().unwrap_or_else(|e| e.into_inner()).shared_count() > 0);
+                    if k.handle.buddy_search(own_buddy.is_some(), sharing).await.is_some() {
                         info!("[{:>5}s] Kad: looking for a buddy", t.as_secs());
                     }
                 }

@@ -499,7 +499,7 @@ async fn requests_are_answered_as_process_request2_does() {
         false,
     )
     .await;
-    assert_eq!(r.tag(EC_TAG_KAD_BUDDY).unwrap().children.len(), 41);
+    assert_eq!(r.tag(EC_TAG_KAD_BUDDY).unwrap().children.len(), 42);
     // The contact distribution, only when asked for: empty before the
     // routing table is told, then as encoded.
     assert!(r.tag(EC_TAG_STATS_KAD_DISTRIBUTION).is_none());
@@ -1577,6 +1577,7 @@ pub(crate) fn buddy_status() -> ec::BuddyStatus {
             callbacks_rate_limited: 16,
             callback_requests_peak: 17,
             searches: 18,
+            searches_held: 3,
             requests_sent: 19,
             offers_received: 20,
             needed_secs: 21,
@@ -1622,7 +1623,7 @@ pub(crate) fn buddy_status() -> ec::BuddyStatus {
 #[test]
 fn the_kad_buddy_tag_carries_the_counters() {
     let t = ec::kad_buddy_tag(&buddy_status());
-    assert_eq!(t.children.len(), 41);
+    assert_eq!(t.children.len(), 42);
     for (name, want) in [
         (EC_TAG_KAD_BUDDY_PENDING, 2),
         (EC_TAG_KAD_BUDDY_SERVING_REQUESTS, 11),
@@ -1653,6 +1654,7 @@ fn the_kad_buddy_tag_carries_the_counters() {
         (EC_TAG_KAD_BUDDY_SERVING_RELAY_BYTES_PEAK, 46),
         (EC_TAG_KAD_BUDDY_SERVING_CALLBACK_REQUESTS_PEAK, 17),
         (EC_TAG_KAD_BUDDY_OWN_SEARCHES, 18),
+        (EC_TAG_KAD_BUDDY_OWN_SEARCHES_HELD, 3),
         (EC_TAG_KAD_BUDDY_OWN_REQUESTS, 19),
         (EC_TAG_KAD_BUDDY_OWN_REQUESTS_SKIPPED, 0),
         (EC_TAG_KAD_BUDDY_OWN_OFFERS, 20),

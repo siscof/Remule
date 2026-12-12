@@ -1163,6 +1163,7 @@ pub fn kad_buddy_tag(b: &BuddyStatus) -> Tag {
             k.callback_requests_peak,
         ),
         (EC_TAG_KAD_BUDDY_OWN_SEARCHES, k.searches),
+        (EC_TAG_KAD_BUDDY_OWN_SEARCHES_HELD, k.searches_held),
         (EC_TAG_KAD_BUDDY_OWN_REQUESTS, k.requests_sent),
         (EC_TAG_KAD_BUDDY_OWN_REQUESTS_SKIPPED, 0),
         (EC_TAG_KAD_BUDDY_OWN_OFFERS, k.offers_received),

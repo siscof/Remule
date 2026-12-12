@@ -109,7 +109,7 @@ enum Command {
         key: u32,
         known: bool,
     },
-    BuddySearch(bool, oneshot::Sender<Option<u32>>),
+    BuddySearch(bool, bool, oneshot::Sender<Option<u32>>),
     Snapshot(oneshot::Sender<Snapshot>),
     Lookups(oneshot::Sender<Vec<crate::lookups::LookupReport>>),
     Nodes(oneshot::Sender<Option<NodesDat>>),
@@ -340,9 +340,9 @@ impl KadHandle {
     }
 
     /// [`Kad::buddy_search`]: look for a buddy when it is time and we need
-    /// one. The search's ID when one started.
-    pub async fn buddy_search(&self, have_buddy: bool) -> Option<u32> {
-        self.ask(|tx| Command::BuddySearch(have_buddy, tx))
+    /// one, and something is shared. The search's ID when one started.
+    pub async fn buddy_search(&self, have_buddy: bool, shared: bool) -> Option<u32> {
+        self.ask(|tx| Command::BuddySearch(have_buddy, shared, tx))
             .await
             .flatten()
     }
@@ -557,8 +557,8 @@ async fn run(
                         let out = kad.answer_udp_check(to, internal, external, key, known, t);
                         socket.send(out).await;
                     }
-                    Command::BuddySearch(have, tx) => {
-                        let id = match kad.buddy_search(have, t) {
+                    Command::BuddySearch(have, shared, tx) => {
+                        let id = match kad.buddy_search(have, shared, t) {
                             Some((id, out)) => {
                                 socket.send(out).await;
                                 Some(id)

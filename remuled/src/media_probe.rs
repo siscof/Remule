@@ -17,7 +17,10 @@
 //! `UnreadableFile`, exit 11 or a crash after the header); or nothing
 //! about the file (the helper missing or broken, a timeout, the file gone),
 //! which is never held against it. An exit of 13 (the helper could not
-//! set up its restrictions) turns extraction off until restart.
+//! set up its restrictions) leaves the helper unused until restart.
+//!
+//! Without the helper, remule reads the files itself
+//! ([`crate::media_parse`]): extraction is always available.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -123,7 +126,7 @@ fn unquote(raw: &str) -> Option<String> {
 
 /// `SanitiseTagValue`: at most [`MAX_TAG_CHARS`] characters, control
 /// characters (C0 but tab, DEL, C1) left out, trimmed.
-fn sanitise(v: &str) -> String {
+pub(crate) fn sanitise(v: &str) -> String {
     let kept: String = v
         .chars()
         .filter(|&c| {
@@ -318,19 +321,17 @@ pub fn start(
 ) -> std::sync::mpsc::Sender<Refresh> {
     use std::sync::atomic::Ordering;
     let (tx, rx) = std::sync::mpsc::channel::<Refresh>();
-    state.available.store(helper.is_some(), Ordering::SeqCst);
-    if helper.is_none() {
-        tracing::info!("Media metadata: the helper (amule-media-probe) was not found; extraction is unavailable");
+    // Always available: remule reads files itself
+    // ([`crate::media_parse`]) where aMule's helper is not installed.
+    state.available.store(true, Ordering::SeqCst);
+    match &helper {
+        Some(h) => tracing::info!("Media metadata: using aMule's helper {}", h.display()),
+        None => tracing::debug!("Media metadata: no amule-media-probe; read by remule itself"),
     }
     std::thread::Builder::new()
         .name("media-probe".into())
         .spawn(move || {
-            let Some(helper) = helper else {
-                // Nothing to do, but refreshes are taken (and answered by
-                // the daemon as unavailable).
-                while rx.recv().is_ok() {}
-                return;
-            };
+            let mut helper = helper;
             let mut tried = std::collections::HashSet::new();
             loop {
                 let jobs: Refresh = match rx.recv_timeout(WALK_EVERY) {
@@ -356,7 +357,10 @@ pub fn start(
                         break;
                     }
                     tried.insert(hash);
-                    let outcome = probe(&helper, &path, TIMEOUT);
+                    let outcome = match &helper {
+                        Some(h) => probe(h, &path, TIMEOUT),
+                        None => crate::media_parse::probe(&path),
+                    };
                     if outcome == Outcome::Vanished {
                         continue;
                     }
@@ -376,9 +380,12 @@ pub fn start(
                                 }
                             }
                             match o {
+                                // The helper cannot confine itself: remule
+                                // reads the files itself from now on.
                                 Outcome::SetupFailed(why) => {
-                                    state.available.store(false, Ordering::SeqCst);
-                                    tracing::info!("Media metadata extraction disabled until restart: {why}");
+                                    helper = None;
+                                    tried.remove(&hash);
+                                    tracing::info!("Media metadata: aMule's helper is not used until restart ({why}); remule reads the files itself");
                                 }
                                 Outcome::Unavailable(why) => tracing::info!(
                                     "Media metadata: no result for {}: {why}",
@@ -582,6 +589,60 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(known.is_some(), "known.met has it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// No helper installed: the worker reads the file itself
+    /// ([`crate::media_parse`]) and the record gets its metadata.
+    #[test]
+    fn without_a_helper_remule_reads_the_file_itself() {
+        use remule_core::shared::SharedFiles;
+        use std::sync::{Arc, Mutex};
+        let dir = std::env::temp_dir().join(format!("remule-builtin-probe-{}", std::process::id()));
+        let config = dir.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        // One second of 8-bit mono PCM at 8 kHz.
+        let mut fmt = Vec::new();
+        for v in [1u16, 1] {
+            fmt.extend(v.to_le_bytes());
+        }
+        fmt.extend(8000u32.to_le_bytes());
+        fmt.extend(8000u32.to_le_bytes());
+        fmt.extend(1u16.to_le_bytes());
+        fmt.extend(8u16.to_le_bytes());
+        let mut body = b"WAVEfmt ".to_vec();
+        body.extend((fmt.len() as u32).to_le_bytes());
+        body.extend(&fmt);
+        body.extend(b"data");
+        body.extend(8000u32.to_le_bytes());
+        body.extend(vec![0x80u8; 8000]);
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((body.len() as u32).to_le_bytes());
+        wav.extend(body);
+        let file = dir.join("beep.wav");
+        std::fs::write(&file, wav).unwrap();
+        let mut s = SharedFiles::load(&config).unwrap();
+        let h = SharedFiles::hash(&file).unwrap();
+        s.add_hashed(&file, &h, 1, 1);
+        let shares = Arc::new(Mutex::new(s));
+        let state = Arc::new(MediaState::default());
+        state
+            .enabled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let tx = start(shares.clone(), state.clone(), None);
+        assert!(state.available.load(std::sync::atomic::Ordering::SeqCst));
+        tx.send(vec![(h.ed2k, file.clone())]).unwrap();
+        let mut got = None;
+        for _ in 0..100 {
+            let m = shares.lock().unwrap().get(&h.ed2k).unwrap().0.media();
+            if m.is_known() {
+                got = Some(m);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let m = got.expect("the metadata landed");
+        assert_eq!((m.length, m.codec.as_str()), (1, "pcm_u8"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

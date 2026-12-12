@@ -815,7 +815,8 @@ const ROWS: &[Row] = &[
         I(1),
         Rw,
     ),
-    // Whether aMule's media helper was found (set by the daemon).
+    // Whether media metadata can be read (set by the daemon: always, by
+    // aMule's helper or by remule itself).
     row(
         FILES,
         EC_TAG_FILES_MEDIA_METADATA_AVAILABLE,

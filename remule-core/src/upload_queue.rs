@@ -706,6 +706,21 @@ impl UploadQueue {
         }
     }
 
+    /// The peers at `ip` with a slot or a place in the queue.
+    pub fn users_at(&self, ip: &IpAddr) -> Vec<Md4Hash> {
+        let mut users: Vec<Md4Hash> = self
+            .slots
+            .iter()
+            .map(|s| &s.asker)
+            .chain(self.waiting.iter().map(|w| &w.asker))
+            .filter(|a| &a.ip == ip)
+            .map(|a| a.user_hash)
+            .collect();
+        users.sort_unstable_by_key(|h| h.0);
+        users.dedup();
+        users
+    }
+
     /// Leave the queue entirely (banned, or the file is no longer shared).
     pub fn remove(&mut self, hash: &Md4Hash) {
         self.ended(hash);

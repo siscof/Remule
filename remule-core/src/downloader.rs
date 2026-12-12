@@ -76,6 +76,13 @@ pub enum Command {
         user: Option<Md4Hash>,
         obfuscate: bool,
     },
+    /// `EC_OP_CLIENT_BAN` / `EC_OP_CLIENT_UNBAN`: the peer at `ip` banned
+    /// for uploads ([`Uploader::ban`]), or its ban lifted
+    /// ([`Uploader::unban`]).
+    Ban {
+        ip: std::net::Ipv4Addr,
+        ban: bool,
+    },
     /// `SendChatMessage`: a chat message to the peer with this user hash,
     /// on a connection we have with it or one opened to `addr`; whether it
     /// went (or waits for the peer's hello).
@@ -897,6 +904,21 @@ pub async fn run_with(
                             id,
                             why: "not uploading, so no connections of that kind".into(),
                         })],
+                    },
+                    Some(Command::Ban { ip, ban }) => match uploader.as_mut() {
+                        Some(up) if ban => up.ban(ip, now),
+                        Some(up) => {
+                            up.unban(ip);
+                            Vec::new()
+                        }
+                        None if ban => {
+                            queue.config().bans.ban(ip, now);
+                            Vec::new()
+                        }
+                        None => {
+                            queue.config().bans.unban(ip);
+                            Vec::new()
+                        }
                     },
                     Some(Command::Chat { user, addr, obfuscate, text, reply }) => {
                         if user != Md4Hash([0; 16]) {

@@ -114,6 +114,12 @@ pub const EC_OP_REFRESH_MEDIA_METADATA: u8 = 0x67;
 pub const EC_OP_PARTFILE_SET_A4AF_AUTO: u8 = 0x68;
 pub const EC_OP_GET_KAD_LOOKUPS: u8 = 0x69;
 pub const EC_OP_KNOWNFILE_DELETE: u8 = 0x6A;
+/// Ban a client for uploads, by its ECID in `EC_TAG_CLIENT`; `NOOP`, or
+/// `FAILED` for an ECID that names no client. Advertised by
+/// [`EC_TAG_CAN_CLIENT_BAN`].
+pub const EC_OP_CLIENT_BAN: u8 = 0x6B;
+/// Lift a client's ban, as [`EC_OP_CLIENT_BAN`] addresses it.
+pub const EC_OP_CLIENT_UNBAN: u8 = 0x6C;
 
 // --- ECTagNames (u16) ---
 pub const EC_TAG_STRING: u16 = 0x0000;
@@ -145,6 +151,8 @@ pub const EC_TAG_CAN_SEARCH_LIST: u16 = 0x001A;
 pub const EC_TAG_CAN_KAD_LOOKUPS: u16 = 0x002A;
 pub const EC_TAG_CAN_SEARCH_ALL: u16 = 0x0029;
 pub const EC_TAG_CAN_SEARCH_METADATA: u16 = 0x0035;
+/// The server takes `EC_OP_CLIENT_BAN` and `EC_OP_CLIENT_UNBAN`.
+pub const EC_TAG_CAN_CLIENT_BAN: u16 = 0x0039;
 pub const EC_TAG_CAN_AEAD: u16 = 0x001B;
 pub const EC_TAG_AEAD_CIPHER: u16 = 0x001C;
 pub const EC_TAG_AEAD_CLIENT_NONCE: u16 = 0x001D;

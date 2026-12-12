@@ -828,6 +828,12 @@ pub enum Control {
     Update(oneshot::Sender<crate::ec_update::UpdateData>),
     /// The statistics tree's data ([`crate::ec_stats`]).
     StatsTree(oneshot::Sender<crate::ec_stats::TreeData>),
+    /// `EC_OP_CLIENT_BAN` / `EC_OP_CLIENT_UNBAN`: the peer at `ip` banned
+    /// for uploads, or its ban lifted.
+    Ban {
+        ip: Ipv4Addr,
+        ban: bool,
+    },
     /// `EC_OP_FRIEND`, answered by the client loop, which keeps the
     /// friends ([`crate::friends`]).
     Friend {
@@ -1526,6 +1532,28 @@ async fn swap_client(req: &Packet, s: &Status, control: &mpsc::UnboundedSender<C
     }
 }
 
+/// `EC_OP_CLIENT_BAN` / `EC_OP_CLIENT_UNBAN`: a client of the lists, by
+/// ECID, banned for uploads or its ban lifted; `NOOP` also when it already
+/// was (or was not), `FAILED` for an ECID that names no client.
+fn ban_client(req: &Packet, s: &Status, control: &mpsc::UnboundedSender<Control>) -> Packet {
+    let id = req.tag(EC_TAG_CLIENT).map_or(0, Tag::as_int);
+    let Some(c) = s
+        .uploads
+        .iter()
+        .chain(&s.waiting_clients)
+        .chain(&s.source_clients)
+        .find(|c| u64::from(c.ecid) == id)
+    else {
+        return failed("Client not found.");
+    };
+    let ip = Ipv4Addr::from(c.ip);
+    let ban = req.opcode == EC_OP_CLIENT_BAN;
+    if control.send(Control::Ban { ip, ban }).is_err() {
+        return failed("Already shutting down.");
+    }
+    Packet::new(EC_OP_NOOP)
+}
+
 /// `EC_OP_CLEAR_COMPLETED` (`ClearCompleted`): the completed downloads
 /// named by ECID taken off the list, their files kept; one not complete,
 /// or not known, left alone. Answered with `NOOP`, as aMule answers it.
@@ -1968,6 +1996,7 @@ pub async fn answer(
             (kad_lookups_reply(&reports), false)
         }
         EC_OP_CLIENT_SWAP_TO_ANOTHER_FILE => (swap_client(req, s, control).await, false),
+        EC_OP_CLIENT_BAN | EC_OP_CLIENT_UNBAN => (ban_client(req, s, control), false),
         EC_OP_GET_CLIENT_HISTORY => {
             let (reply, rx) = oneshot::channel();
             let entries = match control.send(Control::ClientHistory(reply)) {

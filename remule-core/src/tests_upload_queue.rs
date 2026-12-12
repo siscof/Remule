@@ -1034,6 +1034,62 @@ fn aich_requests_count_as_aggressive() {
     assert!(bans.is_banned(ip, t + Duration::from_secs(4)));
 }
 
+/// `EC_OP_CLIENT_BAN` and `_UNBAN`: a ban asked for hangs up on the peer
+/// and starts its two hours; lifting it also forgets how aggressive the
+/// peer was, so its next quick request is answered, not banned again. An
+/// address not banned has nothing to lift.
+#[test]
+fn a_client_is_banned_and_unbanned_as_asked() {
+    use std::sync::Arc;
+
+    use crate::bans::BanList;
+    use crate::download_queue::Action;
+    use ed2k_codec::Packet;
+    use ed2k_peer::PeerPacket;
+
+    let dir = TempDir::new("upload-ban-asked");
+    let (mut up, mut d, _, now) = callback_setup(&dir);
+    let bans = Arc::new(BanList::default());
+    up.set_bans(bans.clone());
+    queue_then_go_idle(&mut up, &mut d, now);
+    let hello = || {
+        let p = ed2k_peer::Hello::to_hello(&downloader_hello()).unwrap();
+        let PeerPacket::Hello(h) = PeerPacket::parse(p, Default::default()).unwrap() else {
+            panic!()
+        };
+        h
+    };
+    let ip = Ipv4Addr::new(10, 0, 0, 9);
+    let t = now + Duration::from_secs(60);
+    up.accept(2, hello(), IpAddr::V4(ip), t);
+    let file = d.pf.hash();
+    let ask = |up: &mut crate::uploader::Uploader, conn, at| {
+        let p: Packet = ed2k_peer::packets::aich_request(file, 0, ed2k_types::AichHash([7; 20]));
+        let a = up.packet(conn, p, at);
+        a.iter()
+            .any(|a| matches!(a, Action::Send { conn: c, .. } if *c == conn))
+    };
+    // Three quick requests: one more would ban it.
+    for i in 1..=3 {
+        assert!(ask(&mut up, 2, t + Duration::from_secs(i)));
+    }
+    assert!(!up.unban(ip), "not banned: nothing to lift");
+    let at = t + Duration::from_secs(5);
+    let a = up.ban(ip, at);
+    assert!(
+        a.iter().any(|a| matches!(a, Action::Close { conn: 2 })),
+        "{a:?}"
+    );
+    assert!(bans.is_banned(ip, at));
+    assert!(bans.is_banned(ip, at + crate::bans::BAN_TIME - Duration::from_secs(1)));
+    assert!(up.unban(ip));
+    assert!(!bans.is_banned(ip, at));
+    // It connects again and asks at once: answered.
+    up.accept(3, hello(), IpAddr::V4(ip), at);
+    assert!(ask(&mut up, 3, at + Duration::from_secs(1)));
+    assert!(!bans.is_banned(ip, at + Duration::from_secs(1)));
+}
+
 /// `UpdateAutoUpPriority`: high with at most one client for the file,
 /// normal up to 20, low beyond; a shared file on automatic priority
 /// follows its clients.

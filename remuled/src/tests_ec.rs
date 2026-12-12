@@ -394,6 +394,9 @@ async fn ask(req: Packet, s: &Status, shutting_down: bool) -> (Packet, bool, Vec
                     seen.push("stats tree".to_string());
                 }
                 Control::IpFilterReload => seen.push("ipfilter reload".to_string()),
+                Control::Ban { ip, ban } => {
+                    seen.push(format!("{} {ip}", if ban { "ban" } else { "unban" }))
+                }
                 Control::ReverifyDays(d) => seen.push(format!("reverify {d}")),
                 Control::Nick(n) => seen.push(format!("nick {n}")),
                 Control::Incoming(d) => seen.push(format!("incoming {}", d.display())),
@@ -1418,6 +1421,30 @@ async fn a_client_is_swapped_to_another_file() {
         let (r, ..) = ask(req, &s, false).await;
         assert_eq!(r.opcode, EC_OP_FAILED);
         assert_eq!(r.message().as_deref(), Some(why));
+    }
+}
+
+/// A client banned for uploads, and its ban lifted, by ECID, as aMule's
+/// `EC_OP_CLIENT_BAN` and `_UNBAN` take it; an ECID that names no client
+/// fails as aMule's does. The server says it takes them.
+#[tokio::test]
+async fn a_client_is_banned_by_ecid() {
+    let s = Status {
+        waiting_clients: vec![ec::Client {
+            ecid: 9,
+            ip: [10, 0, 0, 9],
+            port: 4662,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    for (op, word) in [(EC_OP_CLIENT_BAN, "ban"), (EC_OP_CLIENT_UNBAN, "unban")] {
+        let (r, _, seen) = ask(Packet::new(op).with(Tag::int(EC_TAG_CLIENT, 9)), &s, false).await;
+        assert_eq!(r.opcode, EC_OP_NOOP);
+        assert_eq!(seen, [format!("{word} 10.0.0.9")]);
+        let (r, ..) = ask(Packet::new(op).with(Tag::int(EC_TAG_CLIENT, 8)), &s, false).await;
+        assert_eq!(r.opcode, EC_OP_FAILED);
+        assert_eq!(r.message().as_deref(), Some("Client not found."));
     }
 }
 

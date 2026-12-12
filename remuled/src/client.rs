@@ -2842,6 +2842,10 @@ pub async fn run(
                             }
                         }
                     }
+                    Some(Control::Ban { ip, ban }) => {
+                        info!("{} client {ip} for uploads, as asked by an external connection.", if ban { "Banned" } else { "Unbanned" });
+                        let _ = cmd.send(Command::Ban { ip, ban });
+                    }
                     Some(Control::ClientHistory(reply)) => {
                         let (tx, rx) = oneshot::channel();
                         if cmd.send(Command::CreditHistory(tx)).is_ok() {

@@ -1131,6 +1131,55 @@ impl Uploader {
         out
     }
 
+    /// `EC_OP_CLIENT_BAN` (`RemoveFromUploadQueue`, then `Ban`): `ip`
+    /// banned for [`crate::bans::BAN_TIME`], as an automatic ban is. A
+    /// slot held from there ends first, so the next in the queue gets it,
+    /// and its connections are hung up, as a banned peer's are when it
+    /// connects; one waiting in the queue leaves it when it next asks.
+    pub fn ban(&mut self, ip: std::net::Ipv4Addr, now: Instant) -> Vec<Action> {
+        self.bans.ban(ip, now);
+        let at = IpAddr::V4(ip);
+        for user in self.queue.users_at(&at) {
+            self.queue.ended_at(&user, now);
+        }
+        let conns: Vec<ConnId> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| p.ip == at)
+            .map(|(&c, _)| c)
+            .collect();
+        let mut out = Vec::new();
+        for conn in conns {
+            out.extend(self.drop_peer(conn, true));
+        }
+        out
+    }
+
+    /// `EC_OP_CLIENT_UNBAN` (`UnBan`): the ban on `ip` lifted, and the
+    /// aggressiveness of the peers from there forgotten, so the next
+    /// request does not ban them again. Nothing for an address that is
+    /// not banned (an unban resets the upload state, which would end a
+    /// slot held now). `true` when there was a ban to lift.
+    pub fn unban(&mut self, ip: std::net::Ipv4Addr) -> bool {
+        if !self.bans.unban(ip) {
+            return false;
+        }
+        let at = IpAddr::V4(ip);
+        let mut users = self.queue.users_at(&at);
+        users.extend(
+            self.peers
+                .values()
+                .filter(|p| p.ip == at)
+                .map(|p| p.user_hash),
+        );
+        for user in users {
+            if let Some(a) = self.aggressive.get_mut(&user) {
+                a.reset();
+            }
+        }
+        true
+    }
+
     /// The connection went (or never came): a browse still waiting fails.
     pub fn closed(&mut self, conn: ConnId) -> Vec<Action> {
         self.drop_peer(conn, false)

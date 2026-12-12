@@ -214,6 +214,8 @@ pub struct BuddyStatus {
 pub struct Status {
     /// `IsTransmitOnlyUploadingClients`, for the incremental update.
     pub only_uploading_clients: bool,
+    /// `IsMediaMetadataAvailable`: aMule's media helper found and working.
+    pub media_available: bool,
     pub ed2k_enabled: bool,
     pub kad_enabled: bool,
     pub server: Option<ServerStatus>,
@@ -828,6 +830,13 @@ pub enum Control {
     Update(oneshot::Sender<crate::ec_update::UpdateData>),
     /// The statistics tree's data ([`crate::ec_stats`]).
     StatsTree(oneshot::Sender<crate::ec_stats::TreeData>),
+    /// `EC_OP_REFRESH_MEDIA_METADATA` (`RefreshMediaMetadata`): the shared
+    /// files named (every one when none is) probed again; how many were
+    /// taken.
+    MediaRefresh {
+        hashes: Vec<Md4Hash>,
+        reply: oneshot::Sender<u32>,
+    },
     /// `EC_OP_CLIENT_BAN` / `EC_OP_CLIENT_UNBAN`: the peer at `ip` banned
     /// for uploads, or its ban lifted.
     Ban {
@@ -1773,7 +1782,11 @@ pub async fn answer(
             crate::friends::link(&mut data.friends, &data.clients);
             (conn.update.reply(&s.downloads, &data, conn.partial), false)
         }
-        EC_OP_GET_PREFERENCES => (lock(conn.prefs).reply(req), false),
+        EC_OP_GET_PREFERENCES => {
+            let mut p = lock(conn.prefs);
+            p.set_media_available(s.media_available);
+            (p.reply(req), false)
+        }
         EC_OP_SET_PREFERENCES => {
             let (
                 before,
@@ -2224,7 +2237,43 @@ pub async fn answer(
         }
         EC_OP_REFRESH_MEDIA_METADATA => {
             let enabled = lock(conn.prefs).media_metadata_enabled();
-            (media_refresh(enabled), false)
+            if !enabled || !s.media_available {
+                return (media_refresh(enabled), false);
+            }
+            let hashes: Vec<Md4Hash> = req
+                .tags
+                .iter()
+                .filter(|t| t.name == EC_TAG_KNOWNFILE)
+                .filter_map(Tag::as_hash)
+                .map(Md4Hash)
+                .collect();
+            let (reply, rx) = oneshot::channel();
+            if control
+                .send(Control::MediaRefresh {
+                    hashes: hashes.clone(),
+                    reply,
+                })
+                .is_err()
+            {
+                return (failed("Already shutting down."), false);
+            }
+            let queued = rx.await.unwrap_or(0);
+            // One file named and not taken: not an audio or video file,
+            // or a download.
+            if hashes.len() == 1 && queued == 0 {
+                return (
+                    failed(
+                        "File is not eligible for media metadata extraction (not an \
+                         audio/video file, or an incomplete download)",
+                    ),
+                    false,
+                );
+            }
+            (
+                Packet::new(EC_OP_NOOP)
+                    .with(Tag::int(EC_TAG_KNOWNFILE_MEDIA_QUEUED, queued.into())),
+                false,
+            )
         }
         // `CKnownFile::VerifyLocalData` on a file still downloading: not
         // checked, and said so.
@@ -2254,8 +2303,8 @@ pub async fn answer(
 }
 
 /// `EC_OP_REFRESH_MEDIA_METADATA`, answered as aMule answers it before
-/// looking at the files: off in the preferences, or (no media probe being
-/// built in) unavailable; each a failure naming the reason.
+/// looking at the files: off in the preferences, or unavailable (no
+/// helper, or its restrictions failed); each a failure naming the reason.
 pub fn media_refresh(enabled: bool) -> Packet {
     if enabled {
         failed(

@@ -240,6 +240,9 @@ pub struct ClientConfig {
     /// `AutoRescanSharedDirs`: the shared folders watched, and reloaded
     /// after changes ([`crate::dir_watch`]).
     pub auto_rescan: bool,
+    /// `/MediaMetadata/Enabled`: the shared files' media metadata read by
+    /// aMule's helper ([`crate::media_probe`]).
+    pub media_metadata: bool,
     /// `FollowSymlinksInShares`: links in the shared folders are followed,
     /// to files and, below recursive roots, to folders.
     pub follow_symlinks: bool,
@@ -689,6 +692,8 @@ fn ec_status(i: EcInputs<'_>) -> Status {
     let downloads = i.download_ids.view(&files, &i.c.temp);
     Status {
         only_uploading_clients: i.c.ec.as_ref().is_some_and(|e| e.only_uploading_clients),
+        // Set by the loop from the media worker.
+        media_available: false,
         // `GetNetworkED2K`, `GetNetworkKademlia`, as now set.
         ed2k_enabled: i.c.ec.as_ref().map_or(!i.c.servers.is_empty(), |e| e.ed2k),
         kad_enabled: i.c.ec.as_ref().map_or(i.c.kad.is_some(), |e| e.kad),
@@ -1456,6 +1461,17 @@ pub async fn run(
     } else {
         None
     };
+    // Media metadata, read by aMule's helper off the loop.
+    let media_state = std::sync::Arc::new(crate::media_probe::MediaState::default());
+    media_state
+        .enabled
+        .store(c.media_metadata, std::sync::atomic::Ordering::SeqCst);
+    let media_jobs = shares.as_ref().map(|s| {
+        let helper = std::env::current_exe()
+            .ok()
+            .and_then(|exe| crate::media_probe::detect(&exe));
+        crate::media_probe::start(s.clone(), media_state.clone(), helper)
+    });
     let mut wanted: Vec<(Md4Hash, u64)> = files.iter().map(|f| (f.hash(), f.size())).collect();
     // `CCanceledFileList`: the downloads the user cancelled.
     let mut canceled = Canceled::load(&c.config);
@@ -2864,6 +2880,32 @@ pub async fn run(
                             }
                         }
                     }
+                    Some(Control::MediaRefresh { hashes, reply }) => {
+                        // `MaybeScheduleMediaProbe(Refresh)`: an audio or
+                        // video file shared whole, whatever it has.
+                        let jobs: crate::media_probe::Refresh = match &shares {
+                            Some(s) => {
+                                let s = s.lock().unwrap_or_else(|e| e.into_inner());
+                                s.files()
+                                    .into_iter()
+                                    .filter(|(f, _)| hashes.is_empty() || hashes.contains(&f.hash))
+                                    .filter(|(f, _)| crate::media_probe::is_candidate(&f.name))
+                                    .map(|(f, p)| (f.hash, p.to_path_buf()))
+                                    .collect()
+                            }
+                            None => Vec::new(),
+                        };
+                        let n = jobs.len() as u32;
+                        if hashes.is_empty() {
+                            info!("Re-extracting media metadata for {n} shared files");
+                        }
+                        if n > 0 {
+                            if let Some(tx) = &media_jobs {
+                                let _ = tx.send(jobs);
+                            }
+                        }
+                        let _ = reply.send(n);
+                    }
                     Some(Control::Ban { ip, ban }) => {
                         info!("{} client {ip} for uploads, as asked by an external connection.", if ban { "Banned" } else { "Unbanned" });
                         let _ = cmd.send(Command::Ban { ip, ban });
@@ -3095,6 +3137,7 @@ pub async fn run(
                         }
                     }
                     Some(Control::Switches(s)) => {
+                        media_state.enabled.store(s.media_metadata, std::sync::atomic::Ordering::SeqCst);
                         c.new_files_paused = s.new_files_paused;
                         c.add_servers_from_server = s.add_servers_from_server;
                         c.add_servers_from_client = s.add_servers_from_client;
@@ -3595,6 +3638,8 @@ pub async fn run(
                                 overhead: c.overhead.totals(),
                             });
                             status.overhead_rate = overhead_rate.sample(&status.overhead);
+                            status.media_available = media_jobs.is_some()
+                                && media_state.available.load(std::sync::atomic::Ordering::SeqCst);
                             // The clients: the upload slots, the peers
                             // waiting for one and the sources' peers, each file by its ECID (a
                             // download's, else the shared file's).

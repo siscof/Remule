@@ -812,7 +812,7 @@ const ROWS: &[Row] = &[
         I(1),
         Rw,
     ),
-    // No media probe is built in.
+    // Whether aMule's media helper was found (set by the daemon).
     row(
         FILES,
         EC_TAG_FILES_MEDIA_METADATA_AVAILABLE,
@@ -1336,6 +1336,8 @@ pub struct Switches {
     pub share_exclude: remule_core::share_exclude::ShareExclude,
     /// `/eMule/UAPPref`
     pub new_auto_up: bool,
+    /// `/MediaMetadata/Enabled`
+    pub media_metadata: bool,
     /// `/eMule/DAPPref`
     pub new_auto_down: bool,
     /// `/eMule/AllocateFullFile`
@@ -1715,6 +1717,7 @@ impl PrefStore {
                 self.int(EC_TAG_DIRECTORIES_EXCLUDE_REGEX) != 0,
             ),
             new_auto_up: self.int(EC_TAG_FILES_NEW_AUTO_UL_PRIO) != 0,
+            media_metadata: self.media_metadata_enabled(),
             new_auto_down: self.int(EC_TAG_FILES_NEW_AUTO_DL_PRIO) != 0,
             alloc_full: self.int(EC_TAG_FILES_ALLOC_FULL_SIZE) != 0,
             sparse: self.int(EC_TAG_FILES_CREATE_NORMAL) == 0,
@@ -1839,6 +1842,20 @@ impl PrefStore {
             advanced_spam: self.int(EC_TAG_MSGFILTER_ADVANCED) != 0,
             captchas: self.int(EC_TAG_MSGFILTER_CAPTCHA) != 0,
         }
+    }
+
+    /// `/MediaMetadata/Enabled` set, for tests that do not read a config.
+    #[cfg(test)]
+    pub(crate) fn set_media_enabled(&mut self, on: bool) {
+        self.values
+            .insert(EC_TAG_FILES_MEDIA_METADATA_ENABLED, Val::I(on.into()));
+    }
+
+    /// `IsMediaMetadataAvailable`, as the daemon finds it: told on the
+    /// Files page (`EC_TAG_FILES_MEDIA_METADATA_AVAILABLE`).
+    pub fn set_media_available(&mut self, on: bool) {
+        self.values
+            .insert(EC_TAG_FILES_MEDIA_METADATA_AVAILABLE, Val::I(on.into()));
     }
 
     /// `/MediaMetadata/Enabled`

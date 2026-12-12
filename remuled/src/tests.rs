@@ -394,6 +394,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         share: Vec::new(),
         share_hidden: false,
         auto_rescan: false,
+        media_metadata: false,
         follow_symlinks: true,
         ipfilter_auto_update: None,
         share_exclude: Default::default(),

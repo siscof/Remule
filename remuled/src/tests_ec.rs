@@ -169,6 +169,7 @@ fn external_connect_is_read_as_amule_reads_it() {
 fn busy() -> Status {
     Status {
         only_uploading_clients: false,
+        media_available: false,
         ed2k_enabled: true,
         kad_enabled: true,
         server: Some(ServerStatus {
@@ -394,6 +395,16 @@ async fn ask(req: Packet, s: &Status, shutting_down: bool) -> (Packet, bool, Vec
                     seen.push("stats tree".to_string());
                 }
                 Control::IpFilterReload => seen.push("ipfilter reload".to_string()),
+                Control::MediaRefresh { hashes, reply } => {
+                    seen.push(format!("media refresh {}", hashes.len()));
+                    // A file of 0xEE is no media file; all is three.
+                    let n = match hashes.as_slice() {
+                        [] => 3,
+                        [h] if h.0 == [0xEE; 16] => 0,
+                        h => h.len() as u32,
+                    };
+                    let _ = reply.send(n);
+                }
                 Control::Ban { ip, ban } => {
                     seen.push(format!("{} {ip}", if ban { "ban" } else { "unban" }))
                 }
@@ -438,7 +449,10 @@ async fn ask(req: Packet, s: &Status, shutting_down: bool) -> (Packet, bool, Vec
         }
         seen
     });
-    let prefs = std::sync::Mutex::new(crate::prefs::PrefStore::default());
+    // aMule's default for media metadata: on.
+    let mut store = crate::prefs::PrefStore::default();
+    store.set_media_enabled(true);
+    let prefs = std::sync::Mutex::new(store);
     let history = std::sync::Mutex::new(crate::graphs::History::new());
     let mut cv = ec::ConnView {
         log: crate::applog::global().cursor(),
@@ -1422,6 +1436,41 @@ async fn a_client_is_swapped_to_another_file() {
         assert_eq!(r.opcode, EC_OP_FAILED);
         assert_eq!(r.message().as_deref(), Some(why));
     }
+}
+
+/// `EC_OP_REFRESH_MEDIA_METADATA` with a helper: every shared file (how
+/// many were taken told in `EC_TAG_KNOWNFILE_MEDIA_QUEUED`), or those
+/// named; one named that is no media file refused with aMule's reason.
+/// Without a helper, unavailable.
+#[tokio::test]
+async fn media_metadata_is_refreshed_where_a_helper_is() {
+    let mut s = Status::default();
+    let ask_refresh = |hashes: &[u8]| {
+        let mut p = Packet::new(EC_OP_REFRESH_MEDIA_METADATA);
+        for h in hashes {
+            p = p.with(Tag::hash(EC_TAG_KNOWNFILE, [*h; 16]));
+        }
+        p
+    };
+    let (r, ..) = ask(ask_refresh(&[]), &s, false).await;
+    assert_eq!(r.opcode, EC_OP_FAILED);
+    assert!(r.message().unwrap().contains("unavailable"), "{r:?}");
+    s.media_available = true;
+    let (r, _, seen) = ask(ask_refresh(&[]), &s, false).await;
+    assert_eq!(r.opcode, EC_OP_NOOP);
+    assert_eq!(
+        r.tag(EC_TAG_KNOWNFILE_MEDIA_QUEUED).map(Tag::as_int),
+        Some(3)
+    );
+    assert_eq!(seen, ["media refresh 0"]);
+    let (r, ..) = ask(ask_refresh(&[1, 2]), &s, false).await;
+    assert_eq!(
+        r.tag(EC_TAG_KNOWNFILE_MEDIA_QUEUED).map(Tag::as_int),
+        Some(2)
+    );
+    let (r, ..) = ask(ask_refresh(&[0xEE]), &s, false).await;
+    assert_eq!(r.opcode, EC_OP_FAILED);
+    assert!(r.message().unwrap().starts_with("File is not eligible"));
 }
 
 /// A client banned for uploads, and its ban lifted, by ECID, as aMule's

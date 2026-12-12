@@ -267,6 +267,138 @@ pub fn is_candidate(name: &str) -> bool {
     )
 }
 
+/// How often the shared files are walked for files to probe.
+pub const WALK_EVERY: Duration = Duration::from_secs(10);
+
+/// The media worker's state the daemon reads and sets.
+#[derive(Debug, Default)]
+pub struct MediaState {
+    /// `/MediaMetadata/Enabled`.
+    pub enabled: std::sync::atomic::AtomicBool,
+    /// `IsMediaMetadataAvailable`: a helper found, and not turned off by a
+    /// failed setup.
+    pub available: std::sync::atomic::AtomicBool,
+}
+
+/// `MaybeScheduleMediaProbe`'s gate for a walk (`MediaProbeMode::Normal`):
+/// an audio or video file without metadata (or whose failure was the old
+/// ffprobe's, retried once), and not found unusable before.
+pub fn wants_probe(f: &ed2k_formats::known_met::KnownFile) -> bool {
+    let failed = f.media_probe_failed();
+    is_candidate(&f.name) && (!f.media().is_known() || failed == 1) && failed != 2
+}
+
+/// A request for the worker: probe these files again, gate or not
+/// (`MediaProbeMode::Refresh`).
+pub type Refresh = Vec<(ed2k_types::Md4Hash, PathBuf)>;
+
+/// `CMediaProbeThread`: one thread that probes the shared files, one at a
+/// time, off the client's loop: every [`WALK_EVERY`] those the gate wants
+/// (each tried once a run; a missing helper or a timeout is tried again
+/// at the next start, as aMule retries them at the next reload), and at
+/// once those a refresh names. A result is written into the file's record
+/// (`known.met`); a verdict on the file marks it unusable.
+pub fn start(
+    shares: std::sync::Arc<std::sync::Mutex<remule_core::shared::SharedFiles>>,
+    state: std::sync::Arc<MediaState>,
+    helper: Option<PathBuf>,
+) -> std::sync::mpsc::Sender<Refresh> {
+    use std::sync::atomic::Ordering;
+    let (tx, rx) = std::sync::mpsc::channel::<Refresh>();
+    state.available.store(helper.is_some(), Ordering::SeqCst);
+    if helper.is_none() {
+        tracing::info!("Media metadata: the helper (amule-media-probe) was not found; extraction is unavailable");
+    }
+    std::thread::Builder::new()
+        .name("media-probe".into())
+        .spawn(move || {
+            let Some(helper) = helper else {
+                // Nothing to do, but refreshes are taken (and answered by
+                // the daemon as unavailable).
+                while rx.recv().is_ok() {}
+                return;
+            };
+            let mut tried = std::collections::HashSet::new();
+            loop {
+                let jobs: Refresh = match rx.recv_timeout(WALK_EVERY) {
+                    Ok(jobs) => jobs,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if !state.enabled.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        let s = shares.lock().unwrap_or_else(|e| e.into_inner());
+                        s.files()
+                            .into_iter()
+                            .filter(|(f, _)| !tried.contains(&f.hash) && wants_probe(f))
+                            .map(|(f, p)| (f.hash, p.to_path_buf()))
+                            .collect()
+                    }
+                    Err(_) => return,
+                };
+                let (mut probed, mut failed) = (0u32, 0u32);
+                for (hash, path) in jobs {
+                    if !state.enabled.load(Ordering::SeqCst)
+                        || !state.available.load(Ordering::SeqCst)
+                    {
+                        break;
+                    }
+                    tried.insert(hash);
+                    let outcome = probe(&helper, &path, TIMEOUT);
+                    if outcome == Outcome::Vanished {
+                        continue;
+                    }
+                    probed += 1;
+                    let mut s = shares.lock().unwrap_or_else(|e| e.into_inner());
+                    match &outcome {
+                        Outcome::Extracted(m) => {
+                            if let Some(f) = s.get_mut(&hash) {
+                                f.set_media(m);
+                            }
+                        }
+                        o => {
+                            failed += 1;
+                            if o.is_file_verdict() {
+                                if let Some(f) = s.get_mut(&hash) {
+                                    f.mark_media_probe_failed();
+                                }
+                            }
+                            match o {
+                                Outcome::SetupFailed(why) => {
+                                    state.available.store(false, Ordering::SeqCst);
+                                    tracing::info!("Media metadata extraction disabled until restart: {why}");
+                                }
+                                Outcome::Unavailable(why) => tracing::info!(
+                                    "Media metadata: no result for {}: {why}",
+                                    path.display()
+                                ),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if probed > 0 {
+                    let mut s = shares.lock().unwrap_or_else(|e| e.into_inner());
+                    if s.is_dirty() {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_secs() as u32);
+                        if let Err(e) = s.save(now) {
+                            tracing::warn!("known.met: {e}");
+                        }
+                    }
+                    drop(s);
+                    if failed > 0 {
+                        tracing::info!("Finished extracting media metadata from {probed} shared files ({failed} failed)");
+                    } else {
+                        tracing::info!("Finished extracting media metadata from {probed} shared files");
+                    }
+                }
+            }
+        })
+        .expect("the media probe thread starts");
+    tx
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,6 +516,59 @@ mod tests {
         );
         assert!(Outcome::NoUsableMetadata.is_file_verdict());
         assert!(!Outcome::Cancelled.is_file_verdict());
+
+        // The worker: a refresh probes the shared file, its record gets the
+        // metadata, and known.met is written; a file the helper finds
+        // nothing in is marked, and the walk's gate then passes it over.
+        use remule_core::shared::SharedFiles;
+        use std::sync::{Arc, Mutex};
+        let config = dir.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        let mut s = SharedFiles::load(&config).unwrap();
+        let h = SharedFiles::hash(&file).unwrap();
+        s.add_hashed(&file, &h, 1, 1);
+        let shares = Arc::new(Mutex::new(s));
+        let state = Arc::new(MediaState::default());
+        state
+            .enabled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let tx = start(shares.clone(), state.clone(), Some(ok.clone()));
+        assert!(state.available.load(std::sync::atomic::Ordering::SeqCst));
+        tx.send(vec![(h.ed2k, file.clone())]).unwrap();
+        let mut got = None;
+        for _ in 0..100 {
+            let s = shares.lock().unwrap();
+            let m = s.get(&h.ed2k).unwrap().0.media();
+            if m.is_known() {
+                got = Some(m);
+                break;
+            }
+            drop(s);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let m = got.expect("the metadata landed");
+        assert_eq!((m.length, m.codec.as_str()), (241, "mp3"));
+        let s = shares.lock().unwrap();
+        assert!(!wants_probe(s.get(&h.ed2k).unwrap().0), "probed already");
+        drop(s);
+        let mut known = None;
+        for _ in 0..100 {
+            use ed2k_formats::known_met::{KnownFile, KnownMet};
+            let saved = std::fs::read(config.join("known.met"))
+                .ok()
+                .and_then(|b| KnownMet::read(&b).ok());
+            if saved.is_some_and(|k| {
+                k.records.iter().any(|r| {
+                    KnownFile::from_record(r)
+                        .is_ok_and(|f| f.hash == h.ed2k && f.media().is_known())
+                })
+            }) {
+                known = Some(());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(known.is_some(), "known.met has it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

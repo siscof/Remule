@@ -264,6 +264,10 @@ enum Command {
         /// Add them paused, to be resumed by hand.
         #[arg(long)]
         paused: bool,
+        /// The folder is MLDonkey's (usually ~/.mldonkey): its files.ini's
+        /// eD2k downloads are imported, as aMule's mldonkey_importer does
+        #[arg(long)]
+        mldonkey: bool,
         /// Put them in this download category (its number; 0, the default,
         /// keeps each one's own).
         #[arg(long, default_value_t = 0)]
@@ -550,7 +554,26 @@ fn main() -> ExitCode {
             remove_source,
             paused,
             category,
+            mldonkey,
         } => {
+            if mldonkey {
+                let Some(temp) = temp else {
+                    eprintln!(
+                        "remule: You must specify the aMule temp folder for output (--temp)."
+                    );
+                    return ExitCode::from(2);
+                };
+                return match remule_cli::mldonkey::import(&from, &temp) {
+                    Ok(said) => {
+                        said.iter().for_each(|l| println!("{l}"));
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("remule: {e}");
+                        ExitCode::from(1)
+                    }
+                };
+            }
             match import::run(import::ImportArgs {
                 from,
                 list,

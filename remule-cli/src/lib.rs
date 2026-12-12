@@ -9,6 +9,7 @@ pub mod ed2k;
 pub mod import;
 pub mod inspect;
 pub mod kad;
+pub mod mldonkey;
 pub mod server;
 pub mod share;
 pub mod view;

@@ -207,7 +207,11 @@ impl Credits {
         m.version = u.version;
         m.client_soft = u.client_soft;
         m.mod_version.clone_from(&u.mod_version);
-        m.source_from = u.source_from;
+        // A client that only downloads from us has no origin (`SF_NONE`):
+        // it does not replace the one saved (aMule-org #2683).
+        if u.source_from != 0 {
+            m.source_from = u.source_from;
+        }
         m.obfuscation = u.obfuscation;
     }
 

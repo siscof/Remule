@@ -1910,3 +1910,21 @@ fn a_suspended_upload_goes_back_in_the_queue() {
         "no slot now"
     );
 }
+
+/// aMule-org #2683: a client found on Kad keeps that origin when it comes
+/// back only to download from us (its hello names none, `SF_NONE`).
+#[test]
+fn a_known_clients_origin_outlives_a_visit_as_a_downloader() {
+    use crate::credits::{Credits, MetaUpdate};
+    let dir = TempDir::new("credits-origin");
+    let mut c = Credits::load(&dir.0, 1_700_000_000).unwrap();
+    let a = Md4Hash([0xA; 16]);
+    let found = MetaUpdate {
+        source_from: 2,
+        ..Default::default()
+    };
+    c.update_meta(&a, &found, 1_700_000_100, true);
+    c.update_meta(&a, &MetaUpdate::default(), 1_700_000_200, true);
+    let origin = c.history()[0].1.as_ref().unwrap().source_from;
+    assert_eq!(origin, 2);
+}

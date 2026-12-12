@@ -415,6 +415,38 @@ fn index_files_round_trip() {
     assert!(Index::new(me).read_keyword_file(&bad, NOW).is_err());
 }
 
+/// aMule-org #2771: a keyword entry saved with no publisher left (aMule
+/// before the fix could save one) is read past, not kept; the next entry
+/// still is.
+#[test]
+fn a_saved_keyword_entry_without_publishers_is_skipped() {
+    use ed2k_codec::io::{LenField, StrEncoding};
+    use ed2k_codec::tag::write_kad_list;
+    use ed2k_codec::Writer;
+    let me = UInt128::new(77);
+    let mut w = Writer::new();
+    w.u32(3)
+        .u32((NOW + 3600) as u32)
+        .uint128(me)
+        .u32(1)
+        .uint128(UInt128::new(10))
+        .u32(1)
+        .uint128(UInt128::new(1))
+        .u32(2);
+    for (name, publishers) in [("lone.iso", 0u32), ("kept.iso", 1)] {
+        w.u32((NOW + 3600) as u32).u32(1);
+        w.string(name, StrEncoding::Utf8, LenField::U16).u32(1);
+        w.u32(publishers);
+        for _ in 0..publishers {
+            w.u32(ip(1, 1, 1, 1)).u32(NOW as u32);
+        }
+        write_kad_list(&mut w, &[s(tag::FILENAME, name), i(tag::FILESIZE, 1000)]).unwrap();
+    }
+    let mut x = Index::new(me);
+    x.read_keyword_file(&w.into_bytes(), NOW).unwrap();
+    assert_eq!(x.stats().keywords, 1);
+}
+
 // ---------------------------------------------------------------- flood protection
 
 #[test]

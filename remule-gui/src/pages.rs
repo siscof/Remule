@@ -1399,11 +1399,15 @@ impl App {
                 if r.clicked() {
                     pick = Some(t.id);
                 }
+                // `CSearchDlg`'s "Load into search form": its words and
+                // kind, for a search (not a browse, nor a related one); a
+                // double-click on the tab does it too (aMule-org #2805).
+                let kind = model::SearchKind::from_code(t.kind);
+                let loadable = !t.is_browse() && !t.name.starts_with(RELATED_PREFIX);
+                if r.double_clicked() && loadable {
+                    load = kind.map(|k| (t.name.clone(), k));
+                }
                 r.context_menu(|ui| {
-                    // `CSearchDlg`'s "Load into search form": its words and
-                    // kind, for a search (not a browse, nor a related one).
-                    let kind = model::SearchKind::from_code(t.kind);
-                    let loadable = !t.is_browse() && !t.name.starts_with(RELATED_PREFIX);
                     if ui
                         .add_enabled(
                             loadable && kind.is_some(),

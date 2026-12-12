@@ -457,6 +457,54 @@ fn self_exe() -> PathBuf {
     std::env::current_exe().unwrap_or_default()
 }
 
+/// "Run webserver?": amuleweb started once, pointed at aMule's config
+/// file and handed its own token (not started without one), and let go
+/// of (its token cleared) when `stop` says so or it ends. Not restarted.
+pub async fn run_amuleweb(
+    s: HelperSettings,
+    config_dir: PathBuf,
+    creds: SharedCreds,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let Some(exe) = resolve(
+        &s.web_path,
+        &self_exe(),
+        &std::env::var("PATH").unwrap_or_default(),
+    ) else {
+        tracing::warn!(
+            "Not starting {}: it is neither next to aMule nor on PATH.",
+            s.web_path
+        );
+        return;
+    };
+    if !issue_token(&config_dir, &creds, Which::Web) {
+        tracing::warn!("Could not prepare the amuleweb EC token.");
+        tracing::warn!(
+            "Could not prepare the amuleweb authentication token. The web server was not started."
+        );
+        return;
+    }
+    let mut child = match spawn(&exe, &amuleweb_args(&config_dir)) {
+        Ok(c) => c,
+        Err(e) => {
+            clear_token(&config_dir, &creds, Which::Web);
+            tracing::warn!(
+                "You requested to run web server on startup, but the amuleweb binary cannot be run ({e}). Please install the package containing aMule web server."
+            );
+            return;
+        }
+    };
+    tracing::info!("web server running on pid {}", child.id().unwrap_or(0));
+    tokio::select! {
+        _ = child.wait() => {}
+        _ = stopped(&mut stop) => {
+            let _ = child.kill().await;
+        }
+    }
+    // `OnAmulewebTerminated`.
+    clear_token(&config_dir, &creds, Which::Web);
+}
+
 /// `StartAmuleApi` with the daemon: amuleapi run (its token issued), and
 /// let go of (its token cleared) when `stop` says so or it ends.
 pub async fn run_amuleapi(
@@ -639,6 +687,39 @@ exit 3
         assert_eq!(starts, 2, "started again after failing");
         tx.send(true).unwrap();
         run.await.unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn amuleweb_is_started_with_its_own_token() {
+        let d = std::env::temp_dir().join(format!("remuled-run-web-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let exe = fake_helper(&d, "amuleweb", WEB_TOKEN_FILE);
+        let creds: SharedCreds = std::sync::Arc::new(std::sync::RwLock::new(
+            remule_ec::server::Credentials::new(None),
+        ));
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let s = HelperSettings {
+            web_enabled: true,
+            web_path: exe.display().to_string(),
+            ..Default::default()
+        };
+        let run = tokio::spawn(run_amuleweb(s, d.clone(), creds.clone(), rx));
+        let args = wait_for(&d.join("amuleweb.args")).await;
+        assert_eq!(
+            args.trim(),
+            format!("--amule-config-file={}", d.join("amule.conf").display())
+        );
+        let token = wait_for(&d.join("amuleweb.token")).await;
+        {
+            let c = creds.read().unwrap();
+            assert!(c.web_token.as_ref().unwrap().matches(token.trim()));
+            assert!(c.api_token.is_none(), "amuleapi's is apart");
+        }
+        tx.send(true).unwrap();
+        run.await.unwrap();
+        assert!(creds.read().unwrap().web_token.is_none());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

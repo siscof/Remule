@@ -1769,6 +1769,14 @@ pub async fn run(
                 Ok(SocketAddr::V4(a)) => Some(a),
                 _ => None,
             };
+            if c.helpers.web_enabled {
+                tokio::spawn(crate::helpers::run_amuleweb(
+                    c.helpers.clone(),
+                    c.config.clone(),
+                    creds.clone(),
+                    helpers_stop.subscribe(),
+                ));
+            }
             if c.helpers.api_enabled {
                 tokio::spawn(crate::helpers::run_amuleapi(
                     c.helpers.clone(),

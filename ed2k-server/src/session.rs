@@ -341,7 +341,8 @@ impl Session {
         if first {
             let public_ip = c
                 .reported_ip
-                .filter(|_| is_low_id(c.id))
+                // Equal to our LowID, the server echoed the ID, not our IP.
+                .filter(|&ip| is_low_id(c.id) && ip != c.id)
                 .map(packets::id_to_ip);
             out.events.push(Event::LoggedIn {
                 id: c.id,

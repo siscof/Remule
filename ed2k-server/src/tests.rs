@@ -336,6 +336,18 @@ fn other_server_packets() {
             obfuscation_port: Some(4665),
         })
     );
+    // An address ending in .0 (10.0.132.0) reads as a LowID but is ours.
+    let mut dot_zero = Writer::new();
+    dot_zero
+        .u32(7)
+        .u32(0x0501)
+        .u32(4661)
+        .u32(0x0084_000A)
+        .u32(4665);
+    let ServerPacket::IdChange(c) = id(dot_zero.into_bytes()) else {
+        panic!()
+    };
+    assert_eq!(c.reported_ip, Some(0x0084_000A));
     assert!(packets::parse(server(Opcode::IdChange, vec![1, 2])).is_err());
 
     let mut m = vec![0, 0];
@@ -439,6 +451,28 @@ fn session_login_and_refusal() {
     );
     // Once logged in, ask for servers.
     assert_eq!(out.send, [packets::get_server_list()]);
+    // A LowID told an address ending in .0 takes it; one told its own ID
+    // back takes none (the server echoed the ID, not the address).
+    for (reported, public) in [
+        (0x0084_000A, Some(Ipv4Addr::new(10, 0, 132, 0))),
+        (1234, None),
+    ] {
+        let mut s = session();
+        s.start().unwrap();
+        let out = s.handle(ServerPacket::IdChange(IdChange {
+            id: 1234,
+            reported_ip: Some(reported),
+            ..Default::default()
+        }));
+        assert_eq!(
+            out.events[0],
+            Event::LoggedIn {
+                id: 1234,
+                low_id: true,
+                public_ip: public
+            }
+        );
+    }
     assert!(s.supports_large_files());
     let out = s.handle(ServerPacket::IdChange(IdChange {
         id: 0x0403_0201,

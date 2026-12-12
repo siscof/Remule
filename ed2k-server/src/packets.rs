@@ -409,7 +409,9 @@ pub fn parse(mut packet: Packet) -> Result<ServerPacket, BadPacket> {
             }
             if p.len() >= 20 {
                 let ip = r.u32().map_err(&e)?;
-                c.reported_ip = (!is_low_id(ip)).then_some(ip);
+                // An address, not an ID: one ending in .0 reads as a
+                // LowID but is ours (aMule-org #2870); 0 is none.
+                c.reported_ip = (ip != 0).then_some(ip);
                 c.obfuscation_port = Some(r.u32().map_err(&e)?);
             }
             ServerPacket::IdChange(c)

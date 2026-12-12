@@ -1727,3 +1727,20 @@ fn a_downloads_checked_part_uploads_to_a_peer() {
     pf.flush().unwrap();
     assert_eq!(pf.part_status(), parts(3, &[1]));
 }
+
+/// `SuspendUpload(file, false)`: a peer whose file cannot be read for now
+/// (a download completing) loses its slot but keeps its place in the queue.
+#[test]
+fn a_suspended_upload_goes_back_in_the_queue() {
+    let t0 = Instant::now();
+    let mut queue = two_slots();
+    assert_eq!(ask(&mut queue, asker(1), t0), Answer::Slot);
+    assert_eq!(queue.slot_count(), 1);
+    assert!(queue.suspend(&asker(1).user_hash, t0 + Duration::from_secs(1)));
+    assert_eq!(queue.slot_count(), 0);
+    assert_eq!(queue.waiting_count(), 1, "waiting, not dropped");
+    assert!(
+        !queue.suspend(&asker(1).user_hash, t0 + Duration::from_secs(2)),
+        "no slot now"
+    );
+}

@@ -924,10 +924,25 @@ impl Uploader {
                         .or_else(|| s.partial(&hash).map(|p| p.info.name.clone()))
                         .unwrap_or_default();
                     for b in blocks {
-                        let Ok(data) = s.read_block(&hash, b.clone()) else {
+                        let data = match s.read_block(&hash, b.clone()) {
+                            Ok(d) => d,
+                            // Neither shared nor a download any more: a
+                            // download completing, its parts not yet shared
+                            // as the whole file (`SuspendUpload`): back in
+                            // the queue until it is.
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                if self.queue.suspend(&p.user_hash, now) {
+                                    send.push(p.session.end_slot());
+                                } else {
+                                    close = true;
+                                }
+                                break;
+                            }
                             // A read error ends the slot (`m_bIOError`).
-                            close = true;
-                            break;
+                            Err(_) => {
+                                close = true;
+                                break;
+                            }
                         };
                         let n = data.len() as u64;
                         s.add_transferred(&hash, n, unix_now());

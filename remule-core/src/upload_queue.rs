@@ -649,6 +649,30 @@ impl UploadQueue {
         Some(QueueAction::TakeSlot(*hash))
     }
 
+    /// `SuspendUpload(hash, false)`: the slot of `user` is ended and the
+    /// peer put back in the queue, to be given one again once the file can
+    /// be read (a download completing, between its `.part` and the shared
+    /// file). False when it had no slot.
+    pub fn suspend(&mut self, user: &Md4Hash, now: Instant) -> bool {
+        let Some(i) = self.slots.iter().position(|s| &s.asker.user_hash == user) else {
+            return false;
+        };
+        let s = self.slots.remove(i);
+        self.count_ended(&s, now);
+        let connected = self.connected.get(user).copied().unwrap_or(false);
+        self.waiting.push(Waiting {
+            asker: s.asker,
+            file: s.file,
+            priority: s.priority,
+            auto_priority: false,
+            wait_start: now,
+            last_request: now,
+            connected,
+            add_next_connect: false,
+        });
+        true
+    }
+
     /// The slot ended (`RemoveFromUploadQueue`): the peer cancelled or
     /// finished, or its connection went. It is not put back in the queue.
     pub fn ended(&mut self, hash: &Md4Hash) -> bool {

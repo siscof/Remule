@@ -427,6 +427,24 @@ fn categories_are_created_updated_deleted_and_saved() {
         }
     ));
     assert_eq!(s.category_count(), 3);
+    // `MaxCategories`: 99 with the default one, then refused.
+    {
+        let d2 = TempDir::new("cats-max");
+        let mut full = store(&d2.0);
+        for i in 1..crate::prefs::MAX_CATEGORIES {
+            full.create_category(&category(0, &format!("C{i}"), ""));
+        }
+        assert_eq!(full.category_count(), 99);
+        assert_eq!(
+            full.create_category(&category(0, "One too many", "")),
+            CategoryResult::Refused {
+                index: None,
+                folder: None,
+                message: "Only 99 categories are supported.",
+            }
+        );
+        assert_eq!(full.category_count(), 99);
+    }
     // `GetCatPath`: where each one's downloads go (the default's empty:
     // the incoming folder).
     assert_eq!(

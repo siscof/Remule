@@ -1237,6 +1237,10 @@ pub struct Category {
     pub prio: u8,
 }
 
+/// `CPreferences::MaxCategories`: the categories there may be, the default
+/// one included.
+pub const MAX_CATEGORIES: usize = 99;
+
 /// What a category command answers.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CategoryResult {
@@ -1510,6 +1514,16 @@ impl PrefStore {
     /// `EC_OP_CREATE_CATEGORY`: a new category, its folder inside the
     /// allowed roots (none given: the incoming folder).
     pub fn create_category(&mut self, t: &Tag) -> CategoryResult {
+        // `CPreferences::MaxCategories` (aMule-org #2766): 99, the default
+        // one included, where the GUIs stop; past 255 an index would wrap
+        // onto the default category.
+        if self.categories.len() >= MAX_CATEGORIES {
+            return CategoryResult::Refused {
+                index: None,
+                folder: None,
+                message: "Only 99 categories are supported.",
+            };
+        }
         let mut new = Self::category_of(t);
         if !new.path.is_empty() {
             match self.allowed(&new.path) {

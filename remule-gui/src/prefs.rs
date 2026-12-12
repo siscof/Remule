@@ -932,6 +932,29 @@ pub fn plain_name(name: &str) -> bool {
 }
 
 /// The Security page's fields.
+const CONFIRM_REQUIRED: &str = "confirm_require_obfuscation";
+
+/// What turning "Accept only obfuscated connections" on costs, as aMule
+/// says it (aMule-org #2726).
+pub const REQUIRE_OBFUSCATION_WARNING: &str = "With this option, the daemon connects only to \
+     peers and servers that support protocol obfuscation. You lose:\n\n\
+     - every peer that cannot obfuscate, in both directions;\n\
+     - sources whose obfuscation support it cannot learn, such as sources found on other \
+     servers;\n\
+     - servers that do not support obfuscation;\n\
+     - if both your TCP and UDP ports are firewalled: only peers with NAT traversal can \
+     reach you through Kad over IPv4, and none if the daemon has no NAT traversal;\n\
+     - NAT traversal with peers and servers that cannot obfuscate.\n\n\
+     Downloads can get slower, most of all with a LowID. Turn it on?";
+
+/// The obfuscation flags as the core reads them, a chain (aMule-org
+/// #2745): asking needs support, accepting only obfuscated needs asking.
+/// One stored on below one off is shown, and sent, off.
+pub fn obfuscation_in_effect(s: &mut SecurityPrefs) {
+    s.obfuscation_requested &= s.obfuscation_supported;
+    s.obfuscation_required &= s.obfuscation_requested;
+}
+
 pub fn security_fields(ui: &mut Ui, s: &mut SecurityPrefs) {
     ui.strong("IP filter");
     ui.checkbox(&mut s.filter_clients, "Filter clients");
@@ -957,16 +980,56 @@ pub fn security_fields(ui: &mut Ui, s: &mut SecurityPrefs) {
     ui.checkbox(&mut s.filter_system, "Also use the system-wide filter");
     ui.separator();
     ui.strong("Protocol obfuscation");
+    obfuscation_in_effect(s);
     ui.checkbox(&mut s.obfuscation_supported, "Support obfuscation");
     ui.add_enabled_ui(s.obfuscation_supported, |ui| {
-        ui.checkbox(&mut s.obfuscation_requested, "Ask for obfuscation");
+        // Not turned off while "Accept only" stands on it.
+        ui.add_enabled_ui(!s.obfuscation_required, |ui| {
+            ui.checkbox(&mut s.obfuscation_requested, "Ask for obfuscation");
+        });
         ui.add_enabled_ui(s.obfuscation_requested, |ui| {
-            ui.checkbox(
-                &mut s.obfuscation_required,
-                "Accept only obfuscated connections",
-            );
+            let mut on = s.obfuscation_required;
+            if ui
+                .checkbox(&mut on, "Accept only obfuscated connections")
+                .changed()
+            {
+                if on {
+                    // Asked first (aMule-org #2726); off until Yes.
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(egui::Id::new(CONFIRM_REQUIRED), true));
+                } else {
+                    s.obfuscation_required = false;
+                }
+            }
         });
     });
+    let asking = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(egui::Id::new(CONFIRM_REQUIRED)))
+        .unwrap_or(false);
+    if asking {
+        let mut answer = None;
+        egui::Window::new("Accept only obfuscated connections?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ui.ctx(), |ui| {
+                ui.label(REQUIRE_OBFUSCATION_WARNING);
+                ui.horizontal(|ui| {
+                    if ui.button("Yes").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("No").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        if let Some(yes) = answer {
+            s.obfuscation_required = yes;
+            ui.ctx()
+                .data_mut(|d| d.remove::<bool>(egui::Id::new(CONFIRM_REQUIRED)));
+        }
+    }
     ui.separator();
     ui.checkbox(&mut s.secure_ident, "Secure user identification");
     ui.horizontal(|ui| {
@@ -1547,7 +1610,28 @@ pub fn from_megabits(rate: f64, maximum: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{from_megabits, to_megabits};
+    use super::{from_megabits, obfuscation_in_effect, to_megabits};
+
+    /// aMule-org #2745: a flag stored on below one that is off is off.
+    #[test]
+    fn obfuscation_flags_show_as_in_effect() {
+        let mut s = remule_ec::model::SecurityPrefs {
+            obfuscation_supported: false,
+            obfuscation_requested: true,
+            obfuscation_required: true,
+            ..Default::default()
+        };
+        obfuscation_in_effect(&mut s);
+        assert!(!s.obfuscation_requested && !s.obfuscation_required);
+        let mut s = remule_ec::model::SecurityPrefs {
+            obfuscation_supported: true,
+            obfuscation_requested: false,
+            obfuscation_required: true,
+            ..Default::default()
+        };
+        obfuscation_in_effect(&mut s);
+        assert!(s.obfuscation_supported && !s.obfuscation_required);
+    }
 
     #[test]
     fn the_tweaks_page_resets_to_amules_defaults() {

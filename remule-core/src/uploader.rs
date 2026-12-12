@@ -560,11 +560,38 @@ impl Uploader {
             .collect()
     }
 
+    /// The key a peer has in the upload queue (and its callbacks): its user
+    /// hash; for one with no identity (`!HasValidHash`: zeros, or the bare
+    /// eMule marker), its address and port, so that two such peers are two
+    /// clients (aMule-org #2797 keeps one waiting entry per client object).
+    pub(crate) fn queue_key(hello: &Hello, ip: IpAddr) -> Md4Hash {
+        if !hello.user_hash.is_bad_user_hash() {
+            return hello.user_hash;
+        }
+        let mut k = [0xA5u8; 16];
+        let octets = match ip {
+            IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
+            IpAddr::V6(v6) => v6.octets(),
+        };
+        // An MD4 of where it is: never a bad hash, as near never a real one.
+        use md4::{Digest, Md4};
+        let mut d = Md4::new();
+        d.update(b"remule: no user hash");
+        d.update(octets);
+        d.update(hello.port.to_le_bytes());
+        k.copy_from_slice(&d.finalize());
+        if Md4Hash(k).is_bad_user_hash() {
+            k[0] = 1;
+        }
+        Md4Hash(k)
+    }
+
     /// A peer connected to us and said hello, and it is not a source of
     /// ours calling back: answer it and serve it.
     pub fn accept(&mut self, conn: ConnId, hello: Hello, ip: IpAddr, now: Instant) -> Vec<Action> {
         let mut out = Vec::new();
-        let user_hash = hello.user_hash;
+        let real_hash = hello.user_hash;
+        let user_hash = Self::queue_key(&hello, ip);
         let Ok((mut session, output)) = UploadSession::accepted(self.ours.clone(), hello) else {
             out.push(Action::Close { conn });
             return out;
@@ -579,10 +606,10 @@ impl Uploader {
             }
             out.extend(peer_hello(&peer, ip));
         }
-        if let Some(cfg) = self.ident_config(&user_hash, ip) {
+        if let Some(cfg) = self.ident_config(&real_hash, ip) {
             send.extend(
                 session
-                    .start_secure_ident(cfg, challenge(now, &user_hash))
+                    .start_secure_ident(cfg, challenge(now, &real_hash))
                     .send,
             );
         }
@@ -715,7 +742,7 @@ impl Uploader {
         }
         let obfuscate = self.obfuscate_for(hello);
         self.callbacks.insert(
-            hello.user_hash,
+            Self::queue_key(hello, ip),
             Callback {
                 addr: SocketAddr::new(ip, hello.port),
                 obfuscate,
@@ -952,8 +979,10 @@ impl Uploader {
                         send.extend(p.session.block_packets(b, &data, self.rate as u32, &name));
                         self.sent_total += n;
                         self.window.1 += n;
+                        // Credits by the hello's hash (none without one).
                         if let Some(c) = self.credits.as_mut() {
-                            c.add_uploaded(&p.user_hash, n, unix_now());
+                            let who = p.session.peer().map_or(p.user_hash, |h| h.user_hash);
+                            c.add_uploaded(&who, n, unix_now());
                         }
                         if let Some(QueueAction::TakeSlot(_)) =
                             self.queue.sent(&p.user_hash, n, now)
@@ -1011,7 +1040,7 @@ impl Uploader {
                 Event::Handshake(h) => {
                     let ip = p.ip;
                     if p.user_hash == Md4Hash([0; 16]) {
-                        p.user_hash = h.user_hash;
+                        p.user_hash = Self::queue_key(&h, ip);
                         self.remember_callback(&h, ip);
                     }
                     self.record_meta(&h, ip);

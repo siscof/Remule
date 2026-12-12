@@ -1147,6 +1147,58 @@ fn a_client_is_banned_and_unbanned_as_asked() {
     assert!(!bans.is_banned(ip, at + Duration::from_secs(1)));
 }
 
+/// A peer with no identity (the bare eMule marker for a user hash) is
+/// keyed in the upload queue by where it is, so that two of them are two
+/// clients (aMule-org #2797, #2566); one with a hash by its hash. No
+/// credits are kept for it.
+#[test]
+fn peers_without_a_user_hash_wait_apart() {
+    use crate::uploader::Uploader;
+    let mut marker = [0u8; 16];
+    marker[5] = 0x0E;
+    marker[14] = 0x6F;
+    let hello =
+        |hash: [u8; 16], port: u16| ed2k_peer::Hello::amule(Md4Hash(hash), 0x0900_000A, port, "x");
+    let a = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    let b = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let ka = Uploader::queue_key(&hello(marker, 4662), a);
+    let kb = Uploader::queue_key(&hello(marker, 4662), b);
+    assert_ne!(ka, kb);
+    assert!(!ka.is_bad_user_hash());
+    assert_eq!(
+        ka,
+        Uploader::queue_key(&hello(marker, 4662), a),
+        "the same again"
+    );
+    assert_ne!(
+        ka,
+        Uploader::queue_key(&hello(marker, 4663), a),
+        "another port"
+    );
+    assert_eq!(
+        Uploader::queue_key(&hello([7; 16], 4662), a),
+        Md4Hash([7; 16])
+    );
+    // Both wait, apart.
+    let mut q = two_slots();
+    let t = Instant::now();
+    let asker_at = |key: Md4Hash, ip: IpAddr| Asker {
+        user_hash: key,
+        ip,
+        ..asker(1)
+    };
+    ask(&mut q, asker(9), t);
+    ask(&mut q, asker_at(ka, a), t);
+    ask(&mut q, asker_at(kb, b), t);
+    assert_eq!(q.waiting_count(), 2);
+
+    let dir = TempDir::new("credits-no-hash");
+    let mut c = crate::credits::Credits::load(&dir.0, 1).unwrap();
+    c.add_uploaded(&Md4Hash(marker), 1000, 1);
+    c.add_downloaded(&Md4Hash([0; 16]), 1000, 1);
+    assert!(c.is_empty());
+}
+
 /// `UpdateAutoUpPriority`: high with at most one client for the file,
 /// normal up to 20, low beyond; a shared file on automatic priority
 /// follows its clients.

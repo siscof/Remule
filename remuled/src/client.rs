@@ -1036,6 +1036,28 @@ fn allocate_in_background(path: PathBuf, size: u64) {
 
 /// `IsFileExisting`, then a new download in the temp directory. `None`
 /// (logged as aMule logs it) when nothing is to be done.
+/// The folders configured to be shared, unexpanded (the explicit ones and
+/// the recursive roots), the incoming folder and the categories' folders:
+/// what `CSharedDirWatcher::RegisterAllPaths` watches, whether they exist
+/// or not.
+fn configured_folders(
+    config: &std::path::Path,
+    r: &crate::ec_shared::ReloadDirs,
+) -> Vec<std::path::PathBuf> {
+    let intents = crate::config::shared_dir_intents(config);
+    let mut out: Vec<std::path::PathBuf> = intents
+        .explicit
+        .iter()
+        .chain(&intents.recursive)
+        .map(std::path::PathBuf::from)
+        .collect();
+    if let Some((_, incoming)) = &r.incoming {
+        out.push(incoming.clone());
+    }
+    out.extend(r.categories.iter().cloned());
+    out
+}
+
 /// `ProcessED2K` and `SendListToServer`: the files not yet offered, once
 /// the server's advertisement came or was waited for long enough
 /// (`CanPublishOfferFiles`), at its pace when it came (`legacy_due`, a
@@ -3465,7 +3487,16 @@ pub async fn run(
                 // a reload once quiet.
                 if c.auto_rescan {
                     if let Some(s) = &shares {
-                        let dirs = s.lock().unwrap_or_else(|e| e.into_inner()).dirs().to_vec();
+                        let mut dirs = s.lock().unwrap_or_else(|e| e.into_inner()).dirs().to_vec();
+                        // The configured folders too, those missing among
+                        // them seen when they come back (aMule-org #2737).
+                        if dir_watch.looks_now(now) {
+                            for d in configured_folders(&c.config, &reload_dirs) {
+                                if !dirs.contains(&d) {
+                                    dirs.push(d);
+                                }
+                            }
+                        }
                         if dir_watch.poll(&dirs, now) {
                             info!("Shared folders changed: reloading shared files");
                             shared_state.handle(

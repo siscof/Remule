@@ -352,10 +352,13 @@ fn show_in<T>(
     double
 }
 
-/// The Delete key, pressed while no text field has the keys: the page's
+/// The Delete key (or Backspace), pressed while no text field has the keys: the page's
 /// list removes (or cancels) its selected rows, once confirmed.
 pub fn delete_pressed(ui: &Ui) -> bool {
-    !ui.ctx().wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Delete))
+    // Backspace too, as aMule-org takes it (#2691): a Mac's main delete
+    // key sends it, and some keyboards have no Delete.
+    !ui.ctx().wants_keyboard_input()
+        && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
 }
 
 /// `key` pressed, without modifiers, while no text field has the keys:

@@ -301,6 +301,12 @@ pub enum SharedRequest {
     List(oneshot::Sender<Vec<SharedBase>>),
     /// `RequestReload`.
     Reload,
+    /// `RequestFolderRescan` (aMule-org #2839): a look again at one shared
+    /// folder and those below it; `false` when it is not shared.
+    ReloadFolder {
+        path: std::path::PathBuf,
+        reply: oneshot::Sender<bool>,
+    },
     /// Upload priorities (`PR_AUTO` for automatic) by hash.
     SetPriority {
         files: Vec<(Md4Hash, u8)>,
@@ -401,10 +407,22 @@ pub async fn answer(req: &Packet, control: &mpsc::UnboundedSender<Control>) -> O
             Some(files) => shared_files_reply(req, &files),
             None => gone(),
         },
-        EC_OP_SHAREDFILES_RELOAD => {
-            let _ = control.send(Control::Shared(SharedRequest::Reload));
-            Packet::new(EC_OP_NOOP)
-        }
+        // One folder (`EC_TAG_SHAREDDIR`, aMule-org #2839), else all.
+        EC_OP_SHAREDFILES_RELOAD => match req.tag(EC_TAG_SHAREDDIR) {
+            Some(t) => {
+                let path = std::path::PathBuf::from(t.as_str());
+                match ask(control, |reply| SharedRequest::ReloadFolder { path, reply }).await {
+                    Some(true) => Packet::new(EC_OP_NOOP),
+                    Some(false) => Packet::new(EC_OP_FAILED)
+                        .with(Tag::string(EC_TAG_STRING, "Folder is not shared.")),
+                    None => gone(),
+                }
+            }
+            None => {
+                let _ = control.send(Control::Shared(SharedRequest::Reload));
+                Packet::new(EC_OP_NOOP)
+            }
+        },
         EC_OP_SHARED_SET_PRIO => {
             // Each tag a hash, its first child the priority; anything else
             // is passed over.
@@ -692,6 +710,23 @@ impl SharedState {
                 if let Some(s) = shares {
                     self.reload(s.clone(), reload.clone());
                 }
+            }
+            SharedRequest::ReloadFolder { path, reply } => {
+                // Shared: the folder or a shared one below it, or a folder
+                // inside a recursive root. remule's walk reads no file it
+                // knows, so the whole share is looked at again; what the
+                // folder holds is then up to date as aMule's rescan leaves
+                // it.
+                let now = reload.now();
+                let recursive = crate::config::shared_dir_intents(config).recursive;
+                let shared = now.dirs.iter().any(|d| d.starts_with(&path))
+                    || recursive.iter().any(|r| path.starts_with(r));
+                if shared {
+                    if let Some(s) = shares {
+                        self.reload(s.clone(), reload.clone());
+                    }
+                }
+                let _ = reply.send(shared);
             }
             SharedRequest::SetDirs { dirs, reply } => {
                 let refused = set_shared_dirs(config, &dirs);

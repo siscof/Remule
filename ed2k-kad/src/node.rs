@@ -1405,7 +1405,7 @@ impl Kad {
                     ) {
                         out.events.push(Event::SearchDone {
                             search: id,
-                            answers: s.answers,
+                            answers: s.answering_nodes(),
                             requests: s.requests,
                         });
                     }

@@ -471,7 +471,7 @@ impl Search {
                 if age_end < now {
                     return (true, Vec::new());
                 }
-                if self.answers > STORE_TOTAL || age_end - 20 < now {
+                if self.answering_nodes() > STORE_TOTAL || age_end - 20 < now {
                     self.stop_at(now);
                     return (false, Vec::new());
                 }
@@ -584,7 +584,7 @@ impl Search {
     /// `StorePacket` for the store kinds: publish to a close node, until
     /// enough took it.
     fn store_to(&mut self, from: &Contact) -> Option<Action> {
-        if self.answers > STORE_TOTAL {
+        if self.answering_nodes() > STORE_TOTAL {
             return None;
         }
         // Kad2 publishing needs version 2.
@@ -635,6 +635,21 @@ impl Search {
         };
         self.requests += 1;
         Some(a)
+    }
+
+    /// `GetAnswers` (`AnsweringNodes`, aMule-org #2555): the nodes the
+    /// answers stand for. A keyword store sends each node one packet per
+    /// 50 files (at most 150), and each packet is answered.
+    pub fn answering_nodes(&self) -> u32 {
+        let packets = match &self.kind {
+            SearchKind::StoreKeyword { files } => files
+                .len()
+                .min(STORE_KEYWORD_FILES)
+                .div_ceil(STORE_KEYWORD_PER_PACKET)
+                as u32,
+            _ => 0,
+        };
+        self.answers.checked_div(packets).unwrap_or(self.answers)
     }
 
     /// A node answered a publish (`ProcessPublishResult`).

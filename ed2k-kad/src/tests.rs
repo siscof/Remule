@@ -2164,3 +2164,47 @@ fn a_keyword_results_aich_root_is_a_checked_candidate() {
     assert_eq!(run(4, &[(2, 9), (2, 8)], true), None, "competing hashes");
     assert_eq!(run(0, &[(2, 9)], true), None, "no publisher count");
 }
+
+/// `AnsweringNodes` (aMule-org #2555): a keyword store is answered once per
+/// packet of 50 files (at most three), so its answers are divided by its
+/// packets before they are held against the ten nodes it wants; other
+/// publishes count each answer.
+#[test]
+fn keyword_store_answers_count_nodes() {
+    use crate::search::{Search, SearchKind};
+    let files = |n: u128| {
+        (0..n)
+            .map(|i| (UInt128::new(i), Vec::new()))
+            .collect::<Vec<_>>()
+    };
+    for (n, answers, nodes) in [
+        (1, 7, 7),
+        (50, 7, 7),
+        (51, 14, 7),
+        (150, 21, 7),
+        (151, 21, 7),
+    ] {
+        let mut s = Search::new(
+            1,
+            SearchKind::StoreKeyword { files: files(n) },
+            UInt128::new(1),
+            0,
+        );
+        for _ in 0..answers {
+            s.publish_answered();
+        }
+        assert_eq!(s.answering_nodes(), nodes, "{n} files");
+    }
+    let mut s = Search::new(
+        1,
+        SearchKind::StoreSource {
+            tags: Vec::new(),
+            size: 1,
+        },
+        UInt128::new(1),
+        0,
+    );
+    s.publish_answered();
+    s.publish_answered();
+    assert_eq!(s.answering_nodes(), 2);
+}

@@ -470,3 +470,45 @@ fn downloads_with_parts_are_offered_as_incomplete() {
     assert_eq!(again.len(), 1);
     assert!(again[0].complete && again[0].hash == Md4Hash([0x55; 16]));
 }
+
+/// aMule publishes its part files as Kad sources (`GetNextKadFile` walks
+/// the shared list, part files in it), not as keywords: a download with
+/// parts to give is published as a source once in five hours.
+#[test]
+fn downloads_with_parts_are_kad_sources_not_keywords() {
+    let dir = TempDir::new("publish-kad-partial");
+    let mut s = shares(&dir, &[]);
+    s.set_partial(vec![crate::shared::PartialShare {
+        info: ed2k_peer::upload::SharedInfo {
+            hash: Md4Hash([0x66; 16]),
+            name: "coming soon.mkv".into(),
+            size: 30_000_000,
+            part_hashes: Vec::new(),
+            parts: ed2k_peer::PartStatus::Parts(vec![true, false, false, false]),
+            aich_root: None,
+            comment: None,
+        },
+        path: dir.temp().join("001.part"),
+    }]);
+    let mut p = Publisher::new();
+    p.update_keywords(&s);
+    assert_eq!(p.keyword_count(), 0, "no keywords for a download");
+    let t = 1_000_000;
+    let first = p.kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, t);
+    assert!(
+        matches!(first[..], [KadPublish::Source { hash, size: 30_000_000, .. }] if hash == Md4Hash([0x66; 16])),
+        "{first:?}"
+    );
+    assert!(p
+        .kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, t + 10)
+        .is_empty());
+    let again = p.kad_publish(
+        &mut s,
+        (0, 0),
+        Some(SourceRoute::Open),
+        4662,
+        1,
+        t + SOURCE_REPUBLISH + 2,
+    );
+    assert_eq!(again.len(), 1);
+}

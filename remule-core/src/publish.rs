@@ -8,7 +8,7 @@
 //! go into [`ed2k_server::packets::offer_files`], the Kad publishes into
 //! [`ed2k_kad::Kad::store_keyword`] and [`ed2k_kad::Kad::store_source`].
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddrV4;
 
 use ed2k_kad::node::{
@@ -162,6 +162,10 @@ pub struct Publisher {
     /// it completes, it is offered again (`CompleteFile`'s republish, for
     /// the server's complete-sources count).
     offered_incomplete: HashSet<Md4Hash>,
+    /// When each download with parts to give may be published as a Kad
+    /// source again (aMule keeps it in the `.part.met`; here, for the
+    /// session).
+    partial_next_source: HashMap<Md4Hash, u64>,
     /// The connection's record, when the advertisement was asked for
     /// (`COfferFilesPublication`).
     publication: Publication,
@@ -412,7 +416,7 @@ impl Publisher {
         let Some(route) = route else {
             return out;
         };
-        if shared.shared_count() == 0 {
+        if shared.shared_count() == 0 && shared.partials().next().is_none() {
             return out;
         }
         if running.0 < MAX_KEYWORD_STORES && now >= self.next_keyword_time {
@@ -455,25 +459,49 @@ impl Publisher {
         }
         if running.1 < MAX_SOURCE_STORES && now >= self.next_source_time {
             self.next_source_time = now + PUBLISH_INTERVAL;
-            let hashes: Vec<Md4Hash> = shared.files().iter().map(|(f, _)| f.hash).collect();
+            // The shared files, then the downloads with parts to give
+            // (`GetNextKadFile` walks the shared list, part files in it).
+            let mut hashes: Vec<Md4Hash> = shared.files().iter().map(|(f, _)| f.hash).collect();
+            let partial: Vec<(Md4Hash, u64)> = shared
+                .partials()
+                .filter(|p| shared.get(&p.info.hash).is_none())
+                .map(|p| (p.info.hash, p.info.size))
+                .collect();
+            hashes.extend(partial.iter().map(|(h, _)| *h));
             let start = self
                 .source_cursor
                 .and_then(|c| hashes.iter().position(|h| *h == c))
                 .map_or(0, |i| i + 1);
             if let Some(&hash) = hashes.get(start % hashes.len().max(1)) {
                 self.source_cursor = Some(hash);
-                if let Some(f) = shared.get_mut(&hash) {
+                let due = match shared.get_mut(&hash) {
                     // `PublishSrc` / `CanPublishSource`.
-                    if u64::from(f.kad_last_publish_src) <= now {
+                    Some(f) if u64::from(f.kad_last_publish_src) <= now => {
                         f.kad_last_publish_src = (now + SOURCE_REPUBLISH) as u32;
+                        Some(f.size)
+                    }
+                    Some(_) => None,
+                    None => partial
+                        .iter()
+                        .find(|(h, _)| *h == hash)
+                        .and_then(|&(_, size)| {
+                            let next = self.partial_next_source.entry(hash).or_insert(0);
+                            (*next <= now).then(|| {
+                                *next = now + SOURCE_REPUBLISH;
+                                size
+                            })
+                        }),
+                };
+                if let Some(size) = due {
+                    {
                         out.push(KadPublish::Source {
                             hash,
-                            size: f.size,
+                            size,
                             // `DecideKadSourcePublish`: firewalled, as
                             // reached through our buddy.
                             tags: match route {
                                 SourceRoute::Open => {
-                                    source_publish_tags(f.size, tcp_port, crypt_options)
+                                    source_publish_tags(size, tcp_port, crypt_options)
                                 }
                                 SourceRoute::DirectCallback { udp_port } => {
                                     direct_callback_source_publish_tags(
@@ -482,13 +510,9 @@ impl Publisher {
                                         crypt_options,
                                     )
                                 }
-                                SourceRoute::Buddy { at, id } => buddy_source_publish_tags(
-                                    f.size,
-                                    tcp_port,
-                                    crypt_options,
-                                    at,
-                                    id,
-                                ),
+                                SourceRoute::Buddy { at, id } => {
+                                    buddy_source_publish_tags(size, tcp_port, crypt_options, at, id)
+                                }
                             },
                         });
                     }

@@ -1662,6 +1662,35 @@ impl DownloadQueue {
         )
     }
 
+    /// The downloads with parts to give peers, as `SharedFiles::set_partial`
+    /// takes them (aMule shares every part file with a complete, checked
+    /// part).
+    pub fn partial_shares(&self) -> Vec<crate::shared::PartialShare> {
+        self.files
+            .values()
+            .filter(|e| !e.done)
+            .filter_map(|e| {
+                let f = &e.file;
+                let parts = f.shareable_parts()?;
+                if !parts.iter().any(|&p| p) {
+                    return None;
+                }
+                Some(crate::shared::PartialShare {
+                    info: ed2k_peer::upload::SharedInfo {
+                        hash: f.hash(),
+                        name: f.name().to_owned(),
+                        size: f.size(),
+                        part_hashes: f.part_hashes().to_vec(),
+                        parts: ed2k_peer::PartStatus::Parts(parts),
+                        aich_root: f.aich_root(),
+                        comment: None,
+                    },
+                    path: f.part_path().to_owned(),
+                })
+            })
+            .collect()
+    }
+
     /// Whether the download has completed (moved out of the temp folder);
     /// None when it is not in the queue.
     pub fn is_done(&self, hash: &Md4Hash) -> Option<bool> {

@@ -955,6 +955,38 @@ impl PartFile {
         }
     }
 
+    /// The parts a download can give peers (`IsComplete` of a part, with
+    /// aMule's hash check behind it): complete, on disk (nothing of it
+    /// still buffered), checked against its part hash since it was last
+    /// written, and not marked corrupt. `None` while the parts cannot be
+    /// checked at all (a multi-part file whose hash set is not known yet),
+    /// or the file is not downloading.
+    pub fn shareable_parts(&self) -> Option<Vec<bool>> {
+        if !matches!(self.status, Status::Empty | Status::Ready) {
+            return None;
+        }
+        let n = ed2k_part_count(self.size()) as u16;
+        if n > 1
+            && (self.hash_set_needed || self.info.part_hashes.len() != part_hash_count(self.size()))
+        {
+            return None;
+        }
+        let parts = (0..n)
+            .map(|p| {
+                let (start, end) = self.gaps.part_range(p);
+                self.gaps.is_part_complete(p)
+                    && !self.changed.get(usize::from(p)).copied().unwrap_or(true)
+                    && !self.info.corrupted_parts.contains(&p)
+                    && self
+                        .buffered
+                        .range(..=end)
+                        .next_back()
+                        .is_none_or(|(&s, d)| s + d.len() as u64 <= start)
+            })
+            .collect();
+        Some(parts)
+    }
+
     /// Our part status (`WritePartStatus`): one bit per eD2k part, set for
     /// parts with no gap.
     pub fn part_status(&self) -> PartStatus {

@@ -910,6 +910,7 @@ impl Uploader {
                     let name = s
                         .get(&hash)
                         .map(|(f, _)| f.name.clone())
+                        .or_else(|| s.partial(&hash).map(|p| p.info.name.clone()))
                         .unwrap_or_default();
                     for b in blocks {
                         let Ok(data) = s.read_block(&hash, b.clone()) else {

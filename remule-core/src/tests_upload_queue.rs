@@ -1567,3 +1567,135 @@ fn a_chat_message_reaches_a_peer() {
         other => panic!("{other:?}"),
     }
 }
+
+/// aMule shares its part files: a peer downloads from us the part we have
+/// of a file we are still downloading, checked, and nothing else.
+#[test]
+fn a_downloads_checked_part_uploads_to_a_peer() {
+    use ed2k_codec::Packet;
+    use ed2k_peer::download::{Event as DownEvent, Session};
+    use ed2k_peer::hello::{CryptSettings, MiscOptions2};
+    use ed2k_peer::upload::{Event as UpEvent, UploadSession};
+    use ed2k_peer::{Hello, PeerPacket};
+    use ed2k_types::ed2k::PARTSIZE;
+
+    use crate::shared::SharedFiles;
+    use crate::tests_part_file::{hashes, parts};
+    use crate::{PartFile, SourceView};
+
+    let dir = TempDir::new("upload-partial");
+    let size = 2 * PARTSIZE + 77_777;
+    let content = data(size, 41);
+    let h = hashes(&content);
+    // Ours: part 1 downloaded and checked, the rest missing.
+    let mut ours = PartFile::create(&dir.temp(), "book.txt", h.ed2k, size).unwrap();
+    assert!(ours.set_hash_set(h.part_hashes.clone()));
+    let mut last = None;
+    loop {
+        let blocks = ours.reserve_blocks(&mut last, &parts(3, &[1]), 3);
+        if blocks.is_empty() {
+            break;
+        }
+        for b in blocks {
+            ours.write(b.start, &content[b.start as usize..b.end as usize])
+                .unwrap();
+            ours.release_block(b);
+        }
+    }
+    ours.flush().unwrap();
+    let mut q = crate::download_queue::DownloadQueue::new(crate::download_queue::QueueConfig::new(
+        Hello::amule(Md4Hash([1; 16]), 1, 1, "x"),
+        dir.0.join("incoming"),
+    ));
+    assert!(q.add_file(ours));
+    let mut shares = SharedFiles::load(&dir.0.join("config")).unwrap();
+    shares.set_partial(q.partial_shares());
+
+    // Theirs: an empty download of the same file.
+    let their_temp = dir.0.join("their-temp");
+    fs::create_dir_all(&their_temp).unwrap();
+    let mut pf = PartFile::create(&their_temp, "book.txt", h.ed2k, size).unwrap();
+    let mut queue = two_slots();
+    let hello = |b: u8, id: u32| {
+        let mut x = Hello::amule(Md4Hash([b; 16]), id, 4662, "peer");
+        x.misc2 = Some(MiscOptions2::amule(0, CryptSettings::default()));
+        x
+    };
+    let wire = |p: Packet, ctx| {
+        PeerPacket::parse(Packet::parse_tcp(&p.to_tcp_bytes().unwrap()).unwrap(), ctx).unwrap()
+    };
+    let now = Instant::now();
+    let mut their_last = None;
+    let (mut down, first) = {
+        let view = SourceView {
+            file: &mut pf,
+            last_part: &mut their_last,
+            wants_sources: false,
+            sender: None,
+        };
+        Session::connect(hello(0x11, 0x0100_000A), &view, now).unwrap()
+    };
+    let PeerPacket::Hello(peer_hello) = wire(first, Default::default()) else {
+        panic!()
+    };
+    let downloader = Asker {
+        user_hash: peer_hello.user_hash,
+        ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        low_id: false,
+        score_ratio: 1.0,
+        old_emule: false,
+        udp_port: 0,
+        udp_version: 0,
+        crypt_udp: false,
+        hello: None,
+        friend_slot: false,
+    };
+    let (mut up, out) = UploadSession::accepted(hello(0x22, 0x0200_000A), peer_hello).unwrap();
+    let mut to_down: VecDeque<Packet> = out.send.into();
+    let mut uploaded = 0u64;
+    let mut done = false;
+    while let Some(p) = to_down.pop_front() {
+        let mut view = SourceView {
+            file: &mut pf,
+            last_part: &mut their_last,
+            wants_sources: false,
+            sender: None,
+        };
+        let out = down.handle(wire(p, down.parse_context()), &mut view, now);
+        done |= out.events.contains(&DownEvent::NoNeededParts);
+        for p in out.send {
+            let out = up.handle(wire(p, up.parse_context()), &shares);
+            to_down.extend(out.send);
+            for e in out.events {
+                match e {
+                    UpEvent::UploadRequested(file) => {
+                        match queue.request(
+                            downloader.clone(),
+                            file,
+                            priority::NORMAL,
+                            true,
+                            0,
+                            now,
+                        ) {
+                            Answer::Slot => to_down.push_back(up.accept()),
+                            Answer::Queued(r) => to_down.push_back(up.queue_rank(r)),
+                            Answer::Refused => {}
+                        }
+                    }
+                    UpEvent::BlocksRequested { hash, blocks } => {
+                        for b in blocks {
+                            let bytes = shares.read_block(&hash, b.clone()).unwrap();
+                            uploaded += bytes.len() as u64;
+                            to_down.extend(up.block_packets(b, &bytes, 0, "book.txt"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(done, "the download did not end with nothing more needed");
+    assert_eq!(uploaded, PARTSIZE, "part 1, and only it");
+    pf.flush().unwrap();
+    assert_eq!(pf.part_status(), parts(3, &[1]));
+}

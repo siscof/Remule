@@ -688,3 +688,24 @@ fn a_tick_finds_the_due_files_past_those_published() {
         .collect();
     assert_eq!(published, [d], "found past the three published");
 }
+
+use std::collections::HashSet;
+
+/// `CKadPublishCursor` (aMule-org #2499): a pass visits each file once,
+/// neighbours in hash order far apart (about 0.38 N), so files whose
+/// sources land on the same nodes are not published one after another.
+#[test]
+fn a_publish_pass_spaces_out_nearby_hashes() {
+    use crate::publish::publish_order;
+    let files: HashSet<Md4Hash> = (0..100u8).map(|i| Md4Hash([i; 16])).collect();
+    let order = publish_order(&files);
+    assert_eq!(order.len(), 100);
+    let set: HashSet<_> = order.iter().copied().collect();
+    assert_eq!(set, files, "each once");
+    let at = |i: u8| order.iter().position(|h| *h == Md4Hash([i; 16])).unwrap() as i64;
+    for i in 0..99u8 {
+        let d = (at(i) - at(i + 1)).abs();
+        let d = d.min(100 - d);
+        assert!(d >= 37, "{i} and {} only {d} apart", i + 1);
+    }
+}

@@ -80,6 +80,34 @@ pub fn publish_slots(
     items.div_ceil(per_slot).max(min).min(max.clamp(min, most))
 }
 
+/// `CKadPublishCursor::StartPass`: `files` in hash order, the j-th at slot
+/// j * T mod N.
+pub fn publish_order(files: &HashSet<Md4Hash>) -> Vec<Md4Hash> {
+    let mut sorted: Vec<Md4Hash> = files.iter().copied().collect();
+    sorted.sort_unstable_by_key(|h| h.0);
+    let n = sorted.len();
+    if n == 0 {
+        return sorted;
+    }
+    let gcd = |mut a: usize, mut b: usize| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    let mut step = ((n as f64 * 0.618_033_988_7).round() as usize).max(1);
+    while gcd(step, n) != 1 {
+        step += 1;
+    }
+    let mut order = vec![Md4Hash([0; 16]); n];
+    let mut slot = 0;
+    for h in sorted {
+        order[slot] = h;
+        slot = (slot + step) % n;
+    }
+    order
+}
+
 /// `KadPublishStartsNow`: one start per `per_start` slots, never more than
 /// are free.
 pub fn starts_now(slots: usize, running: usize, per_start: usize) -> usize {
@@ -207,7 +235,10 @@ pub struct Publisher {
     keywords: BTreeMap<String, Keyword>,
     keyword_cursor: Option<String>,
     next_keyword_time: u64,
-    source_cursor: Option<Md4Hash>,
+    /// `CKadPublishCursor`: this pass's order of the files to publish as
+    /// sources, and how far it got.
+    source_order: Vec<Md4Hash>,
+    source_pos: usize,
     next_source_time: u64,
     notes_cursor: Option<Md4Hash>,
     next_notes_time: u64,
@@ -471,6 +502,28 @@ impl Publisher {
         next
     }
 
+    /// `CKadPublishCursor::Next`: the next file of `files` in this pass's
+    /// order (one gone since is passed over), a new pass when it is used
+    /// up. Files close in hash order share leading bits, so their sources
+    /// land on the same nodes, which take 2 a minute from one sender: a
+    /// pass puts the j-th file in hash order at slot j * T mod N, T near N
+    /// over the golden ratio and prime to N, so neighbours are 0.38 N
+    /// apart, files within 3 places at least 0.14 N (aMule-org #2499).
+    fn next_source(&mut self, files: &HashSet<Md4Hash>) -> Option<Md4Hash> {
+        for _ in 0..2 {
+            while self.source_pos < self.source_order.len() {
+                let h = self.source_order[self.source_pos];
+                self.source_pos += 1;
+                if files.contains(&h) {
+                    return Some(h);
+                }
+            }
+            self.source_order = publish_order(files);
+            self.source_pos = 0;
+        }
+        None
+    }
+
     /// The notes part of `CSharedFileList::Publish`: at most every two
     /// seconds, the next shared file in turn, when we commented or rated
     /// it and its notes are due (`PublishNotes`, every 24 hours, kept in
@@ -608,19 +661,15 @@ impl Publisher {
                 .map(|p| (p.info.hash, p.info.size, u64::from(p.kad_next_source)))
                 .collect();
             hashes.extend(partial.iter().map(|(h, ..)| *h));
+            let set: HashSet<Md4Hash> = hashes.iter().copied().collect();
             let mut started = 0;
-            for _ in 0..hashes.len().min(CHECKS_PER_TICK) {
+            for _ in 0..set.len().min(CHECKS_PER_TICK) {
                 if started >= src_starts {
                     break;
                 }
-                let start = self
-                    .source_cursor
-                    .and_then(|c| hashes.iter().position(|h| *h == c))
-                    .map_or(0, |i| i + 1);
-                let Some(&hash) = hashes.get(start % hashes.len().max(1)) else {
+                let Some(hash) = self.next_source(&set) else {
                     break;
                 };
-                self.source_cursor = Some(hash);
                 let due = match shared.get_mut(&hash) {
                     // `PublishSrc` / `CanPublishSource`.
                     Some(f) if u64::from(f.kad_last_publish_src) <= now => {

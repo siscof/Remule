@@ -348,6 +348,13 @@ fn other_server_packets() {
             "hello".into()
         ])
     );
+    // An empty message (a zero length and no text) is no line, not a bad
+    // packet; shorter than the length field is.
+    assert_eq!(
+        packets::parse(server(Opcode::ServerMessage, vec![0, 0])).unwrap(),
+        ServerPacket::Message(Vec::new())
+    );
+    assert!(packets::parse(server(Opcode::ServerMessage, vec![0])).is_err());
 
     let mut s = Writer::new();
     s.hash(Md4Hash([9; 16])).u8(2);

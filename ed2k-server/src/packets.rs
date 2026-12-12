@@ -376,7 +376,10 @@ pub fn parse(mut packet: Packet) -> Result<ServerPacket, BadPacket> {
     let mut r = Reader::new(p);
     Ok(match op {
         Opcode::ServerMessage => {
-            if p.len() < 3 {
+            // Two bytes are an empty message (a zero length, no text),
+            // as ed2k-server sends for each empty welcome line: only one
+            // shorter than its length field is bad (aMule-org #2909).
+            if p.len() < 2 {
                 return Err(BadPacket {
                     what: "server message",
                     why: "too short".into(),

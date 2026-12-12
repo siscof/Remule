@@ -286,13 +286,31 @@ pub fn open(path: &Path) -> Result<(), String> {
 
 /// A desktop notification (aMule's "Show notifications when finished
 /// downloading"): `notify-send` on Linux and the BSDs, AppleScript's
-/// `display notification` on macOS; started, and waited for on a thread
-/// of its own. None on Windows yet.
+/// `display notification` on macOS, a toast through PowerShell on
+/// Windows; started, and waited for on a thread of its own.
 pub fn desktop_notify(title: &str, body: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        let _ = (title, body);
-        Err("Desktop notifications are not available on Windows yet".into())
+        use std::os::windows::process::CommandExt;
+        /// `CREATE_NO_WINDOW`: no console flashes up.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut child = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                WINDOWS_TOAST_SCRIPT,
+            ])
+            // The texts go as data, never as script.
+            .env("REMULE_NOTIFY_TITLE", title)
+            .env("REMULE_NOTIFY_BODY", body)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Could not show a desktop notification: {e}"))?;
+        std::thread::spawn(move || child.wait());
+        Ok(())
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -319,6 +337,22 @@ pub fn desktop_notify(title: &str, body: &str) -> Result<(), String> {
         Ok(())
     }
 }
+
+/// The toast Windows shows (Windows 10 and later): the title and body
+/// read from the environment and XML-escaped there, shown in the name of
+/// PowerShell, whose app ID every Windows has registered.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub const WINDOWS_TOAST_SCRIPT: &str = concat!(
+    "$t=[System.Security.SecurityElement]::Escape($env:REMULE_NOTIFY_TITLE);",
+    "$b=[System.Security.SecurityElement]::Escape($env:REMULE_NOTIFY_BODY);",
+    "[Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime]>$null;",
+    "[Windows.Data.Xml.Dom.XmlDocument,Windows.Data.Xml.Dom.XmlDocument,ContentType=WindowsRuntime]>$null;",
+    "$x=New-Object Windows.Data.Xml.Dom.XmlDocument;",
+    "$x.LoadXml(\"<toast><visual><binding template='ToastGeneric'><text>$t</text><text>$b</text></binding></visual></toast>\");",
+    "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier(",
+    "'{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'",
+    ").Show([Windows.UI.Notifications.ToastNotification]::new($x))"
+);
 
 /// `text` as an AppleScript string literal: quoted, its backslashes and
 /// quotes escaped.
@@ -415,6 +449,18 @@ mod tests {
             stats_url("https://ed2k.shortypower.org/?hash=", "AB"),
             "https://ed2k.shortypower.org/?hash=AB"
         );
+    }
+
+    /// The Windows toast takes its texts from the environment, escaped,
+    /// so a file name can never be read as script or markup.
+    #[test]
+    fn the_windows_toast_reads_its_texts_as_data() {
+        let s = WINDOWS_TOAST_SCRIPT;
+        assert!(s.contains("Escape($env:REMULE_NOTIFY_TITLE)"));
+        assert!(s.contains("Escape($env:REMULE_NOTIFY_BODY)"));
+        assert!(s.contains("<text>$t</text><text>$b</text>"));
+        assert!(s.contains(r"WindowsPowerShell\v1.0\powershell.exe"), "{s}");
+        assert_eq!(s.matches('"').count() % 2, 0, "balanced quotes");
     }
 
     #[test]

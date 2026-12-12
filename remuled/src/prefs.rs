@@ -55,6 +55,9 @@ enum Conv {
     Scale(u64),
     /// `GeoIPSource`: stored by name, carried as its number.
     GeoipSource,
+    /// `LogLevel`: stored by name (`debug`, `info`, `warn`, `error`),
+    /// carried as its number, 0 to 3.
+    LogLevel,
 }
 
 /// Who may change it.
@@ -1000,14 +1003,20 @@ const ROWS: &[Row] = &[
         I(50),
         Rw,
     ),
-    row(
-        TWEAKS,
-        EC_TAG_CORETW_VERBOSE,
-        Flag,
-        "/eMule/VerboseDebug",
-        I(0),
-        Rw,
+    // `LogLevel` (aMule-org #2819): the lowest severity written; it
+    // replaces the verbose switch, which follows it (DEBUG is verbose).
+    conv(
+        row(
+            TWEAKS,
+            EC_TAG_CORETW_LOG_LEVEL,
+            Int,
+            "/eMule/LogLevel",
+            S("info"),
+            Rw,
+        ),
+        Conv::LogLevel,
     ),
+    row(TWEAKS, EC_TAG_CORETW_VERBOSE, Flag, "", I(0), Rw),
     row(
         TWEAKS,
         EC_TAG_CORETW_VERBOSE_LOGFILE,
@@ -1275,6 +1284,30 @@ fn geoip_source(name: &str) -> u64 {
     }
 }
 
+/// `LogLevelFromSetting`: an unknown name is INFO.
+fn log_level(name: &str) -> u64 {
+    match name.to_ascii_lowercase().as_str() {
+        "debug" => LOG_DEBUG,
+        "warn" => 2,
+        "error" => 3,
+        _ => LOG_INFO,
+    }
+}
+
+/// `LogLevelSettingName`
+fn log_level_name(n: u64) -> &'static str {
+    match n {
+        LOG_DEBUG => "debug",
+        2 => "warn",
+        3 => "error",
+        _ => "info",
+    }
+}
+
+/// `LogLevel::Debug`, `LogLevel::Info`
+pub const LOG_DEBUG: u64 = 0;
+pub const LOG_INFO: u64 = 1;
+
 fn geoip_name(n: u64) -> &'static str {
     match n {
         1 => "maxmind",
@@ -1344,8 +1377,10 @@ pub struct Switches {
     pub alloc_full: bool,
     /// `/eMule/CreateSparseFiles` (EC carries its opposite).
     pub sparse: bool,
-    /// `/eMule/VerboseDebug`
+    /// `LogLevel` DEBUG (what `VerboseDebug` meant).
     pub verbose: bool,
+    /// `/eMule/LogLevel`: 0 DEBUG, 1 INFO, 2 WARN, 3 ERROR.
+    pub log_level: u8,
     /// `/eMule/VerboseDebugLogfile`
     pub verbose_logfile: bool,
     /// `/Obfuscation/IsClientCryptLayerSupported` and the rest.
@@ -1383,6 +1418,18 @@ impl PrefStore {
             let stored = (!r.key.is_empty()).then(|| conf.get(r.key)).flatten();
             let v = match (r.conv, r.def) {
                 (Conv::GeoipSource, S(d)) => Val::I(geoip_source(stored.unwrap_or(d))),
+                (Conv::LogLevel, S(d)) => Val::I(match stored {
+                    Some(name) => log_level(name),
+                    // `VerboseDebug=1` with no `LogLevel` loads as DEBUG.
+                    None if conf
+                        .get("/eMule/VerboseDebug")
+                        .and_then(ed2k_formats::amule_conf::parse_long)
+                        .is_some_and(|v| v != 0) =>
+                    {
+                        LOG_DEBUG
+                    }
+                    None => log_level(d),
+                }),
                 (_, S(d)) => Val::S(stored.unwrap_or(d).to_owned()),
                 (c, I(d)) => {
                     let n = stored
@@ -1407,6 +1454,7 @@ impl PrefStore {
             listening: runtime.listening,
             categories: load_categories(conf),
         };
+        s.sync_verbose();
         // What is in use where amule.conf says nothing.
         let fill = |s: &mut PrefStore, tag: u16, key: &str, v: Val| {
             if conf.get(key).is_none() {
@@ -1721,7 +1769,8 @@ impl PrefStore {
             new_auto_down: self.int(EC_TAG_FILES_NEW_AUTO_DL_PRIO) != 0,
             alloc_full: self.int(EC_TAG_FILES_ALLOC_FULL_SIZE) != 0,
             sparse: self.int(EC_TAG_FILES_CREATE_NORMAL) == 0,
-            verbose: self.int(EC_TAG_CORETW_VERBOSE) != 0,
+            verbose: self.int(EC_TAG_CORETW_LOG_LEVEL) == LOG_DEBUG,
+            log_level: self.int(EC_TAG_CORETW_LOG_LEVEL).min(3) as u8,
             verbose_logfile: self.int(EC_TAG_CORETW_VERBOSE_LOGFILE) != 0,
             obfuscation: remule_core::obfuscation::Obfuscation {
                 supported: self.int(EC_TAG_SECURITY_OBFUSCATION_SUPPORTED) != 0,
@@ -1842,6 +1891,13 @@ impl PrefStore {
             advanced_spam: self.int(EC_TAG_MSGFILTER_ADVANCED) != 0,
             captchas: self.int(EC_TAG_MSGFILTER_CAPTCHA) != 0,
         }
+    }
+
+    /// The verbose flag told to clients that know only it: on at DEBUG.
+    fn sync_verbose(&mut self) {
+        let debug = self.int(EC_TAG_CORETW_LOG_LEVEL) == LOG_DEBUG;
+        self.values
+            .insert(EC_TAG_CORETW_VERBOSE, Val::I(debug.into()));
     }
 
     /// `/MediaMetadata/Enabled` set, for tests that do not read a config.
@@ -2190,6 +2246,31 @@ impl PrefStore {
                 }
             }
         }
+        // `ApplyLogLevel`: the level when sent; from an older client the
+        // verbose flag, on meaning DEBUG, off INFO only from DEBUG.
+        let tweaks = req.tags.iter().find(|t| t.name == TWEAKS);
+        if let Some(t) = tweaks {
+            if let Some(l) = t.child(EC_TAG_CORETW_LOG_LEVEL) {
+                let n = l.as_int();
+                self.values.insert(
+                    EC_TAG_CORETW_LOG_LEVEL,
+                    Val::I(if n <= 3 { n } else { LOG_INFO }),
+                );
+            } else if changed.contains(&EC_TAG_CORETW_VERBOSE) {
+                let level = if self.int(EC_TAG_CORETW_VERBOSE) != 0 {
+                    LOG_DEBUG
+                } else if self.int(EC_TAG_CORETW_LOG_LEVEL) == LOG_DEBUG {
+                    LOG_INFO
+                } else {
+                    self.int(EC_TAG_CORETW_LOG_LEVEL)
+                };
+                self.values.insert(EC_TAG_CORETW_LOG_LEVEL, Val::I(level));
+                if !changed.contains(&EC_TAG_CORETW_LOG_LEVEL) {
+                    changed.push(EC_TAG_CORETW_LOG_LEVEL);
+                }
+            }
+        }
+        self.sync_verbose();
         // `CheckUlDlRatio`: a low upload limit caps the download limit.
         if changed.contains(&EC_TAG_CONN_MAX_UL) || changed.contains(&EC_TAG_CONN_MAX_DL) {
             let (up, down) = (self.int(EC_TAG_CONN_MAX_UL), self.int(EC_TAG_CONN_MAX_DL));
@@ -2364,6 +2445,7 @@ impl PrefStore {
                 }
                 let text = match (r.conv, self.values.get(&tag)) {
                     (Conv::GeoipSource, Some(Val::I(n))) => geoip_name(*n).to_owned(),
+                    (Conv::LogLevel, Some(Val::I(n))) => log_level_name(*n).to_owned(),
                     (Conv::Invert, Some(Val::I(n))) => u64::from(*n == 0).to_string(),
                     (Conv::Scale(k), Some(Val::I(n))) => (n / k).to_string(),
                     (_, Some(Val::I(n))) => n.to_string(),

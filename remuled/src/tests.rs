@@ -412,6 +412,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         see_shares: 2,
         chat: Default::default(),
         verbose: false,
+        log_level: 1,
         verbose_logfile: false,
         debug_categories: Vec::new(),
         user_events: Default::default(),

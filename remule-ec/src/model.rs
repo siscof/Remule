@@ -1672,6 +1672,9 @@ pub struct TweakPrefs {
     /// New connections allowed every five seconds.
     pub max_conn_per_five: u32,
     pub verbose: bool,
+    /// The log level, 0 DEBUG, 1 INFO, 2 WARN, 3 ERROR (aMule-org's
+    /// `LogLevel`); `None` for a daemon that tells only verbose.
+    pub log_level: Option<u8>,
     /// Bytes kept per download before writing.
     pub file_buffer: u32,
     /// The cap on all downloads' write buffers, MiB; `None` when the
@@ -1700,6 +1703,9 @@ impl TweakPrefs {
         TweakPrefs {
             max_conn_per_five: int(EC_TAG_CORETW_MAX_CONN_PER_FIVE),
             verbose: page.is_some_and(|c| c.child(EC_TAG_CORETW_VERBOSE).is_some()),
+            log_level: page
+                .and_then(|c| c.child(EC_TAG_CORETW_LOG_LEVEL))
+                .map(|t| t.as_int().min(3) as u8),
             file_buffer: int(EC_TAG_CORETW_FILEBUFFER),
             write_buffer_limit_mib: page
                 .and_then(|c| c.child(EC_TAG_CORETW_WRITE_BUFFER_LIMIT_MIB))
@@ -1738,7 +1744,10 @@ impl TweakPrefs {
         let int = |t: u16, v: u32| Tag::int(t, v.into());
         let mut t = Tag::empty(EC_TAG_PREFS_CORETWEAKS)
             .with(int(EC_TAG_CORETW_MAX_CONN_PER_FIVE, self.max_conn_per_five))
-            .with(Tag::int(EC_TAG_CORETW_VERBOSE, self.verbose.into()))
+            .with(Tag::int(
+                EC_TAG_CORETW_VERBOSE,
+                self.log_level.map_or(self.verbose, |l| l == 0).into(),
+            ))
             .with(int(EC_TAG_CORETW_FILEBUFFER, self.file_buffer))
             .with(int(EC_TAG_CORETW_UL_QUEUE, self.upload_queue))
             .with(int(
@@ -1768,6 +1777,9 @@ impl TweakPrefs {
                     self.verbose_logfile_only.into(),
                 ))
                 .with(list);
+        }
+        if let Some(l) = self.log_level {
+            t = t.with(Tag::int(EC_TAG_CORETW_LOG_LEVEL, l.into()));
         }
         t
     }

@@ -258,6 +258,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         see_shares: if a.show_shares { 0 } else { 2 },
         chat: Default::default(),
         verbose: false,
+        log_level: 1,
         verbose_logfile: false,
         debug_categories: Vec::new(),
         user_events: Default::default(),

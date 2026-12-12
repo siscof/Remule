@@ -1536,7 +1536,9 @@ async fn remule_gui_s_preferences_against_a_running_daemon() {
         assert_eq!(t.source_reask_ms, 15 * 60000);
         assert_eq!(t.kad_reask_ms, 30 * 60000);
         assert_eq!(t.write_buffer_limit_mib, Some(128));
+        assert_eq!(t.log_level, Some(1), "INFO");
         let mut t2 = t.clone();
+        t2.log_level = Some(2);
         t2.max_conn_per_five = 20;
         t2.upload_queue = 80 * 100;
         t2.source_reask_ms = 20 * 60000;

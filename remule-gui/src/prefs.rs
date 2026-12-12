@@ -572,6 +572,9 @@ fn scaled(ui: &mut Ui, label: &str, v: &mut u32, scale: u32, max: u32, hint: &st
 pub fn reset_tweaks(t: &mut TweakPrefs) {
     t.max_conn_per_five = 50;
     t.verbose = false;
+    if t.log_level.is_some() {
+        t.log_level = Some(1);
+    }
     t.verbose_logfile_only = false;
     t.file_buffer = 16 * 15000;
     if let Some(mib) = t.write_buffer_limit_mib.as_mut() {
@@ -660,7 +663,24 @@ pub fn tweak_fields(ui: &mut Ui, t: &mut TweakPrefs) {
                 "minutes",
             );
         });
-    ui.checkbox(&mut t.verbose, "Verbose log");
+    // aMule-org's log level, where the daemon tells it; the verbose switch
+    // it replaced otherwise.
+    if let Some(level) = &mut t.log_level {
+        const LEVELS: [&str; 4] = ["Debug", "Info", "Warning", "Error"];
+        ui.horizontal(|ui| {
+            ui.label("Log level");
+            egui::ComboBox::from_id_salt("log_level")
+                .selected_text(LEVELS[usize::from((*level).min(3))])
+                .show_ui(ui, |ui| {
+                    for (i, name) in LEVELS.iter().enumerate() {
+                        ui.selectable_value(level, i as u8, *name);
+                    }
+                });
+        });
+        t.verbose = *level == 0;
+    } else {
+        ui.checkbox(&mut t.verbose, "Verbose log");
+    }
     if !t.debug_categories.is_empty() {
         ui.add_enabled_ui(t.verbose, |ui| {
             ui.checkbox(
@@ -1534,6 +1554,7 @@ mod tests {
         let mut t = remule_ec::model::TweakPrefs {
             max_conn_per_five: 9,
             verbose: true,
+            log_level: Some(0),
             file_buffer: 1,
             write_buffer_limit_mib: Some(1),
             upload_queue: 1,
@@ -1547,6 +1568,7 @@ mod tests {
         super::reset_tweaks(&mut t);
         assert_eq!(t.max_conn_per_five, 50);
         assert!(!t.verbose && !t.verbose_logfile_only);
+        assert_eq!(t.log_level, Some(1), "INFO");
         assert_eq!((t.file_buffer, t.upload_queue), (240_000, 5000));
         assert_eq!(t.write_buffer_limit_mib, Some(128));
         assert_eq!((t.server_keepalive_ms, t.kad_max_searches), (0, 30));

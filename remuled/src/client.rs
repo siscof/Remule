@@ -191,6 +191,8 @@ pub struct ClientConfig {
     /// The message filter (`FilterMessages` and the rest).
     pub chat: remule_core::chat::ChatPrefs,
     /// `VerboseDebug`: our debug lines logged too.
+    /// `/eMule/LogLevel`: 0 DEBUG, 1 INFO, 2 WARN, 3 ERROR.
+    pub log_level: u8,
     pub verbose: bool,
     /// `VerboseDebugLogfile`: debug lines kept out of the EC log.
     pub verbose_logfile: bool,
@@ -1566,7 +1568,7 @@ pub async fn run(
     }
     crate::http::set_interface(c.egress.interface.clone());
     crate::http::set_proxy(c.egress.proxy.get());
-    crate::applog::set_verbose(c.verbose);
+    crate::applog::set_level(c.log_level);
     crate::applog::set_enabled_categories(&c.debug_categories);
     // `CIP2Country`: read with `GeoIPEnabled` on, fetched when missing,
     // and checked for a new one every week with `GeoIPAutoUpdate`.
@@ -3190,9 +3192,10 @@ pub async fn run(
                         c.alloc_full = s.alloc_full;
                         c.sparse = s.sparse;
                         crate::applog::set_verbose_logfile(s.verbose_logfile);
-                        if c.verbose != s.verbose {
+                        if c.log_level != s.log_level {
                             c.verbose = s.verbose;
-                            crate::applog::set_verbose(s.verbose);
+                            c.log_level = s.log_level;
+                            crate::applog::set_level(s.log_level);
                         }
                         if (c.online_sig, c.online_sig_every) != (s.online_sig, s.online_sig_every) {
                             c.online_sig = s.online_sig;

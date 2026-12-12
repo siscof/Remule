@@ -868,8 +868,9 @@ pub struct QueueStats {
 pub struct DownloadQueue {
     config: QueueConfig,
     /// Our copy of each uploader's aggressiveness score for us, by its
-    /// address (`CheckForAggressive`, aMule-org #2551).
-    asks: HashMap<std::net::Ipv4Addr, crate::bans::Aggressiveness>,
+    /// address and port, as one client (`CheckForAggressive`, aMule-org
+    /// #2551): peers behind one router are separate clients.
+    asks: HashMap<SocketAddrV4, crate::bans::Aggressiveness>,
     files: HashMap<Md4Hash, FileEntry>,
     sources: HashMap<u64, Source>,
     conns: HashMap<ConnId, Conn>,
@@ -2333,6 +2334,12 @@ impl DownloadQueue {
     /// The periodic work (`CDownloadQueue::Process`): time-outs, flushing
     /// the files, and connecting to the sources that are due.
     pub fn tick(&mut self, now: Instant) -> Vec<Action> {
+        // Forgotten as the uploader forgets a client's aggressiveness: not
+        // asked for `BAN_TIME`.
+        self.asks.retain(|_, a| {
+            a.last_request()
+                .is_some_and(|t| now.saturating_duration_since(t) < crate::bans::BAN_TIME)
+        });
         let mut out = Vec::new();
         self.count_active(now);
 
@@ -2438,11 +2445,9 @@ impl DownloadQueue {
             // at 10): an early ask (for another of its files) only while
             // our copy of that score is 6 or less; else it waits until it
             // is not early (aMule-org #2551).
-            let peer = *addr.ip();
-            if !self.asks.get(&peer).is_none_or(|a| ask_allowed(a, now)) {
+            if !self.asks.get(&addr).is_none_or(|a| ask_allowed(a, now)) {
                 continue;
             }
-            self.asks.entry(peer).or_default().request(now);
             busy.push(addr);
             started += 1;
             // A source that takes UDP only (`SupportsDirectUDPCallback`):
@@ -2460,6 +2465,8 @@ impl DownloadQueue {
                 let s = self.sources.get_mut(&id).unwrap();
                 s.last_asked = Some(now);
                 if ok {
+                    self.asks.entry(addr).or_default().request(now);
+                    let s = self.sources.get_mut(&id).unwrap();
                     let ep = s.endpoint;
                     let obfuscate_for = ep
                         .user_hash
@@ -2481,6 +2488,8 @@ impl DownloadQueue {
                 if !reachable {
                     continue;
                 }
+                self.asks.entry(addr).or_default().request(now);
+                let s = self.sources.get_mut(&id).unwrap();
                 if s.callback_unanswered {
                     s.callback_other_layout = !s.callback_other_layout;
                 }
@@ -2526,6 +2535,7 @@ impl DownloadQueue {
                 addr: SocketAddr::V4(ep.addr),
                 obfuscate_for,
             });
+            self.asks.entry(addr).or_default().request(now);
             self.opened_in_interval += 1;
         }
         out

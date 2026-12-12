@@ -15,7 +15,7 @@
 //! twice the first path wins. Hashing is left to the caller
 //! ([`SharedFiles::hash`] is blocking), so it can run off the main task.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -85,6 +85,8 @@ pub struct ScanListing {
     pub files: Vec<ListedFile>,
     /// Directories left out, and why.
     pub skipped: Vec<(PathBuf, String)>,
+    /// Every entry the walk read, listed or left out.
+    pub seen: HashSet<PathBuf>,
 }
 
 impl ScanListing {
@@ -117,6 +119,7 @@ impl ScanListing {
             let mut paths: Vec<PathBuf> =
                 entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
             paths.sort();
+            out.seen.extend(paths.iter().cloned());
             for path in paths {
                 let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned)
                 else {
@@ -419,6 +422,14 @@ impl SharedFiles {
     /// meanwhile, aMule-org #2731) matched against `known.met`: the
     /// files known shared, the others to hash.
     pub fn apply_listing(&mut self, listing: ScanListing, now: u32) -> ScanResult {
+        // Shared while the walk ran (a download completed, a file renamed
+        // over EC) where the walk did not look: kept, if still there.
+        let during: Vec<(Md4Hash, PathBuf)> = self
+            .shared
+            .iter()
+            .filter(|(_, p)| !listing.seen.contains(*p))
+            .map(|(h, p)| (*h, p.clone()))
+            .collect();
         self.shared.clear();
         let mut result = ScanResult {
             skipped: listing.skipped,
@@ -444,6 +455,14 @@ impl SharedFiles {
                     result.known += 1;
                 }
                 None => result.to_hash.push(f.path),
+            }
+        }
+        for (h, p) in during {
+            let in_dirs = p
+                .parent()
+                .is_some_and(|d| self.dirs.iter().any(|s| same_dir(s, d)));
+            if in_dirs && p.is_file() && self.by_hash.contains_key(&h) {
+                self.shared.entry(h).or_insert(p);
             }
         }
         self.dirty |= result.known > 0;

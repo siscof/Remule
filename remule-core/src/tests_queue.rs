@@ -1078,6 +1078,33 @@ fn a_peer_with_two_files_gets_one_connection() {
     assert_eq!(connects(q.tick(now + Duration::from_secs(1))), 0);
 }
 
+/// aMule-org #2551's budget is per client: two peers behind one address
+/// (other ports) are asked at once, neither holding the other back.
+#[test]
+fn peers_behind_one_address_have_their_own_ask_budget() {
+    let (dir, _d, h, _) = setup("q-askbudget");
+    let mut q = DownloadQueue::new(config(&dir));
+    let other = Md4Hash([0x43; 16]);
+    q.add_file(PartFile::create(&dir.temp(), "a", h.ed2k, SIZE).unwrap());
+    q.add_file(PartFile::create(&dir.temp(), "b", other, 1000).unwrap());
+    let now = Instant::now();
+    let ip = Ipv4Addr::new(20, 0, 0, 1);
+    for (file, port) in [(h.ed2k, 4662), (other, 4663)] {
+        q.add_source(
+            file,
+            Endpoint::new(SocketAddrV4::new(ip, port)),
+            Origin::Kad,
+            now,
+        );
+    }
+    let connects = q
+        .tick(now)
+        .iter()
+        .filter(|a| matches!(a, Action::Connect { .. }))
+        .count();
+    assert_eq!(connects, 2);
+}
+
 /// Two remule clients over TCP: one shares a file from disk, the other
 /// downloads it from the first. Uploads, the upload queue and secure
 /// ident on one side, the download queue on the other.

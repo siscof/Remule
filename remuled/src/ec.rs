@@ -471,6 +471,8 @@ pub struct SourceSide {
     pub remote_filename: String,
     /// `GetRemoteQueueRank`, 0xffff when its queue is full.
     pub remote_rank: u16,
+    /// `GetNextAskTime`: Unix time it is asked next, 0 for none.
+    pub next_ask_at: u64,
     /// Whether it has each part of that file (`GetPartStatus`), once it
     /// said.
     pub parts: Option<Vec<bool>>,
@@ -588,6 +590,10 @@ pub fn client_tag(u: &Client, detail: u8) -> Tag {
         EC_TAG_CLIENT_MOD_CAPABILITIES,
         u.mod_capabilities.into(),
     ));
+    // Only while one is scheduled (aMule-org #2551).
+    if let Some(at) = src.map(|s| s.next_ask_at).filter(|&a| a != 0) {
+        add(int(EC_TAG_CLIENT_NEXT_ASK_AT, at));
+    }
     if detail == EC_DETAIL_UPDATE {
         return t;
     }

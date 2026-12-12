@@ -226,7 +226,7 @@ pub fn client(c: &Peer) -> Details {
         ("Address", c.address()),
         ("Country", c.country.clone()),
         ("Upload", c.upload_state_text().to_owned()),
-        ("Download", c.download_state_text().to_owned()),
+        ("Download", c.download_state_at(now())),
         ("File asked for", c.upload_file.clone()),
         ("Their file name", c.remote_filename.clone()),
         ("Queue place", c.waiting_position.to_string()),

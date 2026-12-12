@@ -1810,7 +1810,7 @@ impl App {
                         }
                         ui.label(t);
                     } else {
-                        ui.label(c.download_state_text());
+                        ui.label(c.download_state_at(crate::details::now()));
                     }
                 },
             },
@@ -3590,7 +3590,7 @@ impl App {
                 width: Column::initial(130.0),
                 cmp: |(a, _), (b, _)| a.download_state.cmp(&b.download_state),
                 show: |ui, (c, _)| {
-                    ui.label(c.download_state_text());
+                    ui.label(c.download_state_at(crate::details::now()));
                 },
             },
             // `ColumnUserAvailable` ("Parts on Peer"): what it has of the

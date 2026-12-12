@@ -1970,3 +1970,24 @@ async fn completed_downloads_are_cleared_as_amule_clears_them() {
     assert_eq!(reply.opcode, EC_OP_NOOP);
     assert_eq!(seen, [format!("Clear {}", Md4Hash([0xAA; 16]))]);
 }
+
+/// A waiting source's next ask goes out as `EC_TAG_CLIENT_NEXT_ASK_AT`
+/// (aMule-org #2551), only while one is scheduled.
+#[test]
+fn a_waiting_sources_next_ask_is_told() {
+    let mut c = ec::Client {
+        ecid: 3,
+        source: Some(ec::SourceSide {
+            state: ec::ds::NONE,
+            next_ask_at: 1_800_000_123,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let t = ec::client_tag(&c, EC_DETAIL_FULL);
+    assert_eq!(t.child_int(EC_TAG_CLIENT_NEXT_ASK_AT), 1_800_000_123);
+    c.source.as_mut().unwrap().next_ask_at = 0;
+    assert!(ec::client_tag(&c, EC_DETAIL_FULL)
+        .child(EC_TAG_CLIENT_NEXT_ASK_AT)
+        .is_none());
+}

@@ -2259,6 +2259,8 @@ impl App {
         ];
         let mut browse = None;
         let mut befriend = None;
+        let mut ban = None;
+        let can_ban = self.can_ban_clients();
         let mut details = None;
         let mut write = None;
         let chat = self.chat_enabled;
@@ -2305,6 +2307,14 @@ impl App {
                     befriend = Some(c.ecid);
                     ui.close_menu();
                 }
+                // Banning for uploads, where the daemon takes it.
+                if can_ban {
+                    let banned = c.upload_state == upload_state::BANNED;
+                    if ui.button(if banned { "Unban" } else { "Ban" }).clicked() {
+                        ban = Some((c.ecid, !banned, c.name.clone()));
+                        ui.close_menu();
+                    }
+                }
                 if ui.button("Copy address").clicked() {
                     copy(ui, c.address());
                     ui.close_menu();
@@ -2327,6 +2337,17 @@ impl App {
             self.worker.job(move |c| {
                 c.friend_add_client(ecid)
                     .map(|()| "Added to friends".to_owned())
+            });
+        }
+        if let Some((ecid, on, name)) = ban {
+            self.worker.job(move |c| {
+                c.ban_client(ecid, on).map(|()| {
+                    if on {
+                        format!("{name} banned for uploads")
+                    } else {
+                        format!("{name} unbanned")
+                    }
+                })
             });
         }
         if details.is_some() {

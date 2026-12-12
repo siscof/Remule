@@ -1506,6 +1506,13 @@ impl App {
             if i.echoed(remule_ec::codes::EC_TAG_CAN_DELETE_COMPLETE))
     }
 
+    /// Whether the daemon bans and unbans clients when asked (it echoed
+    /// `EC_TAG_CAN_CLIENT_BAN` at login).
+    pub fn can_ban_clients(&self) -> bool {
+        matches!(&self.conn, Conn::Connected(i)
+            if i.echoed(remule_ec::codes::EC_TAG_CAN_CLIENT_BAN))
+    }
+
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         // `VerticalToolbar`: down the left side, or across the top.
         let vertical = self.settings.vertical_toolbar;

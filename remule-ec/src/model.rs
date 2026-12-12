@@ -3135,6 +3135,19 @@ impl Client {
         check(self.request(&p)?).map(drop)
     }
 
+    /// One client, by ECID, banned for uploads (`EC_OP_CLIENT_BAN`) or its
+    /// ban lifted (`EC_OP_CLIENT_UNBAN`), for a daemon that echoed
+    /// `EC_TAG_CAN_CLIENT_BAN` at login; the daemon says why when it
+    /// cannot (the client is gone).
+    pub fn ban_client(&mut self, ecid: u32, ban: bool) -> Result<(), Error> {
+        let op = if ban {
+            EC_OP_CLIENT_BAN
+        } else {
+            EC_OP_CLIENT_UNBAN
+        };
+        check(self.request(&Packet::new(op).with(Tag::int(EC_TAG_CLIENT, ecid.into())))?).map(drop)
+    }
+
     /// The Kad lookups running and ended lately (`EC_OP_GET_KAD_LOOKUPS`),
     /// for a daemon that echoed `EC_TAG_CAN_KAD_LOOKUPS` at login.
     pub fn kad_lookups(&mut self) -> Result<Vec<crate::lookups::Lookup>, Error> {

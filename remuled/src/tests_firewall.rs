@@ -319,6 +319,7 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         share_hidden: false,
         auto_rescan: false,
         media_metadata: false,
+        kad_max_publishes: (12, 8),
         follow_symlinks: true,
         ipfilter_auto_update: None,
         share_exclude: Default::default(),

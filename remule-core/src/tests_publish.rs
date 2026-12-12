@@ -631,3 +631,60 @@ fn keyword_publish_times_outlive_a_restart() {
     assert!(!Publisher::new().load_keyword_times(&bad, t));
     assert!(!Publisher::new().load_keyword_times(&file[..file.len() - 1], t));
 }
+
+/// The publish slots follow the library (aMule-org #2650): a source slot
+/// per 1500 files and a keyword slot per 4500 keywords, never under the
+/// old 3 and 2, at most the cap; a tick starts one per 3 (sources) or 8
+/// (keywords) slots, never more than are free.
+#[test]
+fn publish_slots_grow_with_the_library() {
+    use crate::publish::{publish_slots, starts_now, KEYWORD_SLOTS, SOURCE_SLOTS};
+    assert_eq!(publish_slots(10, 1500, SOURCE_SLOTS, 12), 3);
+    assert_eq!(publish_slots(9000, 1500, SOURCE_SLOTS, 12), 6);
+    assert_eq!(publish_slots(90_000, 1500, SOURCE_SLOTS, 12), 12, "capped");
+    assert_eq!(
+        publish_slots(90_000, 1500, SOURCE_SLOTS, 100),
+        32,
+        "the cap at most 32"
+    );
+    assert_eq!(publish_slots(10, 4500, KEYWORD_SLOTS, 8), 2);
+    assert_eq!(starts_now(12, 0, 3), 4);
+    assert_eq!(starts_now(12, 10, 3), 2);
+    assert_eq!(starts_now(3, 3, 3), 0);
+    assert_eq!(starts_now(2, 0, 8), 1);
+}
+
+/// A tick looks past files published lately for those due, up to 100,
+/// instead of spending itself on the next file in turn (aMule-org #2499).
+#[test]
+fn a_tick_finds_the_due_files_past_those_published() {
+    let dir = TempDir::new("publish-skip-not-due");
+    let mut s = shares(
+        &dir,
+        &[("a.txt", 10), ("b.txt", 20), ("c.txt", 30), ("d.txt", 40)],
+    );
+    let mut p = Publisher::new();
+    p.update_keywords(&s);
+    let t = 1_000_000;
+    // a, b and c were published lately; d is due.
+    let hashes: Vec<_> = s
+        .files()
+        .iter()
+        .map(|(f, _)| (f.name.clone(), f.hash))
+        .collect();
+    for (name, h) in &hashes {
+        if name != "d.txt" {
+            s.get_mut(h).unwrap().kad_last_publish_src = (t + 1000) as u32;
+        }
+    }
+    let d = hashes.iter().find(|(n, _)| n == "d.txt").unwrap().1;
+    let out = p.kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, t);
+    let published: Vec<_> = out
+        .iter()
+        .filter_map(|x| match x {
+            KadPublish::Source { hash, .. } => Some(*hash),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(published, [d], "found past the three published");
+}

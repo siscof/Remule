@@ -241,6 +241,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         share_hidden: false,
         auto_rescan: false,
         media_metadata: false,
+        kad_max_publishes: (12, 8),
         follow_symlinks: true,
         ipfilter_auto_update: None,
         share_exclude: Default::default(),

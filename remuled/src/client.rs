@@ -242,6 +242,9 @@ pub struct ClientConfig {
     /// `AutoRescanSharedDirs`: the shared folders watched, and reloaded
     /// after changes ([`crate::dir_watch`]).
     pub auto_rescan: bool,
+    /// `/eMule/KadMaxSourcePublishes`, `KadMaxKeywordPublishes`: the caps
+    /// on the Kad publish slots (aMule-org #2650; 12 and 8).
+    pub kad_max_publishes: (usize, usize),
     /// `/MediaMetadata/Enabled`: the shared files' media metadata read by
     /// aMule's helper ([`crate::media_probe`]).
     pub media_metadata: bool,
@@ -1751,6 +1754,7 @@ pub async fn run(
         queue, uploader, dc, listener, cmd_rx, rep_tx,
     ));
     let mut publisher = Publisher::new();
+    (publisher.max_source_slots, publisher.max_keyword_slots) = c.kad_max_publishes;
     // `LoadPublishTimes`: when each keyword is due again, kept across
     // restarts (aMule-org #2510).
     let keyword_times = c.config.join(remule_core::publish::KEYWORD_TIMES_FILE);

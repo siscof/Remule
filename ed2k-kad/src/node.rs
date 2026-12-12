@@ -1292,7 +1292,9 @@ impl Kad {
     /// (`GetTotalStoreKey`, `GetTotalStoreSrc`).
     pub fn store_counts(&self) -> (usize, usize) {
         let mut k = (0, 0);
-        for s in self.searches.values() {
+        // A publish that stopped (enough nodes took it, or none left) only
+        // waits for late answers: it holds no slot (aMule-org #2502, #2510).
+        for s in self.searches.values().filter(|s| !s.is_stopping()) {
             match s.kind {
                 SearchKind::StoreKeyword { .. } => k.0 += 1,
                 SearchKind::StoreSource { .. } => k.1 += 1,

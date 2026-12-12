@@ -620,7 +620,29 @@ fn store_searches_publish_keywords_and_sources() {
     // The same target cannot be published twice at once.
     assert!(net.nodes[5].store_keyword(target, vec![], now).is_err());
     let mut events = net.deliver();
-    events.extend(net.run(200));
+    // A publish that stopped, only waiting for late answers, holds no
+    // slot (aMule-org #2502, #2510).
+    let mut stopping_seen = false;
+    for _ in 0..200 {
+        events.extend(net.run(1));
+        let n = &net.nodes[5];
+        let publishes = || {
+            n.searches().filter(|s| {
+                matches!(
+                    s.kind,
+                    crate::search::SearchKind::StoreKeyword { .. }
+                        | crate::search::SearchKind::StoreSource { .. }
+                )
+            })
+        };
+        let stopping = publishes().filter(|s| s.is_stopping()).count();
+        if stopping > 0 {
+            let (k, src) = n.store_counts();
+            assert_eq!(k + src, publishes().count() - stopping);
+            stopping_seen = true;
+        }
+    }
+    assert!(stopping_seen, "a publish stopped and lingered");
     assert!(net.nodes[39].index.stats().keywords >= 1);
     assert!(net.nodes[38].index.stats().sources >= 1);
     // Both publishes ended, counting the nodes that took them.

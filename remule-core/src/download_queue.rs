@@ -2740,7 +2740,7 @@ impl DownloadQueue {
     /// A connection to the peer with this user hash that has said hello,
     /// and whether its strings are UTF-8.
     pub fn conn_of_user(&self, user: Md4Hash) -> Option<(ConnId, bool)> {
-        if user == Md4Hash([0; 16]) {
+        if user.is_bad_user_hash() {
             return None;
         }
         self.conns.iter().find_map(|(&c, x)| {

@@ -1200,7 +1200,7 @@ impl Uploader {
         let known = self
             .peers
             .iter_mut()
-            .find(|(_, p)| p.user_hash == user && user != Md4Hash([0; 16]));
+            .find(|(_, p)| p.user_hash == user && !user.is_bad_user_hash());
         if let Some((&conn, p)) = known {
             return Some(match p.session.peer() {
                 Some(h) => vec![Action::Send {

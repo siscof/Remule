@@ -925,7 +925,7 @@ pub async fn run_with(
                         }
                     },
                     Some(Command::Chat { user, addr, obfuscate, text, reply }) => {
-                        if user != Md4Hash([0; 16]) {
+                        if !user.is_bad_user_hash() {
                             chat.sending(user);
                         }
                         if let Some((conn, unicode)) = queue.conn_of_user(user) {
@@ -1404,7 +1404,7 @@ pub fn hash_in_use(
     port: u16,
     connected: &[(Option<IpAddr>, u16, bool)],
 ) -> HashInUse {
-    if *user_hash == Md4Hash([0; 16]) {
+    if user_hash.is_bad_user_hash() {
         return HashInUse::Free;
     }
     let mut verdict = HashInUse::Free;
@@ -1527,6 +1527,15 @@ mod tests {
         );
         assert_eq!(
             hash_in_use(&Md4Hash([0; 16]), b, 1, &[(Some(a), 2, true)]),
+            HashInUse::Free
+        );
+        // The bare eMule marker is no identity either (aMule-org #2566):
+        // two peers sending it are two peers.
+        let mut marker = [0u8; 16];
+        marker[5] = 0x0E;
+        marker[14] = 0x6F;
+        assert_eq!(
+            hash_in_use(&Md4Hash(marker), b, 1, &[(Some(a), 2, true)]),
             HashInUse::Free
         );
     }

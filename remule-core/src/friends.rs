@@ -40,7 +40,7 @@ impl Friends {
     }
 
     fn find(&self, user_hash: Md4Hash, ip: Ipv4Addr, port: u16) -> Option<Friend> {
-        let known = user_hash != Md4Hash([0; 16]);
+        let known = !user_hash.is_bad_user_hash();
         self.0
             .read()
             .unwrap_or_else(|e| e.into_inner())

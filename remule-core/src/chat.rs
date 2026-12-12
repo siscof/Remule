@@ -356,7 +356,7 @@ impl Chat {
     pub fn message(&mut self, from: ChatPeer<'_>, mut message: String) -> Outcome {
         let mut out = Outcome::default();
         // `HasValidHash`
-        if from.user_hash == Md4Hash([0; 16]) {
+        if from.user_hash.is_bad_user_hash() {
             return out;
         }
         if self.filtered(from, &message) {

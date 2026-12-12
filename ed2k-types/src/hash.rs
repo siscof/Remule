@@ -20,6 +20,18 @@ impl Md4Hash {
         self.0 == [0; Self::LEN]
     }
 
+    /// `IsBadUserHash`: as a user hash, no identity: every byte zero but
+    /// the eMule marker's two (5 and 14), whatever they hold. Many eMule
+    /// 0.50a peers send the bare marker (`00000000000E00000000000000006F00`);
+    /// taken as an identity, they all look like one client (aMule-org
+    /// #2566).
+    pub fn is_bad_user_hash(&self) -> bool {
+        self.0
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| i == 5 || i == 14 || b == 0)
+    }
+
     pub fn as_bytes(&self) -> &[u8; Self::LEN] {
         &self.0
     }
@@ -98,6 +110,19 @@ mod tests {
     use super::*;
 
     const SEQ: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+    /// `IsBadUserHash`: all zero, or the bare marker, is no identity; any
+    /// other byte set makes one.
+    #[test]
+    fn bad_user_hashes_are_zero_but_for_the_marker() {
+        assert!(Md4Hash::EMPTY.is_bad_user_hash());
+        let marker: Md4Hash = "00000000000E00000000000000006F00".parse().unwrap();
+        assert!(marker.is_bad_user_hash());
+        let mut real = marker;
+        real.0[0] = 1;
+        assert!(!real.is_bad_user_hash());
+        assert!(!Md4Hash(SEQ).is_bad_user_hash());
+    }
 
     #[test]
     fn encode_is_uppercase_and_decode_takes_either_case() {

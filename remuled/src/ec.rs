@@ -669,6 +669,11 @@ pub struct DownloadIds {
 }
 
 impl DownloadIds {
+    /// Every download listed, by hash, with its ECID.
+    pub fn all(&self) -> std::collections::HashMap<Md4Hash, u32> {
+        self.ids.clone()
+    }
+
     /// A download's ECID, while it is listed.
     pub fn ecid_of(&self, hash: &Md4Hash) -> Option<u32> {
         self.ids.get(hash).copied()

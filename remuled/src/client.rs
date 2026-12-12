@@ -3341,6 +3341,7 @@ pub async fn run(
                         }
                     }
                     Some(Control::Shared(req)) => {
+                        shared_state.set_download_ecids(download_ids.all());
                         shared_state.handle(req, shares.as_ref(), &reload_dirs, &c.config);
                     }
                     Some(Control::StatsTree(reply)) => {
@@ -3411,6 +3412,7 @@ pub async fn run(
                         let _ = reply.send(tree_track.data(moment));
                     }
                     Some(Control::Update(reply)) => {
+                        shared_state.set_download_ecids(download_ids.all());
                         let shared = match &shares {
                             Some(s) => shared_state.list(&s.lock().unwrap_or_else(|e| e.into_inner())),
                             None => Vec::new(),

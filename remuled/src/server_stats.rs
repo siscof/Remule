@@ -64,7 +64,13 @@ struct Pinging {
     /// When it was last pinged, in seconds since the epoch
     /// (`GetRealLastPingedTime`; `ST_LASTPING` is moved about).
     real_pinged: u64,
+    /// A status answer came this run (`IsUDPStatusKnown`).
+    status_known: bool,
 }
+
+/// `kFirstServerStatusWaitS`: how long after a ping a server that never
+/// answered one waits for its answer before it is asked for sources.
+pub const FIRST_STATUS_WAIT_SECS: u64 = 30;
 
 /// Something to do for the pings.
 #[derive(Debug, Clone)]
@@ -207,6 +213,20 @@ impl ServerStats {
         })
     }
 
+    /// `AwaitsFirstServerStatus` (aMule-org #2637): a server never heard
+    /// from (no status answer this run, no UDP flags from `server.met`) is
+    /// not asked for sources while its status ping is due, nor for 30 s
+    /// after each one: its answer brings the UDP flags and key a source
+    /// request needs. A server whose next ping is hours off is asked, or
+    /// it would wait up to 4.5 h after a restart.
+    pub fn awaits_first_status(&self, e: &ServerInfo, unix: u64) -> bool {
+        let st = addr_of(e).and_then(|a| self.state.get(&a));
+        let known = e.udp_flags != 0 || st.is_some_and(|s| s.status_known);
+        let ping_due = e.last_ping == 0 || unix >= e.last_ping + REASK_SECS;
+        let real = st.map_or(0, |s| s.real_pinged);
+        !known && (ping_due || unix < real + FIRST_STATUS_WAIT_SECS)
+    }
+
     /// `CheckForExpiredUDPKeys`, our public IP now `ip`: a server holding
     /// a key given for another IP is pinged again at its next turn, or once
     /// 20 minutes have passed since its last ping.
@@ -328,6 +348,7 @@ impl ServerStats {
         }
         st.challenge = 0;
         st.crypt_pending = false;
+        st.status_known = true;
         e.last_ping = unix.saturating_sub(rng.gen_range(0..3600));
         if let Some(t) = st.sent {
             e.ping = now.saturating_duration_since(t).as_millis() as u32;
@@ -594,6 +615,46 @@ mod tests {
     /// Without our public IP the ping is plain from the start; a server
     /// that failed `DeadServerRetry` times is dropped at its turn, unless
     /// dead servers are kept; one pinged within 4.5 hours waits.
+    /// `AwaitsFirstServerStatus` (aMule-org #2637): a server never heard
+    /// from waits while its ping is due and for 30 s after it; once it
+    /// answers, or known by its UDP flags from `server.met`, or with its
+    /// next ping hours off, it is asked.
+    #[test]
+    fn a_server_never_heard_from_waits_for_its_first_status() {
+        let mut rng = rand::thread_rng();
+        let (mut l, a, b) = list();
+        let mut s = ServerStats::default();
+        assert!(s.awaits_first_status(entry(&l, a), UNIX), "its ping is due");
+        let t0 = Instant::now();
+        let Some(Out::Raw { bytes, .. }) = s.tick(t0, UNIX, &mut l, Some(OURS), Some(3), &mut rng)
+        else {
+            panic!("an obfuscated ping")
+        };
+        let challenge = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+        assert!(
+            s.awaits_first_status(entry(&l, a), UNIX + 10),
+            "just pinged"
+        );
+        let wire =
+            ed2k_crypto::udp::encrypt_from_server(&status(challenge, 0xABCD), challenge, 0x5A, 7);
+        s.datagram(
+            SocketAddrV4::new(*a.ip(), 4661 + 12),
+            &wire,
+            t0 + Duration::from_millis(80),
+            UNIX + 12,
+            &mut l,
+            Some(OURS),
+            &mut rng,
+        );
+        assert!(!s.awaits_first_status(entry(&l, a), UNIX + 12), "answered");
+        let mut e = entry(&l, b).clone();
+        e.last_ping = UNIX - 60;
+        assert!(!s.awaits_first_status(&e, UNIX), "its ping hours off");
+        e.last_ping = 0;
+        e.udp_flags = 0x3FB;
+        assert!(!s.awaits_first_status(&e, UNIX), "its flags known");
+    }
+
     #[test]
     fn plain_without_our_ip_and_dead_servers_dropped() {
         let mut rng = rand::thread_rng();

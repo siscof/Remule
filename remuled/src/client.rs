@@ -3676,7 +3676,9 @@ pub async fn run(
                                         && (f.sources as u32) < max_udp)
                                     .map(|f| crate::global_sources::Wanted { hash: f.hash, size: f.size })
                                     .collect();
-                                if let Some(ask) = global_sources.send(now, &downloads, server_list.entries(), connected_addr) {
+                                let unix = u64::from(unix_now());
+                                let wait = |e: &ed2k_formats::server_met::ServerInfo| server_stats.awaits_first_status(e, unix);
+                                if let Some(ask) = global_sources.send_skipping(now, &downloads, server_list.entries(), connected_addr, &wait) {
                                     u.send(&ask.packet, &ask.server, server_crypt_ip(&c, public_ip)).await;
                                 }
                             }

@@ -437,6 +437,7 @@ fn downloads_with_parts_are_offered_as_incomplete() {
             comment: None,
         },
         path: dir.temp().join("001.part"),
+        kad_next_source: 0,
     }]);
     let mut p = Publisher::new();
     let offered = p.server_offer(&s, flags::COMPRESSION, OfferLimits::legacy(0, 0), false);
@@ -489,6 +490,7 @@ fn downloads_with_parts_are_kad_sources_not_keywords() {
             comment: None,
         },
         path: dir.temp().join("001.part"),
+        kad_next_source: 0,
     }]);
     let mut p = Publisher::new();
     p.update_keywords(&s);
@@ -511,4 +513,32 @@ fn downloads_with_parts_are_kad_sources_not_keywords() {
         t + SOURCE_REPUBLISH + 2,
     );
     assert_eq!(again.len(), 1);
+}
+
+/// A download's Kad source time is its met's: one published in an earlier
+/// run is not published again before then.
+#[test]
+fn a_downloads_met_says_when_it_is_published_again() {
+    let dir = TempDir::new("publish-kad-met");
+    let mut s = shares(&dir, &[]);
+    let t = 1_000_000;
+    s.set_partial(vec![crate::shared::PartialShare {
+        info: ed2k_peer::upload::SharedInfo {
+            hash: Md4Hash([0x67; 16]),
+            name: "later.mkv".into(),
+            size: 30_000_000,
+            part_hashes: Vec::new(),
+            parts: ed2k_peer::PartStatus::Parts(vec![true, false, false, false]),
+            aich_root: None,
+            comment: None,
+        },
+        path: dir.temp().join("002.part"),
+        kad_next_source: (t + 100) as u32,
+    }]);
+    let mut p = Publisher::new();
+    assert!(p
+        .kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, t)
+        .is_empty());
+    let later = p.kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, t + 102);
+    assert_eq!(later.len(), 1, "{later:?}");
 }

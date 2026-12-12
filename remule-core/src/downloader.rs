@@ -55,6 +55,12 @@ pub enum Command {
     /// hung up on and forgotten, sources and the upload queue's alike.
     FilterClients,
     AddFile(Box<PartFile>),
+    /// A download was published as a Kad source: not again before `next`
+    /// (kept in its met).
+    KadSourcePublished {
+        file: Md4Hash,
+        next: u32,
+    },
     AddSources {
         file: Md4Hash,
         sources: Vec<Endpoint>,
@@ -1232,6 +1238,10 @@ pub async fn run_with(
                         };
                         let _ = reply.send(r);
                         out
+                    }
+                    Some(Command::KadSourcePublished { file, next }) => {
+                        queue.set_kad_next_source_publish(&file, next);
+                        Vec::new()
                     }
                     Some(Command::Shutdown) | None => break,
                 }

@@ -138,6 +138,8 @@ pub struct PartialShare {
     pub info: ed2k_peer::upload::SharedInfo,
     /// The `.part` the parts are read from.
     pub path: PathBuf,
+    /// When it may be published as a Kad source again (its met's).
+    pub kad_next_source: u32,
 }
 
 /// A file's upload statistics for a session (`CStatisticFile`): peers

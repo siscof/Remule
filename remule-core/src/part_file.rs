@@ -693,6 +693,21 @@ impl PartFile {
         }
     }
 
+    /// When it may be published as a Kad source again
+    /// (`m_lastPublishTimeKadSrc`, kept in the met).
+    pub fn kad_next_source_publish(&self) -> u32 {
+        self.info.kad_last_publish_src
+    }
+
+    /// `SetLastPublishTimeKadSrc`: published as a Kad source, not again
+    /// before `next`; saved with the met.
+    pub fn set_kad_next_source_publish(&mut self, next: u32) {
+        if self.info.kad_last_publish_src != next {
+            self.info.kad_last_publish_src = next;
+            self.dirty = true;
+        }
+    }
+
     pub fn set_paused(&mut self, paused: bool) {
         if self.info.paused != paused {
             self.info.paused = paused;

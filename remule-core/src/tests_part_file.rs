@@ -1050,3 +1050,16 @@ fn a_completing_download_is_waited_for_a_missing_file_is_not() {
     let e = s.read_block(&h.ed2k, 0..5).unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "ends the slot");
 }
+
+/// `m_lastPublishTimeKadSrc` is kept in the met across runs.
+#[test]
+fn the_kad_source_time_is_kept_in_the_met() {
+    let dir = TempDir::new("kad-src-met");
+    let (mut pf, _, _) = new_multi(&dir);
+    pf.set_kad_next_source_publish(1_234_567);
+    pf.save().unwrap();
+    let met = pf.met_path().to_owned();
+    drop(pf);
+    let again = PartFile::open(&met).unwrap();
+    assert_eq!(again.kad_next_source_publish(), 1_234_567);
+}

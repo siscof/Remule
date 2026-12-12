@@ -162,9 +162,9 @@ pub struct Publisher {
     /// it completes, it is offered again (`CompleteFile`'s republish, for
     /// the server's complete-sources count).
     offered_incomplete: HashSet<Md4Hash>,
-    /// When each download with parts to give may be published as a Kad
-    /// source again (aMule keeps it in the `.part.met`; here, for the
-    /// session).
+    /// When each download with parts to give was last let be published
+    /// as a Kad source, until its met says so too (the application keeps
+    /// it there, from [`KadPublish::Source`]'s `partial`).
     partial_next_source: HashMap<Md4Hash, u64>,
     /// The connection's record, when the advertisement was asked for
     /// (`COfferFilesPublication`).
@@ -462,12 +462,12 @@ impl Publisher {
             // The shared files, then the downloads with parts to give
             // (`GetNextKadFile` walks the shared list, part files in it).
             let mut hashes: Vec<Md4Hash> = shared.files().iter().map(|(f, _)| f.hash).collect();
-            let partial: Vec<(Md4Hash, u64)> = shared
+            let partial: Vec<(Md4Hash, u64, u64)> = shared
                 .partials()
                 .filter(|p| shared.get(&p.info.hash).is_none())
-                .map(|p| (p.info.hash, p.info.size))
+                .map(|p| (p.info.hash, p.info.size, u64::from(p.kad_next_source)))
                 .collect();
-            hashes.extend(partial.iter().map(|(h, _)| *h));
+            hashes.extend(partial.iter().map(|(h, ..)| *h));
             let start = self
                 .source_cursor
                 .and_then(|c| hashes.iter().position(|h| *h == c))
@@ -481,16 +481,20 @@ impl Publisher {
                         Some(f.size)
                     }
                     Some(_) => None,
-                    None => partial
-                        .iter()
-                        .find(|(h, _)| *h == hash)
-                        .and_then(|&(_, size)| {
-                            let next = self.partial_next_source.entry(hash).or_insert(0);
-                            (*next <= now).then(|| {
-                                *next = now + SOURCE_REPUBLISH;
-                                size
+                    // A download: its met's time, or ours until the met
+                    // has caught up.
+                    None => {
+                        partial
+                            .iter()
+                            .find(|(h, ..)| *h == hash)
+                            .and_then(|&(_, size, met)| {
+                                let next = self.partial_next_source.entry(hash).or_insert(0);
+                                (*next <= now && met <= now).then(|| {
+                                    *next = now + SOURCE_REPUBLISH;
+                                    size
+                                })
                             })
-                        }),
+                    }
                 };
                 if let Some(size) = due {
                     {

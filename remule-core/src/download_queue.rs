@@ -1695,9 +1695,18 @@ impl DownloadQueue {
                         comment: None,
                     },
                     path: f.part_path().to_owned(),
+                    kad_next_source: f.kad_next_source_publish(),
                 })
             })
             .collect()
+    }
+
+    /// `SetLastPublishTimeKadSrc` for a download: kept in its met.
+    pub fn set_kad_next_source_publish(&mut self, hash: &Md4Hash, next: u32) {
+        if let Some(e) = self.files.get_mut(hash) {
+            e.file.set_kad_next_source_publish(next);
+            let _ = e.file.save();
+        }
     }
 
     /// The downloads completing (`PerformFileComplete`): their uploads wait

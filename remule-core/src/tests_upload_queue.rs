@@ -1267,6 +1267,7 @@ fn shares_are_browsed_as_see_share_says() {
                 comment: None,
             },
             path: dir.temp().join("001.part"),
+            kad_next_source: 0,
         }]);
     let inc = answer(up.packet(1, in_dir(ed2k_peer::packets::INCOMPLETE_SHARED_FILES), now));
     let mut r = Reader::new(&inc.payload);

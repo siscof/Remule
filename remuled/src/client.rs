@@ -3757,7 +3757,19 @@ pub async fn run(
                                 info!("[{:>5}s] Kad: publishing {} files under {word:?}", t.as_secs(), files.len());
                                 k.handle.store_keyword(target, files).await
                             }
-                            KadPublish::Source { hash, size, tags } => k.handle.store_source(hash, size, tags).await,
+                            KadPublish::Source { hash, size, tags } => {
+                                // A download's time kept in its met, as aMule
+                                // keeps `m_lastPublishTimeKadSrc`.
+                                let partial = {
+                                    let s = sh.lock().unwrap_or_else(|e| e.into_inner());
+                                    s.get(&hash).is_none() && s.partial(&hash).is_some()
+                                };
+                                if partial {
+                                    let next = unix_now().saturating_add(remule_core::publish::SOURCE_REPUBLISH as u32);
+                                    let _ = cmd.send(Command::KadSourcePublished { file: hash, next });
+                                }
+                                k.handle.store_source(hash, size, tags).await
+                            }
                             KadPublish::Notes { hash, size, tags } => {
                                 let r = k.handle.store_notes(hash, size, tags).await;
                                 // `SetLastPublishTimeKadNotes(0)`: tried again later

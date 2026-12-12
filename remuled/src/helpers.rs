@@ -440,6 +440,33 @@ fn spawn(exe: &Path, args: &[String]) -> std::io::Result<tokio::process::Child> 
         .spawn()
 }
 
+/// How long a helper asked to end is given before it is killed.
+pub const TERMINATE_GRACE: Duration = Duration::from_secs(3);
+
+/// At shutdown (`OnExit`): "Terminating {name} instance with pid N", a
+/// SIGTERM it can save on, then killed if it has not ended in time.
+async fn terminate(child: &mut tokio::process::Child, name: &str) {
+    let Some(pid) = child.id() else {
+        return;
+    };
+    tracing::info!("Terminating {name} instance with pid '{pid}' ... ");
+    #[cfg(unix)]
+    {
+        // SAFETY: a signal to the child this process started and waits for.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+        if tokio::time::timeout(TERMINATE_GRACE, child.wait())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+    }
+    tracing::info!("Killing {name} instance with pid '{pid}' ... ");
+    let _ = child.kill().await;
+}
+
 /// Until `stop` is set (never, once its sender is gone).
 async fn stopped(stop: &mut tokio::sync::watch::Receiver<bool>) {
     loop {
@@ -497,9 +524,7 @@ pub async fn run_amuleweb(
     tracing::info!("web server running on pid {}", child.id().unwrap_or(0));
     tokio::select! {
         _ = child.wait() => {}
-        _ = stopped(&mut stop) => {
-            let _ = child.kill().await;
-        }
+        _ = stopped(&mut stop) => terminate(&mut child, "amuleweb").await,
     }
     // `OnAmulewebTerminated`.
     clear_token(&config_dir, &creds, Which::Web);
@@ -577,7 +602,7 @@ async fn run_amuleapi_paced(
                         }
                     }
                     _ = stopped(&mut stop) => {
-                        let _ = child.kill().await;
+                        terminate(&mut child, "amuleapi").await;
                         clear_token(&config_dir, &creds, Which::Api);
                         return;
                     }
@@ -687,6 +712,44 @@ exit 3
         assert_eq!(starts, 2, "started again after failing");
         tx.send(true).unwrap();
         run.await.unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Stopped, a helper gets a SIGTERM it can act on (this one writes it
+    /// down and leaves), not a kill.
+    #[tokio::test]
+    async fn helpers_are_asked_to_end() {
+        let d = std::env::temp_dir().join(format!("remuled-term-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let exe = d.join("amuleweb");
+        std::fs::write(
+            &exe,
+            format!(
+                "#!/bin/sh
+trap 'echo term > \"{d}/got\"; exit 0' TERM
+echo up > \"{d}/up\"
+while true; do sleep 0.05; done
+",
+                d = d.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let creds: SharedCreds = std::sync::Arc::new(std::sync::RwLock::new(
+            remule_ec::server::Credentials::new(None),
+        ));
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let s = HelperSettings {
+            web_enabled: true,
+            web_path: exe.display().to_string(),
+            ..Default::default()
+        };
+        let run = tokio::spawn(run_amuleweb(s, d.clone(), creds, rx));
+        wait_for(&d.join("up")).await;
+        tx.send(true).unwrap();
+        run.await.unwrap();
+        assert_eq!(wait_for(&d.join("got")).await.trim(), "term");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

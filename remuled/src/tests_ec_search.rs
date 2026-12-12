@@ -1449,6 +1449,8 @@ async fn remule_gui_s_preferences_against_a_running_daemon() {
         p.max_download = 200;
         p.max_sources_per_file = 123;
         p.kad = false;
+        assert!(!before.extra_upload_slots, "off by default");
+        p.extra_upload_slots = true;
         c.set_core_prefs(&p).unwrap();
         let after = c.core_prefs().unwrap();
         assert_eq!(after, p, "read back as set");

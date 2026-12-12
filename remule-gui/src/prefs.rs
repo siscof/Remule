@@ -1095,6 +1095,20 @@ pub fn fields(ui: &mut Ui, p: &mut CorePrefs) {
             "KiB/s for each slot",
         );
     });
+    // As aMule's Connection page: only with an upload limit, which should
+    // sit just below what the line really takes.
+    ui.add_enabled(
+        p.max_upload > 0,
+        egui::Checkbox::new(
+            &mut p.extra_upload_slots,
+            "Extra upload slots while the upload is below the limit",
+        ),
+    )
+    .on_hover_text(
+        "Opens more slots while the slots given go to slow peers. Keep the \
+         upload limit just below the line's real speed.",
+    )
+    .on_disabled_hover_text("Needs an upload limit");
     ui.checkbox(&mut p.udp_disabled, "Disable the client UDP port");
     ui.separator();
     ui.strong("Networks");

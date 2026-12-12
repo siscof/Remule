@@ -949,6 +949,9 @@ pub struct CorePrefs {
     pub max_sources_per_file: u32,
     /// The upload slot allocation, KiB/s (`GetSlotAllocation`).
     pub slot_allocation: u32,
+    /// More upload slots while the upload is below the limit
+    /// (`ExtraUploadSlots`, aMule-org's since #2902).
+    pub extra_upload_slots: bool,
     pub autoconnect: bool,
     pub reconnect: bool,
     pub ed2k: bool,
@@ -988,6 +991,7 @@ impl CorePrefs {
             max_connections: int(EC_TAG_CONN_MAX_CONN) as u32,
             max_sources_per_file: int(EC_TAG_CONN_MAX_FILE_SOURCES) as u32,
             slot_allocation: int(EC_TAG_CONN_SLOT_ALLOCATION) as u32,
+            extra_upload_slots: flag(EC_TAG_CONN_EXTRA_UPLOAD_SLOTS),
             autoconnect: flag(EC_TAG_CONN_AUTOCONNECT),
             reconnect: flag(EC_TAG_CONN_RECONNECT),
             ed2k: flag(EC_TAG_NETWORK_ED2K),
@@ -1027,6 +1031,10 @@ impl CorePrefs {
                     .with(Tag::int(
                         EC_TAG_CONN_SLOT_ALLOCATION,
                         self.slot_allocation.into(),
+                    ))
+                    .with(flag(
+                        EC_TAG_CONN_EXTRA_UPLOAD_SLOTS,
+                        self.extra_upload_slots,
                     ))
                     .with(flag(EC_TAG_CONN_AUTOCONNECT, self.autoconnect))
                     .with(flag(EC_TAG_CONN_RECONNECT, self.reconnect))

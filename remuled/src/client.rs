@@ -619,6 +619,14 @@ struct EcInputs<'a> {
     overhead: remule_net::overhead::Totals,
 }
 
+/// `IsFirewalledKadUDP` (aMule-org #2599): what Kad Info and EC tell of
+/// Kad's UDP: firewalled while not connected, and until the UDP test has a
+/// verified answer, as TCP reads firewalled until two peers confirm it.
+/// Only what is told: the protocol keeps its own reading.
+pub(crate) fn kad_udp_firewalled(connected: bool, verified: bool, firewalled: bool) -> bool {
+    !connected || !verified || firewalled
+}
+
 /// The client as the EC replies tell it.
 fn ec_status(i: EcInputs<'_>) -> Status {
     let session = i.statistics.session();
@@ -664,7 +672,11 @@ fn ec_status(i: EcInputs<'_>) -> Status {
         Some(snap) => KadStatus {
             connected: snap.connected,
             firewalled: snap.firewalled,
-            udp_firewalled: snap.udp_firewalled,
+            udp_firewalled: kad_udp_firewalled(
+                snap.connected,
+                snap.udp_verified,
+                snap.udp_firewalled,
+            ),
             id,
             public_ip: snap.public_ip,
             users: snap.estimated_users,

@@ -1710,3 +1710,15 @@ fn interface_failures_are_told_as_amule_tells_them() {
         .unwrap_err();
     assert!(crate::client::interface_warning("no-such-if0", &e).contains("was not found"));
 }
+
+/// `IsFirewalledKadUDP` (aMule-org #2599): Kad's UDP is told firewalled
+/// while not connected and until the test has a verified answer; open only
+/// once verified open.
+#[test]
+fn kad_udp_reads_firewalled_until_verified() {
+    use crate::client::kad_udp_firewalled;
+    assert!(kad_udp_firewalled(false, true, false));
+    assert!(kad_udp_firewalled(true, false, false));
+    assert!(kad_udp_firewalled(true, true, true));
+    assert!(!kad_udp_firewalled(true, true, false));
+}

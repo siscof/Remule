@@ -2811,3 +2811,27 @@ fn a_finished_download_cannot_be_cancelled() {
     assert_eq!(w.q.can_cancel(&file), Some(false));
     assert_eq!(w.q.can_cancel(&Md4Hash([9; 16])), None);
 }
+
+/// aMule-org #2551: early asks to one uploader (another of its files,
+/// seconds apart) go out while our copy of its aggressiveness score stays
+/// at 6 or less, so it never reaches the ban at 10; later ones wait until
+/// they are no longer early.
+#[test]
+fn early_asks_stay_under_the_uploaders_ban() {
+    use crate::bans::{Aggressiveness, MIN_REQUEST_TIME};
+    use crate::download_queue::ask_allowed;
+    let t = Instant::now();
+    let mut a = Aggressiveness::default();
+    let mut sent = 0;
+    for i in 0..10u64 {
+        let now = t + Duration::from_secs(i);
+        if ask_allowed(&a, now) {
+            assert!(!a.request(now), "never at the ban");
+            sent += 1;
+        }
+    }
+    assert_eq!(sent, 4, "the first, then three early ones (3, 6, 9)");
+    assert!(a.score() < 10);
+    let later = t + MIN_REQUEST_TIME + Duration::from_secs(10);
+    assert!(ask_allowed(&a, later), "no longer early");
+}

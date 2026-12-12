@@ -867,6 +867,9 @@ pub struct QueueStats {
 #[derive(Debug)]
 pub struct DownloadQueue {
     config: QueueConfig,
+    /// Our copy of each uploader's aggressiveness score for us, by its
+    /// address (`CheckForAggressive`, aMule-org #2551).
+    asks: HashMap<std::net::Ipv4Addr, crate::bans::Aggressiveness>,
     files: HashMap<Md4Hash, FileEntry>,
     sources: HashMap<u64, Source>,
     conns: HashMap<ConnId, Conn>,
@@ -903,6 +906,17 @@ pub struct DownloadQueue {
 /// 0.30c's 15 minutes, `m_LastNoNeededCheck`).
 pub const A4AF_AUTO_EVERY: Duration = Duration::from_secs(900);
 
+/// aMule-org #2551's per-peer budget: a request now is allowed when it is
+/// not early (`MIN_REQUESTTIME` since the last), or our copy of the
+/// uploader's score stays at 6 or less, so that one more early one (3)
+/// stays under its ban at 10.
+pub fn ask_allowed(a: &crate::bans::Aggressiveness, now: Instant) -> bool {
+    let early = a
+        .last_request()
+        .is_some_and(|t| now.saturating_duration_since(t) < crate::bans::MIN_REQUEST_TIME);
+    !early || a.score() <= 6
+}
+
 /// `IsGoodIP`: no zero, broadcast or multicast address; with `filter_lan`,
 /// no private or loopback one either.
 pub fn is_good_ip(ip: Ipv4Addr, filter_lan: bool) -> bool {
@@ -917,6 +931,7 @@ impl DownloadQueue {
         let seed = u64::from_le_bytes(config.ours.user_hash.0[..8].try_into().unwrap()) | 1;
         DownloadQueue {
             config,
+            asks: HashMap::new(),
             files: HashMap::new(),
             sources: HashMap::new(),
             conns: HashMap::new(),
@@ -2418,6 +2433,16 @@ impl DownloadQueue {
                 self.drop_source(id, "banned", Dead::Global, now, &mut out);
                 continue;
             }
+            // Its uploader counts our requests as `CheckForAggressive`
+            // does (3 for one within `MIN_REQUESTTIME` of the last, a ban
+            // at 10): an early ask (for another of its files) only while
+            // our copy of that score is 6 or less; else it waits until it
+            // is not early (aMule-org #2551).
+            let peer = *addr.ip();
+            if !self.asks.get(&peer).is_none_or(|a| ask_allowed(a, now)) {
+                continue;
+            }
+            self.asks.entry(peer).or_default().request(now);
             busy.push(addr);
             started += 1;
             // A source that takes UDP only (`SupportsDirectUDPCallback`):

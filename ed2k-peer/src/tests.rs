@@ -789,6 +789,7 @@ fn shared_folders_and_their_files_read_back() {
             name: "song.mp3".into(),
             size: 4321,
             file_type: None,
+            media: Default::default(),
         }];
         let a = ask_shared_files_dir_answer("Música", &files, None, true, unicode, true);
         let (dir, at) = parse_ask_shared_files_dir_answer(&a.payload, unicode).unwrap();

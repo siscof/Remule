@@ -332,6 +332,42 @@ fn keyword_publishes_carry_a_files_aich_root() {
     assert_eq!(aich.len(), 1);
     assert_eq!(aich[0].value, ed2k_codec::TagValue::Bsob(root.0.to_vec()));
 
+    // Its media metadata follows, with one-byte names (`PreparePacketForTags`).
+    let tags = &files[0].1;
+    assert!(
+        !tags.iter().any(|t| t.name.as_bytes() == [0xD3]),
+        "none known"
+    );
+    let hash = files[0].0;
+    let mut publisher = Publisher::new();
+    s.get_mut(&ed2k_types::Md4Hash(hash.to_be_bytes()))
+        .unwrap()
+        .set_media(&ed2k_types::tags::Media {
+            length: 300,
+            codec: "flac".into(),
+            ..Default::default()
+        });
+    publisher.update_keywords(&s);
+    let out = publisher.kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, 2_000_000);
+    let KadPublish::Keyword { files, .. } = &out[0] else {
+        panic!("{out:?}")
+    };
+    let named = |id: u8| {
+        files[0]
+            .1
+            .iter()
+            .find(|t| t.name.as_bytes() == [id])
+            .cloned()
+    };
+    assert_eq!(named(0xD3).and_then(|t| t.as_int()), Some(300));
+    assert_eq!(
+        named(0xD5)
+            .and_then(|t| t.as_str().map(str::to_owned))
+            .as_deref(),
+        Some("flac")
+    );
+    assert!(named(0xD4).is_none(), "an unknown bitrate is not sent");
+
     // Without an AICH hash set: none.
     let dir = TempDir::new("publish-no-aich");
     let mut s = shares(&dir, &[("epsilon.txt", 10)]);

@@ -482,6 +482,7 @@ impl Uploader {
                     name: f.name.clone(),
                     size: f.size,
                     file_type: ed2k_types::tags::FileType::of_name(&f.name),
+                    media: f.media(),
                 })
                 .collect::<Vec<_>>()
         };
@@ -495,6 +496,7 @@ impl Uploader {
                 name: p.info.name.clone(),
                 size: p.info.size,
                 file_type: ed2k_types::tags::FileType::of_name(&p.info.name),
+                media: Default::default(),
             })
             .collect();
         Some(Some(match op {

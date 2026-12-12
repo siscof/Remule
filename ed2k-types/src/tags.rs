@@ -316,6 +316,32 @@ pub mod kad {
     pub const SERVINGBUDDYIPV6: &[u8] = b"bi6";
 }
 
+/// A file's media metadata (`FT_MEDIA_*`): length in seconds, bitrate in
+/// kbit/s, codec, and the container's artist, album and title. Zero and
+/// empty are "not known"; a file with any of them known has metadata
+/// (`GetMetaDataVer`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Media {
+    pub length: u32,
+    pub bitrate: u32,
+    pub codec: String,
+    pub artist: String,
+    pub album: String,
+    pub title: String,
+}
+
+impl Media {
+    /// `GetMetaDataVer() > 0`: anything known.
+    pub fn is_known(&self) -> bool {
+        self.length > 0
+            || self.bitrate > 0
+            || !(self.codec.is_empty()
+                && self.artist.is_empty()
+                && self.album.is_empty()
+                && self.title.is_empty())
+    }
+}
+
 /// eDonkeyHybrid media tags, named by strings in eD2k search results. Note the
 /// mixed case, which is as on the wire.
 pub mod ed2k_media {

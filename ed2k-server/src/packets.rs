@@ -172,6 +172,8 @@ pub struct OfferedFile {
     /// By extension (`GetED2KFileTypeID`); archives and disc images are
     /// offered as programs.
     pub file_type: Option<ed2k_types::tags::FileType>,
+    /// Its media metadata (`FT_MEDIA_*`), offered where known.
+    pub media: ed2k_types::tags::Media,
 }
 
 /// `FILE_COMPLETE_ID` / `_PORT`, `FILE_INCOMPLETE_ID` / `_PORT`: what a
@@ -250,6 +252,7 @@ pub fn offer_files(files: &[OfferedFile], tcp_flags: u32, our_id: u32, our_port:
                 Tag::new(id(FileTag::Filetype), TagValue::String(t.as_str().into()))
             });
         }
+        tags.extend(ed2k_codec::tag::media_ed2k_tags(&f.media));
         w.u32(tags.len() as u32);
         for t in &tags {
             let ok = if new_tags {

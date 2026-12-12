@@ -815,7 +815,47 @@ fn offered(n: u8, name: &str, size: u64, complete: bool) -> packets::OfferedFile
         size,
         complete,
         file_type: FileType::of_name(name),
+        media: Default::default(),
     }
+}
+
+/// A file's media metadata goes with its offer, as aMule's
+/// `CreateOfferedFilePacket` sends it: length and bitrate as numbers, then
+/// the codec, artist, album and title; nothing unknown.
+#[test]
+fn offers_carry_the_media_metadata() {
+    let mut f = offered(1, "song.mp3", 4_000_000, true);
+    f.media = ed2k_types::tags::Media {
+        length: 241,
+        bitrate: 128,
+        codec: "mp3".into(),
+        artist: "Somebody".into(),
+        ..Default::default()
+    };
+    let back = read_offer(&packets::offer_files(&[f], 0, 0x0A00_0001, 4662));
+    let media: Vec<(u8, String)> = back[0]
+        .3
+        .iter()
+        .filter_map(|t| match t.name {
+            ed2k_codec::TagName::Id(id) if id >= 0xD0 => Some((
+                id,
+                t.as_str()
+                    .map(str::to_owned)
+                    .or_else(|| t.as_int().map(|n| n.to_string()))
+                    .unwrap_or_default(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        media,
+        [
+            (0xD3, "241".into()),
+            (0xD4, "128".into()),
+            (0xD5, "mp3".into()),
+            (0xD0, "Somebody".into()),
+        ]
+    );
 }
 
 #[test]

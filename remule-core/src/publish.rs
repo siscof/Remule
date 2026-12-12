@@ -254,6 +254,7 @@ impl Publisher {
                 } else {
                     f.up_priority
                 },
+                media: f.media(),
             })
             .collect();
         all.extend(
@@ -266,6 +267,7 @@ impl Publisher {
                     size: p.info.size,
                     complete: false,
                     prio: priority::HIGH,
+                    media: Default::default(),
                 }),
         );
         for f in all.iter().filter(|f| f.complete) {
@@ -307,6 +309,7 @@ impl Publisher {
                     name: f.name,
                     size: f.size,
                     complete: f.complete,
+                    media: f.media,
                 }
             })
             .collect()
@@ -441,10 +444,11 @@ impl Publisher {
                                 .and(f.aich_hash.as_deref())
                                 .and_then(|s| s.parse::<ed2k_types::AichHash>().ok())
                                 .map(|h| h.0);
-                            (
-                                UInt128::from_be_bytes(f.hash.0),
-                                keyword_publish_tags(&f.name, f.size, 1, aich),
-                            )
+                            // Its media metadata after the rest, as aMule
+                            // adds it (`GetMetaDataVer() > 0`).
+                            let mut tags = keyword_publish_tags(&f.name, f.size, 1, aich);
+                            tags.extend(ed2k_codec::tag::media_kad_tags(&f.media()));
+                            (UInt128::from_be_bytes(f.hash.0), tags)
                         })
                         .collect();
                     if !files.is_empty() {
@@ -534,4 +538,5 @@ struct Candidate {
     size: u64,
     complete: bool,
     prio: u32,
+    media: ed2k_types::tags::Media,
 }

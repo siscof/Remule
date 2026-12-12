@@ -186,6 +186,93 @@ pub struct Tag {
 
 const ID_FLAG: u8 = 0x80;
 
+/// The `FT_MEDIA_*` tags of `m`, as `CreateOfferedFilePacket` writes them
+/// to a server or a peer: length and bitrate as 32-bit numbers, then
+/// codec, artist, album and title, each only when known.
+pub fn media_ed2k_tags(m: &ed2k_types::tags::Media) -> Vec<Tag> {
+    use ed2k_types::tags::FileTag;
+    let id = |t: FileTag| TagName::Id(t.value());
+    let mut out = Vec::new();
+    for (t, v) in [
+        (FileTag::MediaLength, m.length),
+        (FileTag::MediaBitrate, m.bitrate),
+    ] {
+        if v > 0 {
+            out.push(Tag::new(id(t), TagValue::U32(v)));
+        }
+    }
+    for (t, v) in [
+        (FileTag::MediaCodec, &m.codec),
+        (FileTag::MediaArtist, &m.artist),
+        (FileTag::MediaAlbum, &m.album),
+        (FileTag::MediaTitle, &m.title),
+    ] {
+        if !v.is_empty() {
+            out.push(Tag::new(id(t), TagValue::String(v.clone())));
+        }
+    }
+    out
+}
+
+/// The `FT_MEDIA_*` tags of `m` as a Kad keyword publish carries them
+/// (`CSearch::PreparePacketForTags`): one-byte names, artist, album, title,
+/// length, bitrate, codec, numbers in their smallest width, each only when
+/// known.
+pub fn media_kad_tags(m: &ed2k_types::tags::Media) -> Vec<Tag> {
+    use ed2k_types::tags::FileTag;
+    let name = |t: FileTag| TagName::Str(vec![t.value()]);
+    let mut out = Vec::new();
+    for (t, v) in [
+        (FileTag::MediaArtist, &m.artist),
+        (FileTag::MediaAlbum, &m.album),
+        (FileTag::MediaTitle, &m.title),
+    ] {
+        if !v.is_empty() {
+            out.push(Tag::new(name(t), TagValue::String(v.clone())));
+        }
+    }
+    for (t, v) in [
+        (FileTag::MediaLength, m.length),
+        (FileTag::MediaBitrate, m.bitrate),
+    ] {
+        if v > 0 {
+            out.push(Tag::new(name(t), TagValue::int(v.into())));
+        }
+    }
+    if !m.codec.is_empty() {
+        out.push(Tag::new(
+            name(FileTag::MediaCodec),
+            TagValue::String(m.codec.clone()),
+        ));
+    }
+    out
+}
+
+/// The media metadata among `tags` (`FT_MEDIA_*`, by one-byte name in
+/// either form), as a `known.met` record or a search result keeps it.
+pub fn media_of_tags(tags: &[Tag]) -> ed2k_types::tags::Media {
+    use ed2k_types::tags::FileTag;
+    let mut m = ed2k_types::tags::Media::default();
+    for t in tags {
+        let id = match t.name.as_bytes() {
+            [id] => FileTag::try_from(*id).ok(),
+            _ => None,
+        };
+        let int = || t.as_int().unwrap_or(0).min(u32::MAX.into()) as u32;
+        let text = || t.as_str().unwrap_or_default().to_owned();
+        match id {
+            Some(FileTag::MediaLength) => m.length = int(),
+            Some(FileTag::MediaBitrate) => m.bitrate = int(),
+            Some(FileTag::MediaCodec) => m.codec = text(),
+            Some(FileTag::MediaArtist) => m.artist = text(),
+            Some(FileTag::MediaAlbum) => m.album = text(),
+            Some(FileTag::MediaTitle) => m.title = text(),
+            _ => {}
+        }
+    }
+    m
+}
+
 impl Tag {
     pub fn new(name: impl Into<TagName>, value: TagValue) -> Self {
         Tag {

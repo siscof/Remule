@@ -1997,6 +1997,13 @@ impl Kad {
                 user_hash,
                 connect_options,
             } => {
+                // `DropsWithoutReceiverKey` (aMule-org #2536): it makes us
+                // dial the address it came from, on the port it names; sent
+                // from a hello exchange by clients that always obfuscate, so
+                // one without our key did not come from that address.
+                if !valid_key {
+                    return;
+                }
                 if self.cfg.tcp_firewalled
                     || (ip == self.ip_vote.get() && tcp_port == self.cfg.tcp_port)
                 {

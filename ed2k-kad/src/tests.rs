@@ -972,7 +972,10 @@ fn hello_to_0(net: &mut Net, i: usize) -> Vec<Event> {
         udp_port: None,
         misc_options: 0,
     });
-    let d = net.nodes[i].send_to_test(&hello, net.addrs[0], 9, None, net.now);
+    // Obfuscated for node 0's Kad ID, as a node that knows it sends it: it
+    // carries our verify key, which node 0's firewall check must return.
+    let to = net.nodes[0].config().kad_id;
+    let d = net.nodes[i].send_to_test(&hello, net.addrs[0], 9, Some(to), net.now);
     net.post(i, vec![d]);
     net.deliver()
         .into_iter()
@@ -1976,6 +1979,19 @@ fn kad_1_firewall_checks_are_answered() {
     cfg.tcp_firewalled = true;
     let mut closed = Kad::new(cfg, now);
     let out = closed.handle(b, &req.to_datagram(), now);
+    assert!(!out
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::FirewallCheck { .. })));
+    // A Kad 2 check without our receiver key is dropped (aMule-org #2536):
+    // it would have us dial whatever address it claims to come from.
+    let plain2 = KadPacket::Firewalled2Req {
+        tcp_port: 4711,
+        user_hash: UInt128::new(1),
+        connect_options: 3,
+    };
+    let out = net.nodes[0].handle(b, &plain2.to_datagram(), now);
+    assert!(out.send.iter().all(|d| d.to != b) || out.send.is_empty());
     assert!(!out
         .events
         .iter()

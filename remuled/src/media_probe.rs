@@ -197,6 +197,19 @@ pub fn probe(helper: &Path, file: &Path, timeout: Duration) -> Outcome {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .env_clear();
+    // What a bundled or AppImage helper needs to load its own libraries,
+    // as aMule passes it on; nothing else.
+    for name in [
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "APPDIR",
+        "APPIMAGE",
+    ] {
+        if let Some(v) = std::env::var_os(name) {
+            cmd.env(name, v);
+        }
+    }
     // Its own process group, killed whole (`POSIX_SPAWN_SETPGROUP`).
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);

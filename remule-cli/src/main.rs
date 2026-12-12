@@ -324,6 +324,15 @@ enum Command {
         #[arg(required = true)]
         ids: Vec<String>,
     },
+    /// Write a nodes.dat from contacts given as hash:ip:TCPport:UDPport:
+    /// type, as aMule's kadnodescreate.pl does (type: the Kad version)
+    NodesCreate {
+        #[arg(required = true, value_name = "hash:ip:TCPport:UDPport:type")]
+        contacts: Vec<String>,
+        /// Where to write it
+        #[arg(short, long, default_value = "nodes.dat")]
+        output: PathBuf,
+    },
     /// Print the statistics of the online signature (amulesig.dat), as
     /// aMule's cas does
     Cas {
@@ -614,6 +623,38 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        Command::NodesCreate { contacts, output } => {
+            println!("Creating {}...", output.display());
+            println!("\tContacts: {}", contacts.len());
+            let mut parsed = Vec::new();
+            for (i, s) in contacts.iter().enumerate() {
+                match remule_cli::scripts::parse_contact(s) {
+                    Ok(c) => {
+                        println!("\t\tAdding Contact {}:", i + 1);
+                        println!("\t\t\tHash    : {}", c.id);
+                        println!("\t\t\tIP      : {}", c.ip);
+                        println!("\t\t\tTCPPort : {}", c.tcp_port);
+                        println!("\t\t\tUDPPort : {}", c.udp_port);
+                        println!("\t\t\tType    : {}", c.version);
+                        parsed.push(c);
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            match std::fs::write(&output, remule_cli::scripts::nodes_dat(parsed)) {
+                Ok(()) => {
+                    println!("Closing {}", output.display());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("remule: {}: {e}", output.display());
+                    ExitCode::from(1)
+                }
+            }
+        }
         Command::Id2ip { ids } => {
             ids.iter()
                 .for_each(|i| println!("{}", remule_cli::scripts::id2ip(i)));

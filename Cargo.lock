@@ -2196,6 +2196,8 @@ dependencies = [
  "moxcms",
  "num-traits",
  "png",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -3571,6 +3573,7 @@ dependencies = [
 name = "remule-cli"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "clap",
  "ed2k-formats",
  "ed2k-hash",
@@ -3578,6 +3581,8 @@ dependencies = [
  "ed2k-peer",
  "ed2k-server",
  "ed2k-types",
+ "epaint_default_fonts",
+ "image",
  "libc",
  "rand 0.8.5",
  "remule-core",
@@ -5903,6 +5908,21 @@ name = "zmij"
 version = "1.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8848ee67ecc8aedbaf3e4122217aff892639231befc6a1b58d29fff4c2cabaa"
+
+[[package]]
+name = "zune-core"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3514e5fd6f1c692bc739bae3db0800e91556c305919b06c4d757f69be1da4453"
+
+[[package]]
+name = "zune-jpeg"
+version = "0.5.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6eb1cee40a2340f6da285a47e41ff72a40a3a62b23ded56a1612683014489165"
+dependencies = [
+ "zune-core",
+]
 
 [[package]]
 name = "zvariant"

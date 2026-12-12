@@ -325,6 +325,11 @@ enum Command {
         /// config directory), with casrc's template if it names one
         #[arg(short = 'p', long = "html", visible_short_alias = 'H', value_name = "path", num_args = 0..=1, default_missing_value = "")]
         html: Option<String>,
+        /// Write the online signature picture instead (to this file, or
+        /// into this folder when it ends in a separator; default: the
+        /// config directory), as casrc says: font, source image, lines
+        #[arg(short = 'o', long = "picture", visible_short_alias = 'P', value_name = "path", num_args = 0..=1, default_missing_value = "")]
+        picture: Option<String>,
     },
     Ping {
         /// The server, IP:PORT (its TCP port).
@@ -587,11 +592,28 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         }
-        Command::Cas { config_dir, html } => {
+        Command::Cas {
+            config_dir,
+            html,
+            picture,
+        } => {
             let Some(dir) = config_dir.or_else(default_config_dir) else {
                 eprintln!("Unable to get aMule settings path");
                 return ExitCode::from(1);
             };
+            if let Some(out) = picture {
+                let out = (!out.is_empty()).then_some(out.as_str());
+                return match remule_cli::cas::write_picture(&dir, out) {
+                    Ok(said) => {
+                        println!("{said}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("{}", e.message);
+                        ExitCode::from(e.status)
+                    }
+                };
+            }
             if let Some(out) = html {
                 let out = (!out.is_empty()).then_some(out.as_str());
                 return match remule_cli::cas::write_page(&dir, out) {

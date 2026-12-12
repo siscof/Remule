@@ -256,6 +256,9 @@ pub enum FileOp {
 pub struct Tuning {
     /// `SlotAllocation`: KiB/s each upload slot should get (at least 1).
     pub slot_allocation_kbps: u32,
+    /// `ExtraUploadSlots`: more upload slots while the upload is below
+    /// the limit.
+    pub extra_upload_slots: bool,
     /// `QueueSizePref` × 100: peers kept waiting for an upload slot.
     pub queue_size: usize,
     /// `MaxSourcesPerFile`: sources kept per download.
@@ -304,6 +307,7 @@ impl Default for Tuning {
     fn default() -> Self {
         Tuning {
             slot_allocation_kbps: 10,
+            extra_upload_slots: false,
             queue_size: 5000,
             max_sources_per_file: 300,
             max_connections: 500,

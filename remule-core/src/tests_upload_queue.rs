@@ -82,6 +82,45 @@ fn slot_counts_follow_a_changed_allocation() {
     assert_eq!(q.max_slots(0), 100);
 }
 
+/// `ExtraUploadSlots` (aMule-org #2902): at 100 KiB/s, 10 KiB/s each, 10
+/// slots; while the last second's upload stays below 95% of the limit for
+/// 5 seconds, one more opens every 2 seconds, up to half again (15). Off,
+/// or with the line full, the slots stay at 10.
+#[test]
+fn extra_slots_open_while_the_upload_is_below_the_limit() {
+    let run = |extra: bool, fill: bool| {
+        let mut q = UploadQueue::new(UploadConfig {
+            max_upload_kbps: 100,
+            extra_slots: extra,
+            ..Default::default()
+        });
+        let t = Instant::now();
+        for n in 1..=30 {
+            ask(&mut q, asker(n), t);
+        }
+        let mut counts = Vec::new();
+        for s in 1..=40u64 {
+            let now = t + Duration::from_secs(s);
+            if fill {
+                // The first slot alone fills the line.
+                q.sent(&Md4Hash([1; 16]), 100 * 1024, now);
+            }
+            q.process(0, now);
+            counts.push(q.slot_count());
+        }
+        counts
+    };
+    let extra = run(true, false);
+    // The base slots one a second, then the extra ones two seconds apart.
+    assert_eq!(extra[8], 10, "{extra:?}");
+    assert_eq!(extra[10], 11, "{extra:?}");
+    assert_eq!(extra[11], 11, "{extra:?}");
+    assert_eq!(extra[12], 12, "{extra:?}");
+    assert_eq!(*extra.last().unwrap(), 15, "{extra:?}");
+    assert_eq!(*run(false, false).iter().max().unwrap(), 10);
+    assert_eq!(*run(true, true).iter().max().unwrap(), 10);
+}
+
 #[test]
 fn the_first_gets_a_slot_the_others_wait_their_turn() {
     let mut q = two_slots();

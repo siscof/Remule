@@ -200,6 +200,14 @@ const ROWS: &[Row] = &[
         I(10),
         Rw,
     ),
+    row(
+        CONN,
+        EC_TAG_CONN_EXTRA_UPLOAD_SLOTS,
+        Flag,
+        "/eMule/ExtraUploadSlots",
+        I(0),
+        Rw,
+    ),
     row(CONN, EC_TAG_CONN_TCP_PORT, Int, "/eMule/Port", I(4662), Rw),
     row(
         CONN,
@@ -1728,6 +1736,7 @@ impl PrefStore {
             slot_allocation_kbps: self
                 .int(EC_TAG_CONN_SLOT_ALLOCATION)
                 .clamp(1, u32::MAX.into()) as u32,
+            extra_upload_slots: self.int(EC_TAG_CONN_EXTRA_UPLOAD_SLOTS) != 0,
             max_sources_per_file: usize::from(self.int(EC_TAG_CONN_MAX_FILE_SOURCES) as u16),
             max_connections: usize::from(self.int(EC_TAG_CONN_MAX_CONN) as u16),
             max_conn_per_five: usize::from(self.int(EC_TAG_CORETW_MAX_CONN_PER_FIVE) as u16),

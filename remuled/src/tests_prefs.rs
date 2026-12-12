@@ -731,6 +731,8 @@ async fn changed_tuning_reaches_the_client() {
     };
     expect.slot_allocation_kbps = 25;
     change(CONN, EC_TAG_CONN_SLOT_ALLOCATION, 25, expect.clone());
+    expect.extra_upload_slots = true;
+    change(CONN, EC_TAG_CONN_EXTRA_UPLOAD_SLOTS, 1, expect.clone());
     // `SetQueueSize`: in hundreds.
     expect.queue_size = 1200;
     change(TWEAKS, EC_TAG_CORETW_UL_QUEUE, 1250, expect.clone());

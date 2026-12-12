@@ -256,15 +256,24 @@ impl ServerStats {
 
     /// The key a datagram from this server is read with: the challenge of
     /// an obfuscated ping waiting for its answer, else the server's own.
-    fn key(&self, s: &ServerInfo, public_ip: Option<Ipv4Addr>) -> u32 {
+    /// The keys a datagram from this server is tried with, in order: the
+    /// challenge of an obfuscated ping waiting for its answer (it keys
+    /// only that answer), then the server's own, which its source and
+    /// search answers use meanwhile (aMule-org #2571).
+    fn keys(&self, s: &ServerInfo, public_ip: Option<Ipv4Addr>) -> Vec<u32> {
         if self.no_crypt {
-            return 0;
+            return Vec::new();
         }
         let st = addr_of(s).and_then(|a| self.state.get(&a));
-        match st {
-            Some(st) if st.crypt_pending && st.challenge != 0 => st.challenge,
-            _ => key_for(s, public_ip),
+        let mut keys = Vec::new();
+        if let Some(st) = st.filter(|st| st.crypt_pending && st.challenge != 0) {
+            keys.push(st.challenge);
         }
+        let own = key_for(s, public_ip);
+        if own != 0 && !keys.contains(&own) {
+            keys.push(own);
+        }
+        keys
     }
 
     /// `OnPacketReceived` and `ProcessPacket`: a datagram on the server UDP
@@ -285,8 +294,11 @@ impl ServerStats {
         let idx = sender(list.entries(), from)
             .and_then(addr_of)
             .and_then(|a| list.entries().iter().position(|s| addr_of(s) == Some(a)));
-        let key = idx.map_or(0, |i| self.key(&list.entries()[i], public_ip));
-        let plain = udp::deobfuscate(datagram, key);
+        let keys = idx.map_or_else(Vec::new, |i| self.keys(&list.entries()[i], public_ip));
+        let plain = keys
+            .iter()
+            .find_map(|&k| ed2k_crypto::udp::decrypt_server(datagram, k))
+            .unwrap_or_else(|| datagram.to_vec());
         if plain.len() < 2 || plain[0] != Protocol::Edonkey as u8 {
             debug!("Received an invalid server UDP packet from {from}");
             return inc;
@@ -713,9 +725,50 @@ mod tests {
         e.udp_flags = flags::UDPOBFUSCATION;
         e.obfuscation_port_udp = 4669;
         let e = e.clone();
-        assert_eq!(s.key(&e, Some(OURS)), 0, "its key unused");
+        assert!(s.keys(&e, Some(OURS)).is_empty(), "its key unused");
         s.set_udp_crypt(true);
-        assert_eq!(s.key(&e, Some(OURS)), 0xABCD);
+        assert_eq!(s.keys(&e, Some(OURS)), [0xABCD]);
+    }
+
+    /// aMule-org #2571: while an obfuscated ping waits for its answer, a
+    /// source answer from that server (keyed with the server's own key,
+    /// not the ping's challenge) is still read.
+    #[test]
+    fn a_server_answer_is_read_while_its_ping_waits() {
+        let mut rng = rand::thread_rng();
+        let (mut l, a, _) = list();
+        {
+            let e = l
+                .entries_mut()
+                .iter_mut()
+                .find(|e| e.ip == Some(*a.ip()))
+                .unwrap();
+            e.udp_key = 0xABCD;
+            e.udp_key_ip = u32::from_le_bytes(OURS.octets());
+            e.udp_flags = flags::UDPOBFUSCATION;
+            e.obfuscation_port_udp = 4669;
+        }
+        let mut s = ServerStats::default();
+        let Some(Out::Raw { .. }) =
+            s.tick(Instant::now(), UNIX, &mut l, Some(OURS), Some(3), &mut rng)
+        else {
+            panic!("an obfuscated ping")
+        };
+        let mut w = Writer::new();
+        w.u8(0xE3).u8(0x9B).bytes(&[0x42; 16]).u8(1);
+        w.bytes(&[198, 51, 100, 7]).u16(4662);
+        let wire = ed2k_crypto::udp::encrypt_from_server(&w.into_bytes(), 0xABCD, 0x5A, 7);
+        let from = SocketAddrV4::new(*a.ip(), 4669);
+        let inc = s.datagram(
+            from,
+            &wire,
+            Instant::now(),
+            UNIX,
+            &mut l,
+            Some(OURS),
+            &mut rng,
+        );
+        assert!(inc.sources.is_some(), "read with the server's key");
     }
 
     /// Our public IP changes: servers holding a key for another IP are

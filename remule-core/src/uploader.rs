@@ -1423,7 +1423,12 @@ impl Uploader {
         for conn in idle {
             out.extend(self.drop_peer(conn, true));
         }
-        for a in self.queue.process(self.rate, now) {
+        let bans = self.bans.clone();
+        let banned = move |ip: &IpAddr| match ip {
+            IpAddr::V4(v4) => bans.is_banned(*v4, now),
+            IpAddr::V6(_) => false,
+        };
+        for a in self.queue.process_skipping(self.rate, now, &banned) {
             match a {
                 QueueAction::GiveSlot(user) => {
                     let found = self.peers.iter_mut().find(|(_, p)| {

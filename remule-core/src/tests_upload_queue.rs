@@ -121,6 +121,24 @@ fn extra_slots_open_while_the_upload_is_below_the_limit() {
     assert_eq!(*run(true, true).iter().max().unwrap(), 10);
 }
 
+/// A banned peer first in line keeps its place but gets no slot: the next
+/// one does (aMule-org #2554).
+#[test]
+fn a_banned_peer_is_passed_over_for_a_slot() {
+    let mut q = two_slots();
+    let t = Instant::now();
+    assert_eq!(ask(&mut q, asker(1), t), Answer::Slot);
+    assert_eq!(ask(&mut q, asker(2), t), Answer::Queued(1));
+    assert_eq!(ask(&mut q, asker(3), t), Answer::Queued(2));
+    let banned = |ip: &IpAddr| *ip == IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let t1 = t + Duration::from_secs(2);
+    assert_eq!(
+        q.process_skipping(0, t1, &banned),
+        [QueueAction::GiveSlot(Md4Hash([3; 16]))]
+    );
+    assert_eq!(q.waiting_count(), 1, "still waiting");
+}
+
 #[test]
 fn the_first_gets_a_slot_the_others_wait_their_turn() {
     let mut q = two_slots();

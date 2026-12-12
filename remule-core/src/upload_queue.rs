@@ -656,6 +656,19 @@ impl UploadQueue {
     /// stopped asking, and fill a free slot with the best peer that can
     /// take it. `rate` is the upload rate now.
     pub fn process(&mut self, rate: u64, now: Instant) -> Vec<QueueAction> {
+        self.process_skipping(rate, now, &|_| false)
+    }
+
+    /// [`UploadQueue::process`], passing over the peers at the addresses
+    /// `banned` names: a banned peer keeps its place but gets no slot, as
+    /// `SortGetBestClient` skips one (aMule-org #2554; eMule gives it a
+    /// score of 0).
+    pub fn process_skipping(
+        &mut self,
+        rate: u64,
+        now: Instant,
+        banned: &dyn Fn(&IpAddr) -> bool,
+    ) -> Vec<QueueAction> {
         let purge = self.config.purge_after;
         self.waiting
             .retain(|w| now.saturating_duration_since(w.last_request) <= purge);
@@ -684,6 +697,9 @@ impl UploadQueue {
         let mut pick = None;
         for i in 0..self.waiting.len() {
             let w = &self.waiting[i];
+            if banned(&w.asker.ip) {
+                continue;
+            }
             // A friend slot is the user's own grant: no cap per address.
             if !w.asker.friend_slot && self.slots_at(&w.asker.ip) >= MAX_SLOTS_PER_ADDRESS {
                 continue;

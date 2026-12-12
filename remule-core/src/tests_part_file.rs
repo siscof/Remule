@@ -144,6 +144,26 @@ fn create_writes_a_met_amule_can_read() {
     assert!(PartFile::create(&dir.temp(), "x", Md4Hash([1; 16]), 0).is_err());
 }
 
+/// `CPartMetNumbers` (aMule-org #2763): the search for a free number
+/// starts after the last one given; one given back (deleted, or completed)
+/// is taken again first, and a name that exists is skipped.
+#[test]
+fn met_numbers_start_after_the_last_and_reuse_those_given_back() {
+    let dir = TempDir::new("met-numbers");
+    let t = dir.temp();
+    let new = |n: u8| PartFile::create(&t, "x", Md4Hash([n; 16]), 10).unwrap();
+    let a = new(1);
+    let b = new(2);
+    let c = new(3);
+    assert_eq!(c.met_path(), t.join("003.part.met"));
+    b.delete().unwrap();
+    assert_eq!(new(4).met_path(), t.join("002.part.met"));
+    // Made by someone else meanwhile: skipped.
+    std::fs::write(t.join("004.part.met"), b"").unwrap();
+    assert_eq!(new(5).met_path(), t.join("005.part.met"));
+    drop((a, c));
+}
+
 #[test]
 fn hash_sets_must_match_the_file_hash() {
     let dir = TempDir::new("hashset");

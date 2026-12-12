@@ -1737,6 +1737,18 @@ pub async fn run(
         queue, uploader, dc, listener, cmd_rx, rep_tx,
     ));
     let mut publisher = Publisher::new();
+    // `LoadPublishTimes`: when each keyword is due again, kept across
+    // restarts (aMule-org #2510).
+    let keyword_times = c.config.join(remule_core::publish::KEYWORD_TIMES_FILE);
+    let mut next_keyword_save = Instant::now() + Duration::from_secs(30 * 60);
+    if let Ok(b) = std::fs::read(&keyword_times) {
+        if !publisher.load_keyword_times(&b, unix_now().into()) {
+            debug!(
+                "{} is damaged or newer; keeping what was read",
+                remule_core::publish::KEYWORD_TIMES_FILE
+            );
+        }
+    }
     if let Some(s) = &shares {
         publisher.update_keywords(&s.lock().unwrap_or_else(|e| e.into_inner()));
     }
@@ -3816,6 +3828,15 @@ pub async fn run(
                     let publishes = {
                         let mut sh = sh.lock().unwrap_or_else(|e| e.into_inner());
                         publisher.update_keywords(&sh);
+                        // Saved every 30 minutes, as aMule saves it with
+                        // known.met, and at shutdown.
+                        if Instant::now() >= next_keyword_save {
+                            next_keyword_save = Instant::now() + Duration::from_secs(30 * 60);
+                            let b = publisher.keyword_times_file(unix_now().into());
+                            if let Err(e) = remule_core::shared::write_safe(&keyword_times, &b) {
+                                warn!("Error while saving {}: {e}", remule_core::publish::KEYWORD_TIMES_FILE);
+                            }
+                        }
                         let mut p = publisher.kad_publish(
                             &mut sh,
                             running,
@@ -3976,6 +3997,18 @@ pub async fn run(
     if c.remember_searches && c.ec.is_some() {
         if let Err(e) = store_searches(&c.config, &searches.stored()) {
             warn!("IO error while saving {STORED_SEARCHES}: {e}");
+        }
+    }
+    // `SaveKeywordPublishTimes`, at shutdown.
+    if shares.is_some() {
+        let file = c.config.join(remule_core::publish::KEYWORD_TIMES_FILE);
+        if let Err(e) =
+            remule_core::shared::write_safe(&file, &publisher.keyword_times_file(unix_now().into()))
+        {
+            warn!(
+                "Error while saving {}: {e}",
+                remule_core::publish::KEYWORD_TIMES_FILE
+            );
         }
     }
     // ~CServerList: written at every shutdown while eD2k is on (a client

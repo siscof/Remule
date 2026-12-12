@@ -578,3 +578,56 @@ fn a_downloads_met_says_when_it_is_published_again() {
     let later = p.kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, t + 102);
     assert_eq!(later.len(), 1, "{later:?}");
 }
+
+/// `kadkeywords.dat` (aMule-org #2510): when each keyword is due again,
+/// written as aMule writes it and read back after a restart, so that a
+/// restart does not republish every keyword; a time already due is
+/// dropped, one past a republish interval cut to it, and a damaged or
+/// newer file refused.
+#[test]
+fn keyword_publish_times_outlive_a_restart() {
+    let dir = TempDir::new("publish-keyword-times");
+    let mut s = shares(&dir, &[("alpha beta.txt", 10)]);
+    let mut p = Publisher::new();
+    p.update_keywords(&s);
+    let t = 1_000_000;
+    let out = p.kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, t);
+    assert!(out.iter().any(|x| matches!(x, KadPublish::Keyword { .. })));
+    let file = p.keyword_times_file(t);
+    assert_eq!(file[0], 0x01);
+    assert_eq!(
+        u32::from_le_bytes(file[1..5].try_into().unwrap()),
+        1,
+        "one published"
+    );
+
+    // A restart: the keyword already published is not due again.
+    let mut q = Publisher::new();
+    assert!(q.load_keyword_times(&file, t + 10));
+    q.update_keywords(&s);
+    let again = q.kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, t + 10);
+    let words: Vec<_> = again
+        .iter()
+        .filter_map(|x| match x {
+            KadPublish::Keyword { word, .. } => Some(word.clone()),
+            _ => None,
+        })
+        .collect();
+    let first: Vec<_> = out
+        .iter()
+        .filter_map(|x| match x {
+            KadPublish::Keyword { word, .. } => Some(word.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(words.iter().all(|w| !first.contains(w)), "{words:?} again");
+    // Past due when read: dropped (nothing to write back).
+    let mut r = Publisher::new();
+    assert!(r.load_keyword_times(&file, t + 30 * 24 * 3600));
+    assert_eq!(r.keyword_times_file(t + 30 * 24 * 3600), [1, 0, 0, 0, 0]);
+    // Another version, or a cut file.
+    let mut bad = file.clone();
+    bad[0] = 2;
+    assert!(!Publisher::new().load_keyword_times(&bad, t));
+    assert!(!Publisher::new().load_keyword_times(&file[..file.len() - 1], t));
+}

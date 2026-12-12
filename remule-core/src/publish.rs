@@ -177,7 +177,16 @@ pub struct Publisher {
     next_source_time: u64,
     notes_cursor: Option<Md4Hash>,
     next_notes_time: u64,
+    /// `m_savedTimes`: when keywords not listed now are due again, as
+    /// `kadkeywords.dat` kept them, by Kad ID; taken by a keyword when its
+    /// first file is added.
+    saved_times: HashMap<UInt128, u64>,
 }
+
+/// `KadKeywordPublishTimes::FileName`
+pub const KEYWORD_TIMES_FILE: &str = "kadkeywords.dat";
+/// `KADKEYWORDS_VERSION`
+pub const KEYWORD_TIMES_VERSION: u8 = 0x01;
 
 /// `GetRealPrio`: upload priorities in their real order, lowest first.
 fn real_priority(p: u32) -> u8 {
@@ -334,9 +343,68 @@ impl Publisher {
         for (w, k) in fresh.iter_mut() {
             if let Some(old) = self.keywords.get(w) {
                 k.next_publish = old.next_publish;
+            } else if let Some(t) = self.saved_times.remove(&keyword_target(w)) {
+                k.next_publish = t;
             }
         }
         self.keywords = fresh;
+    }
+
+    /// `KadKeywordPublishTimes::Read` (aMule-org #2510): when each keyword
+    /// is due again, from `kadkeywords.dat` (a version byte, a count, then
+    /// each keyword's Kad ID and time). Times already due are dropped, one
+    /// more than a republish interval ahead is cut to it (a clock set back
+    /// cannot hold a keyword longer). `false` for a damaged or newer file;
+    /// what was read before is kept.
+    pub fn load_keyword_times(&mut self, bytes: &[u8], now: u64) -> bool {
+        let mut r = ed2k_codec::Reader::new(bytes);
+        let read =
+            |r: &mut ed2k_codec::Reader<'_>| -> Result<Vec<(UInt128, u32)>, ed2k_codec::Error> {
+                let n = r.u32()?;
+                let mut v = Vec::new();
+                for _ in 0..n {
+                    v.push((r.uint128()?, r.u32()?));
+                }
+                Ok(v)
+            };
+        if r.u8().ok() != Some(KEYWORD_TIMES_VERSION) {
+            return false;
+        }
+        let latest = now + KEYWORD_REPUBLISH;
+        let (times, ok) = match read(&mut r) {
+            Ok(v) => (v, true),
+            Err(_) => (Vec::new(), false),
+        };
+        for (id, due) in times {
+            let due = u64::from(due);
+            if due > now {
+                self.saved_times.insert(id, due.min(latest));
+            }
+        }
+        ok
+    }
+
+    /// `SavePublishTimes`: `kadkeywords.dat` as aMule writes it, the times
+    /// still ahead: those saved for keywords not listed now (their files
+    /// may come back), then the keywords listed.
+    pub fn keyword_times_file(&self, now: u64) -> Vec<u8> {
+        let mut times: BTreeMap<UInt128, u64> = self
+            .saved_times
+            .iter()
+            .filter(|(_, &t)| t > now)
+            .map(|(&k, &t)| (k, t))
+            .collect();
+        for (w, k) in &self.keywords {
+            if k.next_publish > now {
+                times.insert(keyword_target(w), k.next_publish);
+            }
+        }
+        let mut w = ed2k_codec::Writer::new();
+        w.u8(KEYWORD_TIMES_VERSION).u32(times.len() as u32);
+        for (k, t) in times {
+            w.uint128(k).u32(t.min(u64::from(u32::MAX)) as u32);
+        }
+        w.into_bytes()
     }
 
     pub fn keyword_count(&self) -> usize {

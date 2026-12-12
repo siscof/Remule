@@ -186,7 +186,7 @@ pub fn is_bare_file_name(name: &str) -> bool {
 }
 
 /// Write `data` to `path` through a temporary file (`CFile::write_safe`).
-fn write_safe(path: &Path, data: &[u8]) -> io::Result<()> {
+pub fn write_safe(path: &Path, data: &[u8]) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".new");
     let tmp = PathBuf::from(tmp);

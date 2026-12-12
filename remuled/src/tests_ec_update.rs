@@ -309,9 +309,26 @@ async fn amulegui_s_first_requests_are_answered() {
         let f = next.tag(EC_TAG_PARTFILE).unwrap();
         assert!(!f.has(EC_TAG_PARTFILE_NAME), "{f:?}");
         assert!(!f.has(EC_TAG_PARTFILE_GAP_STATUS));
-        // Any other detail level: not answered, as aMule.
+        // Any other detail level: refused, with aMule's reason; and the
+        // file lists at the update's detail point to it.
         let r = c.request(&Packet::new(EC_OP_GET_UPDATE)).unwrap();
         assert_eq!(r.opcode, EC_OP_FAILED);
+        assert_eq!(
+            r.message().as_deref(),
+            Some("GET_UPDATE requires incremental detail.")
+        );
+        for op in [EC_OP_GET_DLOAD_QUEUE, EC_OP_GET_SHARED_FILES] {
+            let r = c
+                .request(&Packet::new(op).with_detail(EC_DETAIL_INC_UPDATE))
+                .unwrap();
+            assert_eq!(r.opcode, EC_OP_FAILED);
+            assert_eq!(
+                r.message().as_deref(),
+                Some("Use GET_UPDATE for incremental detail.")
+            );
+        }
+        // An update still works after them.
+        assert_ne!(c.request(&update).unwrap().opcode, EC_OP_FAILED);
         // A new connection starts from nothing.
         drop(c);
         let mut c2 = Client::connect(&ConnectOptions::new(

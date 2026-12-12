@@ -2140,8 +2140,11 @@ pub async fn answer(
             false,
         ),
         // amulegui's incremental updates come with the update protocol.
+        // Any other detail: refused with aMule's reason (aMule-org #2773).
+        EC_OP_GET_UPDATE => (failed("GET_UPDATE requires incremental detail."), false),
+        // Refused with aMule's reason (aMule-org #2773).
         EC_OP_GET_DLOAD_QUEUE if detail(req) == EC_DETAIL_INC_UPDATE => {
-            (failed("Invalid opcode (wrong protocol version?)"), false)
+            (failed("Use GET_UPDATE for incremental detail."), false)
         }
         EC_OP_GET_DLOAD_QUEUE => (download_queue_reply(req, s), false),
         EC_OP_ADD_LINK => (add_links(req, control).await, false),

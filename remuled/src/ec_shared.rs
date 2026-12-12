@@ -390,10 +390,13 @@ pub async fn answer(req: &Packet, control: &mpsc::UnboundedSender<Control>) -> O
     let gone =
         || Packet::new(EC_OP_FAILED).with(Tag::string(EC_TAG_STRING, "Already shutting down."));
     Some(match req.opcode {
-        // amulegui's incremental updates come with the update protocol.
-        EC_OP_GET_SHARED_FILES if detail(req) == EC_DETAIL_INC_UPDATE => {
-            return None;
-        }
+        // amulegui's incremental updates come with the update protocol;
+        // refused with aMule's reason (aMule-org #2773).
+        EC_OP_GET_SHARED_FILES if detail(req) == EC_DETAIL_INC_UPDATE => Packet::new(EC_OP_FAILED)
+            .with(Tag::string(
+                EC_TAG_STRING,
+                "Use GET_UPDATE for incremental detail.",
+            )),
         EC_OP_GET_SHARED_FILES => match ask(control, SharedRequest::List).await {
             Some(files) => shared_files_reply(req, &files),
             None => gone(),

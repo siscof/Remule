@@ -1682,12 +1682,32 @@ impl DownloadQueue {
                         size: f.size(),
                         part_hashes: f.part_hashes().to_vec(),
                         parts: ed2k_peer::PartStatus::Parts(parts),
-                        aich_root: f.aich_root(),
+                        // Only a root peers agree on or we were given, as
+                        // aMule tells a part file's (`AICH_TRUSTED`,
+                        // `AICH_VERIFIED`): never a lone peer's word.
+                        aich_root: f.aich_root().filter(|_| {
+                            matches!(
+                                f.aich_status(),
+                                crate::part_file::AichStatus::Trusted
+                                    | crate::part_file::AichStatus::Verified
+                            )
+                        }),
                         comment: None,
                     },
                     path: f.part_path().to_owned(),
                 })
             })
+            .collect()
+    }
+
+    /// The downloads completing (`PerformFileComplete`): their uploads wait
+    /// (`SuspendUpload`) rather than end. Once complete, a file is shared
+    /// or not, and a read of it succeeds or ends the slot.
+    pub fn completing(&self) -> Vec<Md4Hash> {
+        self.files
+            .values()
+            .filter(|e| !e.done && e.file.status() == crate::part_file::Status::Completing)
+            .map(|e| e.file.hash())
             .collect()
     }
 

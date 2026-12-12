@@ -636,10 +636,12 @@ pub async fn run_with(
                     // The downloads' checked parts, given as aMule gives
                     // its part files.
                     let partial = queue.partial_shares();
-                    up.shares()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .set_partial(partial);
+                    let completing = queue.completing();
+                    {
+                        let mut s = up.shares().lock().unwrap_or_else(|e| e.into_inner());
+                        s.set_partial(partial);
+                        s.set_completing(completing);
+                    }
                     a.extend(up.tick(now, &mut || queue.new_conn_id()));
                 }
                 a.extend(buddies.tick(now));

@@ -926,11 +926,12 @@ impl Uploader {
                     for b in blocks {
                         let data = match s.read_block(&hash, b.clone()) {
                             Ok(d) => d,
-                            // Neither shared nor a download any more: a
-                            // download completing, its parts not yet shared
-                            // as the whole file (`SuspendUpload`): back in
-                            // the queue until it is.
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            // A download completing, its parts not yet
+                            // shared as the whole file (`SuspendUpload`):
+                            // back in the queue until it is. A file gone
+                            // from disk, or a download cancelled, ends the
+                            // slot as any read error does.
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                                 if self.queue.suspend(&p.user_hash, now) {
                                     send.push(p.session.end_slot());
                                 } else {

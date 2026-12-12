@@ -1021,3 +1021,32 @@ fn a_downloads_checked_part_is_served_from_its_part_file() {
     assert_eq!(got, &d[start as usize..start as usize + 1000]);
     assert!(s.read_block(&h.ed2k, 10..20).is_err(), "part 0 is not ours");
 }
+
+/// What a read tells the uploader: a download completing is to wait
+/// (`WouldBlock`, its peers requeued); a file gone from disk or a hash
+/// shared nowhere ends the slot (`NotFound`).
+#[test]
+fn a_completing_download_is_waited_for_a_missing_file_is_not() {
+    use crate::shared::{SharedFiles, COMPLETING};
+    let dir = TempDir::new("completing-read");
+    let mut s = SharedFiles::load(&dir.0.join("config")).unwrap();
+    let hash = ed2k_types::Md4Hash([0x44; 16]);
+    s.set_completing(vec![hash]);
+    let e = s.read_block(&hash, 0..10).unwrap_err();
+    assert_eq!(
+        (e.kind(), e.to_string()),
+        (std::io::ErrorKind::WouldBlock, COMPLETING.to_owned())
+    );
+    let e = s
+        .read_block(&ed2k_types::Md4Hash([0x45; 16]), 0..10)
+        .unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+    // A shared file deleted from disk.
+    let p = dir.incoming().join("gone.txt");
+    fs::write(&p, b"0123456789").unwrap();
+    let h = SharedFiles::hash(&p).unwrap();
+    s.add_hashed(&p, &h, 1, 1);
+    fs::remove_file(&p).unwrap();
+    let e = s.read_block(&h.ed2k, 0..5).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "ends the slot");
+}

@@ -124,7 +124,13 @@ pub struct SharedFiles {
     /// The downloads with parts to give (aMule shares its part files):
     /// what peers are told of each, and where its data is.
     partial: HashMap<Md4Hash, PartialShare>,
+    /// Downloads completing: a read of one is to wait, not to fail.
+    completing: std::collections::HashSet<Md4Hash>,
 }
+
+/// [`SharedFiles::read_block`]'s word for a download completing: its
+/// uploads wait for it (`ErrorKind::WouldBlock`).
+pub const COMPLETING: &str = "completing";
 
 /// A download shared as far as it goes.
 #[derive(Debug, Clone)]
@@ -245,6 +251,7 @@ impl SharedFiles {
             pinned: Default::default(),
             scanned: false,
             partial: HashMap::new(),
+            completing: Default::default(),
         };
         if let Ok(b) = fs::read(dir.join(ed2k_formats::canceled_met::HISTORY_FILE_NAME)) {
             if let Ok(h) = ed2k_formats::canceled_met::CanceledMet::read(&b) {
@@ -774,6 +781,12 @@ impl SharedFiles {
         self.partial = partial.into_iter().map(|p| (p.info.hash, p)).collect();
     }
 
+    /// The downloads completing (`PerformFileComplete`): until each is a
+    /// shared file, a block of it is [`COMPLETING`] to read.
+    pub fn set_completing(&mut self, hashes: Vec<Md4Hash>) {
+        self.completing = hashes.into_iter().collect();
+    }
+
     /// A download shared as far as it goes, when it is one.
     pub fn partial(&self, hash: &Md4Hash) -> Option<&PartialShare> {
         self.partial.get(hash)
@@ -825,6 +838,10 @@ impl SharedFiles {
                         io::ErrorKind::InvalidInput,
                         "not in a part we have",
                     ))
+                }
+                // Completing: to be read again once shared whole.
+                None if self.completing.contains(hash) => {
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, COMPLETING))
                 }
                 None => return Err(io::Error::new(io::ErrorKind::NotFound, "not shared")),
             },

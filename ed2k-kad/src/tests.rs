@@ -32,7 +32,6 @@ fn ip_rules_are_amules() {
     for bad in [
         ip(0, 1, 2, 3),
         ip(127, 0, 0, 1),
-        ip(39, 1, 1, 1),
         ip(169, 254, 1, 1),
         ip(192, 0, 2, 7),
         ip(224, 0, 0, 1),
@@ -44,8 +43,17 @@ fn ip_rules_are_amules() {
             Ipv4Addr::from(bad)
         );
     }
-    // 14/8 and 24/8 are ordinary.
-    assert!(is_good_ip_port(ip(14, 1, 1, 1), 1, true));
+    // 14/8 and 24/8 are ordinary, and the blocks RFC 3330 reserved that
+    // have been allocated since.
+    for good in [
+        ip(14, 1, 1, 1),
+        ip(39, 1, 1, 1),
+        ip(128, 0, 1, 1),
+        ip(191, 255, 1, 1),
+        ip(223, 255, 255, 1),
+    ] {
+        assert!(is_good_ip_port(good, 1, true), "{}", Ipv4Addr::from(good));
+    }
     assert!(
         is_lan_ip(ip(192, 168, 1, 1))
             && is_lan_ip(ip(172, 31, 0, 1))

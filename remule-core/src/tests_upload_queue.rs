@@ -1251,6 +1251,34 @@ fn shares_are_browsed_as_see_share_says() {
         assert_eq!(read(&mut r), unknown);
         assert_eq!(r.u32().unwrap(), 0);
     }
+    // A download with a part to give: listed with the incomplete files,
+    // and in the whole list, as aMule lists its part files.
+    up.shares()
+        .lock()
+        .unwrap()
+        .set_partial(vec![crate::shared::PartialShare {
+            info: ed2k_peer::upload::SharedInfo {
+                hash: Md4Hash([0x77; 16]),
+                name: "coming.iso".into(),
+                size: 20_000_000,
+                part_hashes: Vec::new(),
+                parts: ed2k_peer::PartStatus::Parts(vec![true, false, false]),
+                aich_root: None,
+                comment: None,
+            },
+            path: dir.temp().join("001.part"),
+        }]);
+    let inc = answer(up.packet(1, in_dir(ed2k_peer::packets::INCOMPLETE_SHARED_FILES), now));
+    let mut r = Reader::new(&inc.payload);
+    assert_eq!(read(&mut r), ed2k_peer::packets::INCOMPLETE_SHARED_FILES);
+    assert_eq!(r.u32().unwrap(), 1, "coming.iso");
+    assert_eq!(r.hash().unwrap(), Md4Hash([0x77; 16]));
+    let list = answer(up.packet(1, ask(), now));
+    assert_eq!(
+        Reader::new(&list.payload).u32().unwrap(),
+        2,
+        "book.txt and coming.iso"
+    );
     // Closed again: the folder views are denied too.
     up.set_see_shares(SEE_SHARES_NOBODY);
     let denied = answer(up.packet(1, in_dir("share"), now));

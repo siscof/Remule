@@ -486,29 +486,40 @@ impl Uploader {
                 .collect::<Vec<_>>()
         };
         let s = self.shares.lock().unwrap_or_else(|e| e.into_inner());
+        // The downloads with parts to give, listed as aMule lists its part
+        // files.
+        let partial: Vec<packets::BrowsedFile> = s
+            .partials()
+            .map(|p| packets::BrowsedFile {
+                hash: p.info.hash,
+                name: p.info.name.clone(),
+                size: p.info.size,
+                file_type: ed2k_types::tags::FileType::of_name(&p.info.name),
+            })
+            .collect();
         Some(Some(match op {
-            Standard::AskSharedFiles => packets::ask_shared_files_answer(
-                &browsed(s.files()),
-                ours,
-                large,
-                unicode,
-                new_tags,
-            ),
+            Standard::AskSharedFiles => {
+                let mut all = browsed(s.files());
+                all.extend(partial.iter().filter(|p| s.get(&p.hash).is_none()).cloned());
+                packets::ask_shared_files_answer(&all, ours, large, unicode, new_tags)
+            }
             // `SendSharedDirectories`
             Standard::AskSharedDirs => {
                 let names: Vec<String> = s.public_dirs().into_iter().map(|(n, _)| n).collect();
                 packets::ask_shared_dirs_answer(&names, unicode)
             }
             // `SendSharedFilesOfDirectory`: the files directly in the folder
-            // of that public name; none for an unknown name, and none for
-            // the incomplete files, remule not sharing its downloads.
+            // of that public name, the downloads for the incomplete files,
+            // none for an unknown name.
             _ => {
                 let dir = packets::parse_ask_shared_files_dir(&packet.payload, unicode)?;
-                let files = match s.public_dirs().into_iter().find(|(n, _)| *n == dir) {
-                    Some((_, path)) if dir != packets::INCOMPLETE_SHARED_FILES => {
-                        browsed(s.files_in(&path))
+                let files = if dir == packets::INCOMPLETE_SHARED_FILES {
+                    partial
+                } else {
+                    match s.public_dirs().into_iter().find(|(n, _)| *n == dir) {
+                        Some((_, path)) => browsed(s.files_in(&path)),
+                        None => Vec::new(),
                     }
-                    _ => Vec::new(),
                 };
                 packets::ask_shared_files_dir_answer(&dir, &files, ours, large, unicode, new_tags)
             }

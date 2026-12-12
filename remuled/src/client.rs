@@ -1322,6 +1322,29 @@ fn category_folders(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
+/// `TestSocketBindInterface`'s outcomes as aMule words them: an interface
+/// that is not there, one that needs privileges to bind to, or another
+/// failure; each saying the traffic is not bound to it.
+pub fn interface_warning(name: &str, e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => format!(
+            "WARNING: configured network interface '{name}' was not found - traffic is NOT \
+             bound to it and may leave via the default route. Check the interface name in \
+             Preferences."
+        ),
+        std::io::ErrorKind::PermissionDenied => format!(
+            "WARNING: binding to network interface '{name}' requires elevated privileges and \
+             was NOT applied - traffic may leave via the default route. Grant the capability \
+             (e.g. 'sudo setcap cap_net_raw+ep' on the remuled binary) or run with sufficient \
+             privileges."
+        ),
+        _ => format!(
+            "WARNING: could not bind to network interface '{name}' ({e}) - traffic may leave \
+             via the default route."
+        ),
+    }
+}
+
 /// Sets its flag when dropped: `run` returning, however it returns.
 struct StopOnDrop(Arc<std::sync::atomic::AtomicBool>);
 
@@ -1488,10 +1511,7 @@ pub async fn run(
                 "Binding remuled's peer-to-peer traffic to interface: {name} (HTTP \
                  downloads follow the default route)"
             ),
-            Err(e) => warn!(
-                "WARNING: could not bind to network interface '{name}' ({e}) - traffic \
-                 may leave via the default route."
-            ),
+            Err(e) => warn!("{}", interface_warning(name, &e)),
         }
     }
     crate::http::set_interface(c.egress.interface.clone());

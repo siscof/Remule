@@ -1693,3 +1693,19 @@ fn unused_keys_are_dropped_at_load() {
     }
     std::fs::remove_dir_all(&tmp).unwrap();
 }
+
+/// `TestSocketBindInterface`'s three warnings, by what went wrong.
+#[test]
+fn interface_failures_are_told_as_amule_tells_them() {
+    use std::io::{Error, ErrorKind};
+    let w = |k| crate::client::interface_warning("tun9", &Error::new(k, "x"));
+    assert!(w(ErrorKind::NotFound).contains("'tun9' was not found"));
+    assert!(w(ErrorKind::PermissionDenied).contains("requires elevated privileges"));
+    assert!(w(ErrorKind::Other).starts_with("WARNING: could not bind to network interface 'tun9'"));
+    // The real thing: an interface that is not there.
+    let e = remule_net::Egress::default()
+        .with_interface("no-such-if0")
+        .check_interface()
+        .unwrap_err();
+    assert!(crate::client::interface_warning("no-such-if0", &e).contains("was not found"));
+}

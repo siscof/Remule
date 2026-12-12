@@ -318,6 +318,12 @@ enum Command {
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
+    /// Tell the address each eD2k ID stands for (a LowID, or the IP), as
+    /// aMule's id2ip script does
+    Id2ip {
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
     /// Print the statistics of the online signature (amulesig.dat), as
     /// aMule's cas does
     Cas {
@@ -608,6 +614,11 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        Command::Id2ip { ids } => {
+            ids.iter()
+                .for_each(|i| println!("{}", remule_cli::scripts::id2ip(i)));
+            ExitCode::SUCCESS
+        }
         Command::View { files } => {
             if remule_cli::view::run(&files) {
                 ExitCode::SUCCESS

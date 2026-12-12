@@ -10,6 +10,7 @@ pub mod import;
 pub mod inspect;
 pub mod kad;
 pub mod mldonkey;
+pub mod scripts;
 pub mod server;
 pub mod share;
 pub mod view;

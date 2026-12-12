@@ -709,3 +709,46 @@ fn a_publish_pass_spaces_out_nearby_hashes() {
         assert!(d >= 37, "{i} and {} only {d} apart", i + 1);
     }
 }
+
+/// `NextKadSourcePublish` (aMule-org #2632): due republishes go most
+/// overdue first, so files published early in a long pass do not wait for
+/// its end; then the rest in turn.
+#[test]
+fn the_most_overdue_source_goes_first() {
+    let dir = TempDir::new("publish-overdue");
+    let names: Vec<(String, u64)> = (0..6).map(|i| (format!("f{i}.txt"), 10 + i)).collect();
+    let refs: Vec<(&str, u64)> = names.iter().map(|(n, l)| (n.as_str(), *l)).collect();
+    let mut s = shares(&dir, &refs);
+    let t = 1_000_000u64;
+    let set: HashSet<Md4Hash> = s.files().iter().map(|(f, _)| f.hash).collect();
+    // The pass's order: the last in it is the most overdue, the one before
+    // it a little overdue, so a walk in turn would take the lesser first.
+    let order = crate::publish::publish_order(&set);
+    let (most, less) = (order[5], order[4]);
+    for h in &order {
+        let due = if *h == most {
+            t - 5000
+        } else if *h == less {
+            t - 10
+        } else {
+            t + 3600
+        };
+        s.get_mut(h).unwrap().kad_last_publish_src = due as u32;
+    }
+    let mut p = Publisher::new();
+    p.update_keywords(&s);
+    let src = |v: Vec<KadPublish>| -> Vec<Md4Hash> {
+        v.into_iter()
+            .filter_map(|x| match x {
+                KadPublish::Source { hash, .. } => Some(hash),
+                _ => None,
+            })
+            .collect()
+    };
+    let first = src(p.kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, t));
+    assert_eq!(first, [most]);
+    let second = src(p.kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, t + 2));
+    assert_eq!(second, [less]);
+    let none = src(p.kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, t + 4));
+    assert!(none.is_empty(), "{none:?}");
+}

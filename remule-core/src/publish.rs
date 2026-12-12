@@ -80,6 +80,51 @@ pub fn publish_slots(
     items.div_ceil(per_slot).max(min).min(max.clamp(min, most))
 }
 
+/// `CKadPublishOrder`: items by when their republish is due, and how many
+/// starts went by since one went to an item never published.
+#[derive(Debug, Clone)]
+pub struct DueOrder<K> {
+    due: std::collections::BTreeSet<(u64, K)>,
+    since_first: u32,
+    filled: bool,
+}
+
+impl<K> Default for DueOrder<K> {
+    fn default() -> Self {
+        DueOrder {
+            due: Default::default(),
+            since_first: 0,
+            filled: false,
+        }
+    }
+}
+
+/// `FirstPublishShare`: every 10th start goes to an item never published,
+/// while one is left, so new items still go out when republishes fill
+/// every slot.
+pub const FIRST_PUBLISH_SHARE: u32 = 10;
+
+impl<K: Ord + Clone> DueOrder<K> {
+    pub fn add(&mut self, due: u64, key: K) {
+        self.due.insert((due, key));
+    }
+
+    /// The most overdue item due by `now`, taken off.
+    pub fn pop_due(&mut self, now: u64) -> Option<K> {
+        let first = self.due.iter().next().filter(|(t, _)| *t <= now)?.clone();
+        self.due.remove(&first);
+        Some(first.1)
+    }
+
+    pub fn first_publish_turn(&self) -> bool {
+        self.since_first + 1 >= FIRST_PUBLISH_SHARE
+    }
+
+    pub fn started(&mut self, first: bool) {
+        self.since_first = if first { 0 } else { self.since_first + 1 };
+    }
+}
+
 /// `CKadPublishCursor::StartPass`: `files` in hash order, the j-th at slot
 /// j * T mod N.
 pub fn publish_order(files: &HashSet<Md4Hash>) -> Vec<Md4Hash> {
@@ -239,6 +284,11 @@ pub struct Publisher {
     /// sources, and how far it got.
     source_order: Vec<Md4Hash>,
     source_pos: usize,
+    /// `CKadPublishOrder`: the republishes by when they are due, most
+    /// overdue first (aMule-org #2632); filled from the saved times at the
+    /// first publish tick.
+    source_due: DueOrder<Md4Hash>,
+    keyword_due: DueOrder<String>,
     next_source_time: u64,
     notes_cursor: Option<Md4Hash>,
     next_notes_time: u64,
@@ -502,6 +552,93 @@ impl Publisher {
         next
     }
 
+    /// `NextKeywordPublish` (aMule-org #2632): a keyword never published
+    /// on its turn, else the most overdue republish, else the next due in
+    /// turn; each step looks at up to 100.
+    fn pick_keyword(&mut self, now: u64) -> Option<String> {
+        let checks = self.keywords.len().min(CHECKS_PER_TICK);
+        if !self.keyword_due.filled {
+            self.keyword_due.filled = true;
+            for (w, k) in &self.keywords {
+                if k.next_publish != 0 {
+                    self.keyword_due.add(k.next_publish, w.clone());
+                }
+            }
+        }
+        if self.keyword_due.first_publish_turn() {
+            for _ in 0..checks {
+                let w = self.next_keyword()?;
+                if self.keywords.get(&w).is_some_and(|k| k.next_publish == 0) {
+                    return Some(w);
+                }
+            }
+        }
+        for _ in 0..checks {
+            let Some(w) = self.keyword_due.pop_due(now) else {
+                break;
+            };
+            if self
+                .keywords
+                .get(&w)
+                .is_some_and(|k| k.next_publish != 0 && k.next_publish <= now)
+            {
+                return Some(w);
+            }
+        }
+        for _ in 0..checks {
+            let w = self.next_keyword()?;
+            if self.keywords.get(&w).is_some_and(|k| now >= k.next_publish) {
+                return Some(w);
+            }
+        }
+        None
+    }
+
+    /// `NextKadSourcePublish` (aMule-org #2632), as [`Self::pick_keyword`]
+    /// for the files to publish as sources; `time` tells a file's next
+    /// publish time, 0 when never published.
+    fn pick_source(
+        &mut self,
+        files: &HashSet<Md4Hash>,
+        time: &dyn Fn(&Self, &Md4Hash) -> u64,
+        now: u64,
+    ) -> Option<Md4Hash> {
+        let checks = files.len().min(CHECKS_PER_TICK);
+        if !self.source_due.filled {
+            self.source_due.filled = true;
+            for h in files {
+                let t = time(self, h);
+                if t != 0 {
+                    self.source_due.add(t, *h);
+                }
+            }
+        }
+        if self.source_due.first_publish_turn() {
+            for _ in 0..checks {
+                let h = self.next_source(files)?;
+                if time(self, &h) == 0 {
+                    return Some(h);
+                }
+            }
+        }
+        for _ in 0..checks {
+            let Some(h) = self.source_due.pop_due(now) else {
+                break;
+            };
+            let t = time(self, &h);
+            if files.contains(&h) && t != 0 && t <= now {
+                return Some(h);
+            }
+        }
+        for _ in 0..checks {
+            let h = self.next_source(files)?;
+            if time(self, &h) <= now {
+                return Some(h);
+            }
+        }
+        None
+    }
+
     /// `CKadPublishCursor::Next`: the next file of `files` in this pass's
     /// order (one gone since is passed over), a new pass when it is used
     /// up. Files close in hash order share leading bits, so their sources
@@ -597,23 +734,21 @@ impl Publisher {
         let kw_starts = starts_now(kw_slots, running.0, KEYWORD_SLOTS_PER_START);
         if kw_starts > 0 && now >= self.next_keyword_time {
             self.next_keyword_time = now + PUBLISH_INTERVAL;
-            let mut started = 0;
-            for _ in 0..self.keywords.len().min(CHECKS_PER_TICK) {
-                if started >= kw_starts {
-                    break;
-                }
-                let Some(word) = self.next_keyword() else {
+            for _ in 0..kw_starts {
+                let Some(word) = self.pick_keyword(now) else {
                     break;
                 };
                 let k = self.keywords.get_mut(&word).unwrap();
                 if now >= k.next_publish {
-                    started += 1;
+                    let first = k.next_publish == 0;
                     // Rotate, so the next publish starts after these.
                     let n = k.files.len().min(FILES_PER_KEYWORD);
                     let files: Vec<Md4Hash> = k.files.iter().take(n).copied().collect();
                     let len = k.files.len().max(1);
                     k.files.rotate_left(n % len);
                     k.next_publish = now + KEYWORD_REPUBLISH;
+                    self.keyword_due.add(now + KEYWORD_REPUBLISH, word.clone());
+                    self.keyword_due.started(first);
                     let files: Vec<(UInt128, Vec<Tag>)> = files
                         .iter()
                         .filter_map(|h| shared.get(h))
@@ -662,14 +797,23 @@ impl Publisher {
                 .collect();
             hashes.extend(partial.iter().map(|(h, ..)| *h));
             let set: HashSet<Md4Hash> = hashes.iter().copied().collect();
-            let mut started = 0;
-            for _ in 0..set.len().min(CHECKS_PER_TICK) {
-                if started >= src_starts {
-                    break;
-                }
-                let Some(hash) = self.next_source(&set) else {
+            // A file's next publish time (0: never published): a shared
+            // file's from known.met; a download's, its met's or ours.
+            let times: HashMap<Md4Hash, u64> = shared
+                .files()
+                .iter()
+                .map(|(f, _)| (f.hash, u64::from(f.kad_last_publish_src)))
+                .chain(partial.iter().map(|&(h, _, met)| (h, met)))
+                .collect();
+            let time = |p: &Self, h: &Md4Hash| {
+                let t = times.get(h).copied().unwrap_or(0);
+                t.max(p.partial_next_source.get(h).copied().unwrap_or(0))
+            };
+            for _ in 0..src_starts {
+                let Some(hash) = self.pick_source(&set, &time, now) else {
                     break;
                 };
+                let first = time(self, &hash) == 0;
                 let due = match shared.get_mut(&hash) {
                     // `PublishSrc` / `CanPublishSource`.
                     Some(f) if u64::from(f.kad_last_publish_src) <= now => {
@@ -693,7 +837,8 @@ impl Publisher {
                     }
                 };
                 if let Some(size) = due {
-                    started += 1;
+                    self.source_due.add(now + SOURCE_REPUBLISH, hash);
+                    self.source_due.started(first);
                     {
                         out.push(KadPublish::Source {
                             hash,

@@ -283,7 +283,8 @@ impl Session {
                 crypt_options,
                 user_hash,
             }),
-            ServerPacket::CallbackFail => out.events.push(Event::CallbackFail),
+            ServerPacket::CallbackFail(_) => out.events.push(Event::CallbackFail),
+            ServerPacket::Ipv6CallbackRequested { .. } => {}
             ServerPacket::Reject => out.events.push(Event::Rejected),
             ServerPacket::Other(p) => out.events.push(Event::Unhandled(p)),
         }

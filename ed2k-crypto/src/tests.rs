@@ -256,7 +256,7 @@ fn udp_known_answers() {
     let ip = Ipv4Addr::new(1, 2, 3, 4);
     let ed2k = ClientKey::Ed2k {
         receiver: hash(),
-        sender_ip: ip,
+        sender_ip: ip.into(),
     };
     let none = VerifyKeys::default();
     let p = udp::encrypt_client_with(b"\xC5\x01abc", &ed2k, none, 0x43, 0xBEEF);
@@ -303,7 +303,7 @@ fn udp_client_round_trips_with_every_key() {
     let sender_ip = Ipv4Addr::new(192, 0, 2, 9);
     let own = OwnKeys {
         user_hash: hash(),
-        sender_ip,
+        sender_ip: sender_ip.into(),
         kad_id: Some(kad_id()),
         verify_key: Some(0xABCD_0001),
     };
@@ -314,7 +314,7 @@ fn udp_client_round_trips_with_every_key() {
     let keys = [
         ClientKey::Ed2k {
             receiver: hash(),
-            sender_ip,
+            sender_ip: sender_ip.into(),
         },
         ClientKey::KadId(kad_id()),
         ClientKey::KadVerifyKey(0xABCD_0001),
@@ -352,7 +352,7 @@ fn udp_client_round_trips_with_every_key() {
 fn udp_plain_and_short_packets_are_not_decrypted() {
     let own = OwnKeys {
         user_hash: hash(),
-        sender_ip: Ipv4Addr::LOCALHOST,
+        sender_ip: Ipv4Addr::LOCALHOST.into(),
         kad_id: None,
         verify_key: None,
     };
@@ -479,4 +479,31 @@ fn credit_ratios() {
     assert_eq!(score_ratio(IdentState::Needed, false, down, 0), r);
     assert_eq!(score_ratio(IdentState::Identified, true, down, 0), r);
     assert_eq!(score_ratio(IdentState::NotAvailable, true, down, 0), r);
+}
+
+/// An IPv6 sender keys with eMuleQt's 35-byte layout (the hash, its
+/// 16-byte address, the magic, the random part): a datagram from it reads
+/// back with that address, not with another, nor with an IPv4 one.
+#[test]
+fn udp_ed2k_key_for_an_ipv6_sender() {
+    let v6: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+    let key = ClientKey::Ed2k {
+        receiver: hash(),
+        sender_ip: v6.into(),
+    };
+    let p = udp::encrypt_client_with(b"\xC5\x01abc", &key, VerifyKeys::default(), 0x43, 0xBEEF);
+    let own = |ip: std::net::IpAddr| OwnKeys {
+        user_hash: hash(),
+        sender_ip: ip,
+        kad_id: None,
+        verify_key: None,
+    };
+    let d = udp::decrypt_client(&p, &own(v6.into())).expect("read with the sender's IPv6");
+    assert_eq!(d.payload, b"\xC5\x01abc");
+    let other: std::net::Ipv6Addr = "2001:db8::2".parse().unwrap();
+    assert_eq!(udp::decrypt_client(&p, &own(other.into())), None);
+    assert_eq!(
+        udp::decrypt_client(&p, &own(Ipv4Addr::new(1, 2, 3, 4).into())),
+        None
+    );
 }

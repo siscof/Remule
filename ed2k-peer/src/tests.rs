@@ -799,3 +799,21 @@ fn shared_folders_and_their_files_read_back() {
         assert_eq!(&a.payload[at + 4..at + 20], &[3; 16]);
     }
 }
+
+/// `CT_MOD_IP_V6` (0xAE): the peer's IPv6 as a 16-byte hash, written and
+/// read back; one of another type is no address.
+#[test]
+fn a_hellos_ipv6_address_round_trips() {
+    let mut h = our_hello();
+    h.ipv6 = Some("2001:db8:1::5".parse().unwrap());
+    let PeerPacket::Hello(back) = parse(Hello::to_hello(&h).unwrap()) else {
+        panic!("not a hello")
+    };
+    assert_eq!(back.ipv6, h.ipv6);
+    let mut none = our_hello();
+    none.ipv6 = None;
+    let PeerPacket::Hello(back) = parse(Hello::to_hello(&none).unwrap()) else {
+        panic!("not a hello")
+    };
+    assert_eq!(back.ipv6, None);
+}

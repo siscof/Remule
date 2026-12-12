@@ -93,7 +93,7 @@ impl Node {
             };
             let own = OwnKeys {
                 user_hash: self.hash,
-                sender_ip: *from.ip(),
+                sender_ip: (*from.ip()).into(),
                 kad_id: Some(self.id),
                 verify_key: None,
             };
@@ -115,7 +115,7 @@ impl Node {
                     .ok()?;
             let own = OwnKeys {
                 user_hash: self.hash,
-                sender_ip: *to.ip(),
+                sender_ip: (*to.ip()).into(),
                 kad_id: Some(self.id),
                 verify_key: None,
             };

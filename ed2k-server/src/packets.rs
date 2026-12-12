@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Client-to-server TCP packets (`CServerConnect`, `CServerSocket::ProcessPacket`).
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 
 use ed2k_codec::packet::SERVER_UNPACK_LIMIT;
 use ed2k_codec::{Packet, Reader, Tag, TagValue, Writer};
@@ -287,7 +287,13 @@ pub struct Source {
     /// `_OBFU` only: bit 0 supported, 1 requested, 2 required, 7 a user hash follows.
     pub crypt_options: Option<u8>,
     pub user_hash: Option<Md4Hash>,
+    /// A sentinel record's (`id` 0xFFFFFFFF) IPv6 address, last in it.
+    pub ipv6: Option<Ipv6Addr>,
 }
+
+/// `id` of a source record that carries an IPv6 address instead
+/// (`IPv6_Server_Sources.md`).
+pub const IPV6_SENTINEL: u32 = 0xFFFF_FFFF;
 
 /// `OP_IDCHANGE`, whichever fields the server sent.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -337,7 +343,15 @@ pub enum ServerPacket {
         crypt_options: Option<u8>,
         user_hash: Option<Md4Hash>,
     },
-    CallbackFail,
+    /// `OP_CALLBACK_FAIL`: empty, or naming the LowID it refuses and why.
+    CallbackFail(Option<(u32, u8)>),
+    /// `OP_IPV6_CALLBACKREQUESTED`: dial this IPv6 peer.
+    Ipv6CallbackRequested {
+        ip: Ipv6Addr,
+        port: u16,
+        crypt_options: Option<u8>,
+        user_hash: Option<Md4Hash>,
+    },
     Reject,
     /// Anything else (logged and ignored by aMule).
     Other(Packet),
@@ -359,7 +373,74 @@ fn bad(what: &'static str) -> impl Fn(ed2k_codec::Error) -> BadPacket {
 }
 
 /// Parse a packet from a server, unpacking it first if it is packed.
-pub fn parse(mut packet: Packet) -> Result<ServerPacket, BadPacket> {
+/// `OP_IPV6_UPDATE`: our IPv6 address for the server, `None` (all zeros)
+/// to withdraw it.
+pub fn ipv6_update(addr: Option<Ipv6Addr>) -> Packet {
+    edonkey(
+        Opcode::Ipv6Update,
+        addr.unwrap_or(Ipv6Addr::UNSPECIFIED).octets().to_vec(),
+    )
+}
+
+/// `OP_IPV6_CALLBACK_REQUEST`: have the LowID `target` dial our IPv6.
+pub fn ipv6_callback_request(target: u32) -> Packet {
+    edonkey(Opcode::Ipv6CallbackRequest, target.to_le_bytes().to_vec())
+}
+
+/// `OP_IPV6_CALLBACK_OPTIN`: we take IPv6 callbacks this session.
+pub fn ipv6_callback_optin() -> Packet {
+    edonkey(Opcode::Ipv6CallbackOptin, Vec::new())
+}
+
+/// What an `OP_SERVERIDENT` tells of IPv6: `ST_IPV6_STATUS` (the probe's
+/// verdict), `ST_IPV6` (the server's own address, a global unicast one
+/// only), `ST_IPV6_CALLBACK` bit 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IdentIpv6 {
+    pub status: Option<u8>,
+    pub server_ipv6: Option<Ipv6Addr>,
+    pub callback: bool,
+}
+
+/// [`IdentIpv6`] from an ident's tags.
+pub fn ident_ipv6(tags: &[Tag]) -> IdentIpv6 {
+    use ed2k_types::tags::ServerTag;
+    let mut out = IdentIpv6::default();
+    for t in tags {
+        if t.name.is_id(ServerTag::Ipv6Status as u8) {
+            out.status = t.as_int().map(|v| v as u8);
+        } else if t.name.is_id(ServerTag::Ipv6Callback as u8) {
+            out.callback = t.as_int().is_some_and(|v| v & 1 != 0);
+        } else if t.name.is_id(ServerTag::Ipv6 as u8) {
+            if let TagValue::Hash(h) = &t.value {
+                let a = Ipv6Addr::from(h.0);
+                // A global unicast address only (2000::/3).
+                if a.segments()[0] & 0xE000 == 0x2000 {
+                    out.server_ipv6 = Some(a);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `CT_MOD_IP_V6` for `OP_LOGINREQUEST`: the address we advertise, as the
+/// hello carries it.
+pub fn login_ipv6_tag(addr: Ipv6Addr) -> Tag {
+    Tag::new(
+        ed2k_codec::TagName::Id(ed2k_types::tags::ClientTag::ModIpV6 as u8),
+        TagValue::Hash(Md4Hash(addr.octets())),
+    )
+}
+
+pub fn parse(packet: Packet) -> Result<ServerPacket, BadPacket> {
+    parse_with(packet, false)
+}
+
+/// [`parse`], with `ipv6_sentinel` on once this session advertised an
+/// IPv6 address (`IsIPv6SentinelParsingOn`): a source record with id
+/// 0xFFFFFFFF then carries an IPv6 address after its other fields.
+pub fn parse_with(mut packet: Packet, ipv6_sentinel: bool) -> Result<ServerPacket, BadPacket> {
     // Unpacking makes it an eMule packet, but CServerSocket handles it as
     // a server packet all the same.
     let packed = packet.protocol == Protocol::Packed as u8;
@@ -443,11 +524,16 @@ pub fn parse(mut packet: Packet) -> Result<ServerPacket, BadPacket> {
                         user_hash = Some(r.hash().map_err(&e)?);
                     }
                 }
+                let ipv6 = (ipv6_sentinel && id == IPV6_SENTINEL)
+                    .then(|| r.array::<16>().map(Ipv6Addr::from))
+                    .transpose()
+                    .map_err(&e)?;
                 sources.push(Source {
                     id,
                     port,
                     crypt_options,
                     user_hash,
+                    ipv6,
                 });
             }
             ServerPacket::FoundSources { hash, sources }
@@ -528,7 +614,25 @@ pub fn parse(mut packet: Packet) -> Result<ServerPacket, BadPacket> {
                 user_hash,
             }
         }
-        Opcode::CallbackFail => ServerPacket::CallbackFail,
+        Opcode::CallbackFail => ServerPacket::CallbackFail(
+            (p.len() >= 5).then(|| (u32::from_le_bytes(p[0..4].try_into().unwrap()), p[4])),
+        ),
+        Opcode::Ipv6CallbackRequested => {
+            let e = bad("IPv6 callback request");
+            let ip = Ipv6Addr::from(r.array::<16>().map_err(&e)?);
+            let port = r.u16().map_err(&e)?;
+            let (mut crypt_options, mut user_hash) = (None, None);
+            if r.remaining() >= 17 {
+                crypt_options = Some(r.u8().map_err(&e)?);
+                user_hash = Some(r.hash().map_err(&e)?);
+            }
+            ServerPacket::Ipv6CallbackRequested {
+                ip,
+                port,
+                crypt_options,
+                user_hash,
+            }
+        }
         Opcode::Reject => ServerPacket::Reject,
         _ => ServerPacket::Other(packet),
     })

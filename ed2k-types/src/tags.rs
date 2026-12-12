@@ -948,8 +948,12 @@ wire_enum! {
         UdpPortObfuscation = 0x98,
         /// `ST_NATT_PROOF`: uint32; 1 means ed2k-server takes a proof 0x9F instead of the token
         NattProof = 0xA9,
+        /// `ST_IPV6_CALLBACK`: uint, bit 0: the server takes the IPv6 callback
+        Ipv6Callback = 0xAA,
         /// `ST_IPV6_STATUS`: uint8 bit field, held | reachable | probed
         Ipv6Status = 0xAB,
+        /// `ST_IPV6`: hash16, the server's own IPv6
+        Ipv6 = 0xAE,
         /// `ST_NATT_TOKEN`: hash16, ed2k-server NAT-T session token
         NattToken = 0xAC,
     }

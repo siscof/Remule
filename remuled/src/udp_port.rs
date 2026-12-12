@@ -91,7 +91,7 @@ pub fn classify(datagram: &[u8], from: SocketAddrV4, user_hash: Md4Hash) -> Opti
     }
     let own = OwnKeys {
         user_hash,
-        sender_ip: *from.ip(),
+        sender_ip: (*from.ip()).into(),
         kad_id: None,
         verify_key: None,
     };
@@ -115,7 +115,7 @@ pub fn encode(d: &UdpOut, public_ip: Option<Ipv4Addr>) -> (Vec<u8>, bool) {
         (Some(receiver), SendForm::Obfuscated) => {
             let key = ClientKey::Ed2k {
                 receiver,
-                sender_ip: public_ip.unwrap_or(Ipv4Addr::UNSPECIFIED),
+                sender_ip: public_ip.unwrap_or(Ipv4Addr::UNSPECIFIED).into(),
             };
             let bytes = udp::encrypt_client(
                 &d.payload,

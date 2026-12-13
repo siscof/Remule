@@ -91,6 +91,9 @@ pub struct Endpoint {
     /// A Kad source that takes UDP but not TCP (type 6): asked over UDP,
     /// at this port, to connect to us (`OP_DIRECTCALLBACKREQ`).
     pub direct_udp: Option<u16>,
+    /// Dialled over uTP at `addr` (its UDP endpoint), not TCP: a peer
+    /// reached by NAT traversal.
+    pub utp: bool,
 }
 
 /// A firewalled source's Kad buddy (source types 3 and 5).
@@ -128,6 +131,7 @@ impl Endpoint {
             crypt: 0,
             buddy: None,
             direct_udp: None,
+            utp: false,
         }
     }
 
@@ -147,6 +151,7 @@ impl Endpoint {
             crypt: s.crypt_options.unwrap_or(0) & 0x07,
             buddy: None,
             direct_udp: None,
+            utp: false,
         })
     }
 
@@ -186,6 +191,7 @@ impl Endpoint {
                     crypt: s.crypt_options & 0x07,
                     buddy: None,
                     direct_udp: None,
+                    utp: false,
                 });
             }
         }
@@ -214,6 +220,7 @@ impl Endpoint {
             crypt: s.crypt_options & 0x07,
             buddy,
             direct_udp,
+            utp: false,
         })
     }
 
@@ -225,6 +232,7 @@ impl Endpoint {
             crypt: s.crypt_options.unwrap_or(0) & 0x07,
             buddy: None,
             direct_udp: None,
+            utp: false,
         })
     }
 }
@@ -441,6 +449,12 @@ impl QueueConfig {
 pub enum Action {
     /// Open a TCP connection; obfuscated for this user hash if given.
     Connect {
+        conn: ConnId,
+        addr: SocketAddr,
+        obfuscate_for: Option<Md4Hash>,
+    },
+    /// [`Action::Connect`] over uTP, to this UDP endpoint.
+    ConnectUtp {
         conn: ConnId,
         addr: SocketAddr,
         obfuscate_for: Option<Md4Hash>,
@@ -2725,10 +2739,18 @@ impl DownloadQueue {
                     session: None,
                 },
             );
-            out.push(Action::Connect {
-                conn,
-                addr: ep.addr,
-                obfuscate_for,
+            out.push(if ep.utp {
+                Action::ConnectUtp {
+                    conn,
+                    addr: ep.addr,
+                    obfuscate_for,
+                }
+            } else {
+                Action::Connect {
+                    conn,
+                    addr: ep.addr,
+                    obfuscate_for,
+                }
             });
             self.asks.entry(addr).or_default().request(now);
             self.opened_in_interval += 1;

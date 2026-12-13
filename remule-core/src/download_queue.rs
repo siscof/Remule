@@ -476,6 +476,15 @@ pub enum Report {
         id: u32,
         why: String,
     },
+    /// A hello, or the answer to ours, over IPv6 (aMule-org docs/IPv6.md):
+    /// `inbound` when the peer dialled us (an inbound hello is the proof we
+    /// are reachable), and the IPv6 it says it sees us at
+    /// (`CT_MOD_YOUR_IP`), for [`crate::ipv6_advert::Corroboration`].
+    Ipv6Hello {
+        peer: IpAddr,
+        inbound: bool,
+        your_ip: Option<std::net::Ipv6Addr>,
+    },
     /// A chat message that got through the filters (`ProcessChatMessage`).
     ChatMessage {
         user: Md4Hash,
@@ -1183,6 +1192,22 @@ impl DownloadQueue {
         if let Some(p) = udp {
             self.config.ours.udp_port = p;
         }
+    }
+
+    /// Whether IPv6 sources are taken from now on ([`QueueConfig::ipv6`]).
+    pub fn set_ipv6_sources(&mut self, on: bool) {
+        self.config.ipv6 = on;
+    }
+
+    /// The IPv6 our hellos carry (`CT_MOD_IP_V6`); none withdraws it.
+    pub fn set_our_ipv6(&mut self, ipv6: Option<std::net::Ipv6Addr>) {
+        self.config.ours.ipv6 = ipv6;
+    }
+
+    /// The address of the source a connection is to.
+    pub fn conn_peer(&self, conn: ConnId) -> Option<SocketAddr> {
+        let id = self.conns.get(&conn)?.source?;
+        Some(self.sources.get(&id)?.endpoint.addr)
     }
 
     pub fn set_our_id(&mut self, id: u32, public_ip: Option<Ipv4Addr>) {

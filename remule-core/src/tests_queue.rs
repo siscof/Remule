@@ -3063,3 +3063,37 @@ async fn the_downloader_fetches_a_file_over_ipv6() {
     assert!(done);
     assert_eq!(std::fs::read(path).unwrap(), *d);
 }
+
+/// aMule-org docs/IPv6.md: a hello over IPv6 is reported with how the
+/// peer sees us; one that dialled us (OP_HELLO) is inbound, the answer to
+/// our dial is not; IPv4 and IPv4-mapped peers are not reported.
+#[test]
+fn hellos_over_ipv6_are_reported() {
+    use crate::downloader::ipv6_hello;
+    let mut h = ours();
+    h.your_ip = Some("2a00:1::5".parse().unwrap());
+    let hello = h.to_hello().unwrap();
+    let answer = h.to_hello_answer().unwrap();
+    let v6: SocketAddr = "[2a09::1]:4662".parse().unwrap();
+    assert_eq!(
+        ipv6_hello(&hello, Some(v6)),
+        Some(Report::Ipv6Hello {
+            peer: v6.ip(),
+            inbound: true,
+            your_ip: h.your_ip,
+        })
+    );
+    assert!(matches!(
+        ipv6_hello(&answer, Some(v6)),
+        Some(Report::Ipv6Hello { inbound: false, .. })
+    ));
+    assert_eq!(
+        ipv6_hello(&hello, Some("1.2.3.4:4662".parse().unwrap())),
+        None
+    );
+    assert_eq!(
+        ipv6_hello(&hello, Some("[::ffff:1.2.3.4]:4662".parse().unwrap())),
+        None
+    );
+    assert_eq!(ipv6_hello(&hello, None), None);
+}

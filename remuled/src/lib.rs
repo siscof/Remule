@@ -51,6 +51,7 @@ pub mod graphs;
 pub mod helpers;
 pub mod http;
 pub mod instance_lock;
+pub mod ipv6;
 pub mod kad;
 pub mod logfile;
 pub mod media_parse;

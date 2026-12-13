@@ -196,6 +196,8 @@ pub struct ClientConfig {
     pub verbose: bool,
     /// `VerboseDebugLogfile`: debug lines kept out of the EC log.
     pub verbose_logfile: bool,
+    /// `/eMule/AdvertiseIPv6Mode`: 0 when verified, 1 always, 2 never.
+    pub advertise_ipv6: u8,
     /// The debug categories enabled (`/Debug/Cat_<name>`).
     pub debug_categories: Vec<String>,
     /// The commands run on aMule's user events (`/UserEvents/...`).
@@ -360,6 +362,7 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         | Report::UdpCheckEnded { .. }
         | Report::UdpCheckRequested { .. }
         | Report::ChatMessage { .. }
+        | Report::Ipv6Hello { .. }
         | Report::ChatCaptcha { .. }
         | Report::ChatCaptchaResult { .. } => return,
         Report::Queued {
@@ -1621,6 +1624,19 @@ pub async fn run(
         }
     };
     let mut listening = listener.is_some();
+    let mut listener_v6 = listener
+        .as_ref()
+        .and_then(|l| l.local_addr().ok())
+        .is_some_and(|a| a.is_ipv6());
+    // Our IPv6 for peers: decided once a second, the interfaces looked at
+    // every five minutes.
+    let mut advertiser = crate::ipv6::Advertiser::new(
+        remule_net::interfaces::ipv6_addresses,
+        c.egress.interface.clone(),
+        remule_core::ipv6_advert::Mode::from_pref(c.advertise_ipv6),
+        c.egress.wants_ipv6(),
+        listener_v6,
+    );
 
     // The client UDP port, Kad's too (`CClientUDPSocket`): reasks come and
     // go there.
@@ -1715,11 +1731,8 @@ pub async fn run(
     qc.ip_filter = c.ip_filter.clone();
     // IPv6 sources only while our listener takes IPv6, and no proxy is
     // set (it carries IPv4 only).
-    qc.ipv6 = c.egress.proxy.get().is_none()
-        && listener
-            .as_ref()
-            .and_then(|l| l.local_addr().ok())
-            .is_some_and(|a| a.is_ipv6());
+    qc.ipv6 = c.egress.proxy.get().is_none() && listener_v6;
+    let mut ipv6_sources = qc.ipv6;
     qc.bans = c.bans.clone();
     qc.src_seeds = c.src_seeds;
     qc.endgame = c.endgame;
@@ -2311,6 +2324,9 @@ pub async fn run(
                 // `AddServersFromClient`: the server a peer is on.
                 // `CFriend::LinkClient`: a friend's record follows it.
                 // (Friends are kept by IPv4, as aMule's emfriends.met holds them.)
+                if let Report::Ipv6Hello { peer, inbound, your_ip } = &r {
+                    advertiser.on_hello(*peer, *inbound, *your_ip, Instant::now());
+                }
                 if let Report::PeerHello { user, name, ip: std::net::IpAddr::V4(ip), port } = &r {
                     if friends.seen(*user, name, *ip, *port, unix_now()) {
                         friend_set.set(friends.shared());
@@ -3063,6 +3079,8 @@ pub async fn run(
                             info!("[{:>5}s] client UDP port now {udp}", t.as_secs());
                         }
                         if let Some((su, l)) = new_tcp {
+                            listener_v6 = l.local_addr().is_ok_and(|a| a.is_ipv6());
+                            advertiser.set_listener_v6(listener_v6);
                             server_udp = Some(su);
                             let _ = cmd.send(Command::SetListener { listener: Some(l), port: tcp });
                             c.tcp_port = tcp;
@@ -3220,6 +3238,8 @@ pub async fn run(
                         c.alloc_full = s.alloc_full;
                         c.sparse = s.sparse;
                         crate::applog::set_verbose_logfile(s.verbose_logfile);
+                        // `AdvertiseIPv6Mode` applies at once (next tick).
+                        advertiser.mode = remule_core::ipv6_advert::Mode::from_pref(s.advertise_ipv6);
                         if c.log_level != s.log_level {
                             c.verbose = s.verbose;
                             c.log_level = s.log_level;
@@ -3569,6 +3589,24 @@ pub async fn run(
                 }
             }
             _ = tick.tick() => {
+                // `AdvertisedIPv6ForPeers`: our hellos carry what is decided;
+                // our IPv6 connections leave from the chosen address.
+                {
+                    let proxy = c.egress.proxy.get().is_some();
+                    // IPv6 sources while the listener takes IPv6 and no
+                    // proxy is set, as both change.
+                    let v6_sources = !proxy && listener_v6;
+                    if v6_sources != ipv6_sources {
+                        ipv6_sources = v6_sources;
+                        let _ = cmd.send(Command::SetIpv6Sources(v6_sources));
+                    }
+                    if let Some(a) = advertiser.poll(Instant::now(), proxy) {
+                        let _ = cmd.send(Command::SetOurIpv6(a));
+                    }
+                    c.egress
+                        .ipv6_source
+                        .set(advertiser.facts(Instant::now(), proxy).usable_local());
+                }
                 if c.remember_searches && c.ec.is_some() && Instant::now() >= next_store_searches {
                     next_store_searches = Instant::now() + STORE_SEARCHES_EVERY;
                     if searches.take_dirty() {

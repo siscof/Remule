@@ -386,6 +386,11 @@ impl Uploader {
         }
     }
 
+    /// The IPv6 our hellos carry; none withdraws it.
+    pub fn set_our_ipv6(&mut self, ipv6: Option<std::net::Ipv6Addr>) {
+        self.ours.ipv6 = ipv6;
+    }
+
     /// Our Kad UDP port in our hellos (0: Kad not connected).
     pub fn set_kad_port(&mut self, port: u16) {
         self.ours.kad_port = port;

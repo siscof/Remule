@@ -817,3 +817,25 @@ fn a_hellos_ipv6_address_round_trips() {
     };
     assert_eq!(back.ipv6, None);
 }
+
+/// `CT_MOD_YOUR_IP` (0xAD): the hash form is how the peer sees our IPv6;
+/// the integer form is kept as an unknown tag, never taken as our address.
+#[test]
+fn a_hellos_view_of_our_ipv6_is_read_in_its_hash_form_only() {
+    let mut h = our_hello();
+    h.your_ip = Some("2a00:1::5".parse().unwrap());
+    let PeerPacket::Hello(back) = parse(Hello::to_hello(&h).unwrap()) else {
+        panic!("not a hello")
+    };
+    assert_eq!(back.your_ip, h.your_ip);
+    let mut int = our_hello();
+    int.other_tags.push(ed2k_codec::Tag::new(
+        ed2k_codec::TagName::Id(ed2k_types::tags::ClientTag::ModYourIp as u8),
+        ed2k_codec::TagValue::U32(0x0403_0201),
+    ));
+    let PeerPacket::Hello(back) = parse(Hello::to_hello(&int).unwrap()) else {
+        panic!("not a hello")
+    };
+    assert_eq!(back.your_ip, None);
+    assert_eq!(back.other_tags.len(), 1);
+}

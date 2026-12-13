@@ -68,7 +68,7 @@ pub struct ClientIds {
     ids: HashMap<PeerKey, u32>,
     sent: HashMap<Md4Hash, u64>,
     /// What each source had sent us a second ago (for its speed).
-    received: HashMap<SocketAddrV4, u64>,
+    received: HashMap<std::net::SocketAddr, u64>,
 }
 
 /// Where the files a client is told with come from.
@@ -175,7 +175,7 @@ impl ClientIds {
         let mut sent = HashMap::new();
         let mut uploads: Vec<Client> = Vec::with_capacity(slots.len());
         // The upload slots by address, for a source not known by hash.
-        let mut slot_at: HashMap<SocketAddrV4, usize> = HashMap::new();
+        let mut slot_at: HashMap<std::net::SocketAddr, usize> = HashMap::new();
         let mut slot_of: HashMap<Md4Hash, usize> = HashMap::new();
         for v in slots {
             let hash = v.slot.user_hash;
@@ -230,7 +230,7 @@ impl ClientIds {
             let addr = (c.port != 0).then(|| SocketAddrV4::new(ip, c.port));
             c.ecid = self.ecid(&mut seen, Some(hash), addr);
             if let Some(a) = addr {
-                slot_at.insert(a, uploads.len());
+                slot_at.insert(a.into(), uploads.len());
             }
             slot_of.insert(hash, uploads.len());
             uploads.push(c);
@@ -289,7 +289,7 @@ impl ClientIds {
                 None => {
                     let mut c = Client {
                         user_hash: p.user_hash.unwrap_or_default(),
-                        ip: p.addr.ip().octets(),
+                        ip: remule_core::download_queue::v4_sock(p.addr).ip().octets(),
                         port: p.addr.port(),
                         upload_state: us::NONE,
                         connected: p.session.is_some(),
@@ -304,7 +304,11 @@ impl ClientIds {
                     if let Some(h) = &p.hello {
                         fill_hello(&mut c, h);
                     }
-                    c.ecid = self.ecid(&mut seen, p.user_hash, Some(p.addr));
+                    c.ecid = self.ecid(
+                        &mut seen,
+                        p.user_hash,
+                        Some(remule_core::download_queue::v4_sock(p.addr)),
+                    );
                     let ecid = c.ecid;
                     sources.push(c);
                     ecid

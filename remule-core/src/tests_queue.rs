@@ -20,8 +20,8 @@ use ed2k_types::ed2k::{EMBLOCKSIZE, PARTSIZE};
 use ed2k_types::Md4Hash;
 
 use crate::download_queue::{
-    crypt, Action, ConnId, DownloadQueue, Endpoint, Origin, QueueConfig, Report, SourceState,
-    UdpOut,
+    crypt, v4_sock, Action, ConnId, DownloadQueue, Endpoint, Origin, QueueConfig, Report,
+    SourceState, UdpOut,
 };
 use crate::tests_part_file::{data, hashes, parts, TempDir};
 use crate::PartFile;
@@ -90,7 +90,8 @@ impl Seeder {
 
     fn endpoint(&self) -> Endpoint {
         Endpoint {
-            addr: SocketAddrV4::new(Ipv4Addr::from(self.hello.id.to_le_bytes()), self.hello.port),
+            addr: SocketAddrV4::new(Ipv4Addr::from(self.hello.id.to_le_bytes()), self.hello.port)
+                .into(),
             user_hash: Some(self.hello.user_hash),
             crypt: crypt::SUPPORTED,
             buddy: None,
@@ -256,7 +257,7 @@ impl World {
     }
 
     fn add_seeder(&mut self, s: Seeder) {
-        self.seeders.insert(SocketAddr::V4(s.endpoint().addr), s);
+        self.seeders.insert(s.endpoint().addr, s);
     }
 
     fn run(&mut self, mut work: VecDeque<Action>) {
@@ -569,7 +570,7 @@ fn source_exchange_finds_the_rest() {
     let mut partial = seeder_at(1, &d, &h, parts(3, &[0]));
     let fe = full.endpoint();
     partial.exchange.push(ExchangedSource {
-        id: ip_id(*fe.addr.ip()),
+        id: ip_id(v4ip(fe.addr)),
         port: fe.addr.port(),
         server: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
         user_hash: fe.user_hash,
@@ -595,7 +596,7 @@ fn a_queued_source_calls_back_with_a_slot() {
     let mut s = seeder_at(1, &d, &h, PartStatus::Complete);
     s.queue_first = true;
     let ep = s.endpoint();
-    let addr = SocketAddr::V4(ep.addr);
+    let addr = ep.addr;
     w.add_seeder(s.clone());
     w.add_source(h.ed2k, ep);
     w.tick();
@@ -634,7 +635,7 @@ fn sources_that_fail_are_dropped_for_a_while() {
     let a = nofile.endpoint();
     let b = seeder_at(2, &d, &h, PartStatus::Complete).endpoint();
     w.add_seeder(nofile);
-    w.unreachable.insert(SocketAddr::V4(b.addr));
+    w.unreachable.insert(b.addr);
     w.add_source(h.ed2k, a);
     w.add_source(h.ed2k, b);
     w.tick();
@@ -938,8 +939,8 @@ fn a_sender_of_corrupt_data_is_banned_and_dropped() {
             _ => None,
         })
         .expect("judged");
-    assert_eq!((verdict.sender, verdict.ban), (*ep.addr.ip(), true));
-    assert!(w.q.config().bans.is_banned(*ep.addr.ip(), w.now));
+    assert_eq!((verdict.sender, verdict.ban), (v4ip(ep.addr), true));
+    assert!(w.q.config().bans.is_banned(v4ip(ep.addr), w.now));
     assert!(w.reports.contains(&Report::SourceDropped {
         file: h.ed2k,
         addr: ep.addr,
@@ -1422,7 +1423,7 @@ fn a_queued_source_is_reasked_over_udp_first() {
     s.queue_first = true;
     s.hello.udp_port = 4672;
     let ep = s.endpoint();
-    let udp_addr = SocketAddrV4::new(*ep.addr.ip(), 4672);
+    let udp_addr = SocketAddrV4::new(v4ip(ep.addr), 4672);
     w.add_seeder(s.clone());
     w.add_source(h.ed2k, ep);
     w.tick();
@@ -1597,7 +1598,7 @@ fn a_firewalled_source_is_asked_through_its_buddy() {
     assert_eq!(buddy_id, buddy_id_other_layout(route.id));
     // The source connects to us: downloaded from as any callback.
     let conn = w.q.incoming();
-    let addr = SocketAddr::V4(ep.addr);
+    let addr = ep.addr;
     w.conns.insert(conn, addr);
     let a = w.q.packet(conn, wire(s.hello.to_hello().unwrap()), w.now);
     w.run(a.into());
@@ -1716,7 +1717,7 @@ fn a_firewalled_source_is_reasked_through_its_buddy() {
     // As if it had called back and queued us: it connects to us.
     w.add_source(h.ed2k, ep);
     let conn = w.q.incoming();
-    let addr = SocketAddr::V4(ep.addr);
+    let addr = ep.addr;
     w.conns.insert(conn, addr);
     let a = w.q.packet(conn, wire(s.hello.to_hello().unwrap()), w.now);
     w.run(a.into());
@@ -1742,7 +1743,7 @@ fn a_firewalled_source_is_reasked_through_its_buddy() {
     assert_eq!(buddy_id, route.id.to_be_bytes());
     assert_eq!(&ping[..16], &h.ed2k.0);
     // Its answer, from its own address and UDP port.
-    let from = SocketAddrV4::new(*ep.addr.ip(), 4672);
+    let from = SocketAddrV4::new(v4ip(ep.addr), 4672);
     let ack = UdpPacket::ReaskAck {
         parts: Some(PartStatus::Complete),
         rank: 4,
@@ -1867,11 +1868,11 @@ fn one_peer_is_swapped_to_another_file() {
     q.tick(now);
     let first = if a4af(&q) == (0, 1) { a } else { b };
     let other = if first == a { b } else { a };
-    assert_eq!(q.swap_peer_to(addr, &other, now), Some(true));
+    assert_eq!(q.swap_peer_to(addr.into(), &other, now), Some(true));
     assert_eq!(a4af(&q), if other == a { (0, 1) } else { (1, 0) });
     let stranger = SocketAddrV4::new(Ipv4Addr::new(20, 0, 0, 2), 4662);
-    assert_eq!(q.swap_peer_to(stranger, &first, now), Some(false));
-    assert_eq!(q.swap_peer_to(addr, &Md4Hash([9; 16]), now), None);
+    assert_eq!(q.swap_peer_to(stranger.into(), &first, now), Some(false));
+    assert_eq!(q.swap_peer_to(addr.into(), &Md4Hash([9; 16]), now), None);
 }
 
 /// The sources' peers as the client list shows them: one per peer, with
@@ -1926,7 +1927,7 @@ fn source_peers_tell_their_hello_state_rank_and_parts() {
     let (meta, _) = met[0];
     assert_eq!(meta.name, "seeder");
     assert_eq!(meta.source_from, 6);
-    assert_eq!(meta.ip, u32::from_le_bytes(ep.addr.ip().octets()));
+    assert_eq!(meta.ip, u32::from_le_bytes(v4ip(ep.addr).octets()));
     assert_eq!(meta.port, ep.addr.port());
 }
 
@@ -2225,7 +2226,7 @@ fn filtering_peers_again_drops_the_sources_now_blocked() {
     assert!(out.iter().any(|a| matches!(
         a,
         Action::Report(Report::SourceDropped { addr, why, .. })
-            if *addr.ip() == Ipv4Addr::new(1, 2, 3, 4) && why == "Filtered by IPFilter"
+            if addr.ip() == std::net::IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)) && why == "Filtered by IPFilter"
     )));
 }
 
@@ -2459,7 +2460,7 @@ fn endgame_run_with(on: bool, drop_slow: bool) -> (TempDir, World, Md4Hash, Sock
     // The slow one's speed, worked out at a tick: nothing.
     w.tick();
     w.add_source(h.ed2k, fast_ep);
-    (dir, w, h.ed2k, slow_ep.addr)
+    (dir, w, h.ed2k, v4_sock(slow_ep.addr))
 }
 
 #[test]
@@ -2467,7 +2468,10 @@ fn the_endgame_takes_a_slow_sources_blocks() {
     let (_dir, mut w, file, slow) = endgame_run(true);
     w.tick_until(5, World::completed);
     assert_eq!(w.q.stats().received, ENDGAME_SIZE);
-    let slow_state = w.q.sources_of(&file).into_iter().find(|s| s.0 == slow);
+    let slow_state =
+        w.q.sources_of(&file)
+            .into_iter()
+            .find(|s| s.0 == SocketAddr::V4(slow));
     assert!(
         slow_state.is_none_or(|s| s.2 == SourceState::NoNeededParts),
         "{slow_state:?}"
@@ -2494,7 +2498,10 @@ fn without_the_endgame_a_slow_source_keeps_its_blocks() {
     // aMule #1651: the fast one, out of blocks this near the end, is
     // requeued (asked again at the reask time), not parked with nothing
     // needed (twice that).
-    let fast = w.q.sources_of(&file).into_iter().find(|s| s.0 != slow);
+    let fast =
+        w.q.sources_of(&file)
+            .into_iter()
+            .find(|s| s.0 != SocketAddr::V4(slow));
     assert_eq!(fast.map(|s| s.2), Some(SourceState::OnQueue), "{fast:?}");
 }
 
@@ -2568,7 +2575,7 @@ fn without_requesting_obfuscation_only_sources_that_ask_get_it() {
                     addr,
                     obfuscate_for,
                     ..
-                } if addr == SocketAddr::V4(ep.addr) => Some(obfuscate_for.is_some()),
+                } if addr == ep.addr => Some(obfuscate_for.is_some()),
                 _ => None,
             })
             .unwrap()
@@ -2878,11 +2885,19 @@ fn a_waiting_source_tells_its_next_ask() {
     assert_eq!(q.source_peers()[0].next_ask, None, "never asked: at once");
     let reask = config(&dir).reask;
     let asked = now - reask + Duration::from_secs(60);
-    q.test_asked(addr, asked, 1);
+    q.test_asked(addr.into(), asked, 1);
     assert_eq!(q.source_peers()[0].next_ask, Some(asked + reask));
     // Four quick requests (score 9): held until not early.
-    q.test_asked(addr, asked, 4);
+    q.test_asked(addr.into(), asked, 4);
     let held = q.source_peers()[0].next_ask.unwrap();
     assert!(held >= asked + Duration::from_secs(3) + MIN_REQUEST_TIME - Duration::from_secs(1));
     assert!(held > asked + reask);
+}
+
+/// The IPv4 address of a test source's address.
+fn v4ip(a: SocketAddr) -> Ipv4Addr {
+    match a.ip() {
+        std::net::IpAddr::V4(v4) => v4,
+        std::net::IpAddr::V6(_) => panic!("an IPv4 test source"),
+    }
 }

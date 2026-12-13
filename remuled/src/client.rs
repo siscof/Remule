@@ -2296,18 +2296,19 @@ pub async fn run(
                 }
                 // `AddServersFromClient`: the server a peer is on.
                 // `CFriend::LinkClient`: a friend's record follows it.
-                if let Report::PeerHello { user, name, ip, port } = &r {
+                // (Friends are kept by IPv4, as aMule's emfriends.met holds them.)
+                if let Report::PeerHello { user, name, ip: std::net::IpAddr::V4(ip), port } = &r {
                     if friends.seen(*user, name, *ip, *port, unix_now()) {
                         friend_set.set(friends.shared());
                     }
                 }
                 // `ProcessSharedFileList`: a browse's list, or its failure.
                 match &r {
-                    Report::Browsed { id, addr, files, .. } => searches.browse_results(*id, files.0.clone(), *addr),
+                    Report::Browsed { id, addr, files, .. } => searches.browse_results(*id, files.0.clone(), remule_core::download_queue::v4_sock(*addr)),
                     Report::BrowseFailed { id, .. } => searches.browse_failed(*id),
                     // `AddIncoming`: for the GUIs' chat.
                     Report::ChatMessage { user, name, addr, text } => {
-                        lock_chats(&chats).add_incoming(Some(*user), name, Some(*addr), text, unix_now());
+                        lock_chats(&chats).add_incoming(Some(*user), name, Some(remule_core::download_queue::v4_sock(*addr)), text, unix_now());
                     }
                     Report::ChatCaptcha { user, image } => {
                         lock_chats(&chats).add_captcha_challenge(*user, image, unix_now());
@@ -2343,7 +2344,9 @@ pub async fn run(
                 // stops Kad's offers.
                 match (&r, &kad_node) {
                     (Report::BuddyLinked { serving: false, addr, kad_port }, _) => {
-                        own_buddy = Some(SocketAddrV4::new(*addr.ip(), *kad_port));
+                        if let std::net::IpAddr::V4(ip) = addr.ip() {
+                            own_buddy = Some(SocketAddrV4::new(ip, *kad_port));
+                        }
                     }
                     (Report::BuddyLost { serving: false, .. }, _) => own_buddy = None,
                     (Report::BuddyLinked { serving: true, .. }, Some(k)) => k.handle.set_serving_buddy(true).await,

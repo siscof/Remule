@@ -748,7 +748,7 @@ pub async fn run_with(
                                     let _ = reports.send(Report::ChatMessage {
                                         user: h.user_hash,
                                         name: h.name.clone().unwrap_or_default(),
-                                        addr: SocketAddrV4::new(ip, h.port),
+                                        addr: SocketAddrV4::new(ip, h.port).into(),
                                         text,
                                     });
                                 }
@@ -1215,7 +1215,7 @@ pub async fn run_with(
                             FileOp::Category(c) => found(queue.set_file(&file, |f| f.set_category(c))),
                             FileOp::SwapA4afHere => found(queue.swap_a4af_to(&file, now)),
                             FileOp::SwapA4afOthers => found(queue.swap_a4af_others(&file, now)),
-                            FileOp::SwapPeer(addr) => match queue.swap_peer_to(addr, &file, now) {
+                            FileOp::SwapPeer(addr) => match queue.swap_peer_to(addr.into(), &file, now) {
                                 None => missing(),
                                 Some(true) => Ok(()),
                                 Some(false) => Err("Client could not be swapped to that file.".into()),
@@ -1440,9 +1440,7 @@ fn incoming_hash_in_use(
         .into_iter()
         .filter(|&(c, _, _)| c != conn)
         .map(|(c, src, port)| {
-            let ip = src
-                .map(IpAddr::V4)
-                .or_else(|| peer_addrs.get(&c).map(SocketAddr::ip));
+            let ip = src.or_else(|| peer_addrs.get(&c).map(SocketAddr::ip));
             (ip, port, false)
         })
         .collect();

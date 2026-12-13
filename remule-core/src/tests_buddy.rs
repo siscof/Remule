@@ -92,7 +92,7 @@ fn our_buddy() {
     assert_eq!(
         reports(&a),
         vec![Report::BuddyLinked {
-            addr,
+            addr: addr.into(),
             kad_port: 4672,
             serving: false
         }]
@@ -213,7 +213,7 @@ fn a_buddy_we_serve() {
     assert_eq!(
         reports(&a),
         vec![Report::BuddyLinked {
-            addr: SocketAddrV4::new(fw_ip, 4662),
+            addr: SocketAddrV4::new(fw_ip, 4662).into(),
             kad_port: 0,
             serving: true
         }]

@@ -158,7 +158,6 @@ pub struct Uploader {
 
 /// [`Report::PeerHello`] for a peer at `ip` that said `hello`.
 fn peer_hello(hello: &Hello, ip: IpAddr) -> Option<Action> {
-    let IpAddr::V4(ip) = ip else { return None };
     Some(Action::Report(Report::PeerHello {
         user: hello.user_hash,
         name: hello.name.clone().unwrap_or_default(),
@@ -1404,10 +1403,7 @@ impl Uploader {
                 id,
                 user: p.user_hash,
                 name: hello.and_then(|h| h.name.clone()).unwrap_or_default(),
-                addr: match p.ip {
-                    IpAddr::V4(v4) => SocketAddrV4::new(v4, hello.map_or(0, |h| h.port)),
-                    IpAddr::V6(_) => SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0),
-                },
+                addr: std::net::SocketAddr::new(p.ip, hello.map_or(0, |h| h.port)),
                 files: crate::download_queue::BrowsedFiles(files),
             }),
         ))

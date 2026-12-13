@@ -90,10 +90,39 @@ async fn stopped(duration: u64) {
 }
 
 /// Run.
+/// `muleLock` taken on `config` as remuled takes it (made first if
+/// missing); refused when a daemon holds it.
+pub fn take_lock(
+    config: &std::path::Path,
+) -> Result<Option<remuled::instance_lock::InstanceLock>, String> {
+    use remuled::instance_lock::{acquire, Taken};
+    std::fs::create_dir_all(config).map_err(|e| format!("{}: {e}", config.display()))?;
+    match acquire(config, "remule") {
+        Taken::Acquired(l) => Ok(Some(l)),
+        Taken::Held { pid, kind } => Err(format!(
+            "{} is in use by {}{}",
+            config.display(),
+            if kind.is_empty() {
+                "another program"
+            } else {
+                &kind
+            },
+            pid.map_or(String::new(), |p| format!(" (pid {p})"))
+        )),
+        Taken::Error(e) => {
+            eprintln!("Could not access lock file ({e}); going on without it.");
+            Ok(None)
+        }
+    }
+}
+
 pub async fn run(a: DownloadArgs) -> Result<(), String> {
     for d in [&a.temp, &a.incoming] {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
+    // The daemons' instance lock on the config directory: a remuled (or an
+    // aMule) running on it is not raced for known.met and the rest.
+    let _lock = take_lock(&a.config)?;
     let mut files = existing_downloads(&a.temp)?;
     for f in &files {
         println!(
@@ -193,6 +222,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         verbose: false,
         verbose_logfile: false,
         debug_categories: Vec::new(),
+        user_events: Default::default(),
         test_ips: Default::default(),
         egress: Default::default(),
         obfuscation: Default::default(),

@@ -538,6 +538,18 @@ pub enum Report {
         file: Md4Hash,
         error: String,
     },
+    /// The corruption black box's finding on a sender of corrupt data for
+    /// the file (`EvaluateData`).
+    CorruptSender {
+        file: Md4Hash,
+        verdict: crate::black_box::Verdict,
+    },
+    /// The finished file could not be moved out of the temp folder
+    /// (`CompleteFileEnded` with an error): it stays a download.
+    CompletionError {
+        file: Md4Hash,
+        error: String,
+    },
     /// A peer got an upload slot for a file of ours.
     UploadStarted {
         user: Md4Hash,
@@ -2185,6 +2197,15 @@ impl DownloadQueue {
 
         self.udp_reasks(now, &mut out);
 
+        // `CFileAutoClose`: downloads idle for ten minutes let their
+        // `.part` go until they are used again.
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        for e in self.files.values_mut().filter(|e| !e.done) {
+            e.file.close_if_idle(unix);
+        }
+
         self.a4af_auto_swaps(now);
         self.update_average_conns();
         if self
@@ -2359,6 +2380,7 @@ impl DownloadQueue {
             file: &mut e.file,
             last_part: &mut s.last_part,
             wants_sources: false,
+            sender: Some(*s.endpoint.addr.ip()),
         };
         match Session::connect(ours, &view, now) {
             Ok((session, hello)) => {
@@ -2625,6 +2647,7 @@ impl DownloadQueue {
             file: &mut e.file,
             last_part: &mut s.last_part,
             wants_sources: false,
+            sender: Some(*s.endpoint.addr.ip()),
         };
         match Session::accepted(ours, hello, &view, queued, now) {
             Ok((session, output)) => {
@@ -2676,6 +2699,7 @@ impl DownloadQueue {
             file: &mut e.file,
             last_part: &mut s.last_part,
             wants_sources: wants,
+            sender: Some(*s.endpoint.addr.ip()),
         };
         let output = f(session, &mut view, now);
         self.handle_output(conn, output, now, out);
@@ -3066,6 +3090,24 @@ impl DownloadQueue {
                     self.ask_aich(file, part, root, out)
                 }
                 FileEvent::ReadyToComplete => self.complete_file(file, now, out),
+                FileEvent::CorruptSender(verdict) => {
+                    // `EvaluateData`: one over the limit banned
+                    // (`pEvilClient->Ban()`) and its connections as a
+                    // source dropped ("Upload of corrupted data").
+                    if verdict.ban {
+                        self.config.bans.ban(verdict.sender, now);
+                        let evil: Vec<u64> = self
+                            .sources
+                            .iter()
+                            .filter(|(_, s)| *s.endpoint.addr.ip() == verdict.sender)
+                            .map(|(&id, _)| id)
+                            .collect();
+                        for id in evil {
+                            self.drop_source(id, "Upload of corrupted data", now, out);
+                        }
+                    }
+                    out.push(Action::Report(Report::CorruptSender { file, verdict }))
+                }
                 FileEvent::Error(error) => {
                     out.push(Action::Report(Report::FileError { file, error }));
                     self.close_file_conns(file, now, out);
@@ -3161,7 +3203,7 @@ impl DownloadQueue {
                 self.file_events(file, now, out);
             }
             Ok(Completion::AwaitingHashSet) => {}
-            Err(err) => out.push(Action::Report(Report::FileError {
+            Err(err) => out.push(Action::Report(Report::CompletionError {
                 file,
                 error: err.to_string(),
             })),

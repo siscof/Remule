@@ -38,3 +38,4 @@ pub mod preferences_dat;
 pub mod server_met;
 pub mod shareddir_dat;
 pub mod statistics_dat;
+pub mod user_events;

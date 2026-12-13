@@ -269,6 +269,10 @@ pub fn note_result(answer: UInt128, tags: &[Tag]) -> Option<NoteResult> {
     (r.rating != 0 || !r.comment.is_empty()).then_some(r)
 }
 
+/// `KADEMLIA_FIND_VALUE_MORE_REASKS`: the user's "More" asks again at
+/// most this many times a search.
+pub const MORE_REASKS: usize = 4;
+
 /// One lookup.
 #[derive(Debug, Clone)]
 pub struct Search {
@@ -392,6 +396,34 @@ impl Search {
             to: c.clone(),
             count,
         })
+    }
+
+    /// `CSearch::RequestMoreResults`, the user's "More": one node that has
+    /// answered (the closest first), not asked so before, asked again for
+    /// [`FindType::FIND_VALUE_MORE`] contacts instead of two, at most
+    /// [`MORE_REASKS`] times a search, and only for a lookup that asks for
+    /// values. None when there is no one left to ask.
+    pub fn request_more(&mut self) -> Option<Action> {
+        if self.stopping
+            || self.kind.request_count() != u8::from(FindType::FindValue)
+            || self.requested_more.len() >= MORE_REASKS
+        {
+            return None;
+        }
+        let c = self
+            .responded
+            .keys()
+            .filter_map(|d| self.tried.get(d))
+            .find(|c| !self.requested_more.contains(&c.id))?
+            .clone();
+        self.find_value(&c, true)
+    }
+
+    /// `CanReaskMore`: whether [`Search::request_more`] could still ask.
+    pub fn can_reask_more(&self) -> bool {
+        !self.stopping
+            && self.kind.request_count() == u8::from(FindType::FindValue)
+            && self.requested_more.len() < MORE_REASKS
     }
 
     /// `PrepareToStop`: no more requests; the search ends 15 s from `now`.
@@ -865,4 +897,52 @@ pub fn source_result(answer: UInt128, tags: &[Tag]) -> Option<SourceResult> {
 pub fn keyword_target(word: &str) -> UInt128 {
     use md4::{Digest, Md4};
     UInt128::from_be_bytes(Md4::digest(word.as_bytes()).into())
+}
+
+#[cfg(test)]
+mod more_tests {
+    use super::*;
+
+    fn contact(n: u8) -> Contact {
+        Contact::new(
+            UInt128::new(u128::from(n)),
+            0x0A00_0000 | u32::from(n),
+            4672,
+            4662,
+            8,
+            UdpKey::default(),
+            true,
+            0,
+        )
+    }
+
+    /// "More" asks the closest node that answered, each once, at most
+    /// four times, for the wider count; a lookup that stores asks none.
+    #[test]
+    fn more_asks_the_nodes_that_answered() {
+        let mut s = Search::new(1, SearchKind::Notes { size: 1 }, UInt128::new(0), 0);
+        for n in 1..=6u8 {
+            let c = contact(n);
+            let d = c.id ^ s.target;
+            s.tried.insert(d, c);
+            s.responded.insert(d, false);
+        }
+        let mut asked = Vec::new();
+        while let Some(Action::FindNodes { to, count }) = s.request_more() {
+            assert_eq!(count, u8::from(FindType::FIND_VALUE_MORE));
+            asked.push(to.id);
+        }
+        assert_eq!(
+            asked,
+            (1..=4u8)
+                .map(|n| UInt128::new(u128::from(n)))
+                .collect::<Vec<_>>()
+        );
+        assert!(!s.can_reask_more());
+        let mut store = Search::new(2, SearchKind::FindBuddy, UInt128::new(0), 0);
+        let c = contact(1);
+        store.tried.insert(c.id, c.clone());
+        store.responded.insert(c.id, false);
+        assert!(store.request_more().is_none());
+    }
 }

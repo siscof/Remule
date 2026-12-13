@@ -576,6 +576,7 @@ fn the_session_view_reserves_writes_and_reports() {
         file: &mut pf,
         last_part: &mut last,
         wants_sources: false,
+        sender: None,
     };
     assert!(view.hash_set_needed());
     assert!(view.set_hash_set(h.part_hashes.clone()));
@@ -672,6 +673,32 @@ fn files_over_4_gb_get_the_large_file_met() {
 
 // ---- AICH recovery ----
 
+/// `CFileAutoClose`: an idle `.part` is closed after ten minutes, and
+/// opened again when next used; one with data buffered is not.
+#[test]
+fn an_idle_part_file_is_closed_and_reopened() {
+    let dir = TempDir::new("autoclose");
+    let mut pf = PartFile::create(&dir.temp(), "x.bin", Md4Hash([3; 16]), 100).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(!pf.close_if_idle(now), "used just now");
+    assert!(pf.close_if_idle(now + crate::part_file::IDLE_CLOSE_SECS + 1));
+    assert!(!pf.is_open());
+    // Data comes: written through the reopened file.
+    let mut last = None;
+    let block = pf.reserve_blocks(&mut last, &parts(1, &[0]), 1).remove(0);
+    let data = vec![7u8; (block.end - block.start) as usize];
+    pf.write(block.start, &data).unwrap();
+    pf.flush().unwrap();
+    assert!(pf.is_open(), "opened again");
+    assert_eq!(
+        std::fs::read(dir.temp().join("001.part")).unwrap()[..data.len()],
+        data[..]
+    );
+}
+
 mod aich_recovery {
     use std::net::Ipv4Addr;
 
@@ -750,6 +777,56 @@ mod aich_recovery {
         pf.flush().unwrap();
         assert_eq!(pf.take_events(), [FileEvent::PartVerified(1)]);
         assert_eq!(pf.status(), Status::Ready);
+    }
+
+    /// The black box: the client that sent the corrupt block is judged
+    /// once AICH tells which block was bad; the one whose blocks checked
+    /// out is not.
+    #[test]
+    fn the_sender_of_a_corrupt_block_is_found() {
+        const A: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+        const B: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
+        let dir = TempDir::new("aich-blackbox");
+        let (mut pf, d, h) = new_multi(&dir);
+        let root = h.aich_root.unwrap();
+        assert!(pf.set_hash_set(h.part_hashes.clone()));
+        trust(&mut pf, root);
+        let block = u64::from(EMBLOCKSIZE);
+        let bad = PARTSIZE + 3 * block + 17;
+        let mut last = None;
+        let peer = parts(3, &[1]);
+        loop {
+            let blocks = pf.reserve_blocks(&mut last, &peer, 3);
+            if blocks.is_empty() {
+                break;
+            }
+            for b in blocks {
+                let mut piece = d[b.start as usize..b.end as usize].to_vec();
+                let from = if b.contains(&bad) {
+                    piece[(bad - b.start) as usize] ^= 0xFF;
+                    B
+                } else {
+                    A
+                };
+                pf.write_from(b.start, &piece, Some(from)).unwrap();
+                pf.release_block(b);
+            }
+        }
+        pf.flush().unwrap();
+        pf.take_events();
+        let mut full = AichTree::from_blocks(MULTI, &h.aich_blocks).unwrap();
+        let data = full.part_recovery_data(PARTSIZE).unwrap();
+        pf.aich_recovery_data(1, root, &data).unwrap();
+        let judged: Vec<_> = pf
+            .take_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                FileEvent::CorruptSender(v) => Some(v),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(judged.len(), 1, "{judged:?}");
+        assert_eq!((judged[0].sender, judged[0].ban), (B, true));
     }
 
     #[test]
@@ -833,6 +910,7 @@ mod aich_recovery {
             file: &mut pf,
             last_part: &mut last,
             wants_sources: true,
+            sender: None,
         };
         assert!(view.wants_sources());
     }

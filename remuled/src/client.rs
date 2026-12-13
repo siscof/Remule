@@ -196,6 +196,8 @@ pub struct ClientConfig {
     pub verbose_logfile: bool,
     /// The debug categories enabled (`/Debug/Cat_<name>`).
     pub debug_categories: Vec<String>,
+    /// The commands run on aMule's user events (`/UserEvents/...`).
+    pub user_events: crate::user_events::UserEvents,
     /// `/Obfuscation/IsClientCryptLayerSupported` and the rest.
     pub obfuscation: remule_core::obfuscation::Obfuscation,
     /// Who may connect plain while obfuscation is required: the servers
@@ -387,6 +389,24 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
             )
         }
         Report::FileError { file, error } => format!("{}: ERROR {error}", name(file)),
+        // `EvaluateData`'s words.
+        Report::CorruptSender { file, verdict } if verdict.ban => format!(
+            "Banned client {} for sending {} corrupt data of {} total for the file '{}'",
+            verdict.sender,
+            human(verdict.bad),
+            human(verdict.total),
+            name(file)
+        ),
+        Report::CorruptSender { file, verdict } => format!(
+            "CorruptionBlackBox({}): {} probably sent {} of {} corrupted data, but it is within the acceptable limit",
+            name(file),
+            verdict.sender,
+            human(verdict.bad),
+            human(verdict.total)
+        ),
+        Report::CompletionError { file, error } => {
+            format!("{}: could not be completed: {error}", name(file))
+        }
         Report::UploadStarted { user, file } => {
             format!("uploading {} to {user}", name(file))
         }
@@ -1781,8 +1801,38 @@ pub async fn run(
                 if let (Report::KadFirewallAck { ip }, Some(k)) = (&r, &kad_node) {
                     k.handle.firewall_ack(*ip).await;
                 }
-                if matches!(r, Report::Completed { .. }) {
+                // `ErrorOnCompletion`: %FILE the download's .part.met.
+                if let Report::CompletionError { file, .. } = &r {
+                    let met = ec_view.as_ref().and_then(|v| {
+                        v.borrow()
+                            .downloads
+                            .iter()
+                            .find(|d| d.hash == *file)
+                            .map(|d| std::path::Path::new(&d.dir).join(format!("{:03}.part.met", d.part_met_id)))
+                    });
+                    c.user_events.fire(
+                        ed2k_formats::user_events::Event::ErrorOnCompletion,
+                        &[("FILE", met.map_or_else(|| c.temp.display().to_string(), |m| m.display().to_string()))],
+                    );
+                }
+                if let Report::Completed { file, path } = &r {
                     done += 1;
+                    // `CUserEvents::DownloadCompleted`, with what the view
+                    // last told of it.
+                    let (size, active) = ec_view
+                        .as_ref()
+                        .and_then(|v| {
+                            v.borrow()
+                                .downloads
+                                .iter()
+                                .find(|d| d.hash == *file)
+                                .map(|d| (d.size, u64::from(d.dl_active_time)))
+                        })
+                        .unwrap_or_else(|| (std::fs::metadata(path).map_or(0, |m| m.len()), 0));
+                    c.user_events.fire(
+                        ed2k_formats::user_events::Event::DownloadCompleted,
+                        &crate::user_events::completed_values(path, file, size, active),
+                    );
                 }
                 // `StartNextFile` resumed it: asked for sources again.
                 if let Report::NextStarted { file } | Report::DiskSpaceAgain { file } = &r {
@@ -2779,6 +2829,15 @@ pub async fn run(
                 if last_disk_check.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(60)) {
                     last_disk_check = Some(now);
                     if let Some(free) = crate::disk::free_space(&c.temp) {
+                        // `CheckDiskspace`: below the least (a part at
+                        // least), the Out of space event, the temp
+                        // folder's partition named.
+                        if crate::user_events::out_of_space(free, c.min_free_space) {
+                            c.user_events.fire(
+                                ed2k_formats::user_events::Event::OutOfDiskSpace,
+                                &[("PARTITION", c.temp.display().to_string())],
+                            );
+                        }
                         let _ = cmd.send(Command::CheckDiskSpace { free, min_free: c.min_free_space });
                     }
                 }

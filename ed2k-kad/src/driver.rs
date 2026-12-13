@@ -92,6 +92,8 @@ enum Command {
     FirewallAck(Ipv4Addr),
     FirewalledAck(SocketAddrV4),
     StopSearch(u32),
+    /// Whether the lookup may be widened again; None when it is gone.
+    RequestMore(u32, oneshot::Sender<Option<bool>>),
     ServingBuddy(bool),
     FilterLan(bool),
     StrictAichPublishers(bool),
@@ -359,6 +361,14 @@ impl KadHandle {
         let _ = self.cmd.send(Command::StopSearch(id)).await;
     }
 
+    /// [`Kad::request_more`]: the lookup widened, if it can be; whether it
+    /// can be again (None: no such lookup).
+    pub async fn request_more(&self, id: u32) -> Option<bool> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.cmd.send(Command::RequestMore(id, tx)).await;
+        rx.await.ok().flatten()
+    }
+
     /// [`Kad::firewalled_ack`]
     pub async fn firewalled_ack(&self, to: SocketAddrV4) {
         let _ = self.cmd.send(Command::FirewalledAck(to)).await;
@@ -510,6 +520,16 @@ async fn run(
                     }
                     Command::StopSearch(id) => {
                         kad.stop_search(id);
+                    }
+                    Command::RequestMore(id, reply) => {
+                        let again = match kad.request_more(id, t) {
+                            Some((again, out)) => {
+                                socket.send(out).await;
+                                Some(again)
+                            }
+                            None => None,
+                        };
+                        let _ = reply.send(again);
                     }
                     Command::FirewalledAck(to) => {
                         let d = kad.firewalled_ack(to, t);

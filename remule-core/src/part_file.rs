@@ -97,6 +97,9 @@ pub enum FileEvent {
     /// ICH: a corrupt part matched its hash again before it was all
     /// downloaded again; `saved` bytes were not needed.
     IchRecovered { part: u16, saved: u64 },
+    /// The black box judged a sender of corrupt data after AICH found
+    /// which blocks were bad (`EvaluateData`): to be banned, or suspect.
+    CorruptSender(crate::black_box::Verdict),
     /// Not enough free space to write what is buffered (`PauseForSpace`):
     /// the data stays buffered; pause the file as insufficient.
     OutOfSpace,
@@ -197,6 +200,10 @@ pub struct PartFile {
     part_path: PathBuf,
     /// The `.part`, open while the download is.
     file: Option<File>,
+    /// Closed for being idle (`CFileAutoClose`): opened again when next
+    /// used. Unix seconds the file was last used.
+    idle_closed: bool,
+    last_access: u64,
     /// What the met stores. Its `gaps` stay empty: [`GapList`] has them.
     info: part_met::PartFile,
     gaps: GapList,
@@ -231,6 +238,9 @@ pub struct PartFile {
     events: Vec<FileEvent>,
     /// Bytes thrown away by failed hash checks (`m_iLostDueToCorruption`).
     lost_to_corruption: u64,
+    /// Who sent which bytes, to find the senders of corrupt data
+    /// (`m_CorruptionBlackBox`).
+    black_box: crate::black_box::BlackBox,
     /// `IsICHEnabled`: corrupt parts hashed again as they are rewritten.
     ich: bool,
     /// `m_iTotalPacketsSavedDueToICH`: parts ICH recovered.
@@ -369,6 +379,8 @@ impl PartFile {
             met_path,
             part_path,
             file: Some(file),
+            idle_closed: false,
+            last_access: u64::from(unix_now()),
             info,
             gaps,
             requested: Vec::new(),
@@ -390,6 +402,7 @@ impl PartFile {
             rng: seed,
             events: Vec::new(),
             lost_to_corruption: 0,
+            black_box: Default::default(),
             ich: true,
             saved_by_ich: 0,
             gained_by_compression: 0,
@@ -472,9 +485,40 @@ impl PartFile {
     }
 
     fn handle(&mut self) -> io::Result<&mut File> {
+        // `CFileAutoClose::Reopen`: one closed for being idle, back.
+        if self.file.is_none() && self.idle_closed {
+            self.file = Some(
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&self.part_path)?,
+            );
+            self.idle_closed = false;
+        }
+        self.last_access = u64::from(unix_now());
         self.file
             .as_mut()
             .ok_or_else(|| io::Error::other("the part file is closed"))
+    }
+
+    /// `CFileAutoClose::Release`: the `.part` closed after ten minutes of
+    /// not being used (`ReleaseTime`), so idle downloads hold no file
+    /// handle; nothing buffered is left behind. Whether it was closed.
+    pub fn close_if_idle(&mut self, now: u64) -> bool {
+        if self.file.is_none()
+            || !self.buffered.is_empty()
+            || now.saturating_sub(self.last_access) < IDLE_CLOSE_SECS
+        {
+            return false;
+        }
+        self.file = None;
+        self.idle_closed = true;
+        true
+    }
+
+    /// Whether the `.part` is open now.
+    pub fn is_open(&self) -> bool {
+        self.file.is_some()
     }
 
     // ---- accessors ----
@@ -786,12 +830,16 @@ impl PartFile {
         let ours = aich::block_hashes(&buf);
         let mut recovered = 0;
         for (i, (o, v)) in ours.iter().zip(&verified).enumerate() {
-            if o != v {
-                continue;
-            }
             let bs = s + i as u64 * u64::from(EMBLOCKSIZE);
             let be = (bs + u64::from(EMBLOCKSIZE)).min(e + 1) - 1;
             if bs >= s + have as u64 {
+                continue;
+            }
+            // The black box told which blocks checked out, and which did
+            // not (`VerifiedData` per block).
+            self.black_box
+                .verified(o == v, part, (bs - s) as u32, (be - s) as u32);
+            if o != v {
                 continue;
             }
             self.gaps.fill(bs, be);
@@ -799,6 +847,10 @@ impl PartFile {
             recovered += be - bs + 1;
         }
         self.recovered_by_aich += recovered;
+        // `EvaluateData`: who sent the bad blocks.
+        for v in self.black_box.evaluate() {
+            self.events.push(FileEvent::CorruptSender(v));
+        }
         if self.gaps.is_part_complete(part) {
             if self.verify_part(part)? {
                 if self.status == Status::Empty && !self.hash_set_needed {
@@ -1054,6 +1106,18 @@ impl PartFile {
     /// fill their gaps at once and reach the disk at the next flush, which
     /// happens here when enough is buffered or the file is complete.
     pub fn write(&mut self, start: u64, data: &[u8]) -> io::Result<u64> {
+        self.write_from(start, data, None)
+    }
+
+    /// [`PartFile::write`] of data `sender` sent: the bytes kept noted in
+    /// the corruption black box under its address (`TransferredData`, only
+    /// what was retained, not overlapping duplicates).
+    pub fn write_from(
+        &mut self,
+        start: u64,
+        data: &[u8],
+        sender: Option<std::net::Ipv4Addr>,
+    ) -> io::Result<u64> {
         if data.is_empty() || matches!(self.status, Status::Complete | Status::Error) {
             return Ok(0);
         }
@@ -1073,6 +1137,9 @@ impl PartFile {
         for (fs, fe) in self.gaps.missing_in(start, end) {
             let piece = &data[(fs - start) as usize..=(fe - start) as usize];
             self.buffered.insert(fs, piece.to_vec());
+            if let Some(ip) = sender {
+                self.black_box.transferred(fs, fe, ip);
+            }
             self.gaps.fill(fs, fe);
             kept += fe - fs + 1;
             self.buffered_writes += 1;
@@ -1277,6 +1344,9 @@ impl PartFile {
             self.want_aich_recovery(part);
             return;
         }
+        // `VerifiedData(true, part, 0, partRange)`: its senders' data was good.
+        let (ps, pe) = self.gaps.part_range(part);
+        self.black_box.verified(true, part, 0, (pe - ps) as u32);
         if let Some(i) = self.info.corrupted_parts.iter().position(|&p| p == part) {
             self.info.corrupted_parts.remove(i);
             self.dirty = true;
@@ -1486,6 +1556,8 @@ impl PartFile {
         }
         self.status = Status::Complete;
         self.requested.clear();
+        // `Free`: nothing more to judge.
+        self.black_box.free();
         Ok(Completion::Done(target))
     }
 
@@ -1511,6 +1583,9 @@ enum Rehash {
     AwaitingHashSet,
 }
 
+/// `ReleaseTime`: a `.part` not used for this long is closed.
+pub const IDLE_CLOSE_SECS: u64 = 600;
+
 /// A part file as one download session sees it: the file, and which part
 /// the session's source is being asked for (`m_lastPartAsked`).
 pub struct SourceView<'a> {
@@ -1518,6 +1593,8 @@ pub struct SourceView<'a> {
     pub last_part: &'a mut Option<u16>,
     /// Ask this source for other sources with the file request.
     pub wants_sources: bool,
+    /// Where its data comes from, for the corruption black box.
+    pub sender: Option<std::net::Ipv4Addr>,
 }
 
 impl ed2k_peer::download::PartFile for SourceView<'_> {
@@ -1567,7 +1644,7 @@ impl ed2k_peer::download::PartFile for SourceView<'_> {
 
     fn write(&mut self, start: u64, data: &[u8]) {
         // A disk error puts the file in Status::Error, with an event.
-        let _ = self.file.write(start, data);
+        let _ = self.file.write_from(start, data, self.sender);
     }
 
     fn wants_sources(&self) -> bool {

@@ -243,6 +243,16 @@ fn befriend(c: &Chat) -> ChatAction {
     }
 }
 
+/// The conversations a peer began since `before` (new ones, with a
+/// message from the peer), by the name they show.
+pub fn new_sessions(before: &[ChatTarget], now: &[Chat]) -> Vec<String> {
+    now.iter()
+        .filter(|c| !before.contains(&c.target))
+        .filter(|c| c.messages.iter().any(|m| !m.outgoing))
+        .map(Chat::title)
+        .collect()
+}
+
 /// "Chat session started: NAME - DATE", from the conversation's first
 /// message; none before anything is said.
 pub fn session_header(c: &Chat) -> Option<String> {
@@ -567,6 +577,28 @@ mod tests {
         assert_eq!(st.chats.len(), 1);
         assert!(!st.chats[0].local);
         assert_eq!(st.chats[0].name, "peer2");
+    }
+
+    /// Only a conversation the peer began is new.
+    #[test]
+    fn a_new_session_is_one_the_peer_began() {
+        let t = |n: u8| ChatTarget::new(None, [10, 0, 0, n], 4662);
+        let msg = |outgoing| remule_ec::chat::ChatMessage {
+            outgoing,
+            ..Default::default()
+        };
+        let chat = |n: u8, name: &str, outgoing| Chat {
+            target: t(n),
+            name: name.into(),
+            messages: vec![msg(outgoing)],
+            ..Default::default()
+        };
+        let now = [
+            chat(1, "old", false),
+            chat(2, "bob", false),
+            chat(3, "mine", true),
+        ];
+        assert_eq!(new_sessions(&[t(1)], &now), ["bob"]);
     }
 
     /// The session's first line names the peer and when it began.

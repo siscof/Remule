@@ -26,6 +26,7 @@
 //!   `remule-net`.
 
 pub mod bans;
+pub mod black_box;
 pub mod blocks;
 pub mod buddy;
 pub mod captcha;

@@ -126,6 +126,43 @@ fn applescript_string(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// aMule's GUI command for a user event (`GUIEnabled`, `GUICommand`):
+/// `command` with the event's values (names without `%`) put in, as
+/// `ExternalCommand::Build` puts them, started without a shell and reaped
+/// on a thread; why not, when it may not or cannot run.
+pub fn run_event_command(
+    event: ed2k_formats::user_events::Event,
+    command: &str,
+    values: &[(&str, String)],
+) -> Result<(), String> {
+    let keyed: Vec<(String, &str)> = values
+        .iter()
+        .map(|(k, v)| (format!("%{k}"), v.as_str()))
+        .collect();
+    let pairs: Vec<(&str, &str)> = keyed.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    let args = ed2k_formats::user_events::build(command, &pairs).map_err(|r| {
+        format!(
+            "Command '{command}' was not run on '{}' event: {}",
+            event.name(),
+            r.describe()
+        )
+    })?;
+    let mut child = std::process::Command::new(&args[0])
+        .args(&args[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|_| {
+            format!(
+                "Failed to execute command '{command}' on '{}' event.",
+                event.name()
+            )
+        })?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
 /// What the desktop opens `what` with, started and not waited for.
 fn launch(what: &std::ffi::OsStr) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]

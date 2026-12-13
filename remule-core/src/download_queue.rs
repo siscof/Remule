@@ -153,8 +153,35 @@ impl Endpoint {
     /// A source a Kad search found; `None` unless it can be reached
     /// directly (types 1 and 4, with a TCP port).
     pub fn from_kad(s: &ed2k_kad::search::SourceResult) -> Option<Endpoint> {
+        Self::from_kad_as(s, 0)
+    }
+
+    /// [`Endpoint::from_kad`] knowing our hello's ID (`our_id`, 0 for
+    /// none): `ShouldContactKadSourceOverIPv6`. A source firewalled on IPv4
+    /// (types 3, 5, 6, 7) that publishes its IPv6 (`ip6`) is dialled there
+    /// when it has no buddy (type 7, or 3/5 without one), or while we are
+    /// LowID: eMuleAI keeps a LowID from a peer arriving over IPv6 but
+    /// would take a HighID's IPv4 route away. Never with no ID of ours.
+    pub fn from_kad_as(s: &ed2k_kad::search::SourceResult, our_id: u32) -> Option<Endpoint> {
         if s.tcp_port == 0 {
             return None;
+        }
+        if let Some(v6) = s.ipv6 {
+            let usable_buddy =
+                s.buddy_id.is_some() && !s.buddy_ip.is_unspecified() && s.buddy_port != 0;
+            let buddyless = s.source_type == 7 || (matches!(s.source_type, 3 | 5) && !usable_buddy);
+            if matches!(s.source_type, 3 | 5 | 6 | 7)
+                && our_id != 0
+                && (buddyless || our_id < 0x0100_0000)
+            {
+                return Some(Endpoint {
+                    addr: SocketAddr::from((v6, s.tcp_port)),
+                    user_hash: Some(s.user_hash),
+                    crypt: s.crypt_options & 0x07,
+                    buddy: None,
+                    direct_udp: None,
+                });
+            }
         }
         let mut direct_udp = None;
         let buddy = match s.source_type {

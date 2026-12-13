@@ -184,6 +184,9 @@ pub struct SourceResult {
     /// in aMule's layout whatever the publisher wrote).
     pub buddy_id: Option<UInt128>,
     pub crypt_options: u8,
+    /// eMuleAI's `ip6`: the source's own IPv6 (`DecodeIPv6HexTag`: exactly
+    /// 32 hex characters, or none).
+    pub ipv6: Option<std::net::Ipv6Addr>,
 }
 
 /// `ConvertBuddyIdLayout`: eMule (and emule-qt, eMuleAI) write a buddy ID
@@ -911,6 +914,7 @@ pub fn source_result(answer: UInt128, tags: &[Tag]) -> Option<SourceResult> {
         buddy_port: 0,
         buddy_id: None,
         crypt_options: 0,
+        ipv6: None,
     };
     let mut ip_seen = false;
     for t in tags {
@@ -944,9 +948,22 @@ pub fn source_result(answer: UInt128, tags: &[Tag]) -> Option<SourceResult> {
             }
         } else if n.is(tag::ENCRYPTION) {
             r.crypt_options = int as u8;
+        } else if n.is(tag::IPV6) {
+            // The serving buddy's (`bi6`) is not dialled: buddies are
+            // reached over IPv4 only.
+            if let TagValue::String(s) = &t.value {
+                r.ipv6 = decode_hex16(s)
+                    .filter(|_| s.len() == 32)
+                    .map(std::net::Ipv6Addr::from);
+            }
         }
     }
-    matches!(r.source_type, 1 | 3 | 4 | 5 | 6).then_some(r)
+    // Type 7: "reach me by the routes in my tags", here `ip6`.
+    match r.source_type {
+        1 | 3 | 4 | 5 | 6 => Some(r),
+        7 if r.ipv6.is_some() && r.tcp_port != 0 => Some(r),
+        _ => None,
+    }
 }
 
 /// `KadGetKeywordHash`: the target of a keyword, MD4 of its UTF-8.

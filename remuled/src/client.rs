@@ -2530,7 +2530,7 @@ pub async fn run(
                         }
                     }
                     Some(KadEvent::Found { search, found: Found::Source(s) }) => {
-                        if let (Some(&file), Some(ep)) = (kad_searches.get(&search), Endpoint::from_kad(&s)) {
+                        if let (Some(&file), Some(ep)) = (kad_searches.get(&search), Endpoint::from_kad_as(&s, our_id)) {
                             let _ = cmd.send(Command::AddSources { file, sources: vec![ep], origin: Origin::Kad });
                         }
                     }
@@ -3928,6 +3928,9 @@ pub async fn run(
                     let publishes = {
                         let mut sh = sh.lock().unwrap_or_else(|e| e.into_inner());
                         publisher.update_keywords(&sh);
+                        // Our IPv6 in every source record; a change
+                        // republishes them.
+                        publisher.set_ipv6(c.egress.ipv6_advertised.get(), &mut sh);
                         // Saved every 30 minutes, as aMule saves it with
                         // known.met, and at shutdown.
                         if Instant::now() >= next_keyword_save {

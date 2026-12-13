@@ -721,6 +721,7 @@ fn ec_status(i: EcInputs<'_>) -> Status {
     let (files, q) = i.queue.unwrap_or_default();
     let downloads = i.download_ids.view(&files, &i.c.temp);
     Status {
+        ipv6: None,
         only_uploading_clients: i.c.ec.as_ref().is_some_and(|e| e.only_uploading_clients),
         // Set by the loop from the media worker.
         media_available: false,
@@ -3750,6 +3751,11 @@ pub async fn run(
                                 overhead: c.overhead.totals(),
                             });
                             status.overhead_rate = overhead_rate.sample(&status.overhead);
+                            // `GetIPv6Advertising`: the state and the address chosen.
+                            status.ipv6 = {
+                                let f = advertiser.facts(Instant::now(), c.egress.proxy.get().is_some());
+                                Some((f.state() as u8, f.choice))
+                            };
                             status.media_available = media_jobs.is_some()
                                 && media_state.available.load(std::sync::atomic::Ordering::SeqCst);
                             // The clients: the upload slots, the peers

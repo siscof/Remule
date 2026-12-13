@@ -168,6 +168,7 @@ fn external_connect_is_read_as_amule_reads_it() {
 
 fn busy() -> Status {
     Status {
+        ipv6: Some((10, Some("2a00:1::5".parse().unwrap()))),
         only_uploading_clients: false,
         media_available: false,
         ed2k_enabled: true,
@@ -246,8 +247,16 @@ fn the_connection_state_is_told_as_amule_tells_it() {
             EC_TAG_ED2K_CONNECTED_SINCE,
             EC_TAG_CLIENT_ID,
             EC_TAG_KAD_ID,
-            EC_TAG_KAD_CONNECTED_SINCE
+            EC_TAG_KAD_CONNECTED_SINCE,
+            EC_TAG_IPV6_STATE,
+            EC_TAG_IPV6_PUBLIC_IP
         ]
+    );
+    // Our IPv6: Unverified, and the address chosen.
+    assert_eq!(t.child_int(EC_TAG_IPV6_STATE), 10);
+    assert_eq!(
+        t.child(EC_TAG_IPV6_PUBLIC_IP).unwrap().as_str(),
+        "2a00:1::5"
     );
     assert_eq!(t.child_int(EC_TAG_NETWORKS_ENABLED), 3);
     let server = t.child(EC_TAG_SERVER).unwrap();

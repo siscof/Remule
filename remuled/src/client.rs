@@ -1641,6 +1641,8 @@ pub async fn run(
         c.egress.wants_ipv6(),
         listener_v6,
     );
+    // The interfaces now, so the IPv6 gates below start from them.
+    advertiser.refresh(Instant::now());
 
     // The client UDP port, Kad's too (`CClientUDPSocket`): reasks come and
     // go there.
@@ -1733,9 +1735,17 @@ pub async fn run(
     qc.filter_lan = !c.allow_lan;
     qc.reask = c.reask;
     qc.ip_filter = c.ip_filter.clone();
-    // IPv6 sources only while our listener takes IPv6, and no proxy is
-    // set (it carries IPv4 only).
-    qc.ipv6 = c.egress.proxy.get().is_none() && listener_v6;
+    // IPv6 sources while our listener takes IPv6, a local IPv6 is usable
+    // and no proxy is set (it carries IPv4 only).
+    qc.ipv6 = {
+        let proxy = c.egress.proxy.get().is_some();
+        !proxy
+            && listener_v6
+            && advertiser
+                .facts(Instant::now(), proxy)
+                .usable_local()
+                .is_some()
+    };
     let mut ipv6_sources = qc.ipv6;
     qc.bans = c.bans.clone();
     qc.src_seeds = c.src_seeds;
@@ -2531,7 +2541,7 @@ pub async fn run(
                         }
                     }
                     Some(KadEvent::Found { search, found: Found::Source(s) }) => {
-                        if let (Some(&file), Some(ep)) = (kad_searches.get(&search), Endpoint::from_kad_as(&s, our_id)) {
+                        if let (Some(&file), Some(ep)) = (kad_searches.get(&search), Endpoint::from_kad_as(&s, our_id, ipv6_sources)) {
                             let _ = cmd.send(Command::AddSources { file, sources: vec![ep], origin: Origin::Kad });
                         }
                     }
@@ -3606,9 +3616,11 @@ pub async fn run(
                 // our IPv6 connections leave from the chosen address.
                 {
                     let proxy = c.egress.proxy.get().is_some();
-                    // IPv6 sources while the listener takes IPv6 and no
-                    // proxy is set, as both change.
-                    let v6_sources = !proxy && listener_v6;
+                    // IPv6 sources while the listener takes IPv6, a local
+                    // IPv6 is usable and no proxy is set, as these change.
+                    let v6_sources = !proxy
+                        && listener_v6
+                        && advertiser.facts(Instant::now(), proxy).usable_local().is_some();
                     if v6_sources != ipv6_sources {
                         ipv6_sources = v6_sources;
                         let _ = cmd.send(Command::SetIpv6Sources(v6_sources));

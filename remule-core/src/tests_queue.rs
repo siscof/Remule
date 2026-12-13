@@ -3152,26 +3152,44 @@ fn kad_sources_firewalled_on_ipv4_are_dialled_at_their_ipv6() {
     let high = 0x0403_0201;
     let low = 5;
     assert_eq!(
-        Endpoint::from_kad_as(&src(7, false), high).unwrap().addr,
+        Endpoint::from_kad_as(&src(7, false), high, true)
+            .unwrap()
+            .addr,
         at
     );
     assert_eq!(
-        Endpoint::from_kad_as(&src(3, false), high).unwrap().addr,
+        Endpoint::from_kad_as(&src(3, false), high, true)
+            .unwrap()
+            .addr,
         at
     );
-    assert!(Endpoint::from_kad_as(&src(3, true), high)
+    assert!(Endpoint::from_kad_as(&src(3, true), high, true)
         .unwrap()
         .buddy
         .is_some());
-    assert_eq!(Endpoint::from_kad_as(&src(3, true), low).unwrap().addr, at);
-    assert!(Endpoint::from_kad_as(&src(7, false), 0).is_none());
-    assert!(Endpoint::from_kad_as(&src(3, true), 0)
+    assert_eq!(
+        Endpoint::from_kad_as(&src(3, true), low, true)
+            .unwrap()
+            .addr,
+        at
+    );
+    // We cannot dial IPv6: the buddy route stays, and a buddyless type 7
+    // has no route.
+    assert!(Endpoint::from_kad_as(&src(3, true), low, false)
+        .unwrap()
+        .buddy
+        .is_some());
+    assert!(Endpoint::from_kad_as(&src(7, false), low, false).is_none());
+    assert!(Endpoint::from_kad_as(&src(7, false), 0, true).is_none());
+    assert!(Endpoint::from_kad_as(&src(3, true), 0, true)
         .unwrap()
         .buddy
         .is_some());
     // A HighID source keeps its IPv4.
     assert_eq!(
-        Endpoint::from_kad_as(&src(1, false), low).unwrap().addr,
+        Endpoint::from_kad_as(&src(1, false), low, true)
+            .unwrap()
+            .addr,
         SocketAddr::from((Ipv4Addr::new(10, 1, 0, 2), 4662))
     );
 }

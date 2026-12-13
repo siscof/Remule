@@ -686,6 +686,10 @@ fn an_idle_part_file_is_closed_and_reopened() {
     assert!(!pf.close_if_idle(now), "used just now");
     assert!(pf.close_if_idle(now + crate::part_file::IDLE_CLOSE_SECS + 1));
     assert!(!pf.is_open());
+    // The periodic flush and met save leave it closed.
+    pf.flush().unwrap();
+    pf.save().unwrap();
+    assert!(!pf.is_open(), "a flush with nothing to write reopened it");
     // Data comes: written through the reopened file.
     let mut last = None;
     let block = pf.reserve_blocks(&mut last, &parts(1, &[0]), 1).remove(0);

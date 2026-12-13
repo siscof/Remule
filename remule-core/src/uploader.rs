@@ -508,6 +508,23 @@ impl Uploader {
         self.peers.get(&conn)?.session.peer()
     }
 
+    /// The peers connected under `user_hash`: each one's address, the TCP
+    /// port its hello gave, and whether it proved the hash its own
+    /// (`IS_IDENTIFIED`, secure identification).
+    pub fn connected_as(&self, user_hash: &Md4Hash) -> Vec<(IpAddr, u16, bool)> {
+        self.peers
+            .values()
+            .filter(|p| p.user_hash == *user_hash)
+            .map(|p| {
+                (
+                    p.ip,
+                    p.session.peer().map_or(0, |h| h.port),
+                    p.ident == IdentState::Identified,
+                )
+            })
+            .collect()
+    }
+
     /// A peer connected to us and said hello, and it is not a source of
     /// ours calling back: answer it and serve it.
     pub fn accept(&mut self, conn: ConnId, hello: Hello, ip: IpAddr, now: Instant) -> Vec<Action> {

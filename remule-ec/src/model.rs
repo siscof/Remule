@@ -3236,6 +3236,20 @@ impl Client {
         check(self.request(&Packet::new(EC_OP_RESET_DEBUGLOG))?).map(drop)
     }
 
+    /// [`add_links`](Self::add_links) into a category (`CDownQueueRem::AddLink`
+    /// with one: `EC_TAG_PARTFILE_CAT` inside each link's tag).
+    pub fn add_links_in(&mut self, links: &[String], category: u32) -> Result<(), Error> {
+        let mut p = Packet::new(EC_OP_ADD_LINK);
+        for l in links {
+            let mut t = Tag::string(EC_TAG_STRING, l.trim());
+            if category != 0 {
+                t = t.with(Tag::int(EC_TAG_PARTFILE_CAT, category.into()));
+            }
+            p = p.with(t);
+        }
+        check(self.request(&p)?).map(drop)
+    }
+
     pub fn add_links(&mut self, links: &[String]) -> Result<(), Error> {
         let mut p = Packet::new(EC_OP_ADD_LINK);
         for l in links {

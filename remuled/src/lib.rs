@@ -48,6 +48,8 @@ pub mod graphs;
 pub mod http;
 pub mod instance_lock;
 pub mod kad;
+/// `ED2KLinks`, read by the client (kept here under its old path).
+pub use ed2k_formats::links_file;
 pub mod onlinesig;
 pub mod prefs;
 pub mod process_usage;

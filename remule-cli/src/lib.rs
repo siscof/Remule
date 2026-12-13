@@ -4,6 +4,7 @@
 
 pub mod browse;
 pub mod download;
+pub mod ed2k;
 pub mod import;
 pub mod inspect;
 pub mod kad;

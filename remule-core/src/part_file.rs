@@ -1213,7 +1213,9 @@ impl PartFile {
     fn flush_inner(&mut self) -> io::Result<()> {
         self.write_buffers()?;
         let size = self.size();
-        if self.handle()?.metadata()?.len() > size {
+        // Read from the path, not the handle: a flush with nothing written
+        // neither keeps an idle file open nor opens a closed one again.
+        if fs::metadata(&self.part_path)?.len() > size {
             self.handle()?.set_len(size)?;
         }
         if self.gaps.is_complete() {
@@ -1457,7 +1459,7 @@ impl PartFile {
     }
 
     fn save_met(&mut self) -> io::Result<()> {
-        let mtime = mtime(&self.handle()?.metadata()?);
+        let mtime = mtime(&fs::metadata(&self.part_path)?);
         self.info.date = mtime;
         let mut info = self.info.clone();
         info.gaps = self.gaps.iter().collect();

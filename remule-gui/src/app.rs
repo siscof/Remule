@@ -768,6 +768,9 @@ pub struct App {
     pub confirm_clear_history: bool,
     /// The event commands window is open.
     pub events_open: bool,
+    /// When `ED2KLinks` was last looked at (`AddLinksFromFile`, a second
+    /// apart).
+    links_checked: Option<Instant>,
 
     pub shared: Vec<SharedFile>,
     pub shared_table: TableState,
@@ -1002,6 +1005,7 @@ impl App {
             confirm: None,
             confirm_clear_history: false,
             events_open: false,
+            links_checked: None,
             shared: Vec::new(),
             // The media columns hidden until asked for, as aMule has them.
             shared_table: TableState::sorted_by(0, false).with_hidden(14..20),
@@ -2231,6 +2235,54 @@ impl App {
     }
 }
 
+impl App {
+    /// amulegui's `AddLinksFromFile`, once a second while connected: the
+    /// links waiting in `ED2KLinks` in the aMule config directory (where
+    /// `remule ed2k` and aMule's `ed2k` tool put them) sent to the daemon,
+    /// each in its category, and the file deleted.
+    fn links_from_file(&mut self) {
+        if !self.connected()
+            || self
+                .links_checked
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1))
+        {
+            return;
+        }
+        self.links_checked = Some(Instant::now());
+        let Some(dir) = links_dir() else { return };
+        if !dir.join(ed2k_formats::links_file::FILE).exists() {
+            return;
+        }
+        self.worker.job(move |c| {
+            let links = ed2k_formats::links_file::take(&dir)
+                .map_err(|_| remule_ec::Error::Protocol("Failed to open ED2KLinks file.".into()))?;
+            // Grouped by category, in order (`AddLinks` per batch).
+            let mut batches: Vec<(u32, Vec<String>)> = Vec::new();
+            for (link, cat) in links {
+                match batches.iter_mut().find(|(c, _)| *c == cat) {
+                    Some((_, b)) => b.push(link),
+                    None => batches.push((cat, vec![link])),
+                }
+            }
+            let n: usize = batches.iter().map(|(_, b)| b.len()).sum();
+            for (cat, b) in &batches {
+                c.add_links_in(b, *cat)?;
+            }
+            Ok(if n == 0 {
+                String::new()
+            } else {
+                format!("Added {n} link(s)")
+            })
+        });
+    }
+}
+
+/// The aMule config directory, where `ED2KLinks` is looked for.
+fn links_dir() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(std::path::PathBuf::from(home).join(".aMule"))
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.keys_free = !ctx.wants_keyboard_input();
@@ -2252,6 +2304,7 @@ impl eframe::App for App {
             ctx.set_zoom_factor(zoom);
         }
         self.drain_updates();
+        self.links_from_file();
         // Something new while the window is behind others: the taskbar
         // asked to flash, once, as aMule's notification would.
         if std::mem::take(&mut self.attention_due)

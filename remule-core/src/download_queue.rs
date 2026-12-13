@@ -2600,6 +2600,25 @@ impl DownloadQueue {
         })
     }
 
+    /// The connections whose peer said hello under `user_hash`: each one,
+    /// the address of the source it is (None for one that connected to us
+    /// and is not matched yet), and the TCP port its hello gave.
+    pub fn connected_as(&self, user_hash: &Md4Hash) -> Vec<(ConnId, Option<Ipv4Addr>, u16)> {
+        self.conns
+            .iter()
+            .filter_map(|(&c, x)| {
+                let h = x.session.as_ref()?.peer()?;
+                (h.user_hash == *user_hash).then(|| {
+                    let ip = x
+                        .source
+                        .and_then(|id| self.sources.get(&id))
+                        .map(|s| *s.endpoint.addr.ip());
+                    (c, ip, h.port)
+                })
+            })
+            .collect()
+    }
+
     /// Hand an unmatched incoming connection over to someone else (the
     /// uploader): the queue forgets it.
     pub fn forget(&mut self, conn: ConnId) {

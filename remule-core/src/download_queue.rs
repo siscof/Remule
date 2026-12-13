@@ -132,13 +132,17 @@ impl Endpoint {
     }
 
     /// A source a server sent (`OP_FOUNDSOURCES(_OBFU)`); `None` for a
-    /// LowID, which needs a callback through the server.
+    /// LowID, which needs a callback through the server. A sentinel record
+    /// is its IPv6 (IPv6_Server_Sources.md), dialled whatever our own ID;
+    /// the queue's IPv6 gates still apply.
     pub fn from_server(s: &ed2k_server::packets::Source) -> Option<Endpoint> {
-        if s.id < 0x0100_0000 {
-            return None;
-        }
+        let addr = match s.ipv6 {
+            Some(v6) => SocketAddr::from((v6, s.port)),
+            None if s.id < 0x0100_0000 => return None,
+            None => SocketAddrV4::new(ed2k_server::packets::id_to_ip(s.id), s.port).into(),
+        };
         Some(Endpoint {
-            addr: SocketAddrV4::new(ed2k_server::packets::id_to_ip(s.id), s.port).into(),
+            addr,
             user_hash: s.user_hash,
             crypt: s.crypt_options.unwrap_or(0) & 0x07,
             buddy: None,

@@ -220,6 +220,15 @@ pub enum Command {
         file: Md4Hash,
         from: SocketAddrV4,
     },
+    /// `OP_IPV6_CALLBACKREQUESTED`: a LowID requester of our server waits
+    /// at this IPv6 for us to dial it (IPv6_Server_Sources.md). Dialled
+    /// past the checks on an IPv6 source (global, not ours, IPv6 sources
+    /// taken, the IP filter, bans).
+    Ipv6Callback {
+        addr: SocketAddr,
+        user_hash: Md4Hash,
+        crypt_options: u8,
+    },
     /// Hang up, save the files, and return the queue.
     Shutdown,
 }
@@ -1188,6 +1197,23 @@ pub async fn run_with(
                         buddies.expect(buddy_id, user_hash, *tcp.ip(), now);
                         Vec::new()
                     }
+                    Some(Command::Ipv6Callback { addr, user_hash, crypt_options }) => {
+                        let cfg = queue.config();
+                        let ok = match addr.ip() {
+                            IpAddr::V6(v6) => {
+                                cfg.ipv6
+                                    && (cfg.ipv6_any_scope || crate::download_queue::is_global_ipv6(v6))
+                                    && cfg.ours.ipv6 != Some(v6)
+                                    && addr.port() != 0
+                                    && !queue.refuses(addr.ip(), now)
+                            }
+                            IpAddr::V4(_) => false,
+                        };
+                        match uploader.as_mut() {
+                            Some(up) if ok => up.answer_direct_callback(addr, user_hash, crypt_options, now, &mut || queue.new_conn_id()),
+                            _ => Vec::new(),
+                        }
+                    }
                     Some(Command::BuddyCallback { buddy_id, file, from }) => {
                         buddies.relay(buddy_id, file, from, now)
                     }
@@ -1202,7 +1228,7 @@ pub async fn run_with(
                                 {
                                     direct_callbacks.insert(*from.ip(), now);
                                     let addr = SocketAddrV4::new(*from.ip(), tcp_port);
-                                    up.answer_direct_callback(addr, user_hash, connect_options, now, &mut || queue.new_conn_id())
+                                    up.answer_direct_callback(addr.into(), user_hash, connect_options, now, &mut || queue.new_conn_id())
                                 }
                                 _ => Vec::new(),
                             }

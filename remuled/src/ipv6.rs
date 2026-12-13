@@ -8,6 +8,7 @@
 use std::net::{IpAddr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
+use ed2k_server::session::Ipv6Verdict;
 use remule_core::ipv6_advert::{choose, Corroboration, Facts, LocalIpv6, Mode, ReachabilityProof};
 use remule_net::interfaces::Ipv6Address;
 
@@ -36,6 +37,9 @@ pub struct Advertiser {
     next_refresh: Option<Instant>,
     /// What our hellos carry now.
     advertised: Option<Ipv6Addr>,
+    /// The connected server: whether it probes, and its verdict on the
+    /// address it has from us.
+    server: Option<(bool, Option<(Ipv6Addr, Ipv6Verdict)>)>,
 }
 
 impl Advertiser {
@@ -58,6 +62,7 @@ impl Advertiser {
             proof: ReachabilityProof::default(),
             next_refresh: None,
             advertised: None,
+            server: None,
         }
     }
 
@@ -110,10 +115,25 @@ impl Advertiser {
         }
     }
 
-    /// `CurrentAdvertisedIPv6Facts`. The server's verdicts are not had yet.
+    /// The server we are on (none: none): whether it probes, and its
+    /// verdict on the address it has from us.
+    pub fn set_server(&mut self, server: Option<(bool, Option<(Ipv6Addr, Ipv6Verdict)>)>) {
+        self.server = server;
+    }
+
+    /// `CurrentAdvertisedIPv6Facts`. A verdict counts only about the
+    /// address chosen now.
     pub fn facts(&self, now: Instant, proxy: bool) -> Facts {
         let ms = self.ms(now);
+        let verdict = self
+            .server
+            .and_then(|(_, v)| v)
+            .filter(|(a, _)| Some(*a) == self.choice)
+            .map(|(_, v)| v);
         Facts {
+            server_probes: self.server.is_some_and(|(p, _)| p),
+            server_verified: verdict == Some(Ipv6Verdict::Verified),
+            server_probe_failed: verdict == Some(Ipv6Verdict::Failed),
             choice: self.choice,
             contradicted: self
                 .choice
@@ -123,7 +143,6 @@ impl Advertiser {
             family_permitted: self.family_permitted,
             proxy_enabled: proxy,
             listener_accepts_ipv6: self.listener_v6,
-            ..Facts::default()
         }
     }
 
@@ -194,5 +213,29 @@ mod tests {
         assert_eq!(v4.poll(t, false), None);
         let mut pinned = Advertiser::new(one, Some("wlan0".into()), Mode::Always, true, true);
         assert_eq!(pinned.poll(t, false), None);
+    }
+
+    /// A probing server is given the address to test, and its verdict on
+    /// that address decides When verified; a verdict about another
+    /// address counts for nothing.
+    #[test]
+    fn the_servers_probe_verifies_the_address() {
+        let t = Instant::now();
+        let ours: Ipv6Addr = "2a00:1::5".parse().unwrap();
+        let mut a = Advertiser::new(one, None, Mode::Verified, true, true);
+        assert_eq!(a.poll(t, false), None);
+        a.set_server(Some((true, None)));
+        assert_eq!(a.facts(t, false).for_server(), Some(ours));
+        a.set_server(Some((
+            true,
+            Some(("2a00:1::9".parse().unwrap(), Ipv6Verdict::Verified)),
+        )));
+        assert_eq!(a.poll(t, false), None);
+        a.set_server(Some((true, Some((ours, Ipv6Verdict::Verified)))));
+        assert_eq!(a.poll(t, false), Some(Some(ours)));
+        a.set_server(Some((true, Some((ours, Ipv6Verdict::Failed)))));
+        assert_eq!(a.poll(t, false), Some(None));
+        a.set_server(None);
+        assert_eq!(a.facts(t, false).for_server(), None);
     }
 }

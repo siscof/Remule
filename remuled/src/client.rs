@@ -474,6 +474,9 @@ fn attempt(dial: SocketAddr, obfuscate: bool, c: &ClientConfig) -> Attempting {
     login.crypt_supported = c.obfuscation.supported();
     login.crypt_requested = c.obfuscation.requested();
     login.crypt_required = c.obfuscation.required();
+    // `DecideServerLoginIPv6`: what peers are told; a probing server gets
+    // the address to test after its OP_IDCHANGE.
+    login.ipv6 = c.egress.ipv6_advertised.get();
     let mut opts = ConnectOptions::new(login);
     opts.obfuscate = obfuscate;
     opts.overhead = Some(c.overhead.clone());
@@ -2445,6 +2448,15 @@ pub async fn run(
                     Some(ServerEvent::OfferFiles(None)) => {
                         debug!("OFFERFILES: legacy pacing (absent or invalid advertisement)");
                     }
+                    // `OP_IPV6_CALLBACKREQUESTED`: dial the requester, when
+                    // its user hash came with it.
+                    Some(ServerEvent::Ipv6CallbackRequested { ip, port, crypt_options, user_hash: Some(user_hash) }) => {
+                        let _ = cmd.send(Command::Ipv6Callback {
+                            addr: SocketAddr::from((ip, port)),
+                            user_hash,
+                            crypt_options: crypt_options.unwrap_or(0),
+                        });
+                    }
                     Some(ServerEvent::FoundSources { hash, sources }) => {
                         let eps: Vec<Endpoint> = sources.iter().filter_map(Endpoint::from_server).collect();
                         info!("[{:>5}s] server: {} sources ({} reachable) for {}",
@@ -3600,12 +3612,19 @@ pub async fn run(
                         ipv6_sources = v6_sources;
                         let _ = cmd.send(Command::SetIpv6Sources(v6_sources));
                     }
+                    advertiser.set_server(server.as_ref().map(|s| (s.ipv6_probes(), s.ipv6_verdict())));
                     if let Some(a) = advertiser.poll(Instant::now(), proxy) {
                         let _ = cmd.send(Command::SetOurIpv6(a));
                     }
-                    c.egress
-                        .ipv6_source
-                        .set(advertiser.facts(Instant::now(), proxy).usable_local());
+                    let facts = advertiser.facts(Instant::now(), proxy);
+                    c.egress.ipv6_source.set(facts.usable_local());
+                    c.egress.ipv6_advertised.set(advertiser.advertised());
+                    // `UpdateAdvertisedIPv6`: the server kept at the address
+                    // it is to have; the callback opt-in while we can dial.
+                    if let Some(s) = &server {
+                        let can_dial = facts.family_permitted && !proxy && facts.usable_local().is_some();
+                        let _ = s.set_ipv6(facts.for_server(), can_dial).await;
+                    }
                 }
                 if c.remember_searches && c.ec.is_some() && Instant::now() >= next_store_searches {
                     next_store_searches = Instant::now() + STORE_SEARCHES_EVERY;

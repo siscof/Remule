@@ -3097,3 +3097,27 @@ fn hellos_over_ipv6_are_reported() {
     );
     assert_eq!(ipv6_hello(&hello, None), None);
 }
+
+/// IPv6_Server_Sources.md: a sentinel record is a source at its IPv6,
+/// whatever its LowID-shaped id; an IPv4 LowID needs a callback.
+#[test]
+fn a_servers_ipv6_sentinel_is_a_source_at_its_ipv6() {
+    use ed2k_server::packets::{Source, IPV6_SENTINEL};
+    let v6: std::net::Ipv6Addr = "2a00:1::5".parse().unwrap();
+    let s = Source {
+        id: IPV6_SENTINEL,
+        port: 4662,
+        crypt_options: Some(0x83),
+        user_hash: Some(Md4Hash([7; 16])),
+        ipv6: Some(v6),
+    };
+    let ep = Endpoint::from_server(&s).unwrap();
+    assert_eq!(ep.addr, SocketAddr::from((v6, 4662)));
+    assert_eq!((ep.user_hash, ep.crypt), (Some(Md4Hash([7; 16])), 0x03));
+    let low = Source {
+        id: 5,
+        ipv6: None,
+        ..s
+    };
+    assert!(Endpoint::from_server(&low).is_none());
+}

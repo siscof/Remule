@@ -1561,7 +1561,7 @@ impl Uploader {
     /// and serve it as if it had connected.
     pub fn answer_direct_callback(
         &mut self,
-        addr: SocketAddrV4,
+        addr: SocketAddr,
         user_hash: Md4Hash,
         connect_options: u8,
         now: Instant,
@@ -1576,7 +1576,7 @@ impl Uploader {
             Peer {
                 session,
                 user_hash,
-                ip: IpAddr::V4(*addr.ip()),
+                ip: addr.ip(),
                 ident: IdentState::NotAvailable,
                 last_seen: now,
                 hello: Some(hello),
@@ -1588,7 +1588,7 @@ impl Uploader {
         );
         vec![Action::Connect {
             conn,
-            addr: SocketAddr::V4(addr),
+            addr,
             obfuscate_for: (connect_options & 0x01 != 0).then_some(user_hash),
         }]
     }

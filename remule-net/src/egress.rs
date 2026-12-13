@@ -39,6 +39,8 @@ pub struct Egress {
     /// `SetSocketLocalIPv6`: the IPv6 outgoing IPv6 connections leave
     /// from (the one we advertise or would), shared by every copy.
     pub ipv6_source: Ipv6Source,
+    /// The IPv6 we advertise to peers now, which a server login carries.
+    pub ipv6_advertised: Ipv6Source,
 }
 
 /// The local IPv6 outgoing IPv6 connections leave from, shared by every

@@ -2901,3 +2901,98 @@ fn v4ip(a: SocketAddr) -> Ipv4Addr {
         std::net::IpAddr::V6(_) => panic!("an IPv4 test source"),
     }
 }
+
+/// aMule-org docs/IPv6.md: a native IPv6 source is taken and dialled only
+/// while our listener takes IPv6, only at a globally routable address
+/// (`IsGloballyRoutableIPv6`), not at our own advertised IPv6, and not where
+/// the IPv6 rules of the IP filter block it.
+#[test]
+fn ipv6_sources_are_dialled_where_we_take_ipv6() {
+    use crate::ip_filter::AddressFilter;
+    use ed2k_formats::ipfilter::{IpFilter, IpFilterFile};
+
+    let dir = TempDir::new("q-ipv6");
+    let now = Instant::now();
+    let file = Md4Hash([5; 16]);
+    let v6 = |s: &str| Endpoint::new(s.parse::<SocketAddr>().unwrap());
+    let queue = |ipv6: bool| {
+        let mut c = config(&dir);
+        c.ipv6 = ipv6;
+        c.ours.ipv6 = Some("2a00:1::99".parse().unwrap());
+        c.ip_filter = Some(Arc::new(AddressFilter::new(
+            IpFilter::build(&[&IpFilterFile::parse(b"2a00:bad::/32,0,blocked\n")]),
+            127,
+            true,
+            true,
+        )));
+        let mut q = DownloadQueue::new(c);
+        q.add_file(PartFile::create(&dir.temp(), "x", file, 100).unwrap());
+        q
+    };
+    let mut off = queue(false);
+    assert!(off
+        .add_source(file, v6("[2a00:1::5]:4662"), Origin::Kad, now)
+        .is_empty());
+    let mut q = queue(true);
+    for refused in [
+        "[::1]:4662",
+        "[fe80::1]:4662",
+        "[fd00::1]:4662",
+        "[2001:db8::1]:4662",
+        "[2001::1]:4662",
+        "[2002:102:304::1]:4662",
+        "[2a00:1::5]:0",
+        "[2a00:1::99]:4662",
+        "[2a00:bad::1]:4662",
+    ] {
+        assert!(
+            q.add_source(file, v6(refused), Origin::Kad, now).is_empty(),
+            "{refused}"
+        );
+    }
+    let at: SocketAddr = "[2a00:1::5]:4662".parse().unwrap();
+    assert_eq!(
+        q.add_source(file, v6("[2a00:1::5]:4662"), Origin::Kad, now)
+            .len(),
+        1
+    );
+    let a = q.tick(now);
+    assert!(
+        a.iter()
+            .any(|a| matches!(a, Action::Connect { addr, .. } if *addr == at)),
+        "{a:?}"
+    );
+    // The test hook lets ::1 through, for remule-to-remule over loopback.
+    let mut c = config(&dir);
+    c.ipv6 = true;
+    c.ipv6_any_scope = true;
+    let mut q = DownloadQueue::new(c);
+    q.add_file(PartFile::create(&dir.temp(), "y", file, 100).unwrap());
+    assert_eq!(
+        q.add_source(file, v6("[::1]:4662"), Origin::Kad, now).len(),
+        1
+    );
+}
+
+#[test]
+fn globally_routable_ipv6() {
+    use crate::download_queue::is_global_ipv6;
+    for (a, ok) in [
+        ("2a00:1450::1", true),
+        ("2600::1", true),
+        ("3ffe::1", true),
+        ("2001:200::1", true),
+        ("2001:1ff::1", false),
+        ("2001:db8::1", false),
+        ("2002::1", false),
+        ("3fff:fff::1", false),
+        ("3fff:1000::1", true),
+        ("fd00::1", false),
+        ("fe80::1", false),
+        ("::1", false),
+        ("::ffff:1.2.3.4", false),
+        ("ff02::1", false),
+    ] {
+        assert_eq!(is_global_ipv6(a.parse().unwrap()), ok, "{a}");
+    }
+}

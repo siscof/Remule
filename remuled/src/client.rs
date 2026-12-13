@@ -1716,6 +1716,11 @@ pub async fn run(
     qc.filter_lan = !c.allow_lan;
     qc.reask = c.reask;
     qc.ip_filter = c.ip_filter.clone();
+    // IPv6 sources only while our listener takes IPv6.
+    qc.ipv6 = listener
+        .as_ref()
+        .and_then(|l| l.local_addr().ok())
+        .is_some_and(|a| a.is_ipv6());
     qc.bans = c.bans.clone();
     qc.src_seeds = c.src_seeds;
     qc.endgame = c.endgame;

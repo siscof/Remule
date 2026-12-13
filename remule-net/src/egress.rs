@@ -149,7 +149,15 @@ impl Egress {
     /// proxy when there is one.
     pub async fn connect(&self, to: SocketAddr) -> io::Result<TcpStream> {
         let SocketAddr::V4(to4) = to else {
-            return TcpStream::connect(to).await;
+            // aMule-org docs/IPv6.md: the proxy carries IPv4 only, so no
+            // IPv6 peer is dialled through it, nor around it.
+            if self.proxy.get().is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "the proxy carries IPv4 only",
+                ));
+            }
+            return self.connect_direct(to).await;
         };
         let Some(proxy) = self.proxy.get() else {
             return self.connect_direct(to).await;
@@ -174,6 +182,14 @@ impl Egress {
     }
 
     async fn connect_direct(&self, to: SocketAddr) -> io::Result<TcpStream> {
+        if to.is_ipv6() {
+            let s = TcpSocket::new_v6()?;
+            if let Some(name) = &self.interface {
+                // Warned of as for the listener; the connection goes anyway.
+                let _ = bind_to_interface_v6(&s, name);
+            }
+            return s.connect(to).await;
+        }
         let s = TcpSocket::new_v4()?;
         self.bind_device(&s);
         if let Some(ip) = self.address {
@@ -702,5 +718,25 @@ mod tests {
         assert_eq!(unmap(v6), v6);
         assert_eq!(send_addr(true, unmap(m)), m);
         assert_eq!(send_addr(false, unmap(m)), unmap(m));
+    }
+
+    /// An IPv6 peer is dialled directly, never through a proxy (it
+    /// carries IPv4 only).
+    #[tokio::test]
+    async fn ipv6_peers_are_dialled_without_a_proxy() {
+        let Ok(l) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await else {
+            return;
+        };
+        let at = l.local_addr().unwrap();
+        let c = Egress::default().connect(at).await.unwrap();
+        assert!(c.local_addr().unwrap().is_ipv6());
+        let proxied = Egress::default().with_proxy(Some(crate::proxy::Proxy {
+            kind: crate::proxy::ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1,
+            auth: None,
+        }));
+        let e = proxied.connect(at).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported);
     }
 }

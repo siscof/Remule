@@ -274,3 +274,54 @@ fn files_write_back_byte_for_byte() {
         0
     );
 }
+
+/// aMule-org #2580: eMuleQt's range form and a bare CIDR (level 100, no
+/// description) are rules; a range is resolved with the CIDRs, the later
+/// rule winning.
+#[test]
+fn emuleqt_ranges_and_bare_cidrs() {
+    let (e, bad) = scan(
+        b"2001:db8::5 - 2001:db8::1:2 , 0 , Example range\n2001:db8:1::/48\r\n2001:db8::9/128,200,exempt\n",
+    );
+    assert_eq!(bad, 0);
+    let LineKind::Range6(r) = &e[0] else { panic!() };
+    assert_eq!(
+        (r.network, r.last, r.prefix, r.level, r.description.as_str()),
+        (
+            a6("2001:db8::5"),
+            a6("2001:db8::1:2"),
+            0,
+            0,
+            " Example range"
+        )
+    );
+    let LineKind::Range6(r) = &e[1] else { panic!() };
+    assert_eq!(
+        (r.network, r.prefix, r.level),
+        (a6("2001:db8:1::"), 48, 100)
+    );
+    assert_eq!(r.last, a6("2001:db8:1:ffff:ffff:ffff:ffff:ffff"));
+    assert!(r.description.is_empty());
+    let f = IpFilter::build(&[&IpFilterFile::parse(
+        b"2001:db8::5 - 2001:db8::1:2 , 0 , r\n2001:db8::9/128,200,exempt\n2001:db8:1::/48\n",
+    )]);
+    assert!(!f.is_filtered_v6(a6("2001:db8::4"), 127));
+    assert!(f.is_filtered_v6(a6("2001:db8::5"), 127));
+    assert!(f.is_filtered_v6(a6("2001:db8::1:2"), 127));
+    assert!(!f.is_filtered_v6(a6("2001:db8::1:3"), 127));
+    assert!(
+        !f.is_filtered_v6(a6("2001:db8::9"), 127),
+        "the later rule wins"
+    );
+    assert!(f.is_filtered_v6(a6("2001:db8:1::7"), 127));
+    assert!(!f.is_filtered_v6(a6("2001:db8:1::7"), 100), "level 100");
+    for line in [
+        "2001:db8::/48 junk",
+        "2001:db8::9 - 2001:db8::5 , 0 , reversed",
+        "2001:db8::5 - 2001:db8::9",
+        "2001:db8::5 - ::ffff:c000:201 , 0 , mapped",
+    ] {
+        let (e, bad) = scan(format!("{line}\n").as_bytes());
+        assert_eq!((e.len(), bad), (0, 1), "{line}");
+    }
+}

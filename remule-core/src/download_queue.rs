@@ -336,6 +336,14 @@ pub struct QueueConfig {
     pub filter_lan: bool,
     /// Sources and incoming peers the IP filter blocks are dropped.
     pub ip_filter: Option<Arc<AddressFilter>>,
+    /// Native IPv6 sources are taken and dialled (aMule-org docs/IPv6.md:
+    /// `AddressFamilies` 1 and a listener that takes IPv6, so no IPv4
+    /// address set). Off, an IPv6 source is passed over.
+    pub ipv6: bool,
+    /// Tests only: IPv6 sources outside the global unicast space (`::1`)
+    /// are taken too.
+    #[doc(hidden)]
+    pub ipv6_any_scope: bool,
     /// Banned peers: neither taken as sources nor let in.
     pub bans: Arc<crate::bans::BanList>,
     /// How much space is free in the temp folder, checked before each
@@ -379,6 +387,8 @@ impl QueueConfig {
             obfuscation: Default::default(),
             filter_lan: true,
             ip_filter: None,
+            ipv6: false,
+            ipv6_any_scope: false,
             bans: Arc::default(),
             free_space: None,
             min_free: 0,
@@ -950,13 +960,18 @@ pub fn v4_of(addr: SocketAddr) -> Option<Ipv4Addr> {
     }
 }
 
-/// [`is_good_ip`] for either family: an IPv6 peer must be a global unicast
-/// address (2000::/3).
-pub fn is_good_addr(ip: IpAddr, filter_lan: bool) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_good_ip(v4, filter_lan),
-        IpAddr::V6(v6) => v6.segments()[0] & 0xE000 == 0x2000,
-    }
+/// `IsGloballyRoutableIPv6`: global unicast (2000::/3) outside the blocks
+/// no peer can be reached at (`kIPv6ExcludedPrefixes`): the IETF protocol
+/// assignments (2001::/23, Teredo among them), documentation (2001:db8::/32,
+/// 3fff::/20) and 6to4 (2002::/16).
+pub fn is_global_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    let v = u128::from(ip);
+    let within = |net: u128, bits: u32| (v ^ net) >> (128 - bits) == 0;
+    within(0x2000 << 112, 3)
+        && !within(0x2001 << 112, 23)
+        && !within(0x2001_0db8 << 96, 32)
+        && !within(0x2002 << 112, 16)
+        && !within(0x3fff << 112, 20)
 }
 
 pub fn is_good_ip(ip: Ipv4Addr, filter_lan: bool) -> bool {
@@ -1019,15 +1034,11 @@ impl DownloadQueue {
 
     /// Whether the IP filter blocks this peer (`IsFiltered(ip, false)`).
     pub fn blocks(&self, ip: impl Into<IpAddr>) -> bool {
-        // The IP filter's ranges are IPv4.
-        match ip.into() {
-            IpAddr::V4(v4) => self
-                .config
-                .ip_filter
-                .as_ref()
-                .is_some_and(|f| f.blocks_client(v4)),
-            IpAddr::V6(_) => false,
-        }
+        let ip = ip.into();
+        self.config
+            .ip_filter
+            .as_ref()
+            .is_some_and(|f| f.blocks_client(ip))
     }
 
     /// The IP filter blocks this peer, or it is banned
@@ -2103,7 +2114,13 @@ impl DownloadQueue {
             Some(e) if e.stopped => return refused("the file is stopped", out),
             _ => return false,
         }
-        if ep.addr.port() == 0 || !is_good_addr(ep.addr.ip(), self.config.filter_lan) {
+        let good = match ep.addr.ip() {
+            IpAddr::V4(v4) => is_good_ip(v4, self.config.filter_lan),
+            IpAddr::V6(v6) => {
+                self.config.ipv6 && (self.config.ipv6_any_scope || is_global_ipv6(v6))
+            }
+        };
+        if ep.addr.port() == 0 || !good {
             return false;
         }
         if self.refuses(ep.addr.ip(), now) {
@@ -2117,7 +2134,11 @@ impl DownloadQueue {
             return refused("encryption settings do not match", out);
         }
         let our_ip = Ipv4Addr::from(self.config.ours.id.to_le_bytes());
-        if (ep.addr.ip() == IpAddr::V4(our_ip) && ep.addr.port() == self.config.ours.port)
+        let ours = match ep.addr.ip() {
+            IpAddr::V4(v4) => v4 == our_ip,
+            IpAddr::V6(v6) => self.config.ours.ipv6 == Some(v6),
+        };
+        if (ours && ep.addr.port() == self.config.ours.port)
             || ep.user_hash == Some(self.config.ours.user_hash)
         {
             return false;

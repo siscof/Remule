@@ -242,6 +242,9 @@ pub struct ClientConfig {
     /// `AutoRescanSharedDirs`: the shared folders watched, and reloaded
     /// after changes ([`crate::dir_watch`]).
     pub auto_rescan: bool,
+    /// `/eMule/AddressFamilies`: 0 IPv4 only, 1 IPv4 and IPv6 (the default),
+    /// read at the start.
+    pub address_families: u8,
     /// `/eMule/KadMaxSourcePublishes`, `KadMaxKeywordPublishes`: the caps
     /// on the Kad publish slots (aMule-org #2650; 12 and 8).
     pub kad_max_publishes: (usize, usize),

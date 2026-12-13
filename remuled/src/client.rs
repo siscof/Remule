@@ -242,9 +242,6 @@ pub struct ClientConfig {
     /// `AutoRescanSharedDirs`: the shared folders watched, and reloaded
     /// after changes ([`crate::dir_watch`]).
     pub auto_rescan: bool,
-    /// `/eMule/AddressFamilies`: 0 IPv4 only, 1 IPv4 and IPv6 (the default),
-    /// read at the start.
-    pub address_families: u8,
     /// `/eMule/KadMaxSourcePublishes`, `KadMaxKeywordPublishes`: the caps
     /// on the Kad publish slots (aMule-org #2650; 12 and 8).
     pub kad_max_publishes: (usize, usize),
@@ -1716,11 +1713,13 @@ pub async fn run(
     qc.filter_lan = !c.allow_lan;
     qc.reask = c.reask;
     qc.ip_filter = c.ip_filter.clone();
-    // IPv6 sources only while our listener takes IPv6.
-    qc.ipv6 = listener
-        .as_ref()
-        .and_then(|l| l.local_addr().ok())
-        .is_some_and(|a| a.is_ipv6());
+    // IPv6 sources only while our listener takes IPv6, and no proxy is
+    // set (it carries IPv4 only).
+    qc.ipv6 = c.egress.proxy.get().is_none()
+        && listener
+            .as_ref()
+            .and_then(|l| l.local_addr().ok())
+            .is_some_and(|a| a.is_ipv6());
     qc.bans = c.bans.clone();
     qc.src_seeds = c.src_seeds;
     qc.endgame = c.endgame;

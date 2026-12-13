@@ -740,10 +740,6 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         share_hidden: conf_int(&conf, "/eMule/ShareHiddenFiles").is_some_and(|v| v != 0),
         auto_rescan: conf_int(&conf, "/eMule/AutoRescanSharedDirs").is_none_or(|v| v != 0),
         media_metadata: conf_int(&conf, "/MediaMetadata/Enabled").is_none_or(|v| v != 0),
-        // `FamiliesFromSetting`: 0 or 1; anything else IPv4 only.
-        address_families: u8::from(
-            conf_int(&conf, "/eMule/AddressFamilies").is_none_or(|v| v == 1),
-        ),
         // `KAD_SOURCE_PUBLISH_SLOTS.Clamp`: 3 to 32; keywords 2 to 32.
         kad_max_publishes: {
             use remule_core::publish::{KEYWORD_SLOTS, SOURCE_SLOTS};

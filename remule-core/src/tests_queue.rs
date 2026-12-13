@@ -2996,3 +2996,70 @@ fn globally_routable_ipv6() {
         assert_eq!(is_global_ipv6(a.parse().unwrap()), ok, "{a}");
     }
 }
+
+/// aMule-org docs/IPv6.md, remule to remule over loopback: a source at
+/// `[::1]` is dialled and the whole file comes from it, though its hello
+/// gives an IPv4 ID (a native IPv6 peer has no IPv4 to match).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_downloader_fetches_a_file_over_ipv6() {
+    use tokio::sync::mpsc;
+
+    use crate::downloader::{run, Command, DownloaderConfig};
+
+    let Ok(l) = tokio::net::TcpListener::bind("[::1]:0").await else {
+        return;
+    };
+    let dir = TempDir::new("q-tcp6");
+    let d = Arc::new(data(SIZE, 34));
+    let h = Arc::new(hashes(&d));
+    let port = l.local_addr().unwrap().port();
+    let mut s = Seeder::new(
+        Ipv4Addr::new(198, 51, 100, 7),
+        port,
+        d.clone(),
+        h.clone(),
+        PartStatus::Complete,
+    );
+    s.hello.user_hash = Md4Hash([0x56; 16]);
+    let mut source = s.endpoint();
+    source.addr = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
+    tokio::spawn(serve(s, l));
+
+    let mut cfg = config(&dir);
+    cfg.ours.id = ip_id(Ipv4Addr::new(10, 99, 0, 1));
+    cfg.ipv6 = true;
+    cfg.ipv6_any_scope = true;
+    let queue = DownloadQueue::new(cfg);
+    let mut dl = DownloaderConfig::new(Arc::new(remule_net::Bandwidth::unlimited()));
+    dl.tick = Duration::from_millis(50);
+    dl.stop_when_done = true;
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (rep_tx, mut rep_rx) = mpsc::unbounded_channel();
+    let pf = PartFile::create(&dir.temp(), "v6 file.bin", h.ed2k, SIZE).unwrap();
+    cmd_tx.send(Command::AddFile(Box::new(pf))).unwrap();
+    cmd_tx
+        .send(Command::AddSources {
+            file: h.ed2k,
+            sources: vec![source],
+            origin: Origin::Manual,
+        })
+        .unwrap();
+    let queue = tokio::time::timeout(
+        Duration::from_secs(120),
+        run(queue, dl, None, cmd_rx, rep_tx),
+    )
+    .await
+    .expect("download timed out");
+    assert!(queue.all_done());
+    let path = dir.incoming().join("v6 file.bin");
+    let mut done = false;
+    while let Ok(r) = rep_rx.try_recv() {
+        done |= r
+            == Report::Completed {
+                file: h.ed2k,
+                path: path.clone(),
+            };
+    }
+    assert!(done);
+    assert_eq!(std::fs::read(path).unwrap(), *d);
+}

@@ -1609,8 +1609,15 @@ pub async fn run(
             .filter(|e| e.prefs.upnp().0)
             .zip(upnp_maps.clone())
             .map(|(_, maps)| crate::upnp::Upnp::start(crate::upnp::SSDP.into(), maps));
-    let listener = match c.egress.listen(c.tcp_port).await {
-        Ok(l) => Some(l),
+    let listener = match c.egress.listen_p2p(c.tcp_port).await {
+        Ok((l, v6)) => {
+            info!(
+                "ed2k TCP port {} listening on {}",
+                c.tcp_port,
+                if v6 { "IPv4 and IPv6" } else { "IPv4" }
+            );
+            Some(l)
+        }
         Err(e) => {
             warn!("TCP port {}: {e} (no callbacks)", c.tcp_port);
             None
@@ -3003,7 +3010,7 @@ pub async fn run(
                         let move_tcp = tcp != c.tcp_port;
                         let new_tcp = if move_tcp {
                             match crate::server_udp::ServerUdp::bind(&c.egress, tcp.saturating_add(3), server_udp_tx.clone(), c.overhead.clone()).await {
-                                Ok(su) => match c.egress.listen(tcp).await {
+                                Ok(su) => match c.egress.listen_p2p(tcp).await.map(|(l, _)| l) {
                                     Ok(l) => Ok(Some((su, l))),
                                     Err(e) => Err(format!("Could not rebind the P2P TCP port {tcp}: {e}. The previous listener and server UDP socket remain active.\n")),
                                 },

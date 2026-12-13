@@ -4320,6 +4320,7 @@ dependencies = [
  "ed2k-types",
  "libc",
  "rand 0.8.5",
+ "socket2",
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",

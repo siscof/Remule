@@ -22,7 +22,7 @@ pub mod udp;
 
 pub use codec::{CodecError, PacketCodec};
 pub use conn::{establish, ConnConfig, Handshake, NetError, PacketReader, PacketWriter};
-pub use egress::{Egress, ProxySetting};
+pub use egress::{peer_of, send_addr, unmap, Egress, ProxySetting};
 pub use limits::{ConnectionLimiter, ConnectionLimits, Listener, Permit};
 pub use overhead::Overhead;
 pub use throttle::{Bandwidth, Priority, RateLimiter};

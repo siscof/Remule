@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use ed2k_codec::{Packet, Tag, TagValue, Writer};
 use ed2k_types::ed2k::server_tcp::Opcode;
-use ed2k_types::tags::{FileTag, FileType};
+use ed2k_types::tags::{FileTag, FileType, ServerTag};
 use ed2k_types::{Md4Hash, Protocol};
 
 use crate::packets::{self, IdChange, LoginInfo, ServerPacket};
@@ -210,6 +210,21 @@ fn login_packet() {
         .u32((3 << 24) | (3 << 17) | (2 << 10));
     assert_eq!(p.payload, want.into_bytes());
     assert_eq!(packets::ed2k_version(3, 2, 0), 0x6_0800);
+}
+
+/// `ED2KAcceleratedPublication`: a fifth tag, named by string, last.
+#[test]
+fn login_asks_for_the_offer_files_advertisement() {
+    let mut info = LoginInfo::new(Md4Hash([7; 16]), 4662, "remule");
+    let plain = packets::login(&info).unwrap().payload;
+    info.offer_files_v1 = true;
+    let p = packets::login(&info).unwrap().payload;
+    assert_eq!(p[22..26], 5u32.to_le_bytes());
+    assert_eq!(p[..22], plain[..22]);
+    assert_eq!(p[26..plain.len()], plain[26..]);
+    let mut tail = Writer::new();
+    tail.u8(3).u16(12).bytes(b"offerfiles_v").u32(1);
+    assert_eq!(p[plain.len()..], tail.into_bytes());
 }
 
 #[test]
@@ -424,6 +439,103 @@ fn session_login_and_refusal() {
     }));
     assert_eq!(out.events, [Event::IdChanged { id: 0x0403_0201 }]);
     assert_eq!(s.id(), Some(0x0403_0201));
+}
+
+/// An `OP_SERVERIDENT` with these tags, `extra` bytes after them.
+fn ident(tags: &[Tag], extra: &[u8]) -> Packet {
+    let mut w = Writer::new();
+    w.hash(Md4Hash([4; 16])).u32(0x0100_007F).u16(4661);
+    w.u32(tags.len() as u32);
+    for t in tags {
+        t.write_kad(&mut w).unwrap();
+    }
+    w.bytes(extra);
+    server(Opcode::ServerIdent, w.into_bytes())
+}
+
+fn advertised(batch: u32) -> Vec<Tag> {
+    vec![
+        Tag::string(ServerTag::ServerName as u8, "srv"),
+        Tag::new("offerfiles_v", TagValue::U32(1)),
+        Tag::new("offerfiles_batch_max", TagValue::U32(batch)),
+        Tag::new("offerfiles_min_interval_ms", TagValue::U32(1000)),
+        Tag::new(ServerTag::SoftFiles as u8, TagValue::U32(5000)),
+        Tag::new(ServerTag::HardFiles as u8, TagValue::U32(6000)),
+    ]
+}
+
+fn asking_session() -> Session {
+    let mut info = LoginInfo::new(Md4Hash([1; 16]), 4662, "t");
+    info.offer_files_v1 = true;
+    let mut s = Session::new(info, SessionOptions::default());
+    s.start().unwrap();
+    s
+}
+
+/// `OP_SERVERIDENT` after asking: the first one read whole is the
+/// advertisement; later ones are not.
+#[test]
+fn the_first_ident_is_the_offer_files_advertisement() {
+    let mut s = asking_session();
+    assert!(s.offer_policy().awaiting_advertisement());
+    let out = s.handle(packets::parse(ident(&advertised(100), &[])).unwrap());
+    let Event::OfferFiles(Some(a)) = &out.events[0] else {
+        panic!("{:?}", out.events)
+    };
+    assert_eq!(a.advertised_batch_limit(), 100);
+    assert_eq!(out.events[1], Event::Ident);
+    assert_eq!((s.info().soft_files, s.info().hard_files), (5000, 6000));
+    assert_eq!(s.info().name.as_deref(), Some("srv"));
+    assert!(s.offer_policy().can_publish(0));
+    let out = s.handle(packets::parse(ident(&advertised(7), &[])).unwrap());
+    assert_eq!(out.events, [Event::Ident]);
+    assert_eq!(
+        s.offer_policy().get().unwrap().advertised_batch_limit(),
+        100
+    );
+    // A new connection asks again.
+    s.closed();
+    assert!(s.offer_policy().get().is_none() && !s.offer_policy().requested());
+}
+
+#[test]
+fn a_void_or_unread_advertisement_means_legacy_pacing() {
+    // Bytes after the tags: not read whole, so no advertisement.
+    let mut s = asking_session();
+    let out = s.handle(packets::parse(ident(&advertised(100), &[0])).unwrap());
+    assert_eq!(out.events, [Event::OfferFiles(None), Event::Ident]);
+    assert!(s.offer_policy().can_publish(0));
+    assert_eq!(s.info().soft_files, 0);
+    // A server that tells only part of it.
+    let mut s = asking_session();
+    let out = s.handle(packets::parse(ident(&advertised(100)[..2], &[])).unwrap());
+    assert_eq!(out.events, [Event::OfferFiles(None), Event::Ident]);
+    // An ident too short to read: rejected, publishing goes on.
+    let mut s = asking_session();
+    let short = server(Opcode::ServerIdent, vec![0; 30]);
+    assert!(packets::parse(short).is_err());
+    s.ident_failed();
+    assert!(s.offer_policy().can_publish(0) && s.offer_policy().get().is_none());
+    // Not asked for: an ident is only an ident.
+    let mut s = session();
+    s.start().unwrap();
+    let out = s.handle(packets::parse(ident(&advertised(100), &[])).unwrap());
+    assert_eq!(out.events, [Event::Ident]);
+    assert!(s.offer_policy().get().is_none() && s.offer_policy().can_publish(0));
+}
+
+#[test]
+fn without_an_advertisement_publishing_waits_for_the_id() {
+    let mut s = asking_session();
+    let now = s.now_ms();
+    assert!(!s.offer_policy().can_publish(now + 60_000), "no ID yet");
+    s.handle(ServerPacket::IdChange(IdChange {
+        id: 0x0403_0201,
+        ..Default::default()
+    }));
+    let now = s.now_ms();
+    assert!(!s.offer_policy().can_publish(now));
+    assert!(s.offer_policy().can_publish(now + 5000));
 }
 
 // ---------------------------------------------------------------- UDP

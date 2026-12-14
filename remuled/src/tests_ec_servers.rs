@@ -1694,3 +1694,505 @@ fn a_changed_ip_filter_drops_the_servers_it_blocks() {
     assert!(e.is_empty(), "{e:?}");
     assert_eq!(list.entries().len(), 1);
 }
+
+/// `SendListToServer`'s legacy limit: the server list's soft and hard
+/// limits of the server we are on, 0 when it does not know them.
+#[test]
+fn a_servers_file_limits_come_from_the_list() {
+    let mut known = info(1);
+    known.soft_files = 300;
+    known.hard_files = 400;
+    let addrs: Vec<SocketAddr> = vec!["10.0.0.1:4661".parse().unwrap()];
+    let list = ServerList::new(&addrs, Some(&met(&[known])));
+    assert_eq!(
+        list.file_limits("10.0.0.1:4661".parse().unwrap()),
+        (300, 400)
+    );
+    assert_eq!(list.file_limits("10.0.0.9:4661".parse().unwrap()), (0, 0));
+    // What the server advertises replaces them.
+    let mut list = list;
+    list.set_file_limits("10.0.0.1:4661".parse().unwrap(), 1000, 2000);
+    assert_eq!(
+        list.file_limits("10.0.0.1:4661".parse().unwrap()),
+        (1000, 2000)
+    );
+    assert!(list.changed());
+    let l = remule_core::publish::OfferLimits::legacy(300, 400);
+    assert_eq!(l.packet, 200);
+    assert_eq!(
+        remule_core::publish::OfferLimits::legacy(300, 50).packet,
+        49
+    );
+}
+
+/// `ApplyNetworkChange`: eD2k switched off in the preferences hangs up on
+/// the server, and the server requests are refused from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ed2k_switched_off_disconnects() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let d = TempDir::new("ed2k-off");
+    let ec_port = free_port();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_port = listener.local_addr().unwrap().port();
+    std::fs::write(
+        d.0.join("amule.conf"),
+        format!(
+            "[eMule]\nPort={}\nConnectToKad=0\nConnectToED2K=1\n\
+             [ExternalConnect]\nAcceptExternalConnections=1\nECPort={ec_port}\nECPassword={SECRET}\n",
+            free_port()
+        ),
+    )
+    .unwrap();
+    let met = ServerMet {
+        version: 0x0E,
+        servers: vec![ServerRecord {
+            ip: Ipv4Addr::LOCALHOST,
+            port: server_port,
+            tags: Vec::new(),
+        }],
+        legacy_counts: false,
+    };
+    std::fs::write(d.0.join("server.met"), met.write()).unwrap();
+    // The server: a HighID for the login, then it tells when we hang up.
+    let (closed_tx, closed) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let mut answered = false;
+        loop {
+            match s.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) if !answered => {
+                    answered = true;
+                    let _ = s.write_all(&[0xE3, 5, 0, 0, 0, 0x40, 127, 0, 0, 1]).await;
+                }
+                Ok(_) => {}
+            }
+        }
+        let _ = closed_tx.send(());
+    });
+    let loaded = config::load(&d.0).unwrap();
+    let daemon = tokio::spawn(crate::client::run(
+        loaded.client,
+        Vec::new(),
+        Vec::new(),
+        std::future::pending(),
+    ));
+    wait_for_ec(ec_port).await;
+    let c = tokio::task::spawn_blocking(move || {
+        let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        // Logged in: an ID in the connection state.
+        for _ in 0..100 {
+            let r = c
+                .request(&Packet::new(EC_OP_GET_CONNSTATE).with_detail(EC_DETAIL_CMD))
+                .unwrap();
+            if r.tag(EC_TAG_CONNSTATE)
+                .is_some_and(|t| t.as_int() & 0x01 != 0)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let off = Packet::new(EC_OP_SET_PREFERENCES)
+            .with_detail(EC_DETAIL_FULL)
+            .with(Tag::empty(EC_TAG_PREFS_CONNECTIONS).with(Tag::int(EC_TAG_NETWORK_ED2K, 0)));
+        assert_eq!(c.request(&off).unwrap().opcode, EC_OP_NOOP);
+        c
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), closed)
+        .await
+        .expect("the server connection stayed up")
+        .unwrap();
+    tokio::task::spawn_blocking(move || {
+        let mut c = c;
+        let r = c.request(&Packet::new(EC_OP_SERVER_CONNECT)).unwrap();
+        assert_eq!(r.opcode, EC_OP_FAILED);
+        let bye = Packet::new(EC_OP_SHUTDOWN);
+        assert_eq!(c.request(&bye).unwrap().opcode, EC_OP_NOOP);
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
+}
+
+/// `ApplyNetworkChange`: eD2k switched on in a daemon started without it
+/// reads `server.met`, and a server can then be connected to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ed2k_switched_on_reads_the_servers() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let d = TempDir::new("ed2k-on");
+    let ec_port = free_port();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_port = listener.local_addr().unwrap().port();
+    std::fs::write(
+        d.0.join("amule.conf"),
+        format!(
+            "[eMule]\nPort={}\nConnectToKad=0\nConnectToED2K=0\n\
+             [ExternalConnect]\nAcceptExternalConnections=1\nECPort={ec_port}\nECPassword={SECRET}\n",
+            free_port()
+        ),
+    )
+    .unwrap();
+    let met = ServerMet {
+        version: 0x0E,
+        servers: vec![ServerRecord {
+            ip: Ipv4Addr::LOCALHOST,
+            port: server_port,
+            tags: Vec::new(),
+        }],
+        legacy_counts: false,
+    };
+    std::fs::write(d.0.join("server.met"), met.write()).unwrap();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let mut answered = false;
+        while let Ok(n) = s.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            if !answered {
+                answered = true;
+                let _ = s.write_all(&[0xE3, 5, 0, 0, 0, 0x40, 127, 0, 0, 1]).await;
+            }
+        }
+    });
+    let loaded = config::load(&d.0).unwrap();
+    assert!(loaded.client.servers.is_empty());
+    let daemon = tokio::spawn(crate::client::run(
+        loaded.client,
+        Vec::new(),
+        Vec::new(),
+        std::future::pending(),
+    ));
+    wait_for_ec(ec_port).await;
+    tokio::task::spawn_blocking(move || {
+        let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        let list = |c: &mut Client| {
+            c.request(&Packet::new(EC_OP_GET_SERVER_LIST))
+                .unwrap()
+                .tags
+                .len()
+        };
+        assert_eq!(list(&mut c), 0, "eD2k off");
+        // `EC_TAG_NETWORKS_ENABLED`: eD2k 0x01, Kad 0x02, as now set.
+        let networks = |c: &mut Client| {
+            c.request(&Packet::new(EC_OP_GET_CONNSTATE).with_detail(EC_DETAIL_CMD))
+                .unwrap()
+                .tag(EC_TAG_CONNSTATE)
+                .unwrap()
+                .child_int(EC_TAG_NETWORKS_ENABLED)
+        };
+        assert_eq!(networks(&mut c), 0);
+        let on = Packet::new(EC_OP_SET_PREFERENCES)
+            .with_detail(EC_DETAIL_FULL)
+            .with(Tag::empty(EC_TAG_PREFS_CONNECTIONS).with(Tag::int(EC_TAG_NETWORK_ED2K, 1)));
+        assert_eq!(c.request(&on).unwrap().opcode, EC_OP_NOOP);
+        let mut n = 0;
+        for _ in 0..50 {
+            n = list(&mut c);
+            if n == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(n, 1, "server.met read");
+        // The connection state follows within a tick.
+        let mut on = 0;
+        for _ in 0..30 {
+            on = networks(&mut c);
+            if on == 0x01 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(on, 0x01);
+        let r = c.request(&Packet::new(EC_OP_SERVER_CONNECT)).unwrap();
+        assert_eq!(r.opcode, EC_OP_NOOP);
+        let mut connected = false;
+        for _ in 0..100 {
+            let r = c
+                .request(&Packet::new(EC_OP_GET_CONNSTATE).with_detail(EC_DETAIL_CMD))
+                .unwrap();
+            if r.tag(EC_TAG_CONNSTATE)
+                .is_some_and(|t| t.as_int() & 0x01 != 0)
+            {
+                connected = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(connected, "logged into the server");
+        let bye = Packet::new(EC_OP_SHUTDOWN);
+        assert_eq!(c.request(&bye).unwrap().opcode, EC_OP_NOOP);
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
+}
+
+/// `ApplyNetworkChange`: Kad switched off in the preferences stops it, and
+/// it cannot be started until switched on again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kad_switched_off_stops_it() {
+    use ed2k_formats::nodes_dat::{Contact, Format, KadUdpKey, NodesDat};
+    let d = TempDir::new("kad-off");
+    let ec_port = free_port();
+    let udp = free_port();
+    std::fs::write(
+        d.0.join("amule.conf"),
+        format!(
+            "[eMule]\nPort={}\nUDPPort={udp}\nConnectToKad=1\nConnectToED2K=0\n\
+             [ExternalConnect]\nAcceptExternalConnections=1\nECPort={ec_port}\nECPassword={SECRET}\n",
+            free_port()
+        ),
+    )
+    .unwrap();
+    let nodes = NodesDat {
+        format: Format::V2,
+        declared_count: 1,
+        contacts: vec![Contact {
+            id: ed2k_types::UInt128::new(0x1234),
+            ip: Ipv4Addr::new(127, 0, 0, 1),
+            udp_port: 1,
+            tcp_port: 1,
+            version: 8,
+            udp_key: Some(KadUdpKey { key: 0, ip: 0 }),
+            verified: Some(1),
+        }],
+        trailing: Vec::new(),
+    };
+    std::fs::write(d.0.join("nodes.dat"), nodes.write()).unwrap();
+    let loaded = config::load(&d.0).unwrap();
+    let daemon = tokio::spawn(crate::client::run(
+        loaded.client,
+        Vec::new(),
+        Vec::new(),
+        std::future::pending(),
+    ));
+    wait_for_ec(ec_port).await;
+    tokio::task::spawn_blocking(move || {
+        let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        let running_until = |c: &mut Client, on: bool| {
+            for _ in 0..100 {
+                let r = c
+                    .request(&Packet::new(EC_OP_GET_CONNSTATE).with_detail(EC_DETAIL_CMD))
+                    .unwrap();
+                if (r.tag(EC_TAG_CONNSTATE).unwrap().as_int() & 0x10 != 0) == on {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            panic!("Kad never got to running={on}");
+        };
+        let kad = |on: u64| {
+            Packet::new(EC_OP_SET_PREFERENCES)
+                .with_detail(EC_DETAIL_FULL)
+                .with(
+                    Tag::empty(EC_TAG_PREFS_CONNECTIONS)
+                        .with(Tag::int(EC_TAG_NETWORK_KADEMLIA, on)),
+                )
+        };
+        running_until(&mut c, true);
+        assert_eq!(c.request(&kad(0)).unwrap().opcode, EC_OP_NOOP);
+        running_until(&mut c, false);
+        let start = Packet::new(EC_OP_KAD_START);
+        let r = c.request(&start).unwrap();
+        assert_eq!(r.opcode, EC_OP_FAILED);
+        assert_eq!(r.message().unwrap(), "Kad is disabled in preferences.");
+        // Switched on, Kad is not started by itself, but may be.
+        assert_eq!(c.request(&kad(1)).unwrap().opcode, EC_OP_NOOP);
+        std::thread::sleep(Duration::from_millis(300));
+        running_until(&mut c, false);
+        assert_eq!(c.request(&start).unwrap().opcode, EC_OP_NOOP);
+        running_until(&mut c, true);
+        let bye = Packet::new(EC_OP_SHUTDOWN);
+        assert_eq!(c.request(&bye).unwrap().opcode, EC_OP_NOOP);
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
+}
+
+/// `RebindP2PSockets`: the P2P TCP port changed over EC is listened on at
+/// once, the old one let go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_tcp_port_is_listened_on_at_once() {
+    let d = TempDir::new("tcp-rebind");
+    let ec_port = free_port();
+    let old = free_port();
+    std::fs::write(
+        d.0.join("amule.conf"),
+        format!(
+            "[eMule]\nPort={old}\nConnectToKad=0\nConnectToED2K=0\n\
+             [ExternalConnect]\nAcceptExternalConnections=1\nECPort={ec_port}\nECPassword={SECRET}\n",
+        ),
+    )
+    .unwrap();
+    let loaded = config::load(&d.0).unwrap();
+    let daemon = tokio::spawn(crate::client::run(
+        loaded.client,
+        Vec::new(),
+        Vec::new(),
+        std::future::pending(),
+    ));
+    wait_for_ec(ec_port).await;
+    let new = free_port();
+    let accepts = |port: u16| std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+    tokio::task::spawn_blocking(move || {
+        assert!(accepts(old));
+        let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        let set = Packet::new(EC_OP_SET_PREFERENCES)
+            .with_detail(EC_DETAIL_FULL)
+            .with(
+                Tag::empty(EC_TAG_PREFS_CONNECTIONS)
+                    .with(Tag::int(EC_TAG_CONN_TCP_PORT, new.into())),
+            );
+        assert_eq!(c.request(&set).unwrap().opcode, EC_OP_NOOP);
+        let mut moved = false;
+        for _ in 0..50 {
+            if accepts(new) && !accepts(old) {
+                moved = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(moved, "still on {old}");
+        // Its own port again: no refusal.
+        assert_eq!(c.request(&set).unwrap().opcode, EC_OP_NOOP);
+        let bye = Packet::new(EC_OP_SHUTDOWN);
+        assert_eq!(c.request(&bye).unwrap().opcode, EC_OP_NOOP);
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
+}
+
+/// `RebindP2PSockets`: the client UDP port changed over EC is bound at
+/// once, the old one let go, and Kad runs on the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_udp_port_is_bound_at_once() {
+    use ed2k_formats::nodes_dat::{Contact, Format, KadUdpKey, NodesDat};
+    let d = TempDir::new("udp-rebind");
+    let ec_port = free_port();
+    // Ports outside the ephemeral range (`test_ports`), so no other test
+    // takes them meanwhile.
+    let (old, new) = (free_port(), free_port());
+    std::fs::write(
+        d.0.join("amule.conf"),
+        format!(
+            "[eMule]\nPort={}\nUDPPort={old}\nConnectToKad=1\nConnectToED2K=0\n\
+             [ExternalConnect]\nAcceptExternalConnections=1\nECPort={ec_port}\nECPassword={SECRET}\n",
+            free_port()
+        ),
+    )
+    .unwrap();
+    let nodes = NodesDat {
+        format: Format::V2,
+        declared_count: 1,
+        contacts: vec![Contact {
+            id: ed2k_types::UInt128::new(0x1234),
+            ip: Ipv4Addr::new(127, 0, 0, 1),
+            udp_port: 1,
+            tcp_port: 1,
+            version: 8,
+            udp_key: Some(KadUdpKey { key: 0, ip: 0 }),
+            verified: Some(1),
+        }],
+        trailing: Vec::new(),
+    };
+    std::fs::write(d.0.join("nodes.dat"), nodes.write()).unwrap();
+    let loaded = config::load(&d.0).unwrap();
+    let daemon = tokio::spawn(crate::client::run(
+        loaded.client,
+        Vec::new(),
+        Vec::new(),
+        std::future::pending(),
+    ));
+    wait_for_ec(ec_port).await;
+    // Whether a port is held can be told on Unix only: Windows lets
+    // another socket bind a UDP port the daemon holds.
+    let held = |port: u16| std::net::UdpSocket::bind(("0.0.0.0", port)).is_err();
+    tokio::task::spawn_blocking(move || {
+        assert!(cfg!(not(unix)) || held(old));
+        let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        let set = Packet::new(EC_OP_SET_PREFERENCES)
+            .with_detail(EC_DETAIL_FULL)
+            .with(
+                Tag::empty(EC_TAG_PREFS_CONNECTIONS)
+                    .with(Tag::int(EC_TAG_CONN_UDP_PORT, new.into())),
+            );
+        assert_eq!(c.request(&set).unwrap().opcode, EC_OP_NOOP);
+        let mut moved = false;
+        for _ in 0..50 {
+            if cfg!(not(unix)) || (held(new) && !held(old)) {
+                moved = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(moved, "still on {old}");
+        // Kad running again.
+        let mut kad = false;
+        for _ in 0..50 {
+            let r = c
+                .request(&Packet::new(EC_OP_GET_CONNSTATE).with_detail(EC_DETAIL_CMD))
+                .unwrap();
+            if r.tag(EC_TAG_CONNSTATE).unwrap().as_int() & 0x10 != 0 {
+                kad = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(kad, "Kad running on the new port");
+        // The TCP port moved too: Kad, which names it to others, runs again.
+        let tcp = free_port();
+        let set = Packet::new(EC_OP_SET_PREFERENCES)
+            .with_detail(EC_DETAIL_FULL)
+            .with(
+                Tag::empty(EC_TAG_PREFS_CONNECTIONS)
+                    .with(Tag::int(EC_TAG_CONN_TCP_PORT, tcp.into())),
+            );
+        assert_eq!(c.request(&set).unwrap().opcode, EC_OP_NOOP);
+        let mut kad = false;
+        for _ in 0..50 {
+            let accepting = std::net::TcpStream::connect(("127.0.0.1", tcp)).is_ok();
+            let r = c
+                .request(&Packet::new(EC_OP_GET_CONNSTATE).with_detail(EC_DETAIL_CMD))
+                .unwrap();
+            if accepting && r.tag(EC_TAG_CONNSTATE).unwrap().as_int() & 0x10 != 0 {
+                kad = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(kad, "Kad running after the TCP port moved");
+        let bye = Packet::new(EC_OP_SHUTDOWN);
+        assert_eq!(c.request(&bye).unwrap().opcode, EC_OP_NOOP);
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
+}

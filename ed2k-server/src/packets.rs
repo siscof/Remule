@@ -53,6 +53,9 @@ pub struct LoginInfo {
     pub crypt_required: bool,
     /// Our version, as `CT_EMULE_VERSION` (`ed2k_version`).
     pub version: u32,
+    /// `ED2KAcceleratedPublication`: ask the server how fast it takes our
+    /// files (`offerfiles_v` = 1; [`crate::offer_files`]).
+    pub offer_files_v1: bool,
 }
 
 impl LoginInfo {
@@ -65,6 +68,7 @@ impl LoginInfo {
             crypt_requested: false,
             crypt_required: false,
             version: ed2k_version(3, 2, 0),
+            offer_files_v1: false,
         }
     }
 
@@ -93,17 +97,25 @@ fn edonkey(op: Opcode, payload: Vec<u8>) -> Packet {
 }
 
 /// `OP_LOGINREQUEST`: `<hash 16><ID 4 (0)><port 2><tag count 4>` and the
-/// name, version, flags and eMule-version tags.
+/// name, version, flags and eMule-version tags, then `offerfiles_v` when
+/// asking for the server's advertisement.
 pub fn login(info: &LoginInfo) -> Result<Packet, ed2k_codec::TagError> {
-    let mut w = Writer::new();
-    w.hash(info.user_hash).u32(0).u16(info.port).u32(4);
     let int = |id: ClientTag, v: u32| Tag::new(id as u8, TagValue::U32(v));
-    let tags = [
+    let mut tags = vec![
         Tag::string(ClientTag::Name as u8, info.nick.clone()),
         int(ClientTag::Version, EDONKEY_VERSION),
         int(ClientTag::ServerFlags, info.server_flags()),
         int(ClientTag::EmuleVersion, (SO_AMULE << 24) | info.version),
     ];
+    if info.offer_files_v1 {
+        // `CTagInt32("offerfiles_v", 1)`: named by string.
+        tags.push(Tag::new("offerfiles_v", TagValue::U32(1)));
+    }
+    let mut w = Writer::new();
+    w.hash(info.user_hash)
+        .u32(0)
+        .u16(info.port)
+        .u32(tags.len() as u32);
     for t in &tags {
         // WriteTagToFile: CTagInt32 stays 32 bits, the name is <1 u16><id>.
         t.write_kad(&mut w)?;
@@ -311,6 +323,8 @@ pub enum ServerPacket {
         name: Option<String>,
         description: Option<String>,
         tags: Vec<Tag>,
+        /// Read to its last byte (else no advertisement is taken from it).
+        whole: bool,
     },
     ServerList(Vec<SocketAddrV4>),
     /// `OP_CALLBACKREQUESTED`: a LowID wants us to connect to it.
@@ -439,6 +453,13 @@ pub fn parse(mut packet: Packet) -> Result<ServerPacket, BadPacket> {
         }
         Opcode::ServerIdent => {
             let e = bad("server ident");
+            // "Unknown server info received! - too short"
+            if p.len() < 38 {
+                return Err(BadPacket {
+                    what: "server ident",
+                    why: "too short".into(),
+                });
+            }
             let hash = r.hash().map_err(&e)?;
             let ip = r.u32().map_err(&e)?;
             let port = r.u16().map_err(&e)?;
@@ -463,6 +484,7 @@ pub fn parse(mut packet: Packet) -> Result<ServerPacket, BadPacket> {
                 name,
                 description,
                 tags,
+                whole: r.is_eof(),
             }
         }
         Opcode::ServerList => {

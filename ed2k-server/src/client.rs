@@ -164,10 +164,14 @@ impl ServerClient {
                         Ok(Some(p)) => p,
                         _ => break,
                     };
+                    let opcode = p.opcode;
                     let output = match packets::parse(p) {
                         Ok(sp) => lock(&session).handle(sp),
                         // aMule logs bogus packets and goes on.
                         Err(e) => {
+                            if opcode == ed2k_types::ed2k::server_tcp::Opcode::ServerIdent as u8 {
+                                lock(&session).ident_failed();
+                            }
                             let _ = ev_tx.send(Event::Message(format!("({e})"))).await;
                             continue;
                         }
@@ -255,6 +259,13 @@ impl ServerClient {
     /// What we know about the server.
     pub fn info(&self) -> ServerInfo {
         lock(&self.session).info().clone()
+    }
+
+    /// The offer-files advertisement, and the clock it goes by
+    /// ([`Session::offer_policy`], [`Session::now_ms`]).
+    pub fn offer_policy(&self) -> (crate::offer_files::ConnectionPolicy, u64) {
+        let s = lock(&self.session);
+        (s.offer_policy().clone(), s.now_ms())
     }
 
     /// The next event (those that came while waiting for something else first).

@@ -36,7 +36,7 @@ use remule_core::credits::Credits;
 use remule_core::download_queue::{DownloadQueue, Endpoint, Origin, QueueConfig, Report};
 use remule_core::downloader::{self, Command, DownloaderConfig, FileOp};
 use remule_core::ip_filter::AddressFilter;
-use remule_core::publish::{KadPublish, Publisher};
+use remule_core::publish::{KadPublish, OfferLimits, Publisher};
 use remule_core::shared::{mtime, ScanOptions, SharedFiles};
 use remule_core::statistics::{Statistics, Totals};
 use remule_core::upload_queue::{UploadConfig, UploadQueue};
@@ -213,6 +213,9 @@ pub struct ClientConfig {
     /// `KadStrictAichPublishers`: AICH hashes from keyword publishers known
     /// at a Kad version before 0x09 are refused.
     pub kad_strict_aich: bool,
+    /// `ED2KAcceleratedPublication`: servers asked how fast they take our
+    /// files, and offered them at that pace.
+    pub accelerated_publication: bool,
     /// `KadProtocol10`: Kad version 0x0a and AICH hashes on keyword
     /// storage (on by default).
     pub kad_protocol10: bool,
@@ -434,6 +437,7 @@ type Attempts = tokio::task::JoinSet<(Attempt, Result<(ServerClient, Login), (St
 /// Connect to and log into `a.addr`, within [`ATTEMPT_TIMEOUT`].
 fn attempt(dial: SocketAddr, obfuscate: bool, c: &ClientConfig) -> Attempting {
     let mut login = LoginInfo::new(c.user_hash, c.tcp_port, c.nick.clone());
+    login.offer_files_v1 = c.accelerated_publication;
     // `SRVCAP_SUPPORTCRYPT` and the rest, as the preferences say.
     login.crypt_supported = c.obfuscation.supported();
     login.crypt_requested = c.obfuscation.requested();
@@ -663,8 +667,9 @@ fn ec_status(i: EcInputs<'_>) -> Status {
     let (files, q) = i.queue.unwrap_or_default();
     let downloads = i.download_ids.view(&files, &i.c.temp);
     Status {
-        ed2k_enabled: !i.c.servers.is_empty(),
-        kad_enabled: i.c.kad.is_some(),
+        // `GetNetworkED2K`, `GetNetworkKademlia`, as now set.
+        ed2k_enabled: i.c.ec.as_ref().map_or(!i.c.servers.is_empty(), |e| e.ed2k),
+        kad_enabled: i.c.ec.as_ref().map_or(i.c.kad.is_some(), |e| e.kad),
         server,
         connecting: i.connecting,
         ed2k_id: i.our_id,
@@ -974,6 +979,110 @@ fn allocate_in_background(path: PathBuf, size: u64) {
 
 /// `IsFileExisting`, then a new download in the temp directory. `None`
 /// (logged as aMule logs it) when nothing is to be done.
+/// `ProcessED2K` and `SendListToServer`: the files not yet offered, once
+/// the server's advertisement came or was waited for long enough
+/// (`CanPublishOfferFiles`), at its pace when it came (`legacy_due`, a
+/// batch a minute, otherwise); true when a batch went out.
+/// The servers the IP filter lets us try (`FilterServers`).
+fn unblocked_servers(c: &ClientConfig, servers: &[SocketAddr]) -> Vec<SocketAddr> {
+    servers
+        .iter()
+        .copied()
+        .filter(|a| {
+            let blocked = match (a, &c.ip_filter) {
+                (SocketAddr::V4(v4), Some(f)) => f.blocks_server(*v4.ip()),
+                _ => false,
+            };
+            if blocked {
+                info!("server {a}: blocked by the IP filter");
+            }
+            !blocked
+        })
+        .collect()
+}
+
+/// The static servers (`staticservers.dat`) marked for the connector.
+fn mark_statics(list: &ServerList, connector: &mut Connector) {
+    for e in list.entries() {
+        if let Some(ip) = e.ip {
+            let a = SocketAddrV4::new(ip, e.port);
+            if list.is_static(a) {
+                connector.set_static(SocketAddr::V4(a), true);
+            }
+        }
+    }
+}
+
+/// What [`offer_to_server`] needs of the moment.
+struct OfferTick {
+    /// The server list's soft and hard limits of the server.
+    listed: (u32, u32),
+    our_id: u32,
+    /// The legacy minute is over.
+    legacy_due: bool,
+    t: Duration,
+}
+
+async fn offer_to_server(
+    s: &ServerClient,
+    shares: &Arc<Mutex<SharedFiles>>,
+    publisher: &mut Publisher,
+    c: &ClientConfig,
+    tick: OfferTick,
+) -> bool {
+    let OfferTick {
+        listed,
+        our_id,
+        legacy_due,
+        t,
+    } = tick;
+    let (policy, ms) = s.offer_policy();
+    if !policy.can_publish(ms) {
+        return false;
+    }
+    let advertisement = policy.get();
+    let due = match advertisement {
+        Some(a) => publisher.publication().due(
+            ms,
+            a.publication_interval_ms(
+                c.accelerated_publication,
+                ed2k_server::offer_files::LEGACY_INTERVAL_MS,
+            ),
+        ),
+        None => legacy_due,
+    };
+    if !due {
+        return false;
+    }
+    let info = s.info();
+    let limits = match advertisement {
+        Some(a) => OfferLimits::advertised(
+            a,
+            publisher.publication().count(),
+            [(info.soft_files, info.hard_files), listed],
+        ),
+        None => OfferLimits::legacy(listed.0, listed.1),
+    };
+    let files = {
+        let sh = shares.lock().unwrap_or_else(|e| e.into_inner());
+        publisher.server_offer(&sh, info.tcp_flags, limits, policy.requested())
+    };
+    if files.is_empty() || s.offer_files(&files, our_id, c.tcp_port).await.is_err() {
+        return false;
+    }
+    info!(
+        "[{:>5}s] offering {} files to the server",
+        t.as_secs(),
+        files.len()
+    );
+    let p = publisher.publication_mut();
+    p.sent(ms);
+    if policy.awaiting_advertisement() {
+        p.sent_before_advertisement(files.len() as u32);
+    }
+    true
+}
+
 fn new_download(
     c: &ClientConfig,
     wanted: &[(Md4Hash, u64)],
@@ -1174,33 +1283,12 @@ pub async fn run(
     let mut server: Option<ServerClient> = None;
     let mut our_id = 0u32;
     // Servers the IP filter blocks are not tried (`CServerList::AddServer`).
-    let servers: Vec<SocketAddr> = c
-        .servers
-        .iter()
-        .copied()
-        .filter(|a| {
-            let blocked = match (a, &c.ip_filter) {
-                (SocketAddr::V4(v4), Some(f)) => f.blocks_server(*v4.ip()),
-                _ => false,
-            };
-            if blocked {
-                info!("server {a}: blocked by the IP filter");
-            }
-            !blocked
-        })
-        .collect();
+    let servers = unblocked_servers(&c, &c.servers);
     // What is known of each, for the EC server list.
     let mut server_list = ServerList::load(&c.config, &servers);
     let mut connector = Connector::new(servers, c.obfuscate_server, c.reconnect);
     // Static servers (`staticservers.dat`), and whether only they are tried.
-    for e in server_list.entries() {
-        if let Some(ip) = e.ip {
-            let a = SocketAddrV4::new(ip, e.port);
-            if server_list.is_static(a) {
-                connector.set_static(SocketAddr::V4(a), true);
-            }
-        }
-    }
+    mark_statics(&server_list, &mut connector);
     connector.set_static_only(c.static_only);
     connector.set_obfuscation(c.obfuscate_server, c.obfuscation.required());
     connector.set_crypt_capable(crypt_capable_servers(
@@ -1276,7 +1364,7 @@ pub async fn run(
     // `StartUPnP`: the gateway asked to forward our ports, in the
     // background (finding it takes seconds); removed at shutdown, or when
     // `UPnPEnabled` is turned off.
-    let upnp_maps = c.ec.as_ref().map(|e| {
+    let mut upnp_maps = c.ec.as_ref().map(|e| {
         let (_, ec_on) = e.prefs.upnp();
         crate::upnp::mappings(c.tcp_port, c.udp_port, ec_on.then_some(e.addr.port()))
     });
@@ -1292,19 +1380,19 @@ pub async fn run(
             None
         }
     };
-    let listening = listener.is_some();
+    let mut listening = listener.is_some();
 
     // The client UDP port, Kad's too (`CClientUDPSocket`): reasks come and
     // go there.
     let (ed2k_udp_tx, mut ed2k_udp_rx) = mpsc::unbounded_channel();
-    let udp_port = if c.udp_port == 0 {
+    let mut udp_port = if c.udp_port == 0 {
         None
     } else {
         match UdpPort::bind(
             &c.egress,
             c.udp_port,
             c.user_hash,
-            ed2k_udp_tx,
+            ed2k_udp_tx.clone(),
             c.overhead.clone(),
             c.bans.clone(),
         )
@@ -1320,10 +1408,10 @@ pub async fn run(
     let (udp_out_tx, mut udp_out_rx) = mpsc::unbounded_channel::<UdpOut>();
     // The server UDP port (TCP + 3): global searches over the other servers.
     let (server_udp_tx, mut server_udp_rx) = mpsc::unbounded_channel();
-    let server_udp = match crate::server_udp::ServerUdp::bind(
+    let mut server_udp = match crate::server_udp::ServerUdp::bind(
         &c.egress,
         c.tcp_port.saturating_add(3),
-        server_udp_tx,
+        server_udp_tx.clone(),
         c.overhead.clone(),
     )
     .await
@@ -1786,6 +1874,19 @@ pub async fn run(
                     Some((SocketAddr::V4(a), _)) if server.is_some() => Some(a),
                     _ => None,
                 };
+                // `ProcessED2K(true)`: accelerated, the server's pace is
+                // kept between the seconds too.
+                if let (Some(s), Some(sh), Some(a), true) = (&server, &shares, connected, c.accelerated_publication) {
+                    if s.offer_policy().0.get().is_some() {
+                        let tick = OfferTick {
+                            listed: server_list.file_limits(a),
+                            our_id,
+                            legacy_due: false,
+                            t: start.elapsed(),
+                        };
+                        offer_to_server(s, sh, &mut publisher, &c, tick).await;
+                    }
+                }
                 if let Some(ask) = searches.sweep(Instant::now(), server_list.entries(), connected) {
                     if let Some(u) = &server_udp {
                         u.send(&ask.packet, &ask.server, server_crypt_ip(&c, public_ip)).await;
@@ -1970,6 +2071,31 @@ pub async fn run(
                         }
                         server_list.save(&c.config);
                         info!("Saving of server-list completed.");
+                    }
+                    // The first ident after asking: the server's offer-files
+                    // advertisement, or none (`CServerSocket::ProcessPacket`).
+                    Some(ServerEvent::OfferFiles(Some(a))) => {
+                        debug!(
+                            "OFFERFILES v1: soft={} hard={} advertised batch={} interval={} ms; bounded batch={} interval={} ms; acceleration {}",
+                            a.soft_limit(),
+                            a.hard_limit(),
+                            a.advertised_batch_limit(),
+                            a.advertised_interval_ms(),
+                            a.batch_limit(publisher.publication().count(), 0, 0),
+                            a.interval_ms(),
+                            if c.accelerated_publication { "enabled (experimental)" } else { "disabled" },
+                        );
+                        // Files offered before it came, in a batch larger
+                        // than it allows, are offered again.
+                        if publisher.publication().early_batch_exceeds(a.advertised_batch_limit()) {
+                            publisher.republish_offered();
+                        }
+                        if let Some((SocketAddr::V4(at), _)) = server_since {
+                            server_list.set_file_limits(at, a.soft_limit(), a.hard_limit());
+                        }
+                    }
+                    Some(ServerEvent::OfferFiles(None)) => {
+                        debug!("OFFERFILES: legacy pacing (absent or invalid advertisement)");
                     }
                     Some(ServerEvent::FoundSources { hash, sources }) => {
                         let eps: Vec<Endpoint> = sources.iter().filter_map(Endpoint::from_server).collect();
@@ -2497,6 +2623,177 @@ pub async fn run(
                         info!("[{:>5}s] speed limits now {up_kbps} kB/s up, {down_kbps} kB/s down (0: none)", start.elapsed().as_secs());
                         let _ = cmd.send(Command::SetLimits { up_kbps, down_kbps });
                     }
+                    // `RebindP2PSockets`: the TCP port moved: the server UDP
+                    // socket (TCP+3) and the listener bound anew, the
+                    // connections up kept; then a server connection again,
+                    // so that the server tests the new port.
+                    Some(Control::Ports { tcp, udp }) => {
+                        // Kad, which runs on the client UDP port and names
+                        // our TCP port to others, started again once either
+                        // moved (a fresh firewall check too).
+                        let mut moved = false;
+                        // The client UDP port moved: the socket bound anew.
+                        if udp != c.udp_port && udp != 0 && !c.udp_disabled {
+                            let t = start.elapsed();
+                            match UdpPort::bind(&c.egress, udp, c.user_hash, ed2k_udp_tx.clone(), c.overhead.clone(), c.bans.clone()).await {
+                                Ok(p) => {
+                                    // Kad off the old socket first.
+                                    if let Some(k) = kad_node.take() {
+                                        carry_kad_counts(&k, &mut kad_carried).await;
+                                        if let Err(e) = k.save().await {
+                                            warn!("Kad: {e}");
+                                        }
+                                        moved = true;
+                                    }
+                                    udp_port = Some(p);
+                                    c.udp_port = udp;
+                                    let _ = cmd.send(Command::SetUdpPort(udp));
+                                    info!("[{:>5}s] client UDP port now {udp}", t.as_secs());
+                                }
+                                Err(e) => warn!("Could not rebind the client UDP port {udp}: {e}"),
+                            }
+                        }
+                        if tcp != c.tcp_port {
+                        let t = start.elapsed();
+                        let bound = match crate::server_udp::ServerUdp::bind(
+                            &c.egress,
+                            tcp.saturating_add(3),
+                            server_udp_tx.clone(),
+                            c.overhead.clone(),
+                        )
+                        .await
+                        {
+                            Ok(su) => match c.egress.listen(tcp).await {
+                                Ok(l) => Ok((su, l)),
+                                Err(e) => Err(format!("Could not rebind the P2P TCP port {tcp}: {e}")),
+                            },
+                            Err(e) => Err(format!("Could not rebind the server UDP port {}: {e}", tcp.saturating_add(3))),
+                        };
+                        match bound {
+                            Ok((su, l)) => {
+                                server_udp = Some(su);
+                                let _ = cmd.send(Command::SetListener { listener: Some(l), port: tcp });
+                                c.tcp_port = tcp;
+                                listening = true;
+                                info!("[{:>5}s] P2P TCP port now {tcp}", t.as_secs());
+                                if let Some(k) = kad_node.take() {
+                                    carry_kad_counts(&k, &mut kad_carried).await;
+                                    if let Err(e) = k.save().await {
+                                        warn!("Kad: {e}");
+                                    }
+                                    moved = true;
+                                }
+                                let on_server = server.is_some() || connector.connecting().is_some();
+                                let ed2k = c.ec.as_ref().is_none_or(|e| e.ed2k);
+                                if ed2k && (on_server || c.autoconnect) {
+                                    // `ConnectToAnyServer`.
+                                    connector.stop();
+                                    attempting = Attempts::new();
+                                    if connector.disconnect() || server.is_some() {
+                                        server = None;
+                                        server_since = None;
+                                        our_id = 0;
+                                        let _ = cmd.send(Command::SetOurId { id: 0, public_ip: None });
+                                        let was = reach;
+                                        reach.high_id = false;
+                                        log_reach(t, was, reach);
+                                    }
+                                    let next = connector.start(Instant::now());
+                                    follow(next, &c, &server_list, &mut attempting, t);
+                                }
+                            }
+                            Err(e) => warn!("{e}"),
+                        }
+                        }
+                        if moved {
+                            let t = start.elapsed();
+                            let _ = cmd.send(Command::SetKadPort(0));
+                            kad_connected = None;
+                            kad_since = None;
+                            next_kad_ask = None;
+                            kad_searches.clear();
+                            match restart_kad(&c, udp_port.as_ref(), listening, Vec::new()).await {
+                                Ok(n) => {
+                                    info!("[{:>5}s] Kad started again on the new ports", t.as_secs());
+                                    let _ = cmd.send(Command::SetKadId(Some(n.prefs.kad_id)));
+                                    kad_node = Some(n);
+                                }
+                                Err(e) => warn!("Kad: {e}"),
+                            }
+                        }
+                        // The UPnP forwards follow the ports.
+                        if let Some(e) = c.ec.as_ref() {
+                            let (_, ec_on) = e.prefs.upnp();
+                            let maps = crate::upnp::mappings(c.tcp_port, c.udp_port, ec_on.then_some(e.addr.port()));
+                            if upnp_maps.as_ref() != Some(&maps) {
+                                upnp_maps = Some(maps.clone());
+                                if let Some(u) = upnp.take() {
+                                    upnp = Some(u.remap(maps));
+                                }
+                            }
+                        }
+                    }
+                    // `ApplyNetworkChange`: eD2k switched off stops trying
+                    // and hangs up; the server requests follow the switches.
+                    Some(Control::Networks { ed2k, kad }) => {
+                        let t = start.elapsed();
+                        let was_ed2k = c.ec.as_ref().is_some_and(|e| e.ed2k);
+                        let was_kad = c.ec.as_ref().is_some_and(|e| e.kad);
+                        if let Some(e) = c.ec.as_mut() {
+                            (e.ed2k, e.kad) = (ed2k, kad);
+                        }
+                        // Switched on in a daemon started without eD2k:
+                        // its servers read now (`CServerList::Init`).
+                        if !was_ed2k && ed2k && connector.servers().is_empty() {
+                            let mut notes = Vec::new();
+                            let servers = crate::config::ed2k_servers(&c.config, c.score, &mut notes);
+                            notes.iter().for_each(|n| warn!("{n}"));
+                            let servers = unblocked_servers(&c, &servers);
+                            server_list = ServerList::load(&c.config, &servers);
+                            for a in &servers {
+                                connector.add(*a);
+                            }
+                            mark_statics(&server_list, &mut connector);
+                            for (host, port) in server_list.dyn_servers() {
+                                resolve_server(host, port, dns_tx.clone());
+                            }
+                            info!("[{:>5}s] eD2k on: {} servers", t.as_secs(), servers.len());
+                        }
+                        // Kad switched off: stopped (`StopKad`); switched
+                        // on, it may be started again.
+                        if was_kad && !kad {
+                            if let Some(k) = kad_node.take() {
+                                carry_kad_counts(&k, &mut kad_carried).await;
+                                if let Err(e) = k.save().await {
+                                    warn!("Kad: {e}");
+                                }
+                                info!("[{:>5}s] Kad off: stopped", t.as_secs());
+                            }
+                            let _ = cmd.send(Command::SetKadPort(0));
+                            kad_connected = None;
+                            kad_since = None;
+                            next_kad_ask = None;
+                            kad_searches.clear();
+                            let was = reach;
+                            reach.kad_open = false;
+                            log_reach(t, was, reach);
+                        }
+                        if was_ed2k && !ed2k {
+                            // `StopConnectionTry`, `DisconnectED2K`.
+                            connector.stop();
+                            attempting = Attempts::new();
+                            if connector.disconnect() || server.is_some() {
+                                info!("[{:>5}s] eD2k off: disconnected from the server", t.as_secs());
+                                server = None;
+                                server_since = None;
+                                our_id = 0;
+                                let _ = cmd.send(Command::SetOurId { id: 0, public_ip: None });
+                                let was = reach;
+                                reach.high_id = false;
+                                log_reach(t, was, reach);
+                            }
+                        }
+                    }
                     Some(Control::Switches(s)) => {
                         c.new_files_paused = s.new_files_paused;
                         c.add_servers_from_server = s.add_servers_from_server;
@@ -2541,6 +2838,14 @@ pub async fn run(
                             last_disk_check = None;
                         }
                         c.server_keepalive = s.server_keepalive;
+                        // `GetED2KAcceleratedPublication`: read at each
+                        // offer, and at the next login.
+                        c.accelerated_publication = s.accelerated_publication;
+                        // `IsSecureIdentEnabled`, read as each peer comes.
+                        if c.sec_ident != s.sec_ident {
+                            c.sec_ident = s.sec_ident;
+                            let _ = cmd.send(Command::SetIdentity(s.sec_ident.then(|| c.identity.clone())));
+                        }
                         c.smart_id.on = s.smart_id_check;
                         if s.obfuscation != c.obfuscation {
                             c.obfuscation = s.obfuscation;
@@ -3074,18 +3379,16 @@ pub async fn run(
                 if let Some(a) = connector.more() {
                     follow(Next::Connect(a), &c, &server_list, &mut attempting, t);
                 }
-                // Offer what we share (new files as they come).
+                // Offer what we share (new files as they come), within
+                // the limits the server list knows of the server.
                 if let (Some(s), Some(sh)) = (&server, &shares) {
-                    if now >= next_offer {
+                    let listed = match server_since {
+                        Some((SocketAddr::V4(a), _)) => server_list.file_limits(a),
+                        _ => (0, 0),
+                    };
+                    let tick = OfferTick { listed, our_id, legacy_due: now >= next_offer, t };
+                    if offer_to_server(s, sh, &mut publisher, &c, tick).await {
                         next_offer = now + OFFER_EVERY;
-                        let files = {
-                            let sh = sh.lock().unwrap_or_else(|e| e.into_inner());
-                            publisher.server_offer(&sh, s.info().tcp_flags, 0, 0)
-                        };
-                        if !files.is_empty() {
-                            info!("[{:>5}s] offering {} files to the server", t.as_secs(), files.len());
-                            let _ = s.offer_files(&files, our_id, c.tcp_port).await;
-                        }
                     }
                 }
                 // Publish on Kad, when others can reach us.

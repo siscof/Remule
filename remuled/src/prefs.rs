@@ -19,9 +19,11 @@
 //! the incoming and category folders, the switches (new downloads paused,
 //! servers added from servers and clients, reconnecting, static servers
 //! only, the score system), the queues' tuning, the reverification days,
-//! UPnP, the proxy and the IP filter's settings take effect at once (each
-//! sent to the client as a `Control`); everything is saved, and what is
-//! read only at start (the ports among them) takes effect at the next one.
+//! UPnP, the proxy, the IP filter's settings, the networks switched on or
+//! off and the P2P ports (moved as `RebindP2PSockets` moves them, the bind
+//! address unchanged) take effect at once (each sent to the client as a
+//! `Control`); everything is saved, and what is read only at start takes
+//! effect at the next one.
 //! A few are kept for aMule's sake only, as aMule itself keeps them
 //! (`ManualHighPrio`, which aMule stores and never applies).
 
@@ -1346,6 +1348,11 @@ pub struct Switches {
     pub kad_reask: std::time::Duration,
     /// `/eMule/KadMaxSourceSearches`
     pub kad_max_searches: usize,
+    /// `/eMule/ED2KAcceleratedPublication`: the pace at once, the asking
+    /// from the next login.
+    pub accelerated_publication: bool,
+    /// `/ExternalConnect/UseSecIdent`
+    pub sec_ident: bool,
 }
 
 impl PrefStore {
@@ -1707,6 +1714,8 @@ impl PrefStore {
             server_keepalive: std::time::Duration::from_millis(
                 self.int(EC_TAG_CORETW_SRV_KEEPALIVE_TIMEOUT),
             ),
+            accelerated_publication: self.int(EC_TAG_SERVERS_ED2K_ACCELERATED_PUBLICATION) != 0,
+            sec_ident: self.int(EC_TAG_SECURITY_USE_SECIDENT) != 0,
         }
     }
 
@@ -1746,6 +1755,35 @@ impl PrefStore {
             // `SetQueueSize`: hundreds, kept in a byte.
             queue_size: usize::from((self.int(EC_TAG_CORETW_UL_QUEUE) / 100) as u8) * 100,
         }
+    }
+
+    /// `GetPort`, `GetUDPPort`.
+    pub fn ports(&self) -> (u16, u16) {
+        (
+            self.int(EC_TAG_CONN_TCP_PORT) as u16,
+            self.int(EC_TAG_CONN_UDP_PORT) as u16,
+        )
+    }
+
+    /// `GetAddress`, `GetNetworkInterface`: where the P2P sockets bind.
+    pub fn bind_to(&self) -> (String, String) {
+        (
+            self.text(EC_TAG_CONN_BIND_ADDRESS),
+            self.text(EC_TAG_CONN_BIND_INTERFACE),
+        )
+    }
+
+    /// The ports the daemon now holds, its own to keep when asked again.
+    pub fn set_listening(&mut self, tcp: u16, udp: u16) {
+        self.listening = (tcp, udp);
+    }
+
+    /// `GetNetworkED2K`, `GetNetworkKademlia`.
+    pub fn networks(&self) -> (bool, bool) {
+        (
+            self.int(EC_TAG_NETWORK_ED2K) != 0,
+            self.int(EC_TAG_NETWORK_KADEMLIA) != 0,
+        )
     }
 
     /// The message filter.
@@ -2116,7 +2154,11 @@ impl PrefStore {
             let (tcp_in_use, udp_in_use) = self.listening;
             let check_tcp = tcp != old_tcp && tcp != u64::from(tcp_in_use);
             let check_udp = udp != old_udp && udp != u64::from(udp_in_use);
-            if let Err(e) = ports_free(tcp as u16, udp as u16, check_tcp, check_udp) {
+            let checked = match rebind_refusal(tcp, udp, self.int(EC_TAG_EXTERNALCONN_PORT)) {
+                Some(why) => Err(why.to_owned()),
+                None => ports_free(tcp as u16, udp as u16, check_tcp, check_udp),
+            };
+            if let Err(e) = checked {
                 self.values.insert(EC_TAG_CONN_TCP_PORT, Val::I(old_tcp));
                 self.values.insert(EC_TAG_CONN_UDP_PORT, Val::I(old_udp));
                 changed.retain(|&t| t != EC_TAG_CONN_TCP_PORT && t != EC_TAG_CONN_UDP_PORT);
@@ -2299,6 +2341,30 @@ pub fn ul_dl_ratio(up: u64, down: u64) -> u64 {
 
 /// Whether the P2P sockets could listen on these ports: TCP, the client
 /// UDP port and the server UDP port (TCP+3).
+/// `RebindP2PSockets`' refusals, before any socket is touched: the TCP
+/// port on the EC port, the server UDP port (TCP+3) past 65535 or on the
+/// client UDP port.
+pub(crate) fn rebind_refusal(tcp: u64, udp: u64, ec_port: u64) -> Option<&'static str> {
+    if tcp == ec_port {
+        Some(
+            "The P2P TCP port conflicts with the External Connections port. \
+             No sockets were changed.\n",
+        )
+    } else if tcp + 3 > 65535 {
+        Some(
+            "The P2P TCP port is too high for its associated server UDP port. \
+             No sockets were changed.\n",
+        )
+    } else if tcp + 3 == udp {
+        Some(
+            "The client UDP port conflicts with the server UDP port (TCP+3). \
+             No sockets were changed.\n",
+        )
+    } else {
+        None
+    }
+}
+
 fn ports_free(tcp: u16, udp: u16, tcp_changed: bool, udp_changed: bool) -> Result<(), String> {
     if tcp_changed {
         std::net::TcpListener::bind(("0.0.0.0", tcp))

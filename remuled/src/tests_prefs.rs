@@ -289,6 +289,44 @@ fn amule_s_rules_for_ports_and_limits() {
     assert_eq!(ul_dl_ratio(10, 100), 100);
 }
 
+/// `RebindP2PSockets`: ports that would clash are refused, the old ones
+/// kept and the rest applied.
+#[test]
+fn clashing_ports_are_refused() {
+    let d = TempDir::new("port-clash");
+    let mut s = store(
+        &d.0,
+        "[eMule]\nPort=4662\nUDPPort=4672\n[ExternalConnect]\nECPort=4712\n",
+    );
+    let conn = |s: &PrefStore, tag: u16| {
+        get(s, EC_PREFS_CONNECTIONS)
+            .tag(EC_TAG_PREFS_CONNECTIONS)
+            .unwrap()
+            .child_int(tag)
+    };
+    for (tcp, udp, why) in [
+        (4712, 4672, "conflicts with the External Connections port"),
+        (4669, 4672, "conflicts with the server UDP port (TCP+3)"),
+        (4662, 4665, "conflicts with the server UDP port (TCP+3)"),
+    ] {
+        let r = set(
+            &mut s,
+            Tag::empty(EC_TAG_PREFS_CONNECTIONS)
+                .with(Tag::int(EC_TAG_CONN_TCP_PORT, tcp))
+                .with(Tag::int(EC_TAG_CONN_UDP_PORT, udp))
+                .with(Tag::int(EC_TAG_CONN_MAX_UL, 55)),
+        );
+        assert_eq!(r.opcode, EC_OP_FAILED);
+        assert!(r.message().unwrap().contains(why), "{r:?}");
+        assert!(r.message().unwrap().contains("No sockets were changed."));
+        assert_eq!(conn(&s, EC_TAG_CONN_TCP_PORT), 4662);
+        assert_eq!(conn(&s, EC_TAG_CONN_UDP_PORT), 4672);
+        assert_eq!(conn(&s, EC_TAG_CONN_MAX_UL), 55);
+    }
+    assert!(crate::prefs::rebind_refusal(65533, 0, 4712).is_some());
+    assert!(crate::prefs::rebind_refusal(4662, 4672, 4712).is_none());
+}
+
 #[test]
 fn a_port_in_use_is_refused_and_the_rest_applied() {
     let d = TempDir::new("port");
@@ -901,6 +939,38 @@ async fn a_changed_incoming_folder_reaches_the_client() {
     assert!(rx.try_recv().is_err());
 }
 
+/// `ED2KAcceleratedPublication`: on unless stored off, and changed for the
+/// running client.
+#[test]
+fn accelerated_publication_follows_the_preference() {
+    let d = TempDir::new("accelerated");
+    let mut s = store(&d.0, "");
+    assert!(s.switches().accelerated_publication);
+    set(
+        &mut s,
+        Tag::empty(EC_TAG_PREFS_SERVERS)
+            .with(Tag::int(EC_TAG_SERVERS_ED2K_ACCELERATED_PUBLICATION, 0)),
+    );
+    assert!(!s.switches().accelerated_publication);
+    let s = store(&d.0, "[eMule]\nED2KAcceleratedPublication=0\n");
+    assert!(!s.switches().accelerated_publication);
+}
+
+/// `UseSecIdent`: on unless stored off, and changed for the running client.
+#[test]
+fn secure_identification_follows_the_preference() {
+    let d = TempDir::new("secident");
+    let mut s = store(&d.0, "");
+    assert!(s.switches().sec_ident);
+    set(
+        &mut s,
+        Tag::empty(EC_TAG_PREFS_SECURITY).with(Tag::int(EC_TAG_SECURITY_USE_SECIDENT, 0)),
+    );
+    assert!(!s.switches().sec_ident);
+    let s = store(&d.0, "[ExternalConnect]\nUseSecIdent=0\n");
+    assert!(!s.switches().sec_ident);
+}
+
 /// `SetKadMaxSourceSearches`: kept within 5 to 50 when changed.
 #[test]
 fn kad_source_searches_at_once_are_kept_in_range() {
@@ -1206,4 +1276,55 @@ fn remote_passwords_are_kept_as_amule_keeps_them() {
     assert!(t.child(EC_TAG_AMULEAPI_PASSWD).is_some());
     assert_eq!(t.child(EC_TAG_PASSWD_HASH).unwrap().as_hash(), Some(web));
     assert_eq!(crate::api_credentials::state(&d.0), (true, false));
+}
+
+/// `ApplyNetworkChange`: switching eD2k or Kad tells the running client,
+/// once per change.
+#[tokio::test]
+async fn switched_networks_reach_the_client() {
+    use crate::ec::{self, Control};
+    let d = TempDir::new("networks-live");
+    let prefs = std::sync::Mutex::new(store(&d.0, ""));
+    let history = std::sync::Mutex::new(crate::graphs::History::new());
+    let mut cv = ec::ConnView {
+        log: crate::applog::global().cursor(),
+        partial: false,
+        chat_hash: false,
+        search: Default::default(),
+        update: Default::default(),
+        prefs: &prefs,
+        history: &history,
+        version: "remuled test",
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let s = ec::Status::default();
+    assert_eq!(prefs.lock().unwrap().networks(), (true, true));
+    let conn = |ed2k: u64, kad: u64| {
+        Packet::new(EC_OP_SET_PREFERENCES)
+            .with_detail(EC_DETAIL_FULL)
+            .with(
+                Tag::empty(EC_TAG_PREFS_CONNECTIONS)
+                    .with(Tag::int(EC_TAG_NETWORK_ED2K, ed2k))
+                    .with(Tag::int(EC_TAG_NETWORK_KADEMLIA, kad)),
+            )
+    };
+    ec::answer(&conn(0, 1), &s, false, &tx, &mut cv).await;
+    match rx.try_recv() {
+        Ok(Control::Networks {
+            ed2k: false,
+            kad: true,
+        }) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(prefs.lock().unwrap().networks(), (false, true));
+    ec::answer(&conn(0, 1), &s, false, &tx, &mut cv).await;
+    assert!(rx.try_recv().is_err(), "nothing changed");
+    ec::answer(&conn(1, 0), &s, false, &tx, &mut cv).await;
+    match rx.try_recv() {
+        Ok(Control::Networks {
+            ed2k: true,
+            kad: false,
+        }) => {}
+        other => panic!("{other:?}"),
+    }
 }

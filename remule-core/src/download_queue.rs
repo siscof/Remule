@@ -1057,6 +1057,29 @@ impl DownloadQueue {
         self.config.ours.name = Some(nick.to_string());
     }
 
+    /// `CryptoAvailable`: secure identification with this key, and our
+    /// hellos offering it (`SecIdent::SupportedVersions`), or neither.
+    pub fn set_identity(&mut self, id: Option<Arc<Identity>>) {
+        if let Some(m) = self.config.ours.misc1.as_mut() {
+            m.secure_ident = if id.is_some() {
+                ed2k_peer::MiscOptions1::amule().secure_ident
+            } else {
+                0
+            };
+        }
+        self.config.identity = id;
+    }
+
+    /// Our TCP and client UDP ports in our hellos, those given.
+    pub fn set_ports(&mut self, tcp: Option<u16>, udp: Option<u16>) {
+        if let Some(p) = tcp {
+            self.config.ours.port = p;
+        }
+        if let Some(p) = udp {
+            self.config.ours.udp_port = p;
+        }
+    }
+
     pub fn set_our_id(&mut self, id: u32, public_ip: Option<Ipv4Addr>) {
         self.config.ours.id = id;
         self.config.our_public_ip = public_ip;

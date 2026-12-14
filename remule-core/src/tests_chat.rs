@@ -186,3 +186,69 @@ async fn a_first_message_gets_a_captcha_back() {
         None
     );
 }
+
+/// `RebindP2PSockets`: a new listener takes the connections, the old port
+/// none, and the hellos answered carry the new ports.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_listener_takes_connections_and_hellos_carry_its_ports() {
+    let c = client("rebind", ChatPrefs::default()).await;
+    let old = c.port;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    c.cmd
+        .send(Command::SetListener {
+            listener: Some(l),
+            port,
+        })
+        .unwrap();
+    c.cmd.send(Command::SetUdpPort(4999)).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let got = chat_with(port, &peer("p"), &[]).await;
+    let answer = got
+        .into_iter()
+        .find_map(
+            |p| match ed2k_peer::PeerPacket::parse(p, Default::default()) {
+                Ok(ed2k_peer::PeerPacket::HelloAnswer(h)) => Some(h),
+                _ => None,
+            },
+        )
+        .expect("a hello answer on the new port");
+    assert_eq!((answer.port, answer.udp_port), (port, 4999));
+    assert!(
+        tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, old))
+            .await
+            .is_err(),
+        "the old port let go"
+    );
+}
+
+/// `UseSecIdent` switched off, then on: the hellos answered stop, then
+/// start again, offering secure identification.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secure_identification_is_offered_as_switched() {
+    let c = client("secident", ChatPrefs::default()).await;
+    let offered = |got: Vec<Packet>| {
+        got.into_iter()
+            .find_map(
+                |p| match ed2k_peer::PeerPacket::parse(p, Default::default()) {
+                    Ok(ed2k_peer::PeerPacket::HelloAnswer(h)) => h.misc1.map(|m| m.secure_ident),
+                    _ => None,
+                },
+            )
+            .expect("a hello answer")
+    };
+    c.cmd.send(Command::SetIdentity(None)).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(offered(chat_with(c.port, &peer("p"), &[]).await), 0);
+    use rand::SeedableRng;
+    let ck =
+        ed2k_formats::cryptkey_dat::CryptKey::generate(&mut rand::rngs::StdRng::seed_from_u64(1))
+            .unwrap();
+    let id = Arc::new(ed2k_peer::secident::Identity {
+        key: ck.private_key().unwrap(),
+        public: ck.public_key().unwrap(),
+    });
+    c.cmd.send(Command::SetIdentity(Some(id))).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(offered(chat_with(c.port, &peer("q"), &[]).await), 3);
+}

@@ -28,6 +28,7 @@ pub enum SourceRoute {
     Buddy { at: SocketAddrV4, id: UInt128 },
 }
 use ed2k_kad::search::keyword_target;
+use ed2k_server::offer_files::{Advertisement, Publication};
 use ed2k_server::packets::{offer_limit, OfferedFile};
 use ed2k_server::search::kad_words;
 use ed2k_types::ed2k::server_tcp::flags;
@@ -116,11 +117,50 @@ struct Keyword {
     next_publish: u64,
 }
 
+/// How many files the next `OP_OFFERFILES` may carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OfferLimits {
+    /// Files in the packet.
+    pub packet: u32,
+    /// Of those, files not offered on this connection before (the
+    /// advertised budget); `None` without an advertisement.
+    pub new_files: Option<u32>,
+}
+
+impl OfferLimits {
+    /// `LegacyPacketLimit`: the server's soft and hard limits (0: not
+    /// known), no budget.
+    pub fn legacy(soft: u32, hard: u32) -> Self {
+        OfferLimits {
+            packet: offer_limit(soft, hard),
+            new_files: None,
+        }
+    }
+
+    /// From the server's advertisement: its packet and batch limits under
+    /// the soft and hard limits the server and the server list now give
+    /// (0: not known), `offered` files having been offered already.
+    pub fn advertised(a: &Advertisement, offered: u32, live: [(u32, u32); 2]) -> Self {
+        let [(soft, hard), (listed_soft, listed_hard)] = live;
+        OfferLimits {
+            packet: a.packet_limit(hard).min(a.packet_limit(listed_hard)),
+            new_files: Some(a.batch_limit(offered, soft, hard).min(a.batch_limit(
+                offered,
+                listed_soft,
+                listed_hard,
+            ))),
+        }
+    }
+}
+
 /// What has been published, and what is next.
 #[derive(Debug, Default)]
 pub struct Publisher {
     /// Offered to the server on this connection (`GetPublishedED2K`).
     offered: HashSet<Md4Hash>,
+    /// The connection's record, when the advertisement was asked for
+    /// (`COfferFilesPublication`).
+    publication: Publication,
     /// The keywords of the shared files.
     keywords: BTreeMap<String, Keyword>,
     keyword_cursor: Option<String>,
@@ -151,26 +191,45 @@ impl Publisher {
     /// A new server connection: everything is offered again.
     pub fn server_connected(&mut self) {
         self.offered.clear();
+        self.publication.reset();
+    }
+
+    /// The files offered on this connection, and when.
+    pub fn publication(&self) -> &Publication {
+        &self.publication
+    }
+
+    pub fn publication_mut(&mut self) -> &mut Publication {
+        &mut self.publication
+    }
+
+    /// `RepublishOffered`: the files this connection was offered are
+    /// offered again (an early batch was more than the server takes).
+    pub fn republish_offered(&mut self) {
+        let p = &self.publication;
+        self.offered.retain(|h| !p.contains(h));
     }
 
     /// `SendListToServer`: the files not yet offered on this connection,
-    /// as many as the server takes in one packet (`soft` and `hard`, its
-    /// file limits, 0 when not known); files over 4 GB only to a server
-    /// that supports them. Ordered by upload priority as aMule's sort
-    /// leaves them (lowest first). They count as offered from here on.
+    /// as many as `limits` let one packet carry; files over 4 GB only to
+    /// a server that supports them. Ordered by upload priority as aMule's
+    /// sort leaves them (lowest first). They count as offered from here
+    /// on, and with `record` go into the connection's record.
     pub fn server_offer(
         &mut self,
         shared: &SharedFiles,
         tcp_flags: u32,
-        soft: u32,
-        hard: u32,
+        limits: OfferLimits,
+        record: bool,
     ) -> Vec<OfferedFile> {
         let large_ok = tcp_flags & flags::LARGEFILES != 0;
+        let publication = &self.publication;
         let mut candidates: Vec<_> = shared
             .files()
             .into_iter()
             .map(|(f, _)| f)
             .filter(|f| !self.offered.contains(&f.hash))
+            .filter(|f| limits.new_files != Some(0) || publication.contains(&f.hash))
             .filter(|f| large_ok || f.size <= u64::from(u32::MAX))
             .collect();
         candidates.sort_by_key(|f| {
@@ -180,12 +239,24 @@ impl Publisher {
                 f.up_priority
             })
         });
-        let limit = offer_limit(soft, hard) as usize;
-        candidates
+        let mut new_files = 0;
+        let chosen: Vec<_> = candidates
             .into_iter()
-            .take(limit)
+            .filter(|f| {
+                let new = !self.publication.contains(&f.hash);
+                let take = !new || limits.new_files.is_none_or(|n| new_files < n);
+                new_files += u32::from(take && new);
+                take
+            })
+            .take(limits.packet as usize)
+            .collect();
+        chosen
+            .into_iter()
             .map(|f| {
                 self.offered.insert(f.hash);
+                if record {
+                    self.publication.record(f.hash);
+                }
                 OfferedFile {
                     hash: f.hash,
                     name: f.name.clone(),

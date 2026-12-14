@@ -43,6 +43,10 @@ pub struct UdpPort {
     kad_in: KadIn,
     trace: bool,
     task: JoinHandle<()>,
+    /// The Kad node's sender: it holds the socket too, so it goes with
+    /// the port (else a port given up stayed bound while Kad's driver
+    /// lingered).
+    kad_out: Mutex<Option<JoinHandle<()>>>,
     overhead: Arc<Overhead>,
     pub port: u16,
 }
@@ -50,6 +54,14 @@ pub struct UdpPort {
 impl Drop for UdpPort {
     fn drop(&mut self) {
         self.task.abort();
+        if let Some(t) = self
+            .kad_out
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            t.abort();
+        }
     }
 }
 
@@ -142,6 +154,7 @@ impl UdpPort {
             kad_in,
             trace,
             task,
+            kad_out: Mutex::new(None),
             overhead,
             port,
         })
@@ -160,12 +173,20 @@ impl UdpPort {
         *self.kad_in.lock().unwrap_or_else(|e| e.into_inner()) = Some(in_tx);
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Datagram>();
         let socket = self.socket.clone();
-        tokio::spawn(async move {
+        let sender = tokio::spawn(async move {
             while let Some(d) = out_rx.recv().await {
                 // A failed send to one peer is not fatal.
                 let _ = socket.send_to(&d.bytes, d.to).await;
             }
         });
+        let old = self
+            .kad_out
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(sender);
+        if let Some(t) = old {
+            t.abort();
+        }
         (in_rx, out_tx)
     }
 

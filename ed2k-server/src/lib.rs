@@ -8,6 +8,7 @@
 //! * [`client`]: an async connection on `remule-net`.
 
 pub mod client;
+pub mod offer_files;
 pub mod packets;
 pub mod search;
 pub mod session;

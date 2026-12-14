@@ -57,6 +57,8 @@ pub struct DownloadArgs {
     pub reask: u64,
     /// Let everybody see our shared files (`SeeShare` everybody), else nobody.
     pub show_shares: bool,
+    /// Connect through this proxy (`CProxyData`).
+    pub proxy: Option<Box<remule_net::proxy::Proxy>>,
 }
 
 /// Our user hash, kept in the temp directory so peers recognise us.
@@ -253,7 +255,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         debug_categories: Vec::new(),
         user_events: Default::default(),
         test_ips: Default::default(),
-        egress: Default::default(),
+        egress: remule_net::Egress::default().with_proxy(a.proxy.as_deref().cloned()),
         obfuscation: Default::default(),
         safe_connect: false,
         smart_id: Default::default(),

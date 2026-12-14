@@ -22,6 +22,7 @@ use ed2k_types::{Md4Hash, Protocol};
 use remule_core::bans::BanList;
 use remule_core::download_queue::UdpOut;
 use remule_net::overhead::{self, Dir, Overhead};
+use remule_net::socks_udp::Route;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -40,6 +41,8 @@ type KadIn = Arc<Mutex<Option<mpsc::Sender<(SocketAddrV4, Vec<u8>)>>>>;
 /// The bound port.
 pub struct UdpPort {
     socket: Arc<UdpSocket>,
+    /// Straight, or through the SOCKS5 proxy's relay.
+    route: Route,
     kad_in: KadIn,
     trace: bool,
     task: JoinHandle<()>,
@@ -138,10 +141,11 @@ impl UdpPort {
     ) -> std::io::Result<UdpPort> {
         let socket = Arc::new(egress.udp(port).await?);
         let port = socket.local_addr()?.port();
+        let route = Route::for_socket(egress, SocketAddrV4::new(egress.listen_ip(), port));
         let kad_in: KadIn = Arc::default();
         let trace = crate::kad::trace_from_env();
         let task = tokio::spawn(receive(
-            socket.clone(),
+            (socket.clone(), route.clone()),
             user_hash,
             ed2k,
             kad_in.clone(),
@@ -151,6 +155,7 @@ impl UdpPort {
         ));
         Ok(UdpPort {
             socket,
+            route,
             kad_in,
             trace,
             task,
@@ -172,11 +177,11 @@ impl UdpPort {
         let (in_tx, in_rx) = mpsc::channel(1024);
         *self.kad_in.lock().unwrap_or_else(|e| e.into_inner()) = Some(in_tx);
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Datagram>();
-        let socket = self.socket.clone();
+        let (socket, route) = (self.socket.clone(), self.route.clone());
         let sender = tokio::spawn(async move {
             while let Some(d) = out_rx.recv().await {
                 // A failed send to one peer is not fatal.
-                let _ = socket.send_to(&d.bytes, d.to).await;
+                send_to(&socket, &route, &d.bytes, d.to).await;
             }
         });
         let old = self
@@ -202,12 +207,21 @@ impl UdpPort {
                 if obfuscated { "obfuscated" } else { "plain" }
             );
         }
-        let _ = self.socket.send_to(&bytes, d.to).await;
+        send_to(&self.socket, &self.route, &bytes, d.to).await;
     }
 }
 
+/// `CDatagramSocketProxy::SendTo`: straight, or wrapped for the relay;
+/// dropped while it may not go.
+async fn send_to(socket: &UdpSocket, route: &Route, bytes: &[u8], to: SocketAddrV4) {
+    if let Some((bytes, at)) = route.outgoing(to, bytes) {
+        let _ = socket.send_to(&bytes, at).await;
+    }
+}
+
+/// `(socket, route)`: the socket and how its datagrams go.
 async fn receive(
-    socket: Arc<UdpSocket>,
+    (socket, route): (Arc<UdpSocket>, Route),
     user_hash: Md4Hash,
     ed2k: mpsc::UnboundedSender<Ed2kDatagram>,
     kad_in: KadIn,
@@ -217,18 +231,23 @@ async fn receive(
 ) {
     let mut buf = vec![0u8; 16384];
     loop {
-        let (n, from) = match socket.recv_from(&mut buf).await {
+        let (n, source) = match socket.recv_from(&mut buf).await {
             Ok(x) => x,
             // Windows reports ICMP port-unreachable as a recv error: ignore.
             Err(_) => continue,
         };
+        // `CDatagramSocketProxy::RecvFrom`: through the relay, its header
+        // says who sent it.
+        let Some((from, datagram)) = route.incoming(source, &buf[..n]) else {
+            continue;
+        };
         let SocketAddr::V4(from) = from else { continue };
+        let n = datagram.len();
         // `CMuleUDPSocket::OnReceive`: nothing from a banned address, eD2k
         // or Kad.
         if bans.is_banned(*from.ip(), std::time::Instant::now()) {
             continue;
         }
-        let datagram = &buf[..n];
         match classify(datagram, from, user_hash) {
             Some(d) => {
                 count(&overhead, Dir::Down, &d.payload, n);
@@ -370,5 +389,95 @@ mod tests {
         // A direct callback request is Other.
         count(&o, Dir::Down, &[0xC5, 0x95, 0, 0], 4);
         assert_eq!(o.totals().down.bytes[Kind::Other as usize], 2);
+    }
+
+    /// Through a SOCKS5 proxy (`CDatagramSocketProxy`): datagrams go to its
+    /// relay behind a header naming the peer, and those from the relay are
+    /// taken as from the peer its header names; others are dropped.
+    #[tokio::test]
+    async fn datagrams_go_through_a_socks5_relay() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let relay_at = relay.local_addr().unwrap();
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut c, _) = proxy.accept().await.unwrap();
+            let mut b = [0u8; 3];
+            c.read_exact(&mut b).await.unwrap();
+            c.write_all(&[5, 0]).await.unwrap();
+            let mut r = [0u8; 10];
+            c.read_exact(&mut r).await.unwrap();
+            let mut answer = vec![5, 0, 0, 1, 127, 0, 0, 1];
+            answer.extend_from_slice(&relay_at.port().to_be_bytes());
+            c.write_all(&answer).await.unwrap();
+            let mut rest = [0u8; 1];
+            let _ = c.read(&mut rest).await;
+        });
+        let egress = remule_net::Egress::default().with_proxy(Some(remule_net::proxy::Proxy {
+            kind: remule_net::proxy::ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port: proxy_port,
+            auth: None,
+        }));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let port = UdpPort::bind(
+            &egress,
+            0,
+            Md4Hash([0x42; 16]),
+            tx,
+            Arc::default(),
+            Arc::new(BanList::default()),
+        )
+        .await
+        .unwrap();
+        let peer = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4672);
+        let ping = vec![0xC5, 0x90, 1, 2, 3];
+        let out = UdpOut {
+            to: peer,
+            payload: ping.clone(),
+            obfuscate_for: None,
+        };
+        // Sent once the association is made: to the relay, for the peer.
+        let mut b = [0u8; 256];
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                port.send_ed2k(&out, None).await;
+                if let Ok(Ok((n, from))) = tokio::time::timeout(
+                    std::time::Duration::from_millis(100),
+                    relay.recv_from(&mut b),
+                )
+                .await
+                {
+                    return (b[..n].to_vec(), from);
+                }
+            }
+        })
+        .await
+        .expect("relayed");
+        assert_eq!(got.0, remule_net::socks_udp::wrap(peer, &ping));
+        let ours = got.1;
+        // The peer's answer, relayed back.
+        let answer = vec![0xC5, 0x91, 9];
+        relay
+            .send_to(&remule_net::socks_udp::wrap(peer, &answer), ours)
+            .await
+            .unwrap();
+        let d = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((d.from, d.payload), (peer, answer.clone()));
+        // The same, sent by anyone but the relay: dropped.
+        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        other
+            .send_to(&remule_net::socks_udp::wrap(peer, &answer), ours)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv())
+                .await
+                .is_err()
+        );
     }
 }

@@ -217,6 +217,12 @@ enum Command {
         /// default nobody may.
         #[arg(long)]
         show_shares: bool,
+        /// Connect through this proxy: socks5://host:port, or with a user
+        /// name and password socks5://user:password@host:port; socks4://,
+        /// socks4a:// and http:// alike. Through SOCKS5 the UDP
+        /// datagrams (reasks, Kad, server UDP) go by its relay too.
+        #[arg(long, value_parser = parse_proxy)]
+        proxy: Option<Box<remule_net::proxy::Proxy>>,
     },
     /// Share directories as aMule does: hash new files into known.met and
     /// known2_64.met, and list the shared files.
@@ -469,6 +475,7 @@ fn main() -> ExitCode {
             allow_lan,
             reask,
             show_shares,
+            proxy,
         } => run_async(download::run(download::DownloadArgs {
             links,
             temp,
@@ -493,6 +500,7 @@ fn main() -> ExitCode {
             allow_lan,
             reask,
             show_shares,
+            proxy,
         })),
         Command::Import {
             from,
@@ -638,4 +646,9 @@ fn main() -> ExitCode {
             }
         }
     }
+}
+
+/// `--proxy`, boxed: it is the largest of the commands' arguments.
+fn parse_proxy(url: &str) -> Result<Box<remule_net::proxy::Proxy>, String> {
+    url.parse().map(Box::new)
 }

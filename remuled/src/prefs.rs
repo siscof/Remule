@@ -1353,6 +1353,8 @@ pub struct Switches {
     pub accelerated_publication: bool,
     /// `/ExternalConnect/UseSecIdent`
     pub sec_ident: bool,
+    /// `IsUDPDisabled` (`/eMule/UDPEnable` off).
+    pub udp_disabled: bool,
 }
 
 impl PrefStore {
@@ -1716,6 +1718,7 @@ impl PrefStore {
             ),
             accelerated_publication: self.int(EC_TAG_SERVERS_ED2K_ACCELERATED_PUBLICATION) != 0,
             sec_ident: self.int(EC_TAG_SECURITY_USE_SECIDENT) != 0,
+            udp_disabled: self.int(EC_TAG_CONN_UDP_DISABLE) != 0,
         }
     }
 
@@ -1773,9 +1776,23 @@ impl PrefStore {
         )
     }
 
+    /// `RebindP2PSockets` failed: the ports put back as they were, and
+    /// saved so.
+    pub fn restore_ports(&mut self, tcp: u16, udp: u16) {
+        self.values.insert(EC_TAG_CONN_TCP_PORT, Val::I(tcp.into()));
+        self.values.insert(EC_TAG_CONN_UDP_PORT, Val::I(udp.into()));
+        self.listening = (tcp, udp);
+        self.save(&[EC_TAG_CONN_TCP_PORT, EC_TAG_CONN_UDP_PORT]);
+    }
+
     /// The ports the daemon now holds, its own to keep when asked again.
     pub fn set_listening(&mut self, tcp: u16, udp: u16) {
         self.listening = (tcp, udp);
+    }
+
+    /// `AutoServerlist` (`/eMule/Serverlist`).
+    pub fn auto_serverlist(&self) -> bool {
+        self.int(EC_TAG_SERVERS_AUTO_UPDATE) != 0
     }
 
     /// `GetNetworkED2K`, `GetNetworkKademlia`.

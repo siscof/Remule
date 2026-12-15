@@ -1196,6 +1196,12 @@ pub async fn run_with(
                                     Ok(())
                                 }
                             },
+                            // aMule #1854: a cancel never deletes a
+                            // finished (or finishing) download, however
+                            // late it comes.
+                            FileOp::Delete if queue.can_cancel(&file) == Some(false) => {
+                                Err("Cannot cancel a hashing or finished download.".into())
+                            }
                             FileOp::Delete => {
                                 // `EC_OP_PARTFILE_DELETE`: one not paused
                                 // makes room for the next (`StartNextFile`).

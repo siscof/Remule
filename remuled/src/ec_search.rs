@@ -744,7 +744,8 @@ impl SearchList {
                 ecid,
                 media,
                 hash: r.hash,
-                name: r.name,
+                // `RepairSearchResultFilename`, as `CSearchFile` reads it.
+                name: remule_core::mojibake::repair_search_result_filename(&r.name),
                 size: r.size,
                 sources: Count {
                     ed2k: r.sources,
@@ -785,7 +786,7 @@ impl SearchList {
             ecid,
             media,
             hash: k.hash,
-            name: k.name,
+            name: remule_core::mojibake::repair_search_result_filename(&k.name),
             size: k.size,
             sources: Count {
                 ed2k: 0,

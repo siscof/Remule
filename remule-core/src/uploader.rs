@@ -1517,7 +1517,7 @@ impl Uploader {
         let date = crate::shared::mtime(&std::fs::metadata(path)?);
         let mut s = self.shares.lock().unwrap_or_else(|e| e.into_inner());
         s.share_completed(path, &h, date, unix_now());
-        s.save()
+        s.save(unix_now())
     }
 
     /// Save `known.met` and `clients.met`.
@@ -1527,7 +1527,7 @@ impl Uploader {
         }
         let mut s = self.shares.lock().unwrap_or_else(|e| e.into_inner());
         if s.is_dirty() {
-            s.save()?;
+            s.save(unix_now())?;
         }
         Ok(())
     }

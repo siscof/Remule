@@ -1649,6 +1649,19 @@ impl DownloadQueue {
         self.files.remove(hash).map(|e| e.file)
     }
 
+    /// `CanCancelDownload`: not completing or complete. `None` when the
+    /// file is not here.
+    pub fn can_cancel(&self, hash: &Md4Hash) -> Option<bool> {
+        let e = self.files.get(hash)?;
+        Some(
+            !e.done
+                && !matches!(
+                    e.file.status(),
+                    crate::part_file::Status::Completing | crate::part_file::Status::Complete
+                ),
+        )
+    }
+
     /// Whether the download has completed (moved out of the temp folder);
     /// None when it is not in the queue.
     pub fn is_done(&self, hash: &Md4Hash) -> Option<bool> {
@@ -2793,9 +2806,11 @@ impl DownloadQueue {
         let wants = wants_sources(&self.config, e, s, count, now);
         // `GetDropSlowSources() || (nearCompletion && GetEndgame())`: out of
         // blocks, a slower source's are taken.
-        session.set_endgame(
-            self.config.drop_slow_sources || (self.config.endgame && near_completion(&e.file)),
-        );
+        let near = near_completion(&e.file);
+        session.set_endgame(self.config.drop_slow_sources || (self.config.endgame && near));
+        // Not gated on `Endgame`: requeuing neither cancels another source
+        // nor asks for a block twice.
+        session.set_near_completion(near);
         let mut view = SourceView {
             file: &mut e.file,
             last_part: &mut s.last_part,
@@ -2947,6 +2962,11 @@ impl DownloadQueue {
                 }
                 Event::NoNeededParts => {
                     s.state = SourceState::NoNeededParts;
+                    nothing_needed = true;
+                }
+                // Asked again at the reask time, as a queued source is.
+                Event::Requeue => {
+                    s.state = SourceState::OnQueue;
                     nothing_needed = true;
                 }
                 Event::Starved { speed } => starved = Some(speed),

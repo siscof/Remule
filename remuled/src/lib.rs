@@ -26,10 +26,13 @@
 
 pub mod api_credentials;
 pub mod applog;
+pub mod autostart;
 pub mod bootstrap;
 pub mod chat_store;
 pub mod client;
+pub mod cmdline;
 pub mod config;
+pub mod daemon;
 pub mod dir_watch;
 pub mod disk;
 pub mod ec;
@@ -48,6 +51,7 @@ pub mod graphs;
 pub mod http;
 pub mod instance_lock;
 pub mod kad;
+pub mod logfile;
 /// `ED2KLinks`, read by the client (kept here under its old path).
 pub use ed2k_formats::links_file;
 pub mod onlinesig;

@@ -67,6 +67,26 @@ pub struct ScanResult {
     pub skipped: Vec<(PathBuf, String)>,
 }
 
+/// `KNOWN_DUPLICATE_TTL_SECS`: a record not seen by a scan for this long
+/// (30 days) is dropped from `known.met`; a hash's last record goes to
+/// `knownhistory.met`.
+pub const KNOWN_TTL: u32 = 30 * 24 * 60 * 60;
+
+/// `KNOWN_DUPLICATE_HASH_CAP`: older records kept per hash at most (those
+/// a scan found this session not counted); the newest file times stay.
+pub const DUPLICATE_CAP: usize = 8;
+
+/// What a prune of `known.met` dropped.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Pruned {
+    /// Hashes whose every record went (now in `knownhistory.met`).
+    pub live: usize,
+    /// Older records of a hash, unseen too long or of a hash that went.
+    pub duplicates_ttl: usize,
+    /// Older records over [`DUPLICATE_CAP`] for their hash.
+    pub duplicates_cap: usize,
+}
+
 /// The shared files.
 #[derive(Debug)]
 pub struct SharedFiles {
@@ -95,6 +115,12 @@ pub struct SharedFiles {
     /// `knownhistory.met`: files `known.met` no longer keeps, still known
     /// to have been had (`m_history`).
     history: std::collections::BTreeSet<Md4Hash>,
+    /// Older records of a hash (`m_duplicateFileList`) a scan this
+    /// session found on disk (`m_pinnedDuplicates`): by hash, name and
+    /// time.
+    pinned: std::collections::HashSet<(Md4Hash, String, u32)>,
+    /// A full scan has run this session (`m_initialShareScanComplete`).
+    scanned: bool,
 }
 
 /// A file's upload statistics for a session (`CStatisticFile`): peers
@@ -205,6 +231,8 @@ impl SharedFiles {
             dirs: Vec::new(),
             comments: HashMap::new(),
             history: Default::default(),
+            pinned: Default::default(),
+            scanned: false,
         };
         if let Ok(b) = fs::read(dir.join(ed2k_formats::canceled_met::HISTORY_FILE_NAME)) {
             if let Ok(h) = ed2k_formats::canceled_met::CanceledMet::read(&b) {
@@ -221,7 +249,12 @@ impl SharedFiles {
                     }
                 };
                 for rec in records {
-                    if let Ok(f) = KnownFile::from_record(&rec) {
+                    if let Ok(mut f) = KnownFile::from_record(&rec) {
+                        // Written before `FT_LASTSEEN`: the file's time
+                        // stands in for it.
+                        if f.last_seen == 0 {
+                            f.last_seen = f.date;
+                        }
                         s.push(f);
                     }
                 }
@@ -320,10 +353,19 @@ impl SharedFiles {
                     continue;
                 }
                 let date = mtime(&meta);
-                match self.find_known(&name, date, meta.len()).map(|f| f.hash) {
-                    Some(hash) => {
-                        if let Some(i) = self.by_hash.get(&hash).copied() {
-                            self.records[i].last_seen = now;
+                let size = meta.len();
+                let found = self
+                    .records
+                    .iter()
+                    .rposition(|f| f.date == date && f.size == size && f.name == name);
+                match found {
+                    Some(i) => {
+                        // `FindKnownFile`: the record found is seen now;
+                        // an older record of the hash is kept this session.
+                        self.records[i].last_seen = now;
+                        let hash = self.records[i].hash;
+                        if self.by_hash.get(&hash) != Some(&i) {
+                            self.pinned.insert((hash, name.clone(), date));
                         }
                         // The first copy found stays.
                         self.shared.entry(hash).or_insert(path);
@@ -334,6 +376,7 @@ impl SharedFiles {
             }
         }
         self.dirty |= result.known > 0;
+        self.scanned = true;
         result
     }
 
@@ -602,10 +645,89 @@ impl SharedFiles {
         self.dirty
     }
 
+    /// `PruneDuplicates`, once a scan has run this session: a hash whose
+    /// answering record no scan has seen for [`KNOWN_TTL`] and that is not
+    /// shared is forgotten (all its records), and kept in
+    /// `knownhistory.met`; an older record of a hash goes when unseen as
+    /// long, unless a scan found it this session; past [`DUPLICATE_CAP`]
+    /// of them, the oldest files' go.
+    pub fn prune(&mut self, now: u32) -> Pruned {
+        let mut out = Pruned::default();
+        if !self.scanned {
+            return out;
+        }
+        let cutoff = now.saturating_sub(KNOWN_TTL);
+        let dead: std::collections::HashSet<Md4Hash> = self
+            .by_hash
+            .iter()
+            .filter(|(h, &i)| !self.shared.contains_key(*h) && self.records[i].last_seen < cutoff)
+            .map(|(h, _)| *h)
+            .collect();
+        let mut keep = vec![true; self.records.len()];
+        for (i, f) in self.records.iter().enumerate() {
+            if self.by_hash.get(&f.hash) == Some(&i) {
+                if dead.contains(&f.hash) {
+                    keep[i] = false;
+                    out.live += 1;
+                }
+                continue;
+            }
+            if self.pinned.contains(&(f.hash, f.name.clone(), f.date)) {
+                continue;
+            }
+            if dead.contains(&f.hash) || f.last_seen < cutoff {
+                keep[i] = false;
+                out.duplicates_ttl += 1;
+            }
+        }
+        // The cap on what is left of each hash's older records.
+        let mut buckets: HashMap<Md4Hash, Vec<usize>> = HashMap::new();
+        for (i, f) in self.records.iter().enumerate() {
+            if keep[i]
+                && self.by_hash.get(&f.hash) != Some(&i)
+                && !self.pinned.contains(&(f.hash, f.name.clone(), f.date))
+            {
+                buckets.entry(f.hash).or_default().push(i);
+            }
+        }
+        for (_, mut b) in buckets {
+            if b.len() <= DUPLICATE_CAP {
+                continue;
+            }
+            b.sort_by_key(|&i| std::cmp::Reverse(self.records[i].date));
+            for &i in &b[DUPLICATE_CAP..] {
+                keep[i] = false;
+                out.duplicates_cap += 1;
+            }
+        }
+        if out == Pruned::default() {
+            return out;
+        }
+        let records = std::mem::take(&mut self.records);
+        self.by_hash.clear();
+        for (f, k) in records.into_iter().zip(keep) {
+            if k {
+                self.push(f);
+            }
+        }
+        if !dead.is_empty() {
+            self.history.extend(dead.iter().copied());
+            let met = ed2k_formats::canceled_met::CanceledMet::from_set(&self.history);
+            let _ = write_safe(
+                &self.dir.join(ed2k_formats::canceled_met::HISTORY_FILE_NAME),
+                &met.write(),
+            );
+        }
+        self.dirty = true;
+        out
+    }
+
     /// `CKnownFileList::Save` and the AICH hash sets: write both files,
-    /// each through a temporary file.
-    pub fn save(&mut self) -> io::Result<()> {
+    /// each through a temporary file, the list pruned first as of `now`
+    /// (Unix time).
+    pub fn save(&mut self, now: u32) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
+        self.prune(now);
         let mut met = KnownMet {
             version: VERSION,
             records: self.records.iter().map(KnownFile::to_record).collect(),

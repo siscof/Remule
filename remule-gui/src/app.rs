@@ -824,6 +824,8 @@ pub struct App {
     pub prefs_read: Option<crate::prefs::PrefsEdit>,
     /// `--prefs`: the dialog opened on this page once logged in.
     pub prefs_at_start: Option<crate::prefs::PrefsPage>,
+    /// `--geometry`: placed on the first frame, once the screen is known.
+    pub geometry: Option<crate::geometry::Geometry>,
     /// The download categories, the one shown (0: all), a new one's title.
     pub categories: Vec<remule_ec::model::Category>,
     pub category_shown: u32,
@@ -1043,6 +1045,7 @@ impl App {
             prefs_edit: None,
             prefs_read: None,
             prefs_at_start,
+            geometry: args.geometry,
             categories: Vec::new(),
             category_shown: 0,
             new_category: String::new(),
@@ -1092,7 +1095,10 @@ impl App {
         if let Some(pw) = args.password {
             app.password = pw;
             app.connect();
-        } else if app.settings.remember_password && app.settings.password_digest.is_some() {
+        } else if (app.settings.remember_password && app.settings.password_digest.is_some())
+            || args.skip
+        {
+            // `--skip`: the dialog's saved values as they are, once.
             app.connect();
         }
         let sorting = app.settings.sorting.clone();
@@ -2306,6 +2312,16 @@ fn links_dir() -> Option<std::path::PathBuf> {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.keys_free = !ctx.wants_keyboard_input();
+        if let Some(g) = self.geometry {
+            let screen = ctx.input(|i| i.viewport().monitor_size);
+            // From the right or bottom: once the screen's size is known.
+            let from_end = [g.x, g.y].iter().flatten().any(|o| o.from_end);
+            if screen.is_some() || !from_end {
+                let (x, y) = g.position(screen.map_or((0.0, 0.0), |s| (s.x, s.y)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
+                self.geometry = None;
+            }
+        }
         crate::bars::SHOW_PERCENT.store(
             self.settings.show_percent,
             std::sync::atomic::Ordering::Relaxed,

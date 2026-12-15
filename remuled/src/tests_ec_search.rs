@@ -2487,3 +2487,21 @@ async fn the_union_mirror_follows_a_partial_search_daemon() {
         .unwrap()
         .unwrap();
 }
+
+/// `RepairSearchResultFilename`: a name whose UTF-8 was encoded again
+/// arrives repaired, from a server and from Kad alike.
+#[test]
+fn double_encoded_names_are_repaired() {
+    let now = Instant::now();
+    let mut list = SearchList::default();
+    local(&mut list, now);
+    list.server_results(vec![result(1, "Ã©tÃ©.mp3", 100, 1, 0)]);
+    assert_eq!(list.results()[0].name, "été.mp3");
+    let mut list = SearchList::default();
+    let plan = list
+        .plan(Kind::Kad, &SearchParams::new("film"), KAD)
+        .unwrap();
+    list.begin(&plan, Some(7), now);
+    list.kad_result(7, keyword(5, "cafÃ©.avi", 4));
+    assert_eq!(list.results()[0].name, "café.avi");
+}

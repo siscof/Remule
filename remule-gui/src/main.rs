@@ -25,6 +25,8 @@ mod collection;
 mod desktop;
 mod details;
 mod fmt;
+mod geometry;
+mod handlers;
 mod links;
 mod local;
 mod pages;
@@ -43,6 +45,16 @@ pub struct Args {
     pub prefs: Option<prefs::PrefsPage>,
     /// Links to add once logged in.
     pub links: Vec<String>,
+    /// `-s`/`--skip`: connect with the saved settings at once, without
+    /// waiting at the connection dialog (once: a failure shows it).
+    pub skip: bool,
+    /// `--geometry`: the window's size and place.
+    pub geometry: Option<geometry::Geometry>,
+    /// `--configure-protocols`, `--configure-file-assoc`: what to make
+    /// remule-gui open, or no longer; then exit.
+    pub configure: Vec<(desktop::Target, bool)>,
+    /// `--configure-autostart`: started at login or not; then exit.
+    pub autostart: Option<bool>,
 }
 
 /// A collection file named on the command line: a path, or a `file://`
@@ -117,6 +129,34 @@ fn parse_from(args: impl Iterator<Item = String>) -> Result<Args, String> {
                 )
             }
             "-P" | "--password" => a.password = Some(value()?),
+            "-s" | "--skip" => a.skip = true,
+            "--configure-protocols" => {
+                let v = value()?;
+                a.configure.extend(handlers::parse_protocols(&v).ok_or_else(|| {
+                    "--configure-protocols is on, off, ed2k:on, ed2k:off, magnet:on or magnet:off"
+                        .to_owned()
+                })?)
+            }
+            "--configure-autostart" => {
+                let v = value()?;
+                a.autostart = Some(
+                    handlers::parse_autostart(&v)
+                        .ok_or_else(|| "--configure-autostart is on or off".to_owned())?,
+                )
+            }
+            "--configure-file-assoc" => {
+                let v = value()?;
+                a.configure.extend(
+                    handlers::parse_file_assoc(&v)
+                        .ok_or_else(|| "--configure-file-assoc is on or off".to_owned())?,
+                )
+            }
+            "--geometry" => {
+                let v = value()?;
+                a.geometry = Some(geometry::parse(&v).ok_or_else(|| {
+                    "--geometry is [=]<width>x<height>[{+-}<x>{+-}<y>]".to_owned()
+                })?)
+            }
             "--page" => a.page = Some(match value()?.as_str() {
                 "networks" => worker::Page::Networks,
                 "searches" => worker::Page::Searches,
@@ -138,7 +178,7 @@ fn parse_from(args: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "--help" => {
                 return Err(
-                    "usage: remule-gui [-h HOST] [-p PORT] [-P PASSWORD] [--page PAGE] [--prefs PREFS_PAGE]"
+                    "usage: remule-gui [-h HOST] [-p PORT] [-P PASSWORD] [-s] [--geometry WxH+X+Y] [--configure-protocols on|off] [--configure-file-assoc on|off] [--configure-autostart on|off] [--page PAGE] [--prefs PREFS_PAGE]"
                         .into(),
                 )
             }
@@ -156,10 +196,25 @@ fn main() -> eframe::Result {
             std::process::exit(2);
         }
     };
+    // One-shots: done, and out.
+    if !args.configure.is_empty() || args.autostart.is_some() {
+        let done = handlers::configure(&args.configure)
+            .and_then(|()| args.autostart.map_or(Ok(()), desktop::set_start_at_login));
+        match done {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("Could not register remule-gui: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    let size = args
+        .geometry
+        .map_or([1180.0, 720.0], |g| [g.width as f32, g.height as f32]);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("remule")
-            .with_inner_size([1180.0, 720.0])
+            .with_inner_size(size)
             .with_min_inner_size([760.0, 420.0])
             .with_icon(std::sync::Arc::new(tray::window_icon())),
         ..Default::default()
@@ -217,5 +272,6 @@ mod tests {
         );
         assert!(parse(&["http://example.org"]).is_err());
         assert!(parse(&["--page=shared"]).unwrap().page.is_some());
+        assert!(parse(&["-s"]).unwrap().skip && !parse(&[]).unwrap().skip);
     }
 }

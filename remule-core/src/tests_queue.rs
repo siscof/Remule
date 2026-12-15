@@ -627,7 +627,7 @@ fn a_queued_source_calls_back_with_a_slot() {
 
 #[test]
 fn sources_that_fail_are_dropped_for_a_while() {
-    let (_dir, d, h, q) = setup("q-dead");
+    let (dir, d, h, q) = setup("q-dead");
     let mut w = World::new(q);
     let mut nofile = seeder_at(1, &d, &h, PartStatus::Complete);
     nofile.no_file = true;
@@ -655,9 +655,24 @@ fn sources_that_fail_are_dropped_for_a_while() {
         "{dropped:?}"
     );
     assert_eq!(w.q.source_count(&h.ed2k), 0);
+    // Another download: the unreachable one is dead for it too (the client
+    // list's), the one that lacked the first file is not (that download's).
+    let other = Md4Hash([0x99; 16]);
+    assert!(w
+        .q
+        .add_file(PartFile::create(&dir.temp(), "other.bin", other, SIZE).unwrap()));
+    assert_eq!(
+        refused(&w.q.add_source(other, b, Origin::Kad, w.now)),
+        Some("on the dead source list")
+    );
+    assert!(!w.q.add_source(other, a, Origin::Kad, w.now).is_empty());
     // Not taken back until the dead delay is over.
-    assert!(w.q.add_source(h.ed2k, b, Origin::Kad, w.now).is_empty());
-    let later = w.now + w.q.config().dead_delay + Duration::from_secs(1);
+    assert_eq!(
+        refused(&w.q.add_source(h.ed2k, b, Origin::Kad, w.now)),
+        Some("on the dead source list")
+    );
+    let later =
+        w.now + crate::dead_sources::DeadSources::delay(false, false) + Duration::from_secs(1);
     w.q.tick(later);
     assert!(!w.q.add_source(h.ed2k, b, Origin::Kad, later).is_empty());
 }
@@ -2388,11 +2403,20 @@ const ENDGAME_SIZE: u64 = 4 * PARTSIZE + 12_345;
 /// `Endgame`, the fast one takes the stalled blocks at the end and the
 /// file completes; without, it stops and the file waits on the slow one.
 fn endgame_run(on: bool) -> (TempDir, World, Md4Hash, SocketAddrV4) {
-    let dir = TempDir::new(if on { "q-endgame" } else { "q-no-endgame" });
+    endgame_run_with(on, false)
+}
+
+fn endgame_run_with(on: bool, drop_slow: bool) -> (TempDir, World, Md4Hash, SocketAddrV4) {
+    let dir = TempDir::new(match (on, drop_slow) {
+        (true, _) => "q-endgame",
+        (false, false) => "q-no-endgame",
+        (false, true) => "q-drop-slow",
+    });
     let d = Arc::new(data(ENDGAME_SIZE, 23));
     let h = Arc::new(hashes(&d));
     let mut c = config(&dir);
     c.endgame = on;
+    c.drop_slow_sources = drop_slow;
     let mut q = DownloadQueue::new(c);
     let pf = PartFile::create(&dir.temp(), "test file.bin", h.ed2k, ENDGAME_SIZE).unwrap();
     assert!(q.add_file(pf));
@@ -2423,6 +2447,15 @@ fn the_endgame_takes_a_slow_sources_blocks() {
     );
 }
 
+/// `DropSlowSources`: with the endgame off, a slower source's blocks are
+/// taken all the same.
+#[test]
+fn dropping_slow_sources_takes_their_blocks_without_the_endgame() {
+    let (_dir, mut w, _, _) = endgame_run_with(false, true);
+    w.tick_until(5, World::completed);
+    assert_eq!(w.q.stats().received, ENDGAME_SIZE);
+}
+
 #[test]
 fn without_the_endgame_a_slow_source_keeps_its_blocks() {
     let (_dir, mut w, _, _) = endgame_run(false);
@@ -2449,7 +2482,10 @@ fn without_obfuscation_support_sources_that_require_it_are_refused() {
     let mut needs = s.endpoint();
     needs.crypt = crypt::SUPPORTED | crypt::REQUESTED | crypt::REQUIRED;
     let now = Instant::now();
-    assert!(q.add_source(h.ed2k, needs, Origin::Manual, now).is_empty());
+    assert_eq!(
+        refused(&q.add_source(h.ed2k, needs, Origin::Manual, now)),
+        Some("encryption settings do not match")
+    );
     assert_eq!(q.source_count(&h.ed2k), 0);
     let mut asks = s.endpoint();
     asks.crypt = crypt::SUPPORTED | crypt::REQUESTED;
@@ -2750,4 +2786,12 @@ fn kad_notes_are_listed_with_the_comments() {
     assert_eq!(q.progress()[0].comments.len(), 1, "filtered");
     q.set_kad_notes_searching(h.ed2k, false);
     assert!(!q.progress()[0].kad_comment_searching);
+}
+
+/// Why `add_source` refused a source (`LogDroppedSource`), if it did.
+fn refused(actions: &[Action]) -> Option<&'static str> {
+    actions.iter().find_map(|a| match a {
+        Action::Report(Report::SourceRefused { why, .. }) => Some(*why),
+        _ => None,
+    })
 }

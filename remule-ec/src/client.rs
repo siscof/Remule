@@ -193,7 +193,8 @@ impl Client {
 
         // Capabilities, as CECLoginPacket. Deliberately not advertised:
         // CAN_NOTIFY (we never read unsolicited packets), CAN_PARTIAL_UPDATE /
-        // CAN_PARTIAL_SEARCH (every FULL reply is then the complete state) and
+        // CAN_PARTIAL_SEARCH (every FULL reply is then the complete state;
+        // `capabilities` may ask for them) and
         // CAN_MULTI_SEARCH (one search at a time, on the legacy sentinel id).
         let mut req = Packet::new(EC_OP_AUTH_REQ)
             .with(Tag::string(EC_TAG_CLIENT_NAME, &opts.client_name))

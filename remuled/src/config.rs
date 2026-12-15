@@ -531,6 +531,11 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
             ConfFile::new()
         }
     };
+    let mut conf = conf;
+    migrate_exec_on_completion(dir, &mut conf);
+    bump_max_conn_per_five(dir, &mut conf);
+    migrate_udp_disable(dir, &mut conf);
+    let conf = conf;
     let prefs = Preferences::read(&conf);
     let filter_lan = conf
         .get("/eMule/FilterLanIPs")
@@ -713,6 +718,11 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
             state: conf_int(&conf, "/eMule/SmartIdState").map_or(0, |v| v.clamp(0, 3) as u8),
         },
         kad_strict_aich: conf_int(&conf, "/eMule/KadStrictAichPublishers").is_some_and(|v| v != 0),
+        remember_searches: conf_int(&conf, "/eMule/SearchHistoryEnabled").is_none_or(|v| v != 0),
+        sleep_mode: crate::power::SleepMode::load(&conf),
+        kad_udp_key: kad_udp_key(dir, &conf),
+        drop_slow_sources: conf_int(&conf, "/eMule/DropSlowSources").is_some_and(|v| v != 0),
+        crypt_padding: crypt_padding(&conf),
         accelerated_publication: conf_int(&conf, "/eMule/ED2KAcceleratedPublication")
             .is_none_or(|v| v != 0),
         kad_protocol10: conf_int(&conf, "/eMule/KadProtocol10").is_none_or(|v| v != 0),
@@ -763,6 +773,109 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
 
 /// `amule.conf` read again, changed by `f` and written back: for what the
 /// daemon itself changes while it runs.
+/// aMule 2.x's `ExecOnCompletion` and `ExecOnCompletionCommand`, taken as
+/// the download-completed event's core switch and command where those are
+/// not set (`CPreferences::LoadAllItems` assigns them as their defaults),
+/// then removed, here and in `amule.conf`.
+pub fn migrate_exec_on_completion(dir: &Path, conf: &mut ConfFile) {
+    let on = conf.get("/eMule/ExecOnCompletion").map(str::to_owned);
+    let cmd = conf
+        .get("/eMule/ExecOnCompletionCommand")
+        .map(str::to_owned);
+    if on.is_none() && cmd.is_none() {
+        return;
+    }
+    let edit = |c: &mut ConfFile| {
+        if let Some(v) = &on {
+            let key = "/UserEvents/DownloadCompleted/CoreEnabled";
+            if c.get(key).is_none() {
+                let set = ed2k_formats::amule_conf::parse_long(v).is_some_and(|n| n != 0);
+                c.set(key, if set { "1" } else { "0" });
+            }
+            c.remove("/eMule/ExecOnCompletion");
+        }
+        if let Some(v) = &cmd {
+            let key = "/UserEvents/DownloadCompleted/CoreCommand";
+            if c.get(key).is_none() {
+                c.set(key, v);
+            }
+            c.remove("/eMule/ExecOnCompletionCommand");
+        }
+    };
+    edit(conf);
+    if let Err(e) = update_conf(dir, edit) {
+        tracing::warn!("{e}");
+    }
+}
+
+/// `CryptoPaddingLenght` as aMule loads it: 254 by default, kept in a byte,
+/// and past 254 a random length below it.
+fn crypt_padding(conf: &ConfFile) -> u8 {
+    match conf_int(conf, "/Obfuscation/CryptoPaddingLenght") {
+        None => remule_net::conn::DEFAULT_MAX_PADDING,
+        Some(v) => {
+            let v = v as u8;
+            if v > 254 {
+                rand::random::<u8>() % 254
+            } else {
+                v
+            }
+        }
+    }
+}
+
+/// "Preserve old value of UDPDisable": an older profile's
+/// `/eMule/UDPDisable` becomes `UDPEnable`'s opposite, and is removed.
+pub fn migrate_udp_disable(dir: &Path, conf: &mut ConfFile) {
+    let Some(v) = conf.get("/eMule/UDPDisable").map(str::to_owned) else {
+        return;
+    };
+    let disabled = ed2k_formats::amule_conf::parse_long(&v).is_some_and(|n| n != 0);
+    let edit = |c: &mut ConfFile| {
+        c.set("/eMule/UDPEnable", if disabled { "0" } else { "1" });
+        c.remove("/eMule/UDPDisable");
+    };
+    edit(conf);
+    if let Err(e) = update_conf(dir, edit) {
+        tracing::warn!("{e}");
+    }
+}
+
+/// The one-time bump of `MaxConnectionsPerFiveSeconds`' default from 20 to
+/// 50: a profile without `MaxConPerFiveDefaultBumped` that still holds 20
+/// gets 50, and the marker, so a 20 the user sets later stays.
+pub fn bump_max_conn_per_five(dir: &Path, conf: &mut ConfFile) {
+    if conf.get("/eMule/MaxConPerFiveDefaultBumped").is_some() {
+        return;
+    }
+    let bump = conf_int(conf, "/eMule/MaxConnectionsPerFiveSeconds") == Some(20);
+    let edit = |c: &mut ConfFile| {
+        if bump {
+            c.set("/eMule/MaxConnectionsPerFiveSeconds", "50");
+        }
+        c.set("/eMule/MaxConPerFiveDefaultBumped", "1");
+    };
+    edit(conf);
+    if let Err(e) = update_conf(dir, edit) {
+        tracing::warn!("{e}");
+    }
+}
+
+/// `CryptoKadUDPKey`: as stored, or (aMule's default, `GetRandomUint32`)
+/// made now and saved, so it stays the same from one start to the next.
+pub fn kad_udp_key(dir: &Path, conf: &ConfFile) -> u32 {
+    if let Some(k) = conf_int(conf, "/Obfuscation/CryptoKadUDPKey") {
+        return k as u32;
+    }
+    let k: u32 = rand::random();
+    if let Err(e) = update_conf(dir, |c| {
+        c.set("/Obfuscation/CryptoKadUDPKey", &k.to_string())
+    }) {
+        tracing::warn!("{e}");
+    }
+    k
+}
+
 pub fn update_conf(dir: &Path, f: impl FnOnce(&mut ConfFile)) -> Result<(), String> {
     let mut conf = match std::fs::read(dir.join("amule.conf")) {
         Ok(b) => ConfFile::from_bytes(&b),
@@ -923,6 +1036,10 @@ fn ec_settings(
     };
     Some(EcSettings {
         addr: SocketAddrV4::new(ip, prefs.ec_port as u16),
+        only_uploading_clients: conf
+            .get("/ExternalConnect/TransmitOnlyUploadingClients")
+            .and_then(ed2k_formats::amule_conf::parse_long)
+            .is_some_and(|v| v != 0),
         interface: conf
             .get("/ExternalConnect/ECNetworkInterface")
             .map(str::trim)

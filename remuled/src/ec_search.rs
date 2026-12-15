@@ -78,6 +78,9 @@ pub mod download_status {
     pub const NEW: u8 = 0;
     pub const DOWNLOADED: u8 = 1;
     pub const QUEUED: u8 = 2;
+    pub const CANCELED: u8 = 3;
+    /// Cancelled once, downloading again.
+    pub const QUEUED_CANCELED: u8 = 4;
 }
 
 /// `CSearchSourceCount`: the eD2k counts add up, Kad's is the largest seen.
@@ -168,6 +171,31 @@ impl Media {
             }
         }
         m
+    }
+
+    /// As a result's file tags (`FT_MEDIA_*`), each value told.
+    pub fn file_tags(&self) -> Vec<ed2k_codec::Tag> {
+        use ed2k_types::tags::FileTag;
+        let mut out = Vec::new();
+        for (id, v) in [
+            (FileTag::MediaLength, self.length),
+            (FileTag::MediaBitrate, self.bitrate),
+        ] {
+            if v != 0 {
+                out.push(ed2k_codec::Tag::new(id as u8, ed2k_codec::TagValue::U32(v)));
+            }
+        }
+        for (id, v) in [
+            (FileTag::MediaCodec, &self.codec),
+            (FileTag::MediaArtist, &self.artist),
+            (FileTag::MediaAlbum, &self.album),
+            (FileTag::MediaTitle, &self.title),
+        ] {
+            if !v.is_empty() {
+                out.push(ed2k_codec::Tag::string(id as u8, v.as_str()));
+            }
+        }
+        out
     }
 
     /// What `other` tells that this does not.
@@ -408,6 +436,19 @@ fn parser_error(e: impl std::fmt::Display) -> String {
 }
 
 impl SearchList {
+    /// A search read back from `StoredSearches.met`: over, with its
+    /// results (a Kad part cannot outlive the restart).
+    pub fn restored(kind: Kind, results: Vec<SearchFile>) -> SearchList {
+        SearchList {
+            results,
+            kind,
+            current: true,
+            ed2k_finished: true,
+            kad_finished: true,
+            ..Default::default()
+        }
+    }
+
     /// A result's `CECID`: unique across every search, as aMule's are.
     fn ecid(&mut self) -> u32 {
         crate::ec_shared::next_ecid()
@@ -1179,6 +1220,8 @@ struct ByIdSearch {
     /// A "View Files" browse of one peer (`RegisterBrowseSearch`), not a
     /// query.
     browse: Option<Browse>,
+    /// When it started, seconds since 1970 (`m_searchStartTimes`).
+    started_unix: u64,
 }
 
 /// `SearchType::BrowseSearch`, as `EC_TAG_SEARCH_LIFECYCLE_KIND` gives it.
@@ -1232,6 +1275,87 @@ pub struct Searches {
     next_id: u32,
     /// `s_ecSearches.Current()`: the last started.
     current: u32,
+    /// Changed since last saved (`m_storedSearchesDirty`).
+    dirty: bool,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// A result read back (`CSearchFile::LoadFromFile`), with a new ECID; its
+/// children name it as their parent.
+fn restored_result(
+    r: &ed2k_formats::stored_searches::StoredResult,
+    parent: Option<u32>,
+) -> SearchFile {
+    let count = |n: u32| match (r.network_sources, r.kademlia) {
+        (Some((e, k)), _) if n == r.sources => Count { ed2k: e, kad: k },
+        (_, true) => Count { ed2k: 0, kad: n },
+        _ => Count { ed2k: n, kad: 0 },
+    };
+    let ecid = crate::ec_shared::next_ecid();
+    SearchFile {
+        ecid,
+        hash: r.hash,
+        name: r.name.clone(),
+        size: r.size,
+        sources: count(r.sources),
+        complete: count(r.complete_sources),
+        rating: r.rating.max(0) as u8,
+        clients: r
+            .clients
+            .iter()
+            .map(|c| SocketAddrV4::new(Ipv4Addr::from(c.ip.to_le_bytes()), c.port))
+            .collect(),
+        children: r
+            .children
+            .iter()
+            .map(|c| restored_result(c, Some(ecid)))
+            .collect(),
+        parent,
+        media: Media::of_tags(&r.tags),
+        kad_aich: None,
+        kad_notes: Vec::new(),
+        notes_shown: Vec::new(),
+        kad_comment_searching: false,
+        directory: r.directory.clone(),
+        client: (r.client_id != 0 || r.client_port != 0).then_some((r.client_id, r.client_port)),
+    }
+}
+
+/// A result as `StoredSearches.met` keeps it (`CSearchFile::WriteToFile`).
+fn stored_result(f: &SearchFile, kind: Kind) -> ed2k_formats::stored_searches::StoredResult {
+    use ed2k_formats::stored_searches::{ResultClient, StoredResult};
+    let mut r = StoredResult::new(f.hash, f.name.clone(), f.size);
+    r.sources = f.sources.total();
+    r.complete_sources = f.complete.total();
+    // An All search's split by network, kept when it adds up.
+    if kind == Kind::All && f.sources.ed2k.saturating_add(f.sources.kad) == r.sources {
+        r.network_sources = Some((f.sources.ed2k, f.sources.kad));
+    }
+    r.rating = f.rating as i8;
+    r.tags = f.media.file_tags();
+    r.kademlia = kind == Kind::Kad || (f.sources.ed2k == 0 && f.sources.kad != 0);
+    r.directory = f.directory.clone();
+    if let Some((id, port)) = f.client {
+        r.client_id = id;
+        r.client_port = port;
+    }
+    r.clients = f
+        .clients
+        .iter()
+        .map(|a| ResultClient {
+            ip: u32::from_le_bytes(a.ip().octets()),
+            port: a.port(),
+            server_ip: 0,
+            server_port: 0,
+        })
+        .collect();
+    r.children = f.children.iter().map(|c| stored_result(c, kind)).collect();
+    r
 }
 
 /// What a connection brings to a search request.
@@ -1243,6 +1367,9 @@ pub struct Ctx {
     pub union: bool,
     /// The last search it started (`m_currentSearchId`), 0 for none.
     pub current: u32,
+    /// It reads a result missing from the union poll as unchanged
+    /// (`EC_TAG_CAN_PARTIAL_SEARCH`).
+    pub partial: bool,
 }
 
 impl Searches {
@@ -1259,8 +1386,24 @@ impl Searches {
                 params: SearchParams::default(),
                 list,
                 browse: None,
+                started_unix: unix_now(),
             },
         );
+    }
+
+    /// A search by ID's lifecycle, for tests.
+    #[cfg(test)]
+    pub(crate) fn restored_lifecycle(&self, id: u32) -> Option<Lifecycle> {
+        self.by_id
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.list.lifecycle())
+    }
+
+    /// The ID the next search would take, for tests.
+    #[cfg(test)]
+    pub(crate) fn next_search_id(&self) -> u32 {
+        self.next_id.wrapping_add(1).max(1)
     }
 
     /// Whether the search by this ID still waits for the server.
@@ -1312,6 +1455,7 @@ impl Searches {
                     addr,
                     status: browse_status::IN_PROGRESS,
                 }),
+                started_unix: unix_now(),
             },
         );
         self.by_id.truncate(MAX_EC_SEARCHES);
@@ -1408,6 +1552,7 @@ impl Searches {
 
     /// The server's answer, for the search whose eD2k part waits for it.
     pub fn server_results(&mut self, results: Vec<SearchResult>) {
+        self.dirty = true;
         if let Some(l) = self.all_mut().find(|l| l.ed2k_running()) {
             l.server_results(results);
         }
@@ -1415,6 +1560,7 @@ impl Searches {
 
     /// Results from a server asked over UDP, for the search that asked it.
     pub fn udp_results(&mut self, from: Ipv4Addr, results: Vec<SearchResult>) {
+        self.dirty = true;
         for l in self.all_mut() {
             if l.udp_results(from, results.clone()) {
                 return;
@@ -1435,6 +1581,7 @@ impl Searches {
     }
 
     pub fn kad_result(&mut self, search: u32, k: KeywordResult) {
+        self.dirty = true;
         for l in self.all_mut() {
             if l.kad_id == Some(search) {
                 l.kad_result(search, k);
@@ -1453,6 +1600,108 @@ impl Searches {
         for l in self.all_mut() {
             l.poll(now);
         }
+    }
+
+    /// `LoadSearches`' commit: the stored searches back, finished, with
+    /// their results and start parameters; new searches take IDs after
+    /// theirs.
+    pub fn restore(&mut self, stored: Vec<ed2k_formats::stored_searches::StoredSearch>) {
+        for st in stored {
+            let kind = match st.kind {
+                1 => Kind::Global,
+                2 => Kind::Kad,
+                5 => Kind::All,
+                _ => Kind::Local,
+            };
+            let p = st.params.clone().unwrap_or_default();
+            let params = SearchParams {
+                query: st.query.clone(),
+                extension: p.extension,
+                min_size: p.min_size,
+                max_size: p.max_size,
+                availability: p.availability.into(),
+                min_bitrate: p.min_bitrate.into(),
+                min_length: p.min_length.into(),
+                codec: p.codec,
+                title: p.title,
+                album: p.album,
+                artist: p.artist,
+                ..SearchParams::default()
+            };
+            if st.id != 0xffff_ffff && st.id & 0x8000_0000 == 0 {
+                self.next_id = self.next_id.max(st.id);
+            }
+            let results = st
+                .results
+                .iter()
+                .map(|r| restored_result(r, None))
+                .collect();
+            self.by_id.push(ByIdSearch {
+                id: st.id,
+                name: st.query,
+                type_text: p.file_type,
+                params,
+                list: SearchList::restored(kind, results),
+                browse: None,
+                started_unix: st.start_time,
+            });
+        }
+        // Most recently used first, as kept.
+        self.by_id
+            .sort_by_key(|s| std::cmp::Reverse(s.started_unix));
+        self.by_id.truncate(MAX_EC_SEARCHES);
+    }
+
+    /// `StoreSearchesIfDirty`'s question: changed since asked last.
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    /// What `StoreSearches` writes: the searches by ID (browses left out),
+    /// oldest first, the most recent [`MAX_SEARCHES`] with at most
+    /// [`MAX_RESULTS`] results each.
+    ///
+    /// [`MAX_SEARCHES`]: ed2k_formats::stored_searches::MAX_SEARCHES
+    /// [`MAX_RESULTS`]: ed2k_formats::stored_searches::MAX_RESULTS
+    pub fn stored(&self) -> Vec<ed2k_formats::stored_searches::StoredSearch> {
+        use ed2k_formats::stored_searches::{
+            StoredParams, StoredSearch, MAX_RESULTS, MAX_SEARCHES,
+        };
+        let mut v: Vec<&ByIdSearch> = self.by_id.iter().filter(|s| s.browse.is_none()).collect();
+        v.sort_by_key(|s| (s.started_unix, s.id));
+        let skip = v.len().saturating_sub(MAX_SEARCHES);
+        v.into_iter()
+            .skip(skip)
+            .map(|s| {
+                let p = &s.params;
+                StoredSearch {
+                    id: s.id,
+                    query: s.name.clone(),
+                    kind: s.list.kind() as u8,
+                    start_time: s.started_unix,
+                    params: Some(StoredParams {
+                        file_type: s.type_text.clone(),
+                        extension: p.extension.clone(),
+                        min_size: p.min_size,
+                        max_size: p.max_size,
+                        availability: p.availability.min(u32::MAX.into()) as u32,
+                        min_bitrate: p.min_bitrate.min(u32::MAX.into()) as u32,
+                        min_length: p.min_length.min(u32::MAX.into()) as u32,
+                        codec: p.codec.clone(),
+                        title: p.title.clone(),
+                        album: p.album.clone(),
+                        artist: p.artist.clone(),
+                    }),
+                    results: s
+                        .list
+                        .results()
+                        .iter()
+                        .take(MAX_RESULTS)
+                        .map(|f| stored_result(f, s.list.kind()))
+                        .collect(),
+                }
+            })
+            .collect()
     }
 
     /// The searches by ID in ID order, as `GetKnownSearchIds` gives them.
@@ -1563,10 +1812,12 @@ impl Searches {
                 params,
                 list,
                 browse: None,
+                started_unix: unix_now(),
             },
         );
         self.by_id.truncate(MAX_EC_SEARCHES);
         self.current = id;
+        self.dirty = true;
         let s = &self.by_id[0];
         let p = reply(
             EC_OP_STRINGS,
@@ -1722,6 +1973,7 @@ impl Searches {
                         kad = s.list.stop();
                     }
                     self.by_id.retain(|s| s.id != id);
+                    self.dirty = true;
                     if self.current == id {
                         self.current = 0;
                     }

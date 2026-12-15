@@ -983,6 +983,9 @@ impl App {
             self.settings.stats_site_url.clone(),
         );
         let here = crate::local::daemon_is_here(&self.settings.host);
+        // Where the daemon's folders are from here (`LocalDirectory`).
+        let maps = self.settings.path_mappings.clone();
+        let dir = |remote: &str| crate::local::local_dir(here, &maps, remote);
         // The category tab shown: its downloads only (0, "All": every one).
         let shown: Vec<PartFile> = self
             .downloads
@@ -1183,20 +1186,18 @@ impl App {
                         }
                         // `MP_SHOWINFOLDER`: a completed file's folder,
                         // where the daemon is this machine.
-                        let folder = here
-                            .then(|| {
-                                crate::local::completed_file(f.is_complete(), &f.path, &f.name)
-                            })
-                            .flatten()
-                            .filter(|p| p.exists())
-                            .map(|_| std::path::PathBuf::from(&f.path));
+                        let folder = dir(&f.path).and_then(|d| {
+                            crate::local::completed_file(f.is_complete(), &d, &f.name)
+                                .filter(|p| p.exists())
+                                .map(|_| std::path::PathBuf::from(&d))
+                        });
                         if ui
                             .add_enabled(
                                 folder.is_some(),
                                 egui::Button::new("Show in file manager"),
                             )
                             .on_disabled_hover_text(
-                                "Only a completed file, with a daemon on this machine",
+                                "Only a completed file, with a daemon on this machine or a path mapping",
                             )
                             .clicked()
                         {
@@ -1267,7 +1268,7 @@ impl App {
             // `CDownloadListCtrl::OnItemActivated`: the file opened (or
             // previewed) when it can be, its details otherwise.
             let f = &shown[i];
-            match openable_download(f, here) {
+            match openable_download(f, dir(&f.path)) {
                 Some(p) => preview = Some(p),
                 None => details = Some(f.clone()),
             }
@@ -1477,6 +1478,9 @@ impl App {
         let mut open_folder: Option<std::path::PathBuf> = None;
         let mut add_asked = false;
         let here = crate::local::daemon_is_here(&self.settings.host);
+        // Where the daemon's folders are from here (`LocalDirectory`).
+        let maps = self.settings.path_mappings.clone();
+        let dir = |remote: &str| crate::local::local_dir(here, &maps, remote);
         ui.horizontal(|ui| {
             for c in &self.categories {
                 let (name, color) = if c.index == 0 {
@@ -1524,8 +1528,8 @@ impl App {
                     }
                     // `MP_SHOWINFOLDER`: the category's folder, where the
                     // daemon is this machine.
-                    let folder = std::path::PathBuf::from(&c.path);
-                    let can = here && !c.path.is_empty() && folder.is_dir();
+                    let folder = std::path::PathBuf::from(dir(&c.path).unwrap_or_default());
+                    let can = !folder.as_os_str().is_empty() && folder.is_dir();
                     if ui
                         .add_enabled(can, egui::Button::new("Show in file manager"))
                         .on_disabled_hover_text(
@@ -2617,6 +2621,71 @@ impl App {
         }
     }
 
+    /// The path mappings (amulegui's Preferences, "Path mappings"): each a
+    /// daemon folder and where it is reached here; kept once saved, a
+    /// remote prefix's trailing separators trimmed, an empty row dropped.
+    pub fn path_mappings_window(&mut self, ctx: &egui::Context) {
+        let Some(edit) = self.path_mappings_edit.as_mut() else {
+            return;
+        };
+        let (mut open, mut save, mut close) = (true, false, false);
+        egui::Window::new("Path mappings")
+            .open(&mut open)
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.label(
+                    "With the daemon on another machine, its folders as this machine reaches \
+                     them (a mounted share): files are then opened and shown from here.",
+                );
+                let mut remove = None;
+                egui::Grid::new("path_mappings")
+                    .num_columns(3)
+                    .show(ui, |ui| {
+                        ui.strong("Daemon folder");
+                        ui.strong("Here");
+                        ui.end_row();
+                        for (i, m) in edit.iter_mut().enumerate() {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut m.remote)
+                                    .hint_text("/srv/amule/Incoming"),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut m.local)
+                                    .hint_text("/mnt/amule/Incoming"),
+                            );
+                            if ui.button("Remove").clicked() {
+                                remove = Some(i);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                if let Some(i) = remove {
+                    edit.remove(i);
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Add").clicked() {
+                        edit.push(crate::local::PathMapping {
+                            remote: String::new(),
+                            local: String::new(),
+                        });
+                    }
+                    if ui.button("Save").clicked() {
+                        save = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if save {
+            if let Some(edit) = self.path_mappings_edit.take() {
+                self.settings.path_mappings = crate::local::kept_mappings(edit);
+            }
+        } else if close || !open {
+            self.path_mappings_edit = None;
+        }
+    }
+
     /// `KadDlg`'s contact distribution: how the routing table's contacts
     /// spread over the ID space (by the twelve most significant ID bits,
     /// here in 64 groups), the verified ones darker, our own ID marked.
@@ -2963,6 +3032,9 @@ impl App {
             self.settings.stats_site_url.clone(),
         );
         let here = crate::local::daemon_is_here(&self.settings.host);
+        // Where the daemon's folders are from here (`LocalDirectory`).
+        let maps = self.settings.path_mappings.clone();
+        let dir = |remote: &str| crate::local::local_dir(here, &maps, remote);
         let can_delete = self.can_delete_complete();
         let shared_shown: Vec<SharedFile> = self
             .shared
@@ -3004,12 +3076,14 @@ impl App {
                     }
                     // The file, or its folder, opened by the desktop: with
                     // a daemon on this machine, and the file there.
-                    let file = here
-                        .then(|| std::path::Path::new(&f.path).join(&f.name))
-                        .filter(|p| !f.path.is_empty() && p.exists());
+                    let local = dir(&f.path);
+                    let file = local
+                        .as_ref()
+                        .map(|d| std::path::Path::new(d).join(&f.name))
+                        .filter(|p| p.exists());
                     for (label, target) in [
                         ("Open", file.clone()),
-                        ("Open folder", file.as_ref().map(|_| std::path::PathBuf::from(&f.path))),
+                        ("Open folder", file.as_ref().and(local.as_ref()).map(std::path::PathBuf::from)),
                     ] {
                         if ui
                             .add_enabled(target.is_some(), egui::Button::new(label))
@@ -3031,8 +3105,8 @@ impl App {
                     // downloaded, read where the daemon keeps it (so only
                     // with a daemon on this machine).
                     if crate::collection::is_collection_name(&f.name) {
-                        let at = std::path::Path::new(&f.path).join(&f.name);
-                        let readable = here && !f.path.is_empty() && at.exists();
+                        let at = std::path::Path::new(&dir(&f.path).unwrap_or_default()).join(&f.name);
+                        let readable = !f.path.is_empty() && dir(&f.path).is_some() && at.exists();
                         if ui
                             .add_enabled(readable, egui::Button::new("Add files in collection to transfer list"))
                             .on_disabled_hover_text("Only with a daemon on this machine")
@@ -3238,8 +3312,9 @@ impl App {
         // `CSharedFilesCtrl::OnItemActivated`: the file opened when it can
         // be, its details otherwise.
         if let Some(f) = dbl.and_then(|i| shared.get(i)) {
-            let file = std::path::Path::new(&f.path).join(&f.name);
-            if here && !f.path.is_empty() && file.exists() {
+            let local = dir(&f.path);
+            let file = std::path::Path::new(local.as_deref().unwrap_or_default()).join(&f.name);
+            if local.is_some() && file.exists() {
                 open_local = Some(file);
             } else {
                 details = Some(crate::details::shared(f));
@@ -5546,16 +5621,14 @@ fn friend_filter_text(f: &remule_ec::updates::Friend) -> String {
 /// What double-clicking a download opens: the completed file, or the
 /// `.part` of one aMule would preview, when the daemon is this machine and
 /// the file is there.
-pub fn openable_download(f: &PartFile, here: bool) -> Option<std::path::PathBuf> {
-    if !here {
-        return None;
-    }
+pub fn openable_download(f: &PartFile, dir: Option<String>) -> Option<std::path::PathBuf> {
+    let dir = dir?;
     let path = if f.is_complete() {
-        crate::local::completed_file(true, &f.path, &f.name)
+        crate::local::completed_file(true, &dir, &f.name)
     } else {
         crate::local::preview_available(&f.name, f.size, f.bars.as_ref().map(|b| b.gaps.as_slice()))
             .ok()
-            .and_then(|()| crate::local::part_file(&f.path, &f.file_name, f.part_met_id))
+            .and_then(|()| crate::local::part_file(&dir, &f.file_name, f.part_met_id))
     }?;
     path.exists().then_some(path)
 }
@@ -6341,8 +6414,8 @@ mod state_tests {
             name: "a.iso".into(),
             ..Default::default()
         };
-        assert_eq!(super::openable_download(&f, false), None);
-        assert_eq!(super::openable_download(&f, true), None);
+        assert_eq!(super::openable_download(&f, None), None);
+        assert_eq!(super::openable_download(&f, Some(f.path.clone())), None);
         let dir = std::env::temp_dir();
         let name = format!("remule-gui-open-{}.iso", std::process::id());
         std::fs::write(dir.join(&name), b"x").unwrap();
@@ -6351,7 +6424,24 @@ mod state_tests {
             name: name.clone(),
             ..f
         };
-        assert_eq!(super::openable_download(&here, true), Some(dir.join(&name)));
+        assert_eq!(
+            super::openable_download(&here, Some(here.path.clone())),
+            Some(dir.join(&name))
+        );
+        // A daemon elsewhere whose folder is mapped here: opened from here.
+        let maps = vec![crate::local::PathMapping {
+            remote: "/daemon/incoming".into(),
+            local: dir.display().to_string(),
+        }];
+        let remote = PartFile {
+            path: "/daemon/incoming".into(),
+            ..here
+        };
+        let mapped = crate::local::local_dir(false, &maps, &remote.path);
+        assert_eq!(
+            super::openable_download(&remote, mapped).map(|p| p.file_name().map(|n| n.to_owned())),
+            Some(Some(std::ffi::OsString::from(&name)))
+        );
         std::fs::remove_file(dir.join(&name)).unwrap();
     }
 

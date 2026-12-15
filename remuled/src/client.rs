@@ -216,6 +216,20 @@ pub struct ClientConfig {
     /// `ED2KAcceleratedPublication`: servers asked how fast they take our
     /// files, and offered them at that pace.
     pub accelerated_publication: bool,
+    /// `/eMule/DropSlowSources`: a slower source's blocks taken whenever a
+    /// source runs out, not only near the end with `Endgame`.
+    pub drop_slow_sources: bool,
+    /// `/Obfuscation/CryptoKadUDPKey`: the secret of our Kad UDP verify
+    /// keys, made once and kept in `amule.conf`.
+    pub kad_udp_key: u32,
+    /// `/Obfuscation/CryptoPaddingLenght` (aMule's spelling): the most
+    /// random padding an obfuscated handshake carries, 254 by default.
+    pub crypt_padding: u8,
+    /// `/PowerManagement/PreventSleep`: the computer kept awake.
+    pub sleep_mode: crate::power::SleepMode,
+    /// `RememberSearchHistory` (`/eMule/SearchHistoryEnabled`): the
+    /// searches kept across restarts in `StoredSearches.met`.
+    pub remember_searches: bool,
     /// `KadProtocol10`: Kad version 0x0a and AICH hashes on keyword
     /// storage (on by default).
     pub kad_protocol10: bool,
@@ -320,6 +334,11 @@ pub fn existing_downloads(temp: &Path) -> Result<Vec<PartFile>, String> {
 fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
     let name = |h: &Md4Hash| names.get(h).cloned().unwrap_or_else(|| h.to_string());
     let line = match r {
+        // `LogDroppedSource`, on the download queue's debug log.
+        Report::SourceRefused { file, addr, why } => {
+            debug!("Dropped source {}:{} of '{}': {why}", addr.ip(), addr.port(), name(file));
+            return;
+        }
         Report::VerifyDue(_)
         | Report::PeerMet { .. }
         | Report::PeerServer(_)
@@ -667,6 +686,7 @@ fn ec_status(i: EcInputs<'_>) -> Status {
     let (files, q) = i.queue.unwrap_or_default();
     let downloads = i.download_ids.view(&files, &i.c.temp);
     Status {
+        only_uploading_clients: i.c.ec.as_ref().is_some_and(|e| e.only_uploading_clients),
         // `GetNetworkED2K`, `GetNetworkKademlia`, as now set.
         ed2k_enabled: i.c.ec.as_ref().map_or(!i.c.servers.is_empty(), |e| e.ed2k),
         kad_enabled: i.c.ec.as_ref().map_or(i.c.kad.is_some(), |e| e.kad),
@@ -929,6 +949,38 @@ struct NewDownload<'a> {
     sources_if_downloading: bool,
 }
 
+/// `IsFileExisting`'s shared half: the file is shared and on the disk
+/// (logged as aMule logs it); one shared but gone from the disk is unshared
+/// so it can be downloaded again without a reload of the shares.
+pub(crate) fn already_have(sh: &mut SharedFiles, hash: &Md4Hash, requested: &str) -> bool {
+    let had = sh
+        .files()
+        .into_iter()
+        .find(|(f, _)| f.hash == *hash)
+        .map(|(f, path)| (f.name.clone(), path.to_path_buf()));
+    let Some((name, path)) = had else {
+        return false;
+    };
+    if !path.exists() {
+        sh.unshare(hash);
+        info!(
+            "'{}' is no longer on the disk: unshared, downloading it again",
+            path.display()
+        );
+        return false;
+    }
+    if !requested.is_empty() && requested != name {
+        warn!(
+            "You already have the file '{}' (requested as '{}')",
+            path.display(),
+            requested
+        );
+    } else {
+        warn!("You already have the file '{}'", path.display());
+    }
+    true
+}
+
 /// What a new download starts with: paused (`AddDownload(file,
 /// AddNewFilesPaused())`), and its priority as `CPartFile`'s constructor
 /// sets it from `GetNewAutoDown` (automatic, starting high; else normal).
@@ -983,6 +1035,78 @@ fn allocate_in_background(path: PathBuf, size: u64) {
 /// the server's advertisement came or was waited for long enough
 /// (`CanPublishOfferFiles`), at its pace when it came (`legacy_due`, a
 /// batch a minute, otherwise); true when a batch went out.
+/// `CCanceledFileList`: `canceled.met`, the hashes of downloads the user
+/// cancelled, saved as each comes or goes.
+pub(crate) struct Canceled {
+    dir: PathBuf,
+    set: std::collections::BTreeSet<Md4Hash>,
+}
+
+impl Canceled {
+    pub(crate) fn load(dir: &Path) -> Canceled {
+        use ed2k_formats::canceled_met::{CanceledMet, FILE_NAME};
+        let set = std::fs::read(dir.join(FILE_NAME))
+            .ok()
+            .and_then(|b| CanceledMet::read(&b).ok())
+            .map(|m| m.set())
+            .unwrap_or_default();
+        Canceled {
+            dir: dir.to_owned(),
+            set,
+        }
+    }
+
+    pub(crate) fn contains(&self, h: &Md4Hash) -> bool {
+        self.set.contains(h)
+    }
+
+    pub(crate) fn add(&mut self, h: Md4Hash) {
+        if self.set.insert(h) {
+            self.save();
+        }
+    }
+
+    pub(crate) fn remove(&mut self, h: &Md4Hash) {
+        if self.set.remove(h) {
+            self.save();
+        }
+    }
+
+    /// `CHashListFile::Save`: sorted, one each.
+    fn save(&self) {
+        use ed2k_formats::canceled_met::{CanceledMet, FILE_NAME, VERSION};
+        if self.dir.as_os_str().is_empty() {
+            return;
+        }
+        let m = CanceledMet {
+            version: VERSION,
+            hashes: self.set.iter().copied().collect(),
+            trailing: Vec::new(),
+        };
+        if let Err(e) = std::fs::write(self.dir.join(FILE_NAME), m.write()) {
+            warn!("{FILE_NAME}: {e}");
+        }
+    }
+}
+
+/// `STORE_INTERVAL_MS`
+const STORE_SEARCHES_EVERY: Duration = Duration::from_secs(30);
+
+/// `s_storedSearchesFilename`
+pub const STORED_SEARCHES: &str = "StoredSearches.met";
+
+/// `StoreSearches`: written whole beside the old file, then put in its place
+/// (`CFile::write_safe`).
+pub(crate) fn store_searches(
+    dir: &Path,
+    searches: &[ed2k_formats::stored_searches::StoredSearch],
+) -> std::io::Result<()> {
+    let path = dir.join(STORED_SEARCHES);
+    let tmp = dir.join(format!("{STORED_SEARCHES}.new"));
+    std::fs::write(&tmp, ed2k_formats::stored_searches::write(searches))?;
+    std::fs::rename(&tmp, &path)
+}
+
 /// The servers the IP filter lets us try (`FilterServers`).
 fn unblocked_servers(c: &ClientConfig, servers: &[SocketAddr]) -> Vec<SocketAddr> {
     servers
@@ -1100,16 +1224,8 @@ fn new_download(
         });
     }
     if let Some(sh) = shares {
-        let sh = sh.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((f, _)) = sh.files().into_iter().find(|(f, _)| f.hash == d.hash) {
-            if d.name != f.name {
-                warn!(
-                    "You already have the file '{}' (requested as '{}')",
-                    f.name, d.name
-                );
-            } else {
-                warn!("You already have the file '{}'", f.name);
-            }
+        let mut sh = sh.lock().unwrap_or_else(|e| e.into_inner());
+        if already_have(&mut sh, &d.hash, d.name) {
             return None;
         }
     }
@@ -1263,6 +1379,8 @@ pub async fn run(
         None
     };
     let mut wanted: Vec<(Md4Hash, u64)> = files.iter().map(|f| (f.hash(), f.size())).collect();
+    // `CCanceledFileList`: the downloads the user cancelled.
+    let mut canceled = Canceled::load(&c.config);
     // Paused or stopped downloads: no sources are asked for them.
     let mut paused: HashSet<Md4Hash> = files
         .iter()
@@ -1468,6 +1586,7 @@ pub async fn run(
     qc.min_free = c.min_free_space;
     qc.max_connections = c.max_connections;
     qc.max_sources_per_file = c.max_sources_per_file;
+    qc.drop_slow_sources = c.drop_slow_sources;
     qc.identity = c.sec_ident.then(|| c.identity.clone());
     qc.filter_lan = !c.allow_lan;
     qc.reask = c.reask;
@@ -1486,6 +1605,9 @@ pub async fn run(
     dc.test_ips = c.test_ips.clone();
     dc.egress = c.egress.clone();
     dc.chat = c.chat.clone();
+    // `CryptoPaddingLenght`: at most this much random padding in an
+    // obfuscated handshake.
+    dc.max_padding = c.crypt_padding;
     // Our friends, for the chat filters and `SeeShare`; filled once the
     // list is read, and after each change.
     let friend_set = remule_core::friends::Friends::default();
@@ -1528,6 +1650,11 @@ pub async fn run(
         publisher.update_keywords(&s.lock().unwrap_or_else(|e| e.into_inner()));
     }
     let mut next_offer = Instant::now();
+    // `StoreSearchesIfDirty`: the searches saved at most every 30 s when
+    // they changed.
+    let mut next_store_searches = Instant::now() + STORE_SEARCHES_EVERY;
+    // The computer kept awake (`PreventSleepMode`), let go when dropped.
+    let mut power = crate::power::Inhibitor::default();
     for f in files {
         let _ = cmd.send(Command::AddFile(Box::new(f)));
     }
@@ -1564,6 +1691,7 @@ pub async fn run(
                     test_ips: c.test_ips.clone(),
                     egress: c.egress.clone(),
                     ip_filter: c.ip_filter.clone(),
+                    udp_key: c.kad_udp_key,
                 },
             )
             .await?,
@@ -1625,6 +1753,25 @@ pub async fn run(
     let mut download_ids = DownloadIds::default();
     // The search external connections run.
     let mut searches = ec_search::Searches::default();
+    // `LoadSearches`: the daemon's searches back from the last run; with
+    // the history not remembered, the file left behind is removed.
+    if c.ec.is_some() {
+        let path = c.config.join(STORED_SEARCHES);
+        if !c.remember_searches {
+            let _ = std::fs::remove_file(&path);
+        } else if let Ok(bytes) = std::fs::read(&path) {
+            match ed2k_formats::stored_searches::read(&bytes) {
+                Ok(l) => {
+                    if let Some(w) = l.warning {
+                        warn!("{w}");
+                    }
+                    info!("{} stored searches restored", l.searches.len());
+                    searches.restore(l.searches);
+                }
+                Err(e) => warn!("WARNING: {e}"),
+            }
+        }
+    }
     let mut shared_state = crate::ec_shared::SharedState::default();
     shared_state.load_comments(&c.config);
     if let Some(s) = &shares {
@@ -1967,6 +2114,8 @@ pub async fn run(
                 }
                 if let Report::Completed { file, path } = &r {
                     done += 1;
+                    // "in case it was canceled once upon a time".
+                    canceled.remove(file);
                     // `CUserEvents::DownloadCompleted`, with what the view
                     // last told of it.
                     let (size, active) = ec_view
@@ -2224,8 +2373,9 @@ pub async fn run(
                             };
                             let overhead = c.overhead.clone();
                             let egress = c.egress.clone();
+                            let padding = c.crypt_padding;
                             connect_backs.spawn(async move {
-                                match firewall::connect_back(&egress, tcp, user_hash, connect_options, hello, overhead).await {
+                                match firewall::connect_back(&egress, tcp, user_hash, connect_options, hello, overhead, padding).await {
                                     Ok(firewall::Ack::Tcp) => None,
                                     Ok(firewall::Ack::Udp) => Some(udp),
                                     Err(e) => {
@@ -2382,6 +2532,7 @@ pub async fn run(
                                     paused.remove(&file);
                                     wanted.retain(|(h, _)| *h != file);
                                     info!("[{t:>5}s] {name}: cancelled");
+                                    canceled.add(file);
                                 }
                                 FileOp::Clear => {
                                     paused.remove(&file);
@@ -2406,9 +2557,17 @@ pub async fn run(
                     Some(Control::Search { req, ctx, reply }) => {
                         let net = ec_search::Net { server: server.as_ref(), kad: kad_node.as_ref().map(|k| &k.handle) };
                         let status = |h: &Md4Hash| {
-                            if wanted.iter().any(|(w, _)| w == h) {
+                            let queued = wanted.iter().any(|(w, _)| w == h);
+                            if canceled.contains(h) {
+                                if queued {
+                                    ec_search::download_status::QUEUED_CANCELED
+                                } else {
+                                    ec_search::download_status::CANCELED
+                                }
+                            } else if queued {
                                 ec_search::download_status::QUEUED
-                            } else if shares.as_ref().is_some_and(|s| s.lock().unwrap_or_else(|e| e.into_inner()).files().iter().any(|(f, _)| f.hash == *h)) {
+                            } else if shares.as_ref().is_some_and(|s| s.lock().unwrap_or_else(|e| e.into_inner()).was_known(h)) {
+                                // `WasKnown`: had once, shared now or not.
                                 ec_search::download_status::DOWNLOADED
                             } else {
                                 ec_search::download_status::NEW
@@ -3188,6 +3347,17 @@ pub async fn run(
                 }
             }
             _ = tick.tick() => {
+                if c.remember_searches && c.ec.is_some() && Instant::now() >= next_store_searches {
+                    next_store_searches = Instant::now() + STORE_SEARCHES_EVERY;
+                    if searches.take_dirty() {
+                        let (dir, stored) = (c.config.clone(), searches.stored());
+                        tokio::task::spawn_blocking(move || {
+                            if let Err(e) = store_searches(&dir, &stored) {
+                                warn!("IO error while saving {STORED_SEARCHES}: {e}");
+                            }
+                        });
+                    }
+                }
                 let now = Instant::now();
                 // `CSharedDirWatcher`: changes in the shared folders bring
                 // a reload once quiet.
@@ -3226,6 +3396,24 @@ pub async fn run(
                 if cmd.send(Command::Traffic(tx)).is_ok() {
                     if let Ok(traffic) = rx.await {
                         statistics.update(traffic, now);
+                        // `ShouldPreventSleep`, then `PreventSleepMode` or
+                        // `AllowSleepMode`.
+                        if c.sleep_mode != crate::power::SleepMode::Off || power.holding() {
+                            let pending = c.sleep_mode == crate::power::SleepMode::WhileDownloading && {
+                                let (tx, rx) = oneshot::channel();
+                                match cmd.send(Command::Progress(tx)) {
+                                    Ok(()) => rx.await.is_ok_and(|(files, _)| {
+                                        files.iter().any(|f| {
+                                            !(f.done || f.paused || f.stopped || f.insufficient
+                                                || f.status == remule_core::part_file::Status::Error)
+                                        })
+                                    }),
+                                    Err(_) => false,
+                                }
+                            };
+                            let prevent = crate::power::should_prevent(c.sleep_mode, pending, traffic.sent, traffic.received);
+                            power.set(prevent.then_some(c.sleep_mode == crate::power::SleepMode::WhileRunning));
+                        }
                         let sig_due = c.online_sig
                             && last_sig.is_none_or(|at| now.saturating_duration_since(at) >= c.online_sig_every);
                         if ec_view.is_some() || sig_due {
@@ -3583,6 +3771,13 @@ pub async fn run(
     if let Some(u) = upnp {
         u.stop().await;
     }
+    // `StoreSearches` at exit (the daemon's searches; remule's own commands
+    // have none).
+    if c.remember_searches && c.ec.is_some() {
+        if let Err(e) = store_searches(&c.config, &searches.stored()) {
+            warn!("IO error while saving {STORED_SEARCHES}: {e}");
+        }
+    }
     // ~CServerList: written at every shutdown while eD2k is on (a client
     // without external connections, as remule's own commands run it, only
     // when it changed).
@@ -3733,6 +3928,7 @@ async fn restart_kad(
                 test_ips: c.test_ips.clone(),
                 egress: c.egress.clone(),
                 ip_filter: c.ip_filter.clone(),
+                udp_key: c.kad_udp_key,
             },
         )
         .await;

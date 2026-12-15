@@ -24,6 +24,9 @@ use crate::worker::{Page, Update, Worker};
 #[serde(default)]
 pub struct Settings {
     pub host: String,
+    /// The daemon's folders as reached from here (aMule's path mappings,
+    /// `/PathMapping#n`), for opening its files from another machine.
+    pub path_mappings: Vec<crate::local::PathMapping>,
     pub port: u16,
     pub remember_password: bool,
     /// MD5 hex of the EC password, only when `remember_password`. It is a
@@ -205,6 +208,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             host: "localhost".into(),
+            path_mappings: Vec::new(),
             port: 4712,
             remember_password: false,
             password_digest: None,
@@ -749,6 +753,9 @@ pub struct App {
     /// The Kad contact distribution window, while open: what the daemon
     /// last told (None: not yet, or it does not tell it).
     pub kad_distribution: Option<Option<remule_ec::model::KadDistribution>>,
+    /// The path mappings being edited (`OnPathMappingAdd` and the list),
+    /// while their window is open.
+    pub path_mappings_edit: Option<Vec<crate::local::PathMapping>>,
     /// The Kad buddy diagnostics window, while open.
     pub kad_buddy: Option<Option<Vec<remule_ec::model::BuddyCounter>>>,
     /// Asking whether to shut the daemon down.
@@ -995,6 +1002,7 @@ impl App {
             confirm_cancel: None,
             kad_lookups: None,
             kad_distribution: None,
+            path_mappings_edit: None,
             kad_buddy: None,
             confirm_shutdown: false,
             confirm_quit: false,
@@ -1135,6 +1143,9 @@ impl App {
         o.capabilities.extend([
             remule_ec::codes::EC_TAG_CAN_SEARCH_LIST,
             remule_ec::codes::EC_TAG_CAN_SHAREDDIRS_CONFIG,
+            // Every search's results in one poll, unchanged ones not sent
+            // again (amulegui's union with partial search).
+            remule_ec::codes::EC_TAG_CAN_PARTIAL_SEARCH,
         ]);
         self.reconnect = None;
         self.session = Some(o.clone());
@@ -1524,6 +1535,15 @@ impl App {
                     ui.radio_value(&mut self.settings.rates_in_title, m, label);
                 }
                 ui.checkbox(&mut self.settings.version_in_title, "Version in the title");
+                ui.separator();
+                if ui
+                    .button("Path mappings…")
+                    .on_hover_text("The daemon's folders as reached from this machine, to open its files from here")
+                    .clicked()
+                {
+                    self.path_mappings_edit = Some(self.settings.path_mappings.clone());
+                    ui.close_menu();
+                }
                 ui.checkbox(&mut self.settings.prompt_on_exit, "Ask before quitting");
                 ui.checkbox(&mut self.settings.start_minimized, "Start minimized");
                 ui.checkbox(&mut self.settings.live_sort, "Live sorting")
@@ -2376,6 +2396,7 @@ impl eframe::App for App {
         self.log_save_dialog(ctx);
         self.kad_lookups_window(ctx);
         self.kad_distribution_window(ctx);
+        self.path_mappings_window(ctx);
         self.kad_buddy_window(ctx);
         self.about_window(ctx);
         self.delete_dialog(ctx);

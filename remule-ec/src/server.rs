@@ -175,6 +175,8 @@ pub struct ServerConn {
     notify: bool,
     /// `m_partialUpdateActive`.
     partial_update: bool,
+    /// `m_partialSearchActive`.
+    partial_search: bool,
     multi_search: bool,
     progress_union: bool,
     chat_sessions: bool,
@@ -261,6 +263,7 @@ impl ServerConn {
             credential: None,
             notify: false,
             partial_update: false,
+            partial_search: false,
             multi_search: false,
             progress_union: false,
             chat_sessions: false,
@@ -298,6 +301,13 @@ impl ServerConn {
     /// incremental updates, and removed ones named.
     pub fn partial_update(&self) -> bool {
         self.partial_update
+    }
+
+    /// Whether the client applies that rule to search results too
+    /// (`EC_TAG_CAN_PARTIAL_SEARCH`): the union poll leaves out unchanged
+    /// results and names removed ones.
+    pub fn partial_search(&self) -> bool {
+        self.partial_search
     }
 
     /// The client speaks multi-search: searches are addressed by a
@@ -516,6 +526,7 @@ impl ServerConn {
         }
         self.notify = req.tag(EC_TAG_CAN_NOTIFY).is_some();
         self.partial_update = req.tag(EC_TAG_CAN_PARTIAL_UPDATE).is_some();
+        self.partial_search = req.tag(EC_TAG_CAN_PARTIAL_SEARCH).is_some();
         self.multi_search = req.tag(EC_TAG_CAN_MULTI_SEARCH).is_some();
         self.progress_union = req.tag(EC_TAG_CAN_SEARCH_PROGRESS_UNION).is_some();
         self.chat_sessions = req.tag(EC_TAG_CAN_CHAT_SESSIONS).is_some();
@@ -606,6 +617,11 @@ impl ServerConn {
             if self.partial_update {
                 // Confirmed, so the client stops reading absence as removal.
                 ok = ok.with(Tag::empty(EC_TAG_CAN_PARTIAL_UPDATE));
+            }
+            if self.partial_search {
+                // Confirmed, so the client stops reading a result missing
+                // from the union as removed.
+                ok = ok.with(Tag::empty(EC_TAG_CAN_PARTIAL_SEARCH));
             }
             if self.multi_search {
                 // Searches by ID; the union progress form nested inside.

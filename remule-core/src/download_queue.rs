@@ -34,6 +34,7 @@ use ed2k_peer::{Hello, PartStatus, PeerPacket};
 use ed2k_types::ed2k::MAX_SOURCES_FILE_SOFT;
 use ed2k_types::{AichHash, Md4Hash};
 
+use crate::dead_sources::{DeadKey, DeadSources};
 use crate::ip_filter::AddressFilter;
 use crate::part_file::{Completion, FileEvent, PartFile, SourceView};
 use crate::source_seeds;
@@ -98,6 +99,24 @@ pub struct BuddyRoute {
     pub kad: SocketAddrV4,
     /// The ID callbacks for the source go by (aMule's layout).
     pub id: ed2k_types::UInt128,
+}
+
+/// Which dead source list a dropped source goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dead {
+    /// The download's: it lacks the file (`OP_FILEREQANSNOFIL`, a UDP
+    /// file-not-found).
+    File,
+    /// Every download's: unreachable, silent, in error or banned
+    /// (`CClientList::AddDeadSource`).
+    Global,
+    /// None: dropped for another reason (the IP filter).
+    No,
+}
+
+/// A source's `CDeadSourceKey`: its address (a HighID's ID is its IP).
+fn dead_key(ep: &Endpoint) -> DeadKey {
+    DeadKey::high_id(*ep.addr.ip(), ep.addr.port())
 }
 
 impl Endpoint {
@@ -301,11 +320,12 @@ pub struct QueueConfig {
     /// `Endgame`: near the end of a file, a source out of blocks takes
     /// them from one less than half as fast.
     pub endgame: bool,
+    /// `DropSlowSources`: a source out of blocks takes a slower one's at
+    /// any point of the download, not only near its end.
+    pub drop_slow_sources: bool,
     /// Before asking a source again (`GetSourceReaskTime`, 15 minutes);
     /// twice that for one with nothing we need.
     pub reask: Duration,
-    /// How long a source that failed is not taken back (`DeadSourceDelay`).
-    pub dead_delay: Duration,
     /// Write buffered data and check parts at least this often.
     pub flush_every: Duration,
     /// The obfuscation preferences: when to obfuscate what we send a
@@ -352,8 +372,8 @@ impl QueueConfig {
             aich_trust_every_hash: false,
             src_seeds: false,
             endgame: true,
+            drop_slow_sources: false,
             reask: Duration::from_secs(15 * 60),
-            dead_delay: Duration::from_secs(45 * 60),
             flush_every: Duration::from_secs(60),
             obfuscation: Default::default(),
             filter_lan: true,
@@ -471,6 +491,14 @@ pub enum Report {
         file: Md4Hash,
         addr: SocketAddrV4,
         origin: Origin,
+    },
+    /// A source found and not taken (`LogDroppedSource`): the file is
+    /// stopped, it is on a dead source list, or its encryption settings
+    /// do not match ours.
+    SourceRefused {
+        file: Md4Hash,
+        addr: SocketAddrV4,
+        why: &'static str,
     },
     /// A source dropped: the reason in words.
     SourceDropped {
@@ -842,8 +870,12 @@ pub struct DownloadQueue {
     files: HashMap<Md4Hash, FileEntry>,
     sources: HashMap<u64, Source>,
     conns: HashMap<ConnId, Conn>,
-    /// Endpoints that failed, per file, and until when they stay out.
-    dead: HashMap<(Md4Hash, SocketAddrV4), Instant>,
+    /// Each download's dead sources (`CPartFile::m_deadSources`): those
+    /// that said they lack the file.
+    dead: HashMap<Md4Hash, DeadSources>,
+    /// Sources dead for every download (`CClientList::m_deadSources`):
+    /// those that could not be reached, gave no answer, or were banned.
+    global_dead: DeadSources,
     next_id: u64,
     last_flush: Option<Instant>,
     /// The write budget is spent (`WriteBufferBudget::IsPressured`).
@@ -889,6 +921,7 @@ impl DownloadQueue {
             sources: HashMap::new(),
             conns: HashMap::new(),
             dead: HashMap::new(),
+            global_dead: DeadSources::new(true, Instant::now()),
             next_id: 1,
             last_flush: None,
             write_pressured: false,
@@ -1612,7 +1645,7 @@ impl DownloadQueue {
         }
         self.close_file_conns(*hash, now, out);
         self.forget_sources(hash);
-        self.dead.retain(|(f, _), _| f != hash);
+        self.dead.remove(hash);
         self.files.remove(hash).map(|e| e.file)
     }
 
@@ -1925,9 +1958,18 @@ impl DownloadQueue {
         now: Instant,
         out: &mut Vec<Action>,
     ) -> bool {
+        let refused = |why, out: &mut Vec<Action>| {
+            out.push(Action::Report(Report::SourceRefused {
+                file,
+                addr: ep.addr,
+                why,
+            }));
+            false
+        };
         // `CheckAndAddSource`: none for a stopped file.
         match self.files.get(&file) {
             Some(e) if !e.done && !e.stopped => {}
+            Some(e) if e.stopped => return refused("the file is stopped", out),
             _ => return false,
         }
         if ep.addr.port() == 0 || !is_good_ip(*ep.addr.ip(), self.config.filter_lan) {
@@ -1936,13 +1978,12 @@ impl DownloadQueue {
         if self.refuses(*ep.addr.ip(), now) {
             return false;
         }
-        // "encryption settings do not match"
         if self
             .config
             .obfuscation
             .refuses_source(ep.crypt, ep.user_hash.is_some())
         {
-            return false;
+            return refused("encryption settings do not match", out);
         }
         let our_ip = Ipv4Addr::from(self.config.ours.id.to_le_bytes());
         if (*ep.addr.ip() == our_ip && ep.addr.port() == self.config.ours.port)
@@ -1961,9 +2002,16 @@ impl DownloadQueue {
             s.endpoint.crypt |= ep.crypt;
             return false;
         }
-        match self.dead.get(&(file, ep.addr)) {
-            Some(&until) if until > now => return false,
-            _ => {}
+        // `IsDeadSource`: known to be dead or useless, for every download
+        // or for this one.
+        let key = dead_key(&ep);
+        if self.global_dead.is_dead(&key, now)
+            || self
+                .dead
+                .get_mut(&file)
+                .is_some_and(|d| d.is_dead(&key, now))
+        {
+            return refused("on the dead source list", out);
         }
         if self.source_count(&file) >= self.config.max_sources_per_file {
             return false;
@@ -2023,19 +2071,27 @@ impl DownloadQueue {
             if let Some(conn) = self.sources.get(&id).and_then(|s| s.conn) {
                 out.push(Action::Close { conn });
             }
-            self.drop_source(id, "Filtered by IPFilter", now, out);
+            self.drop_source(id, "Filtered by IPFilter", Dead::No, now, out);
         }
     }
 
-    fn drop_source(&mut self, id: u64, why: &str, now: Instant, out: &mut Vec<Action>) {
+    fn drop_source(&mut self, id: u64, why: &str, dead: Dead, now: Instant, out: &mut Vec<Action>) {
         let Some(s) = self.sources.remove(&id) else {
             return;
         };
         if let (Some(parts), Some(e)) = (&s.parts, self.files.get_mut(&s.file)) {
             e.file.remove_source(parts);
         }
-        self.dead
-            .insert((s.file, s.endpoint.addr), now + self.config.dead_delay);
+        // `AddDeadSource`, on the download's list or the client list's.
+        match dead {
+            Dead::File => self
+                .dead
+                .entry(s.file)
+                .or_insert_with(|| DeadSources::new(false, now))
+                .add(dead_key(&s.endpoint), now),
+            Dead::Global => self.global_dead.add(dead_key(&s.endpoint), now),
+            Dead::No => {}
+        }
         out.push(Action::Report(Report::SourceDropped {
             file: s.file,
             addr: s.endpoint.addr,
@@ -2168,7 +2224,7 @@ impl DownloadQueue {
             }
             // `UDPReaskFNF`
             Ok(UdpPacket::FileNotFound) => {
-                self.drop_source(id, "file not found (UDP)", now, &mut out);
+                self.drop_source(id, "file not found (UDP)", Dead::File, now, &mut out);
             }
             _ => {}
         }
@@ -2192,7 +2248,6 @@ impl DownloadQueue {
     /// the files, and connecting to the sources that are due.
     pub fn tick(&mut self, now: Instant) -> Vec<Action> {
         let mut out = Vec::new();
-        self.dead.retain(|_, until| *until > now);
         self.count_active(now);
 
         let ids: Vec<ConnId> = self.conns.keys().copied().collect();
@@ -2289,7 +2344,7 @@ impl DownloadQueue {
             }
             // Banned since it was taken (`TryToConnect`): the source goes.
             if self.config.bans.is_banned(*addr.ip(), now) {
-                self.drop_source(id, "banned", now, &mut out);
+                self.drop_source(id, "banned", Dead::Global, now, &mut out);
                 continue;
             }
             busy.push(addr);
@@ -2458,7 +2513,7 @@ impl DownloadQueue {
             Err(e) => {
                 self.close_conn(conn, now, &mut out);
                 if let Some(id) = self.source_of(conn) {
-                    self.drop_source(id, &e.to_string(), now, &mut out);
+                    self.drop_source(id, &e.to_string(), Dead::Global, now, &mut out);
                 }
             }
         }
@@ -2736,7 +2791,11 @@ impl DownloadQueue {
             return;
         };
         let wants = wants_sources(&self.config, e, s, count, now);
-        session.set_endgame(self.config.endgame && near_completion(&e.file));
+        // `GetDropSlowSources() || (nearCompletion && GetEndgame())`: out of
+        // blocks, a slower source's are taken.
+        session.set_endgame(
+            self.config.drop_slow_sources || (self.config.endgame && near_completion(&e.file)),
+        );
         let mut view = SourceView {
             file: &mut e.file,
             last_part: &mut s.last_part,
@@ -3099,13 +3158,15 @@ impl DownloadQueue {
         let never_connected = s.state == SourceState::Connecting;
         match reason {
             Some(CloseReason::NoSuchFile) => {
-                self.drop_source(id, "does not have the file", now, out)
+                self.drop_source(id, "does not have the file", Dead::File, now, out)
             }
-            Some(CloseReason::Protocol(why)) => self.drop_source(id, &why, now, out),
+            Some(CloseReason::Protocol(why)) => self.drop_source(id, &why, Dead::Global, now, out),
             Some(CloseReason::HandshakeTimeout) => {
-                self.drop_source(id, "no hello answer", now, out)
+                self.drop_source(id, "no hello answer", Dead::Global, now, out)
             }
-            _ if never_connected => self.drop_source(id, "could not connect", now, out),
+            _ if never_connected => {
+                self.drop_source(id, "could not connect", Dead::Global, now, out)
+            }
             _ => {
                 // Ask again later; queued and needless sources keep their state.
                 if s.state == SourceState::Connected {
@@ -3145,7 +3206,13 @@ impl DownloadQueue {
                             .map(|(&id, _)| id)
                             .collect();
                         for id in evil {
-                            self.drop_source(id, "Upload of corrupted data", now, out);
+                            self.drop_source(
+                                id,
+                                "Upload of corrupted data",
+                                Dead::Global,
+                                now,
+                                out,
+                            );
                         }
                     }
                     out.push(Action::Report(Report::CorruptSender { file, verdict }))

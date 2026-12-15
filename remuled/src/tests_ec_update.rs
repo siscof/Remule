@@ -594,3 +594,65 @@ fn part_frequency_counts_the_clients_with_each_part() {
     assert_eq!(part_count(9_728_000), 1);
     assert_eq!(part_count(9_728_001), 2);
 }
+
+/// The search results' union poll, diffed per connection: the first poll
+/// tells every field, the next only what changed; the search ID always.
+#[test]
+fn the_search_union_tells_only_what_changed() {
+    let union = |sources: u64| {
+        Packet::new(EC_OP_SEARCH_RESULTS).with(
+            Tag::int(EC_TAG_SEARCHFILE, 77)
+                .with(Tag::int(EC_TAG_SEARCH_ID, 3))
+                .with(Tag::string(EC_TAG_PARTFILE_NAME, "a.avi"))
+                .with(Tag::int(EC_TAG_PARTFILE_SOURCE_COUNT, sources)),
+        )
+    };
+    let mut st = crate::ec_update::UpdateState::default();
+    let first = st.search_union(union(3), false);
+    assert_eq!(first.tags[0].children.len(), 3);
+    let same = st.search_union(union(3), false);
+    let t = &same.tags[0];
+    assert_eq!(t.as_int(), 77, "the result still told");
+    assert_eq!(t.children.len(), 1);
+    assert_eq!(t.children[0].name, EC_TAG_SEARCH_ID);
+    let more = st.search_union(union(4), false);
+    let names: Vec<u16> = more.tags[0].children.iter().map(|c| c.name).collect();
+    assert_eq!(names, [EC_TAG_SEARCH_ID, EC_TAG_PARTFILE_SOURCE_COUNT]);
+}
+
+/// With partial search: an unchanged result is left out, a changed one
+/// comes without its search ID, and a gone one is named removed.
+#[test]
+fn a_partial_search_union_skips_and_names_removals() {
+    let result = |ecid: u64, sources: u64| {
+        Tag::int(EC_TAG_SEARCHFILE, ecid)
+            .with(Tag::int(EC_TAG_SEARCH_ID, 3))
+            .with(Tag::int(EC_TAG_PARTFILE_SOURCE_COUNT, sources))
+    };
+    let union = |tags: Vec<Tag>| {
+        let mut p = Packet::new(EC_OP_SEARCH_RESULTS);
+        for t in tags {
+            p = p.with(t);
+        }
+        p
+    };
+    let mut st = crate::ec_update::UpdateState::default();
+    let first = st.search_union(union(vec![result(1, 3), result(2, 5)]), true);
+    assert_eq!(first.tags.len(), 2);
+    let idle = st.search_union(union(vec![result(1, 3), result(2, 5)]), true);
+    assert!(idle.tags.is_empty(), "nothing changed: nothing sent");
+    let next = st.search_union(union(vec![result(1, 4)]), true);
+    assert_eq!(next.tags.len(), 2);
+    let changed = &next.tags[0];
+    assert_eq!(changed.as_int(), 1);
+    let names: Vec<u16> = changed.children.iter().map(|c| c.name).collect();
+    assert_eq!(names, [EC_TAG_PARTFILE_SOURCE_COUNT], "no search ID again");
+    assert_eq!(
+        (next.tags[1].name, next.tags[1].as_int()),
+        (EC_TAG_FILE_REMOVED, 2)
+    );
+    // Back again: told whole, with its search ID.
+    let back = st.search_union(union(vec![result(1, 4), result(2, 5)]), true);
+    assert_eq!(back.tags.len(), 1);
+    assert_eq!(back.tags[0].children.len(), 2);
+}

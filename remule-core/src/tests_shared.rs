@@ -335,3 +335,26 @@ fn completed_and_renamed_files_follow_the_patterns() {
     assert_eq!(s.shared_count(), 0);
     assert_eq!(s.known_count(), 2);
 }
+
+/// `WasKnown`: a file in known.met counts as had, shared now or not; one
+/// only in knownhistory.met too; others not.
+#[test]
+fn files_had_once_are_known() {
+    use ed2k_formats::canceled_met::{CanceledMet, HISTORY_FILE_NAME, VERSION};
+    let dir = TempDir::new("was-known");
+    let old = ed2k_types::Md4Hash([5; 16]);
+    std::fs::create_dir_all(&dir.0).unwrap();
+    std::fs::write(
+        dir.0.join(HISTORY_FILE_NAME),
+        CanceledMet {
+            version: VERSION,
+            hashes: vec![old],
+            trailing: Vec::new(),
+        }
+        .write(),
+    )
+    .unwrap();
+    let s = SharedFiles::load(&dir.0).unwrap();
+    assert!(s.was_known(&old));
+    assert!(!s.was_known(&ed2k_types::Md4Hash([6; 16])));
+}

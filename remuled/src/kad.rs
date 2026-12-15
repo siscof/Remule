@@ -97,6 +97,9 @@ pub struct KadStart {
     pub test_ips: remule_core::obfuscation::TestIps,
     /// Where its UDP port binds (`/eMule/Address`).
     pub egress: remule_net::Egress,
+    /// `CryptoKadUDPKey`: the secret our UDP verify keys come from, kept
+    /// across restarts so the keys others hold for us stay good.
+    pub udp_key: u32,
     /// The IP filter: contacts it blocks stay out of the routing table
     /// (`CRoutingZone::Add`) and lookups. Reloads are seen through the `Arc`.
     pub ip_filter: Option<std::sync::Arc<remule_core::ip_filter::AddressFilter>>,
@@ -149,7 +152,7 @@ fn load(a: &KadStart) -> Result<(Kad, KadPrefs), String> {
     };
     let cfg = Config {
         kad_id: prefs.kad_id,
-        udp_key_secret: rand::thread_rng().gen(),
+        udp_key_secret: a.udp_key,
         user_hash: a.user_hash,
         tcp_port: a.tcp_port,
         udp_port: a.udp_port,

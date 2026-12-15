@@ -124,10 +124,23 @@ fn udp_enable_off_leaves_no_udp_port_and_no_kad() {
         l.notes
     );
     assert!(l.info.iter().any(|i| i.contains("disabled on preferences")));
-    // The key aMule never writes changes nothing.
+    // An older profile's UDPDisable is taken over ("Preserve old value of
+    // UDPDisable") as UDPEnable's opposite, and removed.
     std::fs::write(
         dir.join("amule.conf"),
         "[eMule]\nUDPPort=4998\nUDPDisable=1\n",
+    )
+    .unwrap();
+    let l = config::load(dir).unwrap();
+    assert!(l.client.udp_disabled);
+    let saved = std::fs::read_to_string(dir.join("amule.conf")).unwrap();
+    assert!(
+        saved.contains("UDPEnable=0") && !saved.contains("UDPDisable"),
+        "{saved}"
+    );
+    std::fs::write(
+        dir.join("amule.conf"),
+        "[eMule]\nUDPPort=4998\nUDPDisable=0\n",
     )
     .unwrap();
     let l = config::load(dir).unwrap();
@@ -292,7 +305,8 @@ async fn the_daemon_shares_from_an_amule_directory() {
     // touched, as in today's aMule.
     let conf = format!(
         "[eMule]\nNick=daemon\nPort={port}\nConnectToKad=0\nConnectToED2K=0\n\
-         [Statistics]\r\nTotalUploadedBytes=5\nMaxClientVersions=0\n"
+         [Statistics]\r\nTotalUploadedBytes=5\nMaxClientVersions=0\n[Obfuscation]\nCryptoKadUDPKey=7\n\
+         [eMule]\nMaxConPerFiveDefaultBumped=1\n"
     );
     std::fs::write(amule.join("amule.conf"), &conf).unwrap();
     // The totals of earlier sessions, as aMule left them.
@@ -385,6 +399,11 @@ async fn the_daemon_shares_from_an_amule_directory() {
         share_exclude: Default::default(),
         kad_strict_aich: false,
         accelerated_publication: false,
+        remember_searches: false,
+        sleep_mode: Default::default(),
+        crypt_padding: remule_net::conn::DEFAULT_MAX_PADDING,
+        kad_udp_key: 1,
+        drop_slow_sources: false,
         kad_protocol10: true,
         src_seeds: false,
         endgame: true,
@@ -1517,4 +1536,139 @@ fn the_proxy_is_read_as_amule_stores_it() {
     assert!(p("[Proxy]\nProxyEnableProxy=0\nProxyName=proxy.lan\n").is_none());
     assert!(p("[Proxy]\nProxyEnableProxy=1\n").is_none(), "no host");
     assert!(p(&format!("{on}ProxyType=9\n")).is_none(), "unknown type");
+}
+
+/// `CryptoPaddingLenght` (aMule's spelling): read at start, 254 without it.
+#[test]
+fn the_obfuscation_padding_is_read_as_amule_keeps_it() {
+    let d = TempDir::new("padding");
+    assert_eq!(config::load(&d.0).unwrap().client.crypt_padding, 254);
+    std::fs::write(
+        d.0.join("amule.conf"),
+        "[Obfuscation]\nCryptoPaddingLenght=16\n",
+    )
+    .unwrap();
+    assert_eq!(config::load(&d.0).unwrap().client.crypt_padding, 16);
+}
+
+/// `CryptoKadUDPKey`: made once and kept, so the keys others hold for us
+/// stay good from one start to the next.
+#[test]
+fn the_kad_udp_key_is_kept_across_starts() {
+    let d = TempDir::new("kadkey");
+    let first = config::load(&d.0).unwrap().client.kad_udp_key;
+    let saved = std::fs::read_to_string(d.0.join("amule.conf")).unwrap();
+    assert!(
+        saved.contains(&format!("CryptoKadUDPKey={first}")),
+        "{saved}"
+    );
+    assert_eq!(config::load(&d.0).unwrap().client.kad_udp_key, first);
+}
+
+/// aMule 2.x's `ExecOnCompletion` and its command: the download-completed
+/// event's core command where it is not set, the old keys removed.
+#[test]
+fn exec_on_completion_becomes_the_download_completed_event() {
+    let d = TempDir::new("exec-on-completion");
+    std::fs::write(
+        d.0.join("amule.conf"),
+        "[eMule]\nExecOnCompletion=1\nExecOnCompletionCommand=notify %NAME\n\
+         [Obfuscation]\nCryptoKadUDPKey=7\n",
+    )
+    .unwrap();
+    let loaded = config::load(&d.0).unwrap();
+    assert_eq!(
+        loaded
+            .client
+            .user_events
+            .command(ed2k_formats::user_events::Event::DownloadCompleted),
+        Some("notify %NAME")
+    );
+    let saved = std::fs::read_to_string(d.0.join("amule.conf")).unwrap();
+    assert!(!saved.contains("ExecOnCompletion"), "{saved}");
+    assert!(saved.contains("CoreCommand=notify %NAME"), "{saved}");
+    // Set already: the event's own settings win.
+    std::fs::write(
+        d.0.join("amule.conf"),
+        "[eMule]\nExecOnCompletion=1\nExecOnCompletionCommand=old\n\
+         [UserEvents/DownloadCompleted]\nCoreEnabled=0\nCoreCommand=new\n\
+         [Obfuscation]\nCryptoKadUDPKey=7\n",
+    )
+    .unwrap();
+    let loaded = config::load(&d.0).unwrap();
+    assert_eq!(
+        loaded
+            .client
+            .user_events
+            .command(ed2k_formats::user_events::Event::DownloadCompleted),
+        None
+    );
+}
+
+/// Load-time fix-ups as aMule makes them: `MaxConnectionsPerFiveSeconds`
+/// at the old default 20 bumped to 50 once (a marker keeps a later 20), and
+/// a padding past 254 made a random length below it.
+#[test]
+fn old_defaults_are_bumped_once() {
+    let d = TempDir::new("bump");
+    std::fs::write(
+        d.0.join("amule.conf"),
+        "[eMule]\nMaxConnectionsPerFiveSeconds=20\n[Obfuscation]\nCryptoPaddingLenght=255\n",
+    )
+    .unwrap();
+    let l = config::load(&d.0).unwrap();
+    assert!(l.client.crypt_padding < 254);
+    let saved = std::fs::read_to_string(d.0.join("amule.conf")).unwrap();
+    assert!(saved.contains("MaxConnectionsPerFiveSeconds=50"), "{saved}");
+    assert!(saved.contains("MaxConPerFiveDefaultBumped=1"), "{saved}");
+    // Set to 20 again by the user: left.
+    let again = saved.replace(
+        "MaxConnectionsPerFiveSeconds=50",
+        "MaxConnectionsPerFiveSeconds=20",
+    );
+    std::fs::write(d.0.join("amule.conf"), &again).unwrap();
+    config::load(&d.0).unwrap();
+    let kept = std::fs::read_to_string(d.0.join("amule.conf")).unwrap();
+    assert!(kept.contains("MaxConnectionsPerFiveSeconds=20"), "{kept}");
+}
+
+/// `CCanceledFileList`: a cancelled download is kept in canceled.met,
+/// sorted, across starts; completed, it leaves the list.
+#[test]
+fn cancelled_downloads_are_remembered() {
+    use crate::client::Canceled;
+    let d = TempDir::new("canceled");
+    let (a, b) = (Md4Hash([2; 16]), Md4Hash([1; 16]));
+    let mut c = Canceled::load(&d.0);
+    c.add(a);
+    c.add(b);
+    let again = Canceled::load(&d.0);
+    assert!(again.contains(&a) && again.contains(&b));
+    let m = ed2k_formats::canceled_met::CanceledMet::read(
+        &std::fs::read(d.0.join("canceled.met")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(m.hashes, [b, a], "sorted, as aMule's set writes them");
+    c.remove(&a);
+    assert!(!Canceled::load(&d.0).contains(&a));
+}
+
+/// `IsFileExisting`: a shared file on the disk is not downloaded again; one
+/// deleted from the disk is unshared and may be (aMule #815).
+#[test]
+fn a_shared_file_gone_from_the_disk_can_be_downloaded_again() {
+    use remule_core::shared::SharedFiles;
+    let d = TempDir::new("gone");
+    let file = d.0.join("a.bin");
+    std::fs::write(&file, vec![1u8; 1000]).unwrap();
+    let hashes = ed2k_hash::hash_reader(std::fs::File::open(&file).unwrap()).unwrap();
+    let mut sh = SharedFiles::load(&d.0).unwrap();
+    sh.add_hashed(&file, &hashes, 1, 1);
+    assert!(client::already_have(&mut sh, &hashes.ed2k, "a.bin"));
+    std::fs::remove_file(&file).unwrap();
+    assert!(!client::already_have(&mut sh, &hashes.ed2k, "a.bin"));
+    assert!(
+        sh.files().iter().all(|(f, _)| f.hash != hashes.ed2k),
+        "unshared"
+    );
 }

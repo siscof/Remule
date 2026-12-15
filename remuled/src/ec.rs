@@ -29,6 +29,9 @@ use tracing::{debug, info, warn};
 #[derive(Clone, Debug)]
 pub struct EcSettings {
     pub addr: SocketAddrV4,
+    /// `/ExternalConnect/TransmitOnlyUploadingClients`: incremental
+    /// updates list only the clients we upload to ("for poor CPU cores").
+    pub only_uploading_clients: bool,
     /// `/ExternalConnect/ECNetworkInterface`: the listener bound to this
     /// interface too (`CExternalConnListener`); none for any.
     pub interface: Option<String>,
@@ -209,6 +212,8 @@ pub struct BuddyStatus {
 /// What the client is doing, as the EC replies need it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Status {
+    /// `IsTransmitOnlyUploadingClients`, for the incremental update.
+    pub only_uploading_clients: bool,
     pub ed2k_enabled: bool,
     pub kad_enabled: bool,
     pub server: Option<ServerStatus>,
@@ -1721,13 +1726,17 @@ pub async fn answer(
                 Ok(()) => rx.await.unwrap_or_default(),
                 Err(_) => Default::default(),
             };
-            data.clients = s
-                .uploads
-                .iter()
-                .chain(&s.waiting_clients)
-                .chain(&s.source_clients)
-                .cloned()
-                .collect();
+            // `TransmitOnlyUploadingClients`: only those we upload to.
+            data.clients = if s.only_uploading_clients {
+                s.uploads.to_vec()
+            } else {
+                s.uploads
+                    .iter()
+                    .chain(&s.waiting_clients)
+                    .chain(&s.source_clients)
+                    .cloned()
+                    .collect()
+            };
             crate::friends::link(&mut data.friends, &data.clients);
             (conn.update.reply(&s.downloads, &data, conn.partial), false)
         }
@@ -2104,6 +2113,17 @@ pub async fn answer(
         EC_OP_ADD_LINK => (add_links(req, control).await, false),
         op if crate::ec_search::is_search(op) => {
             let (p, started) = crate::ec_search::forward(req, conn.search, control).await;
+            // amulegui's union poll: diffed against what this connection
+            // was told (`m_obj_tagmap`).
+            let p = if req.opcode == EC_OP_SEARCH_RESULTS
+                && conn.search.multi
+                && detail(req) == EC_DETAIL_INC_UPDATE
+                && p.opcode == EC_OP_SEARCH_RESULTS
+            {
+                conn.update.search_union(p, conn.search.partial)
+            } else {
+                p
+            };
             if let Some(id) = started {
                 conn.search.current = id;
             }
@@ -2434,6 +2454,7 @@ async fn connection(
                 cv.chat_hash = conn.chat_peer_hash();
                 cv.search.multi = conn.multi_search();
                 cv.search.union = conn.progress_union();
+                cv.search.partial = conn.partial_search();
                 let password = crate::ec_password::check(&req, conn.password_login());
                 let (reply, stops, verifier) = match password {
                     crate::ec_password::Check::Refuse(r) => (r, false, None),

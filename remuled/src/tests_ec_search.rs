@@ -2339,3 +2339,151 @@ fn search_results_take_their_kad_notes() {
     assert_eq!(t.child(EC_TAG_PARTFILE_COMMENTS).unwrap().children.len(), 4);
     assert_eq!(t.child_int(EC_TAG_PARTFILE_KAD_COMMENT_SEARCHING), 0);
 }
+
+/// `StoreSearches`: the searches by ID (not browses) with their results,
+/// saved when they changed, written whole and read back.
+#[test]
+fn searches_are_stored_as_amule_stores_them() {
+    use crate::ec_search::Searches;
+    let mut s = Searches::default();
+    let mut l = SearchList::default();
+    local(&mut l, Instant::now());
+    s.insert_by_id(9, l);
+    s.server_results(vec![result(1, "a.avi", 1000, 3, 1)]);
+    assert!(s.take_dirty(), "results came");
+    assert!(!s.take_dirty());
+    s.start_browse("a friend", 1, "10.0.0.1:4662".parse().unwrap());
+    let stored = s.stored();
+    assert_eq!(stored.len(), 1, "the browse is not kept");
+    let st = &stored[0];
+    assert_eq!((st.id, st.kind), (9, Kind::Local as u8));
+    let r = &st.results[0];
+    assert_eq!(
+        (r.name.as_str(), r.size, r.sources, r.complete_sources),
+        ("a.avi", 1000, 3, 1)
+    );
+    let dir = std::env::temp_dir().join(format!("remuled-stored-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::client::store_searches(&dir, &stored).unwrap();
+    let back = std::fs::read(dir.join(crate::client::STORED_SEARCHES)).unwrap();
+    assert_eq!(
+        ed2k_formats::stored_searches::read(&back).unwrap().searches,
+        stored
+    );
+    assert!(!dir.join("StoredSearches.met.new").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `LoadSearches`: what was stored comes back as it was, the search over,
+/// and a new search takes an ID after it.
+#[test]
+fn stored_searches_come_back() {
+    use crate::ec_search::{Lifecycle, Searches};
+    let mut s = Searches::default();
+    let mut l = SearchList::default();
+    local(&mut l, Instant::now());
+    s.insert_by_id(41, l);
+    s.server_results(vec![
+        result(1, "a.avi", 1000, 3, 1),
+        result(2, "b.avi", 2000, 5, 0),
+    ]);
+    let stored = s.stored();
+    let mut back = Searches::default();
+    back.restore(stored.clone());
+    assert_eq!(back.stored(), stored);
+    assert_eq!(back.restored_lifecycle(41), Some(Lifecycle::Finished));
+    assert!(back.next_search_id() > 41);
+}
+
+/// `EC_TAG_CAN_PARTIAL_SEARCH`: echoed to a client that asks for it, not
+/// to one that does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_search_is_echoed_when_asked() {
+    let (_d, ec_port, daemon) = searching_daemon("partial-echo", Vec::new()).await;
+    tokio::task::spawn_blocking(move || {
+        let mut opts = ConnectOptions::new("127.0.0.1", ec_port, SECRET);
+        opts.capabilities = vec![EC_TAG_CAN_MULTI_SEARCH, EC_TAG_CAN_PARTIAL_SEARCH];
+        let c = Client::connect(&opts).unwrap();
+        assert!(c.info().echoed(EC_TAG_CAN_PARTIAL_SEARCH));
+        let plain = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        assert!(!plain.info().echoed(EC_TAG_CAN_PARTIAL_SEARCH));
+        let mut c = c;
+        c.request(&Packet::new(EC_OP_SHUTDOWN)).unwrap();
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
+}
+
+/// amulegui's union poll through remule-ec's mirror: with partial search,
+/// a poll with nothing new sends nothing and the results stay; a closed
+/// search's results are named removed and go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_union_mirror_follows_a_partial_search_daemon() {
+    let (_d, ec_port, daemon) = searching_daemon("union-mirror", Vec::new()).await;
+    tokio::task::spawn_blocking(move || {
+        let mut opts = ConnectOptions::new("127.0.0.1", ec_port, SECRET);
+        opts.capabilities = vec![EC_TAG_CAN_MULTI_SEARCH, EC_TAG_CAN_PARTIAL_SEARCH];
+        let mut c = Client::connect(&opts).unwrap();
+        for _ in 0..100 {
+            let r = c
+                .request(&Packet::new(EC_OP_GET_CONNSTATE).with_detail(EC_DETAIL_CMD))
+                .unwrap();
+            if r.tags[0].as_int() & 1 == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let r = c
+            .request(
+                &Packet::new(EC_OP_SEARCH_START).with(
+                    Tag::int(EC_TAG_SEARCH_TYPE, EC_SEARCH_LOCAL.into())
+                        .with(Tag::string(EC_TAG_SEARCH_NAME, "ubuntu")),
+                ),
+            )
+            .unwrap();
+        let id = r.tag(EC_TAG_SEARCH_ID).unwrap().as_int() as u32;
+        let mut union = remule_ec::model::SearchUnion::default();
+        // Each result with its other names (children) in the union.
+        let parents = |u: &remule_ec::model::SearchUnion| {
+            u.results(id).iter().filter(|r| r.parent.is_none()).count()
+        };
+        for _ in 0..100 {
+            c.poll_search_union(&mut union).unwrap();
+            if parents(&union) == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(parents(&union), 2);
+        let held = union.len();
+        // Nothing new: an empty answer, the results kept.
+        let idle = c
+            .request(&Packet::new(EC_OP_SEARCH_RESULTS).with_detail(EC_DETAIL_INC_UPDATE))
+            .unwrap();
+        assert!(idle.tags.is_empty(), "{idle:?}");
+        c.poll_search_union(&mut union).unwrap();
+        assert_eq!(union.len(), held);
+        // Closed: named removed, gone from the mirror.
+        c.request(
+            &Packet::new(EC_OP_SEARCH_STOP)
+                .with(Tag::int(EC_TAG_SEARCH_ID, id.into()))
+                .with(Tag::empty(EC_TAG_SEARCH_CLOSE)),
+        )
+        .unwrap();
+        c.poll_search_union(&mut union).unwrap();
+        assert!(union.is_empty());
+        c.request(&Packet::new(EC_OP_SHUTDOWN)).unwrap();
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
+}

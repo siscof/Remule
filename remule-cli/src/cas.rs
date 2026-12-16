@@ -240,6 +240,186 @@ pub fn html(stats: &[String], lines: &[String], template: &str) -> String {
     out
 }
 
+/// What `casrc` says about the picture (`readconfig`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PictureConf {
+    /// A TrueType font, its size in points.
+    pub font: String,
+    pub font_size: f32,
+    /// The PNG the text is written on.
+    pub source: String,
+    /// Each line's place (x, the baseline's y) and whether it is drawn.
+    pub lines: [(i32, i32, bool); 7],
+    /// 0: PNG, else JPEG.
+    pub img_type: u8,
+}
+
+/// `writeconfig`'s defaults, for keys `casrc` leaves out.
+impl Default for PictureConf {
+    fn default() -> Self {
+        PictureConf {
+            font: String::new(),
+            font_size: 10.5,
+            source: String::new(),
+            lines: [
+                (23, 17, true),
+                (23, 34, true),
+                (23, 51, true),
+                (23, 68, true),
+                (23, 85, true),
+                (23, 102, true),
+                (23, 119, true),
+            ],
+            img_type: 0,
+        }
+    }
+}
+
+const LINE_KEYS: [&str; 7] = [
+    "first_line",
+    "second_line",
+    "third_line",
+    "fourth_line",
+    "fifth_line",
+    "sixth_line",
+    "seventh_line",
+];
+
+/// The value of a `key value...` line (the rest of it, so a path may hold
+/// spaces).
+fn casrc_value<'a>(casrc: &'a str, key: &str) -> Option<&'a str> {
+    casrc.lines().find_map(|l| {
+        let rest = l.trim_start().strip_prefix(key)?;
+        rest.starts_with([' ', '\t']).then(|| rest.trim())
+    })
+}
+
+/// `readconfig` for the picture.
+pub fn picture_conf(casrc: &str) -> PictureConf {
+    let mut c = PictureConf::default();
+    if let Some(v) = casrc_value(casrc, "font") {
+        c.font = v.to_owned();
+    }
+    if let Some(v) = casrc_value(casrc, "font_size").and_then(|v| v.parse().ok()) {
+        c.font_size = v;
+    }
+    if let Some(v) = casrc_value(casrc, "source_image") {
+        c.source = v.to_owned();
+    }
+    for (i, k) in LINE_KEYS.iter().enumerate() {
+        if let Some(v) = casrc_value(casrc, k) {
+            let parts: Vec<i32> = v.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+            if let [x, y, on] = parts[..] {
+                c.lines[i] = (x, y, on == 1);
+            }
+        }
+    }
+    if let Some(v) = casrc_value(casrc, "img_type").and_then(|v| v.parse().ok()) {
+        c.img_type = v;
+    }
+    c
+}
+
+/// `writeconfig`: the `casrc` cas makes when there is none, to be edited.
+pub fn default_casrc() -> String {
+    "# cas config file\n#\n# font - full path to a ttf font\n# font_size - size the font\n# source_image - image where the text will be written\n# *_line - x,y,[1/0] enabled or disabled\n\nfont \nfont_size 10.5\nsource_image \nfirst_line 23,17,1\nsecond_line 23,34,1\nthird_line 23,51,1\nfourth_line 23,68,1\nfifth_line 23,85,1\nsixth_line 23,102,1\nseventh_line 23,119,1\ntemplate \nimg_type 0\n".to_owned()
+}
+
+/// `createimage`: the lines written in white on the source image, each at
+/// its place (`gdImageStringFT`: the size in points at 96 dpi, the y the
+/// baseline's), as PNG or JPEG bytes.
+pub fn picture(
+    conf: &PictureConf,
+    lines: &[String],
+    font: &[u8],
+    source: &[u8],
+) -> Result<Vec<u8>, String> {
+    use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+    let font =
+        FontRef::try_from_slice(font).map_err(|_| "font not found\ncheck casrc".to_owned())?;
+    let mut img = image::load_from_memory_with_format(source, image::ImageFormat::Png)
+        .map_err(|_| "Error loading source image (not a valid png image file?).".to_owned())?
+        .to_rgba8();
+    let scale = PxScale::from(conf.font_size * 96.0 / 72.0);
+    let scaled = font.as_scaled(scale);
+    for (text, &(x, y, on)) in lines.iter().zip(conf.lines.iter()) {
+        if !on {
+            continue;
+        }
+        let mut caret = x as f32;
+        let mut last = None;
+        for ch in text.trim_end_matches('\n').chars() {
+            let id = scaled.glyph_id(ch);
+            if let Some(prev) = last {
+                caret += scaled.kern(prev, id);
+            }
+            let glyph = id.with_scale_and_position(scale, ab_glyph::point(caret, y as f32));
+            caret += scaled.h_advance(id);
+            last = Some(id);
+            let Some(outline) = font.outline_glyph(glyph) else {
+                continue;
+            };
+            let b = outline.px_bounds();
+            outline.draw(|gx, gy, cov| {
+                let px = b.min.x as i32 + gx as i32;
+                let py = b.min.y as i32 + gy as i32;
+                if px < 0 || py < 0 || px as u32 >= img.width() || py as u32 >= img.height() {
+                    return;
+                }
+                let p = img.get_pixel_mut(px as u32, py as u32);
+                for c in 0..3 {
+                    let v = f32::from(p[c]);
+                    p[c] = (v + (255.0 - v) * cov.clamp(0.0, 1.0)).round() as u8;
+                }
+            });
+        }
+    }
+    let mut out = std::io::Cursor::new(Vec::new());
+    let r = if conf.img_type == 0 {
+        img.write_to(&mut out, image::ImageFormat::Png)
+    } else {
+        image::DynamicImage::ImageRgba8(img)
+            .to_rgb8()
+            .write_to(&mut out, image::ImageFormat::Jpeg)
+    };
+    r.map_err(|e| format!("Could not create image! ({e})"))?;
+    Ok(out.into_inner())
+}
+
+/// `-o`/`-P`: the picture written (`aMule-online-sign.png` or `.jpg` in
+/// the config directory, or the folder or file given), from `casrc`; one
+/// is made, to be edited, when there is none. What to say.
+pub fn write_picture(dir: &Path, out: Option<&str>) -> Result<String, CasError> {
+    let rc = dir.join("casrc");
+    let Ok(text) = std::fs::read_to_string(&rc) else {
+        std::fs::write(&rc, default_casrc())
+            .map_err(|e| err(format!("Could not read config file ({e})"), 4))?;
+        return Ok(format!(
+            "{} created, please edit it and then rerun cas",
+            rc.display()
+        ));
+    };
+    let conf = picture_conf(&text);
+    let stats = read(dir)?;
+    let lines = lines(&stats, &now_text())?;
+    let font = std::fs::read(&conf.font).map_err(|_| err("font not found\ncheck casrc", 5))?;
+    let source =
+        std::fs::read(&conf.source).map_err(|_| err("source_image not found\ncheck casrc", 5))?;
+    let bytes = picture(&conf, &lines, &font, &source).map_err(|e| err(e, 5))?;
+    let name = if conf.img_type == 0 {
+        "aMule-online-sign.png"
+    } else {
+        "aMule-online-sign.jpg"
+    };
+    let path = match out {
+        None => dir.join(name),
+        Some(p) if p.ends_with(['/', std::path::MAIN_SEPARATOR]) => Path::new(p).join(name),
+        Some(p) => std::path::PathBuf::from(p),
+    };
+    std::fs::write(&path, bytes).map_err(|e| err(format!("Could not create image! ({e})"), 5))?;
+    Ok("Online Signature picture created.".to_owned())
+}
+
 /// `casrc`'s `template`: the rest of its line, when there is one.
 pub fn casrc_template(casrc: &str) -> Option<String> {
     casrc.lines().find_map(|l| {
@@ -371,6 +551,62 @@ mod tests {
         write_page(&d, Some(out.to_str().unwrap())).unwrap();
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "[7]");
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn casrc_is_read_as_cas_reads_it() {
+        let c = picture_conf(
+            "# x\nfont /usr/share/fonts/My Font.ttf\nfont_size 12\nsource_image /s.png\nthird_line 5,60,0\nimg_type 1\n",
+        );
+        assert_eq!(c.font, "/usr/share/fonts/My Font.ttf");
+        assert_eq!(
+            (c.font_size, c.source.as_str(), c.img_type),
+            (12.0, "/s.png", 1)
+        );
+        assert_eq!(c.lines[2], (5, 60, false));
+        assert_eq!(c.lines[0], (23, 17, true), "the default");
+        assert_eq!(picture_conf(&default_casrc()), PictureConf::default());
+    }
+
+    /// The lines drawn in white on the source; a disabled line not.
+    #[test]
+    fn the_picture_carries_the_lines() {
+        let mut src = image::RgbaImage::new(300, 140);
+        for p in src.pixels_mut() {
+            *p = image::Rgba([10, 20, 30, 255]);
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        src.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let mut conf = PictureConf::default();
+        conf.lines[1].2 = false;
+        let lines: Vec<String> = (0..7).map(|i| format!("Line number {i}\n")).collect();
+        let out = picture(
+            &conf,
+            &lines,
+            epaint_default_fonts::UBUNTU_LIGHT,
+            png.get_ref(),
+        )
+        .unwrap();
+        let img = image::load_from_memory(&out).unwrap().to_rgba8();
+        let lit = |y0: u32, y1: u32| {
+            (y0..y1)
+                .flat_map(|y| (0..300).map(move |x| (x, y)))
+                .filter(|&(x, y)| img.get_pixel(x, y)[0] > 128)
+                .count()
+        };
+        assert!(lit(5, 18) > 20, "the first line drawn");
+        assert_eq!(lit(25, 35), 0, "the second line left out");
+        assert!(lit(40, 52) > 20, "the third drawn");
+        conf.img_type = 1;
+        let jpg = picture(
+            &conf,
+            &lines,
+            epaint_default_fonts::UBUNTU_LIGHT,
+            png.get_ref(),
+        )
+        .unwrap();
+        assert_eq!(&jpg[..2], &[0xFF, 0xD8], "a JPEG");
+        assert!(picture(&conf, &lines, b"not a font", png.get_ref()).is_err());
     }
 
     #[test]

@@ -113,8 +113,13 @@ impl AuthLimiter {
 pub struct Credentials {
     /// `ECPasswordVerifier`; `None` when the daemon has no EC password.
     pub password: Option<Verifier>,
-    /// Checked for the API and amuleweb token credentials, which this
-    /// daemon does not issue: they fail as a wrong password does.
+    /// The token handed to the amuleapi the daemon started
+    /// (`m_ecTokenVerifier`), and to its amuleweb (`m_ecWebTokenVerifier`),
+    /// while each is valid.
+    pub api_token: Option<Verifier>,
+    pub web_token: Option<Verifier>,
+    /// Checked for a token credential with no token issued: it fails as a
+    /// wrong password does (`m_ecDummyTokenVerifier`).
     pub dummy: Verifier,
 }
 
@@ -122,7 +127,24 @@ impl Credentials {
     pub fn new(password: Option<Verifier>) -> Self {
         Credentials {
             password,
+            api_token: None,
+            web_token: None,
             dummy: Verifier::dummy(),
+        }
+    }
+
+    /// `GetEcTokenVerifier`, and the password's: what a credential is
+    /// checked against; `None` for one that is not known (or no password).
+    pub fn verifier(&self, credential: u8) -> Option<&Verifier> {
+        match credential {
+            c if c == srp::Credential::Password as u8 => self.password.as_ref(),
+            c if c == srp::Credential::ApiToken as u8 => {
+                Some(self.api_token.as_ref().unwrap_or(&self.dummy))
+            }
+            c if c == srp::Credential::WebToken as u8 => {
+                Some(self.web_token.as_ref().unwrap_or(&self.dummy))
+            }
+            _ => None,
         }
     }
 }
@@ -557,11 +579,7 @@ impl ServerConn {
         let a_pub = field(req, EC_TAG_SRP_A, srp::WIDTH).ok()?;
         let credential = *field(req, EC_TAG_SRP_CREDENTIAL, 1).ok()?.first()?;
         let aead = aead?;
-        let verifier = if credential == srp::Credential::Password as u8 {
-            creds.password.as_ref()?
-        } else {
-            &creds.dummy
-        };
+        let verifier = creds.verifier(credential)?;
         let server = srp::Server::start(verifier, credential, &a_pub, &aead.transcript).ok()?;
         let salt = Packet::new(EC_OP_AUTH_SALT)
             .with(Tag::int(EC_TAG_AEAD_CIPHER, u64::from(aead.cipher)))

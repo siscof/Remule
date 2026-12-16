@@ -22,5 +22,9 @@ ron = "0.8"
 
 # The tray icon on Linux: a StatusNotifierItem over D-Bus, pure Rust (no
 # GTK or appindicator libraries to install).
+# The tray icon on Windows (aMule's CMuleTrayIcon): the notification area.
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.21"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }

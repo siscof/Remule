@@ -48,6 +48,7 @@ pub mod friends;
 pub mod geoip;
 pub mod global_sources;
 pub mod graphs;
+pub mod helpers;
 pub mod http;
 pub mod instance_lock;
 pub mod kad;

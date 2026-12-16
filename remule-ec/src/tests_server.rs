@@ -395,3 +395,35 @@ fn a_clear_packet_after_the_keys_drops_the_connection() {
         "{log:?}"
     );
 }
+
+/// The tokens a daemon hands the amuleapi and amuleweb it starts
+/// (`GetEcTokenVerifier`): each logs in with its own credential only; with
+/// none issued, a token fails as a wrong password does.
+#[test]
+fn issued_tokens_log_in_with_their_credential() {
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+    let mut creds = Credentials::new(Some(Verifier::create_random(DIGEST).unwrap()));
+    creds.api_token = Some(Verifier::create_random(TOKEN).unwrap());
+    let (port, h) = daemon(creds, Limits::default(), 4, Arc::default(), echo);
+    let login = |credential: srp::Credential, digest: &str| {
+        let mut o = ConnectOptions::new("127.0.0.1", port, digest);
+        o.credential = credential;
+        Client::connect(&o)
+    };
+    assert!(login(srp::Credential::ApiToken, TOKEN).is_ok());
+    assert!(
+        login(srp::Credential::WebToken, TOKEN).is_err(),
+        "no web token issued"
+    );
+    assert!(
+        login(srp::Credential::Password, TOKEN).is_err(),
+        "not the password"
+    );
+    assert!(login(srp::Credential::Password, DIGEST).is_ok());
+    let log = h.join().unwrap();
+    assert_eq!(
+        log.iter().filter(|l| *l == "Access granted.").count(),
+        2,
+        "{log:?}"
+    );
+}

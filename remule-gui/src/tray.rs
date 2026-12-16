@@ -5,7 +5,8 @@
 //!
 //! On Linux it is a StatusNotifierItem over D-Bus (ksni, no GTK); where no
 //! tray host runs (no session bus, as under Xvfb) it is simply not there.
-//! Elsewhere there is none yet.
+//! On Windows it is an icon in the notification area (tray-icon).
+//! Elsewhere (macOS) there is none yet.
 
 // Elsewhere the stub is never built and the status never read.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -486,7 +487,238 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Windows: an icon in the notification area (tray-icon), its tooltip,
+/// a left click to show or hide the window, and the same menu as on
+/// Linux.
+#[cfg(windows)]
+mod imp {
+    use super::{icon_argb, TrayAction, TrayStatus};
+    use eframe::egui;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::Sender;
+    use std::sync::{Arc, Mutex};
+    use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+    use tray_icon::{
+        Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+    };
+
+    /// What the event handlers (on any thread) share with the window.
+    struct Shared {
+        ctx: egui::Context,
+        actions: Sender<TrayAction>,
+        /// What the tray last did to the window.
+        hidden: AtomicBool,
+        /// The window's state as the status last told it.
+        minimized: Mutex<Option<bool>>,
+    }
+
+    impl Shared {
+        fn is_hidden(&self) -> bool {
+            let m = *self.minimized.lock().unwrap_or_else(|e| e.into_inner());
+            super::window_hidden(m, self.hidden.load(Ordering::SeqCst))
+        }
+
+        fn toggle(&self) {
+            let hide = !self.is_hidden();
+            self.hidden.store(hide, Ordering::SeqCst);
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::Minimized(hide));
+            if !hide {
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            self.ctx.request_repaint();
+        }
+
+        /// A menu item's ID acted on.
+        fn on_menu(&self, id: &str) {
+            let ask = |a: TrayAction| {
+                let _ = self.actions.send(a);
+                self.ctx.request_repaint();
+            };
+            match id {
+                "connect" => ask(TrayAction::Connect),
+                "disconnect" => ask(TrayAction::Disconnect),
+                "toggle" => self.toggle(),
+                "quit" => {
+                    self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.ctx.request_repaint();
+                }
+                other => {
+                    if let Some((dir, kib)) = other.split_once(':') {
+                        if let Ok(kib) = kib.parse() {
+                            ask(TrayAction::Limit(dir == "up", kib));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The icon as tray-icon takes it: RGBA, from the ARGB the Linux tray
+    /// uses.
+    fn icon(status: &TrayStatus) -> Option<Icon> {
+        let (w, h, argb) = icon_argb(status.state, status.down_percent);
+        let mut rgba = argb;
+        for i in (0..rgba.len() / 4).map(|i| i * 4) {
+            rgba[i..i + 4].rotate_left(1);
+        }
+        Icon::from_rgba(rgba, w as u32, h as u32).ok()
+    }
+
+    /// The tooltip: the title and the lines, within what Windows shows.
+    fn tooltip(status: &TrayStatus) -> String {
+        let mut t = status.title.clone();
+        for l in &status.lines {
+            t.push('\n');
+            t.push_str(l);
+        }
+        t.chars().take(127).collect()
+    }
+
+    /// The menu for `status`, as the Linux tray's.
+    fn menu(status: &TrayStatus, hidden: bool) -> Menu {
+        let m = Menu::new();
+        let sep = PredefinedMenuItem::separator;
+        if let Some(online) = status.online {
+            let (id, label) = if online {
+                ("disconnect", "Disconnect")
+            } else {
+                ("connect", "Connect")
+            };
+            let _ = m.append(&MenuItem::with_id(id, label, true, None));
+            let _ = m.append(&sep());
+        }
+        if let Some((up_now, down_now)) = status.limits {
+            for (label, dir, now) in [
+                ("Upload limit", "up", up_now),
+                ("Download limit", "down", down_now),
+            ] {
+                let sub = Submenu::new(label, true);
+                for &kib in super::LIMIT_PRESETS.iter() {
+                    let text = if kib == 0 {
+                        "Unlimited".to_owned()
+                    } else {
+                        format!("{kib} kB/s")
+                    };
+                    let _ = sub.append(&CheckMenuItem::with_id(
+                        format!("{dir}:{kib}"),
+                        text,
+                        true,
+                        kib == now,
+                        None,
+                    ));
+                }
+                let _ = m.append(&sub);
+            }
+            let _ = m.append(&sep());
+        }
+        if !status.info.is_empty() {
+            let sub = Submenu::new("Client information", true);
+            for l in &status.info {
+                let _ = sub.append(&MenuItem::new(l, false, None));
+            }
+            let _ = m.append(&sub);
+            let _ = m.append(&sep());
+        }
+        let label = if hidden {
+            "Show remule-gui"
+        } else {
+            "Hide remule-gui"
+        };
+        let _ = m.append(&MenuItem::with_id("toggle", label, true, None));
+        let _ = m.append(&sep());
+        let _ = m.append(&MenuItem::with_id("quit", "Quit", true, None));
+        m
+    }
+
+    pub struct Tray {
+        icon: TrayIcon,
+        shared: Arc<Shared>,
+        status: TrayStatus,
+        hidden_shown: bool,
+    }
+
+    impl Tray {
+        pub fn start(ctx: &egui::Context, actions: Sender<TrayAction>) -> Option<Tray> {
+            let status = TrayStatus::default();
+            let shared = Arc::new(Shared {
+                ctx: ctx.clone(),
+                actions,
+                hidden: AtomicBool::new(false),
+                minimized: Mutex::new(None),
+            });
+            let mut b = TrayIconBuilder::new()
+                .with_tooltip(tooltip(&status))
+                .with_menu(Box::new(menu(&status, false)))
+                .with_menu_on_left_click(false);
+            if let Some(i) = icon(&status) {
+                b = b.with_icon(i);
+            }
+            let icon = b.build().ok()?;
+            *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(shared.clone());
+            // The handlers can be set once only: they act on the tray
+            // there is now, whichever that is.
+            HANDLERS.call_once(|| {
+                MenuEvent::set_event_handler(Some(|e: MenuEvent| {
+                    if let Some(s) = current() {
+                        s.on_menu(e.id.0.as_str());
+                    }
+                }));
+                TrayIconEvent::set_event_handler(Some(|e: TrayIconEvent| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = e
+                    {
+                        if let Some(s) = current() {
+                            s.toggle();
+                        }
+                    }
+                }));
+            });
+            Some(Tray {
+                icon,
+                shared,
+                status,
+                hidden_shown: false,
+            })
+        }
+
+        pub fn set(&mut self, status: TrayStatus) {
+            *self
+                .shared
+                .minimized
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = status.minimized;
+            let hidden = self.shared.is_hidden();
+            if status == self.status && hidden == self.hidden_shown {
+                return;
+            }
+            let _ = self.icon.set_tooltip(Some(tooltip(&status)));
+            let _ = self.icon.set_icon(icon(&status));
+            self.icon.set_menu(Some(Box::new(menu(&status, hidden))));
+            self.status = status;
+            self.hidden_shown = hidden;
+        }
+    }
+
+    impl Drop for Tray {
+        fn drop(&mut self) {
+            *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// The tray the event handlers act on.
+    static CURRENT: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
+    static HANDLERS: std::sync::Once = std::sync::Once::new();
+
+    fn current() -> Option<Arc<Shared>> {
+        CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 mod imp {
     use super::{TrayAction, TrayStatus};
     use eframe::egui;

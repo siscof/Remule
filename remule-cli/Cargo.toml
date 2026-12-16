@@ -22,8 +22,15 @@ remule-net = { path = "../remule-net" }
 remuled = { path = "../remuled" }
 tracing-subscriber = "0.3"
 rand = "0.8"
+# cas's signature picture: the source image and the text drawn on it.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+ab_glyph = "0.2"
 tokio = { version = "1", features = ["net", "time", "rt-multi-thread", "macros", "signal", "sync"] }
 
 # cas's "Time:" line in local time.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+# A font for the signature picture's test.
+epaint_default_fonts = "0.29"

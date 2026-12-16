@@ -2274,6 +2274,14 @@ pub fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// What the EC server shares with the rest of the daemon.
+pub struct EcShared {
+    pub history: Arc<Mutex<crate::graphs::History>>,
+    pub applied: Arc<DownloadChanges>,
+    /// The logins accepted, which the helpers' tokens are added to.
+    pub creds: Arc<std::sync::RwLock<remule_ec::server::Credentials>>,
+}
+
 /// Accept connections until the listener fails; each runs on its own.
 pub async fn serve(
     listener: TcpListener,
@@ -2281,11 +2289,14 @@ pub async fn serve(
     identity: Identity,
     status: watch::Receiver<Status>,
     control: mpsc::UnboundedSender<Control>,
-    history: Arc<Mutex<crate::graphs::History>>,
-    applied: Arc<DownloadChanges>,
+    shared: EcShared,
 ) {
+    let EcShared {
+        history,
+        applied,
+        creds,
+    } = shared;
     let limiter = Arc::new(Mutex::new(AuthLimiter::new(settings.limits)));
-    let creds = Arc::new(std::sync::RwLock::new(settings.credentials));
     let prefs = Arc::new(Mutex::new(settings.prefs));
     // The daily version check, on while the preference is.
     {

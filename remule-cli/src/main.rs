@@ -264,6 +264,10 @@ enum Command {
         /// Add them paused, to be resumed by hand.
         #[arg(long)]
         paused: bool,
+        /// The folder is MLDonkey's (usually ~/.mldonkey): its files.ini's
+        /// eD2k downloads are imported, as aMule's mldonkey_importer does
+        #[arg(long)]
+        mldonkey: bool,
         /// Put them in this download category (its number; 0, the default,
         /// keeps each one's own).
         #[arg(long, default_value_t = 0)]
@@ -314,6 +318,21 @@ enum Command {
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
+    /// Tell the address each eD2k ID stands for (a LowID, or the IP), as
+    /// aMule's id2ip script does
+    Id2ip {
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
+    /// Write a nodes.dat from contacts given as hash:ip:TCPport:UDPport:
+    /// type, as aMule's kadnodescreate.pl does (type: the Kad version)
+    NodesCreate {
+        #[arg(required = true, value_name = "hash:ip:TCPport:UDPport:type")]
+        contacts: Vec<String>,
+        /// Where to write it
+        #[arg(short, long, default_value = "nodes.dat")]
+        output: PathBuf,
+    },
     /// Print the statistics of the online signature (amulesig.dat), as
     /// aMule's cas does
     Cas {
@@ -325,6 +344,11 @@ enum Command {
         /// config directory), with casrc's template if it names one
         #[arg(short = 'p', long = "html", visible_short_alias = 'H', value_name = "path", num_args = 0..=1, default_missing_value = "")]
         html: Option<String>,
+        /// Write the online signature picture instead (to this file, or
+        /// into this folder when it ends in a separator; default: the
+        /// config directory), as casrc says: font, source image, lines
+        #[arg(short = 'o', long = "picture", visible_short_alias = 'P', value_name = "path", num_args = 0..=1, default_missing_value = "")]
+        picture: Option<String>,
     },
     Ping {
         /// The server, IP:PORT (its TCP port).
@@ -545,7 +569,26 @@ fn main() -> ExitCode {
             remove_source,
             paused,
             category,
+            mldonkey,
         } => {
+            if mldonkey {
+                let Some(temp) = temp else {
+                    eprintln!(
+                        "remule: You must specify the aMule temp folder for output (--temp)."
+                    );
+                    return ExitCode::from(2);
+                };
+                return match remule_cli::mldonkey::import(&from, &temp) {
+                    Ok(said) => {
+                        said.iter().for_each(|l| println!("{l}"));
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("remule: {e}");
+                        ExitCode::from(1)
+                    }
+                };
+            }
             match import::run(import::ImportArgs {
                 from,
                 list,
@@ -580,6 +623,43 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        Command::NodesCreate { contacts, output } => {
+            println!("Creating {}...", output.display());
+            println!("\tContacts: {}", contacts.len());
+            let mut parsed = Vec::new();
+            for (i, s) in contacts.iter().enumerate() {
+                match remule_cli::scripts::parse_contact(s) {
+                    Ok(c) => {
+                        println!("\t\tAdding Contact {}:", i + 1);
+                        println!("\t\t\tHash    : {}", c.id);
+                        println!("\t\t\tIP      : {}", c.ip);
+                        println!("\t\t\tTCPPort : {}", c.tcp_port);
+                        println!("\t\t\tUDPPort : {}", c.udp_port);
+                        println!("\t\t\tType    : {}", c.version);
+                        parsed.push(c);
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            match std::fs::write(&output, remule_cli::scripts::nodes_dat(parsed)) {
+                Ok(()) => {
+                    println!("Closing {}", output.display());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("remule: {}: {e}", output.display());
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Command::Id2ip { ids } => {
+            ids.iter()
+                .for_each(|i| println!("{}", remule_cli::scripts::id2ip(i)));
+            ExitCode::SUCCESS
+        }
         Command::View { files } => {
             if remule_cli::view::run(&files) {
                 ExitCode::SUCCESS
@@ -587,11 +667,28 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         }
-        Command::Cas { config_dir, html } => {
+        Command::Cas {
+            config_dir,
+            html,
+            picture,
+        } => {
             let Some(dir) = config_dir.or_else(default_config_dir) else {
                 eprintln!("Unable to get aMule settings path");
                 return ExitCode::from(1);
             };
+            if let Some(out) = picture {
+                let out = (!out.is_empty()).then_some(out.as_str());
+                return match remule_cli::cas::write_picture(&dir, out) {
+                    Ok(said) => {
+                        println!("{said}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("{}", e.message);
+                        ExitCode::from(e.status)
+                    }
+                };
+            }
             if let Some(out) = html {
                 let out = (!out.is_empty()).then_some(out.as_str());
                 return match remule_cli::cas::write_page(&dir, out) {

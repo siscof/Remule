@@ -860,3 +860,35 @@ fn known_met_is_saved_now_and_then_while_hashing() {
         "held back, then saved"
     );
 }
+
+/// aMule's shared list has its part files: a download with parts to give
+/// is listed after the shared files, under its download's ECID, from its
+/// `.part`'s folder.
+#[test]
+fn downloads_with_parts_are_in_the_shared_list() {
+    let d = std::env::temp_dir().join(format!("remuled-shared-partial-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let mut s = remule_core::shared::SharedFiles::load(&d).unwrap();
+    let hash = Md4Hash([0x88; 16]);
+    s.set_partial(vec![remule_core::shared::PartialShare {
+        info: ed2k_peer::upload::SharedInfo {
+            hash,
+            name: "coming.iso".into(),
+            size: 20_000_000,
+            part_hashes: Vec::new(),
+            parts: ed2k_peer::PartStatus::Parts(vec![true, false]),
+            aich_root: None,
+            comment: None,
+        },
+        path: d.join("Temp").join("003.part"),
+        kad_next_source: 0,
+    }]);
+    let mut st = SharedState::default();
+    st.set_download_ecids([(hash, 4242)].into_iter().collect());
+    let list = st.list(&s);
+    assert_eq!(list.len(), 1);
+    assert_eq!((list[0].ecid, list[0].name.as_str()), (4242, "coming.iso"));
+    assert_eq!(list[0].dir, d.join("Temp").display().to_string());
+    std::fs::remove_dir_all(&d).unwrap();
+}

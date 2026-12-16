@@ -418,3 +418,127 @@ fn a_shared_files_comment_goes_to_its_downloaders() {
     s.set_comment(hash, String::new(), 0);
     assert_eq!(s.shared_info(&hash).unwrap().comment, None);
 }
+
+/// aMule offers its part files too: a download with parts to give goes to
+/// the server as incomplete, after the complete files of a higher
+/// priority and never twice.
+#[test]
+fn downloads_with_parts_are_offered_as_incomplete() {
+    let dir = TempDir::new("publish-partial");
+    let mut s = shares(&dir, &[("done.txt", 10)]);
+    s.set_partial(vec![crate::shared::PartialShare {
+        info: ed2k_peer::upload::SharedInfo {
+            hash: Md4Hash([0x55; 16]),
+            name: "coming.mkv".into(),
+            size: 30_000_000,
+            part_hashes: Vec::new(),
+            parts: ed2k_peer::PartStatus::Parts(vec![true, false, false, false]),
+            aich_root: None,
+            comment: None,
+        },
+        path: dir.temp().join("001.part"),
+        kad_next_source: 0,
+    }]);
+    let mut p = Publisher::new();
+    let offered = p.server_offer(&s, flags::COMPRESSION, OfferLimits::legacy(0, 0), false);
+    assert_eq!(offered.len(), 2);
+    let coming = offered
+        .iter()
+        .find(|o| o.hash == Md4Hash([0x55; 16]))
+        .unwrap();
+    assert!(!coming.complete, "offered as incomplete");
+    assert_eq!(coming.file_type, Some(FileType::Video));
+    assert!(offered.iter().any(|o| o.name == "done.txt" && o.complete));
+    assert!(p
+        .server_offer(&s, flags::COMPRESSION, OfferLimits::legacy(0, 0), false)
+        .is_empty());
+    // Completed and shared: offered again, as complete.
+    let path = dir.incoming().join("coming.mkv");
+    fs::write(&path, b"x").unwrap();
+    s.add_hashed(
+        &path,
+        &FileHashes {
+            size: 30_000_000,
+            ed2k: Md4Hash([0x55; 16]),
+            part_hashes: Vec::new(),
+            aich_root: None,
+            aich_blocks: Vec::new(),
+        },
+        1,
+        1,
+    );
+    let again = p.server_offer(&s, flags::COMPRESSION, OfferLimits::legacy(0, 0), false);
+    assert_eq!(again.len(), 1);
+    assert!(again[0].complete && again[0].hash == Md4Hash([0x55; 16]));
+}
+
+/// aMule publishes its part files as Kad sources (`GetNextKadFile` walks
+/// the shared list, part files in it), not as keywords: a download with
+/// parts to give is published as a source once in five hours.
+#[test]
+fn downloads_with_parts_are_kad_sources_not_keywords() {
+    let dir = TempDir::new("publish-kad-partial");
+    let mut s = shares(&dir, &[]);
+    s.set_partial(vec![crate::shared::PartialShare {
+        info: ed2k_peer::upload::SharedInfo {
+            hash: Md4Hash([0x66; 16]),
+            name: "coming soon.mkv".into(),
+            size: 30_000_000,
+            part_hashes: Vec::new(),
+            parts: ed2k_peer::PartStatus::Parts(vec![true, false, false, false]),
+            aich_root: None,
+            comment: None,
+        },
+        path: dir.temp().join("001.part"),
+        kad_next_source: 0,
+    }]);
+    let mut p = Publisher::new();
+    p.update_keywords(&s);
+    assert_eq!(p.keyword_count(), 0, "no keywords for a download");
+    let t = 1_000_000;
+    let first = p.kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, t);
+    assert!(
+        matches!(first[..], [KadPublish::Source { hash, size: 30_000_000, .. }] if hash == Md4Hash([0x66; 16])),
+        "{first:?}"
+    );
+    assert!(p
+        .kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, t + 10)
+        .is_empty());
+    let again = p.kad_publish(
+        &mut s,
+        (0, 0),
+        Some(SourceRoute::Open),
+        4662,
+        1,
+        t + SOURCE_REPUBLISH + 2,
+    );
+    assert_eq!(again.len(), 1);
+}
+
+/// A download's Kad source time is its met's: one published in an earlier
+/// run is not published again before then.
+#[test]
+fn a_downloads_met_says_when_it_is_published_again() {
+    let dir = TempDir::new("publish-kad-met");
+    let mut s = shares(&dir, &[]);
+    let t = 1_000_000;
+    s.set_partial(vec![crate::shared::PartialShare {
+        info: ed2k_peer::upload::SharedInfo {
+            hash: Md4Hash([0x67; 16]),
+            name: "later.mkv".into(),
+            size: 30_000_000,
+            part_hashes: Vec::new(),
+            parts: ed2k_peer::PartStatus::Parts(vec![true, false, false, false]),
+            aich_root: None,
+            comment: None,
+        },
+        path: dir.temp().join("002.part"),
+        kad_next_source: (t + 100) as u32,
+    }]);
+    let mut p = Publisher::new();
+    assert!(p
+        .kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, t)
+        .is_empty());
+    let later = p.kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, t + 102);
+    assert_eq!(later.len(), 1, "{later:?}");
+}

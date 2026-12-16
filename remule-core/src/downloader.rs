@@ -55,6 +55,12 @@ pub enum Command {
     /// hung up on and forgotten, sources and the upload queue's alike.
     FilterClients,
     AddFile(Box<PartFile>),
+    /// A download was published as a Kad source: not again before `next`
+    /// (kept in its met).
+    KadSourcePublished {
+        file: Md4Hash,
+        next: u32,
+    },
     AddSources {
         file: Md4Hash,
         sources: Vec<Endpoint>,
@@ -633,6 +639,15 @@ pub async fn run_with(
                 let mut a = queue.tick(now);
                 if let Some(up) = uploader.as_mut() {
                     up.set_downloading(queue.downloading_from());
+                    // The downloads' checked parts, given as aMule gives
+                    // its part files.
+                    let partial = queue.partial_shares();
+                    let completing = queue.completing();
+                    {
+                        let mut s = up.shares().lock().unwrap_or_else(|e| e.into_inner());
+                        s.set_partial(partial);
+                        s.set_completing(completing);
+                    }
                     a.extend(up.tick(now, &mut || queue.new_conn_id()));
                 }
                 a.extend(buddies.tick(now));
@@ -1223,6 +1238,10 @@ pub async fn run_with(
                         };
                         let _ = reply.send(r);
                         out
+                    }
+                    Some(Command::KadSourcePublished { file, next }) => {
+                        queue.set_kad_next_source_publish(&file, next);
+                        Vec::new()
                     }
                     Some(Command::Shutdown) | None => break,
                 }

@@ -1662,6 +1662,64 @@ impl DownloadQueue {
         )
     }
 
+    /// The downloads with parts to give peers, as `SharedFiles::set_partial`
+    /// takes them (aMule shares every part file with a complete, checked
+    /// part).
+    pub fn partial_shares(&self) -> Vec<crate::shared::PartialShare> {
+        self.files
+            .values()
+            .filter(|e| !e.done)
+            .filter_map(|e| {
+                let f = &e.file;
+                let parts = f.shareable_parts()?;
+                if !parts.iter().any(|&p| p) {
+                    return None;
+                }
+                Some(crate::shared::PartialShare {
+                    info: ed2k_peer::upload::SharedInfo {
+                        hash: f.hash(),
+                        name: f.name().to_owned(),
+                        size: f.size(),
+                        part_hashes: f.part_hashes().to_vec(),
+                        parts: ed2k_peer::PartStatus::Parts(parts),
+                        // Only a root peers agree on or we were given, as
+                        // aMule tells a part file's (`AICH_TRUSTED`,
+                        // `AICH_VERIFIED`): never a lone peer's word.
+                        aich_root: f.aich_root().filter(|_| {
+                            matches!(
+                                f.aich_status(),
+                                crate::part_file::AichStatus::Trusted
+                                    | crate::part_file::AichStatus::Verified
+                            )
+                        }),
+                        comment: None,
+                    },
+                    path: f.part_path().to_owned(),
+                    kad_next_source: f.kad_next_source_publish(),
+                })
+            })
+            .collect()
+    }
+
+    /// `SetLastPublishTimeKadSrc` for a download: kept in its met.
+    pub fn set_kad_next_source_publish(&mut self, hash: &Md4Hash, next: u32) {
+        if let Some(e) = self.files.get_mut(hash) {
+            e.file.set_kad_next_source_publish(next);
+            let _ = e.file.save();
+        }
+    }
+
+    /// The downloads completing (`PerformFileComplete`): their uploads wait
+    /// (`SuspendUpload`) rather than end. Once complete, a file is shared
+    /// or not, and a read of it succeeds or ends the slot.
+    pub fn completing(&self) -> Vec<Md4Hash> {
+        self.files
+            .values()
+            .filter(|e| !e.done && e.file.status() == crate::part_file::Status::Completing)
+            .map(|e| e.file.hash())
+            .collect()
+    }
+
     /// Whether the download has completed (moved out of the temp folder);
     /// None when it is not in the queue.
     pub fn is_done(&self, hash: &Md4Hash) -> Option<bool> {

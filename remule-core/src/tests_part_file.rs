@@ -971,3 +971,95 @@ fn a_links_part_hashes_give_the_download_its_hash_set() {
     .unwrap_err()
     .contains("part-hashes"));
 }
+
+/// What a download can give peers: a part only once it is on disk and
+/// checked; nothing without the hash set; nothing corrupt.
+#[test]
+fn only_checked_parts_on_disk_are_shareable() {
+    let dir = TempDir::new("shareable");
+    let (mut pf, d, h) = new_multi(&dir);
+    // No hash set: nothing can be checked, nothing given.
+    assert_eq!(pf.shareable_parts(), None);
+    assert!(pf.set_hash_set(h.part_hashes.clone()));
+    assert_eq!(pf.shareable_parts(), Some(vec![false; 3]));
+    download(&mut pf, &d, &parts(3, &[1]), None);
+    // Complete but not yet flushed and checked: not yet.
+    assert_eq!(pf.part_status(), parts(3, &[1]));
+    assert_eq!(pf.shareable_parts(), Some(vec![false; 3]));
+    pf.flush().unwrap();
+    assert_eq!(pf.shareable_parts(), Some(vec![false, true, false]));
+    // A corrupt part never is.
+    download(&mut pf, &d, &parts(3, &[0]), Some(0));
+    pf.flush().unwrap();
+    assert_eq!(pf.shareable_parts(), Some(vec![false, true, false]));
+}
+
+/// A download's checked part is given from its `.part`: what the peer is
+/// told, and the bytes read; a range outside it refused.
+#[test]
+fn a_downloads_checked_part_is_served_from_its_part_file() {
+    use crate::shared::SharedFiles;
+    let dir = TempDir::new("partial-serve");
+    let (mut pf, d, h) = new_multi(&dir);
+    assert!(pf.set_hash_set(h.part_hashes.clone()));
+    download(&mut pf, &d, &parts(3, &[1]), None);
+    pf.flush().unwrap();
+    let mut q = crate::download_queue::DownloadQueue::new(crate::download_queue::QueueConfig::new(
+        ed2k_peer::Hello::amule(ed2k_types::Md4Hash([1; 16]), 1, 1, "x"),
+        dir.0.join("incoming"),
+    ));
+    assert!(q.add_file(pf));
+    let shares = q.partial_shares();
+    assert_eq!(shares.len(), 1);
+    let mut s = SharedFiles::load(&dir.0.join("config")).unwrap();
+    s.set_partial(shares);
+    let info = s.shared_info(&h.ed2k).unwrap();
+    assert_eq!(info.parts, parts(3, &[1]));
+    assert_eq!(info.part_hashes, h.part_hashes);
+    let start = PARTSIZE + 10;
+    let got = s.read_block(&h.ed2k, start..start + 1000).unwrap();
+    assert_eq!(got, &d[start as usize..start as usize + 1000]);
+    assert!(s.read_block(&h.ed2k, 10..20).is_err(), "part 0 is not ours");
+}
+
+/// What a read tells the uploader: a download completing is to wait
+/// (`WouldBlock`, its peers requeued); a file gone from disk or a hash
+/// shared nowhere ends the slot (`NotFound`).
+#[test]
+fn a_completing_download_is_waited_for_a_missing_file_is_not() {
+    use crate::shared::{SharedFiles, COMPLETING};
+    let dir = TempDir::new("completing-read");
+    let mut s = SharedFiles::load(&dir.0.join("config")).unwrap();
+    let hash = ed2k_types::Md4Hash([0x44; 16]);
+    s.set_completing(vec![hash]);
+    let e = s.read_block(&hash, 0..10).unwrap_err();
+    assert_eq!(
+        (e.kind(), e.to_string()),
+        (std::io::ErrorKind::WouldBlock, COMPLETING.to_owned())
+    );
+    let e = s
+        .read_block(&ed2k_types::Md4Hash([0x45; 16]), 0..10)
+        .unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+    // A shared file deleted from disk.
+    let p = dir.incoming().join("gone.txt");
+    fs::write(&p, b"0123456789").unwrap();
+    let h = SharedFiles::hash(&p).unwrap();
+    s.add_hashed(&p, &h, 1, 1);
+    fs::remove_file(&p).unwrap();
+    let e = s.read_block(&h.ed2k, 0..5).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "ends the slot");
+}
+
+/// `m_lastPublishTimeKadSrc` is kept in the met across runs.
+#[test]
+fn the_kad_source_time_is_kept_in_the_met() {
+    let dir = TempDir::new("kad-src-met");
+    let (mut pf, _, _) = new_multi(&dir);
+    pf.set_kad_next_source_publish(1_234_567);
+    pf.save().unwrap();
+    let met = pf.met_path().to_owned();
+    drop(pf);
+    let again = PartFile::open(&met).unwrap();
+    assert_eq!(again.kad_next_source_publish(), 1_234_567);
+}

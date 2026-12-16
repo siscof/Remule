@@ -586,6 +586,10 @@ pub struct SharedState {
     activity: HashMap<u32, Activity>,
     /// The parts lists of the clients asking for each file, by ECID.
     asking_parts: HashMap<u32, Vec<Vec<bool>>>,
+    /// The downloads' ECIDs: a download listed with the shared files (one
+    /// with parts to give) keeps its own, as aMule's part file is one
+    /// object in both lists.
+    download_ecids: HashMap<Md4Hash, u32>,
 }
 
 impl SharedState {
@@ -894,17 +898,46 @@ impl SharedState {
         Ok(())
     }
 
+    /// The downloads' ECIDs, for those listed with the shared files.
+    pub fn set_download_ecids(&mut self, ids: HashMap<Md4Hash, u32>) {
+        self.download_ecids = ids;
+    }
+
     /// The shared files as EC tells them, each with its ECID (kept while
-    /// it stays shared).
+    /// it stays shared), then the downloads with parts to give, as aMule's
+    /// shared list has its part files, each under its download's ECID.
     pub fn list(&mut self, s: &SharedFiles) -> Vec<SharedBase> {
-        let files = s.files();
+        let partial: Vec<(KnownFile, std::path::PathBuf)> = s
+            .partials()
+            .filter(|p| s.get(&p.info.hash).is_none())
+            .map(|p| {
+                (
+                    KnownFile {
+                        hash: p.info.hash,
+                        name: p.info.name.clone(),
+                        size: p.info.size,
+                        part_hashes: p.info.part_hashes.clone(),
+                        up_priority: priority::HIGH,
+                        auto_priority: true,
+                        ..Default::default()
+                    },
+                    p.path.clone(),
+                )
+            })
+            .collect();
+        let mut files = s.files();
+        files.extend(partial.iter().map(|(f, p)| (f, p.as_path())));
         let mut ids = HashMap::with_capacity(files.len());
         let out = files
             .iter()
             .map(|(f, path)| {
-                let ecid = *ids
-                    .entry(f.hash)
-                    .or_insert_with(|| self.ids.get(&f.hash).copied().unwrap_or_else(next_ecid));
+                let ecid = *ids.entry(f.hash).or_insert_with(|| {
+                    self.download_ecids
+                        .get(&f.hash)
+                        .or_else(|| self.ids.get(&f.hash))
+                        .copied()
+                        .unwrap_or_else(next_ecid)
+                });
                 let mut b = shared_base(ecid, f, path);
                 let st = s.session_stats(&f.hash);
                 (b.requests, b.accepts, b.transferred) = (st.requests, st.accepts, st.transferred);

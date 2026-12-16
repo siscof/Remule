@@ -693,6 +693,21 @@ impl PartFile {
         }
     }
 
+    /// When it may be published as a Kad source again
+    /// (`m_lastPublishTimeKadSrc`, kept in the met).
+    pub fn kad_next_source_publish(&self) -> u32 {
+        self.info.kad_last_publish_src
+    }
+
+    /// `SetLastPublishTimeKadSrc`: published as a Kad source, not again
+    /// before `next`; saved with the met.
+    pub fn set_kad_next_source_publish(&mut self, next: u32) {
+        if self.info.kad_last_publish_src != next {
+            self.info.kad_last_publish_src = next;
+            self.dirty = true;
+        }
+    }
+
     pub fn set_paused(&mut self, paused: bool) {
         if self.info.paused != paused {
             self.info.paused = paused;
@@ -953,6 +968,38 @@ impl PartFile {
                 *f = f.saturating_sub(1);
             }
         }
+    }
+
+    /// The parts a download can give peers (`IsComplete` of a part, with
+    /// aMule's hash check behind it): complete, on disk (nothing of it
+    /// still buffered), checked against its part hash since it was last
+    /// written, and not marked corrupt. `None` while the parts cannot be
+    /// checked at all (a multi-part file whose hash set is not known yet),
+    /// or the file is not downloading.
+    pub fn shareable_parts(&self) -> Option<Vec<bool>> {
+        if !matches!(self.status, Status::Empty | Status::Ready) {
+            return None;
+        }
+        let n = ed2k_part_count(self.size()) as u16;
+        if n > 1
+            && (self.hash_set_needed || self.info.part_hashes.len() != part_hash_count(self.size()))
+        {
+            return None;
+        }
+        let parts = (0..n)
+            .map(|p| {
+                let (start, end) = self.gaps.part_range(p);
+                self.gaps.is_part_complete(p)
+                    && !self.changed.get(usize::from(p)).copied().unwrap_or(true)
+                    && !self.info.corrupted_parts.contains(&p)
+                    && self
+                        .buffered
+                        .range(..=end)
+                        .next_back()
+                        .is_none_or(|(&s, d)| s + d.len() as u64 <= start)
+            })
+            .collect();
+        Some(parts)
     }
 
     /// Our part status (`WritePartStatus`): one bit per eD2k part, set for

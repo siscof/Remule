@@ -121,6 +121,25 @@ pub struct SharedFiles {
     pinned: std::collections::HashSet<(Md4Hash, String, u32)>,
     /// A full scan has run this session (`m_initialShareScanComplete`).
     scanned: bool,
+    /// The downloads with parts to give (aMule shares its part files):
+    /// what peers are told of each, and where its data is.
+    partial: HashMap<Md4Hash, PartialShare>,
+    /// Downloads completing: a read of one is to wait, not to fail.
+    completing: std::collections::HashSet<Md4Hash>,
+}
+
+/// [`SharedFiles::read_block`]'s word for a download completing: its
+/// uploads wait for it (`ErrorKind::WouldBlock`).
+pub const COMPLETING: &str = "completing";
+
+/// A download shared as far as it goes.
+#[derive(Debug, Clone)]
+pub struct PartialShare {
+    pub info: ed2k_peer::upload::SharedInfo,
+    /// The `.part` the parts are read from.
+    pub path: PathBuf,
+    /// When it may be published as a Kad source again (its met's).
+    pub kad_next_source: u32,
 }
 
 /// A file's upload statistics for a session (`CStatisticFile`): peers
@@ -233,6 +252,8 @@ impl SharedFiles {
             history: Default::default(),
             pinned: Default::default(),
             scanned: false,
+            partial: HashMap::new(),
+            completing: Default::default(),
         };
         if let Ok(b) = fs::read(dir.join(ed2k_formats::canceled_met::HISTORY_FILE_NAME)) {
             if let Ok(h) = ed2k_formats::canceled_met::CanceledMet::read(&b) {
@@ -755,9 +776,35 @@ pub(crate) fn complete_file_parts(f: &KnownFile) -> ed2k_peer::PartStatus {
 }
 
 impl SharedFiles {
-    /// What the upload session needs to know about a shared file.
+    /// The downloads shared as far as they go, all of them replaced (the
+    /// download queue tells them now and then). A complete shared file
+    /// answers before a download of the same hash.
+    pub fn set_partial(&mut self, partial: Vec<PartialShare>) {
+        self.partial = partial.into_iter().map(|p| (p.info.hash, p)).collect();
+    }
+
+    /// The downloads completing (`PerformFileComplete`): until each is a
+    /// shared file, a block of it is [`COMPLETING`] to read.
+    pub fn set_completing(&mut self, hashes: Vec<Md4Hash>) {
+        self.completing = hashes.into_iter().collect();
+    }
+
+    /// A download shared as far as it goes, when it is one.
+    pub fn partial(&self, hash: &Md4Hash) -> Option<&PartialShare> {
+        self.partial.get(hash)
+    }
+
+    /// The downloads shared as far as they go.
+    pub fn partials(&self) -> impl Iterator<Item = &PartialShare> {
+        self.partial.values()
+    }
+
+    /// What the upload session needs to know about a shared file, or a
+    /// download with parts to give.
     pub fn shared_info(&self, hash: &Md4Hash) -> Option<ed2k_peer::upload::SharedInfo> {
-        let (f, _) = self.get(hash)?;
+        let Some((f, _)) = self.get(hash) else {
+            return self.partial.get(hash).map(|p| p.info.clone());
+        };
         Some(ed2k_peer::upload::SharedInfo {
             hash: f.hash,
             name: f.name.clone(),
@@ -783,16 +830,31 @@ impl SharedFiles {
     /// Blocking.
     pub fn read_block(&self, hash: &Md4Hash, range: std::ops::Range<u64>) -> io::Result<Vec<u8>> {
         use std::io::{Read, Seek, SeekFrom};
-        let Some((f, path)) = self.get(hash) else {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "not shared"));
+        let (size, path) = match self.get(hash) {
+            Some((f, path)) => (f.size, path.to_owned()),
+            // A download: only from parts it has, checked, on disk.
+            None => match self.partial.get(hash) {
+                Some(p) if p.info.has_range(&range) => (p.info.size, p.path.clone()),
+                Some(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "not in a part we have",
+                    ))
+                }
+                // Completing: to be read again once shared whole.
+                None if self.completing.contains(hash) => {
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, COMPLETING))
+                }
+                None => return Err(io::Error::new(io::ErrorKind::NotFound, "not shared")),
+            },
         };
-        if range.start > range.end || range.end > f.size {
+        if range.start > range.end || range.end > size {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "outside the file",
             ));
         }
-        let mut file = fs::File::open(path)?;
+        let mut file = fs::File::open(&path)?;
         file.seek(SeekFrom::Start(range.start))?;
         let mut buf = vec![0u8; (range.end - range.start) as usize];
         file.read_exact(&mut buf)?;

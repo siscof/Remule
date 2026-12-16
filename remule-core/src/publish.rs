@@ -8,7 +8,7 @@
 //! go into [`ed2k_server::packets::offer_files`], the Kad publishes into
 //! [`ed2k_kad::Kad::store_keyword`] and [`ed2k_kad::Kad::store_source`].
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddrV4;
 
 use ed2k_kad::node::{
@@ -158,6 +158,14 @@ impl OfferLimits {
 pub struct Publisher {
     /// Offered to the server on this connection (`GetPublishedED2K`).
     offered: HashSet<Md4Hash>,
+    /// Of those, the ones offered as incomplete (a download's parts): when
+    /// it completes, it is offered again (`CompleteFile`'s republish, for
+    /// the server's complete-sources count).
+    offered_incomplete: HashSet<Md4Hash>,
+    /// When each download with parts to give was last let be published
+    /// as a Kad source, until its met says so too (the application keeps
+    /// it there, from [`KadPublish::Source`]'s `partial`).
+    partial_next_source: HashMap<Md4Hash, u64>,
     /// The connection's record, when the advertisement was asked for
     /// (`COfferFilesPublication`).
     publication: Publication,
@@ -191,6 +199,7 @@ impl Publisher {
     /// A new server connection: everything is offered again.
     pub fn server_connected(&mut self) {
         self.offered.clear();
+        self.offered_incomplete.clear();
         self.publication.reset();
     }
 
@@ -224,21 +233,53 @@ impl Publisher {
     ) -> Vec<OfferedFile> {
         let large_ok = tcp_flags & flags::LARGEFILES != 0;
         let publication = &self.publication;
-        let mut candidates: Vec<_> = shared
+        // The complete files, then the downloads with parts to give (aMule
+        // offers its part files too, marked incomplete; their upload
+        // priority is automatic, so high).
+        let mut all: Vec<Candidate> = shared
             .files()
             .into_iter()
-            .map(|(f, _)| f)
+            .map(|(f, _)| Candidate {
+                hash: f.hash,
+                name: f.name.clone(),
+                size: f.size,
+                // A file with parts a check found corrupt is offered as
+                // incomplete: peers are told we lack those parts.
+                complete: matches!(
+                    crate::shared::complete_file_parts(f),
+                    ed2k_peer::PartStatus::Complete
+                ),
+                prio: if f.auto_priority {
+                    priority::HIGH
+                } else {
+                    f.up_priority
+                },
+            })
+            .collect();
+        all.extend(
+            shared
+                .partials()
+                .filter(|p| shared.get(&p.info.hash).is_none())
+                .map(|p| Candidate {
+                    hash: p.info.hash,
+                    name: p.info.name.clone(),
+                    size: p.info.size,
+                    complete: false,
+                    prio: priority::HIGH,
+                }),
+        );
+        for f in all.iter().filter(|f| f.complete) {
+            if self.offered_incomplete.remove(&f.hash) {
+                self.offered.remove(&f.hash);
+            }
+        }
+        let mut candidates: Vec<Candidate> = all
+            .into_iter()
             .filter(|f| !self.offered.contains(&f.hash))
             .filter(|f| limits.new_files != Some(0) || publication.contains(&f.hash))
             .filter(|f| large_ok || f.size <= u64::from(u32::MAX))
             .collect();
-        candidates.sort_by_key(|f| {
-            real_priority(if f.auto_priority {
-                priority::HIGH
-            } else {
-                f.up_priority
-            })
-        });
+        candidates.sort_by_key(|f| real_priority(f.prio));
         let mut new_files = 0;
         let chosen: Vec<_> = candidates
             .into_iter()
@@ -254,20 +295,18 @@ impl Publisher {
             .into_iter()
             .map(|f| {
                 self.offered.insert(f.hash);
+                if !f.complete {
+                    self.offered_incomplete.insert(f.hash);
+                }
                 if record {
                     self.publication.record(f.hash);
                 }
                 OfferedFile {
                     hash: f.hash,
-                    name: f.name.clone(),
-                    size: f.size,
-                    // A file with parts a check found corrupt is offered
-                    // as incomplete: peers are told we lack those parts.
-                    complete: matches!(
-                        crate::shared::complete_file_parts(f),
-                        ed2k_peer::PartStatus::Complete
-                    ),
                     file_type: FileType::of_name(&f.name),
+                    name: f.name,
+                    size: f.size,
+                    complete: f.complete,
                 }
             })
             .collect()
@@ -377,7 +416,7 @@ impl Publisher {
         let Some(route) = route else {
             return out;
         };
-        if shared.shared_count() == 0 {
+        if shared.shared_count() == 0 && shared.partials().next().is_none() {
             return out;
         }
         if running.0 < MAX_KEYWORD_STORES && now >= self.next_keyword_time {
@@ -420,25 +459,53 @@ impl Publisher {
         }
         if running.1 < MAX_SOURCE_STORES && now >= self.next_source_time {
             self.next_source_time = now + PUBLISH_INTERVAL;
-            let hashes: Vec<Md4Hash> = shared.files().iter().map(|(f, _)| f.hash).collect();
+            // The shared files, then the downloads with parts to give
+            // (`GetNextKadFile` walks the shared list, part files in it).
+            let mut hashes: Vec<Md4Hash> = shared.files().iter().map(|(f, _)| f.hash).collect();
+            let partial: Vec<(Md4Hash, u64, u64)> = shared
+                .partials()
+                .filter(|p| shared.get(&p.info.hash).is_none())
+                .map(|p| (p.info.hash, p.info.size, u64::from(p.kad_next_source)))
+                .collect();
+            hashes.extend(partial.iter().map(|(h, ..)| *h));
             let start = self
                 .source_cursor
                 .and_then(|c| hashes.iter().position(|h| *h == c))
                 .map_or(0, |i| i + 1);
             if let Some(&hash) = hashes.get(start % hashes.len().max(1)) {
                 self.source_cursor = Some(hash);
-                if let Some(f) = shared.get_mut(&hash) {
+                let due = match shared.get_mut(&hash) {
                     // `PublishSrc` / `CanPublishSource`.
-                    if u64::from(f.kad_last_publish_src) <= now {
+                    Some(f) if u64::from(f.kad_last_publish_src) <= now => {
                         f.kad_last_publish_src = (now + SOURCE_REPUBLISH) as u32;
+                        Some(f.size)
+                    }
+                    Some(_) => None,
+                    // A download: its met's time, or ours until the met
+                    // has caught up.
+                    None => {
+                        partial
+                            .iter()
+                            .find(|(h, ..)| *h == hash)
+                            .and_then(|&(_, size, met)| {
+                                let next = self.partial_next_source.entry(hash).or_insert(0);
+                                (*next <= now && met <= now).then(|| {
+                                    *next = now + SOURCE_REPUBLISH;
+                                    size
+                                })
+                            })
+                    }
+                };
+                if let Some(size) = due {
+                    {
                         out.push(KadPublish::Source {
                             hash,
-                            size: f.size,
+                            size,
                             // `DecideKadSourcePublish`: firewalled, as
                             // reached through our buddy.
                             tags: match route {
                                 SourceRoute::Open => {
-                                    source_publish_tags(f.size, tcp_port, crypt_options)
+                                    source_publish_tags(size, tcp_port, crypt_options)
                                 }
                                 SourceRoute::DirectCallback { udp_port } => {
                                     direct_callback_source_publish_tags(
@@ -447,13 +514,9 @@ impl Publisher {
                                         crypt_options,
                                     )
                                 }
-                                SourceRoute::Buddy { at, id } => buddy_source_publish_tags(
-                                    f.size,
-                                    tcp_port,
-                                    crypt_options,
-                                    at,
-                                    id,
-                                ),
+                                SourceRoute::Buddy { at, id } => {
+                                    buddy_source_publish_tags(size, tcp_port, crypt_options, at, id)
+                                }
                             },
                         });
                     }
@@ -462,4 +525,13 @@ impl Publisher {
         }
         out
     }
+}
+
+/// A file that may be offered to the server.
+struct Candidate {
+    hash: Md4Hash,
+    name: String,
+    size: u64,
+    complete: bool,
+    prio: u32,
 }

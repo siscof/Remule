@@ -1322,6 +1322,29 @@ fn category_folders(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
+/// `TestSocketBindInterface`'s outcomes as aMule words them: an interface
+/// that is not there, one that needs privileges to bind to, or another
+/// failure; each saying the traffic is not bound to it.
+pub fn interface_warning(name: &str, e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => format!(
+            "WARNING: configured network interface '{name}' was not found - traffic is NOT \
+             bound to it and may leave via the default route. Check the interface name in \
+             Preferences."
+        ),
+        std::io::ErrorKind::PermissionDenied => format!(
+            "WARNING: binding to network interface '{name}' requires elevated privileges and \
+             was NOT applied - traffic may leave via the default route. Grant the capability \
+             (e.g. 'sudo setcap cap_net_raw+ep' on the remuled binary) or run with sufficient \
+             privileges."
+        ),
+        _ => format!(
+            "WARNING: could not bind to network interface '{name}' ({e}) - traffic may leave \
+             via the default route."
+        ),
+    }
+}
+
 /// Sets its flag when dropped: `run` returning, however it returns.
 struct StopOnDrop(Arc<std::sync::atomic::AtomicBool>);
 
@@ -1488,10 +1511,7 @@ pub async fn run(
                 "Binding remuled's peer-to-peer traffic to interface: {name} (HTTP \
                  downloads follow the default route)"
             ),
-            Err(e) => warn!(
-                "WARNING: could not bind to network interface '{name}' ({e}) - traffic \
-                 may leave via the default route."
-            ),
+            Err(e) => warn!("{}", interface_warning(name, &e)),
         }
     }
     crate::http::set_interface(c.egress.interface.clone());
@@ -3321,6 +3341,7 @@ pub async fn run(
                         }
                     }
                     Some(Control::Shared(req)) => {
+                        shared_state.set_download_ecids(download_ids.all());
                         shared_state.handle(req, shares.as_ref(), &reload_dirs, &c.config);
                     }
                     Some(Control::StatsTree(reply)) => {
@@ -3391,6 +3412,7 @@ pub async fn run(
                         let _ = reply.send(tree_track.data(moment));
                     }
                     Some(Control::Update(reply)) => {
+                        shared_state.set_download_ecids(download_ids.all());
                         let shared = match &shares {
                             Some(s) => shared_state.list(&s.lock().unwrap_or_else(|e| e.into_inner())),
                             None => Vec::new(),
@@ -3737,7 +3759,19 @@ pub async fn run(
                                 info!("[{:>5}s] Kad: publishing {} files under {word:?}", t.as_secs(), files.len());
                                 k.handle.store_keyword(target, files).await
                             }
-                            KadPublish::Source { hash, size, tags } => k.handle.store_source(hash, size, tags).await,
+                            KadPublish::Source { hash, size, tags } => {
+                                // A download's time kept in its met, as aMule
+                                // keeps `m_lastPublishTimeKadSrc`.
+                                let partial = {
+                                    let s = sh.lock().unwrap_or_else(|e| e.into_inner());
+                                    s.get(&hash).is_none() && s.partial(&hash).is_some()
+                                };
+                                if partial {
+                                    let next = unix_now().saturating_add(remule_core::publish::SOURCE_REPUBLISH as u32);
+                                    let _ = cmd.send(Command::KadSourcePublished { file: hash, next });
+                                }
+                                k.handle.store_source(hash, size, tags).await
+                            }
                             KadPublish::Notes { hash, size, tags } => {
                                 let r = k.handle.store_notes(hash, size, tags).await;
                                 // `SetLastPublishTimeKadNotes(0)`: tried again later

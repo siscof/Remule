@@ -119,6 +119,10 @@ pub struct Settings {
     pub search_kind: Option<u8>,
     /// `3DDepth`: the progress bars' roundness, 0 (flat) to 5.
     pub bar_depth: u8,
+    /// `VerticalToolbar`: the toolbar down the left side.
+    pub vertical_toolbar: bool,
+    /// `AllcatType`: the downloads' state filter, kept for next time.
+    pub downloads_state: crate::pages::StateFilter,
     /// Replies compressed even from a daemon on this machine or the LAN
     /// (amulegui's "Force ZLIB compression", `/EC/ForceZLIB`).
     pub force_zlib: bool,
@@ -261,6 +265,8 @@ impl Default for Settings {
             tooltip_delay: 1,
             search_kind: None,
             bar_depth: 3,
+            vertical_toolbar: false,
+            downloads_state: crate::pages::StateFilter::All,
             force_zlib: false,
             live_sort: true,
             event_commands: Vec::new(),
@@ -989,6 +995,7 @@ impl App {
         worker.set_tree_cap(settings.client_versions);
         worker.set_graph_every(settings.graph_seconds);
         worker.set_tree_every(settings.tree_seconds);
+        let downloads_state = settings.downloads_state;
         let search_kind = settings
             .search_kind
             .and_then(SearchKind::from_code)
@@ -1031,7 +1038,7 @@ impl App {
             pending_links: args.links.clone(),
             downloads_seen: false,
             details: None,
-            downloads_state: crate::pages::StateFilter::All,
+            downloads_state,
             confirm_cancel: None,
             kad_lookups: None,
             kad_distribution: None,
@@ -1500,7 +1507,14 @@ impl App {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        // `VerticalToolbar`: down the left side, or across the top.
+        let vertical = self.settings.vertical_toolbar;
+        let outer = if vertical {
+            egui::Layout::top_down(egui::Align::Min)
+        } else {
+            egui::Layout::left_to_right(egui::Align::Center)
+        };
+        ui.with_layout(outer, |ui| {
             ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
             let conn = self
                 .stats
@@ -1678,6 +1692,7 @@ impl App {
                     self.about = true;
                     ui.close_menu();
                 }
+                ui.checkbox(&mut self.settings.vertical_toolbar, "Vertical toolbar");
                 ui.separator();
                 ui.label(RichText::new("Text size").strong());
                 for (z, label) in ZOOMS {
@@ -1689,7 +1704,12 @@ impl App {
                     }
                 }
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let end = if vertical {
+                egui::Layout::bottom_up(egui::Align::Min)
+            } else {
+                egui::Layout::right_to_left(egui::Align::Center)
+            };
+            ui.with_layout(end, |ui| {
                 if let Conn::Connected(info) = &self.conn {
                     let detail = format!(
                         "Daemon {}:{}, aMule {}\nEncrypted with {} (X25519 key exchange, SRP login)",
@@ -2451,11 +2471,20 @@ impl eframe::App for App {
         }
         self.shortcuts(ctx);
         self.dropped_links(ctx);
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.add_space(4.0);
-            self.toolbar(ui);
-            ui.add_space(2.0);
-        });
+        if self.settings.vertical_toolbar {
+            egui::SidePanel::left("toolbar_vertical")
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.add_space(4.0);
+                    self.toolbar(ui);
+                });
+        } else {
+            egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+                ui.add_space(4.0);
+                self.toolbar(ui);
+                ui.add_space(2.0);
+            });
+        }
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| self.status_bar(ui));
         egui::CentralPanel::default().show(ctx, |ui| match self.settings.page {
             Page::Networks => self.networks_page(ui),

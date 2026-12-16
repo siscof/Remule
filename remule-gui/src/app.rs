@@ -19,6 +19,12 @@ use remule_ec::{srp, ConnectOptions, ServerInfo};
 use crate::table::TableState;
 use crate::worker::{Page, Update, Worker};
 
+/// The downloads list's Part column, by its place.
+pub const DOWNLOAD_PART_COLUMN: usize = 11;
+
+/// The longest tooltip delay offered, in seconds (aMule's spin control).
+pub const MAX_TOOLTIP_DELAY: u8 = 9;
+
 /// What survives a restart (eframe storage).
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -99,6 +105,20 @@ pub struct Settings {
     /// `NotifyOnDownloadComplete`, "Show notifications when finished
     /// downloading").
     pub desktop_notify: bool,
+    /// `VideoPlayer`: previews and media files opened with this command
+    /// (`%PARTFILE`, `%PARTNAME`; the path added when neither is there).
+    pub video_player: String,
+    /// `CustomBrowserString`: web pages opened with this command (`%s` is
+    /// the address; added at the end without it); the desktop's browser
+    /// when empty.
+    pub browser: String,
+    /// `ToolTipDelay`: seconds before a tooltip shows (aMule's default 1).
+    pub tooltip_delay: u8,
+    /// `DefaultSearchType`: the search kind last chosen, as its
+    /// `EC_SEARCH_*` code; All when none was.
+    pub search_kind: Option<u8>,
+    /// `3DDepth`: the progress bars' roundness, 0 (flat) to 5.
+    pub bar_depth: u8,
     /// Replies compressed even from a daemon on this machine or the LAN
     /// (amulegui's "Force ZLIB compression", `/EC/ForceZLIB`).
     pub force_zlib: bool,
@@ -236,6 +256,11 @@ impl Default for Settings {
             connections_scale: 100,
             graph_colours: GRAPH_COLOURS,
             desktop_notify: false,
+            video_player: String::new(),
+            browser: String::new(),
+            tooltip_delay: 1,
+            search_kind: None,
+            bar_depth: 3,
             force_zlib: false,
             live_sort: true,
             event_commands: Vec::new(),
@@ -964,6 +989,10 @@ impl App {
         worker.set_tree_cap(settings.client_versions);
         worker.set_graph_every(settings.graph_seconds);
         worker.set_tree_every(settings.tree_seconds);
+        let search_kind = settings
+            .search_kind
+            .and_then(SearchKind::from_code)
+            .unwrap_or(SearchKind::All);
         let mut app = App {
             settings,
             worker,
@@ -983,7 +1012,9 @@ impl App {
             log_save: None,
             notices: VecDeque::new(),
             downloads: Vec::new(),
-            downloads_table: TableState::sorted_by(0, false),
+            // #1592: the Part column (the .part.met's number) hidden in a
+            // new profile, as aMule hides it.
+            downloads_table: TableState::sorted_by(0, false).with_hidden([DOWNLOAD_PART_COLUMN]),
             link_input: String::new(),
             downloads_filter: String::new(),
             shared_filter: String::new(),
@@ -1075,7 +1106,7 @@ impl App {
             search_table: TableState::sorted_by(2, true),
             search: SearchForm {
                 text: String::new(),
-                kind: SearchKind::All,
+                kind: search_kind,
                 file_type: 0,
                 extension: String::new(),
                 min_mb: String::new(),
@@ -1557,6 +1588,11 @@ impl App {
                 ui.checkbox(&mut self.settings.show_bars, "Progress bars");
                 ui.add_enabled_ui(self.settings.show_bars, |ui| {
                     ui.checkbox(&mut self.settings.show_percent, "Percentage on the progress bars");
+                    ui.horizontal(|ui| {
+                        ui.label("3D depth:");
+                        ui.add(egui::DragValue::new(&mut self.settings.bar_depth).range(0..=5))
+                            .on_hover_text("0 draws the bars flat; 1 to 5 round them, 5 the most");
+                    });
                 });
                 if ui
                     .checkbox(&mut self.settings.keep_search_history, "Remember searches")
@@ -1612,6 +1648,24 @@ impl App {
                             }
                         }
                     }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Video player:");
+                    ui.text_edit_singleline(&mut self.settings.video_player)
+                        .on_hover_text("For previews of unfinished downloads and for finished video and audio files. %PARTFILE is the file, %PARTNAME its name; with neither, the file is added at the end.");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Browser:");
+                    ui.text_edit_singleline(&mut self.settings.browser)
+                        .on_hover_text("The command web pages are opened with; %s is the address (added at the end without it). Empty: the desktop's browser.");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Tooltip delay:");
+                    ui.add(
+                        egui::DragValue::new(&mut self.settings.tooltip_delay)
+                            .range(0..=MAX_TOOLTIP_DELAY)
+                            .suffix(" s"),
+                    );
                 });
                 ui.checkbox(&mut self.settings.desktop_notify, "Notify the desktop of completed downloads")
                     .on_hover_text("A desktop notification for each download completed (notify-send, or macOS's notifications)");
@@ -1890,7 +1944,7 @@ impl App {
             }
             Some(Action::Quit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Some(Action::Help) => {
-                if let Err(e) = crate::local::open_url(DOCS_URL) {
+                if let Err(e) = crate::local::open_url_in(&self.settings.browser, DOCS_URL) {
                     self.notify(false, e);
                 }
             }
@@ -2330,11 +2384,20 @@ impl eframe::App for App {
             self.settings.show_bars,
             std::sync::atomic::Ordering::Relaxed,
         );
+        crate::bars::DEPTH.store(
+            self.settings.bar_depth.min(5),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         ctx.set_theme(match self.settings.theme {
             Theme::System => egui::ThemePreference::System,
             Theme::Light => egui::ThemePreference::Light,
             Theme::Dark => egui::ThemePreference::Dark,
         });
+        // `wxToolTip::SetDelay(GetToolTipDelay() * 1000)`.
+        let delay = f32::from(self.settings.tooltip_delay.min(MAX_TOOLTIP_DELAY));
+        if (ctx.style().interaction.tooltip_delay - delay).abs() > f32::EPSILON {
+            ctx.style_mut(|s| s.interaction.tooltip_delay = delay);
+        }
         let zoom = clamp_zoom(self.settings.zoom);
         if (ctx.zoom_factor() - zoom).abs() > f32::EPSILON {
             ctx.set_zoom_factor(zoom);

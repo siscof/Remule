@@ -145,7 +145,10 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
-    rt.block_on(run(args))
+    let code = rt.block_on(run(args));
+    // A file still being hashed is not waited for to the end.
+    rt.shutdown_timeout(Duration::from_secs(5));
+    code
 }
 
 async fn run(args: Args) -> std::process::ExitCode {

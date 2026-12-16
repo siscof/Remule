@@ -153,3 +153,34 @@ fn ed2k_link_like_create_ed2k_link() {
     // Control characters go, '|' stays (it is only dropped for FAT32).
     assert_eq!(cleanup_name("a\tb|c"), "ab|c");
 }
+
+/// aLinkCreator's `--parthashes`: `p=` with every part hash, colon
+/// separated, after the AICH root; a one-part file has none.
+#[test]
+fn the_link_with_part_hashes() {
+    let one = hash_all(&data(1));
+    assert_eq!(one.ed2k_link_with_parts("f"), one.ed2k_link("f"));
+    let two = hash_all(&data(PARTSIZE + 10));
+    let link = two.ed2k_link_with_parts("f");
+    let parts: Vec<String> = two.part_hashes.iter().map(|p| p.to_string()).collect();
+    assert_eq!(parts.len(), 2);
+    assert!(
+        link.starts_with(two.ed2k_link("f").trim_end_matches('/')),
+        "{link}"
+    );
+    assert!(
+        link.ends_with(&format!("|p={}:{}|/", parts[0], parts[1])),
+        "{link}"
+    );
+    // remule reads them back.
+    let parsed = remule_core_like_parse(&link);
+    assert_eq!(parsed, parts);
+}
+
+/// The `p=` field of a link.
+fn remule_core_like_parse(link: &str) -> Vec<String> {
+    link.split('|')
+        .find_map(|f| f.strip_prefix("p="))
+        .map(|p| p.split(':').map(str::to_owned).collect())
+        .unwrap_or_default()
+}

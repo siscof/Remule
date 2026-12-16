@@ -565,6 +565,25 @@ fn scaled(ui: &mut Ui, label: &str, v: &mut u32, scale: u32, max: u32, hint: &st
 }
 
 /// The Core tweaks page's fields.
+/// `OnButtonTweaksReset`: every setting on the Core tweaks page back to
+/// aMule's default (`ResetToDefault` of each), the write buffer cap only
+/// where the daemon has one; the debug categories are left as they are.
+/// Applied on OK, like any other change.
+pub fn reset_tweaks(t: &mut TweakPrefs) {
+    t.max_conn_per_five = 50;
+    t.verbose = false;
+    t.verbose_logfile_only = false;
+    t.file_buffer = 16 * 15000;
+    if let Some(mib) = t.write_buffer_limit_mib.as_mut() {
+        *mib = 128;
+    }
+    t.upload_queue = 50 * 100;
+    t.server_keepalive_ms = 0;
+    t.kad_max_searches = 30;
+    t.kad_reask_ms = 30 * 60000;
+    t.source_reask_ms = 15 * 60000;
+}
+
 pub fn tweak_fields(ui: &mut Ui, t: &mut TweakPrefs) {
     ui.label(
         egui::RichText::new(
@@ -572,6 +591,21 @@ pub fn tweak_fields(ui: &mut Ui, t: &mut TweakPrefs) {
         )
         .weak(),
     );
+    let asking = ui.id().with("tweaks_reset_asking");
+    if ui.memory(|m| m.data.get_temp::<bool>(asking).unwrap_or(false)) {
+        ui.horizontal(|ui| {
+            ui.label("Reset the settings on this page to their default values?");
+            if ui.button("Yes").clicked() {
+                reset_tweaks(t);
+                ui.memory_mut(|m| m.data.insert_temp(asking, false));
+            }
+            if ui.button("No").clicked() {
+                ui.memory_mut(|m| m.data.insert_temp(asking, false));
+            }
+        });
+    } else if ui.button("Reset page to defaults").clicked() {
+        ui.memory_mut(|m| m.data.insert_temp(asking, true));
+    }
     egui::Grid::new("prefs_tweaks")
         .num_columns(3)
         .show(ui, |ui| {
@@ -1002,6 +1036,35 @@ pub fn fields(ui: &mut Ui, p: &mut CorePrefs) {
             1 << 20,
             "KiB/s, 0: no limit",
         );
+        // `OnBandwidthCalculator`: the two limits in Mbit/s.
+        ui.collapsing("Bandwidth calculator (Mbit/s)", |ui| {
+            ui.label("Enter limits in Mbit/s. Zero means unlimited.");
+            for (label, rate) in [
+                ("Download (Mbit/s)", &mut p.max_download),
+                ("Upload (Mbit/s)", &mut p.max_upload),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    let mut mbit = to_megabits(*rate);
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut mbit)
+                                .speed(0.1)
+                                .max_decimals(4)
+                                .range(0.0..=to_megabits(RATE_MAX)),
+                        )
+                        .changed()
+                    {
+                        *rate = from_megabits(mbit, RATE_MAX);
+                    }
+                    ui.label(if *rate == 0 {
+                        "Unlimited".to_owned()
+                    } else {
+                        format!("{} KiB/s ({:.2} MiB/s)", *rate, f64::from(*rate) / 1024.0)
+                    });
+                });
+            }
+        });
         number(
             ui,
             "Upload capacity",
@@ -1431,8 +1494,66 @@ mod ec_password_tests {
     }
 }
 
+/// The largest rate the limit fields take, in KiB/s.
+const RATE_MAX: u32 = 1 << 20;
+
+/// `BandwidthRateConversion::ToMegabits`: KiB/s as Mbit/s.
+pub fn to_megabits(rate: u32) -> f64 {
+    f64::from(rate) * 8192.0 / 1_000_000.0
+}
+
+/// `FromMegabits`: Mbit/s as KiB/s, at most `maximum`; 0 (unlimited) only
+/// for nothing, anything above it at least 1.
+pub fn from_megabits(rate: f64, maximum: u32) -> u32 {
+    if !rate.is_finite() || rate <= 0.0 {
+        return 0;
+    }
+    ((rate.min(to_megabits(maximum)) * 1_000_000.0 / 8192.0).round() as u32).max(1)
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{from_megabits, to_megabits};
+
+    #[test]
+    fn the_tweaks_page_resets_to_amules_defaults() {
+        let mut t = remule_ec::model::TweakPrefs {
+            max_conn_per_five: 9,
+            verbose: true,
+            file_buffer: 1,
+            write_buffer_limit_mib: Some(1),
+            upload_queue: 1,
+            server_keepalive_ms: 1,
+            kad_max_searches: 1,
+            kad_reask_ms: 1,
+            source_reask_ms: 1,
+            debug_categories: vec![("General".into(), true)],
+            verbose_logfile_only: true,
+        };
+        super::reset_tweaks(&mut t);
+        assert_eq!(t.max_conn_per_five, 50);
+        assert!(!t.verbose && !t.verbose_logfile_only);
+        assert_eq!((t.file_buffer, t.upload_queue), (240_000, 5000));
+        assert_eq!(t.write_buffer_limit_mib, Some(128));
+        assert_eq!((t.server_keepalive_ms, t.kad_max_searches), (0, 30));
+        assert_eq!((t.kad_reask_ms, t.source_reask_ms), (1_800_000, 900_000));
+        assert_eq!(
+            t.debug_categories,
+            [("General".to_owned(), true)],
+            "left alone"
+        );
+    }
+
+    #[test]
+    fn megabits_convert_as_amules_calculator() {
+        assert_eq!(from_megabits(100.0, 1 << 20), 12207);
+        assert_eq!(from_megabits(0.0, 1 << 20), 0);
+        assert_eq!(from_megabits(0.001, 1 << 20), 1, "never 0 above nothing");
+        assert_eq!(from_megabits(1e9, 100), 100, "capped");
+        assert_eq!(from_megabits(f64::NAN, 100), 0);
+        assert!((to_megabits(12207) - 99.999744).abs() < 1e-6);
+    }
+
     /// The category priorities as `CatDialog` lists them.
     #[test]
     fn category_priorities_are_amules() {

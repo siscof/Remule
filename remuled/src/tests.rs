@@ -1672,3 +1672,23 @@ fn a_shared_file_gone_from_the_disk_can_be_downloaded_again() {
         "unshared"
     );
 }
+
+/// #1596: the keys aMule stopped using are removed at load, the rest kept.
+#[test]
+fn unused_keys_are_dropped_at_load() {
+    let tmp = std::env::temp_dir().join(format!("remuled-unused-keys-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(
+        tmp.join("amule.conf"),
+        "[eMule]\nNick=kept\nDateTimeFormat=%A\nShowAllNotCats=1\nSplitterbarPosition=75\n",
+    )
+    .unwrap();
+    config::load(&tmp).unwrap();
+    let saved = std::fs::read_to_string(tmp.join("amule.conf")).unwrap();
+    assert!(saved.contains("Nick=kept"), "{saved}");
+    for k in ["DateTimeFormat", "ShowAllNotCats", "SplitterbarPosition"] {
+        assert!(!saved.contains(k), "{saved}");
+    }
+    std::fs::remove_dir_all(&tmp).unwrap();
+}

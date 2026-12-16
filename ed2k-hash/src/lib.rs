@@ -68,6 +68,19 @@ impl FileHashes {
         s.push('/');
         s
     }
+
+    /// The link with the part hashes too (`p=`, colon separated), as
+    /// aLinkCreator's `--parthashes` writes it; a file of one part has
+    /// none to add.
+    pub fn ed2k_link_with_parts(&self, name: &str) -> String {
+        let mut s = self.ed2k_link(name);
+        if self.part_hashes.len() > 1 {
+            s.pop();
+            let parts: Vec<String> = self.part_hashes.iter().map(|p| p.to_string()).collect();
+            s += &format!("p={}|/", parts.join(":"));
+        }
+        s
+    }
 }
 
 /// `CPath::Cleanup(keepSpaces = false)`: drop `/` and control characters,

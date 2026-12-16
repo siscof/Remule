@@ -37,7 +37,7 @@ use remule_core::download_queue::{DownloadQueue, Endpoint, Origin, QueueConfig, 
 use remule_core::downloader::{self, Command, DownloaderConfig, FileOp};
 use remule_core::ip_filter::AddressFilter;
 use remule_core::publish::{KadPublish, OfferLimits, Publisher};
-use remule_core::shared::{mtime, ScanOptions, SharedFiles};
+use remule_core::shared::{ScanOptions, SharedFiles};
 use remule_core::statistics::{Statistics, Totals};
 use remule_core::upload_queue::{UploadConfig, UploadQueue};
 use remule_core::uploader::Uploader;
@@ -927,6 +927,7 @@ fn add_link(
             kad_aich: None,
             sources,
             origin: Origin::Manual,
+            part_hashes: l.part_hashes.clone(),
             sources_if_downloading: true,
         },
     )
@@ -944,6 +945,8 @@ struct NewDownload<'a> {
     kad_aich: Option<(ed2k_types::AichHash, std::net::Ipv4Addr)>,
     sources: Vec<Endpoint>,
     origin: Origin,
+    /// A link's part hashes (`p=`), when it had them.
+    part_hashes: Vec<Md4Hash>,
     /// Hand the sources on when the file is already being downloaded
     /// (`AddED2KLink` does, `AddSearchToDownload` does not).
     sources_if_downloading: bool,
@@ -1236,6 +1239,12 @@ fn new_download(
             return None;
         }
     };
+    // `LoadHashsetFromFile(checkhash)` for a link's part hashes: taken
+    // when they are as many as the file has and hash to the file hash, so
+    // no peer has to send them; else said so and left out.
+    if !d.part_hashes.is_empty() && !f.set_hash_set(d.part_hashes.clone()) {
+        tracing::debug!("eD2K link contained invalid hashset: {}", d.name);
+    }
     if let Some(root) = d.aich {
         f.set_aich_root(root);
     } else if let Some((root, node)) = d.kad_aich {
@@ -1311,9 +1320,19 @@ fn category_folders(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Scan the shared directories (and incoming), hashing what known.met does
-/// not know, as aMule does at start-up.
-fn share_files(c: &ClientConfig) -> Result<Arc<Mutex<SharedFiles>>, String> {
+/// Sets its flag when dropped: `run` returning, however it returns.
+struct StopOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Scan the shared directories (and incoming), as aMule does at start-up:
+/// what known.met knows is shared at once; the files to hash are returned,
+/// for the hashing to run beside everything else (`CHashingTask`).
+fn share_files(c: &ClientConfig) -> Result<(Arc<Mutex<SharedFiles>>, Vec<PathBuf>), String> {
     let mut s = SharedFiles::load(&c.config).map_err(|e| format!("{}: {e}", c.config.display()))?;
     s.set_new_auto_up(c.new_auto_up);
     s.set_exclude(c.share_exclude.clone());
@@ -1341,23 +1360,13 @@ fn share_files(c: &ClientConfig) -> Result<Arc<Mutex<SharedFiles>>, String> {
     for (d, why) in &r.skipped {
         warn!("{}: not shared ({why})", d.display());
     }
-    for p in &r.to_hash {
-        let date = match std::fs::metadata(p) {
-            Ok(m) => mtime(&m),
-            Err(_) => continue,
-        };
-        match SharedFiles::hash(p) {
-            Ok(h) => {
-                s.add_hashed(p, &h, date, unix_now());
-                info!("hashed {}", p.display());
-            }
-            Err(e) => warn!("{}: {e}", p.display()),
-        }
-    }
     s.save(unix_now())
         .map_err(|e| format!("{}: {e}", c.config.display()))?;
     info!("sharing {} files", s.shared_count());
-    Ok(Arc::new(Mutex::new(s)))
+    if !r.to_hash.is_empty() {
+        info!("{} new files to hash", r.to_hash.len());
+    }
+    Ok((Arc::new(Mutex::new(s)), r.to_hash))
 }
 
 /// Run with `files` to download (and these sources for them) until
@@ -1373,8 +1382,30 @@ pub async fn run(
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
     // What we share: the shared directories and the incoming one.
+    // Set when shutting down: the startup hashing stops between files.
+    let hashing_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _stop_hashing = StopOnDrop(hashing_stop.clone());
     let shares = if c.upload {
-        Some(share_files(&c)?)
+        let (shares, to_hash) = share_files(&c)?;
+        // New files hashed while the networks start; each shared once
+        // hashed, known.met saved when all are.
+        if !to_hash.is_empty() {
+            let s = shares.clone();
+            let stop = hashing_stop.clone();
+            tokio::task::spawn_blocking(move || {
+                let new = crate::ec_shared::hash_new_until(&s, &to_hash, &stop);
+                if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    // Shutting down: saved with everything else.
+                    return;
+                }
+                let mut s = s.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(e) = s.save(unix_now()) {
+                    warn!("known.met: {e}");
+                }
+                info!("hashed {new} new files: sharing {} files", s.shared_count());
+            });
+        }
+        Some(shares)
     } else {
         None
     };
@@ -2194,6 +2225,16 @@ pub async fn run(
                     (Report::BuddyLost { serving: true, .. }, Some(k)) => k.handle.set_serving_buddy(false).await,
                     _ => {}
                 }
+                // A file shared since the start (hashed later, or by a
+                // reload) known by its shared name from its first upload.
+                if let (Report::UploadStarted { file, .. }, Some(sh)) = (&r, &shares) {
+                    if !names.contains_key(file) {
+                        let sh = sh.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some((f, _)) = sh.get(file) {
+                            names.insert(*file, f.name.clone());
+                        }
+                    }
+                }
                 log_report(start.elapsed(), &r, &names);
             }
             ev = async { match &mut server { Some(s) => s.next_event().await, None => std::future::pending().await } } => {
@@ -2461,7 +2502,11 @@ pub async fn run(
                 finished = Some(r.map_err(|e| e.to_string())?);
                 break;
             }
-            _ = &mut shutdown => break,
+            _ = &mut shutdown => {
+                // The hashing stops before everything is saved.
+                hashing_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                break;
+            }
             ctl = async { match &mut ec_control { Some(r) => r.recv().await, None => std::future::pending().await } } => {
                 match ctl {
                     Some(Control::Shutdown) => {
@@ -2580,7 +2625,7 @@ pub async fn run(
                             let add = new_download(&c, &wanted, shares.as_ref(), NewDownload {
                                 name: &d.name, hash: d.hash, size: d.size, aich: None, kad_aich: d.kad_aich,
                                 sources: d.sources.into_iter().map(Endpoint::new).collect(),
-                                origin: Origin::Server, sources_if_downloading: false,
+                                origin: Origin::Server, part_hashes: Vec::new(), sources_if_downloading: false,
                             });
                             if let Some(add) = add {
                                 take_download(add, Starting {
@@ -3479,7 +3524,15 @@ pub async fn run(
                                 let clients = client_ids.view(slots, peers, crate::ec_clients::Files {
                                     upload: &mut |h| {
                                         let ecid = download_ids.ecid_of(h).unwrap_or_else(|| shared_state.ecid(h));
-                                        (ecid, names.get(h).cloned().unwrap_or_default())
+                                        // A file shared since the start (hashed
+                                        // later, or by a reload) by its shared name.
+                                        let name = names.get(h).cloned().or_else(|| {
+                                            shares.as_ref().and_then(|s| {
+                                                let s = s.lock().unwrap_or_else(|e| e.into_inner());
+                                                s.get(h).map(|(f, _)| f.name.clone())
+                                            })
+                                        });
+                                        (ecid, name.unwrap_or_default())
                                     },
                                     download: &|h| download_ids.ecid_of(h).unwrap_or(0),
                                 });

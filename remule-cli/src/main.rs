@@ -55,6 +55,10 @@ enum Command {
         /// Also list the part hashes.
         #[arg(short, long)]
         verbose: bool,
+        /// Add the part hashes to the link (`p=`), as aLinkCreator's
+        /// `--parthashes`
+        #[arg(short = 'p', long = "parthashes")]
+        part_hashes: bool,
     },
     /// Log into an eD2k server, search it and print the results.
     Search {
@@ -302,6 +306,26 @@ enum Command {
         links: bool,
     },
     /// Ping an eD2k server over UDP (its TCP port + 4) for its user and file counts.
+    /// Decode aMule files by their names and print what they hold, as
+    /// aMule's fileview does
+    View {
+        /// The files (known.met, server.met, *.part.met, nodes.dat,
+        /// preferencesKad.dat, key_index.dat, statistics.dat...)
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Print the statistics of the online signature (amulesig.dat), as
+    /// aMule's cas does
+    Cas {
+        /// The config directory holding amulesig.dat (default: ~/.aMule)
+        #[arg(short = 'c', long = "config-dir")]
+        config_dir: Option<PathBuf>,
+        /// Write an HTML page with the stats instead (to this file, or
+        /// into this folder when it ends in a separator; default: the
+        /// config directory), with casrc's template if it names one
+        #[arg(short = 'p', long = "html", visible_short_alias = 'H', value_name = "path", num_args = 0..=1, default_missing_value = "")]
+        html: Option<String>,
+    },
     Ping {
         /// The server, IP:PORT (its TCP port).
         server: SocketAddr,
@@ -323,16 +347,20 @@ fn run_async(f: impl std::future::Future<Output = Result<(), String>>) -> ExitCo
             return ExitCode::from(2);
         }
     };
-    match rt.block_on(f) {
+    let code = match rt.block_on(f) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("remule: {e}");
             ExitCode::from(1)
         }
-    }
+    };
+    // Background hashing is told to stop; a file still being hashed is
+    // not waited for to the end.
+    rt.shutdown_timeout(Duration::from_secs(5));
+    code
 }
 
-fn hash_files(files: &[PathBuf], verbose: bool) -> ExitCode {
+fn hash_files(files: &[PathBuf], verbose: bool, part_hashes: bool) -> ExitCode {
     let mut failed = false;
     for path in files {
         let start = std::time::Instant::now();
@@ -351,7 +379,11 @@ fn hash_files(files: &[PathBuf], verbose: bool) -> ExitCode {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        println!("{}", h.ed2k_link(&name));
+        if part_hashes {
+            println!("{}", h.ed2k_link_with_parts(&name));
+        } else {
+            println!("{}", h.ed2k_link(&name));
+        }
         println!("  size {}  ed2k {}", h.size, h.ed2k);
         if let Some(root) = h.aich_root {
             println!("  AICH {root} ({} blocks)", h.aich_blocks.len());
@@ -392,7 +424,11 @@ fn main() -> ExitCode {
         .init();
     let cli = Cli::parse();
     match cli.command {
-        Command::Hash { files, verbose } => hash_files(&files, verbose),
+        Command::Hash {
+            files,
+            verbose,
+            part_hashes,
+        } => hash_files(&files, verbose, part_hashes),
         Command::Search {
             query,
             server,
@@ -544,6 +580,39 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        Command::View { files } => {
+            if remule_cli::view::run(&files) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Command::Cas { config_dir, html } => {
+            let Some(dir) = config_dir.or_else(default_config_dir) else {
+                eprintln!("Unable to get aMule settings path");
+                return ExitCode::from(1);
+            };
+            if let Some(out) = html {
+                let out = (!out.is_empty()).then_some(out.as_str());
+                return match remule_cli::cas::write_page(&dir, out) {
+                    Ok(_) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("{}", e.message);
+                        ExitCode::from(e.status)
+                    }
+                };
+            }
+            match remule_cli::cas::run(&dir) {
+                Ok(text) => {
+                    print!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{}", e.message);
+                    ExitCode::from(e.status)
+                }
+            }
+        }
         Command::Ping {
             server,
             wait,

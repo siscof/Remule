@@ -23,3 +23,7 @@ remuled = { path = "../remuled" }
 tracing-subscriber = "0.3"
 rand = "0.8"
 tokio = { version = "1", features = ["net", "time", "rt-multi-thread", "macros", "signal", "sync"] }
+
+# cas's "Time:" line in local time.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

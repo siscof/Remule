@@ -74,6 +74,25 @@ const FILES: &[(&str, Handler)] = &[
     ("emfriends.met", friends),
 ];
 
+/// A file of one of these names, or a `.part.met`, read as
+/// [`inspect`] reads it: its summary, then each entry. `None` for another
+/// name.
+pub fn describe(name: &str, bytes: &[u8]) -> Option<Result<Vec<String>, String>> {
+    let handler = FILES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, h)| *h)
+        .or_else(|| {
+            (name.ends_with(".part.met") || name.ends_with(".part.met.bak"))
+                .then_some(part as Handler)
+        })?;
+    Some(handler(bytes, true).map(|p| {
+        let mut out = vec![p.summary];
+        out.extend(p.details);
+        out
+    }))
+}
+
 fn plain(summary: String, details: Vec<String>, rewritten: Vec<u8>) -> Parsed {
     Parsed {
         summary,
@@ -276,11 +295,16 @@ fn static_servers(b: &[u8], verbose: bool) -> Result<Parsed, String> {
     Ok(p)
 }
 
-fn hash_list(b: &[u8], _verbose: bool) -> Result<Parsed, String> {
+fn hash_list(b: &[u8], verbose: bool) -> Result<Parsed, String> {
     let m = canceled_met::CanceledMet::read(b).map_err(|e| e.to_string())?;
+    let details = if verbose {
+        m.hashes.iter().map(|h| h.to_string()).collect()
+    } else {
+        Vec::new()
+    };
     Ok(plain(
         format!("{} hashes ({} distinct)", m.hashes.len(), m.set().len()),
-        Vec::new(),
+        details,
         m.write(),
     ))
 }

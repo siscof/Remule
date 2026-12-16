@@ -287,6 +287,28 @@ fn colour_of(colours: &[(u32, u32)], cat: u64) -> Option<Color32> {
     Some(Color32::from_rgb(r, g, b))
 }
 
+/// `COLUMN_DL_SOURCES`: the current sources, then `/` all of them when
+/// some are not current, `+` those asked for another file (A4AF), and the
+/// transferring ones in brackets: `8/10+2 (3)`.
+pub fn sources_text(f: &PartFile) -> String {
+    let mut s = if f.sources_not_current > 0 {
+        format!(
+            "{}/{}",
+            f.sources.saturating_sub(f.sources_not_current),
+            f.sources
+        )
+    } else {
+        f.sources.to_string()
+    };
+    if f.sources_a4af > 0 {
+        s += &format!("+{}", f.sources_a4af);
+    }
+    if f.sources_xfer > 0 {
+        s += &format!(" ({})", f.sources_xfer);
+    }
+    s
+}
+
 fn download_cols() -> Vec<Col<PartFile>> {
     vec![
         Col {
@@ -343,19 +365,7 @@ fn download_cols() -> Vec<Col<PartFile>> {
             title: "Sources",
             width: Column::initial(80.0),
             cmp: |a, b| a.sources.cmp(&b.sources),
-            show: |ui, f| {
-                let mut s = format!("{}", f.sources.saturating_sub(f.sources_not_current));
-                if f.sources_not_current > 0 {
-                    s += &format!("/{}", f.sources);
-                }
-                if f.sources_xfer > 0 {
-                    s += &format!(" ({})", f.sources_xfer);
-                }
-                if f.sources_a4af > 0 {
-                    s += &format!(" +{}", f.sources_a4af);
-                }
-                right(ui, s)
-            },
+            show: |ui, f| right(ui, sources_text(f)),
         },
         Col {
             title: "Priority",
@@ -1307,12 +1317,12 @@ impl App {
                 .job(move |c| c.set_download_category(&t, cat).map(|()| String::new()));
         }
         if let Some(p) = preview {
-            if let Err(e) = crate::local::open(&p) {
+            if let Err(e) = crate::local::open_with_player(&self.settings.video_player, &p) {
                 self.notify(false, e);
             }
         }
         if let Some(url) = stats_page {
-            if let Err(e) = crate::local::open_url(&url) {
+            if let Err(e) = crate::local::open_url_in(&self.settings.browser, &url) {
                 self.notify(false, e);
             }
         }
@@ -1698,9 +1708,7 @@ impl App {
                 title: "User name",
                 width: Column::initial(150.0).clip(true),
                 cmp: |(a, ..), (b, ..)| by_name(&a.name, &b.name),
-                show: |ui, (c, ..)| {
-                    ui.label(&c.name).on_hover_text(c.address());
-                },
+                show: |ui, (c, ..)| client_name_cell(ui, c, &c.name),
             },
             Col {
                 title: "Client software",
@@ -2094,7 +2102,7 @@ impl App {
                     } else {
                         c.name.clone()
                     };
-                    ui.label(name).on_hover_text(c.address());
+                    client_name_cell(ui, c, &name);
                 },
             },
             Col {
@@ -3333,12 +3341,12 @@ impl App {
             self.comment_edit = comment;
         }
         if let Some(p) = open_local {
-            if let Err(e) = crate::local::open(&p) {
+            if let Err(e) = crate::local::open_with_player(&self.settings.video_player, &p) {
                 self.notify(false, e);
             }
         }
         if let Some(url) = stats_page {
-            if let Err(e) = crate::local::open_url(&url) {
+            if let Err(e) = crate::local::open_url_in(&self.settings.browser, &url) {
                 self.notify(false, e);
             }
         }
@@ -3453,9 +3461,7 @@ impl App {
                 title: "User name",
                 width: Column::initial(150.0).clip(true),
                 cmp: |(a, _), (b, _)| by_name(&a.name, &b.name),
-                show: |ui, (c, _)| {
-                    ui.label(&c.name).on_hover_text(c.address());
-                },
+                show: |ui, (c, _)| client_name_cell(ui, c, &c.name),
             },
             Col {
                 title: "Upload status",
@@ -4490,7 +4496,13 @@ impl App {
                 .selected_text(self.search.kind.label())
                 .show_ui(ui, |ui| {
                     for k in SearchKind::ALL {
-                        ui.selectable_value(&mut self.search.kind, k, k.label());
+                        // `OnSearchTypeChanged`: the choice kept for next time.
+                        if ui
+                            .selectable_value(&mut self.search.kind, k, k.label())
+                            .changed()
+                        {
+                            self.settings.search_kind = Some(k.code());
+                        }
                     }
                 });
             egui::ComboBox::from_id_salt("ftype")
@@ -5114,7 +5126,7 @@ impl App {
             }
         }
         if let Some(url) = stats_page {
-            if let Err(e) = crate::local::open_url(&url) {
+            if let Err(e) = crate::local::open_url_in(&self.settings.browser, &url) {
                 self.notify(false, e);
             }
         }
@@ -7121,5 +7133,132 @@ mod tests {
         });
         let rows = kad_info_rows(&conn, Some(&stats), 1000);
         assert_eq!(get(&rows, "Indexed sources").unwrap(), "12");
+    }
+}
+
+/// `ClientNameCell`'s badges before a client's name: secure ident verified
+/// (✔) or failed or a bad guy (✖), an obfuscated connection (🔒), credits
+/// that move it up our queue faster (▲); and `ClientNameCellToolTip`'s
+/// lines for them, in the Client Details dialog's words.
+pub fn client_badges(c: &remule_ec::updates::Peer) -> (String, Vec<String>) {
+    let mut badges = String::new();
+    let mut tips = Vec::new();
+    match c.ident_state {
+        2 => badges.push('✔'),
+        3 | 4 => badges.push('✖'),
+        _ => {}
+    }
+    if matches!(c.ident_state, 2..=4) {
+        tips.push(format!(
+            "Secure ident: {}",
+            remule_ec::updates::ident_text(c.ident_state)
+        ));
+    }
+    if c.obfuscation == 1 {
+        badges.push('🔒');
+        tips.push("Obfuscation: Enabled".to_owned());
+    }
+    if c.score_ratio.is_some_and(|r| r > 1.0) {
+        badges.push('▲');
+        tips.push("Credits: Moves up faster in our upload queue".to_owned());
+    }
+    if !c.ext_protocol {
+        tips.push("Does not support the eMule extended protocol".to_owned());
+    }
+    (badges, tips)
+}
+
+/// A client's name with its badges, its address and their meaning on
+/// hover.
+fn client_name_cell(ui: &mut egui::Ui, c: &remule_ec::updates::Peer, name: &str) {
+    let (badges, tips) = client_badges(c);
+    let text = if badges.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{badges} {name}")
+    };
+    let mut hover = c.address();
+    for t in tips {
+        hover.push('\n');
+        hover.push_str(&t);
+    }
+    ui.label(text).on_hover_text(hover);
+}
+
+#[cfg(test)]
+mod sources_text_tests {
+    #[test]
+    fn source_counts_read_as_amule_writes_them() {
+        let mut f = remule_ec::model::PartFile {
+            sources: 10,
+            sources_not_current: 2,
+            sources_a4af: 2,
+            sources_xfer: 3,
+            ..Default::default()
+        };
+        assert_eq!(super::sources_text(&f), "8/10+2 (3)");
+        f.sources_not_current = 0;
+        f.sources_a4af = 0;
+        assert_eq!(super::sources_text(&f), "10 (3)");
+        f.sources_xfer = 0;
+        assert_eq!(super::sources_text(&f), "10");
+    }
+}
+
+#[cfg(test)]
+mod part_column_tests {
+    /// The column hidden by default is the Part column.
+    #[test]
+    fn the_part_column_is_hidden_by_default() {
+        let cols = super::download_cols();
+        assert_eq!(cols[crate::app::DOWNLOAD_PART_COLUMN].title, "Part");
+    }
+}
+
+#[cfg(test)]
+mod badge_tests {
+    use super::client_badges;
+    use remule_ec::updates::Peer;
+
+    /// The badges and their words, as aMule's client-name cell shows them.
+    #[test]
+    fn client_names_carry_amules_badges() {
+        let verified = Peer {
+            ident_state: 2,
+            obfuscation: 1,
+            ext_protocol: true,
+            score_ratio: Some(1.5),
+            ..Default::default()
+        };
+        let (b, tips) = client_badges(&verified);
+        assert_eq!(b, "✔🔒▲");
+        assert_eq!(
+            tips,
+            [
+                "Secure ident: Verified - OK",
+                "Obfuscation: Enabled",
+                "Credits: Moves up faster in our upload queue"
+            ]
+        );
+        let bad = Peer {
+            ident_state: 4,
+            obfuscation: 2,
+            score_ratio: Some(1.0),
+            ..Default::default()
+        };
+        let (b, tips) = client_badges(&bad);
+        assert_eq!(b, "✖");
+        assert_eq!(
+            tips,
+            [
+                "Secure ident: Bad Guy",
+                "Does not support the eMule extended protocol"
+            ]
+        );
+        let plain = Peer {
+            ext_protocol: true,
+            ..Default::default()
+        };
+        assert_eq!(client_badges(&plain), (String::new(), Vec::new()));
     }
 }

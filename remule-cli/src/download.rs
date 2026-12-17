@@ -261,6 +261,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         verbose: false,
         log_level: 1,
         verbose_logfile: false,
+        advertise_ipv6: 0,
         debug_categories: Vec::new(),
         user_events: Default::default(),
         test_ips: Default::default(),

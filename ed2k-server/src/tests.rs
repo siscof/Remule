@@ -1180,3 +1180,108 @@ fn an_idents_ipv6_fields() {
         TagValue::Hash(Md4Hash(v6.octets()))
     );
 }
+
+/// IPv6_Server_Sources.md: the login carries the address we advertise;
+/// the sentinel is read from then on; a server with 0x4000 and 0x8000 is
+/// kept current with OP_IPV6_UPDATE (0x8000 alone is not trusted); the
+/// verdict is the last ident's ST_IPV6_STATUS about the address sent; the
+/// callback opt-in goes once per address while the server offers it.
+#[test]
+fn the_session_keeps_the_server_at_our_ipv6() {
+    use crate::session::Ipv6Verdict;
+    use ed2k_types::ed2k::server_tcp::flags;
+    let a: std::net::Ipv6Addr = "2a00:1::5".parse().unwrap();
+    let b: std::net::Ipv6Addr = "2a00:1::6".parse().unwrap();
+
+    // The login: the tag, and the sentinel on.
+    let mut info = LoginInfo::new(Md4Hash([1; 16]), 4662, "t");
+    info.ipv6 = Some(a);
+    let login = packets::login(&info).unwrap();
+    assert!(login
+        .payload
+        .windows(20)
+        .any(|w| w[..4] == [0x01, 0x01, 0x00, 0xAE] && w[4..] == a.octets()));
+    let mut s = Session::new(info, SessionOptions::default());
+    assert!(s.ipv6_sentinel());
+    s.start().unwrap();
+    // 0x8000 without 0x4000: no update.
+    let out = s.handle(ServerPacket::IdChange(IdChange {
+        id: 0x0100_0000 | 7,
+        tcp_flags: flags::IPV6_UPDATE,
+        ..Default::default()
+    }));
+    assert_eq!(out.send, [packets::get_server_list()]);
+    assert!(s.set_ipv6(Some(b), true).is_empty());
+
+    // Without the login's address, a server with both bits and the probe
+    // gets the address after OP_IDCHANGE.
+    let mut s = session();
+    assert!(!s.ipv6_sentinel());
+    s.start().unwrap();
+    assert!(s.set_ipv6(Some(a), true).is_empty(), "not before the ID");
+    let out = s.handle(ServerPacket::IdChange(IdChange {
+        id: 5,
+        tcp_flags: flags::IPV6 | flags::IPV6_UPDATE | flags::IPV6_PROBE,
+        ..Default::default()
+    }));
+    assert!(s.ipv6_probes());
+    assert_eq!(
+        out.send,
+        [packets::get_server_list(), packets::ipv6_update(Some(a))]
+    );
+    assert!(s.ipv6_sentinel());
+    assert_eq!(s.ipv6_sent(), Some(a));
+    assert!(s.set_ipv6(Some(a), true).is_empty(), "once per change");
+    // The verdict, and the offer: the opt-in once.
+    let status = |v: u32, offer: bool| {
+        let mut t = vec![Tag::new(ServerTag::Ipv6Status as u8, TagValue::U32(v))];
+        if offer {
+            t.push(Tag::new(ServerTag::Ipv6Callback as u8, TagValue::U32(1)));
+        }
+        packets::parse(ident(&t, &[])).unwrap()
+    };
+    let out = s.handle(status(0x01, true));
+    assert_eq!(out.send, [packets::ipv6_callback_optin()]);
+    assert_eq!(s.ipv6_verdict(), Some((a, Ipv6Verdict::Probing)));
+    let out = s.handle(status(0x07, true));
+    assert!(out.send.is_empty());
+    assert_eq!(s.ipv6_verdict(), Some((a, Ipv6Verdict::Verified)));
+    // Withdrawn: zeros, the sentinel stays, no verdict; a new address is
+    // opted in again.
+    assert_eq!(s.set_ipv6(None, true), [packets::ipv6_update(None)]);
+    assert!(s.ipv6_sentinel());
+    assert_eq!(s.ipv6_verdict(), None);
+    // The offer still stands: the new address is opted in at once.
+    assert_eq!(
+        s.set_ipv6(Some(b), true),
+        [
+            packets::ipv6_update(Some(b)),
+            packets::ipv6_callback_optin()
+        ]
+    );
+    let out = s.handle(status(0x05, true));
+    assert!(out.send.is_empty());
+    assert_eq!(s.ipv6_verdict(), Some((b, Ipv6Verdict::Failed)));
+    // The offer gone: nothing; one that cannot dial IPv6 does not opt in.
+    let mut s2 = session();
+    s2.start().unwrap();
+    s2.handle(ServerPacket::IdChange(IdChange {
+        id: 5,
+        tcp_flags: flags::IPV6 | flags::IPV6_UPDATE,
+        ..Default::default()
+    }));
+    assert_eq!(s2.set_ipv6(Some(a), false), [packets::ipv6_update(Some(a))]);
+    assert!(s2.handle(status(0x07, true)).send.is_empty());
+
+    // The callback for a source.
+    let out = s.handle(ServerPacket::Ipv6CallbackRequested {
+        ip: b,
+        port: 4662,
+        crypt_options: None,
+        user_hash: None,
+    });
+    assert!(matches!(
+        out.events[..],
+        [Event::Ipv6CallbackRequested { port: 4662, .. }]
+    ));
+}

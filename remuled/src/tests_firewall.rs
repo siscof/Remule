@@ -339,6 +339,7 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         verbose: false,
         log_level: 1,
         verbose_logfile: false,
+        advertise_ipv6: 0,
         debug_categories: Vec::new(),
         user_events: Default::default(),
         test_ips: Default::default(),

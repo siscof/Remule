@@ -300,6 +300,9 @@ pub struct Publisher {
     /// `kadkeywords.dat` kept them, by Kad ID; taken by a keyword when its
     /// first file is added.
     saved_times: HashMap<UInt128, u64>,
+    /// The IPv6 we advertise, published with every source as eMuleAI's
+    /// `ip6` tag.
+    ipv6: Option<std::net::Ipv6Addr>,
 }
 
 /// `KadKeywordPublishTimes::FileName`
@@ -326,6 +329,24 @@ impl Publisher {
             max_keyword_slots: KEYWORD_SLOTS.1,
             ..Default::default()
         }
+    }
+
+    /// The IPv6 we advertise from now on. `ShouldRepublishKadSources`: a
+    /// change, a withdrawal too, makes the records out there wrong, so
+    /// every shared file is published as a source again.
+    pub fn set_ipv6(&mut self, ipv6: Option<std::net::Ipv6Addr>, shared: &mut SharedFiles) {
+        if ipv6 == self.ipv6 {
+            return;
+        }
+        self.ipv6 = ipv6;
+        let hashes: Vec<Md4Hash> = shared.files().iter().map(|(f, _)| f.hash).collect();
+        for h in hashes {
+            if let Some(f) = shared.get_mut(&h) {
+                f.kad_last_publish_src = 0;
+            }
+        }
+        self.partial_next_source.clear();
+        self.source_due = DueOrder::default();
     }
 
     /// A new server connection: everything is offered again.
@@ -840,27 +861,26 @@ impl Publisher {
                     self.source_due.add(now + SOURCE_REPUBLISH, hash);
                     self.source_due.started(first);
                     {
-                        out.push(KadPublish::Source {
-                            hash,
-                            size,
-                            // `DecideKadSourcePublish`: firewalled, as
-                            // reached through our buddy.
-                            tags: match route {
-                                SourceRoute::Open => {
-                                    source_publish_tags(size, tcp_port, crypt_options)
-                                }
-                                SourceRoute::DirectCallback { udp_port } => {
-                                    direct_callback_source_publish_tags(
-                                        tcp_port,
-                                        udp_port,
-                                        crypt_options,
-                                    )
-                                }
-                                SourceRoute::Buddy { at, id } => {
-                                    buddy_source_publish_tags(size, tcp_port, crypt_options, at, id)
-                                }
-                            },
-                        });
+                        let mut tags = match route {
+                            SourceRoute::Open => source_publish_tags(size, tcp_port, crypt_options),
+                            SourceRoute::DirectCallback { udp_port } => {
+                                direct_callback_source_publish_tags(
+                                    tcp_port,
+                                    udp_port,
+                                    crypt_options,
+                                )
+                            }
+                            SourceRoute::Buddy { at, id } => {
+                                buddy_source_publish_tags(size, tcp_port, crypt_options, at, id)
+                            }
+                        };
+                        // eMuleAI's `ip6`, with every kind of record.
+                        if let Some(a) = self.ipv6 {
+                            tags.push(ed2k_kad::node::ipv6_tag(a));
+                        }
+                        // `DecideKadSourcePublish`: firewalled, as reached
+                        // through our buddy.
+                        out.push(KadPublish::Source { hash, size, tags });
                     }
                 }
             }

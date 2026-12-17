@@ -54,6 +54,31 @@ pub struct ConnState {
     /// told (`EC_TAG_ED2K_CONNECTED_SINCE`, `EC_TAG_KAD_CONNECTED_SINCE`).
     pub ed2k_since: Option<u64>,
     pub kad_since: Option<u64>,
+    /// Our IPv6 for peers, from a daemon with IPv6 (`EC_TAG_IPV6_STATE`,
+    /// `EC_TAG_IPV6_PUBLIC_IP`): why it is or is not advertised, and the
+    /// address chosen (empty for none).
+    pub ipv6: Option<(u8, String)>,
+}
+
+/// `EIPv6AdvertisingState` as aMule-org's ED2K Info tab words it
+/// (docs/IPv6.md, "Checking the advertising state").
+pub fn ipv6_state_text(state: u8) -> &'static str {
+    match state {
+        0 => "Off: IPv4 only",
+        1 => "Off: a proxy is in use",
+        2 => "Off: the listener does not accept IPv6",
+        3 => "No global IPv6 address",
+        4 => "Not advertised: set to Never",
+        5 => "Not advertised: peers see us from another prefix",
+        6 => "Not advertised: the server could not reach this address",
+        7 => "Advertised: verified by the server",
+        8 => "Advertised: verified by an incoming connection",
+        9 => "Waiting for the server's probe",
+        10 => "Not advertised: not verified yet",
+        11 => "Advertised (Always), but the server could not reach it",
+        12 => "Advertised: set to Always",
+        _ => "Unknown",
+    }
 }
 
 impl ConnState {
@@ -92,6 +117,9 @@ impl ConnState {
                 .map(|k| k.data.iter().map(|b| format!("{b:02X}")).collect()),
             ed2k_since: t.child(EC_TAG_ED2K_CONNECTED_SINCE).map(Tag::as_int),
             kad_since: t.child(EC_TAG_KAD_CONNECTED_SINCE).map(Tag::as_int),
+            ipv6: t
+                .child(EC_TAG_IPV6_STATE)
+                .map(|s| (s.as_int() as u8, t.child_str(EC_TAG_IPV6_PUBLIC_IP))),
         }
     }
 }

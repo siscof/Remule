@@ -136,6 +136,12 @@ pub enum Command {
     },
     /// Our client UDP port moved (0: none): the hellos from now on carry it.
     SetUdpPort(u16),
+    /// The IPv6 our hellos carry from now on (`CT_MOD_IP_V6`), none to
+    /// withdraw it (aMule-org `AdvertisedIPv6ForPeers`).
+    SetOurIpv6(Option<std::net::Ipv6Addr>),
+    /// Whether IPv6 sources are taken: the listener takes IPv6 and no
+    /// proxy is set.
+    SetIpv6Sources(bool),
     /// `UseSecIdent` switched: secure identification offered and done
     /// with this key from now on, or not at all (`CryptoAvailable`).
     SetIdentity(Option<Arc<ed2k_peer::secident::Identity>>),
@@ -213,6 +219,15 @@ pub enum Command {
         buddy_id: ed2k_types::UInt128,
         file: Md4Hash,
         from: SocketAddrV4,
+    },
+    /// `OP_IPV6_CALLBACKREQUESTED`: a LowID requester of our server waits
+    /// at this IPv6 for us to dial it (IPv6_Server_Sources.md). Dialled
+    /// past the checks on an IPv6 source (global, not ours, IPv6 sources
+    /// taken, the IP filter, bans).
+    Ipv6Callback {
+        addr: SocketAddr,
+        user_hash: Md4Hash,
+        crypt_options: u8,
     },
     /// Hang up, save the files, and return the queue.
     Shutdown,
@@ -667,6 +682,12 @@ pub async fn run_with(
             }
             Some(ev) = net_rx.recv() => {
                 let now = Instant::now();
+                if let NetEvent::Packet(c, p) = &ev {
+                    let peer = peer_addrs.get(c).copied().or_else(|| queue.conn_peer(*c));
+                    if let Some(r) = ipv6_hello(p, peer) {
+                        let _ = reports.send(r);
+                    }
+                }
                 match ev {
                     NetEvent::Connected(c) if buddies.owns(c) => buddies.connected(c, now),
                     NetEvent::Connected(c) if udp_checks.owns(c) => udp_checks.connected(c, now),
@@ -1084,6 +1105,19 @@ pub async fn run_with(
                         udp_checks.set_ours(queue.config().ours.clone());
                         Vec::new()
                     }
+                    Some(Command::SetIpv6Sources(on)) => {
+                        queue.set_ipv6_sources(on);
+                        Vec::new()
+                    }
+                    Some(Command::SetOurIpv6(ipv6)) => {
+                        queue.set_our_ipv6(ipv6);
+                        if let Some(up) = uploader.as_mut() {
+                            up.set_our_ipv6(ipv6);
+                        }
+                        buddies.set_ours(queue.config().ours.clone());
+                        udp_checks.set_ours(queue.config().ours.clone());
+                        Vec::new()
+                    }
                     Some(Command::SetListener { listener: l, port }) => {
                         listener = l;
                         queue.set_ports(Some(port), None);
@@ -1163,6 +1197,23 @@ pub async fn run_with(
                         buddies.expect(buddy_id, user_hash, *tcp.ip(), now);
                         Vec::new()
                     }
+                    Some(Command::Ipv6Callback { addr, user_hash, crypt_options }) => {
+                        let cfg = queue.config();
+                        let ok = match addr.ip() {
+                            IpAddr::V6(v6) => {
+                                cfg.ipv6
+                                    && (cfg.ipv6_any_scope || crate::download_queue::is_global_ipv6(v6))
+                                    && cfg.ours.ipv6 != Some(v6)
+                                    && addr.port() != 0
+                                    && !queue.refuses(addr.ip(), now)
+                            }
+                            IpAddr::V4(_) => false,
+                        };
+                        match uploader.as_mut() {
+                            Some(up) if ok => up.answer_direct_callback(addr, user_hash, crypt_options, now, &mut || queue.new_conn_id()),
+                            _ => Vec::new(),
+                        }
+                    }
                     Some(Command::BuddyCallback { buddy_id, file, from }) => {
                         buddies.relay(buddy_id, file, from, now)
                     }
@@ -1177,7 +1228,7 @@ pub async fn run_with(
                                 {
                                     direct_callbacks.insert(*from.ip(), now);
                                     let addr = SocketAddrV4::new(*from.ip(), tcp_port);
-                                    up.answer_direct_callback(addr, user_hash, connect_options, now, &mut || queue.new_conn_id())
+                                    up.answer_direct_callback(addr.into(), user_hash, connect_options, now, &mut || queue.new_conn_id())
                                 }
                                 _ => Vec::new(),
                             }
@@ -1455,6 +1506,33 @@ fn incoming_hash_in_use(
         HashInUse::Free => None,
         v => Some((ip, v)),
     }
+}
+
+/// [`Report::Ipv6Hello`] for a hello (inbound) or a hello answer (to our
+/// dial) from a peer at an IPv6 address.
+pub fn ipv6_hello(p: &Packet, from: Option<SocketAddr>) -> Option<Report> {
+    let SocketAddr::V6(a) = from? else {
+        return None;
+    };
+    if a.ip().to_ipv4_mapped().is_some() {
+        return None;
+    }
+    let is_hello = p.protocol == u8::from(Protocol::Edonkey)
+        && (p.opcode == u8::from(ed2k_types::ed2k::client_tcp::Standard::Hello)
+            || p.opcode == u8::from(ed2k_types::ed2k::client_tcp::Standard::HelloAnswer));
+    if !is_hello {
+        return None;
+    }
+    let (h, inbound) = match PeerPacket::parse(p.clone(), Default::default()).ok()? {
+        PeerPacket::Hello(h) => (h, true),
+        PeerPacket::HelloAnswer(h) => (h, false),
+        _ => return None,
+    };
+    Some(Report::Ipv6Hello {
+        peer: IpAddr::V6(*a.ip()),
+        inbound,
+        your_ip: h.your_ip,
+    })
 }
 
 /// `ParanoidHelloMismatch`: a hello whose HighID is not the IPv4 address

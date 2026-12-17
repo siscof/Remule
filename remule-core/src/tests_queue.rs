@@ -1622,6 +1622,7 @@ fn a_udp_only_source_is_asked_to_call_back() {
         buddy_port: 0,
         buddy_id: None,
         crypt_options: crypt,
+        ipv6: None,
     };
     assert!(Endpoint::from_kad(&kad(0x01)).is_none());
     let ep = Endpoint::from_kad(&kad(0x09)).unwrap();
@@ -1667,6 +1668,7 @@ fn a_udp_only_source_gets_the_request() {
         buddy_port: 0,
         buddy_id: None,
         crypt_options: 0x09,
+        ipv6: None,
     })
     .unwrap();
     w.add_source(h.ed2k, ep);
@@ -3062,4 +3064,132 @@ async fn the_downloader_fetches_a_file_over_ipv6() {
     }
     assert!(done);
     assert_eq!(std::fs::read(path).unwrap(), *d);
+}
+
+/// aMule-org docs/IPv6.md: a hello over IPv6 is reported with how the
+/// peer sees us; one that dialled us (OP_HELLO) is inbound, the answer to
+/// our dial is not; IPv4 and IPv4-mapped peers are not reported.
+#[test]
+fn hellos_over_ipv6_are_reported() {
+    use crate::downloader::ipv6_hello;
+    let mut h = ours();
+    h.your_ip = Some("2a00:1::5".parse().unwrap());
+    let hello = h.to_hello().unwrap();
+    let answer = h.to_hello_answer().unwrap();
+    let v6: SocketAddr = "[2a09::1]:4662".parse().unwrap();
+    assert_eq!(
+        ipv6_hello(&hello, Some(v6)),
+        Some(Report::Ipv6Hello {
+            peer: v6.ip(),
+            inbound: true,
+            your_ip: h.your_ip,
+        })
+    );
+    assert!(matches!(
+        ipv6_hello(&answer, Some(v6)),
+        Some(Report::Ipv6Hello { inbound: false, .. })
+    ));
+    assert_eq!(
+        ipv6_hello(&hello, Some("1.2.3.4:4662".parse().unwrap())),
+        None
+    );
+    assert_eq!(
+        ipv6_hello(&hello, Some("[::ffff:1.2.3.4]:4662".parse().unwrap())),
+        None
+    );
+    assert_eq!(ipv6_hello(&hello, None), None);
+}
+
+/// IPv6_Server_Sources.md: a sentinel record is a source at its IPv6,
+/// whatever its LowID-shaped id; an IPv4 LowID needs a callback.
+#[test]
+fn a_servers_ipv6_sentinel_is_a_source_at_its_ipv6() {
+    use ed2k_server::packets::{Source, IPV6_SENTINEL};
+    let v6: std::net::Ipv6Addr = "2a00:1::5".parse().unwrap();
+    let s = Source {
+        id: IPV6_SENTINEL,
+        port: 4662,
+        crypt_options: Some(0x83),
+        user_hash: Some(Md4Hash([7; 16])),
+        ipv6: Some(v6),
+    };
+    let ep = Endpoint::from_server(&s).unwrap();
+    assert_eq!(ep.addr, SocketAddr::from((v6, 4662)));
+    assert_eq!((ep.user_hash, ep.crypt), (Some(Md4Hash([7; 16])), 0x03));
+    let low = Source {
+        id: 5,
+        ipv6: None,
+        ..s
+    };
+    assert!(Endpoint::from_server(&low).is_none());
+}
+
+/// `ShouldContactKadSourceOverIPv6`: a source firewalled on IPv4 that
+/// publishes `ip6` is dialled at it when it has no buddy (type 7, or 3/5
+/// without one), or while we are LowID; never with no ID of ours; a HighID
+/// of ours keeps the buddy route.
+#[test]
+fn kad_sources_firewalled_on_ipv4_are_dialled_at_their_ipv6() {
+    use ed2k_kad::search::SourceResult;
+    let v6: std::net::Ipv6Addr = "2a00:1::5".parse().unwrap();
+    let src = |source_type: u8, buddy: bool| SourceResult {
+        user_hash: Md4Hash([0x66; 16]),
+        source_type,
+        ip: Ipv4Addr::new(10, 1, 0, 2),
+        tcp_port: 4662,
+        udp_port: 4672,
+        buddy_ip: if buddy {
+            Ipv4Addr::new(10, 9, 9, 9)
+        } else {
+            Ipv4Addr::UNSPECIFIED
+        },
+        buddy_port: if buddy { 4672 } else { 0 },
+        buddy_id: buddy.then(|| ed2k_types::UInt128::new(7)),
+        crypt_options: 0x01,
+        ipv6: Some(v6),
+    };
+    let at = SocketAddr::from((v6, 4662));
+    let high = 0x0403_0201;
+    let low = 5;
+    assert_eq!(
+        Endpoint::from_kad_as(&src(7, false), high, true)
+            .unwrap()
+            .addr,
+        at
+    );
+    assert_eq!(
+        Endpoint::from_kad_as(&src(3, false), high, true)
+            .unwrap()
+            .addr,
+        at
+    );
+    assert!(Endpoint::from_kad_as(&src(3, true), high, true)
+        .unwrap()
+        .buddy
+        .is_some());
+    assert_eq!(
+        Endpoint::from_kad_as(&src(3, true), low, true)
+            .unwrap()
+            .addr,
+        at
+    );
+    // We cannot dial IPv6: the buddy route stays, and a buddyless type 7
+    // has no route.
+    assert!(Endpoint::from_kad_as(&src(3, true), low, false)
+        .unwrap()
+        .buddy
+        .is_some());
+    assert!(Endpoint::from_kad_as(&src(7, false), low, false).is_none());
+    assert!(Endpoint::from_kad_as(&src(7, false), 0, true).is_none());
+    assert!(Endpoint::from_kad_as(&src(3, true), 0, true)
+        .unwrap()
+        .buddy
+        .is_some());
+    // A HighID source keeps its IPv4.
+    assert_eq!(
+        Endpoint::from_kad_as(&src(1, false), low, true)
+            .unwrap()
+            .addr,
+        SocketAddr::from((Ipv4Addr::new(10, 1, 0, 2), 4662))
+    );
 }

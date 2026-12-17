@@ -39,6 +39,7 @@ pub mod friends;
 pub mod gap_list;
 pub mod geoip;
 pub mod ip_filter;
+pub mod ipv6_advert;
 pub mod link;
 pub mod mojibake;
 pub mod obfuscation;

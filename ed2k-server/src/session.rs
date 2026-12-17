@@ -10,7 +10,7 @@
 //! A server says why it refuses a login in `OP_SERVERMESSAGE` lines
 //! starting with `ERROR` or `WARNING`, before it sends an ID of 0 or hangs up.
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
 use ed2k_codec::Packet;
@@ -58,6 +58,27 @@ pub struct ServerInfo {
     /// From the offer-files advertisement (0: not told).
     pub soft_files: u32,
     pub hard_files: u32,
+    /// `ST_IPV6_STATUS` from the last ident: bits 0x01 address held, 0x02
+    /// reachable, 0x04 probed.
+    pub ipv6_status: Option<u8>,
+    /// `ST_IPV6_CALLBACK` bit 0 in the last ident: the server takes
+    /// `OP_IPV6_CALLBACK_REQUEST`.
+    pub ipv6_callback_offered: bool,
+    /// `ST_IPV6`: the server's own address.
+    pub server_ipv6: Option<Ipv6Addr>,
+}
+
+/// The server's verdict on the IPv6 it was given (`ST_IPV6_STATUS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ipv6Verdict {
+    /// 0x07: its dial-back reached us.
+    Verified,
+    /// 0x05: it probed and could not.
+    Failed,
+    /// 0x01: the probe is running.
+    Probing,
+    /// 0x03: published on trust, which proves nothing.
+    Unprobed,
 }
 
 /// Something for the application.
@@ -103,6 +124,13 @@ pub enum Event {
         user_hash: Option<Md4Hash>,
     },
     CallbackFail,
+    /// `OP_IPV6_CALLBACKREQUESTED`: a LowID requester's IPv6 to dial.
+    Ipv6CallbackRequested {
+        ip: Ipv6Addr,
+        port: u16,
+        crypt_options: Option<u8>,
+        user_hash: Option<Md4Hash>,
+    },
     /// `OP_REJECT`: "Server rejected last command".
     Rejected,
     Closed(CloseReason),
@@ -137,6 +165,18 @@ pub struct Session {
     offer_policy: ConnectionPolicy,
     /// What [`Session::now_ms`] counts from.
     epoch: Instant,
+    /// `IsIPv6SentinelParsingOn`: once any IPv6 was advertised on this
+    /// session, by the login or an update, for the rest of it.
+    ipv6_sentinel: bool,
+    /// `GetLoginIPv6`: the IPv6 the server last had from us, our own
+    /// record's address.
+    ipv6_sent: Option<Ipv6Addr>,
+    /// The address to keep the server at ([`Session::set_ipv6`]).
+    ipv6_wanted: Option<Ipv6Addr>,
+    /// `OP_IPV6_CALLBACK_OPTIN` sent for the address now sent.
+    ipv6_opted_in: bool,
+    /// We can dial IPv6 (the opt-in's condition).
+    ipv6_can_dial: bool,
 }
 
 /// What handling a packet produced.
@@ -150,11 +190,90 @@ impl Session {
     pub fn new(login: LoginInfo, options: SessionOptions) -> Self {
         Session {
             state: State::Connecting,
-            login,
             options,
             info: ServerInfo::default(),
             offer_policy: ConnectionPolicy::default(),
             epoch: Instant::now(),
+            ipv6_sentinel: login.ipv6.is_some(),
+            ipv6_sent: login.ipv6,
+            ipv6_wanted: login.ipv6,
+            ipv6_opted_in: false,
+            ipv6_can_dial: false,
+            login,
+        }
+    }
+
+    /// Whether `OP_FOUNDSOURCES` records are read for the IPv6 sentinel
+    /// ([`packets::parse_with`]): sticky once on.
+    pub fn ipv6_sentinel(&self) -> bool {
+        self.ipv6_sentinel
+    }
+
+    /// The IPv6 the server last had from us (none: none, or withdrawn).
+    pub fn ipv6_sent(&self) -> Option<Ipv6Addr> {
+        self.ipv6_sent
+    }
+
+    /// `SRV_TCPFLG_IPV6_PROBE`: the server dials an address back before
+    /// publishing it.
+    pub fn ipv6_probes(&self) -> bool {
+        self.info.tcp_flags & ed2k_types::ed2k::server_tcp::flags::IPV6_PROBE != 0
+    }
+
+    /// `ServerAcceptsIPv6Updates`: 0x8000 is trusted only with 0x4000.
+    pub fn accepts_ipv6_updates(&self) -> bool {
+        use ed2k_types::ed2k::server_tcp::flags::{IPV6, IPV6_UPDATE};
+        self.info.tcp_flags & (IPV6 | IPV6_UPDATE) == IPV6 | IPV6_UPDATE
+    }
+
+    /// The server's verdict on the address it has from us, by
+    /// `ST_IPV6_STATUS`; none while it has none or said nothing.
+    pub fn ipv6_verdict(&self) -> Option<(Ipv6Addr, Ipv6Verdict)> {
+        let a = self.ipv6_sent?;
+        let v = match self.info.ipv6_status? & 0x07 {
+            0x07 => Ipv6Verdict::Verified,
+            0x05 => Ipv6Verdict::Failed,
+            0x01 => Ipv6Verdict::Probing,
+            0x03 => Ipv6Verdict::Unprobed,
+            _ => return None,
+        };
+        Some((a, v))
+    }
+
+    /// `UpdateAdvertisedIPv6`: keep the server at `addr`
+    /// (`ServerAddressToSend`) and say whether we can dial IPv6. What to
+    /// send: `OP_IPV6_UPDATE` when the server takes it and the address
+    /// changed, and `OP_IPV6_CALLBACK_OPTIN` once per address while the
+    /// server offers the callback.
+    pub fn set_ipv6(&mut self, addr: Option<Ipv6Addr>, can_dial: bool) -> Vec<Packet> {
+        self.ipv6_wanted = addr;
+        self.ipv6_can_dial = can_dial;
+        let mut out = Vec::new();
+        self.ipv6_follow(&mut out);
+        out
+    }
+
+    fn ipv6_follow(&mut self, out: &mut Vec<Packet>) {
+        if !matches!(self.state, State::Connected { .. }) {
+            return;
+        }
+        if self.accepts_ipv6_updates() && self.ipv6_wanted != self.ipv6_sent {
+            out.push(packets::ipv6_update(self.ipv6_wanted));
+            self.ipv6_sent = self.ipv6_wanted;
+            // A new address has its own verdict and opt-in.
+            self.info.ipv6_status = None;
+            self.ipv6_opted_in = false;
+            if self.ipv6_sent.is_some() {
+                self.ipv6_sentinel = true;
+            }
+        }
+        if self.info.ipv6_callback_offered
+            && self.ipv6_sent.is_some()
+            && self.ipv6_can_dial
+            && !self.ipv6_opted_in
+        {
+            out.push(packets::ipv6_callback_optin());
+            self.ipv6_opted_in = true;
         }
     }
 
@@ -252,6 +371,15 @@ impl Session {
                 if name.is_some() {
                     self.info.name = name;
                 }
+                // Read from every ident: a later one carries the verdict,
+                // and the offer's absence withdraws it.
+                let v6 = packets::ident_ipv6(&tags);
+                self.info.ipv6_status = v6.status;
+                self.info.ipv6_callback_offered = v6.callback;
+                if v6.server_ipv6.is_some() {
+                    self.info.server_ipv6 = v6.server_ipv6;
+                }
+                self.ipv6_follow(&mut out.send);
                 if description.is_some() {
                     self.info.description = description;
                 }
@@ -284,7 +412,17 @@ impl Session {
                 user_hash,
             }),
             ServerPacket::CallbackFail(_) => out.events.push(Event::CallbackFail),
-            ServerPacket::Ipv6CallbackRequested { .. } => {}
+            ServerPacket::Ipv6CallbackRequested {
+                ip,
+                port,
+                crypt_options,
+                user_hash,
+            } => out.events.push(Event::Ipv6CallbackRequested {
+                ip,
+                port,
+                crypt_options,
+                user_hash,
+            }),
             ServerPacket::Reject => out.events.push(Event::Rejected),
             ServerPacket::Other(p) => out.events.push(Event::Unhandled(p)),
         }
@@ -353,6 +491,9 @@ impl Session {
             if self.options.ask_server_list {
                 out.send.push(packets::get_server_list());
             }
+            // Right after an `OP_IDCHANGE` with both bits: the address to
+            // keep the server at (a probing one gets the one to test).
+            self.ipv6_follow(&mut out.send);
         } else {
             out.events.push(Event::IdChanged { id: c.id });
         }

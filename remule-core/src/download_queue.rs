@@ -132,13 +132,17 @@ impl Endpoint {
     }
 
     /// A source a server sent (`OP_FOUNDSOURCES(_OBFU)`); `None` for a
-    /// LowID, which needs a callback through the server.
+    /// LowID, which needs a callback through the server. A sentinel record
+    /// is its IPv6 (IPv6_Server_Sources.md), dialled whatever our own ID;
+    /// the queue's IPv6 gates still apply.
     pub fn from_server(s: &ed2k_server::packets::Source) -> Option<Endpoint> {
-        if s.id < 0x0100_0000 {
-            return None;
-        }
+        let addr = match s.ipv6 {
+            Some(v6) => SocketAddr::from((v6, s.port)),
+            None if s.id < 0x0100_0000 => return None,
+            None => SocketAddrV4::new(ed2k_server::packets::id_to_ip(s.id), s.port).into(),
+        };
         Some(Endpoint {
-            addr: SocketAddrV4::new(ed2k_server::packets::id_to_ip(s.id), s.port).into(),
+            addr,
             user_hash: s.user_hash,
             crypt: s.crypt_options.unwrap_or(0) & 0x07,
             buddy: None,
@@ -149,8 +153,41 @@ impl Endpoint {
     /// A source a Kad search found; `None` unless it can be reached
     /// directly (types 1 and 4, with a TCP port).
     pub fn from_kad(s: &ed2k_kad::search::SourceResult) -> Option<Endpoint> {
+        Self::from_kad_as(s, 0, false)
+    }
+
+    /// [`Endpoint::from_kad`] knowing our hello's ID (`our_id`, 0 for
+    /// none): `ShouldContactKadSourceOverIPv6`. A source firewalled on IPv4
+    /// (types 3, 5, 6, 7) that publishes its IPv6 (`ip6`) is dialled there
+    /// when it has no buddy (type 7, or 3/5 without one), or while we are
+    /// LowID: eMuleAI keeps a LowID from a peer arriving over IPv6 but
+    /// would take a HighID's IPv4 route away. Never with no ID of ours,
+    /// nor while we cannot dial IPv6 (`ipv6`: `IsDialableKadSourceIPv6`,
+    /// a usable local IPv6 and no proxy): the IPv4 route is kept then.
+    pub fn from_kad_as(
+        s: &ed2k_kad::search::SourceResult,
+        our_id: u32,
+        ipv6: bool,
+    ) -> Option<Endpoint> {
         if s.tcp_port == 0 {
             return None;
+        }
+        if let Some(v6) = s.ipv6.filter(|_| ipv6) {
+            let usable_buddy =
+                s.buddy_id.is_some() && !s.buddy_ip.is_unspecified() && s.buddy_port != 0;
+            let buddyless = s.source_type == 7 || (matches!(s.source_type, 3 | 5) && !usable_buddy);
+            if matches!(s.source_type, 3 | 5 | 6 | 7)
+                && our_id != 0
+                && (buddyless || our_id < 0x0100_0000)
+            {
+                return Some(Endpoint {
+                    addr: SocketAddr::from((v6, s.tcp_port)),
+                    user_hash: Some(s.user_hash),
+                    crypt: s.crypt_options & 0x07,
+                    buddy: None,
+                    direct_udp: None,
+                });
+            }
         }
         let mut direct_udp = None;
         let buddy = match s.source_type {
@@ -475,6 +512,15 @@ pub enum Report {
     BrowseFailed {
         id: u32,
         why: String,
+    },
+    /// A hello, or the answer to ours, over IPv6 (aMule-org docs/IPv6.md):
+    /// `inbound` when the peer dialled us (an inbound hello is the proof we
+    /// are reachable), and the IPv6 it says it sees us at
+    /// (`CT_MOD_YOUR_IP`), for [`crate::ipv6_advert::Corroboration`].
+    Ipv6Hello {
+        peer: IpAddr,
+        inbound: bool,
+        your_ip: Option<std::net::Ipv6Addr>,
     },
     /// A chat message that got through the filters (`ProcessChatMessage`).
     ChatMessage {
@@ -1183,6 +1229,22 @@ impl DownloadQueue {
         if let Some(p) = udp {
             self.config.ours.udp_port = p;
         }
+    }
+
+    /// Whether IPv6 sources are taken from now on ([`QueueConfig::ipv6`]).
+    pub fn set_ipv6_sources(&mut self, on: bool) {
+        self.config.ipv6 = on;
+    }
+
+    /// The IPv6 our hellos carry (`CT_MOD_IP_V6`); none withdraws it.
+    pub fn set_our_ipv6(&mut self, ipv6: Option<std::net::Ipv6Addr>) {
+        self.config.ours.ipv6 = ipv6;
+    }
+
+    /// The address of the source a connection is to.
+    pub fn conn_peer(&self, conn: ConnId) -> Option<SocketAddr> {
+        let id = self.conns.get(&conn)?.source?;
+        Some(self.sources.get(&id)?.endpoint.addr)
     }
 
     pub fn set_our_id(&mut self, id: u32, public_ip: Option<Ipv4Addr>) {

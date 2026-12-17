@@ -249,6 +249,9 @@ pub struct Status {
     pub kad_receiver_keys: KadReceiverKeys,
     /// The Kad buddies, the session's counters and the links now.
     pub buddy: BuddyStatus,
+    /// Our IPv6 for peers: why it is or is not advertised
+    /// (`EIPv6AdvertisingState`), and the address chosen.
+    pub ipv6: Option<(u8, Option<std::net::Ipv6Addr>)>,
     /// What the protocols cost this session, each way, Kad's included.
     pub overhead: Overhead,
     /// Bytes per second of it, up and down ([`OverheadRate`]).
@@ -366,6 +369,8 @@ pub struct Client {
     pub version_id: u32,
     pub mod_version: String,
     pub ip: [u8; 4],
+    /// Its IPv6, when we know it by one.
+    pub ipv6: Option<std::net::Ipv6Addr>,
     pub port: u16,
     pub kad_port: u16,
     pub server: Option<std::net::SocketAddrV4>,
@@ -540,6 +545,10 @@ pub fn client_tag(u: &Client, detail: u8) -> Tag {
     add(Tag::string(EC_TAG_CLIENT_SOFT_VER_STR, &u.soft_version));
     add(Tag::string(EC_TAG_CLIENT_MOD_VERSION, &u.mod_version));
     add(int(EC_TAG_CLIENT_USER_IP, ip(u.ip.into())));
+    add(Tag::string(
+        EC_TAG_CLIENT_USER_IPV6,
+        &u.ipv6.map(|a| a.to_string()).unwrap_or_default(),
+    ));
     add(int(EC_TAG_CLIENT_USER_PORT, u.port.into()));
     // Its country, with GeoIP on, even when unknown.
     if let Some(code) = crate::geoip::country(u.ip.into()) {
@@ -988,6 +997,14 @@ pub fn connstate_tag(s: &Status, detail: u8) -> Tag {
         if let (true, Some(since)) = (k.connected, k.since) {
             t = t.with(Tag::int(EC_TAG_KAD_CONNECTED_SINCE, since.into()));
         }
+    }
+    if let Some((state, addr)) = s.ipv6 {
+        t = t
+            .with(Tag::int(EC_TAG_IPV6_STATE, state.into()))
+            .with(Tag::string(
+                EC_TAG_IPV6_PUBLIC_IP,
+                &addr.map(|a| a.to_string()).unwrap_or_default(),
+            ));
     }
     t
 }

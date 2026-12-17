@@ -196,6 +196,8 @@ pub struct ClientConfig {
     pub verbose: bool,
     /// `VerboseDebugLogfile`: debug lines kept out of the EC log.
     pub verbose_logfile: bool,
+    /// `/eMule/AdvertiseIPv6Mode`: 0 when verified, 1 always, 2 never.
+    pub advertise_ipv6: u8,
     /// The debug categories enabled (`/Debug/Cat_<name>`).
     pub debug_categories: Vec<String>,
     /// The commands run on aMule's user events (`/UserEvents/...`).
@@ -360,6 +362,7 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         | Report::UdpCheckEnded { .. }
         | Report::UdpCheckRequested { .. }
         | Report::ChatMessage { .. }
+        | Report::Ipv6Hello { .. }
         | Report::ChatCaptcha { .. }
         | Report::ChatCaptchaResult { .. } => return,
         Report::Queued {
@@ -471,6 +474,9 @@ fn attempt(dial: SocketAddr, obfuscate: bool, c: &ClientConfig) -> Attempting {
     login.crypt_supported = c.obfuscation.supported();
     login.crypt_requested = c.obfuscation.requested();
     login.crypt_required = c.obfuscation.required();
+    // `DecideServerLoginIPv6`: what peers are told; a probing server gets
+    // the address to test after its OP_IDCHANGE.
+    login.ipv6 = c.egress.ipv6_advertised.get();
     let mut opts = ConnectOptions::new(login);
     opts.obfuscate = obfuscate;
     opts.overhead = Some(c.overhead.clone());
@@ -715,6 +721,7 @@ fn ec_status(i: EcInputs<'_>) -> Status {
     let (files, q) = i.queue.unwrap_or_default();
     let downloads = i.download_ids.view(&files, &i.c.temp);
     Status {
+        ipv6: None,
         only_uploading_clients: i.c.ec.as_ref().is_some_and(|e| e.only_uploading_clients),
         // Set by the loop from the media worker.
         media_available: false,
@@ -1621,6 +1628,21 @@ pub async fn run(
         }
     };
     let mut listening = listener.is_some();
+    let mut listener_v6 = listener
+        .as_ref()
+        .and_then(|l| l.local_addr().ok())
+        .is_some_and(|a| a.is_ipv6());
+    // Our IPv6 for peers: decided once a second, the interfaces looked at
+    // every five minutes.
+    let mut advertiser = crate::ipv6::Advertiser::new(
+        remule_net::interfaces::ipv6_addresses,
+        c.egress.interface.clone(),
+        remule_core::ipv6_advert::Mode::from_pref(c.advertise_ipv6),
+        c.egress.wants_ipv6(),
+        listener_v6,
+    );
+    // The interfaces now, so the IPv6 gates below start from them.
+    advertiser.refresh(Instant::now());
 
     // The client UDP port, Kad's too (`CClientUDPSocket`): reasks come and
     // go there.
@@ -1713,13 +1735,18 @@ pub async fn run(
     qc.filter_lan = !c.allow_lan;
     qc.reask = c.reask;
     qc.ip_filter = c.ip_filter.clone();
-    // IPv6 sources only while our listener takes IPv6, and no proxy is
-    // set (it carries IPv4 only).
-    qc.ipv6 = c.egress.proxy.get().is_none()
-        && listener
-            .as_ref()
-            .and_then(|l| l.local_addr().ok())
-            .is_some_and(|a| a.is_ipv6());
+    // IPv6 sources while our listener takes IPv6, a local IPv6 is usable
+    // and no proxy is set (it carries IPv4 only).
+    qc.ipv6 = {
+        let proxy = c.egress.proxy.get().is_some();
+        !proxy
+            && listener_v6
+            && advertiser
+                .facts(Instant::now(), proxy)
+                .usable_local()
+                .is_some()
+    };
+    let mut ipv6_sources = qc.ipv6;
     qc.bans = c.bans.clone();
     qc.src_seeds = c.src_seeds;
     qc.endgame = c.endgame;
@@ -2311,6 +2338,9 @@ pub async fn run(
                 // `AddServersFromClient`: the server a peer is on.
                 // `CFriend::LinkClient`: a friend's record follows it.
                 // (Friends are kept by IPv4, as aMule's emfriends.met holds them.)
+                if let Report::Ipv6Hello { peer, inbound, your_ip } = &r {
+                    advertiser.on_hello(*peer, *inbound, *your_ip, Instant::now());
+                }
                 if let Report::PeerHello { user, name, ip: std::net::IpAddr::V4(ip), port } = &r {
                     if friends.seen(*user, name, *ip, *port, unix_now()) {
                         friend_set.set(friends.shared());
@@ -2429,6 +2459,15 @@ pub async fn run(
                     Some(ServerEvent::OfferFiles(None)) => {
                         debug!("OFFERFILES: legacy pacing (absent or invalid advertisement)");
                     }
+                    // `OP_IPV6_CALLBACKREQUESTED`: dial the requester, when
+                    // its user hash came with it.
+                    Some(ServerEvent::Ipv6CallbackRequested { ip, port, crypt_options, user_hash: Some(user_hash) }) => {
+                        let _ = cmd.send(Command::Ipv6Callback {
+                            addr: SocketAddr::from((ip, port)),
+                            user_hash,
+                            crypt_options: crypt_options.unwrap_or(0),
+                        });
+                    }
                     Some(ServerEvent::FoundSources { hash, sources }) => {
                         let eps: Vec<Endpoint> = sources.iter().filter_map(Endpoint::from_server).collect();
                         info!("[{:>5}s] server: {} sources ({} reachable) for {}",
@@ -2502,7 +2541,7 @@ pub async fn run(
                         }
                     }
                     Some(KadEvent::Found { search, found: Found::Source(s) }) => {
-                        if let (Some(&file), Some(ep)) = (kad_searches.get(&search), Endpoint::from_kad(&s)) {
+                        if let (Some(&file), Some(ep)) = (kad_searches.get(&search), Endpoint::from_kad_as(&s, our_id, ipv6_sources)) {
                             let _ = cmd.send(Command::AddSources { file, sources: vec![ep], origin: Origin::Kad });
                         }
                     }
@@ -3063,6 +3102,8 @@ pub async fn run(
                             info!("[{:>5}s] client UDP port now {udp}", t.as_secs());
                         }
                         if let Some((su, l)) = new_tcp {
+                            listener_v6 = l.local_addr().is_ok_and(|a| a.is_ipv6());
+                            advertiser.set_listener_v6(listener_v6);
                             server_udp = Some(su);
                             let _ = cmd.send(Command::SetListener { listener: Some(l), port: tcp });
                             c.tcp_port = tcp;
@@ -3220,6 +3261,8 @@ pub async fn run(
                         c.alloc_full = s.alloc_full;
                         c.sparse = s.sparse;
                         crate::applog::set_verbose_logfile(s.verbose_logfile);
+                        // `AdvertiseIPv6Mode` applies at once (next tick).
+                        advertiser.mode = remule_core::ipv6_advert::Mode::from_pref(s.advertise_ipv6);
                         if c.log_level != s.log_level {
                             c.verbose = s.verbose;
                             c.log_level = s.log_level;
@@ -3569,6 +3612,33 @@ pub async fn run(
                 }
             }
             _ = tick.tick() => {
+                // `AdvertisedIPv6ForPeers`: our hellos carry what is decided;
+                // our IPv6 connections leave from the chosen address.
+                {
+                    let proxy = c.egress.proxy.get().is_some();
+                    // IPv6 sources while the listener takes IPv6, a local
+                    // IPv6 is usable and no proxy is set, as these change.
+                    let v6_sources = !proxy
+                        && listener_v6
+                        && advertiser.facts(Instant::now(), proxy).usable_local().is_some();
+                    if v6_sources != ipv6_sources {
+                        ipv6_sources = v6_sources;
+                        let _ = cmd.send(Command::SetIpv6Sources(v6_sources));
+                    }
+                    advertiser.set_server(server.as_ref().map(|s| (s.ipv6_probes(), s.ipv6_verdict())));
+                    if let Some(a) = advertiser.poll(Instant::now(), proxy) {
+                        let _ = cmd.send(Command::SetOurIpv6(a));
+                    }
+                    let facts = advertiser.facts(Instant::now(), proxy);
+                    c.egress.ipv6_source.set(facts.usable_local());
+                    c.egress.ipv6_advertised.set(advertiser.advertised());
+                    // `UpdateAdvertisedIPv6`: the server kept at the address
+                    // it is to have; the callback opt-in while we can dial.
+                    if let Some(s) = &server {
+                        let can_dial = facts.family_permitted && !proxy && facts.usable_local().is_some();
+                        let _ = s.set_ipv6(facts.for_server(), can_dial).await;
+                    }
+                }
                 if c.remember_searches && c.ec.is_some() && Instant::now() >= next_store_searches {
                     next_store_searches = Instant::now() + STORE_SEARCHES_EVERY;
                     if searches.take_dirty() {
@@ -3693,6 +3763,11 @@ pub async fn run(
                                 overhead: c.overhead.totals(),
                             });
                             status.overhead_rate = overhead_rate.sample(&status.overhead);
+                            // `GetIPv6Advertising`: the state and the address chosen.
+                            status.ipv6 = {
+                                let f = advertiser.facts(Instant::now(), c.egress.proxy.get().is_some());
+                                Some((f.state() as u8, f.choice))
+                            };
                             status.media_available = media_jobs.is_some()
                                 && media_state.available.load(std::sync::atomic::Ordering::SeqCst);
                             // The clients: the upload slots, the peers
@@ -3871,6 +3946,9 @@ pub async fn run(
                     let publishes = {
                         let mut sh = sh.lock().unwrap_or_else(|e| e.into_inner());
                         publisher.update_keywords(&sh);
+                        // Our IPv6 in every source record; a change
+                        // republishes them.
+                        publisher.set_ipv6(c.egress.ipv6_advertised.get(), &mut sh);
                         // Saved every 30 minutes, as aMule saves it with
                         // known.met, and at shutdown.
                         if Instant::now() >= next_keyword_save {

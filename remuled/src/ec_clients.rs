@@ -199,6 +199,10 @@ impl ClientIds {
                 // by its address).
                 user_hash: v.hello.as_ref().map_or(hash, |h| h.user_hash),
                 ip: ip.octets(),
+                ipv6: match v.slot.ip {
+                    IpAddr::V6(a) => Some(a),
+                    IpAddr::V4(_) => None,
+                },
                 speed: now.saturating_sub(before),
                 session_up: now,
                 uploaded_total: v.uploaded_total,
@@ -290,6 +294,10 @@ impl ClientIds {
                     let mut c = Client {
                         user_hash: p.user_hash.unwrap_or_default(),
                         ip: remule_core::download_queue::v4_sock(p.addr).ip().octets(),
+                        ipv6: match p.addr.ip() {
+                            IpAddr::V6(a) => Some(a),
+                            IpAddr::V4(_) => None,
+                        },
                         port: p.addr.port(),
                         upload_state: us::NONE,
                         connected: p.session.is_some(),

@@ -56,6 +56,9 @@ pub struct LoginInfo {
     /// `ED2KAcceleratedPublication`: ask the server how fast it takes our
     /// files (`offerfiles_v` = 1; [`crate::offer_files`]).
     pub offer_files_v1: bool,
+    /// The IPv6 we advertise to peers, told the server as `CT_MOD_IP_V6`
+    /// (`DecideServerLoginIPv6`): it then sends us IPv6 sources.
+    pub ipv6: Option<Ipv6Addr>,
 }
 
 impl LoginInfo {
@@ -69,6 +72,7 @@ impl LoginInfo {
             crypt_required: false,
             version: ed2k_version(3, 2, 0),
             offer_files_v1: false,
+            ipv6: None,
         }
     }
 
@@ -110,6 +114,9 @@ pub fn login(info: &LoginInfo) -> Result<Packet, ed2k_codec::TagError> {
     if info.offer_files_v1 {
         // `CTagInt32("offerfiles_v", 1)`: named by string.
         tags.push(Tag::new("offerfiles_v", TagValue::U32(1)));
+    }
+    if let Some(a) = info.ipv6 {
+        tags.push(login_ipv6_tag(a));
     }
     let mut w = Writer::new();
     w.hash(info.user_hash)

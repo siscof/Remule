@@ -2217,3 +2217,35 @@ fn keyword_store_answers_count_nodes() {
     s.publish_answered();
     assert_eq!(s.answering_nodes(), 2);
 }
+
+/// eMuleAI's `ip6` tag: 32 hex characters each way; a type 7 source needs
+/// it; a malformed one is no address.
+#[test]
+fn a_sources_ip6_tag_is_read_and_written() {
+    use crate::search::source_result;
+    use ed2k_codec::{Tag, TagName, TagValue};
+    use ed2k_types::tags::kad as t;
+    let a: std::net::Ipv6Addr = "2a00:1::5".parse().unwrap();
+    let tag = crate::node::ipv6_tag(a);
+    assert_eq!(
+        tag.value,
+        TagValue::String("2A000001000000000000000000000005".into())
+    );
+    let base = |ty: u8, ip6: Option<Tag>| {
+        let mut v = vec![
+            Tag::new(TagName::Str(t::SOURCETYPE.to_vec()), TagValue::U8(ty)),
+            Tag::new(TagName::Str(t::SOURCEPORT.to_vec()), TagValue::U16(4662)),
+        ];
+        v.extend(ip6);
+        v
+    };
+    let id = ed2k_types::UInt128::new(1);
+    let r = source_result(id, &base(7, Some(tag.clone()))).unwrap();
+    assert_eq!(r.ipv6, Some(a));
+    assert!(source_result(id, &base(7, None)).is_none());
+    let short = Tag::new(
+        TagName::Str(t::IPV6.to_vec()),
+        TagValue::String("2A00".into()),
+    );
+    assert_eq!(source_result(id, &base(3, Some(short))).unwrap().ipv6, None);
+}

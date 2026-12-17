@@ -13,6 +13,7 @@
 pub mod codec;
 pub mod conn;
 pub mod egress;
+pub mod interfaces;
 pub mod limits;
 pub mod overhead;
 pub mod proxy;

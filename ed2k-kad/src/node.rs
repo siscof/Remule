@@ -2283,6 +2283,14 @@ pub fn direct_callback_source_publish_tags(
     tags
 }
 
+/// eMuleAI's `ip6` (and `bi6`) Kad tag: an IPv6 as 32 upper-case hex
+/// characters (`EncodeIPv6HexTag`).
+pub fn ipv6_tag(a: std::net::Ipv6Addr) -> Tag {
+    use ed2k_types::tags::kad as t;
+    let hex: String = a.octets().iter().map(|b| format!("{b:02X}")).collect();
+    Tag::new(TagName::Str(t::IPV6.to_vec()), TagValue::String(hex))
+}
+
 fn int_tag(name: &[u8], v: u64) -> Tag {
     Tag::new(TagName::Str(name.to_vec()), TagValue::int(v))
 }

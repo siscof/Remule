@@ -240,6 +240,11 @@ pub struct Hello {
     /// `CT_MOD_IP_V6`: the peer's own IPv6 address (16 raw bytes as a
     /// hash), as eMuleAI, eMuleQt and aMule-org tell it.
     pub ipv6: Option<std::net::Ipv6Addr>,
+    /// `CT_MOD_YOUR_IP`'s hash form: the IPv6 the peer says it sees us at.
+    /// Its integer form, which eMuleAI also takes, is left in
+    /// `other_tags`: one peer's word is not to set our own address
+    /// (aMule-org follows eMuleQt here).
+    pub your_ip: Option<std::net::Ipv6Addr>,
     /// `ET_MOD_VERSION`: a string, or `ModID=<n>` for an integer.
     pub mod_version: Option<String>,
     /// The server the client is connected to, if any.
@@ -334,6 +339,12 @@ impl Hello {
         if let Some(a) = self.ipv6 {
             t.push(Tag::new(
                 TagName::Id(ClientTag::ModIpV6 as u8),
+                TagValue::Hash(Md4Hash(a.octets())),
+            ));
+        }
+        if let Some(a) = self.your_ip {
+            t.push(Tag::new(
+                TagName::Id(ClientTag::ModYourIp as u8),
                 TagValue::Hash(Md4Hash(a.octets())),
             ));
         }
@@ -450,6 +461,10 @@ impl Hello {
                 // A hash of 16 bytes; any other type is not an address.
                 (Some(ClientTag::ModIpV6), _) => match &t.value {
                     TagValue::Hash(h16) => h.ipv6 = Some(std::net::Ipv6Addr::from(h16.0)),
+                    _ => h.other_tags.push(t),
+                },
+                (Some(ClientTag::ModYourIp), _) => match &t.value {
+                    TagValue::Hash(h16) => h.your_ip = Some(std::net::Ipv6Addr::from(h16.0)),
                     _ => h.other_tags.push(t),
                 },
                 _ if id_of(&t) == Some(MuleInfoTag::ModVersion as u8) => {

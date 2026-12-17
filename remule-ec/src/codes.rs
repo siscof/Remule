@@ -147,6 +147,11 @@ pub const EC_TAG_CAN_CHAT: u16 = 0x0016;
 pub const EC_TAG_CAN_SHAREDDIRS_CONFIG: u16 = 0x0017;
 pub const EC_TAG_ED2K_CONNECTED_SINCE: u16 = 0x0018;
 pub const EC_TAG_KAD_CONNECTED_SINCE: u16 = 0x0019;
+/// Children of `EC_TAG_CONNSTATE` from a core with IPv6: why our IPv6 is
+/// or is not advertised (`EIPv6AdvertisingState`, a byte), and the address
+/// chosen (a string, empty for none).
+pub const EC_TAG_IPV6_STATE: u16 = 0x0037;
+pub const EC_TAG_IPV6_PUBLIC_IP: u16 = 0x0038;
 pub const EC_TAG_CAN_SEARCH_LIST: u16 = 0x001A;
 pub const EC_TAG_CAN_KAD_LOOKUPS: u16 = 0x002A;
 pub const EC_TAG_CAN_SEARCH_ALL: u16 = 0x0029;
@@ -362,6 +367,9 @@ pub const EC_TAG_CLIENT_MOD_CAPABILITIES: u16 = 0x0633;
 /// Unix time a source waiting for its next ask is asked, 0 for none
 /// (aMule-org #2551); a daemon that does not tell it sends none.
 pub const EC_TAG_CLIENT_NEXT_ASK_AT: u16 = 0x0636;
+/// A peer's IPv6, as text; empty when it has none (so a client learns when
+/// it goes).
+pub const EC_TAG_CLIENT_USER_IPV6: u16 = 0x0638;
 pub const EC_TAG_SEARCHFILE: u16 = 0x0700;
 pub const EC_TAG_SEARCH_TYPE: u16 = 0x0701;
 pub const EC_TAG_SEARCH_NAME: u16 = 0x0702;

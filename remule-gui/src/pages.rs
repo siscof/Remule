@@ -6903,6 +6903,26 @@ fn media_numbers(f: &crate::app::SearchForm) -> Option<(u64, u64)> {
 
 /// The eD2k info panel's rows, as `CServerWnd::UpdateED2KInfo` lists them.
 pub fn ed2k_info_rows(conn: &model::ConnState, now: u64) -> Vec<(&'static str, String)> {
+    // Our IPv6 and why it is or is not advertised, connected or not.
+    let ipv6 = conn.ipv6.as_ref().map(|(state, ip)| {
+        [
+            (
+                "IPv6 address",
+                if ip.is_empty() {
+                    "None".to_owned()
+                } else {
+                    ip.clone()
+                },
+            ),
+            ("IPv6", model::ipv6_state_text(*state).to_owned()),
+        ]
+    });
+    let mut rows = ed2k_rows(conn, now);
+    rows.extend(ipv6.into_iter().flatten());
+    rows
+}
+
+fn ed2k_rows(conn: &model::ConnState, now: u64) -> Vec<(&'static str, String)> {
     if !conn.ed2k_connected() {
         return vec![("eD2k status", "Not connected".to_owned())];
     }
@@ -7166,6 +7186,24 @@ mod tests {
         assert_eq!(get("IP").unwrap(), "10.1.2.3");
         assert_eq!(get("Connection type").unwrap(), "HighID");
         assert!(get("Connected since").unwrap().ends_with("(10m 0s ago)"));
+        // Our IPv6, connected or not (docs/IPv6.md).
+        let off = model::ConnState {
+            ipv6: Some((10, "2a00:1::5".into())),
+            ..Default::default()
+        };
+        assert_eq!(
+            ed2k_info_rows(&off, 0),
+            [
+                ("eD2k status", "Not connected".to_owned()),
+                ("IPv6 address", "2a00:1::5".to_owned()),
+                ("IPv6", "Not advertised: not verified yet".to_owned()),
+            ]
+        );
+        let none = model::ConnState {
+            ipv6: Some((3, String::new())),
+            ..Default::default()
+        };
+        assert_eq!(ed2k_info_rows(&none, 0)[1].1, "None");
     }
 
     /// The Kad info panel: not running; connected and firewalled on TCP

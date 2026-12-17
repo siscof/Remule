@@ -165,7 +165,10 @@ impl ServerClient {
                         _ => break,
                     };
                     let opcode = p.opcode;
-                    let output = match packets::parse(p) {
+                    // The IPv6 sentinel is read once we advertised an
+                    // IPv6 on this session.
+                    let sentinel = lock(&session).ipv6_sentinel();
+                    let output = match packets::parse_with(p, sentinel) {
                         Ok(sp) => lock(&session).handle(sp),
                         // aMule logs bogus packets and goes on.
                         Err(e) => {
@@ -259,6 +262,30 @@ impl ServerClient {
     /// What we know about the server.
     pub fn info(&self) -> ServerInfo {
         lock(&self.session).info().clone()
+    }
+
+    /// Whether the server dials an IPv6 back before publishing it.
+    pub fn ipv6_probes(&self) -> bool {
+        lock(&self.session).ipv6_probes()
+    }
+
+    /// The server's verdict on the IPv6 it has from us.
+    pub fn ipv6_verdict(&self) -> Option<(std::net::Ipv6Addr, crate::session::Ipv6Verdict)> {
+        lock(&self.session).ipv6_verdict()
+    }
+
+    /// Keep the server at `addr` (`OP_IPV6_UPDATE`, the callback opt-in),
+    /// see [`Session::set_ipv6`].
+    pub async fn set_ipv6(
+        &self,
+        addr: Option<std::net::Ipv6Addr>,
+        can_dial: bool,
+    ) -> Result<(), ClientError> {
+        let send = lock(&self.session).set_ipv6(addr, can_dial);
+        for p in send {
+            self.send(p).await?;
+        }
+        Ok(())
     }
 
     /// The offer-files advertisement, and the clock it goes by

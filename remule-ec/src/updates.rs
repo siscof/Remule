@@ -151,6 +151,8 @@ pub struct Peer {
     pub name: String,
     pub hash: Hash,
     pub ip: [u8; 4],
+    /// Its IPv6 as text (`EC_TAG_CLIENT_USER_IPV6`), empty for none.
+    pub ipv6: String,
     pub port: u16,
     /// `SO_*`, and the version as the client tells it.
     pub software: u8,
@@ -311,7 +313,11 @@ pub fn software_name(software: u8) -> &'static str {
 }
 
 impl Peer {
+    /// Its address; its IPv6 when it has no IPv4 (docs/IPv6.md).
     pub fn address(&self) -> String {
+        if self.ip == [0; 4] && !self.ipv6.is_empty() {
+            return format!("[{}]:{}", self.ipv6, self.port);
+        }
         format!(
             "{}.{}.{}.{}:{}",
             self.ip[0], self.ip[1], self.ip[2], self.ip[3], self.port
@@ -596,6 +602,7 @@ fn peer_of(t: &Tag) -> Peer {
             .and_then(Tag::as_hash)
             .unwrap_or_default(),
         ip: ip.to_le_bytes(),
+        ipv6: t.child_str(EC_TAG_CLIENT_USER_IPV6),
         port: t.child_int(EC_TAG_CLIENT_USER_PORT) as u16,
         software: t.child_int(EC_TAG_CLIENT_SOFTWARE) as u8,
         version: t.child_str(EC_TAG_CLIENT_SOFT_VER_STR),
@@ -1078,5 +1085,26 @@ mod tests {
         assert_eq!(v.downloads[0].source_names, [("a.iso".to_owned(), 5)]);
         let v = u.read(&Packet::new(EC_OP_SHARED_FILES).with(Tag::int(EC_TAG_PARTFILE, 4)));
         assert_eq!(v.downloads[0].source_names.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod ipv6_tests {
+    use super::*;
+
+    /// A peer with no IPv4 is shown by its IPv6 (docs/IPv6.md).
+    #[test]
+    fn a_peer_without_ipv4_is_shown_by_its_ipv6() {
+        let t = Tag::int(EC_TAG_CLIENT, 7)
+            .with(Tag::int(EC_TAG_CLIENT_USER_IP, 0))
+            .with(Tag::string(EC_TAG_CLIENT_USER_IPV6, "2a00:1::5"))
+            .with(Tag::int(EC_TAG_CLIENT_USER_PORT, 4662));
+        let p = peer_of(&t);
+        assert_eq!(p.address(), "[2a00:1::5]:4662");
+        let v4 = Peer {
+            ip: [10, 0, 0, 1],
+            ..p
+        };
+        assert_eq!(v4.address(), "10.0.0.1:4662");
     }
 }

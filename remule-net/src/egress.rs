@@ -36,7 +36,35 @@ pub struct Egress {
     /// socket take IPv6 too ([`Egress::listen_p2p`], [`Egress::udp_p2p`]).
     /// Not while an address is set.
     pub dual_stack: bool,
+    /// `SetSocketLocalIPv6`: the IPv6 outgoing IPv6 connections leave
+    /// from (the one we advertise or would), shared by every copy.
+    pub ipv6_source: Ipv6Source,
+    /// The IPv6 we advertise to peers now, which a server login carries.
+    pub ipv6_advertised: Ipv6Source,
 }
+
+/// The local IPv6 outgoing IPv6 connections leave from, shared by every
+/// copy of an [`Egress`].
+#[derive(Debug, Clone, Default)]
+pub struct Ipv6Source(std::sync::Arc<std::sync::RwLock<Option<Ipv6Addr>>>);
+
+impl Ipv6Source {
+    pub fn get(&self) -> Option<Ipv6Addr> {
+        *self.0.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set(&self, a: Option<Ipv6Addr>) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = a;
+    }
+}
+
+impl PartialEq for Ipv6Source {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl Eq for Ipv6Source {}
 
 /// The proxy in use, shared by every copy of an [`Egress`].
 #[derive(Debug, Clone, Default)]
@@ -187,6 +215,11 @@ impl Egress {
             if let Some(name) = &self.interface {
                 // Warned of as for the listener; the connection goes anyway.
                 let _ = bind_to_interface_v6(&s, name);
+            }
+            // From the chosen address, so a peer sees the one we advertise;
+            // one no longer held leaves it to the system.
+            if let Some(src) = self.ipv6_source.get() {
+                let _ = s.bind(SocketAddr::from((src, 0)));
             }
             return s.connect(to).await;
         }

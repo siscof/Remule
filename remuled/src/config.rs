@@ -690,6 +690,12 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         verbose: conf_log_level(&conf) == 0,
         log_level: conf_log_level(&conf),
         verbose_logfile: conf_int(&conf, "/eMule/VerboseDebugLogfile").is_some_and(|v| v != 0),
+        // `AdvertiseIPv6Mode`; the old `AdvertiseIPv6=1` alone is Always.
+        advertise_ipv6: match conf_int(&conf, "/eMule/AdvertiseIPv6Mode") {
+            Some(v @ 0..=2) => v as u8,
+            Some(_) => 0,
+            None => u8::from(conf_int(&conf, "/eMule/AdvertiseIPv6").is_some_and(|v| v != 0)),
+        },
         // `/Debug/Cat_<name>`, each off unless set on.
         debug_categories: crate::applog::CATEGORIES
             .iter()

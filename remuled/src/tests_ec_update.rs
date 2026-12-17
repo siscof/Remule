@@ -457,6 +457,7 @@ fn client(ecid: u32, rank: u16) -> ec::Client {
         upload_state: ec::us::NONE,
         connected: true,
         source: Some(ec::SourceSide {
+            next_ask_at: 0,
             state: ec::ds::ONQUEUE,
             from: ec::sf::KADEMLIA,
             request_file: 5,

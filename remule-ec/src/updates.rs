@@ -157,6 +157,10 @@ pub struct Peer {
     pub version: String,
     pub upload_state: u8,
     pub download_state: u8,
+    /// Unix time it is asked next while it waits (`GetNextAskTime`,
+    /// `EC_TAG_CLIENT_NEXT_ASK_AT`); 0 for none, or a daemon that does
+    /// not tell it.
+    pub next_ask_at: u64,
     /// Bytes a second we send it.
     pub up_speed: u64,
     /// KiB a second it sends us.
@@ -361,6 +365,22 @@ impl Peer {
             diff = 0;
         }
         Some((format!("On Queue: {rank} ({diff})"), diff))
+    }
+
+    /// The download state as the lists show it at `now` (Unix seconds): a
+    /// source waiting for its next ask "Waiting to ask (hh:mm:ss)", as
+    /// aMule-org shows it (#2551), the state's name otherwise.
+    pub fn download_state_at(&self, now: u64) -> String {
+        if self.download_state == 13 && self.next_ask_at > now {
+            let s = self.next_ask_at - now;
+            return format!(
+                "Waiting to ask ({:02}:{:02}:{:02})",
+                s / 3600,
+                s / 60 % 60,
+                s % 60
+            );
+        }
+        self.download_state_text().to_owned()
     }
 
     pub fn download_state_text(&self) -> &'static str {
@@ -587,6 +607,7 @@ fn peer_of(t: &Tag) -> Peer {
         download_state: t
             .child(EC_TAG_CLIENT_DOWNLOAD_STATE)
             .map_or(13, |s| s.as_int() as u8),
+        next_ask_at: t.child_int(EC_TAG_CLIENT_NEXT_ASK_AT),
         up_speed: t.child_int(EC_TAG_CLIENT_UP_SPEED),
         down_speed: t.child_double(EC_TAG_CLIENT_DOWN_SPEED),
         session_up: t.child_int(EC_TAG_CLIENT_UPLOAD_SESSION),
@@ -748,6 +769,19 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
+
+    /// A source waiting for its ask, as aMule-org shows it (#2551).
+    #[test]
+    fn a_waiting_source_reads_waiting_to_ask() {
+        let p = super::Peer {
+            download_state: 13,
+            next_ask_at: 1_000 + 3_725,
+            ..Default::default()
+        };
+        assert_eq!(p.download_state_at(1_000), "Waiting to ask (01:02:05)");
+        assert_eq!(p.download_state_at(10_000), "Unknown");
+    }
+
     use super::*;
 
     /// The rank and its move as `ColumnUserQueueRankRemote` writes them.

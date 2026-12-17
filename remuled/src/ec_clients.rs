@@ -261,6 +261,14 @@ impl ClientIds {
                     p.remote_rank.unwrap_or(0)
                 },
                 parts: p.parts.clone(),
+                next_ask_at: p.next_ask.map_or(0, |t| {
+                    let unix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    unix + t
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_secs()
+                }),
             };
             let slot = p
                 .user_hash

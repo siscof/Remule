@@ -2862,3 +2862,27 @@ fn early_asks_stay_under_the_uploaders_ban() {
     let later = t + MIN_REQUEST_TIME + Duration::from_secs(10);
     assert!(ask_allowed(&a, later), "no longer early");
 }
+
+/// A source waiting for its next ask tells when that is (aMule-org
+/// #2551's `GetNextAskTime`): its reask time after the last ask, or later
+/// when its uploader's budget holds an early request back.
+#[test]
+fn a_waiting_source_tells_its_next_ask() {
+    use crate::bans::MIN_REQUEST_TIME;
+    let (dir, _d, h, _) = setup("q-nextask");
+    let mut q = DownloadQueue::new(config(&dir));
+    q.add_file(PartFile::create(&dir.temp(), "a", h.ed2k, SIZE).unwrap());
+    let now = Instant::now();
+    let addr = SocketAddrV4::new(Ipv4Addr::new(20, 0, 0, 9), 4662);
+    q.add_source(h.ed2k, Endpoint::new(addr), Origin::Kad, now);
+    assert_eq!(q.source_peers()[0].next_ask, None, "never asked: at once");
+    let reask = config(&dir).reask;
+    let asked = now - reask + Duration::from_secs(60);
+    q.test_asked(addr, asked, 1);
+    assert_eq!(q.source_peers()[0].next_ask, Some(asked + reask));
+    // Four quick requests (score 9): held until not early.
+    q.test_asked(addr, asked, 4);
+    let held = q.source_peers()[0].next_ask.unwrap();
+    assert!(held >= asked + Duration::from_secs(3) + MIN_REQUEST_TIME - Duration::from_secs(1));
+    assert!(held > asked + reask);
+}

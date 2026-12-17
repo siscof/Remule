@@ -836,6 +836,9 @@ pub struct SourcePeer {
     /// obfuscated (filled in by the downloader, which owns connections).
     pub conn: Option<ConnId>,
     pub obfuscated: bool,
+    /// When it is asked next, while it waits for that (`GetNextAskTime`,
+    /// aMule-org #2551): due, and its uploader's budget allowing.
+    pub next_ask: Option<Instant>,
 }
 
 /// `GetNextRequestedPart`: the part of the first pending block that is not
@@ -871,6 +874,9 @@ pub struct DownloadQueue {
     /// address and port, as one client (`CheckForAggressive`, aMule-org
     /// #2551): peers behind one router are separate clients.
     asks: HashMap<SocketAddrV4, crate::bans::Aggressiveness>,
+    /// AICH recovery requests no source may take yet (each would be an
+    /// early request): retried every minute, with when last tried.
+    aich_waiting: Vec<(Md4Hash, u16, AichHash, Instant)>,
     files: HashMap<Md4Hash, FileEntry>,
     sources: HashMap<u64, Source>,
     conns: HashMap<ConnId, Conn>,
@@ -907,6 +913,12 @@ pub struct DownloadQueue {
 /// 0.30c's 15 minutes, `m_LastNoNeededCheck`).
 pub const A4AF_AUTO_EVERY: Duration = Duration::from_secs(900);
 
+/// How long our copy of an uploader's score is kept after its last request
+/// (aMule's client list keeps a deleted client's for 1 h 34 min).
+pub const ASK_SCORE_KEPT: Duration = Duration::from_secs(94 * 60);
+/// An AICH request held back is tried again this often.
+pub const AICH_RETRY: Duration = Duration::from_secs(60);
+
 /// aMule-org #2551's per-peer budget: a request now is allowed when it is
 /// not early (`MIN_REQUESTTIME` since the last), or our copy of the
 /// uploader's score stays at 6 or less, so that one more early one (3)
@@ -933,6 +945,7 @@ impl DownloadQueue {
         DownloadQueue {
             config,
             asks: HashMap::new(),
+            aich_waiting: Vec::new(),
             files: HashMap::new(),
             sources: HashMap::new(),
             conns: HashMap::new(),
@@ -1937,7 +1950,11 @@ impl DownloadQueue {
                     let n = ed2k_peer::part_status::part_count(e.file.size()) as usize;
                     Some((0..n).map(|i| p.has(i)).collect())
                 });
+                let next_ask = (s.conn.is_none() && s.state == SourceState::Idle)
+                    .then(|| self.next_ask(s))
+                    .flatten();
                 SourcePeer {
+                    next_ask,
                     addr,
                     user_hash: s
                         .endpoint
@@ -2230,6 +2247,11 @@ impl DownloadQueue {
             if s.endpoint.buddy.is_none() && wants_sources(&self.config, e, s, count, now) {
                 continue;
             }
+            // A reask counts as a request (aMule-org #2551).
+            let peer = s.endpoint.addr;
+            if !self.asks.get(&peer).is_none_or(|a| ask_allowed(a, now)) {
+                continue;
+            }
             let (port, version) = s.udp.unwrap_or_default();
             let complete = self
                 .sources
@@ -2269,6 +2291,7 @@ impl DownloadQueue {
                     }));
                 }
             }
+            self.asks.entry(peer).or_default().request(now);
             self.sources.get_mut(&id).unwrap().udp_pending = true;
         }
     }
@@ -2318,6 +2341,42 @@ impl DownloadQueue {
         out
     }
 
+    /// For tests: the sources at `addr` last asked at `t`, and that many
+    /// requests counted to their uploader then.
+    #[cfg(test)]
+    pub(crate) fn test_asked(&mut self, addr: SocketAddrV4, t: Instant, requests: usize) {
+        for s in self
+            .sources
+            .values_mut()
+            .filter(|s| s.endpoint.addr == addr)
+        {
+            s.last_asked = Some(t);
+        }
+        for i in 0..requests {
+            self.asks
+                .entry(addr)
+                .or_default()
+                .request(t + Duration::from_secs(i as u64));
+        }
+    }
+
+    /// When a source not connected is asked next: once due, and not before
+    /// its uploader's budget allows an early request (`GetNextAskTime`).
+    fn next_ask(&self, s: &Source) -> Option<Instant> {
+        let wait = match s.state {
+            SourceState::NoNeededParts => self.config.reask * 2,
+            _ => self.config.reask,
+        };
+        let due = s.last_asked.map(|t| t + wait)?;
+        let budget = self
+            .asks
+            .get(&s.endpoint.addr)
+            .filter(|a| a.score() > 6)
+            .and_then(|a| a.last_request())
+            .map(|t| t + crate::bans::MIN_REQUEST_TIME);
+        Some(budget.map_or(due, |b| due.max(b)))
+    }
+
     /// Whether a source is due to be asked (`SourceRetryPolicy::IsDue`).
     fn due(&self, s: &Source, now: Instant) -> bool {
         if s.conn.is_some() {
@@ -2334,13 +2393,31 @@ impl DownloadQueue {
     /// The periodic work (`CDownloadQueue::Process`): time-outs, flushing
     /// the files, and connecting to the sources that are due.
     pub fn tick(&mut self, now: Instant) -> Vec<Action> {
-        // Forgotten as the uploader forgets a client's aggressiveness: not
-        // asked for `BAN_TIME`.
+        let mut out_early = Vec::new();
+        // Forgotten as aMule's client list forgets a deleted client's
+        // score: 1 h 34 min after its last request.
         self.asks.retain(|_, a| {
             a.last_request()
-                .is_some_and(|t| now.saturating_duration_since(t) < crate::bans::BAN_TIME)
+                .is_some_and(|t| now.saturating_duration_since(t) < ASK_SCORE_KEPT)
         });
+        // The AICH requests held back, tried again every minute.
+        let retry: Vec<(Md4Hash, u16, AichHash)> = self
+            .aich_waiting
+            .iter()
+            .filter(|(.., t)| now.saturating_duration_since(*t) >= AICH_RETRY)
+            .map(|&(f, p, r, _)| (f, p, r))
+            .collect();
+        if !retry.is_empty() {
+            self.aich_waiting
+                .retain(|(.., t)| now.saturating_duration_since(*t) < AICH_RETRY);
+            let mut sent = Vec::new();
+            for (f, p, r) in retry {
+                self.ask_aich(f, p, r, now, &mut sent);
+            }
+            out_early.extend(sent);
+        }
         let mut out = Vec::new();
+        out.extend(out_early);
         self.count_active(now);
 
         let ids: Vec<ConnId> = self.conns.keys().copied().collect();
@@ -3303,7 +3380,7 @@ impl DownloadQueue {
                     out.push(Action::Report(Report::PartCorrupt { file, part }))
                 }
                 FileEvent::AichRecoveryWanted { part, root } => {
-                    self.ask_aich(file, part, root, out)
+                    self.ask_aich(file, part, root, now, out)
                 }
                 FileEvent::ReadyToComplete => self.complete_file(file, now, out),
                 FileEvent::CorruptSender(verdict) => {
@@ -3356,25 +3433,48 @@ impl DownloadQueue {
 
     /// `RequestAICHRecovery`: ask a connected source that reported the
     /// trusted root, else give up for now.
-    fn ask_aich(&mut self, file: Md4Hash, part: u16, root: AichHash, out: &mut Vec<Action>) {
-        let pick = self.conns.iter().find_map(|(&conn, c)| {
-            let s = self.sources.get(&c.source?)?;
-            let session = c.session.as_ref()?;
-            (s.file == file
-                && s.aich_root == Some(root)
-                && session.peer_supports_aich()
-                && session.aich_pending().is_none())
-            .then_some(conn)
-        });
-        let request = pick.and_then(|conn| {
+    fn ask_aich(
+        &mut self,
+        file: Md4Hash,
+        part: u16,
+        root: AichHash,
+        now: Instant,
+        out: &mut Vec<Action>,
+    ) {
+        let able: Vec<(ConnId, SocketAddrV4)> = self
+            .conns
+            .iter()
+            .filter_map(|(&conn, c)| {
+                let s = self.sources.get(&c.source?)?;
+                let session = c.session.as_ref()?;
+                (s.file == file
+                    && s.aich_root == Some(root)
+                    && session.peer_supports_aich()
+                    && session.aich_pending().is_none())
+                .then_some((conn, s.endpoint.addr))
+            })
+            .collect();
+        // An AICH request counts as an upload request to its uploader
+        // (aMule-org #2551): only one whose budget allows it.
+        let pick = able
+            .iter()
+            .find(|(_, a)| self.asks.get(a).is_none_or(|x| ask_allowed(x, now)))
+            .copied();
+        let request = pick.and_then(|(conn, addr)| {
             let session = self.conns.get_mut(&conn)?.session.as_mut()?;
-            Some((conn, session.request_aich(part, root)?))
+            Some((conn, addr, session.request_aich(part, root)?))
         });
         match request {
-            Some((conn, packet)) => out.push(Action::Send {
-                conn,
-                packets: vec![packet],
-            }),
+            Some((conn, addr, packet)) => {
+                self.asks.entry(addr).or_default().request(now);
+                out.push(Action::Send {
+                    conn,
+                    packets: vec![packet],
+                })
+            }
+            // Sources that may take it later: it waits, tried again in
+            // a minute, rather than dropped.
+            None if !able.is_empty() => self.aich_waiting.push((file, part, root, now)),
             None => {
                 if let Some(e) = self.files.get_mut(&file) {
                     e.file.aich_recovery_failed(part);

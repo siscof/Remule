@@ -897,6 +897,34 @@ pub struct App {
     pub search_progress: SearchProgress,
     pub search_table: TableState,
     pub search: SearchForm,
+    /// `GetSearchForm`: the form each search tab was started from, by its
+    /// ID, for Repeat search (aMule-org #2805); and those started but not
+    /// yet seen as a tab.
+    pub tab_forms: std::collections::HashMap<u32, SearchForm>,
+    pub pending_forms: Vec<SearchForm>,
+    /// Repeat search asked: the form, loaded, is started at once.
+    pub repeat_search: bool,
+}
+
+/// Each new search tab takes the form it was started from (the oldest
+/// waiting with its words and kind); tabs gone forget theirs.
+pub fn assign_tab_forms(
+    pending: &mut Vec<SearchForm>,
+    forms: &mut std::collections::HashMap<u32, SearchForm>,
+    tabs: &[remule_ec::model::SearchTab],
+) {
+    for tab in tabs {
+        if forms.contains_key(&tab.id) {
+            continue;
+        }
+        if let Some(i) = pending
+            .iter()
+            .position(|f| f.text.trim() == tab.name && f.kind.code() == tab.kind)
+        {
+            forms.insert(tab.id, pending.remove(i));
+        }
+    }
+    forms.retain(|id, _| tabs.iter().any(|x| x.id == *id));
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1111,6 +1139,9 @@ impl App {
             search_results: Vec::new(),
             search_progress: SearchProgress::default(),
             search_table: TableState::sorted_by(2, true),
+            tab_forms: Default::default(),
+            pending_forms: Vec::new(),
+            repeat_search: false,
             search: SearchForm {
                 text: String::new(),
                 kind: search_kind,
@@ -1400,6 +1431,7 @@ impl App {
                     }
                     self.browse_states
                         .retain(|id, _| t.iter().any(|x| x.id == *id));
+                    assign_tab_forms(&mut self.pending_forms, &mut self.tab_forms, &t);
                     self.search_tabs = t;
                 }
                 Update::Prefs(mut p) => {
@@ -2994,5 +3026,35 @@ mod title_tests {
             super::window_title(1, 0, None, true),
             format!("remule {} (1 new message)", env!("CARGO_PKG_VERSION"))
         );
+    }
+}
+
+#[cfg(test)]
+mod search_form_tests {
+    /// Repeat search's forms (aMule-org #2805): a new tab takes the form
+    /// started with its words and kind; one gone forgets it.
+    #[test]
+    fn a_search_tab_keeps_the_form_it_was_started_from() {
+        use remule_ec::model::{SearchKind, SearchTab};
+        let form = |text: &str, ext: &str| super::SearchForm {
+            text: text.into(),
+            kind: SearchKind::Kad,
+            extension: ext.into(),
+            ..Default::default()
+        };
+        let mut pending = vec![form("film", "avi"), form("song", "mp3")];
+        let mut forms = std::collections::HashMap::new();
+        let tab = |id: u32, name: &str| SearchTab {
+            id,
+            name: name.into(),
+            kind: SearchKind::Kad.code(),
+            ..Default::default()
+        };
+        super::assign_tab_forms(&mut pending, &mut forms, &[tab(7, "song")]);
+        assert_eq!(forms[&7].extension, "mp3");
+        assert_eq!(pending.len(), 1);
+        super::assign_tab_forms(&mut pending, &mut forms, &[tab(8, "film")]);
+        assert!(!forms.contains_key(&7), "gone");
+        assert_eq!(forms[&8].extension, "avi");
     }
 }

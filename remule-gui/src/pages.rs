@@ -1369,6 +1369,7 @@ impl App {
         // Close tab, Close all tabs, Close other tabs).
         let mut close: Option<Vec<u32>> = None;
         let mut load: Option<(String, model::SearchKind)> = None;
+        let mut repeat: Option<u32> = None;
         let ids: Vec<u32> = self.search_tabs.iter().map(|t| t.id).collect();
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -1418,6 +1419,19 @@ impl App {
                         load = kind.map(|k| (t.name.clone(), k));
                         ui.close_menu();
                     }
+                    // `CSearchDlg`'s Repeat search (aMule-org #2805): run
+                    // again in its place, the old results gone; not while
+                    // it still runs.
+                    if ui
+                        .add_enabled(
+                            loadable && kind.is_some() && !t.running,
+                            egui::Button::new("Repeat search"),
+                        )
+                        .clicked()
+                    {
+                        repeat = Some(t.id);
+                        ui.close_menu();
+                    }
                     ui.separator();
                     let others: Vec<u32> = ids.iter().copied().filter(|&i| i != t.id).collect();
                     if ui.button("Close tab").clicked() {
@@ -1448,6 +1462,30 @@ impl App {
         if let Some((text, kind)) = load {
             self.search.text = text;
             self.search.kind = kind;
+        }
+        if let Some(id) = repeat {
+            if let Some(t) = self.search_tabs.iter().find(|t| t.id == id) {
+                // The whole form it was started from, else its words and
+                // kind (a search started elsewhere).
+                let form = self.tab_forms.get(&id).cloned().or_else(|| {
+                    model::SearchKind::from_code(t.kind).map(|kind| crate::app::SearchForm {
+                        text: t.name.clone(),
+                        kind,
+                        ..Default::default()
+                    })
+                });
+                if let Some(f) = form {
+                    self.search = crate::app::SearchForm {
+                        running: false,
+                        ..f
+                    };
+                    self.repeat_search = true;
+                    // The old search freed, its tab gone.
+                    let mut closing = close.take().unwrap_or_default();
+                    closing.push(id);
+                    close = Some(closing);
+                }
+            }
         }
         if let Some(ids) = close {
             if ids.contains(&self.search_tab) {
@@ -1772,7 +1810,7 @@ impl App {
                         }
                         ui.label(t);
                     } else {
-                        ui.label(c.download_state_text());
+                        ui.label(c.download_state_at(crate::details::now()));
                     }
                 },
             },
@@ -3552,7 +3590,7 @@ impl App {
                 width: Column::initial(130.0),
                 cmp: |(a, _), (b, _)| a.download_state.cmp(&b.download_state),
                 show: |ui, (c, _)| {
-                    ui.label(c.download_state_text());
+                    ui.label(c.download_state_at(crate::details::now()));
                 },
             },
             // `ColumnUserAvailable` ("Parts on Peer"): what it has of the
@@ -4488,7 +4526,8 @@ impl App {
     }
 
     pub fn search_page(&mut self, ui: &mut Ui) {
-        let mut start = false;
+        // Repeat search: the tab's form, loaded, started again.
+        let mut start = std::mem::take(&mut self.repeat_search);
         ui.horizontal(|ui| {
             ui.label("Name:");
             let edit = ui.add(
@@ -4721,6 +4760,11 @@ impl App {
                     self.search.running = true;
                     self.search_tab = 0;
                     self.more_exhausted.remove(&0);
+                    // Kept for the tab it becomes (at most a few waiting).
+                    self.pending_forms.push(self.search.clone());
+                    if self.pending_forms.len() > 8 {
+                        self.pending_forms.remove(0);
+                    }
                     self.worker.search(self.search.kind, params);
                 }
                 _ => self.notify(false, "Sizes and sources must be numbers"),

@@ -322,6 +322,50 @@ pub fn completed_path(dir: &Path, name: &str) -> PathBuf {
     path
 }
 
+/// `CPartMetNumbers` (aMule-org #2763): where the search for a free
+/// `NNN.part.met` starts in each temp folder, the number after the last
+/// one given out, lowered again when one is given back. Testing 001, 002,
+/// ... from the start took one look at the disk per download already
+/// there, each new download slower than the last.
+static MET_NUMBERS: std::sync::Mutex<std::collections::BTreeMap<PathBuf, u32>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The lowest free `NNN.part.met` in `dir` from its hint (a name that
+/// exists is skipped); the hint moves past it.
+fn take_met_number(dir: &Path) -> PathBuf {
+    let mut hints = MET_NUMBERS.lock().unwrap_or_else(|e| e.into_inner());
+    let hint = hints.entry(dir.to_path_buf()).or_insert(1);
+    let mut n = *hint;
+    loop {
+        let p = dir.join(format!("{n:03}.part.met"));
+        if !p.exists() {
+            *hint = n + 1;
+            return p;
+        }
+        n += 1;
+    }
+}
+
+/// The number of `met_path` given back, its files gone: the next search
+/// in its folder starts no later than it, so the lowest free number is
+/// still taken.
+fn release_met_number(met_path: &Path) {
+    let (Some(dir), Some(name)) = (met_path.parent(), met_path.file_name()) else {
+        return;
+    };
+    let Some(n) = name
+        .to_str()
+        .and_then(|n| n.strip_suffix(".part.met"))
+        .and_then(|n| n.parse::<u32>().ok())
+    else {
+        return;
+    };
+    let mut hints = MET_NUMBERS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hint) = hints.get_mut(dir) {
+        *hint = (*hint).min(n.max(1));
+    }
+}
+
 impl PartFile {
     /// `CreatePartFile`: a new download in `dir`, as the lowest free
     /// `NNN.part` / `NNN.part.met`. The met is written at once, which
@@ -333,14 +377,7 @@ impl PartFile {
                 format!("invalid file size {size}"),
             ));
         }
-        let mut n = 1u32;
-        let met_path = loop {
-            let p = dir.join(format!("{n:03}.part.met"));
-            if !p.exists() {
-                break p;
-            }
-            n += 1;
-        };
+        let met_path = take_met_number(dir);
         let part_path = met_path.with_extension("");
         let file = OpenOptions::new()
             .read(true)
@@ -1603,6 +1640,7 @@ impl PartFile {
                 let _ = fs::remove_file(p);
             }
         }
+        release_met_number(&self.met_path);
         self.status = Status::Complete;
         self.requested.clear();
         // `Free`: nothing more to judge.
@@ -1622,6 +1660,7 @@ impl PartFile {
                 fs::remove_file(p)?;
             }
         }
+        release_met_number(&self.met_path);
         Ok(())
     }
 }

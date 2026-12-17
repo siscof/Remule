@@ -394,6 +394,8 @@ async fn the_daemon_shares_from_an_amule_directory() {
         share: Vec::new(),
         share_hidden: false,
         auto_rescan: false,
+        media_metadata: false,
+        kad_max_publishes: (12, 8),
         follow_symlinks: true,
         ipfilter_auto_update: None,
         share_exclude: Default::default(),
@@ -411,6 +413,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         see_shares: 2,
         chat: Default::default(),
         verbose: false,
+        log_level: 1,
         verbose_logfile: false,
         debug_categories: Vec::new(),
         user_events: Default::default(),
@@ -1708,4 +1711,26 @@ fn interface_failures_are_told_as_amule_tells_them() {
         .check_interface()
         .unwrap_err();
     assert!(crate::client::interface_warning("no-such-if0", &e).contains("was not found"));
+}
+
+/// `IsFirewalledKadUDP` (aMule-org #2599): Kad's UDP is told firewalled
+/// while not connected and until the test has a verified answer; open only
+/// once verified open.
+#[test]
+fn kad_udp_reads_firewalled_until_verified() {
+    use crate::client::kad_udp_firewalled;
+    assert!(kad_udp_firewalled(false, true, false));
+    assert!(kad_udp_firewalled(true, false, false));
+    assert!(kad_udp_firewalled(true, true, true));
+    assert!(!kad_udp_firewalled(true, true, false));
+}
+
+/// The buddy search waits for a shared file, a download counting as one
+/// as aMule's part files do (aMule-org #2459).
+#[test]
+fn a_download_counts_as_a_shared_file_for_the_buddy_search() {
+    use crate::client::has_shared_file;
+    assert!(!has_shared_file(0, 0));
+    assert!(has_shared_file(0, 1), "only downloading");
+    assert!(has_shared_file(3, 0));
 }

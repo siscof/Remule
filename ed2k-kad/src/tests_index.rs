@@ -415,6 +415,38 @@ fn index_files_round_trip() {
     assert!(Index::new(me).read_keyword_file(&bad, NOW).is_err());
 }
 
+/// aMule-org #2771: a keyword entry saved with no publisher left (aMule
+/// before the fix could save one) is read past, not kept; the next entry
+/// still is.
+#[test]
+fn a_saved_keyword_entry_without_publishers_is_skipped() {
+    use ed2k_codec::io::{LenField, StrEncoding};
+    use ed2k_codec::tag::write_kad_list;
+    use ed2k_codec::Writer;
+    let me = UInt128::new(77);
+    let mut w = Writer::new();
+    w.u32(3)
+        .u32((NOW + 3600) as u32)
+        .uint128(me)
+        .u32(1)
+        .uint128(UInt128::new(10))
+        .u32(1)
+        .uint128(UInt128::new(1))
+        .u32(2);
+    for (name, publishers) in [("lone.iso", 0u32), ("kept.iso", 1)] {
+        w.u32((NOW + 3600) as u32).u32(1);
+        w.string(name, StrEncoding::Utf8, LenField::U16).u32(1);
+        w.u32(publishers);
+        for _ in 0..publishers {
+            w.u32(ip(1, 1, 1, 1)).u32(NOW as u32);
+        }
+        write_kad_list(&mut w, &[s(tag::FILENAME, name), i(tag::FILESIZE, 1000)]).unwrap();
+    }
+    let mut x = Index::new(me);
+    x.read_keyword_file(&w.into_bytes(), NOW).unwrap();
+    assert_eq!(x.stats().keywords, 1);
+}
+
 // ---------------------------------------------------------------- flood protection
 
 #[test]
@@ -588,7 +620,29 @@ fn store_searches_publish_keywords_and_sources() {
     // The same target cannot be published twice at once.
     assert!(net.nodes[5].store_keyword(target, vec![], now).is_err());
     let mut events = net.deliver();
-    events.extend(net.run(200));
+    // A publish that stopped, only waiting for late answers, holds no
+    // slot (aMule-org #2502, #2510).
+    let mut stopping_seen = false;
+    for _ in 0..200 {
+        events.extend(net.run(1));
+        let n = &net.nodes[5];
+        let publishes = || {
+            n.searches().filter(|s| {
+                matches!(
+                    s.kind,
+                    crate::search::SearchKind::StoreKeyword { .. }
+                        | crate::search::SearchKind::StoreSource { .. }
+                )
+            })
+        };
+        let stopping = publishes().filter(|s| s.is_stopping()).count();
+        if stopping > 0 {
+            let (k, src) = n.store_counts();
+            assert_eq!(k + src, publishes().count() - stopping);
+            stopping_seen = true;
+        }
+    }
+    assert!(stopping_seen, "a publish stopped and lingered");
     assert!(net.nodes[39].index.stats().keywords >= 1);
     assert!(net.nodes[38].index.stats().sources >= 1);
     // Both publishes ended, counting the nodes that took them.
@@ -823,4 +877,49 @@ fn our_keyword_publishes_carry_the_aich_root_to_nodes_that_store_it() {
         tags.len() - 1
     );
     assert!(!has(&keyword_publish_tags("remule.iso", 1000, 1, None)));
+}
+
+/// `CKadSendBudgets` (aMule-org #2533): four source publishes with one
+/// node to store on reach it only twice a minute (its flood limit); the
+/// rest are passed over, not sent to be dropped.
+#[test]
+fn source_stores_keep_to_a_nodes_flood_limit() {
+    use crate::node::source_publish_tags;
+    use ed2k_types::Md4Hash;
+
+    let mut rng = StdRng::seed_from_u64(29);
+    let ids: Vec<UInt128> = (0..2).map(|_| UInt128::new(rng.gen())).collect();
+    let mut net = Net::new(&ids, &mut rng);
+    let addr = net.addrs[1];
+    let mut v = true;
+    net.nodes[0].routing.add(
+        ids[1],
+        u32::from(*addr.ip()),
+        addr.port(),
+        4662,
+        8,
+        Default::default(),
+        &mut v,
+        false,
+        false,
+        1000,
+    );
+    let now = net.now;
+    for n in 0..4u8 {
+        // Close to the peer, so it stores them.
+        let mut h = ids[1].to_be_bytes();
+        h[15] ^= n + 1;
+        let (_, out) = net.nodes[0]
+            .store_source(Md4Hash(h), 1000, source_publish_tags(1000, 4662, 1), now)
+            .unwrap();
+        net.post(0, out);
+    }
+    net.deliver();
+    net.run(20);
+    assert_eq!(net.nodes[1].index.stats().sources, 2);
+    assert!(
+        net.nodes[0].budget_skips().2 >= 2,
+        "{:?}",
+        net.nodes[0].budget_skips()
+    );
 }

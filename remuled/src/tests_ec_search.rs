@@ -1449,6 +1449,8 @@ async fn remule_gui_s_preferences_against_a_running_daemon() {
         p.max_download = 200;
         p.max_sources_per_file = 123;
         p.kad = false;
+        assert!(!before.extra_upload_slots, "off by default");
+        p.extra_upload_slots = true;
         c.set_core_prefs(&p).unwrap();
         let after = c.core_prefs().unwrap();
         assert_eq!(after, p, "read back as set");
@@ -1534,7 +1536,9 @@ async fn remule_gui_s_preferences_against_a_running_daemon() {
         assert_eq!(t.source_reask_ms, 15 * 60000);
         assert_eq!(t.kad_reask_ms, 30 * 60000);
         assert_eq!(t.write_buffer_limit_mib, Some(128));
+        assert_eq!(t.log_level, Some(1), "INFO");
         let mut t2 = t.clone();
+        t2.log_level = Some(2);
         t2.max_conn_per_five = 20;
         t2.upload_queue = 80 * 100;
         t2.source_reask_ms = 20 * 60000;
@@ -2136,11 +2140,20 @@ async fn the_other_servers_are_asked_for_sources_over_udp() {
     let udp_port = sock.local_addr().unwrap().port();
     let (asked_tx, asked) = std::sync::mpsc::channel();
     tokio::spawn(udp_source_server(sock, asked_tx));
-    let other = ServerRecord {
-        ip: Ipv4Addr::LOCALHOST,
+    // Pinged a minute ago by an earlier run (its next ping hours off): a
+    // server never heard from this run is asked only then, or once it has
+    // answered a status ping (`AwaitsFirstServerStatus`).
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let other = ServerInfo {
+        ip: Some(Ipv4Addr::LOCALHOST),
         port: udp_port - 4,
-        tags: Vec::new(),
-    };
+        last_ping: unix - 60,
+        ..Default::default()
+    }
+    .to_record();
     let (_d, ec_port, daemon) = searching_daemon("globsrc", vec![other]).await;
     tokio::task::spawn_blocking(move || {
         let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();

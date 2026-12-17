@@ -38,6 +38,9 @@ pub struct UploadConfig {
     pub slot_bytes: u64,
     /// A waiting peer that has not asked again for this long is dropped.
     pub purge_after: Duration,
+    /// `ExtraUploadSlots`: more slots open while the upload stays below
+    /// the limit ([`UploadQueue::slot_ceiling`]).
+    pub extra_slots: bool,
 }
 
 impl Default for UploadConfig {
@@ -49,6 +52,7 @@ impl Default for UploadConfig {
             slot_time: Duration::from_secs(3600),
             slot_bytes: 10 * 1024 * 1024,
             purge_after: MAX_PURGEQUEUETIME,
+            extra_slots: false,
         }
     }
 }
@@ -193,6 +197,15 @@ const MAX_WAITING_PER_ADDRESS: usize = 3;
 const MAX_SLOTS_PER_ADDRESS: usize = 2;
 /// One new slot a second at most.
 const START_INTERVAL: Duration = Duration::from_secs(1);
+/// `SLOT_SCALING_MIN_UPLOAD`: the least limit, KiB/s, at which the slots
+/// follow it, and extra slots may open.
+const SLOT_SCALING_MIN_UPLOAD: u32 = 10;
+/// `kUnderfillSlotMs`: the upload below the limit this long first.
+const UNDERFILL_FOR: Duration = Duration::from_secs(5);
+/// `kUnderfillPacingMs`: an extra slot at most this often.
+const UNDERFILL_PACING: Duration = Duration::from_secs(2);
+/// `kUnderfillSlotPercent`: below this share of the limit, underfilled.
+const UNDERFILL_PERCENT: u64 = 95;
 
 /// The queue.
 #[derive(Debug, Default)]
@@ -209,6 +222,13 @@ pub struct UploadQueue {
     sessions: SessionStats,
     /// What each peer was sent this run, every slot (`m_nTransferredUp`).
     transferred_up: HashMap<Md4Hash, u64>,
+    /// The bytes sent in the second under way, since its start.
+    second: Option<(Instant, u64)>,
+    /// The upload rate over the last whole second, bytes/s
+    /// (`GetDisplayUploadRate`).
+    rate_1s: u64,
+    /// Since when the upload is below the limit (`m_underfillSince`).
+    underfill_since: Option<Instant>,
 }
 
 /// `UpdateAutoUpPriority`: a file on automatic priority is high with at
@@ -254,6 +274,7 @@ impl UploadQueue {
     pub fn set_tuning(&mut self, t: &crate::downloader::Tuning) {
         self.config.slot_allocation_kbps = t.slot_allocation_kbps.max(1);
         self.config.queue_size = t.queue_size;
+        self.config.extra_slots = t.extra_upload_slots;
     }
 
     pub fn config(&self) -> &UploadConfig {
@@ -275,6 +296,70 @@ impl UploadQueue {
             MIN_UP_CLIENTS_ALLOWED
         };
         n.min(MAX_UP_CLIENTS_ALLOWED) as usize
+    }
+
+    /// The rate over the last whole second, the second under way rolled
+    /// over first when it is done.
+    fn roll_second(&mut self, now: Instant) {
+        let Some((start, bytes)) = self.second else {
+            self.second = Some((now, 0));
+            return;
+        };
+        let elapsed = now.saturating_duration_since(start);
+        if elapsed >= Duration::from_secs(2) {
+            self.rate_1s = 0;
+            self.second = Some((now, 0));
+        } else if elapsed >= Duration::from_secs(1) {
+            self.rate_1s = bytes;
+            self.second = Some((now, 0));
+        }
+    }
+
+    /// `IsUploadRateUnderfilled`: a limit of at least
+    /// [`SLOT_SCALING_MIN_UPLOAD`] (none never is), and the last second's
+    /// upload below 95% of it.
+    fn underfilled(&self) -> bool {
+        let cap = self.config.max_upload_kbps;
+        if cap < SLOT_SCALING_MIN_UPLOAD {
+            return false;
+        }
+        self.rate_1s * 100 < u64::from(cap) * 1024 * UNDERFILL_PERCENT
+    }
+
+    /// `UnderfillHasRoom`: extra slots on, underfilled, and fewer slots
+    /// than the base count and half again (at least one more, at most
+    /// 250). aMule also wants under 90% of the slots' sockets with full
+    /// send buffers; remule does not see its sockets' buffers here.
+    fn underfill_has_room(&self, rate: u64) -> bool {
+        if !self.config.extra_slots || !self.underfilled() {
+            return false;
+        }
+        let base = self.max_slots(rate);
+        let cap = (base + (base / 2).max(1)).min(MAX_UP_CLIENTS_ALLOWED as usize);
+        self.slots.len() < cap
+    }
+
+    /// `GetUploadSlotCeiling`: the slots that may be held now. The base
+    /// count ([`UploadQueue::max_slots`]); with `ExtraUploadSlots`, while
+    /// the upload is below the limit, the slots held, and one more once it
+    /// has been for 5 seconds and the last slot opened 2 seconds ago.
+    pub fn slot_ceiling(&self, rate: u64, now: Instant) -> usize {
+        let base = self.max_slots(rate);
+        if !self.config.extra_slots || !self.underfilled() {
+            return base;
+        }
+        let ceiling = base.max(self.slots.len());
+        let paced = self
+            .last_start
+            .is_none_or(|t| now.saturating_duration_since(t) >= UNDERFILL_PACING);
+        let long_enough = self
+            .underfill_since
+            .is_some_and(|t| now.saturating_duration_since(t) >= UNDERFILL_FOR);
+        if paced && long_enough && self.underfill_has_room(rate) {
+            ceiling + 1
+        } else {
+            ceiling
+        }
     }
 
     /// [`UploadQueue::queued_for`] for every file that has clients.
@@ -468,7 +553,7 @@ impl UploadQueue {
             s.file = file;
             return Answer::Slot;
         }
-        let max = self.max_slots(rate);
+        let max = self.slot_ceiling(rate, now);
         if let Some(i) = self.waiting.iter().position(|w| w.asker.user_hash == hash) {
             let w = &mut self.waiting[i];
             w.last_request = now;
@@ -571,10 +656,30 @@ impl UploadQueue {
     /// stopped asking, and fill a free slot with the best peer that can
     /// take it. `rate` is the upload rate now.
     pub fn process(&mut self, rate: u64, now: Instant) -> Vec<QueueAction> {
+        self.process_skipping(rate, now, &|_| false)
+    }
+
+    /// [`UploadQueue::process`], passing over the peers at the addresses
+    /// `banned` names: a banned peer keeps its place but gets no slot, as
+    /// `SortGetBestClient` skips one (aMule-org #2554; eMule gives it a
+    /// score of 0).
+    pub fn process_skipping(
+        &mut self,
+        rate: u64,
+        now: Instant,
+        banned: &dyn Fn(&IpAddr) -> bool,
+    ) -> Vec<QueueAction> {
         let purge = self.config.purge_after;
         self.waiting
             .retain(|w| now.saturating_duration_since(w.last_request) <= purge);
         let mut out = Vec::new();
+        // `UpdateUnderfillState`
+        self.roll_second(now);
+        if !self.underfilled() {
+            self.underfill_since = None;
+        } else if self.underfill_since.is_none() {
+            self.underfill_since = Some(now);
+        }
         let started_recently = self
             .last_start
             .is_some_and(|t| now.saturating_duration_since(t) < START_INTERVAL);
@@ -582,8 +687,9 @@ impl UploadQueue {
             self.allow_kicking = false;
             return out;
         }
-        if self.slots.len() >= self.max_slots(rate) {
-            self.allow_kicking = true;
+        if self.slots.len() >= self.slot_ceiling(rate, now) {
+            // A slot may still open: nobody is kicked meanwhile.
+            self.allow_kicking = !self.underfill_has_room(rate);
             return out;
         }
         self.allow_kicking = false;
@@ -591,6 +697,9 @@ impl UploadQueue {
         let mut pick = None;
         for i in 0..self.waiting.len() {
             let w = &self.waiting[i];
+            if banned(&w.asker.ip) {
+                continue;
+            }
             // A friend slot is the user's own grant: no cap per address.
             if !w.asker.friend_slot && self.slots_at(&w.asker.ip) >= MAX_SLOTS_PER_ADDRESS {
                 continue;
@@ -620,6 +729,10 @@ impl UploadQueue {
     /// waiting (one per round).
     pub fn sent(&mut self, hash: &Md4Hash, bytes: u64, now: Instant) -> Option<QueueAction> {
         let i = self.slots.iter().position(|s| &s.asker.user_hash == hash)?;
+        self.roll_second(now);
+        if let Some((_, b)) = &mut self.second {
+            *b += bytes;
+        }
         let s = &mut self.slots[i];
         s.sent += bytes;
         *self.transferred_up.entry(*hash).or_default() += bytes;
@@ -704,6 +817,21 @@ impl UploadQueue {
         if !connected {
             self.ended(hash);
         }
+    }
+
+    /// The peers at `ip` with a slot or a place in the queue.
+    pub fn users_at(&self, ip: &IpAddr) -> Vec<Md4Hash> {
+        let mut users: Vec<Md4Hash> = self
+            .slots
+            .iter()
+            .map(|s| &s.asker)
+            .chain(self.waiting.iter().map(|w| &w.asker))
+            .filter(|a| &a.ip == ip)
+            .map(|a| a.user_hash)
+            .collect();
+        users.sort_unstable_by_key(|h| h.0);
+        users.dedup();
+        users
     }
 
     /// Leave the queue entirely (banned, or the file is no longer shared).

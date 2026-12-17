@@ -82,6 +82,63 @@ fn slot_counts_follow_a_changed_allocation() {
     assert_eq!(q.max_slots(0), 100);
 }
 
+/// `ExtraUploadSlots` (aMule-org #2902): at 100 KiB/s, 10 KiB/s each, 10
+/// slots; while the last second's upload stays below 95% of the limit for
+/// 5 seconds, one more opens every 2 seconds, up to half again (15). Off,
+/// or with the line full, the slots stay at 10.
+#[test]
+fn extra_slots_open_while_the_upload_is_below_the_limit() {
+    let run = |extra: bool, fill: bool| {
+        let mut q = UploadQueue::new(UploadConfig {
+            max_upload_kbps: 100,
+            extra_slots: extra,
+            ..Default::default()
+        });
+        let t = Instant::now();
+        for n in 1..=30 {
+            ask(&mut q, asker(n), t);
+        }
+        let mut counts = Vec::new();
+        for s in 1..=40u64 {
+            let now = t + Duration::from_secs(s);
+            if fill {
+                // The first slot alone fills the line.
+                q.sent(&Md4Hash([1; 16]), 100 * 1024, now);
+            }
+            q.process(0, now);
+            counts.push(q.slot_count());
+        }
+        counts
+    };
+    let extra = run(true, false);
+    // The base slots one a second, then the extra ones two seconds apart.
+    assert_eq!(extra[8], 10, "{extra:?}");
+    assert_eq!(extra[10], 11, "{extra:?}");
+    assert_eq!(extra[11], 11, "{extra:?}");
+    assert_eq!(extra[12], 12, "{extra:?}");
+    assert_eq!(*extra.last().unwrap(), 15, "{extra:?}");
+    assert_eq!(*run(false, false).iter().max().unwrap(), 10);
+    assert_eq!(*run(true, true).iter().max().unwrap(), 10);
+}
+
+/// A banned peer first in line keeps its place but gets no slot: the next
+/// one does (aMule-org #2554).
+#[test]
+fn a_banned_peer_is_passed_over_for_a_slot() {
+    let mut q = two_slots();
+    let t = Instant::now();
+    assert_eq!(ask(&mut q, asker(1), t), Answer::Slot);
+    assert_eq!(ask(&mut q, asker(2), t), Answer::Queued(1));
+    assert_eq!(ask(&mut q, asker(3), t), Answer::Queued(2));
+    let banned = |ip: &IpAddr| *ip == IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let t1 = t + Duration::from_secs(2);
+    assert_eq!(
+        q.process_skipping(0, t1, &banned),
+        [QueueAction::GiveSlot(Md4Hash([3; 16]))]
+    );
+    assert_eq!(q.waiting_count(), 1, "still waiting");
+}
+
 #[test]
 fn the_first_gets_a_slot_the_others_wait_their_turn() {
     let mut q = two_slots();
@@ -1034,6 +1091,114 @@ fn aich_requests_count_as_aggressive() {
     assert!(bans.is_banned(ip, t + Duration::from_secs(4)));
 }
 
+/// `EC_OP_CLIENT_BAN` and `_UNBAN`: a ban asked for hangs up on the peer
+/// and starts its two hours; lifting it also forgets how aggressive the
+/// peer was, so its next quick request is answered, not banned again. An
+/// address not banned has nothing to lift.
+#[test]
+fn a_client_is_banned_and_unbanned_as_asked() {
+    use std::sync::Arc;
+
+    use crate::bans::BanList;
+    use crate::download_queue::Action;
+    use ed2k_codec::Packet;
+    use ed2k_peer::PeerPacket;
+
+    let dir = TempDir::new("upload-ban-asked");
+    let (mut up, mut d, _, now) = callback_setup(&dir);
+    let bans = Arc::new(BanList::default());
+    up.set_bans(bans.clone());
+    queue_then_go_idle(&mut up, &mut d, now);
+    let hello = || {
+        let p = ed2k_peer::Hello::to_hello(&downloader_hello()).unwrap();
+        let PeerPacket::Hello(h) = PeerPacket::parse(p, Default::default()).unwrap() else {
+            panic!()
+        };
+        h
+    };
+    let ip = Ipv4Addr::new(10, 0, 0, 9);
+    let t = now + Duration::from_secs(60);
+    up.accept(2, hello(), IpAddr::V4(ip), t);
+    let file = d.pf.hash();
+    let ask = |up: &mut crate::uploader::Uploader, conn, at| {
+        let p: Packet = ed2k_peer::packets::aich_request(file, 0, ed2k_types::AichHash([7; 20]));
+        let a = up.packet(conn, p, at);
+        a.iter()
+            .any(|a| matches!(a, Action::Send { conn: c, .. } if *c == conn))
+    };
+    // Three quick requests: one more would ban it.
+    for i in 1..=3 {
+        assert!(ask(&mut up, 2, t + Duration::from_secs(i)));
+    }
+    assert!(!up.unban(ip), "not banned: nothing to lift");
+    let at = t + Duration::from_secs(5);
+    let a = up.ban(ip, at);
+    assert!(
+        a.iter().any(|a| matches!(a, Action::Close { conn: 2 })),
+        "{a:?}"
+    );
+    assert!(bans.is_banned(ip, at));
+    assert!(bans.is_banned(ip, at + crate::bans::BAN_TIME - Duration::from_secs(1)));
+    assert!(up.unban(ip));
+    assert!(!bans.is_banned(ip, at));
+    // It connects again and asks at once: answered.
+    up.accept(3, hello(), IpAddr::V4(ip), at);
+    assert!(ask(&mut up, 3, at + Duration::from_secs(1)));
+    assert!(!bans.is_banned(ip, at + Duration::from_secs(1)));
+}
+
+/// A peer with no identity (the bare eMule marker for a user hash) is
+/// keyed in the upload queue by where it is, so that two of them are two
+/// clients (aMule-org #2797, #2566); one with a hash by its hash. No
+/// credits are kept for it.
+#[test]
+fn peers_without_a_user_hash_wait_apart() {
+    use crate::uploader::Uploader;
+    let mut marker = [0u8; 16];
+    marker[5] = 0x0E;
+    marker[14] = 0x6F;
+    let hello =
+        |hash: [u8; 16], port: u16| ed2k_peer::Hello::amule(Md4Hash(hash), 0x0900_000A, port, "x");
+    let a = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    let b = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let ka = Uploader::queue_key(&hello(marker, 4662), a);
+    let kb = Uploader::queue_key(&hello(marker, 4662), b);
+    assert_ne!(ka, kb);
+    assert!(!ka.is_bad_user_hash());
+    assert_eq!(
+        ka,
+        Uploader::queue_key(&hello(marker, 4662), a),
+        "the same again"
+    );
+    assert_ne!(
+        ka,
+        Uploader::queue_key(&hello(marker, 4663), a),
+        "another port"
+    );
+    assert_eq!(
+        Uploader::queue_key(&hello([7; 16], 4662), a),
+        Md4Hash([7; 16])
+    );
+    // Both wait, apart.
+    let mut q = two_slots();
+    let t = Instant::now();
+    let asker_at = |key: Md4Hash, ip: IpAddr| Asker {
+        user_hash: key,
+        ip,
+        ..asker(1)
+    };
+    ask(&mut q, asker(9), t);
+    ask(&mut q, asker_at(ka, a), t);
+    ask(&mut q, asker_at(kb, b), t);
+    assert_eq!(q.waiting_count(), 2);
+
+    let dir = TempDir::new("credits-no-hash");
+    let mut c = crate::credits::Credits::load(&dir.0, 1).unwrap();
+    c.add_uploaded(&Md4Hash(marker), 1000, 1);
+    c.add_downloaded(&Md4Hash([0; 16]), 1000, 1);
+    assert!(c.is_empty());
+}
+
 /// `UpdateAutoUpPriority`: high with at most one client for the file,
 /// normal up to 20, low beyond; a shared file on automatic priority
 /// follows its clients.
@@ -1744,4 +1909,22 @@ fn a_suspended_upload_goes_back_in_the_queue() {
         !queue.suspend(&asker(1).user_hash, t0 + Duration::from_secs(2)),
         "no slot now"
     );
+}
+
+/// aMule-org #2683: a client found on Kad keeps that origin when it comes
+/// back only to download from us (its hello names none, `SF_NONE`).
+#[test]
+fn a_known_clients_origin_outlives_a_visit_as_a_downloader() {
+    use crate::credits::{Credits, MetaUpdate};
+    let dir = TempDir::new("credits-origin");
+    let mut c = Credits::load(&dir.0, 1_700_000_000).unwrap();
+    let a = Md4Hash([0xA; 16]);
+    let found = MetaUpdate {
+        source_from: 2,
+        ..Default::default()
+    };
+    c.update_meta(&a, &found, 1_700_000_100, true);
+    c.update_meta(&a, &MetaUpdate::default(), 1_700_000_200, true);
+    let origin = c.history()[0].1.as_ref().unwrap().source_from;
+    assert_eq!(origin, 2);
 }

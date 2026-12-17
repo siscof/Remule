@@ -417,6 +417,16 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
         r => return Err(format!("swapping an unknown client: {r:?}")),
     }
     println!("ok: swapping an unknown client is refused");
+    // Banning one, where the daemon says it bans (aMule-org since #2901).
+    if c.info().echoed(EC_TAG_CAN_CLIENT_BAN) {
+        for on in [true, false] {
+            match c.ban_client(0xFFFF_FFF0, on) {
+                Err(remule_ec::Error::Failed(m)) if m == "Client not found." => {}
+                r => return Err(format!("banning an unknown client ({on}): {r:?}")),
+            }
+        }
+        println!("ok: banning an unknown client is refused");
+    }
 
     // Transfers: a link added, paused, resumed, set to high and cancelled.
     let link = format!(

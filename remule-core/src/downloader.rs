@@ -76,6 +76,13 @@ pub enum Command {
         user: Option<Md4Hash>,
         obfuscate: bool,
     },
+    /// `EC_OP_CLIENT_BAN` / `EC_OP_CLIENT_UNBAN`: the peer at `ip` banned
+    /// for uploads ([`Uploader::ban`]), or its ban lifted
+    /// ([`Uploader::unban`]).
+    Ban {
+        ip: std::net::Ipv4Addr,
+        ban: bool,
+    },
     /// `SendChatMessage`: a chat message to the peer with this user hash,
     /// on a connection we have with it or one opened to `addr`; whether it
     /// went (or waits for the peer's hello).
@@ -249,6 +256,9 @@ pub enum FileOp {
 pub struct Tuning {
     /// `SlotAllocation`: KiB/s each upload slot should get (at least 1).
     pub slot_allocation_kbps: u32,
+    /// `ExtraUploadSlots`: more upload slots while the upload is below
+    /// the limit.
+    pub extra_upload_slots: bool,
     /// `QueueSizePref` × 100: peers kept waiting for an upload slot.
     pub queue_size: usize,
     /// `MaxSourcesPerFile`: sources kept per download.
@@ -297,6 +307,7 @@ impl Default for Tuning {
     fn default() -> Self {
         Tuning {
             slot_allocation_kbps: 10,
+            extra_upload_slots: false,
             queue_size: 5000,
             max_sources_per_file: 300,
             max_connections: 500,
@@ -898,8 +909,23 @@ pub async fn run_with(
                             why: "not uploading, so no connections of that kind".into(),
                         })],
                     },
+                    Some(Command::Ban { ip, ban }) => match uploader.as_mut() {
+                        Some(up) if ban => up.ban(ip, now),
+                        Some(up) => {
+                            up.unban(ip);
+                            Vec::new()
+                        }
+                        None if ban => {
+                            queue.config().bans.ban(ip, now);
+                            Vec::new()
+                        }
+                        None => {
+                            queue.config().bans.unban(ip);
+                            Vec::new()
+                        }
+                    },
                     Some(Command::Chat { user, addr, obfuscate, text, reply }) => {
-                        if user != Md4Hash([0; 16]) {
+                        if !user.is_bad_user_hash() {
                             chat.sending(user);
                         }
                         if let Some((conn, unicode)) = queue.conn_of_user(user) {
@@ -1378,7 +1404,7 @@ pub fn hash_in_use(
     port: u16,
     connected: &[(Option<IpAddr>, u16, bool)],
 ) -> HashInUse {
-    if *user_hash == Md4Hash([0; 16]) {
+    if user_hash.is_bad_user_hash() {
         return HashInUse::Free;
     }
     let mut verdict = HashInUse::Free;
@@ -1501,6 +1527,15 @@ mod tests {
         );
         assert_eq!(
             hash_in_use(&Md4Hash([0; 16]), b, 1, &[(Some(a), 2, true)]),
+            HashInUse::Free
+        );
+        // The bare eMule marker is no identity either (aMule-org #2566):
+        // two peers sending it are two peers.
+        let mut marker = [0u8; 16];
+        marker[5] = 0x0E;
+        marker[14] = 0x6F;
+        assert_eq!(
+            hash_in_use(&Md4Hash(marker), b, 1, &[(Some(a), 2, true)]),
             HashInUse::Free
         );
     }

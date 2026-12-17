@@ -332,6 +332,42 @@ fn keyword_publishes_carry_a_files_aich_root() {
     assert_eq!(aich.len(), 1);
     assert_eq!(aich[0].value, ed2k_codec::TagValue::Bsob(root.0.to_vec()));
 
+    // Its media metadata follows, with one-byte names (`PreparePacketForTags`).
+    let tags = &files[0].1;
+    assert!(
+        !tags.iter().any(|t| t.name.as_bytes() == [0xD3]),
+        "none known"
+    );
+    let hash = files[0].0;
+    let mut publisher = Publisher::new();
+    s.get_mut(&ed2k_types::Md4Hash(hash.to_be_bytes()))
+        .unwrap()
+        .set_media(&ed2k_types::tags::Media {
+            length: 300,
+            codec: "flac".into(),
+            ..Default::default()
+        });
+    publisher.update_keywords(&s);
+    let out = publisher.kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, 2_000_000);
+    let KadPublish::Keyword { files, .. } = &out[0] else {
+        panic!("{out:?}")
+    };
+    let named = |id: u8| {
+        files[0]
+            .1
+            .iter()
+            .find(|t| t.name.as_bytes() == [id])
+            .cloned()
+    };
+    assert_eq!(named(0xD3).and_then(|t| t.as_int()), Some(300));
+    assert_eq!(
+        named(0xD5)
+            .and_then(|t| t.as_str().map(str::to_owned))
+            .as_deref(),
+        Some("flac")
+    );
+    assert!(named(0xD4).is_none(), "an unknown bitrate is not sent");
+
     // Without an AICH hash set: none.
     let dir = TempDir::new("publish-no-aich");
     let mut s = shares(&dir, &[("epsilon.txt", 10)]);
@@ -541,4 +577,178 @@ fn a_downloads_met_says_when_it_is_published_again() {
         .is_empty());
     let later = p.kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, t + 102);
     assert_eq!(later.len(), 1, "{later:?}");
+}
+
+/// `kadkeywords.dat` (aMule-org #2510): when each keyword is due again,
+/// written as aMule writes it and read back after a restart, so that a
+/// restart does not republish every keyword; a time already due is
+/// dropped, one past a republish interval cut to it, and a damaged or
+/// newer file refused.
+#[test]
+fn keyword_publish_times_outlive_a_restart() {
+    let dir = TempDir::new("publish-keyword-times");
+    let mut s = shares(&dir, &[("alpha beta.txt", 10)]);
+    let mut p = Publisher::new();
+    p.update_keywords(&s);
+    let t = 1_000_000;
+    let out = p.kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, t);
+    assert!(out.iter().any(|x| matches!(x, KadPublish::Keyword { .. })));
+    let file = p.keyword_times_file(t);
+    assert_eq!(file[0], 0x01);
+    assert_eq!(
+        u32::from_le_bytes(file[1..5].try_into().unwrap()),
+        1,
+        "one published"
+    );
+
+    // A restart: the keyword already published is not due again.
+    let mut q = Publisher::new();
+    assert!(q.load_keyword_times(&file, t + 10));
+    q.update_keywords(&s);
+    let again = q.kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, t + 10);
+    let words: Vec<_> = again
+        .iter()
+        .filter_map(|x| match x {
+            KadPublish::Keyword { word, .. } => Some(word.clone()),
+            _ => None,
+        })
+        .collect();
+    let first: Vec<_> = out
+        .iter()
+        .filter_map(|x| match x {
+            KadPublish::Keyword { word, .. } => Some(word.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(words.iter().all(|w| !first.contains(w)), "{words:?} again");
+    // Past due when read: dropped (nothing to write back).
+    let mut r = Publisher::new();
+    assert!(r.load_keyword_times(&file, t + 30 * 24 * 3600));
+    assert_eq!(r.keyword_times_file(t + 30 * 24 * 3600), [1, 0, 0, 0, 0]);
+    // Another version, or a cut file.
+    let mut bad = file.clone();
+    bad[0] = 2;
+    assert!(!Publisher::new().load_keyword_times(&bad, t));
+    assert!(!Publisher::new().load_keyword_times(&file[..file.len() - 1], t));
+}
+
+/// The publish slots follow the library (aMule-org #2650): a source slot
+/// per 1500 files and a keyword slot per 4500 keywords, never under the
+/// old 3 and 2, at most the cap; a tick starts one per 3 (sources) or 8
+/// (keywords) slots, never more than are free.
+#[test]
+fn publish_slots_grow_with_the_library() {
+    use crate::publish::{publish_slots, starts_now, KEYWORD_SLOTS, SOURCE_SLOTS};
+    assert_eq!(publish_slots(10, 1500, SOURCE_SLOTS, 12), 3);
+    assert_eq!(publish_slots(9000, 1500, SOURCE_SLOTS, 12), 6);
+    assert_eq!(publish_slots(90_000, 1500, SOURCE_SLOTS, 12), 12, "capped");
+    assert_eq!(
+        publish_slots(90_000, 1500, SOURCE_SLOTS, 100),
+        32,
+        "the cap at most 32"
+    );
+    assert_eq!(publish_slots(10, 4500, KEYWORD_SLOTS, 8), 2);
+    assert_eq!(starts_now(12, 0, 3), 4);
+    assert_eq!(starts_now(12, 10, 3), 2);
+    assert_eq!(starts_now(3, 3, 3), 0);
+    assert_eq!(starts_now(2, 0, 8), 1);
+}
+
+/// A tick looks past files published lately for those due, up to 100,
+/// instead of spending itself on the next file in turn (aMule-org #2499).
+#[test]
+fn a_tick_finds_the_due_files_past_those_published() {
+    let dir = TempDir::new("publish-skip-not-due");
+    let mut s = shares(
+        &dir,
+        &[("a.txt", 10), ("b.txt", 20), ("c.txt", 30), ("d.txt", 40)],
+    );
+    let mut p = Publisher::new();
+    p.update_keywords(&s);
+    let t = 1_000_000;
+    // a, b and c were published lately; d is due.
+    let hashes: Vec<_> = s
+        .files()
+        .iter()
+        .map(|(f, _)| (f.name.clone(), f.hash))
+        .collect();
+    for (name, h) in &hashes {
+        if name != "d.txt" {
+            s.get_mut(h).unwrap().kad_last_publish_src = (t + 1000) as u32;
+        }
+    }
+    let d = hashes.iter().find(|(n, _)| n == "d.txt").unwrap().1;
+    let out = p.kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, t);
+    let published: Vec<_> = out
+        .iter()
+        .filter_map(|x| match x {
+            KadPublish::Source { hash, .. } => Some(*hash),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(published, [d], "found past the three published");
+}
+
+use std::collections::HashSet;
+
+/// `CKadPublishCursor` (aMule-org #2499): a pass visits each file once,
+/// neighbours in hash order far apart (about 0.38 N), so files whose
+/// sources land on the same nodes are not published one after another.
+#[test]
+fn a_publish_pass_spaces_out_nearby_hashes() {
+    use crate::publish::publish_order;
+    let files: HashSet<Md4Hash> = (0..100u8).map(|i| Md4Hash([i; 16])).collect();
+    let order = publish_order(&files);
+    assert_eq!(order.len(), 100);
+    let set: HashSet<_> = order.iter().copied().collect();
+    assert_eq!(set, files, "each once");
+    let at = |i: u8| order.iter().position(|h| *h == Md4Hash([i; 16])).unwrap() as i64;
+    for i in 0..99u8 {
+        let d = (at(i) - at(i + 1)).abs();
+        let d = d.min(100 - d);
+        assert!(d >= 37, "{i} and {} only {d} apart", i + 1);
+    }
+}
+
+/// `NextKadSourcePublish` (aMule-org #2632): due republishes go most
+/// overdue first, so files published early in a long pass do not wait for
+/// its end; then the rest in turn.
+#[test]
+fn the_most_overdue_source_goes_first() {
+    let dir = TempDir::new("publish-overdue");
+    let names: Vec<(String, u64)> = (0..6).map(|i| (format!("f{i}.txt"), 10 + i)).collect();
+    let refs: Vec<(&str, u64)> = names.iter().map(|(n, l)| (n.as_str(), *l)).collect();
+    let mut s = shares(&dir, &refs);
+    let t = 1_000_000u64;
+    let set: HashSet<Md4Hash> = s.files().iter().map(|(f, _)| f.hash).collect();
+    // The pass's order: the last in it is the most overdue, the one before
+    // it a little overdue, so a walk in turn would take the lesser first.
+    let order = crate::publish::publish_order(&set);
+    let (most, less) = (order[5], order[4]);
+    for h in &order {
+        let due = if *h == most {
+            t - 5000
+        } else if *h == less {
+            t - 10
+        } else {
+            t + 3600
+        };
+        s.get_mut(h).unwrap().kad_last_publish_src = due as u32;
+    }
+    let mut p = Publisher::new();
+    p.update_keywords(&s);
+    let src = |v: Vec<KadPublish>| -> Vec<Md4Hash> {
+        v.into_iter()
+            .filter_map(|x| match x {
+                KadPublish::Source { hash, .. } => Some(hash),
+                _ => None,
+            })
+            .collect()
+    };
+    let first = src(p.kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, t));
+    assert_eq!(first, [most]);
+    let second = src(p.kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, t + 2));
+    assert_eq!(second, [less]);
+    let none = src(p.kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, t + 4));
+    assert!(none.is_empty(), "{none:?}");
 }

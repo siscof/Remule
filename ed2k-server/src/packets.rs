@@ -172,6 +172,8 @@ pub struct OfferedFile {
     /// By extension (`GetED2KFileTypeID`); archives and disc images are
     /// offered as programs.
     pub file_type: Option<ed2k_types::tags::FileType>,
+    /// Its media metadata (`FT_MEDIA_*`), offered where known.
+    pub media: ed2k_types::tags::Media,
 }
 
 /// `FILE_COMPLETE_ID` / `_PORT`, `FILE_INCOMPLETE_ID` / `_PORT`: what a
@@ -250,6 +252,7 @@ pub fn offer_files(files: &[OfferedFile], tcp_flags: u32, our_id: u32, our_port:
                 Tag::new(id(FileTag::Filetype), TagValue::String(t.as_str().into()))
             });
         }
+        tags.extend(ed2k_codec::tag::media_ed2k_tags(&f.media));
         w.u32(tags.len() as u32);
         for t in &tags {
             let ok = if new_tags {
@@ -376,7 +379,10 @@ pub fn parse(mut packet: Packet) -> Result<ServerPacket, BadPacket> {
     let mut r = Reader::new(p);
     Ok(match op {
         Opcode::ServerMessage => {
-            if p.len() < 3 {
+            // Two bytes are an empty message (a zero length, no text),
+            // as ed2k-server sends for each empty welcome line: only one
+            // shorter than its length field is bad (aMule-org #2909).
+            if p.len() < 2 {
                 return Err(BadPacket {
                     what: "server message",
                     why: "too short".into(),
@@ -406,7 +412,9 @@ pub fn parse(mut packet: Packet) -> Result<ServerPacket, BadPacket> {
             }
             if p.len() >= 20 {
                 let ip = r.u32().map_err(&e)?;
-                c.reported_ip = (!is_low_id(ip)).then_some(ip);
+                // An address, not an ID: one ending in .0 reads as a
+                // LowID but is ours (aMule-org #2870); 0 is none.
+                c.reported_ip = (ip != 0).then_some(ip);
                 c.obfuscation_port = Some(r.u32().map_err(&e)?);
             }
             ServerPacket::IdChange(c)

@@ -1078,6 +1078,33 @@ fn a_peer_with_two_files_gets_one_connection() {
     assert_eq!(connects(q.tick(now + Duration::from_secs(1))), 0);
 }
 
+/// aMule-org #2551's budget is per client: two peers behind one address
+/// (other ports) are asked at once, neither holding the other back.
+#[test]
+fn peers_behind_one_address_have_their_own_ask_budget() {
+    let (dir, _d, h, _) = setup("q-askbudget");
+    let mut q = DownloadQueue::new(config(&dir));
+    let other = Md4Hash([0x43; 16]);
+    q.add_file(PartFile::create(&dir.temp(), "a", h.ed2k, SIZE).unwrap());
+    q.add_file(PartFile::create(&dir.temp(), "b", other, 1000).unwrap());
+    let now = Instant::now();
+    let ip = Ipv4Addr::new(20, 0, 0, 1);
+    for (file, port) in [(h.ed2k, 4662), (other, 4663)] {
+        q.add_source(
+            file,
+            Endpoint::new(SocketAddrV4::new(ip, port)),
+            Origin::Kad,
+            now,
+        );
+    }
+    let connects = q
+        .tick(now)
+        .iter()
+        .filter(|a| matches!(a, Action::Connect { .. }))
+        .count();
+    assert_eq!(connects, 2);
+}
+
 /// Two remule clients over TCP: one shares a file from disk, the other
 /// downloads it from the first. Uploads, the upload queue and secure
 /// ident on one side, the download queue on the other.
@@ -2810,4 +2837,28 @@ fn a_finished_download_cannot_be_cancelled() {
     w.tick_until(5, World::completed);
     assert_eq!(w.q.can_cancel(&file), Some(false));
     assert_eq!(w.q.can_cancel(&Md4Hash([9; 16])), None);
+}
+
+/// aMule-org #2551: early asks to one uploader (another of its files,
+/// seconds apart) go out while our copy of its aggressiveness score stays
+/// at 6 or less, so it never reaches the ban at 10; later ones wait until
+/// they are no longer early.
+#[test]
+fn early_asks_stay_under_the_uploaders_ban() {
+    use crate::bans::{Aggressiveness, MIN_REQUEST_TIME};
+    use crate::download_queue::ask_allowed;
+    let t = Instant::now();
+    let mut a = Aggressiveness::default();
+    let mut sent = 0;
+    for i in 0..10u64 {
+        let now = t + Duration::from_secs(i);
+        if ask_allowed(&a, now) {
+            assert!(!a.request(now), "never at the ban");
+            sent += 1;
+        }
+    }
+    assert_eq!(sent, 4, "the first, then three early ones (3, 6, 9)");
+    assert!(a.score() < 10);
+    let later = t + MIN_REQUEST_TIME + Duration::from_secs(10);
+    assert!(ask_allowed(&a, later), "no longer early");
 }

@@ -114,6 +114,12 @@ pub const EC_OP_REFRESH_MEDIA_METADATA: u8 = 0x67;
 pub const EC_OP_PARTFILE_SET_A4AF_AUTO: u8 = 0x68;
 pub const EC_OP_GET_KAD_LOOKUPS: u8 = 0x69;
 pub const EC_OP_KNOWNFILE_DELETE: u8 = 0x6A;
+/// Ban a client for uploads, by its ECID in `EC_TAG_CLIENT`; `NOOP`, or
+/// `FAILED` for an ECID that names no client. Advertised by
+/// [`EC_TAG_CAN_CLIENT_BAN`].
+pub const EC_OP_CLIENT_BAN: u8 = 0x6B;
+/// Lift a client's ban, as [`EC_OP_CLIENT_BAN`] addresses it.
+pub const EC_OP_CLIENT_UNBAN: u8 = 0x6C;
 
 // --- ECTagNames (u16) ---
 pub const EC_TAG_STRING: u16 = 0x0000;
@@ -145,6 +151,8 @@ pub const EC_TAG_CAN_SEARCH_LIST: u16 = 0x001A;
 pub const EC_TAG_CAN_KAD_LOOKUPS: u16 = 0x002A;
 pub const EC_TAG_CAN_SEARCH_ALL: u16 = 0x0029;
 pub const EC_TAG_CAN_SEARCH_METADATA: u16 = 0x0035;
+/// The server takes `EC_OP_CLIENT_BAN` and `EC_OP_CLIENT_UNBAN`.
+pub const EC_TAG_CAN_CLIENT_BAN: u16 = 0x0039;
 pub const EC_TAG_CAN_AEAD: u16 = 0x001B;
 pub const EC_TAG_AEAD_CIPHER: u16 = 0x001C;
 pub const EC_TAG_AEAD_CLIENT_NONCE: u16 = 0x001D;
@@ -454,6 +462,8 @@ pub const EC_TAG_CONN_UPNP_TCP_PORT: u16 = 0x1319;
 pub const EC_TAG_CONN_ADDRESS_FAMILIES: u16 = 0x131A;
 pub const EC_TAG_CONN_ADVERTISE_IPV6: u16 = 0x131B;
 pub const EC_TAG_CONN_ADVERTISE_IPV6_MODE: u16 = 0x131C;
+/// `ExtraUploadSlots`, a flag (aMule-org #2902).
+pub const EC_TAG_CONN_EXTRA_UPLOAD_SLOTS: u16 = 0x131E;
 pub const EC_TAG_PREFS_MESSAGEFILTER: u16 = 0x1400;
 pub const EC_TAG_MSGFILTER_ENABLED: u16 = 0x1401;
 pub const EC_TAG_MSGFILTER_ALL: u16 = 0x1402;
@@ -585,6 +595,8 @@ pub const EC_TAG_CORETW_WRITE_BUFFER_LIMIT_MIB: u16 = 0x1D09;
 pub const EC_TAG_CORETW_VERBOSE_LOGFILE: u16 = 0x1D0A;
 pub const EC_TAG_CORETW_DEBUG_CATEGORIES: u16 = 0x1D0B;
 pub const EC_TAG_CORETW_DEBUG_CATEGORIES_ENABLED: u16 = 0x1D0C;
+/// `LogLevel`, 0 DEBUG to 3 ERROR (aMule-org #2819).
+pub const EC_TAG_CORETW_LOG_LEVEL: u16 = 0x1D0E;
 pub const EC_TAG_PREFS_KADEMLIA: u16 = 0x1E00;
 pub const EC_TAG_KADEMLIA_UPDATE_URL: u16 = 0x1E01;
 pub const EC_TAG_KADEMLIA_PROTOCOL10: u16 = 0x1E02;
@@ -664,6 +676,8 @@ pub const EC_TAG_KAD_BUDDY_SERVING_RELAY_BYTES_PEAK: u16 = 0x222A;
 pub const EC_TAG_KAD_BUDDY_SERVING_CALLBACK_REQUESTS_PEAK: u16 = 0x222B;
 pub const EC_TAG_KAD_BUDDY_SERVING_OFFERS_DUPLICATE: u16 = 0x222C;
 pub const EC_TAG_KAD_BUDDY_OWN_SEARCHES: u16 = 0x2230;
+/// Due buddy searches held for want of a shared file (aMule-org #2459).
+pub const EC_TAG_KAD_BUDDY_OWN_SEARCHES_HELD: u16 = 0x2242;
 pub const EC_TAG_KAD_BUDDY_OWN_REQUESTS: u16 = 0x2231;
 pub const EC_TAG_KAD_BUDDY_OWN_REQUESTS_SKIPPED: u16 = 0x2232;
 pub const EC_TAG_KAD_BUDDY_OWN_OFFERS: u16 = 0x2233;

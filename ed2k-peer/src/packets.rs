@@ -674,6 +674,8 @@ pub struct BrowsedFile {
     pub size: u64,
     /// By extension (`GetED2KFileTypeID`).
     pub file_type: Option<ed2k_types::tags::FileType>,
+    /// Its media metadata (`FT_MEDIA_*`), told where known.
+    pub media: ed2k_types::tags::Media,
 }
 
 /// `OP_ASKSHAREDFILES` (`RequestSharedFileList`): the peer's shared files,
@@ -832,6 +834,7 @@ fn offered_files(
                 TagValue::String(t.as_str().into()),
             ));
         }
+        tags.extend(ed2k_codec::tag::media_ed2k_tags(&f.media));
         w.u32(tags.len() as u32);
         for t in &tags {
             let ok = if new_tags {

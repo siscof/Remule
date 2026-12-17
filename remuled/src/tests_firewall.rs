@@ -102,6 +102,48 @@ impl Node {
         KadPacket::parse(&plain).ok()
     }
 
+    /// Say hello to `to` and learn, from its answer, its Kad ID and the
+    /// verify key it gives us (the receiver key our packets must carry).
+    async fn greet(&self, to: SocketAddrV4) -> Option<(UInt128, u32)> {
+        self.send(&self.hello(), to).await;
+        let mut buf = vec![0u8; 4096];
+        for _ in 0..10 {
+            let (n, _) =
+                tokio::time::timeout(Duration::from_secs(2), self.sock.recv_from(&mut buf))
+                    .await
+                    .ok()?
+                    .ok()?;
+            let own = OwnKeys {
+                user_hash: self.hash,
+                sender_ip: *to.ip(),
+                kad_id: Some(self.id),
+                verify_key: None,
+            };
+            let Some(d) = udp::decrypt_client(&buf[..n], &own) else {
+                continue;
+            };
+            if let Ok(KadPacket::HelloRes(h)) = KadPacket::parse(&d.payload) {
+                return Some((h.id, d.verify.sender));
+            }
+        }
+        None
+    }
+
+    /// `p`, obfuscated for the node `id` at `to`, carrying `key` as the
+    /// receiver key.
+    async fn send_keyed(&self, p: &KadPacket, to: SocketAddrV4, id: UInt128, key: u32) {
+        let bytes = udp::encrypt_client(
+            &p.to_datagram(),
+            &udp::ClientKey::KadId(id),
+            udp::VerifyKeys {
+                receiver: key,
+                sender: 0,
+            },
+            &mut rand::thread_rng(),
+        );
+        self.sock.send_to(&bytes, to).await.unwrap();
+    }
+
     fn hello(&self) -> KadPacket {
         KadPacket::HelloReq(KadHello {
             id: self.id,
@@ -276,6 +318,8 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         share: Vec::new(),
         share_hidden: false,
         auto_rescan: false,
+        media_metadata: false,
+        kad_max_publishes: (12, 8),
         follow_symlinks: true,
         ipfilter_auto_update: None,
         share_exclude: Default::default(),
@@ -293,6 +337,7 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         see_shares: 2,
         chat: Default::default(),
         verbose: false,
+        log_level: 1,
         verbose_logfile: false,
         debug_categories: Vec::new(),
         user_events: Default::default(),
@@ -352,16 +397,22 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         .await
         .unwrap();
     let port = listener.local_addr().unwrap().port();
-    asker
-        .send(
-            &KadPacket::Firewalled2Req {
-                tcp_port: port,
-                user_hash: UInt128::from_be_bytes(asker.hash.0),
-                connect_options: 0x03,
-            },
-            udp,
-        )
-        .await;
+    let check = KadPacket::Firewalled2Req {
+        tcp_port: port,
+        user_hash: UInt128::from_be_bytes(asker.hash.0),
+        connect_options: 0x03,
+    };
+    // Without the receiver key the daemon gave it, the check is dropped
+    // (aMule-org #2536): it would dial whatever address it claims.
+    asker.send(&check, udp).await;
+    while let Some(p) = asker.recv(Duration::from_secs(1)).await {
+        assert!(
+            !matches!(p, KadPacket::FirewalledRes { .. }),
+            "answered unkeyed"
+        );
+    }
+    let (daemon_id, key) = asker.greet(udp).await.expect("the daemon says hello");
+    asker.send_keyed(&check, udp, daemon_id, key).await;
     let mut told = None;
     while let Some(p) = asker.recv(Duration::from_secs(5)).await {
         if let KadPacket::FirewalledRes { ip } = p {

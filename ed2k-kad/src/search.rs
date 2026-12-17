@@ -296,6 +296,9 @@ pub struct Search {
     pub keyword: String,
     /// What it asked and heard, for its lookup report.
     pub trace: crate::lookups::LookupTrace,
+    /// The node's send budgets ([`crate::send_budget`]); none, nothing
+    /// held back.
+    pub budgets: Option<crate::send_budget::Shared>,
 }
 
 impl Search {
@@ -317,6 +320,7 @@ impl Search {
             closest_found: None,
             keyword: String::new(),
             trace: Default::default(),
+            budgets: None,
         }
     }
 
@@ -391,6 +395,15 @@ impl Search {
         if more {
             self.requested_more.insert(c.id);
             count = FindType::FIND_VALUE_MORE.into();
+        }
+        // No requests left for it this minute: passed over, as if dead
+        // (asked for more, it counts as asked, or it is picked again).
+        if let Some(b) = &self.budgets {
+            let mut b = b.lock().unwrap_or_else(|e| e.into_inner());
+            let now = b.now;
+            if !b.lookups.take(c.ip, now, 1) {
+                return None;
+            }
         }
         Some(Action::FindNodes {
             to: c.clone(),
@@ -471,7 +484,7 @@ impl Search {
                 if age_end < now {
                     return (true, Vec::new());
                 }
-                if self.answers > STORE_TOTAL || age_end - 20 < now {
+                if self.answering_nodes() > STORE_TOTAL || age_end - 20 < now {
                     self.stop_at(now);
                     return (false, Vec::new());
                 }
@@ -584,12 +597,32 @@ impl Search {
     /// `StorePacket` for the store kinds: publish to a close node, until
     /// enough took it.
     fn store_to(&mut self, from: &Contact) -> Option<Action> {
-        if self.answers > STORE_TOTAL {
+        if self.answering_nodes() > STORE_TOTAL {
             return None;
         }
         // Kad2 publishing needs version 2.
         if from.version < 2 {
             return None;
+        }
+        // No stores left for it this minute: the next node in takes it.
+        if let Some(b) = &self.budgets {
+            let mut b = b.lock().unwrap_or_else(|e| e.into_inner());
+            let now = b.now;
+            let ok = match &self.kind {
+                SearchKind::StoreKeyword { files } => b.keyword_stores.take(
+                    from.ip,
+                    now,
+                    files
+                        .len()
+                        .min(STORE_KEYWORD_FILES)
+                        .div_ceil(STORE_KEYWORD_PER_PACKET),
+                ),
+                SearchKind::StoreSource { .. } => b.source_stores.take(from.ip, now, 1),
+                _ => true,
+            };
+            if !ok {
+                return None;
+            }
         }
         let a = match &self.kind {
             SearchKind::StoreKeyword { files } => {
@@ -635,6 +668,21 @@ impl Search {
         };
         self.requests += 1;
         Some(a)
+    }
+
+    /// `GetAnswers` (`AnsweringNodes`, aMule-org #2555): the nodes the
+    /// answers stand for. A keyword store sends each node one packet per
+    /// 50 files (at most 150), and each packet is answered.
+    pub fn answering_nodes(&self) -> u32 {
+        let packets = match &self.kind {
+            SearchKind::StoreKeyword { files } => files
+                .len()
+                .min(STORE_KEYWORD_FILES)
+                .div_ceil(STORE_KEYWORD_PER_PACKET)
+                as u32,
+            _ => 0,
+        };
+        self.answers.checked_div(packets).unwrap_or(self.answers)
     }
 
     /// A node answered a publish (`ProcessPublishResult`).
@@ -864,12 +912,20 @@ pub fn source_result(answer: UInt128, tags: &[Tag]) -> Option<SourceResult> {
         buddy_id: None,
         crypt_options: 0,
     };
+    let mut ip_seen = false;
     for t in tags {
         let n = &t.name;
         let int = t.as_int().unwrap_or(0);
         if n.is(tag::SOURCETYPE) {
             r.source_type = int as u8;
         } else if n.is(tag::SOURCEIP) {
+            // The storer writes one, from the packet's address: another is
+            // a publisher's, let through by a storer that keeps it
+            // (aMule-org #2543). Such a result is skipped.
+            if ip_seen {
+                return None;
+            }
+            ip_seen = true;
             r.ip = Ipv4Addr::from(int as u32);
         } else if n.is(tag::SOURCEPORT) {
             r.tcp_port = int as u16;

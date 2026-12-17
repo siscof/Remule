@@ -297,6 +297,50 @@ fn is_aich_base32(s: &str) -> bool {
 }
 
 impl KnownFile {
+    /// Its media metadata (`FT_MEDIA_*`), kept among the tags aMule's
+    /// record carries.
+    pub fn media(&self) -> ed2k_types::tags::Media {
+        ed2k_codec::tag::media_of_tags(&self.other_tags)
+    }
+
+    /// A probe's result, authoritative for every media field (as aMule's
+    /// `OnMediaProbeResult`): what it found set, what it did not removed,
+    /// and an earlier failure mark (`FT_MEDIA_PROBE_FAILED`) cleared.
+    pub fn set_media(&mut self, m: &ed2k_types::tags::Media) {
+        let media_ids = [
+            FileTag::MediaLength,
+            FileTag::MediaBitrate,
+            FileTag::MediaCodec,
+            FileTag::MediaArtist,
+            FileTag::MediaAlbum,
+            FileTag::MediaTitle,
+            FileTag::MediaProbeFailed,
+        ];
+        self.other_tags.retain(
+            |t| !matches!(t.name.as_bytes(), [id] if media_ids.iter().any(|m| m.value() == *id)),
+        );
+        self.other_tags.extend(ed2k_codec::tag::media_ed2k_tags(m));
+    }
+
+    /// `FT_MEDIA_PROBE_FAILED`: 0 for none, 1 a legacy ffprobe failure (one
+    /// retry), 2 probed and nothing usable found.
+    pub fn media_probe_failed(&self) -> u32 {
+        self.other_tags
+            .iter()
+            .find(|t| t.name.as_bytes() == [FileTag::MediaProbeFailed.value()])
+            .and_then(Tag::as_int)
+            .map_or(0, |v| v.min(u64::from(u32::MAX)) as u32)
+    }
+
+    /// A probe's verdict on the file: nothing usable in it. Marked so that
+    /// it is not probed again at each start; its media tags are left.
+    pub fn mark_media_probe_failed(&mut self) {
+        let id = FileTag::MediaProbeFailed.value();
+        self.other_tags.retain(|t| t.name.as_bytes() != [id]);
+        self.other_tags
+            .push(Tag::new(TagName::Id(id), TagValue::U32(2)));
+    }
+
     /// `LoadTagsFromFile` and the rest of `LoadFromFile`. A known tag with a
     /// value of the wrong type is an error, as the C++ `GetInt`/`GetStr` throw.
     ///

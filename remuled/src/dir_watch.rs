@@ -10,6 +10,11 @@
 //! renamed) or that is gone counts as a change. A file changed in place,
 //! which leaves its folder's time alone, is not seen until the next
 //! reload.
+//!
+//! The configured folders are looked at too, those that do not exist
+//! among them (aMule-org #2737, `RegisterAllPaths`' missing list): one
+//! that comes back (renamed back, a drive mounted after the start) is
+//! seen appear, and its files are shared again.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -74,6 +79,14 @@ impl DirWatch {
         self.due(now)
     }
 
+    /// Whether the next [`DirWatch::poll`] looks at the folders (else it
+    /// only tells whether a reload is due): the caller may gather them
+    /// then only.
+    pub fn looks_now(&self, now: Instant) -> bool {
+        self.last_poll
+            .is_none_or(|t| now.saturating_duration_since(t) >= POLL_EVERY)
+    }
+
     fn due(&mut self, now: Instant) -> bool {
         match self.changed_at {
             Some(t) if now.saturating_duration_since(t) >= DEBOUNCE => {
@@ -94,6 +107,24 @@ impl DirWatch {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    /// A configured folder missing at first and then back counts as a
+    /// change, so its files are shared again.
+    #[test]
+    fn a_missing_folder_coming_back_is_a_change() {
+        let back: RefCell<bool> = RefCell::new(false);
+        let stat = |_: &Path| back.borrow().then_some(SystemTime::UNIX_EPOCH);
+        let dirs = vec![PathBuf::from("/mnt/films")];
+        let mut w = DirWatch::default();
+        let t = Instant::now();
+        assert!(w.looks_now(t));
+        assert!(!w.poll_with(&dirs, t, stat));
+        assert!(!w.looks_now(t + Duration::from_secs(1)));
+        *back.borrow_mut() = true;
+        let t = t + POLL_EVERY;
+        assert!(!w.poll_with(&dirs, t, stat), "not before it is quiet");
+        assert!(w.poll_with(&dirs, t + DEBOUNCE, stat));
+    }
 
     #[test]
     fn a_change_is_followed_by_one_reload_once_quiet() {

@@ -136,11 +136,18 @@ impl Credits {
 
     /// Bytes we sent the peer (`AddUploaded`).
     pub fn add_uploaded(&mut self, hash: &Md4Hash, bytes: u64, now: u32) {
+        // No identity, no credits (aMule keeps none without a valid hash).
+        if hash.is_bad_user_hash() {
+            return;
+        }
         self.entry(hash, now).uploaded += bytes;
     }
 
     /// Bytes the peer sent us (`AddDownloaded`).
     pub fn add_downloaded(&mut self, hash: &Md4Hash, bytes: u64, now: u32) {
+        if hash.is_bad_user_hash() {
+            return;
+        }
         self.entry(hash, now).downloaded += bytes;
     }
 
@@ -155,7 +162,7 @@ impl Credits {
     /// Keep the key a peer just proved (`SetSecureIdent`, `Verified`). A
     /// key already stored is never replaced.
     pub fn set_public_key(&mut self, hash: &Md4Hash, key: &[u8], now: u32) -> bool {
-        if key.is_empty() || key.len() > 80 {
+        if key.is_empty() || key.len() > 80 || hash.is_bad_user_hash() {
             return false;
         }
         let r = self.entry(hash, now);
@@ -180,6 +187,9 @@ impl Credits {
     /// has none; first seen once; a session counted when `count_session`;
     /// the rest as it is now (an empty name keeps the one before).
     pub fn update_meta(&mut self, hash: &Md4Hash, u: &MetaUpdate, now: u32, count_session: bool) {
+        if hash.is_bad_user_hash() {
+            return;
+        }
         self.entry(hash, now);
         let m = self.meta.entry(*hash).or_default();
         if m.first_seen == 0 {
@@ -197,7 +207,11 @@ impl Credits {
         m.version = u.version;
         m.client_soft = u.client_soft;
         m.mod_version.clone_from(&u.mod_version);
-        m.source_from = u.source_from;
+        // A client that only downloads from us has no origin (`SF_NONE`):
+        // it does not replace the one saved (aMule-org #2683).
+        if u.source_from != 0 {
+            m.source_from = u.source_from;
+        }
         m.obfuscation = u.obfuscation;
     }
 

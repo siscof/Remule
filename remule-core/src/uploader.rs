@@ -291,7 +291,15 @@ impl Uploader {
         let IpAddr::V4(v4) = ip else { return false };
         let banned = self.bans.is_banned(v4, now);
         let evil = self.aggressive.entry(user).or_default().request(now);
-        if evil && !banned && !self.downloading.contains(&user) {
+        // Spared when we download from it, known by its hello's hash (the
+        // queue's key is its address for a peer with no hash).
+        let real = self
+            .peers
+            .values()
+            .find(|p| p.user_hash == user)
+            .and_then(|p| p.session.peer())
+            .map_or(user, |h| h.user_hash);
+        if evil && !banned && !self.downloading.contains(&real) {
             self.bans.ban(v4, now);
             self.queue.remove(&user);
             return true;
@@ -482,6 +490,7 @@ impl Uploader {
                     name: f.name.clone(),
                     size: f.size,
                     file_type: ed2k_types::tags::FileType::of_name(&f.name),
+                    media: f.media(),
                 })
                 .collect::<Vec<_>>()
         };
@@ -495,6 +504,7 @@ impl Uploader {
                 name: p.info.name.clone(),
                 size: p.info.size,
                 file_type: ed2k_types::tags::FileType::of_name(&p.info.name),
+                media: Default::default(),
             })
             .collect();
         Some(Some(match op {
@@ -558,11 +568,38 @@ impl Uploader {
             .collect()
     }
 
+    /// The key a peer has in the upload queue (and its callbacks): its user
+    /// hash; for one with no identity (`!HasValidHash`: zeros, or the bare
+    /// eMule marker), its address and port, so that two such peers are two
+    /// clients (aMule-org #2797 keeps one waiting entry per client object).
+    pub(crate) fn queue_key(hello: &Hello, ip: IpAddr) -> Md4Hash {
+        if !hello.user_hash.is_bad_user_hash() {
+            return hello.user_hash;
+        }
+        let mut k = [0xA5u8; 16];
+        let octets = match ip {
+            IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
+            IpAddr::V6(v6) => v6.octets(),
+        };
+        // An MD4 of where it is: never a bad hash, as near never a real one.
+        use md4::{Digest, Md4};
+        let mut d = Md4::new();
+        d.update(b"remule: no user hash");
+        d.update(octets);
+        d.update(hello.port.to_le_bytes());
+        k.copy_from_slice(&d.finalize());
+        if Md4Hash(k).is_bad_user_hash() {
+            k[0] = 1;
+        }
+        Md4Hash(k)
+    }
+
     /// A peer connected to us and said hello, and it is not a source of
     /// ours calling back: answer it and serve it.
     pub fn accept(&mut self, conn: ConnId, hello: Hello, ip: IpAddr, now: Instant) -> Vec<Action> {
         let mut out = Vec::new();
-        let user_hash = hello.user_hash;
+        let real_hash = hello.user_hash;
+        let user_hash = Self::queue_key(&hello, ip);
         let Ok((mut session, output)) = UploadSession::accepted(self.ours.clone(), hello) else {
             out.push(Action::Close { conn });
             return out;
@@ -577,10 +614,10 @@ impl Uploader {
             }
             out.extend(peer_hello(&peer, ip));
         }
-        if let Some(cfg) = self.ident_config(&user_hash, ip) {
+        if let Some(cfg) = self.ident_config(&real_hash, ip) {
             send.extend(
                 session
-                    .start_secure_ident(cfg, challenge(now, &user_hash))
+                    .start_secure_ident(cfg, challenge(now, &real_hash))
                     .send,
             );
         }
@@ -713,7 +750,7 @@ impl Uploader {
         }
         let obfuscate = self.obfuscate_for(hello);
         self.callbacks.insert(
-            hello.user_hash,
+            Self::queue_key(hello, ip),
             Callback {
                 addr: SocketAddr::new(ip, hello.port),
                 obfuscate,
@@ -868,7 +905,7 @@ impl Uploader {
                         crypt_udp,
                         friend_slot: match p.ip {
                             IpAddr::V4(v4) => self.friends.has_friend_slot(
-                                p.user_hash,
+                                hello.as_ref().map_or(p.user_hash, |h| h.user_hash),
                                 v4,
                                 hello.as_ref().map_or(0, |h| h.port),
                             ),
@@ -950,8 +987,10 @@ impl Uploader {
                         send.extend(p.session.block_packets(b, &data, self.rate as u32, &name));
                         self.sent_total += n;
                         self.window.1 += n;
+                        // Credits by the hello's hash (none without one).
                         if let Some(c) = self.credits.as_mut() {
-                            c.add_uploaded(&p.user_hash, n, unix_now());
+                            let who = p.session.peer().map_or(p.user_hash, |h| h.user_hash);
+                            c.add_uploaded(&who, n, unix_now());
                         }
                         if let Some(QueueAction::TakeSlot(_)) =
                             self.queue.sent(&p.user_hash, n, now)
@@ -1009,7 +1048,7 @@ impl Uploader {
                 Event::Handshake(h) => {
                     let ip = p.ip;
                     if p.user_hash == Md4Hash([0; 16]) {
-                        p.user_hash = h.user_hash;
+                        p.user_hash = Self::queue_key(&h, ip);
                         self.remember_callback(&h, ip);
                     }
                     self.record_meta(&h, ip);
@@ -1131,6 +1170,55 @@ impl Uploader {
         out
     }
 
+    /// `EC_OP_CLIENT_BAN` (`RemoveFromUploadQueue`, then `Ban`): `ip`
+    /// banned for [`crate::bans::BAN_TIME`], as an automatic ban is. A
+    /// slot held from there ends first, so the next in the queue gets it,
+    /// and its connections are hung up, as a banned peer's are when it
+    /// connects; one waiting in the queue leaves it when it next asks.
+    pub fn ban(&mut self, ip: std::net::Ipv4Addr, now: Instant) -> Vec<Action> {
+        self.bans.ban(ip, now);
+        let at = IpAddr::V4(ip);
+        for user in self.queue.users_at(&at) {
+            self.queue.ended_at(&user, now);
+        }
+        let conns: Vec<ConnId> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| p.ip == at)
+            .map(|(&c, _)| c)
+            .collect();
+        let mut out = Vec::new();
+        for conn in conns {
+            out.extend(self.drop_peer(conn, true));
+        }
+        out
+    }
+
+    /// `EC_OP_CLIENT_UNBAN` (`UnBan`): the ban on `ip` lifted, and the
+    /// aggressiveness of the peers from there forgotten, so the next
+    /// request does not ban them again. Nothing for an address that is
+    /// not banned (an unban resets the upload state, which would end a
+    /// slot held now). `true` when there was a ban to lift.
+    pub fn unban(&mut self, ip: std::net::Ipv4Addr) -> bool {
+        if !self.bans.unban(ip) {
+            return false;
+        }
+        let at = IpAddr::V4(ip);
+        let mut users = self.queue.users_at(&at);
+        users.extend(
+            self.peers
+                .values()
+                .filter(|p| p.ip == at)
+                .map(|p| p.user_hash),
+        );
+        for user in users {
+            if let Some(a) = self.aggressive.get_mut(&user) {
+                a.reset();
+            }
+        }
+        true
+    }
+
     /// The connection went (or never came): a browse still waiting fails.
     pub fn closed(&mut self, conn: ConnId) -> Vec<Action> {
         self.drop_peer(conn, false)
@@ -1151,7 +1239,7 @@ impl Uploader {
         let known = self
             .peers
             .iter_mut()
-            .find(|(_, p)| p.user_hash == user && user != Md4Hash([0; 16]));
+            .find(|(_, p)| p.user_hash == user && !user.is_bad_user_hash());
         if let Some((&conn, p)) = known {
             return Some(match p.session.peer() {
                 Some(h) => vec![Action::Send {
@@ -1374,7 +1462,12 @@ impl Uploader {
         for conn in idle {
             out.extend(self.drop_peer(conn, true));
         }
-        for a in self.queue.process(self.rate, now) {
+        let bans = self.bans.clone();
+        let banned = move |ip: &IpAddr| match ip {
+            IpAddr::V4(v4) => bans.is_banned(*v4, now),
+            IpAddr::V6(_) => false,
+        };
+        for a in self.queue.process_skipping(self.rate, now, &banned) {
             match a {
                 QueueAction::GiveSlot(user) => {
                     let found = self.peers.iter_mut().find(|(_, p)| {

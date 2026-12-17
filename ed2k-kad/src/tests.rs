@@ -32,7 +32,6 @@ fn ip_rules_are_amules() {
     for bad in [
         ip(0, 1, 2, 3),
         ip(127, 0, 0, 1),
-        ip(39, 1, 1, 1),
         ip(169, 254, 1, 1),
         ip(192, 0, 2, 7),
         ip(224, 0, 0, 1),
@@ -44,8 +43,17 @@ fn ip_rules_are_amules() {
             Ipv4Addr::from(bad)
         );
     }
-    // 14/8 and 24/8 are ordinary.
-    assert!(is_good_ip_port(ip(14, 1, 1, 1), 1, true));
+    // 14/8 and 24/8 are ordinary, and the blocks RFC 3330 reserved that
+    // have been allocated since.
+    for good in [
+        ip(14, 1, 1, 1),
+        ip(39, 1, 1, 1),
+        ip(128, 0, 1, 1),
+        ip(191, 255, 1, 1),
+        ip(223, 255, 255, 1),
+    ] {
+        assert!(is_good_ip_port(good, 1, true), "{}", Ipv4Addr::from(good));
+    }
     assert!(
         is_lan_ip(ip(192, 168, 1, 1))
             && is_lan_ip(ip(172, 31, 0, 1))
@@ -964,7 +972,10 @@ fn hello_to_0(net: &mut Net, i: usize) -> Vec<Event> {
         udp_port: None,
         misc_options: 0,
     });
-    let d = net.nodes[i].send_to_test(&hello, net.addrs[0], 9, None, net.now);
+    // Obfuscated for node 0's Kad ID, as a node that knows it sends it: it
+    // carries our verify key, which node 0's firewall check must return.
+    let to = net.nodes[0].config().kad_id;
+    let d = net.nodes[i].send_to_test(&hello, net.addrs[0], 9, Some(to), net.now);
     net.post(i, vec![d]);
     net.deliver()
         .into_iter()
@@ -1350,17 +1361,26 @@ fn a_firewalled_node_finds_a_buddy() {
     }
     net.run(60);
     // Not before five minutes, nor with a buddy.
-    assert!(net.nodes[0].buddy_search(false, net.now).is_none());
+    assert!(net.nodes[0].buddy_search(false, true, net.now).is_none());
     net.run(250);
-    assert!(net.nodes[0].buddy_search(true, net.now).is_none());
+    assert!(net.nodes[0].buddy_search(true, true, net.now).is_none());
     let now = net.now;
+    // Nothing shared: held (counted once), still due (aMule-org #2459).
+    assert!(net.nodes[0].buddy_search(false, false, now).is_none());
+    assert!(net.nodes[0].buddy_search(false, false, now).is_none());
+    assert_eq!(net.nodes[0].stats.buddy.searches_held, 1);
     let (_, out) = net.nodes[0]
-        .buddy_search(false, now)
+        .buddy_search(false, true, now)
         .expect("a buddy search");
-    // Once: the next waits 20 minutes.
-    assert!(net.nodes[0].buddy_search(false, now).is_none());
+    // The first of a hunt looks up our BuddyID.
+    let own = UInt128::new(u128::MAX) ^ net.nodes[0].config().kad_id;
+    assert!(net.nodes[0]
+        .searches()
+        .any(|s| matches!(s.kind, crate::search::SearchKind::FindBuddy) && s.target == own));
+    // Once: the next waits 10 minutes.
+    assert!(net.nodes[0].buddy_search(false, true, now).is_none());
     // An open node that is not firewalled does not search.
-    assert!(net.nodes[1].buddy_search(false, now).is_none());
+    assert!(net.nodes[1].buddy_search(false, true, now).is_none());
     net.post(0, out);
     let mut events = net.deliver();
     events.extend(net.run(30));
@@ -1481,6 +1501,61 @@ fn callback_requests_reach_the_application() {
         net.nodes[0].stats.buddy.callback_requests_peak, 2,
         "a new minute"
     );
+}
+
+/// The source storer (aMule-org #2542, #2543): a publisher's own
+/// `TAG_SOURCEIP` is dropped (also one named "\xFE\0", which aMule reads
+/// as it), the address stored being the packet's; a known tag sent twice is
+/// kept once. A result with two source IPs is skipped by a searcher.
+#[test]
+fn a_source_publish_keeps_one_of_each_tag_and_our_ip() {
+    use crate::packets::SizedTag;
+    use crate::search::source_result;
+    use ed2k_types::tags::kad as t;
+    let mut rng = StdRng::seed_from_u64(23);
+    let ids = [UInt128::new(rng.gen()), UInt128::new(rng.gen())];
+    let mut net = Net::new(&ids, &mut rng);
+    // Our own ID: as close as a publish can be.
+    let file = ids[0];
+    let named =
+        |n: &[u8], v: u64| SizedTag::new(Tag::new(TagName::Str(n.to_vec()), TagValue::int(v)));
+    let mut spoof_name = t::SOURCEIP.to_vec();
+    spoof_name.push(0);
+    let tags = vec![
+        named(t::SOURCETYPE, 1),
+        named(t::SOURCEPORT, 4662),
+        named(t::SOURCEIP, 0x0102_0304),
+        named(&spoof_name, 0x0102_0304),
+        named(t::ENCRYPTION, 3),
+        named(t::ENCRYPTION, 3),
+        named(t::FILESIZE, 1000),
+    ];
+    let req = KadPacket::PublishSourceReq {
+        file,
+        source: ids[1],
+        tags,
+    };
+    let to = net.nodes[0].config().kad_id;
+    let d = net.nodes[1].send_to_test(&req, net.addrs[0], 9, Some(to), net.now);
+    net.nodes[0].handle(net.addrs[1], &d.bytes, net.now);
+    let found = net.nodes[0].index.source_results(file, 0, 0, net.now);
+    assert_eq!(found.len(), 1, "stored");
+    let tags = &found[0].tags;
+    let count = |n: &[u8]| {
+        tags.iter()
+            .filter(|x| x.name.as_bytes().starts_with(n))
+            .count()
+    };
+    assert_eq!(count(t::SOURCEIP), 1, "{tags:?}");
+    assert_eq!(count(t::ENCRYPTION), 1, "{tags:?}");
+    let r = source_result(UInt128::new(1), tags).unwrap();
+    assert_eq!(r.ip, *net.addrs[1].ip(), "the packet's address");
+    let mut twice = tags.clone();
+    twice.push(Tag::new(
+        TagName::Str(t::SOURCEIP.to_vec()),
+        TagValue::int(0x0102_0304),
+    ));
+    assert!(source_result(UInt128::new(1), &twice).is_none());
 }
 
 /// A firewalled source published through its buddy (`TAG_SOURCETYPE` 3,
@@ -1703,7 +1778,7 @@ fn udp_open_means_direct_callbacks_and_no_buddy() {
     let later = plain.now + 400;
     assert_eq!(plain.nodes[0].direct_callback(later), None);
     assert!(
-        plain.nodes[0].buddy_search(false, later).is_some(),
+        plain.nodes[0].buddy_search(false, true, later).is_some(),
         "needs a buddy"
     );
 
@@ -1723,7 +1798,7 @@ fn udp_open_means_direct_callbacks_and_no_buddy() {
     t.result(true, false, c.ip, 4672, 4672, later);
     assert_eq!(net.nodes[0].direct_callback(later), Some(Some(4672)));
     assert!(
-        net.nodes[0].buddy_search(false, later).is_none(),
+        net.nodes[0].buddy_search(false, true, later).is_none(),
         "no buddy needed"
     );
 }
@@ -1972,6 +2047,19 @@ fn kad_1_firewall_checks_are_answered() {
         .events
         .iter()
         .any(|e| matches!(e, Event::FirewallCheck { .. })));
+    // A Kad 2 check without our receiver key is dropped (aMule-org #2536):
+    // it would have us dial whatever address it claims to come from.
+    let plain2 = KadPacket::Firewalled2Req {
+        tcp_port: 4711,
+        user_hash: UInt128::new(1),
+        connect_options: 3,
+    };
+    let out = net.nodes[0].handle(b, &plain2.to_datagram(), now);
+    assert!(out.send.iter().all(|d| d.to != b) || out.send.is_empty());
+    assert!(!out
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::FirewallCheck { .. })));
 }
 
 /// `HasLostConnection`: nothing heard for `DISCONNECT_DELAY` after having
@@ -2084,4 +2172,48 @@ fn a_keyword_results_aich_root_is_a_checked_candidate() {
     assert_eq!(run(1, &[(1, 9)], true), None, "one publisher");
     assert_eq!(run(4, &[(2, 9), (2, 8)], true), None, "competing hashes");
     assert_eq!(run(0, &[(2, 9)], true), None, "no publisher count");
+}
+
+/// `AnsweringNodes` (aMule-org #2555): a keyword store is answered once per
+/// packet of 50 files (at most three), so its answers are divided by its
+/// packets before they are held against the ten nodes it wants; other
+/// publishes count each answer.
+#[test]
+fn keyword_store_answers_count_nodes() {
+    use crate::search::{Search, SearchKind};
+    let files = |n: u128| {
+        (0..n)
+            .map(|i| (UInt128::new(i), Vec::new()))
+            .collect::<Vec<_>>()
+    };
+    for (n, answers, nodes) in [
+        (1, 7, 7),
+        (50, 7, 7),
+        (51, 14, 7),
+        (150, 21, 7),
+        (151, 21, 7),
+    ] {
+        let mut s = Search::new(
+            1,
+            SearchKind::StoreKeyword { files: files(n) },
+            UInt128::new(1),
+            0,
+        );
+        for _ in 0..answers {
+            s.publish_answered();
+        }
+        assert_eq!(s.answering_nodes(), nodes, "{n} files");
+    }
+    let mut s = Search::new(
+        1,
+        SearchKind::StoreSource {
+            tags: Vec::new(),
+            size: 1,
+        },
+        UInt128::new(1),
+        0,
+    );
+    s.publish_answered();
+    s.publish_answered();
+    assert_eq!(s.answering_nodes(), 2);
 }

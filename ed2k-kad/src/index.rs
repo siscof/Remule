@@ -657,12 +657,17 @@ impl Index {
                 list.retain_mut(|e| {
                     if e.entry.lifetime < now {
                         e.release(tracking);
-                        false
-                    } else {
-                        e.clean_publishers(tracking, now);
-                        k_total += 1;
-                        true
+                        return false;
                     }
+                    e.clean_publishers(tracking, now);
+                    // A tracked entry whose last publisher went is gone
+                    // too (aMule-org #2771): nobody vouches for it.
+                    if e.publishers.as_ref().is_some_and(VecDeque::is_empty) {
+                        e.release(tracking);
+                        return false;
+                    }
+                    k_total += 1;
+                    true
                 });
                 !list.is_empty()
             });
@@ -882,6 +887,9 @@ impl Index {
                     if version >= 3 {
                         read_tracking(&mut r, &mut e, version >= 4, &mut self.tracking, now)?;
                     }
+                    // Saved with no publisher left (aMule before #2771 did):
+                    // read past, not kept.
+                    let unvouched = e.publishers.as_ref().is_some_and(VecDeque::is_empty);
                     for t in read_kad_list(&mut r, true)? {
                         if t.name.is(tag::FILENAME) {
                             if e.entry.common_name().is_empty() {
@@ -893,6 +901,10 @@ impl Index {
                             address_tag(&mut e.entry, &t);
                             e.entry.add_tag(t);
                         }
+                    }
+                    if unvouched {
+                        e.release(&mut self.tracking);
+                        continue;
                     }
                     self.add_keyword(key, source, e, now);
                 }

@@ -123,20 +123,19 @@ impl Contact {
 /// (first octets, prefix length) of a range.
 type Range = ([u8; 4], u32);
 
-/// `reserved_ranges` (NetworkFunctions.cpp), from RFC 3330.
-const RESERVED: [Range; 13] = [
-    // (14/8 and 24/8 are ordinary addresses, per RFC 3330.)
+/// `reserved_ranges` (NetworkFunctions.cpp): special-purpose blocks from
+/// the IANA registry (RFC 6890), and multicast. RFC 3330 also listed 39/8,
+/// 128.0/16, 191.255/16 and 223.255.255/24 as reserved, but they have been
+/// allocated since (39/8 holds Chinese and Pakistani broadband), and
+/// aMule-org accepts them (#2532).
+const RESERVED: [Range; 9] = [
     ([0, 0, 0, 0], 8),
-    ([39, 0, 0, 0], 8),
     ([127, 0, 0, 0], 8),
-    ([128, 0, 0, 0], 16),
     ([169, 254, 0, 0], 16),
-    ([191, 255, 0, 0], 16),
     ([192, 0, 0, 0], 24),
     ([192, 0, 2, 0], 24),
     ([192, 88, 99, 0], 24),
     ([198, 18, 0, 0], 15),
-    ([223, 255, 255, 0], 24),
     ([224, 0, 0, 0], 4),
     ([240, 0, 0, 0], 4),
 ];

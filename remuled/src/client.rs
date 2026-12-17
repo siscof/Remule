@@ -191,6 +191,8 @@ pub struct ClientConfig {
     /// The message filter (`FilterMessages` and the rest).
     pub chat: remule_core::chat::ChatPrefs,
     /// `VerboseDebug`: our debug lines logged too.
+    /// `/eMule/LogLevel`: 0 DEBUG, 1 INFO, 2 WARN, 3 ERROR.
+    pub log_level: u8,
     pub verbose: bool,
     /// `VerboseDebugLogfile`: debug lines kept out of the EC log.
     pub verbose_logfile: bool,
@@ -240,6 +242,12 @@ pub struct ClientConfig {
     /// `AutoRescanSharedDirs`: the shared folders watched, and reloaded
     /// after changes ([`crate::dir_watch`]).
     pub auto_rescan: bool,
+    /// `/eMule/KadMaxSourcePublishes`, `KadMaxKeywordPublishes`: the caps
+    /// on the Kad publish slots (aMule-org #2650; 12 and 8).
+    pub kad_max_publishes: (usize, usize),
+    /// `/MediaMetadata/Enabled`: the shared files' media metadata read by
+    /// aMule's helper ([`crate::media_probe`]).
+    pub media_metadata: bool,
     /// `FollowSymlinksInShares`: links in the shared folders are followed,
     /// to files and, below recursive roots, to folders.
     pub follow_symlinks: bool,
@@ -616,6 +624,21 @@ struct EcInputs<'a> {
     overhead: remule_net::overhead::Totals,
 }
 
+/// `GetFileCount() != 0`, which the buddy search waits for (aMule-org
+/// #2459): aMule's shared list has its part files from a download's start,
+/// so a client that only downloads has one.
+pub(crate) fn has_shared_file(complete_shared: usize, downloads: usize) -> bool {
+    complete_shared > 0 || downloads > 0
+}
+
+/// `IsFirewalledKadUDP` (aMule-org #2599): what Kad Info and EC tell of
+/// Kad's UDP: firewalled while not connected, and until the UDP test has a
+/// verified answer, as TCP reads firewalled until two peers confirm it.
+/// Only what is told: the protocol keeps its own reading.
+pub(crate) fn kad_udp_firewalled(connected: bool, verified: bool, firewalled: bool) -> bool {
+    !connected || !verified || firewalled
+}
+
 /// The client as the EC replies tell it.
 fn ec_status(i: EcInputs<'_>) -> Status {
     let session = i.statistics.session();
@@ -661,7 +684,11 @@ fn ec_status(i: EcInputs<'_>) -> Status {
         Some(snap) => KadStatus {
             connected: snap.connected,
             firewalled: snap.firewalled,
-            udp_firewalled: snap.udp_firewalled,
+            udp_firewalled: kad_udp_firewalled(
+                snap.connected,
+                snap.udp_verified,
+                snap.udp_firewalled,
+            ),
             id,
             public_ip: snap.public_ip,
             users: snap.estimated_users,
@@ -689,6 +716,8 @@ fn ec_status(i: EcInputs<'_>) -> Status {
     let downloads = i.download_ids.view(&files, &i.c.temp);
     Status {
         only_uploading_clients: i.c.ec.as_ref().is_some_and(|e| e.only_uploading_clients),
+        // Set by the loop from the media worker.
+        media_available: false,
         // `GetNetworkED2K`, `GetNetworkKademlia`, as now set.
         ed2k_enabled: i.c.ec.as_ref().map_or(!i.c.servers.is_empty(), |e| e.ed2k),
         kad_enabled: i.c.ec.as_ref().map_or(i.c.kad.is_some(), |e| e.kad),
@@ -1036,6 +1065,28 @@ fn allocate_in_background(path: PathBuf, size: u64) {
 
 /// `IsFileExisting`, then a new download in the temp directory. `None`
 /// (logged as aMule logs it) when nothing is to be done.
+/// The folders configured to be shared, unexpanded (the explicit ones and
+/// the recursive roots), the incoming folder and the categories' folders:
+/// what `CSharedDirWatcher::RegisterAllPaths` watches, whether they exist
+/// or not.
+fn configured_folders(
+    config: &std::path::Path,
+    r: &crate::ec_shared::ReloadDirs,
+) -> Vec<std::path::PathBuf> {
+    let intents = crate::config::shared_dir_intents(config);
+    let mut out: Vec<std::path::PathBuf> = intents
+        .explicit
+        .iter()
+        .chain(&intents.recursive)
+        .map(std::path::PathBuf::from)
+        .collect();
+    if let Some((_, incoming)) = &r.incoming {
+        out.push(incoming.clone());
+    }
+    out.extend(r.categories.iter().cloned());
+    out
+}
+
 /// `ProcessED2K` and `SendListToServer`: the files not yet offered, once
 /// the server's advertisement came or was waited for long enough
 /// (`CanPublishOfferFiles`), at its pace when it came (`legacy_due`, a
@@ -1434,6 +1485,17 @@ pub async fn run(
     } else {
         None
     };
+    // Media metadata, read by aMule's helper off the loop.
+    let media_state = std::sync::Arc::new(crate::media_probe::MediaState::default());
+    media_state
+        .enabled
+        .store(c.media_metadata, std::sync::atomic::Ordering::SeqCst);
+    let media_jobs = shares.as_ref().map(|s| {
+        let helper = std::env::current_exe()
+            .ok()
+            .and_then(|exe| crate::media_probe::detect(&exe));
+        crate::media_probe::start(s.clone(), media_state.clone(), helper)
+    });
     let mut wanted: Vec<(Md4Hash, u64)> = files.iter().map(|f| (f.hash(), f.size())).collect();
     // `CCanceledFileList`: the downloads the user cancelled.
     let mut canceled = Canceled::load(&c.config);
@@ -1516,7 +1578,7 @@ pub async fn run(
     }
     crate::http::set_interface(c.egress.interface.clone());
     crate::http::set_proxy(c.egress.proxy.get());
-    crate::applog::set_verbose(c.verbose);
+    crate::applog::set_level(c.log_level);
     crate::applog::set_enabled_categories(&c.debug_categories);
     // `CIP2Country`: read with `GeoIPEnabled` on, fetched when missing,
     // and checked for a new one every week with `GeoIPAutoUpdate`.
@@ -1699,6 +1761,19 @@ pub async fn run(
         queue, uploader, dc, listener, cmd_rx, rep_tx,
     ));
     let mut publisher = Publisher::new();
+    (publisher.max_source_slots, publisher.max_keyword_slots) = c.kad_max_publishes;
+    // `LoadPublishTimes`: when each keyword is due again, kept across
+    // restarts (aMule-org #2510).
+    let keyword_times = c.config.join(remule_core::publish::KEYWORD_TIMES_FILE);
+    let mut next_keyword_save = Instant::now() + Duration::from_secs(30 * 60);
+    if let Ok(b) = std::fs::read(&keyword_times) {
+        if !publisher.load_keyword_times(&b, unix_now().into()) {
+            debug!(
+                "{} is damaged or newer; keeping what was read",
+                remule_core::publish::KEYWORD_TIMES_FILE
+            );
+        }
+    }
     if let Some(s) = &shares {
         publisher.update_keywords(&s.lock().unwrap_or_else(|e| e.into_inner()));
     }
@@ -2842,6 +2917,36 @@ pub async fn run(
                             }
                         }
                     }
+                    Some(Control::MediaRefresh { hashes, reply }) => {
+                        // `MaybeScheduleMediaProbe(Refresh)`: an audio or
+                        // video file shared whole, whatever it has.
+                        let jobs: crate::media_probe::Refresh = match &shares {
+                            Some(s) => {
+                                let s = s.lock().unwrap_or_else(|e| e.into_inner());
+                                s.files()
+                                    .into_iter()
+                                    .filter(|(f, _)| hashes.is_empty() || hashes.contains(&f.hash))
+                                    .filter(|(f, _)| crate::media_probe::is_candidate(&f.name))
+                                    .map(|(f, p)| (f.hash, p.to_path_buf()))
+                                    .collect()
+                            }
+                            None => Vec::new(),
+                        };
+                        let n = jobs.len() as u32;
+                        if hashes.is_empty() {
+                            info!("Re-extracting media metadata for {n} shared files");
+                        }
+                        if n > 0 {
+                            if let Some(tx) = &media_jobs {
+                                let _ = tx.send(jobs);
+                            }
+                        }
+                        let _ = reply.send(n);
+                    }
+                    Some(Control::Ban { ip, ban }) => {
+                        info!("{} client {ip} for uploads, as asked by an external connection.", if ban { "Banned" } else { "Unbanned" });
+                        let _ = cmd.send(Command::Ban { ip, ban });
+                    }
                     Some(Control::ClientHistory(reply)) => {
                         let (tx, rx) = oneshot::channel();
                         if cmd.send(Command::CreditHistory(tx)).is_ok() {
@@ -3069,6 +3174,7 @@ pub async fn run(
                         }
                     }
                     Some(Control::Switches(s)) => {
+                        media_state.enabled.store(s.media_metadata, std::sync::atomic::Ordering::SeqCst);
                         c.new_files_paused = s.new_files_paused;
                         c.add_servers_from_server = s.add_servers_from_server;
                         c.add_servers_from_client = s.add_servers_from_client;
@@ -3097,9 +3203,10 @@ pub async fn run(
                         c.alloc_full = s.alloc_full;
                         c.sparse = s.sparse;
                         crate::applog::set_verbose_logfile(s.verbose_logfile);
-                        if c.verbose != s.verbose {
+                        if c.log_level != s.log_level {
                             c.verbose = s.verbose;
-                            crate::applog::set_verbose(s.verbose);
+                            c.log_level = s.log_level;
+                            crate::applog::set_level(s.log_level);
                         }
                         if (c.online_sig, c.online_sig_every) != (s.online_sig, s.online_sig_every) {
                             c.online_sig = s.online_sig;
@@ -3461,7 +3568,16 @@ pub async fn run(
                 // a reload once quiet.
                 if c.auto_rescan {
                     if let Some(s) = &shares {
-                        let dirs = s.lock().unwrap_or_else(|e| e.into_inner()).dirs().to_vec();
+                        let mut dirs = s.lock().unwrap_or_else(|e| e.into_inner()).dirs().to_vec();
+                        // The configured folders too, those missing among
+                        // them seen when they come back (aMule-org #2737).
+                        if dir_watch.looks_now(now) {
+                            for d in configured_folders(&c.config, &reload_dirs) {
+                                if !dirs.contains(&d) {
+                                    dirs.push(d);
+                                }
+                            }
+                        }
                         if dir_watch.poll(&dirs, now) {
                             info!("Shared folders changed: reloading shared files");
                             shared_state.handle(
@@ -3560,6 +3676,8 @@ pub async fn run(
                                 overhead: c.overhead.totals(),
                             });
                             status.overhead_rate = overhead_rate.sample(&status.overhead);
+                            status.media_available = media_jobs.is_some()
+                                && media_state.available.load(std::sync::atomic::Ordering::SeqCst);
                             // The clients: the upload slots, the peers
                             // waiting for one and the sources' peers, each file by its ECID (a
                             // download's, else the shared file's).
@@ -3672,7 +3790,9 @@ pub async fn run(
                                         && (f.sources as u32) < max_udp)
                                     .map(|f| crate::global_sources::Wanted { hash: f.hash, size: f.size })
                                     .collect();
-                                if let Some(ask) = global_sources.send(now, &downloads, server_list.entries(), connected_addr) {
+                                let unix = u64::from(unix_now());
+                                let wait = |e: &ed2k_formats::server_met::ServerInfo| server_stats.awaits_first_status(e, unix);
+                                if let Some(ask) = global_sources.send_skipping(now, &downloads, server_list.entries(), connected_addr, &wait) {
                                     u.send(&ask.packet, &ask.server, server_crypt_ip(&c, public_ip)).await;
                                 }
                             }
@@ -3734,6 +3854,15 @@ pub async fn run(
                     let publishes = {
                         let mut sh = sh.lock().unwrap_or_else(|e| e.into_inner());
                         publisher.update_keywords(&sh);
+                        // Saved every 30 minutes, as aMule saves it with
+                        // known.met, and at shutdown.
+                        if Instant::now() >= next_keyword_save {
+                            next_keyword_save = Instant::now() + Duration::from_secs(30 * 60);
+                            let b = publisher.keyword_times_file(unix_now().into());
+                            if let Err(e) = remule_core::shared::write_safe(&keyword_times, &b) {
+                                warn!("Error while saving {}: {e}", remule_core::publish::KEYWORD_TIMES_FILE);
+                            }
+                        }
                         let mut p = publisher.kad_publish(
                             &mut sh,
                             running,
@@ -3814,7 +3943,9 @@ pub async fn run(
                 // not be answered (`!IsClientCryptLayerRequired`).
                 let may_find_buddy = !c.obfuscation.required();
                 if let (Some(k), Some(_), true) = (&kad_node, kad_connected, may_find_buddy) {
-                    if k.handle.buddy_search(own_buddy.is_some()).await.is_some() {
+                    let shared = shares.as_ref().map_or(0, |s| s.lock().unwrap_or_else(|e| e.into_inner()).shared_count());
+                    let sharing = has_shared_file(shared, wanted.len());
+                    if k.handle.buddy_search(own_buddy.is_some(), sharing).await.is_some() {
                         info!("[{:>5}s] Kad: looking for a buddy", t.as_secs());
                     }
                 }
@@ -3894,6 +4025,18 @@ pub async fn run(
     if c.remember_searches && c.ec.is_some() {
         if let Err(e) = store_searches(&c.config, &searches.stored()) {
             warn!("IO error while saving {STORED_SEARCHES}: {e}");
+        }
+    }
+    // `SaveKeywordPublishTimes`, at shutdown.
+    if shares.is_some() {
+        let file = c.config.join(remule_core::publish::KEYWORD_TIMES_FILE);
+        if let Err(e) =
+            remule_core::shared::write_safe(&file, &publisher.keyword_times_file(unix_now().into()))
+        {
+            warn!(
+                "Error while saving {}: {e}",
+                remule_core::publish::KEYWORD_TIMES_FILE
+            );
         }
     }
     // ~CServerList: written at every shutdown while eD2k is on (a client

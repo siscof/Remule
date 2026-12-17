@@ -687,7 +687,8 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         endgame: conf_int(&conf, "/eMule/Endgame").is_none_or(|v| v != 0),
         see_shares: conf_int(&conf, "/eMule/SeeShare").map_or(2, |v| v.clamp(0, 2) as u8),
         chat: chat_prefs(&conf),
-        verbose: conf_int(&conf, "/eMule/VerboseDebug").is_some_and(|v| v != 0),
+        verbose: conf_log_level(&conf) == 0,
+        log_level: conf_log_level(&conf),
         verbose_logfile: conf_int(&conf, "/eMule/VerboseDebugLogfile").is_some_and(|v| v != 0),
         // `/Debug/Cat_<name>`, each off unless set on.
         debug_categories: crate::applog::CATEGORIES
@@ -730,6 +731,18 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         kad_protocol10: conf_int(&conf, "/eMule/KadProtocol10").is_none_or(|v| v != 0),
         share_hidden: conf_int(&conf, "/eMule/ShareHiddenFiles").is_some_and(|v| v != 0),
         auto_rescan: conf_int(&conf, "/eMule/AutoRescanSharedDirs").is_none_or(|v| v != 0),
+        media_metadata: conf_int(&conf, "/MediaMetadata/Enabled").is_none_or(|v| v != 0),
+        // `KAD_SOURCE_PUBLISH_SLOTS.Clamp`: 3 to 32; keywords 2 to 32.
+        kad_max_publishes: {
+            use remule_core::publish::{KEYWORD_SLOTS, SOURCE_SLOTS};
+            let get = |k: &str, (min, def, max): (usize, usize, usize)| {
+                conf_int(&conf, k).map_or(def, |v| (v.max(0) as usize).clamp(min, max))
+            };
+            (
+                get("/eMule/KadMaxSourcePublishes", SOURCE_SLOTS),
+                get("/eMule/KadMaxKeywordPublishes", KEYWORD_SLOTS),
+            )
+        },
         follow_symlinks: follow_symlinks(&conf),
         ipfilter_auto_update: ipfilter_auto_update(&conf),
         new_auto_up: conf_int(&conf, "/eMule/UAPPref").is_none_or(|v| v != 0),
@@ -1081,4 +1094,21 @@ fn ec_settings(
         // Read with the client, which supplies what amule.conf does not.
         prefs: Default::default(),
     })
+}
+
+/// `/eMule/LogLevel` by name (`debug`, `info`, `warn`, `error`; INFO when
+/// unknown); without it, `VerboseDebug=1` is DEBUG (aMule-org #2819).
+pub fn conf_log_level(conf: &ConfFile) -> u8 {
+    match conf
+        .get("/eMule/LogLevel")
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("debug") => 0,
+        Some("warn") => 2,
+        Some("error") => 3,
+        Some(_) => 1,
+        None if conf_int(conf, "/eMule/VerboseDebug").is_some_and(|v| v != 0) => 0,
+        None => 1,
+    }
 }

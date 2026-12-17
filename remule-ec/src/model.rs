@@ -949,6 +949,9 @@ pub struct CorePrefs {
     pub max_sources_per_file: u32,
     /// The upload slot allocation, KiB/s (`GetSlotAllocation`).
     pub slot_allocation: u32,
+    /// More upload slots while the upload is below the limit
+    /// (`ExtraUploadSlots`, aMule-org's since #2902).
+    pub extra_upload_slots: bool,
     pub autoconnect: bool,
     pub reconnect: bool,
     pub ed2k: bool,
@@ -988,6 +991,7 @@ impl CorePrefs {
             max_connections: int(EC_TAG_CONN_MAX_CONN) as u32,
             max_sources_per_file: int(EC_TAG_CONN_MAX_FILE_SOURCES) as u32,
             slot_allocation: int(EC_TAG_CONN_SLOT_ALLOCATION) as u32,
+            extra_upload_slots: flag(EC_TAG_CONN_EXTRA_UPLOAD_SLOTS),
             autoconnect: flag(EC_TAG_CONN_AUTOCONNECT),
             reconnect: flag(EC_TAG_CONN_RECONNECT),
             ed2k: flag(EC_TAG_NETWORK_ED2K),
@@ -1027,6 +1031,10 @@ impl CorePrefs {
                     .with(Tag::int(
                         EC_TAG_CONN_SLOT_ALLOCATION,
                         self.slot_allocation.into(),
+                    ))
+                    .with(flag(
+                        EC_TAG_CONN_EXTRA_UPLOAD_SLOTS,
+                        self.extra_upload_slots,
                     ))
                     .with(flag(EC_TAG_CONN_AUTOCONNECT, self.autoconnect))
                     .with(flag(EC_TAG_CONN_RECONNECT, self.reconnect))
@@ -1664,6 +1672,9 @@ pub struct TweakPrefs {
     /// New connections allowed every five seconds.
     pub max_conn_per_five: u32,
     pub verbose: bool,
+    /// The log level, 0 DEBUG, 1 INFO, 2 WARN, 3 ERROR (aMule-org's
+    /// `LogLevel`); `None` for a daemon that tells only verbose.
+    pub log_level: Option<u8>,
     /// Bytes kept per download before writing.
     pub file_buffer: u32,
     /// The cap on all downloads' write buffers, MiB; `None` when the
@@ -1692,6 +1703,9 @@ impl TweakPrefs {
         TweakPrefs {
             max_conn_per_five: int(EC_TAG_CORETW_MAX_CONN_PER_FIVE),
             verbose: page.is_some_and(|c| c.child(EC_TAG_CORETW_VERBOSE).is_some()),
+            log_level: page
+                .and_then(|c| c.child(EC_TAG_CORETW_LOG_LEVEL))
+                .map(|t| t.as_int().min(3) as u8),
             file_buffer: int(EC_TAG_CORETW_FILEBUFFER),
             write_buffer_limit_mib: page
                 .and_then(|c| c.child(EC_TAG_CORETW_WRITE_BUFFER_LIMIT_MIB))
@@ -1730,7 +1744,10 @@ impl TweakPrefs {
         let int = |t: u16, v: u32| Tag::int(t, v.into());
         let mut t = Tag::empty(EC_TAG_PREFS_CORETWEAKS)
             .with(int(EC_TAG_CORETW_MAX_CONN_PER_FIVE, self.max_conn_per_five))
-            .with(Tag::int(EC_TAG_CORETW_VERBOSE, self.verbose.into()))
+            .with(Tag::int(
+                EC_TAG_CORETW_VERBOSE,
+                self.log_level.map_or(self.verbose, |l| l == 0).into(),
+            ))
             .with(int(EC_TAG_CORETW_FILEBUFFER, self.file_buffer))
             .with(int(EC_TAG_CORETW_UL_QUEUE, self.upload_queue))
             .with(int(
@@ -1760,6 +1777,9 @@ impl TweakPrefs {
                     self.verbose_logfile_only.into(),
                 ))
                 .with(list);
+        }
+        if let Some(l) = self.log_level {
+            t = t.with(Tag::int(EC_TAG_CORETW_LOG_LEVEL, l.into()));
         }
         t
     }
@@ -3133,6 +3153,19 @@ impl Client {
             .with(Tag::int(EC_TAG_CLIENT, ecid.into()))
             .with(Tag::hash(EC_TAG_PARTFILE, file));
         check(self.request(&p)?).map(drop)
+    }
+
+    /// One client, by ECID, banned for uploads (`EC_OP_CLIENT_BAN`) or its
+    /// ban lifted (`EC_OP_CLIENT_UNBAN`), for a daemon that echoed
+    /// `EC_TAG_CAN_CLIENT_BAN` at login; the daemon says why when it
+    /// cannot (the client is gone).
+    pub fn ban_client(&mut self, ecid: u32, ban: bool) -> Result<(), Error> {
+        let op = if ban {
+            EC_OP_CLIENT_BAN
+        } else {
+            EC_OP_CLIENT_UNBAN
+        };
+        check(self.request(&Packet::new(op).with(Tag::int(EC_TAG_CLIENT, ecid.into())))?).map(drop)
     }
 
     /// The Kad lookups running and ended lately (`EC_OP_GET_KAD_LOOKUPS`),

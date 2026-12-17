@@ -55,6 +55,9 @@ enum Conv {
     Scale(u64),
     /// `GeoIPSource`: stored by name, carried as its number.
     GeoipSource,
+    /// `LogLevel`: stored by name (`debug`, `info`, `warn`, `error`),
+    /// carried as its number, 0 to 3.
+    LogLevel,
 }
 
 /// Who may change it.
@@ -198,6 +201,14 @@ const ROWS: &[Row] = &[
         Int,
         "/eMule/SlotAllocation",
         I(10),
+        Rw,
+    ),
+    row(
+        CONN,
+        EC_TAG_CONN_EXTRA_UPLOAD_SLOTS,
+        Flag,
+        "/eMule/ExtraUploadSlots",
+        I(0),
         Rw,
     ),
     row(CONN, EC_TAG_CONN_TCP_PORT, Int, "/eMule/Port", I(4662), Rw),
@@ -804,7 +815,7 @@ const ROWS: &[Row] = &[
         I(1),
         Rw,
     ),
-    // No media probe is built in.
+    // Whether aMule's media helper was found (set by the daemon).
     row(
         FILES,
         EC_TAG_FILES_MEDIA_METADATA_AVAILABLE,
@@ -992,14 +1003,20 @@ const ROWS: &[Row] = &[
         I(50),
         Rw,
     ),
-    row(
-        TWEAKS,
-        EC_TAG_CORETW_VERBOSE,
-        Flag,
-        "/eMule/VerboseDebug",
-        I(0),
-        Rw,
+    // `LogLevel` (aMule-org #2819): the lowest severity written; it
+    // replaces the verbose switch, which follows it (DEBUG is verbose).
+    conv(
+        row(
+            TWEAKS,
+            EC_TAG_CORETW_LOG_LEVEL,
+            Int,
+            "/eMule/LogLevel",
+            S("info"),
+            Rw,
+        ),
+        Conv::LogLevel,
     ),
+    row(TWEAKS, EC_TAG_CORETW_VERBOSE, Flag, "", I(0), Rw),
     row(
         TWEAKS,
         EC_TAG_CORETW_VERBOSE_LOGFILE,
@@ -1229,6 +1246,10 @@ pub struct Category {
     pub prio: u8,
 }
 
+/// `CPreferences::MaxCategories`: the categories there may be, the default
+/// one included.
+pub const MAX_CATEGORIES: usize = 99;
+
 /// What a category command answers.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CategoryResult {
@@ -1262,6 +1283,30 @@ fn geoip_source(name: &str) -> u64 {
         _ => 0,
     }
 }
+
+/// `LogLevelFromSetting`: an unknown name is INFO.
+fn log_level(name: &str) -> u64 {
+    match name.to_ascii_lowercase().as_str() {
+        "debug" => LOG_DEBUG,
+        "warn" => 2,
+        "error" => 3,
+        _ => LOG_INFO,
+    }
+}
+
+/// `LogLevelSettingName`
+fn log_level_name(n: u64) -> &'static str {
+    match n {
+        LOG_DEBUG => "debug",
+        2 => "warn",
+        3 => "error",
+        _ => "info",
+    }
+}
+
+/// `LogLevel::Debug`, `LogLevel::Info`
+pub const LOG_DEBUG: u64 = 0;
+pub const LOG_INFO: u64 = 1;
 
 fn geoip_name(n: u64) -> &'static str {
     match n {
@@ -1324,14 +1369,18 @@ pub struct Switches {
     pub share_exclude: remule_core::share_exclude::ShareExclude,
     /// `/eMule/UAPPref`
     pub new_auto_up: bool,
+    /// `/MediaMetadata/Enabled`
+    pub media_metadata: bool,
     /// `/eMule/DAPPref`
     pub new_auto_down: bool,
     /// `/eMule/AllocateFullFile`
     pub alloc_full: bool,
     /// `/eMule/CreateSparseFiles` (EC carries its opposite).
     pub sparse: bool,
-    /// `/eMule/VerboseDebug`
+    /// `LogLevel` DEBUG (what `VerboseDebug` meant).
     pub verbose: bool,
+    /// `/eMule/LogLevel`: 0 DEBUG, 1 INFO, 2 WARN, 3 ERROR.
+    pub log_level: u8,
     /// `/eMule/VerboseDebugLogfile`
     pub verbose_logfile: bool,
     /// `/Obfuscation/IsClientCryptLayerSupported` and the rest.
@@ -1369,6 +1418,18 @@ impl PrefStore {
             let stored = (!r.key.is_empty()).then(|| conf.get(r.key)).flatten();
             let v = match (r.conv, r.def) {
                 (Conv::GeoipSource, S(d)) => Val::I(geoip_source(stored.unwrap_or(d))),
+                (Conv::LogLevel, S(d)) => Val::I(match stored {
+                    Some(name) => log_level(name),
+                    // `VerboseDebug=1` with no `LogLevel` loads as DEBUG.
+                    None if conf
+                        .get("/eMule/VerboseDebug")
+                        .and_then(ed2k_formats::amule_conf::parse_long)
+                        .is_some_and(|v| v != 0) =>
+                    {
+                        LOG_DEBUG
+                    }
+                    None => log_level(d),
+                }),
                 (_, S(d)) => Val::S(stored.unwrap_or(d).to_owned()),
                 (c, I(d)) => {
                     let n = stored
@@ -1393,6 +1454,7 @@ impl PrefStore {
             listening: runtime.listening,
             categories: load_categories(conf),
         };
+        s.sync_verbose();
         // What is in use where amule.conf says nothing.
         let fill = |s: &mut PrefStore, tag: u16, key: &str, v: Val| {
             if conf.get(key).is_none() {
@@ -1502,6 +1564,16 @@ impl PrefStore {
     /// `EC_OP_CREATE_CATEGORY`: a new category, its folder inside the
     /// allowed roots (none given: the incoming folder).
     pub fn create_category(&mut self, t: &Tag) -> CategoryResult {
+        // `CPreferences::MaxCategories` (aMule-org #2766): 99, the default
+        // one included, where the GUIs stop; past 255 an index would wrap
+        // onto the default category.
+        if self.categories.len() >= MAX_CATEGORIES {
+            return CategoryResult::Refused {
+                index: None,
+                folder: None,
+                message: "Only 99 categories are supported.",
+            };
+        }
         let mut new = Self::category_of(t);
         if !new.path.is_empty() {
             match self.allowed(&new.path) {
@@ -1693,10 +1765,12 @@ impl PrefStore {
                 self.int(EC_TAG_DIRECTORIES_EXCLUDE_REGEX) != 0,
             ),
             new_auto_up: self.int(EC_TAG_FILES_NEW_AUTO_UL_PRIO) != 0,
+            media_metadata: self.media_metadata_enabled(),
             new_auto_down: self.int(EC_TAG_FILES_NEW_AUTO_DL_PRIO) != 0,
             alloc_full: self.int(EC_TAG_FILES_ALLOC_FULL_SIZE) != 0,
             sparse: self.int(EC_TAG_FILES_CREATE_NORMAL) == 0,
-            verbose: self.int(EC_TAG_CORETW_VERBOSE) != 0,
+            verbose: self.log_level() == LOG_DEBUG,
+            log_level: self.log_level().min(3) as u8,
             verbose_logfile: self.int(EC_TAG_CORETW_VERBOSE_LOGFILE) != 0,
             obfuscation: remule_core::obfuscation::Obfuscation {
                 supported: self.int(EC_TAG_SECURITY_OBFUSCATION_SUPPORTED) != 0,
@@ -1728,6 +1802,7 @@ impl PrefStore {
             slot_allocation_kbps: self
                 .int(EC_TAG_CONN_SLOT_ALLOCATION)
                 .clamp(1, u32::MAX.into()) as u32,
+            extra_upload_slots: self.int(EC_TAG_CONN_EXTRA_UPLOAD_SLOTS) != 0,
             max_sources_per_file: usize::from(self.int(EC_TAG_CONN_MAX_FILE_SOURCES) as u16),
             max_connections: usize::from(self.int(EC_TAG_CONN_MAX_CONN) as u16),
             max_conn_per_five: usize::from(self.int(EC_TAG_CORETW_MAX_CONN_PER_FIVE) as u16),
@@ -1816,6 +1891,35 @@ impl PrefStore {
             advanced_spam: self.int(EC_TAG_MSGFILTER_ADVANCED) != 0,
             captchas: self.int(EC_TAG_MSGFILTER_CAPTCHA) != 0,
         }
+    }
+
+    /// `/eMule/LogLevel`; INFO when none is held.
+    fn log_level(&self) -> u64 {
+        match self.values.get(&EC_TAG_CORETW_LOG_LEVEL) {
+            Some(Val::I(n)) => *n,
+            _ => LOG_INFO,
+        }
+    }
+
+    /// The verbose flag told to clients that know only it: on at DEBUG.
+    fn sync_verbose(&mut self) {
+        let debug = self.log_level() == LOG_DEBUG;
+        self.values
+            .insert(EC_TAG_CORETW_VERBOSE, Val::I(debug.into()));
+    }
+
+    /// `/MediaMetadata/Enabled` set, for tests that do not read a config.
+    #[cfg(test)]
+    pub(crate) fn set_media_enabled(&mut self, on: bool) {
+        self.values
+            .insert(EC_TAG_FILES_MEDIA_METADATA_ENABLED, Val::I(on.into()));
+    }
+
+    /// `IsMediaMetadataAvailable`, as the daemon finds it: told on the
+    /// Files page (`EC_TAG_FILES_MEDIA_METADATA_AVAILABLE`).
+    pub fn set_media_available(&mut self, on: bool) {
+        self.values
+            .insert(EC_TAG_FILES_MEDIA_METADATA_AVAILABLE, Val::I(on.into()));
     }
 
     /// `/MediaMetadata/Enabled`
@@ -2150,6 +2254,31 @@ impl PrefStore {
                 }
             }
         }
+        // `ApplyLogLevel`: the level when sent; from an older client the
+        // verbose flag, on meaning DEBUG, off INFO only from DEBUG.
+        let tweaks = req.tags.iter().find(|t| t.name == TWEAKS);
+        if let Some(t) = tweaks {
+            if let Some(l) = t.child(EC_TAG_CORETW_LOG_LEVEL) {
+                let n = l.as_int();
+                self.values.insert(
+                    EC_TAG_CORETW_LOG_LEVEL,
+                    Val::I(if n <= 3 { n } else { LOG_INFO }),
+                );
+            } else if changed.contains(&EC_TAG_CORETW_VERBOSE) {
+                let level = if self.int(EC_TAG_CORETW_VERBOSE) != 0 {
+                    LOG_DEBUG
+                } else if self.log_level() == LOG_DEBUG {
+                    LOG_INFO
+                } else {
+                    self.log_level()
+                };
+                self.values.insert(EC_TAG_CORETW_LOG_LEVEL, Val::I(level));
+                if !changed.contains(&EC_TAG_CORETW_LOG_LEVEL) {
+                    changed.push(EC_TAG_CORETW_LOG_LEVEL);
+                }
+            }
+        }
+        self.sync_verbose();
         // `CheckUlDlRatio`: a low upload limit caps the download limit.
         if changed.contains(&EC_TAG_CONN_MAX_UL) || changed.contains(&EC_TAG_CONN_MAX_DL) {
             let (up, down) = (self.int(EC_TAG_CONN_MAX_UL), self.int(EC_TAG_CONN_MAX_DL));
@@ -2324,6 +2453,7 @@ impl PrefStore {
                 }
                 let text = match (r.conv, self.values.get(&tag)) {
                     (Conv::GeoipSource, Some(Val::I(n))) => geoip_name(*n).to_owned(),
+                    (Conv::LogLevel, Some(Val::I(n))) => log_level_name(*n).to_owned(),
                     (Conv::Invert, Some(Val::I(n))) => u64::from(*n == 0).to_string(),
                     (Conv::Scale(k), Some(Val::I(n))) => (n / k).to_string(),
                     (_, Some(Val::I(n))) => n.to_string(),

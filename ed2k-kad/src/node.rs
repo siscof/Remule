@@ -62,6 +62,9 @@ pub fn advertised_version(protocol10: bool) -> u8 {
 pub const TRACK_TIME: u64 = 180;
 /// `KADEMLIADISCONNECTDELAY`: no packet for this long and we are offline.
 pub const DISCONNECT_DELAY: u64 = 20 * 60;
+/// `BuddySearchRetrySeconds`: a buddy search is due again this long after
+/// the last (aMule-org #2459: 10 minutes, not 20).
+pub const BUDDY_SEARCH_RETRY: u64 = 10 * 60;
 /// `CLIENTBANTIME`: how long a flooder is ignored.
 pub const BAN_TIME: u64 = 2 * 3600;
 /// Answers per `KADEMLIA2_SEARCH_RES`.
@@ -277,6 +280,8 @@ pub struct BuddyStats {
     pub callback_requests_peak: u64,
     /// Buddy searches started.
     pub searches: u64,
+    /// Due searches held for want of a shared file (`searchesHeld`).
+    pub searches_held: u64,
     /// `KADEMLIA_FINDBUDDY_REQ` sent by them.
     pub requests_sent: u64,
     /// Offers for our buddy ID.
@@ -361,6 +366,8 @@ pub struct Kad {
     recent_lookups: crate::lookups::Recent,
     /// The time of the last tick, seconds: when a lookup stopped ended.
     last_now: u64,
+    /// What we send each node, kept under its flood limits.
+    budgets: crate::send_budget::Shared,
     by_target: HashMap<UInt128, u32>,
     next_search: u32,
     tracked: Vec<(u32, u8, u64)>,
@@ -414,6 +421,11 @@ pub struct Kad {
     /// `m_nextFindBuddy`, and the flag it sets (`SetFindBuddy`).
     next_find_buddy: u64,
     find_buddy: bool,
+    /// `CBuddyHunt`: the next buddy search is the first of a stretch
+    /// without a buddy (it looks up our BuddyID).
+    buddy_hunt_first: bool,
+    /// A due search is held, nothing being shared.
+    buddy_search_held: bool,
     /// We have a buddy, as the last buddy search was told.
     have_buddy: bool,
     /// When the buddy time was last accounted.
@@ -443,6 +455,7 @@ impl Kad {
             searches: BTreeMap::new(),
             recent_lookups: Default::default(),
             last_now: 0,
+            budgets: Default::default(),
             by_target: HashMap::new(),
             next_search: 1,
             tracked: Vec::new(),
@@ -476,6 +489,8 @@ impl Kad {
             // firewalled answer is not a false one.
             next_find_buddy: now + 5 * 60,
             find_buddy: false,
+            buddy_hunt_first: true,
+            buddy_search_held: false,
             have_buddy: false,
             buddy_accounted: None,
             callback_requests: MinutePeak::default(),
@@ -655,11 +670,21 @@ impl Kad {
     /// get `KADEMLIA_FINDBUDDY_REQ`; offers come back as
     /// [`Event::BuddyOffer`]. Not with obfuscation required (callbacks do
     /// not support it): the application does not call it then.
-    pub fn buddy_search(&mut self, have_buddy: bool, now: u64) -> Option<(u32, Vec<Datagram>)> {
+    pub fn buddy_search(
+        &mut self,
+        have_buddy: bool,
+        shared: bool,
+        now: u64,
+    ) -> Option<(u32, Vec<Datagram>)> {
+        // `CBuddyHunt::BuddyLost`: the next hunt starts at our BuddyID.
+        if self.have_buddy && !have_buddy {
+            self.buddy_hunt_first = true;
+        }
         self.have_buddy = have_buddy;
         if self.next_find_buddy <= now {
             self.find_buddy = true;
-            self.next_find_buddy = now + 20 * 60;
+            // `BuddySearchRetrySeconds` (aMule-org #2459).
+            self.next_find_buddy = now + BUDDY_SEARCH_RETRY;
         }
         if !self.find_buddy || have_buddy || !self.is_connected(now) || !self.is_firewalled(now) {
             return None;
@@ -668,10 +693,28 @@ impl Kad {
         if self.direct_callback(now).is_some() {
             return None;
         }
-        let target = UInt128::new(u128::MAX) ^ self.cfg.kad_id;
+        // With nothing shared no one calls us back: the search stays due
+        // until a file is (also when Kad connects before hashing ends).
+        if !shared {
+            if !self.buddy_search_held {
+                self.buddy_search_held = true;
+                self.stats.buddy.searches_held += 1;
+            }
+            return None;
+        }
+        self.buddy_search_held = false;
+        // `BuddySearchTarget`: our BuddyID for the first search of a hunt,
+        // so the buddy sits near the key our sources publish; a random
+        // target after, to reach other nodes.
+        let target = if self.buddy_hunt_first {
+            UInt128::new(u128::MAX) ^ self.cfg.kad_id
+        } else {
+            UInt128::new(self.rng.gen())
+        };
         // Already going: try again next time.
         let started = self.start(SearchKind::FindBuddy, target, now)?;
         self.find_buddy = false;
+        self.buddy_hunt_first = false;
         self.stats.buddy.searches += 1;
         Some(started)
     }
@@ -1176,6 +1219,8 @@ impl Kad {
         let id = self.next_search;
         self.next_search += 1;
         let mut s = Search::new(id, kind, target, now);
+        s.budgets = Some(self.budgets.clone());
+        self.set_budget_clock(now);
         let actions = s.go(&self.routing);
         self.searches.insert(id, s);
         self.by_target.insert(target, id);
@@ -1292,7 +1337,9 @@ impl Kad {
     /// (`GetTotalStoreKey`, `GetTotalStoreSrc`).
     pub fn store_counts(&self) -> (usize, usize) {
         let mut k = (0, 0);
-        for s in self.searches.values() {
+        // A publish that stopped (enough nodes took it, or none left) only
+        // waits for late answers: it holds no slot (aMule-org #2502, #2510).
+        for s in self.searches.values().filter(|s| !s.is_stopping()) {
             match s.kind {
                 SearchKind::StoreKeyword { .. } => k.0 += 1,
                 SearchKind::StoreSource { .. } => k.1 += 1,
@@ -1316,6 +1363,7 @@ impl Kad {
     pub fn tick(&mut self, now: u64) -> Output {
         let mut out = Output::default();
         self.last_now = now;
+        self.set_budget_clock(now);
         self.account_buddy_time(now);
         if self.last_contact != 0 && !self.is_connected(now) && !self.lost_told {
             self.lost_told = true;
@@ -1405,7 +1453,7 @@ impl Kad {
                     ) {
                         out.events.push(Event::SearchDone {
                             search: id,
-                            answers: s.answers,
+                            answers: s.answering_nodes(),
                             requests: s.requests,
                         });
                     }
@@ -1423,7 +1471,24 @@ impl Kad {
     // ------------------------------------------------------------ receiving
 
     /// Handle a datagram from `from`.
+    /// The budgets count with the node's time.
+    fn set_budget_clock(&self, now: u64) {
+        self.budgets.lock().unwrap_or_else(|e| e.into_inner()).now = now;
+    }
+
+    /// Lookups and stores passed over this run for want of budget
+    /// (lookups, keyword stores, source stores).
+    pub fn budget_skips(&self) -> (u64, u64, u64) {
+        let b = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            b.lookups.skipped,
+            b.keyword_stores.skipped,
+            b.source_stores.skipped,
+        )
+    }
+
     pub fn handle(&mut self, from: SocketAddrV4, datagram: &[u8], now: u64) -> Output {
+        self.set_budget_clock(now);
         let mut out = Output::default();
         let ip = ip_of(&from);
         let port = from.port();
@@ -1997,6 +2062,13 @@ impl Kad {
                 user_hash,
                 connect_options,
             } => {
+                // `DropsWithoutReceiverKey` (aMule-org #2536): it makes us
+                // dial the address it came from, on the port it names; sent
+                // from a hello exchange by clients that always obfuscate, so
+                // one without our key did not come from that address.
+                if !valid_key {
+                    return;
+                }
                 if self.cfg.tcp_firewalled
                     || (ip == self.ip_vote.get() && tcp_port == self.cfg.tcp_port)
                 {
@@ -2371,9 +2443,32 @@ impl Kad {
         };
         let mut udp_tag_pending = true;
         let (mut extra, mut extra_full) = (0u32, false);
-        for SizedTag { tag: t, bytes } in tags {
+        // The known tags skip the extra budget, so each is kept once, the
+        // first usable one (aMule-org #2542).
+        let mut kept: Vec<Vec<u8>> = Vec::new();
+        let mut first = |name: &[u8]| {
+            if kept.iter().any(|k| k == name) {
+                false
+            } else {
+                kept.push(name.to_vec());
+                true
+            }
+        };
+        for SizedTag { tag: mut t, bytes } in tags {
+            // aMule's `ReadTag` cuts a name at its first NUL, as it writes
+            // names up to it: "\xFE\0" is `TAG_SOURCEIP` to it.
+            if let TagName::Str(b) = &mut t.name {
+                if let Some(i) = b.iter().position(|&c| c == 0) {
+                    b.truncate(i);
+                }
+            }
             let n = &t.name;
-            if n.is(tag::SOURCETYPE) {
+            if n.is(tag::SOURCEIP) {
+                // Ours is the packet's address; searchers take the last
+                // one, so a publisher's would send them anywhere
+                // (aMule-org #2543).
+                continue;
+            } else if n.is(tag::SOURCETYPE) {
                 if !e.is_source {
                     e.add_tag(int_tag(tag::SOURCEIP, ip as u64));
                     e.add_tag(t);
@@ -2395,12 +2490,13 @@ impl Kad {
                     udp_tag_pending = false;
                 }
             } else if n.is(tag::SERVERIP) || n.is(tag::SERVERPORT) || n.is(tag::ENCRYPTION) {
-                if t.as_int().is_some() {
+                if t.as_int().is_some() && first(n.as_bytes()) {
                     e.add_tag(t);
                 }
             } else if n.is(tag::BUDDYHASH) || n.is(tag::IPV6) || n.is(tag::SERVINGBUDDYIPV6) {
                 if t.as_str()
                     .is_some_and(|s| s.chars().count() <= KADEMLIAMAXSOURCESTRLEN)
+                    && first(n.as_bytes())
                 {
                     e.add_tag(t);
                 }

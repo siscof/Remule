@@ -15,7 +15,7 @@
 //! twice the first path wins. Hashing is left to the caller
 //! ([`SharedFiles::hash`] is blocking), so it can run off the main task.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -65,6 +65,95 @@ pub struct ScanResult {
     pub to_hash: Vec<PathBuf>,
     /// Directories left out, and why.
     pub skipped: Vec<(PathBuf, String)>,
+}
+
+/// A file a walk found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedFile {
+    pub path: PathBuf,
+    pub name: String,
+    pub date: u32,
+    pub size: u64,
+}
+
+/// What a walk of the shared folders found on disk, before it is matched
+/// against `known.met`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanListing {
+    /// The folders shared (sorted, reserved ones left out).
+    pub dirs: Vec<PathBuf>,
+    pub files: Vec<ListedFile>,
+    /// Directories left out, and why.
+    pub skipped: Vec<(PathBuf, String)>,
+    /// Every entry the walk read, listed or left out.
+    pub seen: HashSet<PathBuf>,
+}
+
+impl ScanListing {
+    /// The walk (`AddFilesFromDirectory` over each folder): the regular,
+    /// non-empty files of each, hidden ones only with `hidden`, those
+    /// `exclude` names and, without following links, links left out.
+    /// Reads the disk only: no shared list is held meanwhile.
+    pub fn read(opts: &ScanOptions) -> ScanListing {
+        let mut out = ScanListing::default();
+        let mut dirs = opts.dirs.clone();
+        dirs.sort();
+        dirs.dedup();
+        out.dirs = dirs
+            .iter()
+            .filter(|d| !opts.reserved.iter().any(|r| same_dir(r, d)))
+            .cloned()
+            .collect();
+        for dir in dirs {
+            if opts.reserved.iter().any(|r| same_dir(r, &dir)) {
+                out.skipped.push((dir, "reserved directory".into()));
+                continue;
+            }
+            let entries = match fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(e) => {
+                    out.skipped.push((dir, e.to_string()));
+                    continue;
+                }
+            };
+            let mut paths: Vec<PathBuf> =
+                entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            paths.sort();
+            out.seen.extend(paths.iter().cloned());
+            for path in paths {
+                let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned)
+                else {
+                    continue;
+                };
+                if !opts.hidden && name.starts_with('.') {
+                    continue;
+                }
+                // `AddPathToShares`: "Excluded from shares by filter".
+                if opts.exclude.matches(&name) {
+                    continue;
+                }
+                if opts.no_follow_symlinks
+                    && fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    continue;
+                }
+                // Follows links, as a stat does; a broken link fails here.
+                let Ok(meta) = fs::metadata(&path) else {
+                    continue;
+                };
+                if !meta.is_file() || meta.len() == 0 {
+                    continue;
+                }
+                out.files.push(ListedFile {
+                    date: mtime(&meta),
+                    size: meta.len(),
+                    name,
+                    path,
+                });
+            }
+        }
+        out
+    }
 }
 
 /// `KNOWN_DUPLICATE_TTL_SECS`: a record not seen by a scan for this long
@@ -186,7 +275,7 @@ pub fn is_bare_file_name(name: &str) -> bool {
 }
 
 /// Write `data` to `path` through a temporary file (`CFile::write_safe`).
-fn write_safe(path: &Path, data: &[u8]) -> io::Result<()> {
+pub fn write_safe(path: &Path, data: &[u8]) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".new");
     let tmp = PathBuf::from(tmp);
@@ -320,80 +409,60 @@ impl SharedFiles {
             .find(|f| f.date == date && f.size == size && f.name == name)
     }
 
-    /// `FindSharedFiles` / `AddFilesFromDirectory`: list the shared
-    /// directories again. Files known from `known.met` are shared at once;
-    /// the rest are returned to hash.
+    /// `FindSharedFiles`: the folders walked and the files matched
+    /// against `known.met`, at once ([`ScanListing::read`] then
+    /// [`SharedFiles::apply_listing`]).
     pub fn scan(&mut self, opts: &ScanOptions, now: u32) -> ScanResult {
-        self.shared.clear();
-        let mut result = ScanResult::default();
-        let mut dirs = opts.dirs.clone();
-        dirs.sort();
-        dirs.dedup();
-        self.dirs = dirs
+        let listing = ScanListing::read(opts);
+        self.apply_listing(listing, now)
+    }
+
+    /// What a walk of the folders found ([`ScanListing::read`], done
+    /// without the shared list, which peers and clients keep using
+    /// meanwhile, aMule-org #2731) matched against `known.met`: the
+    /// files known shared, the others to hash.
+    pub fn apply_listing(&mut self, listing: ScanListing, now: u32) -> ScanResult {
+        // Shared while the walk ran (a download completed, a file renamed
+        // over EC) where the walk did not look: kept, if still there.
+        let during: Vec<(Md4Hash, PathBuf)> = self
+            .shared
             .iter()
-            .filter(|d| !opts.reserved.iter().any(|r| same_dir(r, d)))
-            .cloned()
+            .filter(|(_, p)| !listing.seen.contains(*p))
+            .map(|(h, p)| (*h, p.clone()))
             .collect();
-        for dir in dirs {
-            if opts.reserved.iter().any(|r| same_dir(r, &dir)) {
-                result.skipped.push((dir, "reserved directory".into()));
-                continue;
-            }
-            let entries = match fs::read_dir(&dir) {
-                Ok(e) => e,
-                Err(e) => {
-                    result.skipped.push((dir, e.to_string()));
-                    continue;
-                }
-            };
-            let mut paths: Vec<PathBuf> =
-                entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
-            paths.sort();
-            for path in paths {
-                let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned)
-                else {
-                    continue;
-                };
-                if !opts.hidden && name.starts_with('.') {
-                    continue;
-                }
-                // `AddPathToShares`: "Excluded from shares by filter".
-                if opts.exclude.matches(&name) {
-                    continue;
-                }
-                if opts.no_follow_symlinks
-                    && fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())
-                {
-                    continue;
-                }
-                // Follows links, as a stat does; a broken link fails here.
-                let Ok(meta) = fs::metadata(&path) else {
-                    continue;
-                };
-                if !meta.is_file() || meta.len() == 0 {
-                    continue;
-                }
-                let date = mtime(&meta);
-                let size = meta.len();
-                let found = self
-                    .records
-                    .iter()
-                    .rposition(|f| f.date == date && f.size == size && f.name == name);
-                match found {
-                    Some(i) => {
-                        // `FindKnownFile`: the record found is seen now;
-                        // an older record of the hash is kept this session.
-                        self.records[i].last_seen = now;
-                        let hash = self.records[i].hash;
-                        if self.by_hash.get(&hash) != Some(&i) {
-                            self.pinned.insert((hash, name.clone(), date));
-                        }
-                        // The first copy found stays.
-                        self.shared.entry(hash).or_insert(path);
-                        result.known += 1;
+        self.shared.clear();
+        let mut result = ScanResult {
+            skipped: listing.skipped,
+            ..Default::default()
+        };
+        self.dirs = listing.dirs;
+        for f in listing.files {
+            let found = self
+                .records
+                .iter()
+                .rposition(|r| r.date == f.date && r.size == f.size && r.name == f.name);
+            match found {
+                Some(i) => {
+                    // `FindKnownFile`: the record found is seen now;
+                    // an older record of the hash is kept this session.
+                    self.records[i].last_seen = now;
+                    let hash = self.records[i].hash;
+                    if self.by_hash.get(&hash) != Some(&i) {
+                        self.pinned.insert((hash, f.name.clone(), f.date));
                     }
-                    None => result.to_hash.push(path),
+                    // The first copy found stays.
+                    self.shared.entry(hash).or_insert(f.path);
+                    result.known += 1;
                 }
+                None => result.to_hash.push(f.path),
+            }
+        }
+        for (h, p) in during {
+            let in_dirs = p
+                .parent()
+                .is_some_and(|d| self.dirs.iter().any(|s| same_dir(s, d)));
+            if in_dirs && p.is_file() && self.by_hash.contains_key(&h) {
+                self.shared.entry(h).or_insert(p);
             }
         }
         self.dirty |= result.known > 0;

@@ -1399,11 +1399,15 @@ impl App {
                 if r.clicked() {
                     pick = Some(t.id);
                 }
+                // `CSearchDlg`'s "Load into search form": its words and
+                // kind, for a search (not a browse, nor a related one); a
+                // double-click on the tab does it too (aMule-org #2805).
+                let kind = model::SearchKind::from_code(t.kind);
+                let loadable = !t.is_browse() && !t.name.starts_with(RELATED_PREFIX);
+                if r.double_clicked() && loadable {
+                    load = kind.map(|k| (t.name.clone(), k));
+                }
                 r.context_menu(|ui| {
-                    // `CSearchDlg`'s "Load into search form": its words and
-                    // kind, for a search (not a browse, nor a related one).
-                    let kind = model::SearchKind::from_code(t.kind);
-                    let loadable = !t.is_browse() && !t.name.starts_with(RELATED_PREFIX);
                     if ui
                         .add_enabled(
                             loadable && kind.is_some(),
@@ -2259,6 +2263,8 @@ impl App {
         ];
         let mut browse = None;
         let mut befriend = None;
+        let mut ban = None;
+        let can_ban = self.can_ban_clients();
         let mut details = None;
         let mut write = None;
         let chat = self.chat_enabled;
@@ -2305,6 +2311,14 @@ impl App {
                     befriend = Some(c.ecid);
                     ui.close_menu();
                 }
+                // Banning for uploads, where the daemon takes it.
+                if can_ban {
+                    let banned = c.upload_state == upload_state::BANNED;
+                    if ui.button(if banned { "Unban" } else { "Ban" }).clicked() {
+                        ban = Some((c.ecid, !banned, c.name.clone()));
+                        ui.close_menu();
+                    }
+                }
                 if ui.button("Copy address").clicked() {
                     copy(ui, c.address());
                     ui.close_menu();
@@ -2327,6 +2341,17 @@ impl App {
             self.worker.job(move |c| {
                 c.friend_add_client(ecid)
                     .map(|()| "Added to friends".to_owned())
+            });
+        }
+        if let Some((ecid, on, name)) = ban {
+            self.worker.job(move |c| {
+                c.ban_client(ecid, on).map(|()| {
+                    if on {
+                        format!("{name} banned for uploads")
+                    } else {
+                        format!("{name} unbanned")
+                    }
+                })
             });
         }
         if details.is_some() {

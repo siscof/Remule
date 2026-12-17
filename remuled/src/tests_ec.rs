@@ -169,6 +169,7 @@ fn external_connect_is_read_as_amule_reads_it() {
 fn busy() -> Status {
     Status {
         only_uploading_clients: false,
+        media_available: false,
         ed2k_enabled: true,
         kad_enabled: true,
         server: Some(ServerStatus {
@@ -394,6 +395,19 @@ async fn ask(req: Packet, s: &Status, shutting_down: bool) -> (Packet, bool, Vec
                     seen.push("stats tree".to_string());
                 }
                 Control::IpFilterReload => seen.push("ipfilter reload".to_string()),
+                Control::MediaRefresh { hashes, reply } => {
+                    seen.push(format!("media refresh {}", hashes.len()));
+                    // A file of 0xEE is no media file; all is three.
+                    let n = match hashes.as_slice() {
+                        [] => 3,
+                        [h] if h.0 == [0xEE; 16] => 0,
+                        h => h.len() as u32,
+                    };
+                    let _ = reply.send(n);
+                }
+                Control::Ban { ip, ban } => {
+                    seen.push(format!("{} {ip}", if ban { "ban" } else { "unban" }))
+                }
                 Control::ReverifyDays(d) => seen.push(format!("reverify {d}")),
                 Control::Nick(n) => seen.push(format!("nick {n}")),
                 Control::Incoming(d) => seen.push(format!("incoming {}", d.display())),
@@ -435,7 +449,10 @@ async fn ask(req: Packet, s: &Status, shutting_down: bool) -> (Packet, bool, Vec
         }
         seen
     });
-    let prefs = std::sync::Mutex::new(crate::prefs::PrefStore::default());
+    // aMule's default for media metadata: on.
+    let mut store = crate::prefs::PrefStore::default();
+    store.set_media_enabled(true);
+    let prefs = std::sync::Mutex::new(store);
     let history = std::sync::Mutex::new(crate::graphs::History::new());
     let mut cv = ec::ConnView {
         log: crate::applog::global().cursor(),
@@ -482,7 +499,7 @@ async fn requests_are_answered_as_process_request2_does() {
         false,
     )
     .await;
-    assert_eq!(r.tag(EC_TAG_KAD_BUDDY).unwrap().children.len(), 41);
+    assert_eq!(r.tag(EC_TAG_KAD_BUDDY).unwrap().children.len(), 42);
     // The contact distribution, only when asked for: empty before the
     // routing table is told, then as encoded.
     assert!(r.tag(EC_TAG_STATS_KAD_DISTRIBUTION).is_none());
@@ -1421,6 +1438,65 @@ async fn a_client_is_swapped_to_another_file() {
     }
 }
 
+/// `EC_OP_REFRESH_MEDIA_METADATA` with a helper: every shared file (how
+/// many were taken told in `EC_TAG_KNOWNFILE_MEDIA_QUEUED`), or those
+/// named; one named that is no media file refused with aMule's reason.
+/// Without a helper, unavailable.
+#[tokio::test]
+async fn media_metadata_is_refreshed_where_a_helper_is() {
+    let mut s = Status::default();
+    let ask_refresh = |hashes: &[u8]| {
+        let mut p = Packet::new(EC_OP_REFRESH_MEDIA_METADATA);
+        for h in hashes {
+            p = p.with(Tag::hash(EC_TAG_KNOWNFILE, [*h; 16]));
+        }
+        p
+    };
+    let (r, ..) = ask(ask_refresh(&[]), &s, false).await;
+    assert_eq!(r.opcode, EC_OP_FAILED);
+    assert!(r.message().unwrap().contains("unavailable"), "{r:?}");
+    s.media_available = true;
+    let (r, _, seen) = ask(ask_refresh(&[]), &s, false).await;
+    assert_eq!(r.opcode, EC_OP_NOOP);
+    assert_eq!(
+        r.tag(EC_TAG_KNOWNFILE_MEDIA_QUEUED).map(Tag::as_int),
+        Some(3)
+    );
+    assert_eq!(seen, ["media refresh 0"]);
+    let (r, ..) = ask(ask_refresh(&[1, 2]), &s, false).await;
+    assert_eq!(
+        r.tag(EC_TAG_KNOWNFILE_MEDIA_QUEUED).map(Tag::as_int),
+        Some(2)
+    );
+    let (r, ..) = ask(ask_refresh(&[0xEE]), &s, false).await;
+    assert_eq!(r.opcode, EC_OP_FAILED);
+    assert!(r.message().unwrap().starts_with("File is not eligible"));
+}
+
+/// A client banned for uploads, and its ban lifted, by ECID, as aMule's
+/// `EC_OP_CLIENT_BAN` and `_UNBAN` take it; an ECID that names no client
+/// fails as aMule's does. The server says it takes them.
+#[tokio::test]
+async fn a_client_is_banned_by_ecid() {
+    let s = Status {
+        waiting_clients: vec![ec::Client {
+            ecid: 9,
+            ip: [10, 0, 0, 9],
+            port: 4662,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    for (op, word) in [(EC_OP_CLIENT_BAN, "ban"), (EC_OP_CLIENT_UNBAN, "unban")] {
+        let (r, _, seen) = ask(Packet::new(op).with(Tag::int(EC_TAG_CLIENT, 9)), &s, false).await;
+        assert_eq!(r.opcode, EC_OP_NOOP);
+        assert_eq!(seen, [format!("{word} 10.0.0.9")]);
+        let (r, ..) = ask(Packet::new(op).with(Tag::int(EC_TAG_CLIENT, 8)), &s, false).await;
+        assert_eq!(r.opcode, EC_OP_FAILED);
+        assert_eq!(r.message().as_deref(), Some("Client not found."));
+    }
+}
+
 /// left out at the update detail level; only the ECIDs asked for, when
 /// some are.
 #[tokio::test]
@@ -1501,6 +1577,7 @@ pub(crate) fn buddy_status() -> ec::BuddyStatus {
             callbacks_rate_limited: 16,
             callback_requests_peak: 17,
             searches: 18,
+            searches_held: 3,
             requests_sent: 19,
             offers_received: 20,
             needed_secs: 21,
@@ -1546,7 +1623,7 @@ pub(crate) fn buddy_status() -> ec::BuddyStatus {
 #[test]
 fn the_kad_buddy_tag_carries_the_counters() {
     let t = ec::kad_buddy_tag(&buddy_status());
-    assert_eq!(t.children.len(), 41);
+    assert_eq!(t.children.len(), 42);
     for (name, want) in [
         (EC_TAG_KAD_BUDDY_PENDING, 2),
         (EC_TAG_KAD_BUDDY_SERVING_REQUESTS, 11),
@@ -1577,6 +1654,7 @@ fn the_kad_buddy_tag_carries_the_counters() {
         (EC_TAG_KAD_BUDDY_SERVING_RELAY_BYTES_PEAK, 46),
         (EC_TAG_KAD_BUDDY_SERVING_CALLBACK_REQUESTS_PEAK, 17),
         (EC_TAG_KAD_BUDDY_OWN_SEARCHES, 18),
+        (EC_TAG_KAD_BUDDY_OWN_SEARCHES_HELD, 3),
         (EC_TAG_KAD_BUDDY_OWN_REQUESTS, 19),
         (EC_TAG_KAD_BUDDY_OWN_REQUESTS_SKIPPED, 0),
         (EC_TAG_KAD_BUDDY_OWN_OFFERS, 20),

@@ -209,6 +209,16 @@ pub fn set_verbose(on: bool) {
     VERBOSE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// `LogLevel`: the lowest severity written, 0 DEBUG, 1 INFO (the
+/// default), 2 WARN, 3 ERROR.
+static MIN_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+/// `SetLogLevel` (aMule-org #2819): DEBUG is what verbose meant.
+pub fn set_level(level: u8) {
+    MIN_LEVEL.store(level.min(3), std::sync::atomic::Ordering::Relaxed);
+    set_verbose(level == 0);
+}
+
 /// aMule's debug categories (`g_debugcats`), but `GUI`, which amuled
 /// neither reports nor changes.
 pub const CATEGORIES: &[&str] = &[
@@ -325,7 +335,15 @@ pub fn category_of(target: &str) -> &'static str {
 pub fn shown(meta: &tracing::Metadata<'_>) -> bool {
     let level = *meta.level();
     if level <= Level::INFO {
-        return true;
+        let min = MIN_LEVEL.load(std::sync::atomic::Ordering::Relaxed);
+        let rank = if level == Level::ERROR {
+            3
+        } else if level == Level::WARN {
+            2
+        } else {
+            1
+        };
+        return rank >= min;
     }
     let ours = |t: &str| t.starts_with("remule") || t.starts_with("ed2k");
     level == Level::DEBUG

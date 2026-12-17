@@ -262,6 +262,20 @@ impl GlobalSources {
         servers: &[ServerInfo],
         connected: Option<SocketAddrV4>,
     ) -> Option<Ask> {
+        self.send_skipping(now, downloads, servers, connected, &|_| false)
+    }
+
+    /// [`GlobalSources::send`], passing over the servers `wait` names
+    /// (those awaiting their first status answer): each keeps its queue,
+    /// and the next server is asked instead.
+    pub fn send_skipping(
+        &mut self,
+        now: Instant,
+        downloads: &[Wanted],
+        servers: &[ServerInfo],
+        connected: Option<SocketAddrV4>,
+        wait: &dyn Fn(&ServerInfo) -> bool,
+    ) -> Option<Ask> {
         // Servers no longer listed are forgotten.
         self.queues
             .retain(|a, _| servers.iter().any(|s| addr_of(s) == Some(*a)));
@@ -283,7 +297,7 @@ impl GlobalSources {
             let Some(addr) = addr_of(server) else {
                 continue;
             };
-            if Some(addr) == connected {
+            if Some(addr) == connected || wait(server) {
                 continue;
             }
             let per_packet = if server.udp_flags & flags::EXT_GETSOURCES != 0 {
@@ -441,6 +455,14 @@ mod tests {
                 size: 5_000_000_000,
             },
         ];
+        // A server awaiting its first status answer is passed over, its
+        // queue kept, and the next one asked.
+        let mut w = GlobalSources::default();
+        let waiting = |s: &ServerInfo| s.ip == plain.ip;
+        let a = w
+            .send_skipping(t0, &downloads, &servers, here, &waiting)
+            .unwrap();
+        assert_eq!(a.server.ip, ext.ip);
         let mut g = GlobalSources::default();
         g.request(h(2), &servers, here);
         assert!(!g.queues.contains_key(&here.unwrap()));

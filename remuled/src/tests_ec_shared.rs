@@ -433,9 +433,24 @@ async fn an_ec_client_lists_prioritises_and_reloads_shared_files() {
         assert_eq!(dirs.tags.len(), 1);
         assert_eq!(dirs.tags[0].as_str(), share2.display().to_string());
 
-        // A new file, and a reload: answered at once, the file there soon.
+        // A folder not shared is refused by name (aMule-org #2839).
+        let r = c
+            .request(
+                &Packet::new(EC_OP_SHAREDFILES_RELOAD)
+                    .with(Tag::string(EC_TAG_SHAREDDIR, "/nowhere/shared")),
+            )
+            .unwrap();
+        assert_eq!(r.opcode, EC_OP_FAILED);
+        assert_eq!(r.message().as_deref(), Some("Folder is not shared."));
+        // A new file, and a look again at its folder: answered at once,
+        // the file there soon.
         std::fs::write(share2.join("second.txt"), b"another one").unwrap();
-        let r = c.request(&Packet::new(EC_OP_SHAREDFILES_RELOAD)).unwrap();
+        let r = c
+            .request(
+                &Packet::new(EC_OP_SHAREDFILES_RELOAD)
+                    .with(Tag::string(EC_TAG_SHAREDDIR, &share2.display().to_string())),
+            )
+            .unwrap();
         assert_eq!(r.opcode, EC_OP_NOOP);
         let mut got = 0;
         for _ in 0..50 {

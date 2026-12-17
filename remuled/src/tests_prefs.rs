@@ -731,6 +731,8 @@ async fn changed_tuning_reaches_the_client() {
     };
     expect.slot_allocation_kbps = 25;
     change(CONN, EC_TAG_CONN_SLOT_ALLOCATION, 25, expect.clone());
+    expect.extra_upload_slots = true;
+    change(CONN, EC_TAG_CONN_EXTRA_UPLOAD_SLOTS, 1, expect.clone());
     // `SetQueueSize`: in hundreds.
     expect.queue_size = 1200;
     change(TWEAKS, EC_TAG_CORETW_UL_QUEUE, 1250, expect.clone());
@@ -1406,4 +1408,56 @@ async fn a_failed_rebind_puts_the_old_ports_back() {
             .child_int(EC_TAG_CONN_MAX_UL),
         66
     );
+}
+
+/// `LogLevel` (aMule-org #2819): stored by name, carried as 0 to 3, the
+/// verbose flag told at DEBUG only; `VerboseDebug=1` without it loads as
+/// DEBUG; an older client's verbose on sets DEBUG, off INFO only from
+/// DEBUG.
+#[test]
+fn the_log_level_replaces_verbose() {
+    let tweaks = |s: &PrefStore| {
+        let p = get(s, EC_PREFS_CORETWEAKS);
+        p.tag(EC_TAG_PREFS_CORETWEAKS).unwrap().clone()
+    };
+    let set = |s: &mut PrefStore, t: Tag| {
+        let req = Packet::new(EC_OP_SET_PREFERENCES)
+            .with_detail(EC_DETAIL_UPDATE)
+            .with(Tag::empty(EC_TAG_PREFS_CORETWEAKS).with(t));
+        s.apply(&req)
+    };
+    let d = TempDir::new("log-level");
+    let mut s = store(&d.0, "[eMule]\nVerboseDebug=1\n");
+    let t = tweaks(&s);
+    assert_eq!(t.child_int(EC_TAG_CORETW_LOG_LEVEL), 0);
+    assert!(t.child(EC_TAG_CORETW_VERBOSE).is_some());
+    assert!(s.switches().verbose);
+    set(&mut s, Tag::int(EC_TAG_CORETW_LOG_LEVEL, 2));
+    let t = tweaks(&s);
+    assert_eq!(t.child_int(EC_TAG_CORETW_LOG_LEVEL), 2);
+    assert!(t.child(EC_TAG_CORETW_VERBOSE).is_none());
+    assert_eq!(conf(&d.0).get("/eMule/LogLevel"), Some("warn"));
+    assert_eq!(s.switches().log_level, 2);
+    // An older client: verbose off leaves WARN, on gives DEBUG, off INFO.
+    set(&mut s, Tag::int(EC_TAG_CORETW_VERBOSE, 0));
+    assert_eq!(tweaks(&s).child_int(EC_TAG_CORETW_LOG_LEVEL), 2);
+    set(&mut s, Tag::int(EC_TAG_CORETW_VERBOSE, 1));
+    assert_eq!(tweaks(&s).child_int(EC_TAG_CORETW_LOG_LEVEL), 0);
+    assert_eq!(conf(&d.0).get("/eMule/LogLevel"), Some("debug"));
+    set(&mut s, Tag::int(EC_TAG_CORETW_VERBOSE, 0));
+    assert_eq!(tweaks(&s).child_int(EC_TAG_CORETW_LOG_LEVEL), 1);
+    // Read back: the name wins over the old switch.
+    let again = store(
+        &d.0,
+        &std::fs::read_to_string(d.0.join("amule.conf")).unwrap(),
+    );
+    assert_eq!(tweaks(&again).child_int(EC_TAG_CORETW_LOG_LEVEL), 1);
+}
+
+/// A store with no level held reads INFO, never DEBUG.
+#[test]
+fn no_log_level_held_is_info() {
+    let s = PrefStore::default();
+    assert_eq!(s.switches().log_level, 1);
+    assert!(!s.switches().verbose);
 }

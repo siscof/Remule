@@ -214,6 +214,8 @@ pub struct BuddyStatus {
 pub struct Status {
     /// `IsTransmitOnlyUploadingClients`, for the incremental update.
     pub only_uploading_clients: bool,
+    /// `IsMediaMetadataAvailable`: aMule's media helper found and working.
+    pub media_available: bool,
     pub ed2k_enabled: bool,
     pub kad_enabled: bool,
     pub server: Option<ServerStatus>,
@@ -828,6 +830,19 @@ pub enum Control {
     Update(oneshot::Sender<crate::ec_update::UpdateData>),
     /// The statistics tree's data ([`crate::ec_stats`]).
     StatsTree(oneshot::Sender<crate::ec_stats::TreeData>),
+    /// `EC_OP_REFRESH_MEDIA_METADATA` (`RefreshMediaMetadata`): the shared
+    /// files named (every one when none is) probed again; how many were
+    /// taken.
+    MediaRefresh {
+        hashes: Vec<Md4Hash>,
+        reply: oneshot::Sender<u32>,
+    },
+    /// `EC_OP_CLIENT_BAN` / `EC_OP_CLIENT_UNBAN`: the peer at `ip` banned
+    /// for uploads, or its ban lifted.
+    Ban {
+        ip: Ipv4Addr,
+        ban: bool,
+    },
     /// `EC_OP_FRIEND`, answered by the client loop, which keeps the
     /// friends ([`crate::friends`]).
     Friend {
@@ -1148,6 +1163,7 @@ pub fn kad_buddy_tag(b: &BuddyStatus) -> Tag {
             k.callback_requests_peak,
         ),
         (EC_TAG_KAD_BUDDY_OWN_SEARCHES, k.searches),
+        (EC_TAG_KAD_BUDDY_OWN_SEARCHES_HELD, k.searches_held),
         (EC_TAG_KAD_BUDDY_OWN_REQUESTS, k.requests_sent),
         (EC_TAG_KAD_BUDDY_OWN_REQUESTS_SKIPPED, 0),
         (EC_TAG_KAD_BUDDY_OWN_OFFERS, k.offers_received),
@@ -1526,6 +1542,28 @@ async fn swap_client(req: &Packet, s: &Status, control: &mpsc::UnboundedSender<C
     }
 }
 
+/// `EC_OP_CLIENT_BAN` / `EC_OP_CLIENT_UNBAN`: a client of the lists, by
+/// ECID, banned for uploads or its ban lifted; `NOOP` also when it already
+/// was (or was not), `FAILED` for an ECID that names no client.
+fn ban_client(req: &Packet, s: &Status, control: &mpsc::UnboundedSender<Control>) -> Packet {
+    let id = req.tag(EC_TAG_CLIENT).map_or(0, Tag::as_int);
+    let Some(c) = s
+        .uploads
+        .iter()
+        .chain(&s.waiting_clients)
+        .chain(&s.source_clients)
+        .find(|c| u64::from(c.ecid) == id)
+    else {
+        return failed("Client not found.");
+    };
+    let ip = Ipv4Addr::from(c.ip);
+    let ban = req.opcode == EC_OP_CLIENT_BAN;
+    if control.send(Control::Ban { ip, ban }).is_err() {
+        return failed("Already shutting down.");
+    }
+    Packet::new(EC_OP_NOOP)
+}
+
 /// `EC_OP_CLEAR_COMPLETED` (`ClearCompleted`): the completed downloads
 /// named by ECID taken off the list, their files kept; one not complete,
 /// or not known, left alone. Answered with `NOOP`, as aMule answers it.
@@ -1745,7 +1783,11 @@ pub async fn answer(
             crate::friends::link(&mut data.friends, &data.clients);
             (conn.update.reply(&s.downloads, &data, conn.partial), false)
         }
-        EC_OP_GET_PREFERENCES => (lock(conn.prefs).reply(req), false),
+        EC_OP_GET_PREFERENCES => {
+            let mut p = lock(conn.prefs);
+            p.set_media_available(s.media_available);
+            (p.reply(req), false)
+        }
         EC_OP_SET_PREFERENCES => {
             let (
                 before,
@@ -1968,6 +2010,7 @@ pub async fn answer(
             (kad_lookups_reply(&reports), false)
         }
         EC_OP_CLIENT_SWAP_TO_ANOTHER_FILE => (swap_client(req, s, control).await, false),
+        EC_OP_CLIENT_BAN | EC_OP_CLIENT_UNBAN => (ban_client(req, s, control), false),
         EC_OP_GET_CLIENT_HISTORY => {
             let (reply, rx) = oneshot::channel();
             let entries = match control.send(Control::ClientHistory(reply)) {
@@ -2111,8 +2154,11 @@ pub async fn answer(
             false,
         ),
         // amulegui's incremental updates come with the update protocol.
+        // Any other detail: refused with aMule's reason (aMule-org #2773).
+        EC_OP_GET_UPDATE => (failed("GET_UPDATE requires incremental detail."), false),
+        // Refused with aMule's reason (aMule-org #2773).
         EC_OP_GET_DLOAD_QUEUE if detail(req) == EC_DETAIL_INC_UPDATE => {
-            (failed("Invalid opcode (wrong protocol version?)"), false)
+            (failed("Use GET_UPDATE for incremental detail."), false)
         }
         EC_OP_GET_DLOAD_QUEUE => (download_queue_reply(req, s), false),
         EC_OP_ADD_LINK => (add_links(req, control).await, false),
@@ -2192,7 +2238,43 @@ pub async fn answer(
         }
         EC_OP_REFRESH_MEDIA_METADATA => {
             let enabled = lock(conn.prefs).media_metadata_enabled();
-            (media_refresh(enabled), false)
+            if !enabled || !s.media_available {
+                return (media_refresh(enabled), false);
+            }
+            let hashes: Vec<Md4Hash> = req
+                .tags
+                .iter()
+                .filter(|t| t.name == EC_TAG_KNOWNFILE)
+                .filter_map(Tag::as_hash)
+                .map(Md4Hash)
+                .collect();
+            let (reply, rx) = oneshot::channel();
+            if control
+                .send(Control::MediaRefresh {
+                    hashes: hashes.clone(),
+                    reply,
+                })
+                .is_err()
+            {
+                return (failed("Already shutting down."), false);
+            }
+            let queued = rx.await.unwrap_or(0);
+            // One file named and not taken: not an audio or video file,
+            // or a download.
+            if hashes.len() == 1 && queued == 0 {
+                return (
+                    failed(
+                        "File is not eligible for media metadata extraction (not an \
+                         audio/video file, or an incomplete download)",
+                    ),
+                    false,
+                );
+            }
+            (
+                Packet::new(EC_OP_NOOP)
+                    .with(Tag::int(EC_TAG_KNOWNFILE_MEDIA_QUEUED, queued.into())),
+                false,
+            )
         }
         // `CKnownFile::VerifyLocalData` on a file still downloading: not
         // checked, and said so.
@@ -2222,8 +2304,8 @@ pub async fn answer(
 }
 
 /// `EC_OP_REFRESH_MEDIA_METADATA`, answered as aMule answers it before
-/// looking at the files: off in the preferences, or (no media probe being
-/// built in) unavailable; each a failure naming the reason.
+/// looking at the files: off in the preferences, or unavailable (no
+/// helper, or its restrictions failed); each a failure naming the reason.
 pub fn media_refresh(enabled: bool) -> Packet {
     if enabled {
         failed(

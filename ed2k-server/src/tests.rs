@@ -336,6 +336,18 @@ fn other_server_packets() {
             obfuscation_port: Some(4665),
         })
     );
+    // An address ending in .0 (10.0.132.0) reads as a LowID but is ours.
+    let mut dot_zero = Writer::new();
+    dot_zero
+        .u32(7)
+        .u32(0x0501)
+        .u32(4661)
+        .u32(0x0084_000A)
+        .u32(4665);
+    let ServerPacket::IdChange(c) = id(dot_zero.into_bytes()) else {
+        panic!()
+    };
+    assert_eq!(c.reported_ip, Some(0x0084_000A));
     assert!(packets::parse(server(Opcode::IdChange, vec![1, 2])).is_err());
 
     let mut m = vec![0, 0];
@@ -348,6 +360,13 @@ fn other_server_packets() {
             "hello".into()
         ])
     );
+    // An empty message (a zero length and no text) is no line, not a bad
+    // packet; shorter than the length field is.
+    assert_eq!(
+        packets::parse(server(Opcode::ServerMessage, vec![0, 0])).unwrap(),
+        ServerPacket::Message(Vec::new())
+    );
+    assert!(packets::parse(server(Opcode::ServerMessage, vec![0])).is_err());
 
     let mut s = Writer::new();
     s.hash(Md4Hash([9; 16])).u8(2);
@@ -432,6 +451,28 @@ fn session_login_and_refusal() {
     );
     // Once logged in, ask for servers.
     assert_eq!(out.send, [packets::get_server_list()]);
+    // A LowID told an address ending in .0 takes it; one told its own ID
+    // back takes none (the server echoed the ID, not the address).
+    for (reported, public) in [
+        (0x0084_000A, Some(Ipv4Addr::new(10, 0, 132, 0))),
+        (1234, None),
+    ] {
+        let mut s = session();
+        s.start().unwrap();
+        let out = s.handle(ServerPacket::IdChange(IdChange {
+            id: 1234,
+            reported_ip: Some(reported),
+            ..Default::default()
+        }));
+        assert_eq!(
+            out.events[0],
+            Event::LoggedIn {
+                id: 1234,
+                low_id: true,
+                public_ip: public
+            }
+        );
+    }
     assert!(s.supports_large_files());
     let out = s.handle(ServerPacket::IdChange(IdChange {
         id: 0x0403_0201,
@@ -774,7 +815,47 @@ fn offered(n: u8, name: &str, size: u64, complete: bool) -> packets::OfferedFile
         size,
         complete,
         file_type: FileType::of_name(name),
+        media: Default::default(),
     }
+}
+
+/// A file's media metadata goes with its offer, as aMule's
+/// `CreateOfferedFilePacket` sends it: length and bitrate as numbers, then
+/// the codec, artist, album and title; nothing unknown.
+#[test]
+fn offers_carry_the_media_metadata() {
+    let mut f = offered(1, "song.mp3", 4_000_000, true);
+    f.media = ed2k_types::tags::Media {
+        length: 241,
+        bitrate: 128,
+        codec: "mp3".into(),
+        artist: "Somebody".into(),
+        ..Default::default()
+    };
+    let back = read_offer(&packets::offer_files(&[f], 0, 0x0A00_0001, 4662));
+    let media: Vec<(u8, String)> = back[0]
+        .3
+        .iter()
+        .filter_map(|t| match t.name {
+            ed2k_codec::TagName::Id(id) if id >= 0xD0 => Some((
+                id,
+                t.as_str()
+                    .map(str::to_owned)
+                    .or_else(|| t.as_int().map(|n| n.to_string()))
+                    .unwrap_or_default(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        media,
+        [
+            (0xD3, "241".into()),
+            (0xD4, "128".into()),
+            (0xD5, "mp3".into()),
+            (0xD0, "Somebody".into()),
+        ]
+    );
 }
 
 #[test]

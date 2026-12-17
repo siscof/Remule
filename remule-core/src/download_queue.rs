@@ -867,6 +867,10 @@ pub struct QueueStats {
 #[derive(Debug)]
 pub struct DownloadQueue {
     config: QueueConfig,
+    /// Our copy of each uploader's aggressiveness score for us, by its
+    /// address and port, as one client (`CheckForAggressive`, aMule-org
+    /// #2551): peers behind one router are separate clients.
+    asks: HashMap<SocketAddrV4, crate::bans::Aggressiveness>,
     files: HashMap<Md4Hash, FileEntry>,
     sources: HashMap<u64, Source>,
     conns: HashMap<ConnId, Conn>,
@@ -903,6 +907,17 @@ pub struct DownloadQueue {
 /// 0.30c's 15 minutes, `m_LastNoNeededCheck`).
 pub const A4AF_AUTO_EVERY: Duration = Duration::from_secs(900);
 
+/// aMule-org #2551's per-peer budget: a request now is allowed when it is
+/// not early (`MIN_REQUESTTIME` since the last), or our copy of the
+/// uploader's score stays at 6 or less, so that one more early one (3)
+/// stays under its ban at 10.
+pub fn ask_allowed(a: &crate::bans::Aggressiveness, now: Instant) -> bool {
+    let early = a
+        .last_request()
+        .is_some_and(|t| now.saturating_duration_since(t) < crate::bans::MIN_REQUEST_TIME);
+    !early || a.score() <= 6
+}
+
 /// `IsGoodIP`: no zero, broadcast or multicast address; with `filter_lan`,
 /// no private or loopback one either.
 pub fn is_good_ip(ip: Ipv4Addr, filter_lan: bool) -> bool {
@@ -917,6 +932,7 @@ impl DownloadQueue {
         let seed = u64::from_le_bytes(config.ours.user_hash.0[..8].try_into().unwrap()) | 1;
         DownloadQueue {
             config,
+            asks: HashMap::new(),
             files: HashMap::new(),
             sources: HashMap::new(),
             conns: HashMap::new(),
@@ -2318,6 +2334,12 @@ impl DownloadQueue {
     /// The periodic work (`CDownloadQueue::Process`): time-outs, flushing
     /// the files, and connecting to the sources that are due.
     pub fn tick(&mut self, now: Instant) -> Vec<Action> {
+        // Forgotten as the uploader forgets a client's aggressiveness: not
+        // asked for `BAN_TIME`.
+        self.asks.retain(|_, a| {
+            a.last_request()
+                .is_some_and(|t| now.saturating_duration_since(t) < crate::bans::BAN_TIME)
+        });
         let mut out = Vec::new();
         self.count_active(now);
 
@@ -2418,6 +2440,14 @@ impl DownloadQueue {
                 self.drop_source(id, "banned", Dead::Global, now, &mut out);
                 continue;
             }
+            // Its uploader counts our requests as `CheckForAggressive`
+            // does (3 for one within `MIN_REQUESTTIME` of the last, a ban
+            // at 10): an early ask (for another of its files) only while
+            // our copy of that score is 6 or less; else it waits until it
+            // is not early (aMule-org #2551).
+            if !self.asks.get(&addr).is_none_or(|a| ask_allowed(a, now)) {
+                continue;
+            }
             busy.push(addr);
             started += 1;
             // A source that takes UDP only (`SupportsDirectUDPCallback`):
@@ -2435,6 +2465,8 @@ impl DownloadQueue {
                 let s = self.sources.get_mut(&id).unwrap();
                 s.last_asked = Some(now);
                 if ok {
+                    self.asks.entry(addr).or_default().request(now);
+                    let s = self.sources.get_mut(&id).unwrap();
                     let ep = s.endpoint;
                     let obfuscate_for = ep
                         .user_hash
@@ -2456,6 +2488,8 @@ impl DownloadQueue {
                 if !reachable {
                     continue;
                 }
+                self.asks.entry(addr).or_default().request(now);
+                let s = self.sources.get_mut(&id).unwrap();
                 if s.callback_unanswered {
                     s.callback_other_layout = !s.callback_other_layout;
                 }
@@ -2501,6 +2535,7 @@ impl DownloadQueue {
                 addr: SocketAddr::V4(ep.addr),
                 obfuscate_for,
             });
+            self.asks.entry(addr).or_default().request(now);
             self.opened_in_interval += 1;
         }
         out
@@ -2740,7 +2775,7 @@ impl DownloadQueue {
     /// A connection to the peer with this user hash that has said hello,
     /// and whether its strings are UTF-8.
     pub fn conn_of_user(&self, user: Md4Hash) -> Option<(ConnId, bool)> {
-        if user == Md4Hash([0; 16]) {
+        if user.is_bad_user_hash() {
             return None;
         }
         self.conns.iter().find_map(|(&c, x)| {

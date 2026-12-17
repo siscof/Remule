@@ -476,3 +476,42 @@ fn a_hash_keeps_eight_older_records() {
     dates.sort();
     assert_eq!(dates, (5..=12).collect::<Vec<_>>(), "the newest eight");
 }
+
+/// aMule-org #2731: the folders are read without the shared list, then
+/// matched under it; the two steps give what one scan gives.
+#[test]
+fn a_walk_read_apart_gives_the_scans_result() {
+    let dir = TempDir::new("scan-listing");
+    std::fs::write(dir.incoming().join("one.txt"), b"one").unwrap();
+    std::fs::write(dir.incoming().join("two.txt"), b"two two").unwrap();
+    let mut a = SharedFiles::load(&dir.0.join("config")).unwrap();
+    let mut b = SharedFiles::load(&dir.0.join("config")).unwrap();
+    let listing = crate::shared::ScanListing::read(&opts(&dir));
+    assert_eq!(listing.files.len(), 2);
+    assert_eq!(b.apply_listing(listing, NOW), a.scan(&opts(&dir), NOW));
+}
+
+/// A file shared while the walk ran (a download completed into a shared
+/// folder after the walk read it) stays shared when the walk is applied.
+#[test]
+fn a_file_shared_during_the_walk_stays_shared() {
+    let dir = TempDir::new("scan-during");
+    std::fs::write(dir.incoming().join("one.txt"), b"one").unwrap();
+    let mut s = SharedFiles::load(&dir.0.join("config")).unwrap();
+    let r = s.scan(&opts(&dir), NOW);
+    hash_all(&mut s, &r.to_hash);
+    let listing = crate::shared::ScanListing::read(&opts(&dir));
+    // Completed meanwhile.
+    let late = dir.incoming().join("late.txt");
+    std::fs::write(&late, b"late file").unwrap();
+    let h = SharedFiles::hash(&late).unwrap();
+    s.share_completed(
+        &late,
+        &h,
+        crate::shared::mtime(&std::fs::metadata(&late).unwrap()),
+        NOW,
+    );
+    assert_eq!(s.shared_count(), 2);
+    s.apply_listing(listing, NOW);
+    assert_eq!(s.shared_count(), 2, "the late file kept");
+}

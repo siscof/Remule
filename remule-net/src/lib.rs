@@ -20,6 +20,7 @@ pub mod proxy;
 pub mod socks_udp;
 pub mod throttle;
 pub mod udp;
+pub mod utp;
 
 pub use codec::{CodecError, PacketCodec};
 pub use conn::{establish, ConnConfig, Handshake, NetError, PacketReader, PacketWriter};

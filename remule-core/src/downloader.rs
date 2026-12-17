@@ -26,6 +26,7 @@ use ed2k_codec::Packet;
 use ed2k_types::ed2k::client_tcp::Extended;
 use ed2k_types::ed2k::CONNECTION_TIMEOUT;
 use ed2k_types::{Md4Hash, Protocol};
+use remule_net::utp::UtpCarrier;
 use remule_net::{establish, Bandwidth, ConnConfig, Handshake, Priority};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -368,6 +369,10 @@ pub struct DownloaderConfig {
     pub test_ips: crate::obfuscation::TestIps,
     /// Where our connections leave from (`/eMule/Address`).
     pub egress: remule_net::Egress,
+    /// uTP over the client UDP socket's NAT-T frames: dials to sources
+    /// reached by NAT traversal ([`Action::ConnectUtp`]), and streams
+    /// expected peers open (none: no uTP).
+    pub utp: Option<Arc<UtpCarrier>>,
     /// The message filter, at start.
     pub chat: crate::chat::ChatPrefs,
     /// Our friends (the application keeps the list up to date).
@@ -385,6 +390,7 @@ impl DownloaderConfig {
             overhead: None,
             test_ips: Default::default(),
             egress: Default::default(),
+            utp: None,
             chat: Default::default(),
             friends: Default::default(),
         }
@@ -444,8 +450,29 @@ fn send_priority(p: &Packet) -> Priority {
 enum How {
     /// To this address, leaving as the egress says.
     Outgoing(SocketAddr, Handshake, remule_net::Egress),
-    Incoming(TcpStream, Handshake),
+    /// To this UDP endpoint, over uTP.
+    OutgoingUtp(SocketAddr, Handshake, Arc<UtpCarrier>),
+    Incoming(Incoming, Handshake),
 }
+
+/// A connection taken: over TCP, or a uTP stream from an expected peer.
+enum Incoming {
+    Tcp(TcpStream),
+    Utp(remule_net::utp::UtpStream),
+}
+
+impl Incoming {
+    fn peer(&self) -> Option<SocketAddr> {
+        match self {
+            Incoming::Tcp(s) => remule_net::peer_of(s),
+            Incoming::Utp(s) => Some(s.remote_addr()),
+        }
+    }
+}
+
+/// A peer connection's stream, whichever transport carries it.
+trait PeerIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> PeerIo for T {}
 
 async fn conn_task(
     conn: ConnId,
@@ -457,22 +484,33 @@ async fn conn_task(
     obfuscated: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let how_addr = match &how {
-        How::Outgoing(a, ..) => Some(*a),
-        How::Incoming(s, _) => remule_net::peer_of(s),
+        How::Outgoing(a, ..) | How::OutgoingUtp(a, ..) => Some(*a),
+        How::Incoming(s, _) => s.peer(),
     };
-    let (stream, handshake, outgoing) = match how {
+    let tcp = |s: TcpStream| -> Box<dyn PeerIo> {
+        let _ = s.set_nodelay(true);
+        Box::new(s)
+    };
+    let (stream, handshake, outgoing): (Box<dyn PeerIo>, _, _) = match how {
         How::Outgoing(addr, hs, egress) => {
             match tokio::time::timeout(CONNECTION_TIMEOUT, egress.connect(addr)).await {
-                Ok(Ok(s)) => (s, hs, true),
+                Ok(Ok(s)) => (tcp(s), hs, true),
                 _ => {
                     let _ = events.send(NetEvent::Closed(conn));
                     return;
                 }
             }
         }
-        How::Incoming(s, hs) => (s, hs, false),
+        How::OutgoingUtp(addr, hs, carrier) => match carrier.dial(addr).await {
+            Ok(s) => (Box::new(s), hs, true),
+            Err(_) => {
+                let _ = events.send(NetEvent::Closed(conn));
+                return;
+            }
+        },
+        How::Incoming(Incoming::Tcp(s), hs) => (tcp(s), hs, false),
+        How::Incoming(Incoming::Utp(s), hs) => (Box::new(s), hs, false),
     };
-    let _ = stream.set_nodelay(true);
     let established =
         tokio::time::timeout(CONNECTION_TIMEOUT, establish(stream, handshake, cfg)).await;
     // REMULE_TRACE: each connection made or accepted and whether it is
@@ -879,19 +917,19 @@ pub async fn run_with(
                     }
                 }
             }
-            accepted = accept(listener.as_ref()) => match accepted {
+            accepted = accept(listener.as_ref(), config.utp.as_deref()) => match accepted {
                 // `CListenSocket::OnAccept`: a peer the IP filter blocks, or
                 // a banned one, is hung up on before anything is read.
-                Some(stream) if remule_net::peer_of(&stream).is_some_and(|a| queue.refuses(a.ip(), Instant::now())) => {
+                Some(stream) if stream.peer().is_some_and(|a| queue.refuses(a.ip(), Instant::now())) => {
                     drop(stream);
                     Vec::new()
                 }
                 Some(stream) => {
                     let conn = queue.incoming();
-                    if let Some(a) = remule_net::peer_of(&stream) {
+                    if let Some(a) = stream.peer() {
                         peer_addrs.insert(conn, a);
                     }
-                    let test = match remule_net::peer_of(&stream) {
+                    let test = match stream.peer() {
                         Some(std::net::SocketAddr::V4(a)) => crate::obfuscation::is_test_ip(
                             &config.test_ips,
                             *a.ip(),
@@ -1345,6 +1383,29 @@ pub async fn run_with(
                         &mut conns,
                     );
                 }
+                Action::ConnectUtp {
+                    conn,
+                    addr,
+                    obfuscate_for,
+                } => {
+                    let hs = match obfuscate_for {
+                        Some(target) => Handshake::Client {
+                            target,
+                            max_padding: config.max_padding,
+                        },
+                        None => Handshake::Plain,
+                    };
+                    match &config.utp {
+                        Some(c) => {
+                            peer_addrs.insert(conn, addr);
+                            spawn(conn, How::OutgoingUtp(addr, hs, c.clone()), &mut conns);
+                        }
+                        // No uTP carrier: the dial fails at once.
+                        None => {
+                            let _ = net_tx.send(NetEvent::Closed(conn));
+                        }
+                    }
+                }
                 Action::Send { conn, packets } => {
                     if let Some(h) = conns.get(&conn) {
                         for p in packets {
@@ -1554,10 +1615,24 @@ fn is_kad_firewall_ack(p: &Packet) -> bool {
 }
 
 /// The next incoming connection, or never without a listener.
-async fn accept(listener: Option<&TcpListener>) -> Option<TcpStream> {
-    match listener {
-        Some(l) => l.accept().await.ok().map(|(s, _)| s),
-        None => std::future::pending().await,
+/// The next connection: on the listener, or a uTP stream an expected peer
+/// opened; never without either.
+async fn accept(listener: Option<&TcpListener>, utp: Option<&UtpCarrier>) -> Option<Incoming> {
+    let tcp = async {
+        match listener {
+            Some(l) => l.accept().await.ok().map(|(s, _)| Incoming::Tcp(s)),
+            None => std::future::pending().await,
+        }
+    };
+    let utp = async {
+        match utp {
+            Some(c) => c.accept().await.ok().map(Incoming::Utp),
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        s = tcp => s,
+        s = utp => s,
     }
 }
 

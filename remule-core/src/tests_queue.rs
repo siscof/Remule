@@ -96,6 +96,7 @@ impl Seeder {
             crypt: crypt::SUPPORTED,
             buddy: None,
             direct_udp: None,
+            utp: false,
         }
     }
 
@@ -263,7 +264,7 @@ impl World {
     fn run(&mut self, mut work: VecDeque<Action>) {
         while let Some(a) = work.pop_front() {
             match a {
-                Action::Connect { conn, addr, .. } => {
+                Action::Connect { conn, addr, .. } | Action::ConnectUtp { conn, addr, .. } => {
                     if self.unreachable.contains(&addr) || !self.seeders.contains_key(&addr) {
                         work.extend(self.q.closed(conn, self.now));
                     } else {
@@ -3192,4 +3193,114 @@ fn kad_sources_firewalled_on_ipv4_are_dialled_at_their_ipv6() {
             .addr,
         SocketAddr::from((Ipv4Addr::new(10, 1, 0, 2), 4662))
     );
+}
+
+/// A source reached over uTP (as NAT traversal will reach one): the
+/// downloader dials its UDP endpoint through the carrier and the whole file
+/// comes from it, obfuscated, through a lossy link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_downloader_fetches_a_file_over_utp() {
+    use remule_net::utp::UtpCarrier;
+    use tokio::sync::mpsc;
+
+    use crate::downloader::{run, Command, DownloaderConfig};
+
+    let dir = TempDir::new("q-utp");
+    let d = Arc::new(data(SIZE, 35));
+    let h = Arc::new(hashes(&d));
+    let ours: SocketAddr = "198.51.100.1:4672".parse().unwrap();
+    let theirs: SocketAddr = "203.0.113.2:4672".parse().unwrap();
+    let (mine, mut out_a) = UtpCarrier::new(ours).unwrap();
+    let (seed, mut out_b) = UtpCarrier::new(theirs).unwrap();
+    let (mine, seed) = (Arc::new(mine), Arc::new(seed));
+    seed.expect(ours, Duration::from_secs(600));
+    {
+        let (to_b, to_a) = (seed.clone(), mine.clone());
+        tokio::spawn(async move {
+            let mut n = 0u32;
+            while let Some((dg, _)) = out_a.recv().await {
+                n += 1;
+                if !n.is_multiple_of(20) {
+                    to_b.deliver(ours, &dg);
+                }
+            }
+        });
+        tokio::spawn(async move {
+            while let Some((dg, _)) = out_b.recv().await {
+                to_a.deliver(theirs, &dg);
+            }
+        });
+    }
+    let mut s = Seeder::new(
+        Ipv4Addr::new(203, 0, 113, 2),
+        4662,
+        d.clone(),
+        h.clone(),
+        PartStatus::Complete,
+    );
+    s.hello.user_hash = Md4Hash([0x57; 16]);
+    let mut source = s.endpoint();
+    source.addr = theirs;
+    source.utp = true;
+    tokio::spawn(async move {
+        use remule_net::{establish, Bandwidth, ConnConfig, Handshake, Priority};
+        while let Ok(stream) = seed.accept().await {
+            let s = s.clone();
+            tokio::spawn(async move {
+                let hs = Handshake::Incoming {
+                    own_hash: s.hello.user_hash,
+                    max_padding: 16,
+                    require: false,
+                };
+                let cfg = ConnConfig::new(Arc::new(Bandwidth::unlimited()));
+                let Ok((mut r, mut w)) = establish(stream, hs, cfg).await else {
+                    return;
+                };
+                while let Ok(Some(p)) = r.recv().await {
+                    for reply in s.answer(p) {
+                        if w.send(&reply, Priority::Standard).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let mut cfg = config(&dir);
+    cfg.ours.id = ip_id(Ipv4Addr::new(10, 99, 0, 1));
+    let queue = DownloadQueue::new(cfg);
+    let mut dl = DownloaderConfig::new(Arc::new(remule_net::Bandwidth::unlimited()));
+    dl.tick = Duration::from_millis(50);
+    dl.stop_when_done = true;
+    dl.utp = Some(mine);
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (rep_tx, mut rep_rx) = mpsc::unbounded_channel();
+    let pf = PartFile::create(&dir.temp(), "utp file.bin", h.ed2k, SIZE).unwrap();
+    cmd_tx.send(Command::AddFile(Box::new(pf))).unwrap();
+    cmd_tx
+        .send(Command::AddSources {
+            file: h.ed2k,
+            sources: vec![source],
+            origin: Origin::Manual,
+        })
+        .unwrap();
+    let queue = tokio::time::timeout(
+        Duration::from_secs(120),
+        run(queue, dl, None, cmd_rx, rep_tx),
+    )
+    .await
+    .expect("download timed out");
+    assert!(queue.all_done());
+    let path = dir.incoming().join("utp file.bin");
+    let mut done = false;
+    while let Ok(r) = rep_rx.try_recv() {
+        done |= r
+            == Report::Completed {
+                file: h.ed2k,
+                path: path.clone(),
+            };
+    }
+    assert!(done);
+    assert_eq!(std::fs::read(path).unwrap(), *d);
 }

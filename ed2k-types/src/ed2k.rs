@@ -204,8 +204,11 @@ pub mod server_tcp {
             ServerStatus = 0x34,
             /// `OP_CALLBACKREQUESTED`: `<IP 4><PORT 2>`
             CallbackRequested = 0x35,
-            /// `OP_CALLBACK_FAIL`: (null, not verified)
+            /// `OP_CALLBACK_FAIL`: (null, not verified), or `<target LowID 4><reason 1>`
+            /// from ed2k-server and eNode-go.
             CallbackFail = 0x36,
+            /// `OP_IPV6_CALLBACKREQUESTED`: `<ipv6 16><port 2>[<crypt options 1><user hash 16>]`
+            Ipv6CallbackRequested = 0x26,
             /// `OP_NAT_CALLBACKREQUESTED`: Lugdunum NAT callback forwarded over TCP,
             /// `<Seen IP 4><Seen UDP Port 2><Requester ID 4>[<obfuscation 17>]`
             NatCallbackRequested = 0x37,
@@ -225,6 +228,10 @@ pub mod server_tcp {
             /// `OP_IPV6_UPDATE`: `<ipv6 address 16>`, all zeros withdraws. Sent only on a
             /// connection that received [`flags::IPV6_UPDATE`]. No reply.
             Ipv6Update = 0x63,
+            /// `OP_IPV6_CALLBACK_REQUEST`: `<target LowID 4>`; refused with `OP_CALLBACK_FAIL`.
+            Ipv6CallbackRequest = 0x64,
+            /// `OP_IPV6_CALLBACK_OPTIN`: (null), we take `OP_IPV6_CALLBACKREQUESTED`.
+            Ipv6CallbackOptin = 0x65,
         }
     }
 

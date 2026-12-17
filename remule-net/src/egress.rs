@@ -15,7 +15,7 @@
 //! it is not supported.
 
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
@@ -32,6 +32,10 @@ pub struct Egress {
     /// this egress, so a change takes effect for the next connection
     /// everywhere.
     pub proxy: ProxySetting,
+    /// `/eMule/AddressFamilies` 1: the ed2k listener and the client UDP
+    /// socket take IPv6 too ([`Egress::listen_p2p`], [`Egress::udp_p2p`]).
+    /// Not while an address is set.
+    pub dual_stack: bool,
 }
 
 /// The proxy in use, shared by every copy of an [`Egress`].
@@ -78,8 +82,7 @@ impl Egress {
             Ok(ip) if !ip.is_unspecified() => (
                 Egress {
                     address: Some(ip),
-                    interface: None,
-                    proxy: ProxySetting::default(),
+                    ..Egress::default()
                 },
                 None,
             ),
@@ -146,7 +149,15 @@ impl Egress {
     /// proxy when there is one.
     pub async fn connect(&self, to: SocketAddr) -> io::Result<TcpStream> {
         let SocketAddr::V4(to4) = to else {
-            return TcpStream::connect(to).await;
+            // aMule-org docs/IPv6.md: the proxy carries IPv4 only, so no
+            // IPv6 peer is dialled through it, nor around it.
+            if self.proxy.get().is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "the proxy carries IPv4 only",
+                ));
+            }
+            return self.connect_direct(to).await;
         };
         let Some(proxy) = self.proxy.get() else {
             return self.connect_direct(to).await;
@@ -171,6 +182,14 @@ impl Egress {
     }
 
     async fn connect_direct(&self, to: SocketAddr) -> io::Result<TcpStream> {
+        if to.is_ipv6() {
+            let s = TcpSocket::new_v6()?;
+            if let Some(name) = &self.interface {
+                // Warned of as for the listener; the connection goes anyway.
+                let _ = bind_to_interface_v6(&s, name);
+            }
+            return s.connect(to).await;
+        }
         let s = TcpSocket::new_v4()?;
         self.bind_device(&s);
         if let Some(ip) = self.address {
@@ -196,6 +215,105 @@ impl Egress {
         self.bind_device(&s);
         Ok(s)
     }
+
+    /// Whether the peer-to-peer sockets try IPv6: dual-stack wanted and
+    /// no IPv4 address set (aMule-org docs/IPv6.md: one set keeps aMule
+    /// on IPv4).
+    pub fn wants_ipv6(&self) -> bool {
+        self.dual_stack && self.address.is_none()
+    }
+
+    /// The ed2k TCP listener on `port`: dual-stack when
+    /// [`Egress::wants_ipv6`] and the host can open an IPv6 socket, else
+    /// IPv4 as [`Egress::listen`]. `true` when it takes IPv6. Peers that
+    /// reach it over IPv4 are told by [`peer_of`] as IPv4.
+    pub async fn listen_p2p(&self, port: u16) -> io::Result<(TcpListener, bool)> {
+        if self.wants_ipv6() {
+            match self.dual_socket(socket2::Type::STREAM, port).and_then(|s| {
+                s.listen(1024)?;
+                TcpListener::from_std(s.into())
+            }) {
+                Ok(l) => return Ok((l, true)),
+                Err(e) => tracing::warn!(
+                    "Could not open an IPv6 listener on TCP port {port} ({e}): IPv4 only."
+                ),
+            }
+        }
+        Ok((self.listen(port).await?, false))
+    }
+
+    /// The client UDP socket on `port`, dual-stack as
+    /// [`Egress::listen_p2p`]. `true` when it takes IPv6: send from it
+    /// through [`send_addr`], and read where datagrams came from through
+    /// [`unmap`].
+    pub async fn udp_p2p(&self, port: u16) -> io::Result<(UdpSocket, bool)> {
+        if self.wants_ipv6() {
+            match self
+                .dual_socket(socket2::Type::DGRAM, port)
+                .and_then(|s| UdpSocket::from_std(s.into()))
+            {
+                Ok(u) => return Ok((u, true)),
+                Err(e) => tracing::warn!(
+                    "Could not open an IPv6 socket on UDP port {port} ({e}): IPv4 only."
+                ),
+            }
+        }
+        Ok((self.udp(port).await?, false))
+    }
+
+    /// An IPv6 socket that takes IPv4 too, bound to `port` of every
+    /// address, non-blocking, on our interface.
+    fn dual_socket(&self, ty: socket2::Type, port: u16) -> io::Result<socket2::Socket> {
+        let s = socket2::Socket::new(socket2::Domain::IPV6, ty, None)?;
+        s.set_only_v6(false)?;
+        // As `TcpListener::bind` does.
+        #[cfg(unix)]
+        if ty == socket2::Type::STREAM {
+            s.set_reuse_address(true)?;
+        }
+        s.set_nonblocking(true)?;
+        if let Some(name) = &self.interface {
+            if let Err(e) = bind_to_interface_v6(&s, name) {
+                if !BIND_FAILING.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        "WARNING: could not bind to network interface '{name}' ({e}) - \
+                         traffic may leave via the default route."
+                    );
+                }
+            }
+        }
+        s.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
+        Ok(s)
+    }
+}
+
+/// An address a dual-stack socket gave, IPv4 for an IPv4-mapped one
+/// (`::ffff:a.b.c.d`).
+pub fn unmap(a: SocketAddr) -> SocketAddr {
+    match a {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::V4(SocketAddrV4::new(v4, v6.port())),
+            None => a,
+        },
+        a => a,
+    }
+}
+
+/// Where to send to `to` from a socket that is IPv6 (`v6`): an IPv4
+/// destination as its mapped form.
+pub fn send_addr(v6: bool, to: SocketAddr) -> SocketAddr {
+    match to {
+        SocketAddr::V4(a) if v6 => {
+            SocketAddr::V6(SocketAddrV6::new(a.ip().to_ipv6_mapped(), a.port(), 0, 0))
+        }
+        to => to,
+    }
+}
+
+/// The peer of an accepted connection, IPv4 for one that came over IPv4
+/// to a dual-stack listener.
+pub fn peer_of(s: &TcpStream) -> Option<SocketAddr> {
+    s.peer_addr().ok().map(unmap)
 }
 
 /// A socket whose descriptor can be bound to an interface.
@@ -330,6 +448,63 @@ fn bind_to_interface<S: AsSocket>(socket: &S, name: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// [`bind_to_interface`] for an IPv6 socket: on Linux the same
+/// `SO_BINDTODEVICE`.
+#[cfg(target_os = "linux")]
+fn bind_to_interface_v6<S: AsSocket>(socket: &S, name: &str) -> io::Result<()> {
+    bind_to_interface(socket, name)
+}
+
+/// [`bind_to_interface`] for an IPv6 socket on macOS: `IPV6_BOUND_IF`.
+#[cfg(target_os = "macos")]
+fn bind_to_interface_v6<S: AsSocket>(socket: &S, name: &str) -> io::Result<()> {
+    let idx = interface_index(name)? as libc::c_int;
+    // SAFETY: a valid descriptor; the option value is an int.
+    let r = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IPV6,
+            libc::IPV6_BOUND_IF,
+            (&idx as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// [`bind_to_interface`] for a dual-stack socket on Windows:
+/// `IPV6_UNICAST_IF` (the index in host order), and `IP_UNICAST_IF` for
+/// its IPv4 traffic.
+#[cfg(windows)]
+fn bind_to_interface_v6<S: AsSocket>(socket: &S, name: &str) -> io::Result<()> {
+    use windows_sys::Win32::Networking::WinSock::{
+        setsockopt, IPPROTO_IPV6, IPV6_UNICAST_IF, SOCKET,
+    };
+    let idx = interface_index(name)?;
+    // SAFETY: a valid socket; the option value is a 4-byte integer.
+    let r = unsafe {
+        setsockopt(
+            socket.as_raw_socket() as SOCKET,
+            IPPROTO_IPV6,
+            IPV6_UNICAST_IF,
+            (&idx as *const u32).cast(),
+            std::mem::size_of::<u32>() as i32,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    bind_to_interface(socket, name)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn bind_to_interface_v6<S: AsSocket>(s: &S, name: &str) -> io::Result<()> {
+    bind_to_interface(s, name)
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn bind_to_interface<S: AsSocket>(_: &S, _: &str) -> io::Result<()> {
     Err(io::Error::new(
@@ -457,8 +632,7 @@ mod tests {
     async fn sockets_bind_to_the_address_and_connections_leave_from_it() {
         let e = Egress {
             address: Some(Ipv4Addr::LOCALHOST),
-            interface: None,
-            proxy: ProxySetting::default(),
+            ..Egress::default()
         };
         let l = e.listen(0).await.unwrap();
         let at = l.local_addr().unwrap();
@@ -472,5 +646,97 @@ mod tests {
         // Every address by default.
         let any = Egress::default().udp(0).await.unwrap();
         assert!(any.local_addr().unwrap().ip().is_unspecified());
+    }
+
+    /// aMule-org docs/IPv6.md: with dual-stack on, the ed2k listener and
+    /// the client UDP socket take IPv6 and IPv4 both (an IPv4 peer told as
+    /// IPv4); off, or with an IPv4 address set, IPv4 only. Skipped on a
+    /// host without IPv6 loopback.
+    #[tokio::test]
+    async fn the_p2p_sockets_take_both_families() {
+        if std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
+            return;
+        }
+        let e = Egress {
+            dual_stack: true,
+            ..Egress::default()
+        };
+        let (l, v6) = e.listen_p2p(0).await.unwrap();
+        assert!(v6);
+        let port = l.local_addr().unwrap().port();
+        let c6 = TcpStream::connect((Ipv6Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        let (s6, _) = l.accept().await.unwrap();
+        assert_eq!(peer_of(&s6), Some(c6.local_addr().unwrap()));
+        let c4 = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        let (s4, _) = l.accept().await.unwrap();
+        assert_eq!(peer_of(&s4), Some(c4.local_addr().unwrap()));
+        assert!(peer_of(&s4).unwrap().is_ipv4());
+
+        let (u, v6) = e.udp_p2p(0).await.unwrap();
+        assert!(v6);
+        let at = u.local_addr().unwrap().port();
+        for lo in [
+            std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+            std::net::IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            let peer = std::net::UdpSocket::bind((lo, 0)).unwrap();
+            peer.send_to(b"hi", (lo, at)).unwrap();
+            let mut buf = [0u8; 8];
+            let (_, from) = u.recv_from(&mut buf).await.unwrap();
+            assert_eq!(unmap(from), peer.local_addr().unwrap());
+            u.send_to(b"yo", send_addr(true, unmap(from)))
+                .await
+                .unwrap();
+            peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let (n, _) = peer.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"yo");
+        }
+
+        let off = Egress::default();
+        assert!(!off.listen_p2p(0).await.unwrap().1);
+        assert!(!off.udp_p2p(0).await.unwrap().1);
+        let pinned = Egress {
+            address: Some(Ipv4Addr::LOCALHOST),
+            dual_stack: true,
+            ..Egress::default()
+        };
+        let (l, v6) = pinned.listen_p2p(0).await.unwrap();
+        assert!(!v6);
+        assert_eq!(l.local_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
+    }
+
+    #[test]
+    fn mapped_addresses_are_told_as_ipv4() {
+        let m: SocketAddr = "[::ffff:10.0.0.1]:4662".parse().unwrap();
+        assert_eq!(unmap(m), "10.0.0.1:4662".parse::<SocketAddr>().unwrap());
+        let v6: SocketAddr = "[2001:db8::1]:4662".parse().unwrap();
+        assert_eq!(unmap(v6), v6);
+        assert_eq!(send_addr(true, unmap(m)), m);
+        assert_eq!(send_addr(false, unmap(m)), unmap(m));
+    }
+
+    /// An IPv6 peer is dialled directly, never through a proxy (it
+    /// carries IPv4 only).
+    #[tokio::test]
+    async fn ipv6_peers_are_dialled_without_a_proxy() {
+        let Ok(l) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await else {
+            return;
+        };
+        let at = l.local_addr().unwrap();
+        let c = Egress::default().connect(at).await.unwrap();
+        assert!(c.local_addr().unwrap().is_ipv6());
+        let proxied = Egress::default().with_proxy(Some(crate::proxy::Proxy {
+            kind: crate::proxy::ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1,
+            auth: None,
+        }));
+        let e = proxied.connect(at).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported);
     }
 }

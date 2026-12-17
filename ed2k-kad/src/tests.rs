@@ -627,7 +627,7 @@ impl Net {
         } else {
             let own = OwnKeys {
                 user_hash: n.config().user_hash,
-                sender_ip: *from.ip(),
+                sender_ip: (*from.ip()).into(),
                 kad_id: Some(n.config().kad_id),
                 verify_key: Some(udp::udp_verify_key(n.config().udp_key_secret, *from.ip())),
             };
@@ -953,7 +953,7 @@ fn read_as(to: &Kad, from: SocketAddrV4, bytes: &[u8]) -> KadPacket {
     } else {
         let own = OwnKeys {
             user_hash: to.config().user_hash,
-            sender_ip: *from.ip(),
+            sender_ip: (*from.ip()).into(),
             kad_id: Some(to.config().kad_id),
             verify_key: Some(udp::udp_verify_key(to.config().udp_key_secret, *from.ip())),
         };

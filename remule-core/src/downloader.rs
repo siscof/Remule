@@ -443,7 +443,7 @@ async fn conn_task(
 ) {
     let how_addr = match &how {
         How::Outgoing(a, ..) => Some(*a),
-        How::Incoming(s, _) => s.peer_addr().ok(),
+        How::Incoming(s, _) => remule_net::peer_of(s),
     };
     let (stream, handshake, outgoing) = match how {
         How::Outgoing(addr, hs, egress) => {
@@ -748,7 +748,7 @@ pub async fn run_with(
                                     let _ = reports.send(Report::ChatMessage {
                                         user: h.user_hash,
                                         name: h.name.clone().unwrap_or_default(),
-                                        addr: SocketAddrV4::new(ip, h.port),
+                                        addr: SocketAddrV4::new(ip, h.port).into(),
                                         text,
                                     });
                                 }
@@ -861,17 +861,17 @@ pub async fn run_with(
             accepted = accept(listener.as_ref()) => match accepted {
                 // `CListenSocket::OnAccept`: a peer the IP filter blocks, or
                 // a banned one, is hung up on before anything is read.
-                Some(stream) if matches!(stream.peer_addr(), Ok(std::net::SocketAddr::V4(a)) if queue.refuses(*a.ip(), Instant::now())) => {
+                Some(stream) if remule_net::peer_of(&stream).is_some_and(|a| queue.refuses(a.ip(), Instant::now())) => {
                     drop(stream);
                     Vec::new()
                 }
                 Some(stream) => {
                     let conn = queue.incoming();
-                    if let Ok(a) = stream.peer_addr() {
+                    if let Some(a) = remule_net::peer_of(&stream) {
                         peer_addrs.insert(conn, a);
                     }
-                    let test = match stream.peer_addr() {
-                        Ok(std::net::SocketAddr::V4(a)) => crate::obfuscation::is_test_ip(
+                    let test = match remule_net::peer_of(&stream) {
+                        Some(std::net::SocketAddr::V4(a)) => crate::obfuscation::is_test_ip(
                             &config.test_ips,
                             *a.ip(),
                             crate::download_queue::unix_secs().into(),
@@ -1215,7 +1215,7 @@ pub async fn run_with(
                             FileOp::Category(c) => found(queue.set_file(&file, |f| f.set_category(c))),
                             FileOp::SwapA4afHere => found(queue.swap_a4af_to(&file, now)),
                             FileOp::SwapA4afOthers => found(queue.swap_a4af_others(&file, now)),
-                            FileOp::SwapPeer(addr) => match queue.swap_peer_to(addr, &file, now) {
+                            FileOp::SwapPeer(addr) => match queue.swap_peer_to(addr.into(), &file, now) {
                                 None => missing(),
                                 Some(true) => Ok(()),
                                 Some(false) => Err("Client could not be swapped to that file.".into()),
@@ -1440,9 +1440,7 @@ fn incoming_hash_in_use(
         .into_iter()
         .filter(|&(c, _, _)| c != conn)
         .map(|(c, src, port)| {
-            let ip = src
-                .map(IpAddr::V4)
-                .or_else(|| peer_addrs.get(&c).map(SocketAddr::ip));
+            let ip = src.or_else(|| peer_addrs.get(&c).map(SocketAddr::ip));
             (ip, port, false)
         })
         .collect();

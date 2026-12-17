@@ -19,7 +19,7 @@
 
 use ed2k_kad::search::NoteResult;
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -79,7 +79,8 @@ pub mod crypt {
 /// How to reach a source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Endpoint {
-    pub addr: SocketAddrV4,
+    /// Its TCP address: an IPv4 one, or a native IPv6 one.
+    pub addr: SocketAddr,
     /// Needed to connect obfuscated.
     pub user_hash: Option<Md4Hash>,
     /// [`crypt`] flags.
@@ -116,13 +117,13 @@ enum Dead {
 
 /// A source's `CDeadSourceKey`: its address (a HighID's ID is its IP).
 fn dead_key(ep: &Endpoint) -> DeadKey {
-    DeadKey::high_id(*ep.addr.ip(), ep.addr.port())
+    DeadKey::of_addr(ep.addr)
 }
 
 impl Endpoint {
-    pub fn new(addr: SocketAddrV4) -> Self {
+    pub fn new(addr: impl Into<SocketAddr>) -> Self {
         Endpoint {
-            addr,
+            addr: addr.into(),
             user_hash: None,
             crypt: 0,
             buddy: None,
@@ -137,7 +138,7 @@ impl Endpoint {
             return None;
         }
         Some(Endpoint {
-            addr: SocketAddrV4::new(ed2k_server::packets::id_to_ip(s.id), s.port),
+            addr: SocketAddrV4::new(ed2k_server::packets::id_to_ip(s.id), s.port).into(),
             user_hash: s.user_hash,
             crypt: s.crypt_options.unwrap_or(0) & 0x07,
             buddy: None,
@@ -171,7 +172,7 @@ impl Endpoint {
             _ => return None,
         };
         Some(Endpoint {
-            addr: SocketAddrV4::new(s.ip, s.tcp_port),
+            addr: SocketAddrV4::new(s.ip, s.tcp_port).into(),
             user_hash: Some(s.user_hash),
             crypt: s.crypt_options & 0x07,
             buddy,
@@ -182,7 +183,7 @@ impl Endpoint {
     /// A source from source exchange; `None` for a LowID.
     pub fn from_exchange(s: &ExchangedSource) -> Option<Endpoint> {
         Some(Endpoint {
-            addr: SocketAddrV4::new(s.ip()?, s.port),
+            addr: SocketAddrV4::new(s.ip()?, s.port).into(),
             user_hash: s.user_hash,
             crypt: s.crypt_options.unwrap_or(0) & 0x07,
             buddy: None,
@@ -335,6 +336,14 @@ pub struct QueueConfig {
     pub filter_lan: bool,
     /// Sources and incoming peers the IP filter blocks are dropped.
     pub ip_filter: Option<Arc<AddressFilter>>,
+    /// Native IPv6 sources are taken and dialled (aMule-org docs/IPv6.md:
+    /// `AddressFamilies` 1 and a listener that takes IPv6, so no IPv4
+    /// address set). Off, an IPv6 source is passed over.
+    pub ipv6: bool,
+    /// Tests only: IPv6 sources outside the global unicast space (`::1`)
+    /// are taken too.
+    #[doc(hidden)]
+    pub ipv6_any_scope: bool,
     /// Banned peers: neither taken as sources nor let in.
     pub bans: Arc<crate::bans::BanList>,
     /// How much space is free in the temp folder, checked before each
@@ -378,6 +387,8 @@ impl QueueConfig {
             obfuscation: Default::default(),
             filter_lan: true,
             ip_filter: None,
+            ipv6: false,
+            ipv6_any_scope: false,
             bans: Arc::default(),
             free_space: None,
             min_free: 0,
@@ -446,7 +457,7 @@ pub enum Report {
     PeerHello {
         user: Md4Hash,
         name: String,
-        ip: Ipv4Addr,
+        ip: IpAddr,
         port: u16,
     },
     /// A peer's shared files, as it listed them when we browsed it
@@ -456,7 +467,7 @@ pub enum Report {
         id: u32,
         user: Md4Hash,
         name: String,
-        addr: SocketAddrV4,
+        addr: SocketAddr,
         files: BrowsedFiles,
     },
     /// A browse that got no list: refused (`OP_ASKSHAREDDENIEDANS`), or
@@ -469,7 +480,7 @@ pub enum Report {
     ChatMessage {
         user: Md4Hash,
         name: String,
-        addr: SocketAddrV4,
+        addr: SocketAddr,
         text: String,
     },
     /// A peer we wrote to sent a captcha to solve (`AddCaptchaChallenge`):
@@ -489,7 +500,7 @@ pub enum Report {
     VerifyDue(Md4Hash),
     SourceAdded {
         file: Md4Hash,
-        addr: SocketAddrV4,
+        addr: SocketAddr,
         origin: Origin,
     },
     /// A source found and not taken (`LogDroppedSource`): the file is
@@ -497,23 +508,23 @@ pub enum Report {
     /// do not match ours.
     SourceRefused {
         file: Md4Hash,
-        addr: SocketAddrV4,
+        addr: SocketAddr,
         why: &'static str,
     },
     /// A source dropped: the reason in words.
     SourceDropped {
         file: Md4Hash,
-        addr: SocketAddrV4,
+        addr: SocketAddr,
         why: String,
     },
     Queued {
         file: Md4Hash,
-        addr: SocketAddrV4,
+        addr: SocketAddr,
         rank: Option<u32>,
     },
     DownloadStarted {
         file: Md4Hash,
-        addr: SocketAddrV4,
+        addr: SocketAddr,
     },
     PartVerified {
         file: Md4Hash,
@@ -536,7 +547,7 @@ pub enum Report {
         bytes: u64,
     },
     Identified {
-        addr: SocketAddrV4,
+        addr: SocketAddr,
         passed: bool,
     },
     /// The file is complete and at this path.
@@ -596,7 +607,7 @@ pub enum Report {
     /// A Kad buddy link is up ([`crate::buddy`]): ours (we are firewalled),
     /// or one we serve.
     BuddyLinked {
-        addr: SocketAddrV4,
+        addr: SocketAddr,
         /// Our buddy's Kad port (0 for one we serve).
         kad_port: u16,
         serving: bool,
@@ -620,7 +631,7 @@ pub enum Report {
     },
     /// A Kad buddy link ended.
     BuddyLost {
-        addr: SocketAddrV4,
+        addr: SocketAddr,
         serving: bool,
         why: String,
     },
@@ -801,7 +812,7 @@ pub struct FileProgress {
 /// files, `m_A4AF_list`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SourcePeer {
-    pub addr: SocketAddrV4,
+    pub addr: SocketAddr,
     pub user_hash: Option<Md4Hash>,
     /// Its hello, once one was heard.
     pub hello: Option<Hello>,
@@ -873,7 +884,7 @@ pub struct DownloadQueue {
     /// Our copy of each uploader's aggressiveness score for us, by its
     /// address and port, as one client (`CheckForAggressive`, aMule-org
     /// #2551): peers behind one router are separate clients.
-    asks: HashMap<SocketAddrV4, crate::bans::Aggressiveness>,
+    asks: HashMap<SocketAddr, crate::bans::Aggressiveness>,
     /// AICH recovery requests no source may take yet (each would be an
     /// early request): retried every minute, with when last tried.
     aich_waiting: Vec<(Md4Hash, u16, AichHash, Instant)>,
@@ -906,7 +917,7 @@ pub struct DownloadQueue {
     received: u64,
     /// The file each peer was last asked for (`m_reqfile`): its sources of
     /// other files are "asked for another file" (A4AF).
-    asked_file: HashMap<SocketAddrV4, Md4Hash>,
+    asked_file: HashMap<SocketAddr, Md4Hash>,
 }
 
 /// How often a file with A4AF auto pulls its A4AF sources over (eMule
@@ -932,6 +943,37 @@ pub fn ask_allowed(a: &crate::bans::Aggressiveness, now: Instant) -> bool {
 
 /// `IsGoodIP`: no zero, broadcast or multicast address; with `filter_lan`,
 /// no private or loopback one either.
+/// `addr` as an IPv4 socket address, the unspecified one for an IPv6
+/// peer (for the views and records that hold IPv4 only).
+pub fn v4_sock(addr: SocketAddr) -> SocketAddrV4 {
+    match addr {
+        SocketAddr::V4(a) => a,
+        SocketAddr::V6(a) => SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, a.port()),
+    }
+}
+
+/// The IPv4 address of `addr`, none for an IPv6 one.
+pub fn v4_of(addr: SocketAddr) -> Option<Ipv4Addr> {
+    match addr {
+        SocketAddr::V4(a) => Some(*a.ip()),
+        SocketAddr::V6(_) => None,
+    }
+}
+
+/// `IsGloballyRoutableIPv6`: global unicast (2000::/3) outside the blocks
+/// no peer can be reached at (`kIPv6ExcludedPrefixes`): the IETF protocol
+/// assignments (2001::/23, Teredo among them), documentation (2001:db8::/32,
+/// 3fff::/20) and 6to4 (2002::/16).
+pub fn is_global_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    let v = u128::from(ip);
+    let within = |net: u128, bits: u32| (v ^ net) >> (128 - bits) == 0;
+    within(0x2000 << 112, 3)
+        && !within(0x2001 << 112, 23)
+        && !within(0x2001_0db8 << 96, 32)
+        && !within(0x2002 << 112, 16)
+        && !within(0x3fff << 112, 20)
+}
+
 pub fn is_good_ip(ip: Ipv4Addr, filter_lan: bool) -> bool {
     if ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() || ip.octets()[0] == 0 {
         return false;
@@ -991,7 +1033,8 @@ impl DownloadQueue {
     }
 
     /// Whether the IP filter blocks this peer (`IsFiltered(ip, false)`).
-    pub fn blocks(&self, ip: Ipv4Addr) -> bool {
+    pub fn blocks(&self, ip: impl Into<IpAddr>) -> bool {
+        let ip = ip.into();
         self.config
             .ip_filter
             .as_ref()
@@ -1000,7 +1043,7 @@ impl DownloadQueue {
 
     /// The IP filter blocks this peer, or it is banned
     /// (`CListenSocket::OnAccept`, `CPartFile::AddSources`).
-    pub fn refuses(&self, ip: Ipv4Addr, now: Instant) -> bool {
+    pub fn refuses(&self, ip: impl Into<IpAddr> + Copy, now: Instant) -> bool {
         self.blocks(ip) || self.config.bans.is_banned(ip, now)
     }
 
@@ -1237,7 +1280,7 @@ impl DownloadQueue {
     }
 
     /// Whether the peer at `addr` is sending us data now (`DS_DOWNLOADING`).
-    fn peer_downloading(&self, addr: SocketAddrV4) -> bool {
+    fn peer_downloading(&self, addr: SocketAddr) -> bool {
         self.conns.values().any(|c| {
             c.source
                 .and_then(|id| self.sources.get(&id))
@@ -1259,7 +1302,7 @@ impl DownloadQueue {
     /// now on, when its time comes (the source of `to` takes the peer's
     /// last ask, so the peer is not asked sooner); not while it is sending
     /// us data. Whether it was swapped.
-    fn swap(&mut self, addr: SocketAddrV4, to: Md4Hash, now: Instant) -> bool {
+    fn swap(&mut self, addr: SocketAddr, to: Md4Hash, now: Instant) -> bool {
         if self.peer_downloading(addr) || !self.takes_swaps(&to) {
             return false;
         }
@@ -1305,12 +1348,7 @@ impl DownloadQueue {
 
     /// `SwapToAnotherFile` asked for one peer (the GUI's "Swap to this
     /// file"): `None` if the file is not here, else whether it was swapped.
-    pub fn swap_peer_to(
-        &mut self,
-        addr: SocketAddrV4,
-        file: &Md4Hash,
-        now: Instant,
-    ) -> Option<bool> {
+    pub fn swap_peer_to(&mut self, addr: SocketAddr, file: &Md4Hash, now: Instant) -> Option<bool> {
         self.files
             .contains_key(file)
             .then(|| self.swap(addr, *file, now))
@@ -1323,7 +1361,7 @@ impl DownloadQueue {
             return false;
         }
         if self.takes_swaps(file) {
-            let peers: Vec<SocketAddrV4> = self
+            let peers: Vec<SocketAddr> = self
                 .sources
                 .values()
                 .filter(|s| s.file == *file && self.is_a4af(s))
@@ -1346,7 +1384,7 @@ impl DownloadQueue {
         if !self.takes_swaps(file) {
             return true;
         }
-        let peers: Vec<SocketAddrV4> = self
+        let peers: Vec<SocketAddr> = self
             .sources
             .values()
             .filter(|s| s.file == *file && !self.is_a4af(s))
@@ -1396,7 +1434,7 @@ impl DownloadQueue {
     fn a4af_auto_swaps(&mut self, now: Instant) {
         // A peer whose asked-for file has no source of it any more asks
         // for nothing in particular.
-        let have: std::collections::HashSet<(SocketAddrV4, Md4Hash)> = self
+        let have: std::collections::HashSet<(SocketAddr, Md4Hash)> = self
             .sources
             .values()
             .map(|s| (s.endpoint.addr, s.file))
@@ -1416,7 +1454,7 @@ impl DownloadQueue {
             })
             .collect();
         for file in due {
-            let peers: Vec<SocketAddrV4> = self
+            let peers: Vec<SocketAddr> = self
                 .sources
                 .values()
                 .filter(|s| s.file == file && self.is_a4af(s))
@@ -1799,7 +1837,7 @@ impl DownloadQueue {
     }
 
     /// The state of each source of a file.
-    pub fn sources_of(&self, file: &Md4Hash) -> Vec<(SocketAddrV4, Origin, SourceState)> {
+    pub fn sources_of(&self, file: &Md4Hash) -> Vec<(SocketAddr, Origin, SourceState)> {
         let mut v: Vec<_> = self
             .sources
             .values()
@@ -1921,7 +1959,7 @@ impl DownloadQueue {
 
     /// Each source's peer (`CClientList`'s download clients), by address.
     pub fn source_peers(&self) -> Vec<SourcePeer> {
-        let mut by_addr: std::collections::BTreeMap<SocketAddrV4, Vec<(u64, &Source)>> =
+        let mut by_addr: std::collections::BTreeMap<SocketAddr, Vec<(u64, &Source)>> =
             Default::default();
         for (&id, s) in &self.sources {
             by_addr.entry(s.endpoint.addr).or_default().push((id, s));
@@ -2076,10 +2114,16 @@ impl DownloadQueue {
             Some(e) if e.stopped => return refused("the file is stopped", out),
             _ => return false,
         }
-        if ep.addr.port() == 0 || !is_good_ip(*ep.addr.ip(), self.config.filter_lan) {
+        let good = match ep.addr.ip() {
+            IpAddr::V4(v4) => is_good_ip(v4, self.config.filter_lan),
+            IpAddr::V6(v6) => {
+                self.config.ipv6 && (self.config.ipv6_any_scope || is_global_ipv6(v6))
+            }
+        };
+        if ep.addr.port() == 0 || !good {
             return false;
         }
-        if self.refuses(*ep.addr.ip(), now) {
+        if self.refuses(ep.addr.ip(), now) {
             return false;
         }
         if self
@@ -2090,7 +2134,11 @@ impl DownloadQueue {
             return refused("encryption settings do not match", out);
         }
         let our_ip = Ipv4Addr::from(self.config.ours.id.to_le_bytes());
-        if (*ep.addr.ip() == our_ip && ep.addr.port() == self.config.ours.port)
+        let ours = match ep.addr.ip() {
+            IpAddr::V4(v4) => v4 == our_ip,
+            IpAddr::V6(v6) => self.config.ours.ipv6 == Some(v6),
+        };
+        if (ours && ep.addr.port() == self.config.ours.port)
             || ep.user_hash == Some(self.config.ours.user_hash)
         {
             return false;
@@ -2168,7 +2216,7 @@ impl DownloadQueue {
         let blocked: Vec<u64> = self
             .sources
             .iter()
-            .filter(|(_, s)| self.blocks(*s.endpoint.addr.ip()))
+            .filter(|(_, s)| self.blocks(s.endpoint.addr.ip()))
             .map(|(id, _)| *id)
             .collect();
         for id in blocked {
@@ -2282,7 +2330,11 @@ impl DownloadQueue {
                     }));
                 }
                 None => {
-                    let to = SocketAddrV4::new(*s.endpoint.addr.ip(), port);
+                    // UDP reasks stay on IPv4 for now.
+                    let IpAddr::V4(v4) = s.endpoint.addr.ip() else {
+                        continue;
+                    };
+                    let to = SocketAddrV4::new(v4, port);
                     let obfuscate_for = s.endpoint.user_hash.filter(|_| s.crypt_udp);
                     out.push(Action::SendUdp(UdpOut {
                         to,
@@ -2304,7 +2356,7 @@ impl DownloadQueue {
         let mut out = Vec::new();
         let Some((&id, s)) = self.sources.iter().find(|(_, s)| {
             s.udp_pending
-                && s.endpoint.addr.ip() == from.ip()
+                && s.endpoint.addr.ip() == IpAddr::V4(*from.ip())
                 && s.udp.is_some_and(|(p, _)| p == from.port())
         }) else {
             return out;
@@ -2344,7 +2396,7 @@ impl DownloadQueue {
     /// For tests: the sources at `addr` last asked at `t`, and that many
     /// requests counted to their uploader then.
     #[cfg(test)]
-    pub(crate) fn test_asked(&mut self, addr: SocketAddrV4, t: Instant, requests: usize) {
+    pub(crate) fn test_asked(&mut self, addr: SocketAddr, t: Instant, requests: usize) {
         for s in self
             .sources
             .values_mut()
@@ -2489,7 +2541,7 @@ impl DownloadQueue {
         // (asking it for several files over parallel connections confuses
         // it): a peer that is a source of several files is asked for one at
         // a time.
-        let mut busy: Vec<SocketAddrV4> = self
+        let mut busy: Vec<SocketAddr> = self
             .sources
             .values()
             .filter(|s| s.conn.is_some())
@@ -2513,7 +2565,7 @@ impl DownloadQueue {
                 break;
             }
             // Banned since it was taken (`TryToConnect`): the source goes.
-            if self.config.bans.is_banned(*addr.ip(), now) {
+            if self.config.bans.is_banned(addr.ip(), now) {
                 self.drop_source(id, "banned", Dead::Global, now, &mut out);
                 continue;
             }
@@ -2548,8 +2600,12 @@ impl DownloadQueue {
                     let obfuscate_for = ep
                         .user_hash
                         .filter(|_| self.config.obfuscation.obfuscate_to(ep.crypt));
+                    // Direct callbacks stay on IPv4 for now.
+                    let IpAddr::V4(v4) = ep.addr.ip() else {
+                        continue;
+                    };
                     out.push(Action::SendUdp(UdpOut {
-                        to: SocketAddrV4::new(*ep.addr.ip(), udp),
+                        to: SocketAddrV4::new(v4, udp),
                         payload: req.to_datagram(0),
                         obfuscate_for,
                     }));
@@ -2609,7 +2665,7 @@ impl DownloadQueue {
             );
             out.push(Action::Connect {
                 conn,
-                addr: SocketAddr::V4(ep.addr),
+                addr: ep.addr,
                 obfuscate_for,
             });
             self.asks.entry(addr).or_default().request(now);
@@ -2641,7 +2697,7 @@ impl DownloadQueue {
             file: &mut e.file,
             last_part: &mut s.last_part,
             wants_sources: false,
-            sender: Some(*s.endpoint.addr.ip()),
+            sender: v4_of(s.endpoint.addr),
         };
         match Session::connect(ours, &view, now) {
             Ok((session, hello)) => {
@@ -2757,9 +2813,14 @@ impl DownloadQueue {
             .map(|(_, s)| &s.endpoint)
             // A firewalled source is a LowID.
             .filter(|e| e.buddy.is_none() && e.direct_udp.is_none())
+            // `sources.met` holds IPv4 sources only.
+            .filter_map(|e| match e.addr.ip() {
+                IpAddr::V4(v4) => Some((e, v4)),
+                IpAddr::V6(_) => None,
+            })
             .take(source_seeds::MAX_SAVED)
-            .map(|e| source_seeds::Seed {
-                id: u32::from_le_bytes(e.addr.ip().octets()),
+            .map(|(e, v4)| source_seeds::Seed {
+                id: u32::from_le_bytes(v4.octets()),
                 port: e.addr.port(),
                 user_hash: e.user_hash,
                 crypt_options: Some(e.crypt),
@@ -2834,7 +2895,8 @@ impl DownloadQueue {
         self.sources.values().any(|s| {
             s.conn.is_none()
                 && self.files.get(&s.file).is_some_and(|e| !e.done)
-                && (s.endpoint.user_hash == Some(hello.user_hash) || *s.endpoint.addr.ip() == ip)
+                && (s.endpoint.user_hash == Some(hello.user_hash)
+                    || s.endpoint.addr.ip() == IpAddr::V4(ip))
         })
     }
 
@@ -2864,7 +2926,7 @@ impl DownloadQueue {
     /// The connections whose peer said hello under `user_hash`: each one,
     /// the address of the source it is (None for one that connected to us
     /// and is not matched yet), and the TCP port its hello gave.
-    pub fn connected_as(&self, user_hash: &Md4Hash) -> Vec<(ConnId, Option<Ipv4Addr>, u16)> {
+    pub fn connected_as(&self, user_hash: &Md4Hash) -> Vec<(ConnId, Option<IpAddr>, u16)> {
         self.conns
             .iter()
             .filter_map(|(&c, x)| {
@@ -2873,7 +2935,7 @@ impl DownloadQueue {
                     let ip = x
                         .source
                         .and_then(|id| self.sources.get(&id))
-                        .map(|s| *s.endpoint.addr.ip());
+                        .map(|s| s.endpoint.addr.ip());
                     (c, ip, h.port)
                 })
             })
@@ -2901,7 +2963,8 @@ impl DownloadQueue {
             .iter()
             .filter(|(_, s)| s.conn.is_none() && self.files.get(&s.file).is_some_and(|e| !e.done))
             .find(|(_, s)| {
-                s.endpoint.user_hash == Some(hello.user_hash) || *s.endpoint.addr.ip() == ip
+                s.endpoint.user_hash == Some(hello.user_hash)
+                    || s.endpoint.addr.ip() == IpAddr::from(ip)
             })
             .map(|(&id, _)| id);
         let Some(id) = found else {
@@ -2927,7 +2990,7 @@ impl DownloadQueue {
             file: &mut e.file,
             last_part: &mut s.last_part,
             wants_sources: false,
-            sender: Some(*s.endpoint.addr.ip()),
+            sender: v4_of(s.endpoint.addr),
         };
         match Session::accepted(ours, hello, &view, queued, now) {
             Ok((session, output)) => {
@@ -2985,7 +3048,7 @@ impl DownloadQueue {
             file: &mut e.file,
             last_part: &mut s.last_part,
             wants_sources: wants,
-            sender: Some(*s.endpoint.addr.ip()),
+            sender: v4_of(s.endpoint.addr),
         };
         let output = f(session, &mut view, now);
         self.handle_output(conn, output, now, out);
@@ -3089,7 +3152,7 @@ impl DownloadQueue {
                         user: h.user_hash,
                         meta: crate::credits::MetaUpdate::from_hello(
                             &h,
-                            std::net::IpAddr::V4(*s.endpoint.addr.ip()),
+                            s.endpoint.addr.ip(),
                             s.origin.source_from(),
                         ),
                         count_session: !s.meta_counted,
@@ -3100,7 +3163,7 @@ impl DownloadQueue {
                     out.push(Action::Report(Report::PeerHello {
                         user: h.user_hash,
                         name: h.name.clone().unwrap_or_default(),
-                        ip: *s.endpoint.addr.ip(),
+                        ip: s.endpoint.addr.ip(),
                         port: h.port,
                     }));
                     s.meta_counted = true;
@@ -3158,8 +3221,14 @@ impl DownloadQueue {
                 }
                 Event::AichFileHash(root) => {
                     s.aich_root = Some(root);
-                    e.file
-                        .aich_hash_received(root, signing_key_v4(*addr.ip()), false);
+                    e.file.aich_hash_received(
+                        root,
+                        match addr.ip() {
+                            IpAddr::V4(v4) => signing_key_v4(v4),
+                            IpAddr::V6(v6) => ed2k_hash::aich::signing_key_v6(v6),
+                        },
+                        false,
+                    );
                 }
                 Event::AichRecovery(r) => {
                     aich_answered = true;
@@ -3282,20 +3351,14 @@ impl DownloadQueue {
         self.with_session(conn, now, out, |s, view, _| s.endgame_done(view));
     }
 
-    fn start_ident(
-        &mut self,
-        conn: ConnId,
-        addr: SocketAddrV4,
-        now: Instant,
-        out: &mut Vec<Action>,
-    ) {
+    fn start_ident(&mut self, conn: ConnId, addr: SocketAddr, now: Instant, out: &mut Vec<Action>) {
         let Some(ours) = self.config.identity.clone() else {
             return;
         };
         let cfg = IdentConfig {
             ours,
             stored_key: None,
-            peer_ip: Some(*addr.ip()),
+            peer_ip: v4_of(addr),
             our_id: self.config.ours.id,
             our_public_ip: self.config.our_public_ip,
         };
@@ -3392,7 +3455,7 @@ impl DownloadQueue {
                         let evil: Vec<u64> = self
                             .sources
                             .iter()
-                            .filter(|(_, s)| *s.endpoint.addr.ip() == verdict.sender)
+                            .filter(|(_, s)| s.endpoint.addr.ip() == IpAddr::V4(verdict.sender))
                             .map(|(&id, _)| id)
                             .collect();
                         for id in evil {
@@ -3441,7 +3504,7 @@ impl DownloadQueue {
         now: Instant,
         out: &mut Vec<Action>,
     ) {
-        let able: Vec<(ConnId, SocketAddrV4)> = self
+        let able: Vec<(ConnId, SocketAddr)> = self
             .conns
             .iter()
             .filter_map(|(&conn, c)| {

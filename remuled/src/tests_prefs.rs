@@ -1461,3 +1461,57 @@ fn no_log_level_held_is_info() {
     assert_eq!(s.switches().log_level, 1);
     assert!(!s.switches().verbose);
 }
+
+/// IPv6's preferences (aMule-org docs/IPv6.md): the address families (1 by
+/// default; only 0 or 1 taken) and the advertising mode, the old boolean
+/// following it and, from an older client, setting it: true is Always,
+/// false takes Always back to When verified and leaves Never.
+#[test]
+fn the_ipv6_preferences() {
+    let conn = |s: &PrefStore| {
+        get(s, EC_PREFS_CONNECTIONS)
+            .tag(EC_TAG_PREFS_CONNECTIONS)
+            .unwrap()
+            .clone()
+    };
+    let set1 = |s: &mut PrefStore, t: Tag| {
+        s.apply(
+            &Packet::new(EC_OP_SET_PREFERENCES)
+                .with_detail(EC_DETAIL_UPDATE)
+                .with(Tag::empty(EC_TAG_PREFS_CONNECTIONS).with(t)),
+        )
+    };
+    let d = TempDir::new("ipv6-prefs");
+    let mut s = store(&d.0, "");
+    let c = conn(&s);
+    assert_eq!(c.child_int(EC_TAG_CONN_ADDRESS_FAMILIES), 1);
+    assert_eq!(c.child_int(EC_TAG_CONN_ADVERTISE_IPV6_MODE), 0);
+    assert_eq!(c.child_int(EC_TAG_CONN_ADVERTISE_IPV6), 0);
+    set1(&mut s, Tag::int(EC_TAG_CONN_ADVERTISE_IPV6_MODE, 1));
+    assert_eq!(conn(&s).child_int(EC_TAG_CONN_ADVERTISE_IPV6), 1);
+    assert_eq!(conf(&d.0).get("/eMule/AdvertiseIPv6Mode"), Some("1"));
+    set1(&mut s, Tag::int(EC_TAG_CONN_ADVERTISE_IPV6, 0));
+    assert_eq!(conn(&s).child_int(EC_TAG_CONN_ADVERTISE_IPV6_MODE), 0);
+    set1(&mut s, Tag::int(EC_TAG_CONN_ADVERTISE_IPV6_MODE, 2));
+    set1(&mut s, Tag::int(EC_TAG_CONN_ADVERTISE_IPV6, 0));
+    assert_eq!(
+        conn(&s).child_int(EC_TAG_CONN_ADVERTISE_IPV6_MODE),
+        2,
+        "Never stays"
+    );
+    set1(&mut s, Tag::int(EC_TAG_CONN_ADVERTISE_IPV6, 1));
+    assert_eq!(conn(&s).child_int(EC_TAG_CONN_ADVERTISE_IPV6_MODE), 1);
+    set1(&mut s, Tag::int(EC_TAG_CONN_ADVERTISE_IPV6_MODE, 9));
+    assert_eq!(
+        conn(&s).child_int(EC_TAG_CONN_ADVERTISE_IPV6_MODE),
+        1,
+        "out of range kept out"
+    );
+    set1(&mut s, Tag::int(EC_TAG_CONN_ADDRESS_FAMILIES, 0));
+    assert_eq!(conn(&s).child_int(EC_TAG_CONN_ADDRESS_FAMILIES), 0);
+    set1(&mut s, Tag::int(EC_TAG_CONN_ADDRESS_FAMILIES, 4));
+    assert_eq!(conn(&s).child_int(EC_TAG_CONN_ADDRESS_FAMILIES), 0);
+    // The old switch, read as Always.
+    let old = store(&d.0, "[eMule]\nAdvertiseIPv6=1\n");
+    assert_eq!(conn(&old).child_int(EC_TAG_CONN_ADVERTISE_IPV6_MODE), 1);
+}

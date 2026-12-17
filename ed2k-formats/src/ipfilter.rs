@@ -55,14 +55,22 @@ pub struct Rule4 {
     pub syntax: Syntax,
 }
 
-/// An IPv6 CIDR rule; `network` already has its host bits cleared.
+/// An IPv6 rule: a CIDR, whose `network` already has its host bits
+/// cleared, or (aMule-org #2580, eMuleQt's form) an inclusive range from
+/// `network` to `last`, whose `prefix` is 0.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rule6 {
     pub network: Ipv6Addr,
     pub prefix: u8,
+    /// The last address the rule covers.
+    pub last: Ipv6Addr,
     pub level: u8,
     pub description: String,
 }
+
+/// `IPV6_BARE_CIDR_LEVEL`: the level of a CIDR line with none, eMule's for
+/// a line without one.
+pub const BARE_CIDR_LEVEL: u8 = 100;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LineKind {
@@ -263,34 +271,72 @@ fn antip2p(b: &[u8]) -> Option<Match<Rule4>> {
     })
 }
 
-/// `{WS}[0-9a-fA-F:]+"/"{NO}{WS},{WS}{NO}{WS},.*`
+/// `[0-9a-fA-F:]+` from `i`: its text and where it ends.
+fn hex6(b: &[u8], i: usize) -> Option<(&[u8], usize)> {
+    let mut j = i;
+    while j < b.len() && (b[j].is_ascii_hexdigit() || b[j] == b':') {
+        j += 1;
+    }
+    (j > i).then_some((&b[i..j], j))
+}
+
+/// A rule address: an IPv6 literal, not IPv4-mapped.
+fn addr6(text: &[u8]) -> Option<Ipv6Addr> {
+    std::str::from_utf8(text)
+        .ok()
+        .and_then(|s| s.parse::<Ipv6Addr>().ok())
+        .filter(|a| a.to_ipv4_mapped().is_none())
+}
+
+/// The three IPv6 forms (aMule-org #1422, #2580):
+/// `{WS}{IP6}"/"{NO}{WS},{WS}{NO}{WS},.*`, a bare `{WS}{IP6}"/"{NO}{WS}`
+/// (level [`BARE_CIDR_LEVEL`]), and eMuleQt's range
+/// `{WS}{IP6}{WS}-{WS}{IP6}{WS},{WS}{NO}{WS},.*`.
 fn ipv6(b: &[u8]) -> Option<Match<Rule6>> {
-    let a = skip_ws(b, 0);
-    let mut i = a;
-    while i < b.len() && (b[i].is_ascii_hexdigit() || b[i] == b':') {
-        i += 1;
+    let (first, i) = hex6(b, skip_ws(b, 0))?;
+    if b.get(i) == Some(&b'/') {
+        let (prefix, i) = no(b, i + 1)?;
+        let j = skip_ws(b, i);
+        let (level, description) = if j == b.len() {
+            (BARE_CIDR_LEVEL.into(), String::new())
+        } else {
+            let i = expect(b, j, b',')?;
+            let (level, i) = no(b, skip_ws(b, i))?;
+            let i = expect(b, skip_ws(b, i), b',')?;
+            (level, text(&b[i..]))
+        };
+        return Some(match addr6(first) {
+            Some(net) if prefix <= 128 && level <= 255 => {
+                let network = truncate(net, prefix);
+                let host = if prefix == 0 {
+                    u128::MAX
+                } else {
+                    (1u128 << (128 - prefix)).wrapping_sub(1)
+                };
+                Match::Rule(Rule6 {
+                    network,
+                    prefix: prefix as u8,
+                    last: Ipv6Addr::from(u128::from(network) | host),
+                    level: level as u8,
+                    description,
+                })
+            }
+            _ => Match::BadValue,
+        });
     }
-    if i == a {
-        return None;
-    }
-    let addr = &b[a..i];
-    let i = expect(b, i, b'/')?;
-    let (prefix, i) = no(b, i)?;
+    let i = expect(b, skip_ws(b, i), b'-')?;
+    let (last, i) = hex6(b, skip_ws(b, i))?;
     let i = expect(b, skip_ws(b, i), b',')?;
     let (level, i) = no(b, skip_ws(b, i))?;
     let i = expect(b, skip_ws(b, i), b',')?;
-    let parsed = std::str::from_utf8(addr)
-        .ok()
-        .and_then(|s| s.parse::<Ipv6Addr>().ok());
-    Some(match parsed {
-        Some(net) if net.to_ipv4_mapped().is_none() && prefix <= 128 && level <= 255 => {
-            Match::Rule(Rule6 {
-                network: truncate(net, prefix),
-                prefix: prefix as u8,
-                level: level as u8,
-                description: text(&b[i..]),
-            })
-        }
+    Some(match (addr6(first), addr6(last)) {
+        (Some(f), Some(l)) if f <= l && level <= 255 => Match::Rule(Rule6 {
+            network: f,
+            prefix: 0,
+            last: l,
+            level: level as u8,
+            description: text(&b[i..]),
+        }),
         _ => Match::BadValue,
     })
 }
@@ -440,13 +486,12 @@ impl IpFilter {
             .flat_map(|f| f.rules6())
             .map(|r| {
                 levels6[usize::from(r.level)] += 1;
-                let first = u128::from(r.network);
-                let host = if r.prefix == 0 {
-                    u128::MAX
-                } else {
-                    (1u128 << (128 - u32::from(r.prefix))).wrapping_sub(1)
-                };
-                (first, first | host, r.level, r.description.as_str())
+                (
+                    u128::from(r.network),
+                    u128::from(r.last),
+                    r.level,
+                    r.description.as_str(),
+                )
             })
             .collect();
         IpFilter {

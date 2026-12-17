@@ -41,6 +41,9 @@ type KadIn = Arc<Mutex<Option<mpsc::Sender<(SocketAddrV4, Vec<u8>)>>>>;
 /// The bound port.
 pub struct UdpPort {
     socket: Arc<UdpSocket>,
+    /// The socket is dual-stack (`AddressFamilies` 1): IPv4 destinations
+    /// go as mapped addresses.
+    pub ipv6: bool,
     /// Straight, or through the SOCKS5 proxy's relay.
     route: Route,
     kad_in: KadIn,
@@ -91,7 +94,7 @@ pub fn classify(datagram: &[u8], from: SocketAddrV4, user_hash: Md4Hash) -> Opti
     }
     let own = OwnKeys {
         user_hash,
-        sender_ip: *from.ip(),
+        sender_ip: (*from.ip()).into(),
         kad_id: None,
         verify_key: None,
     };
@@ -115,7 +118,7 @@ pub fn encode(d: &UdpOut, public_ip: Option<Ipv4Addr>) -> (Vec<u8>, bool) {
         (Some(receiver), SendForm::Obfuscated) => {
             let key = ClientKey::Ed2k {
                 receiver,
-                sender_ip: public_ip.unwrap_or(Ipv4Addr::UNSPECIFIED),
+                sender_ip: public_ip.unwrap_or(Ipv4Addr::UNSPECIFIED).into(),
             };
             let bytes = udp::encrypt_client(
                 &d.payload,
@@ -139,7 +142,8 @@ impl UdpPort {
         overhead: Arc<Overhead>,
         bans: Arc<BanList>,
     ) -> std::io::Result<UdpPort> {
-        let socket = Arc::new(egress.udp(port).await?);
+        let (socket, ipv6) = egress.udp_p2p(port).await?;
+        let socket = Arc::new(socket);
         let port = socket.local_addr()?.port();
         let route = Route::for_socket(egress, SocketAddrV4::new(egress.listen_ip(), port));
         let kad_in: KadIn = Arc::default();
@@ -155,6 +159,7 @@ impl UdpPort {
         ));
         Ok(UdpPort {
             socket,
+            ipv6,
             route,
             kad_in,
             trace,
@@ -177,11 +182,11 @@ impl UdpPort {
         let (in_tx, in_rx) = mpsc::channel(1024);
         *self.kad_in.lock().unwrap_or_else(|e| e.into_inner()) = Some(in_tx);
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Datagram>();
-        let (socket, route) = (self.socket.clone(), self.route.clone());
+        let (socket, route, v6) = (self.socket.clone(), self.route.clone(), self.ipv6);
         let sender = tokio::spawn(async move {
             while let Some(d) = out_rx.recv().await {
                 // A failed send to one peer is not fatal.
-                send_to(&socket, &route, &d.bytes, d.to).await;
+                send_to((&socket, v6), &route, &d.bytes, d.to).await;
             }
         });
         let old = self
@@ -207,15 +212,18 @@ impl UdpPort {
                 if obfuscated { "obfuscated" } else { "plain" }
             );
         }
-        send_to(&self.socket, &self.route, &bytes, d.to).await;
+        send_to((&self.socket, self.ipv6), &self.route, &bytes, d.to).await;
     }
 }
 
 /// `CDatagramSocketProxy::SendTo`: straight, or wrapped for the relay;
 /// dropped while it may not go.
-async fn send_to(socket: &UdpSocket, route: &Route, bytes: &[u8], to: SocketAddrV4) {
+/// `(socket, v6)`: the socket, dual-stack or not.
+async fn send_to((socket, v6): (&UdpSocket, bool), route: &Route, bytes: &[u8], to: SocketAddrV4) {
     if let Some((bytes, at)) = route.outgoing(to, bytes) {
-        let _ = socket.send_to(&bytes, at).await;
+        let _ = socket
+            .send_to(&bytes, remule_net::send_addr(v6, at.into()))
+            .await;
     }
 }
 
@@ -238,6 +246,8 @@ async fn receive(
         };
         // `CDatagramSocketProxy::RecvFrom`: through the relay, its header
         // says who sent it.
+        // An IPv4 peer reaching the dual-stack socket is told as IPv4.
+        let source = remule_net::unmap(source);
         let Some((from, datagram)) = route.incoming(source, &buf[..n]) else {
             continue;
         };
@@ -362,6 +372,60 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(d.payload, ping);
+    }
+
+    /// aMule-org docs/IPv6.md: a dual-stack client UDP port still serves
+    /// IPv4 peers, told as IPv4 (bans and replies by that address).
+    #[tokio::test]
+    async fn a_dual_stack_port_serves_ipv4_peers() {
+        if std::net::UdpSocket::bind("[::1]:0").is_err() {
+            return;
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let egress = remule_net::Egress {
+            dual_stack: true,
+            ..Default::default()
+        };
+        let port = UdpPort::bind(
+            &egress,
+            0,
+            Md4Hash([0x42; 16]),
+            tx,
+            Arc::default(),
+            Arc::default(),
+        )
+        .await
+        .unwrap();
+        assert!(port.ipv6);
+        let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ping = [0xC5, 0x90, 1, 2, 3];
+        let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port.port);
+        sender.send_to(&ping, to).await.unwrap();
+        let wait = std::time::Duration::from_secs(5);
+        let d = tokio::time::timeout(wait, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let SocketAddr::V4(back) = sender.local_addr().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(d.from, back);
+        let answer = vec![0xC5, 0x92];
+        port.send_ed2k(
+            &UdpOut {
+                to: d.from,
+                payload: answer.clone(),
+                obfuscate_for: None,
+            },
+            None,
+        )
+        .await;
+        let mut buf = [0u8; 16];
+        let (n, _) = tokio::time::timeout(wait, sender.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(buf[..n], answer[..]);
     }
 
     /// A reask ping is a file request each way, by its payload; what

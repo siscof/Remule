@@ -25,6 +25,8 @@ pub struct DeadKey {
     pub kad_port: u16,
     /// The server a LowID is on (0 for a HighID).
     pub server_ip: u32,
+    /// A native IPv6 source: keyed by its address (aMule-org #1787).
+    pub ipv6: Option<std::net::Ipv6Addr>,
 }
 
 impl DeadKey {
@@ -35,6 +37,21 @@ impl DeadKey {
             tcp_port,
             kad_port: 0,
             server_ip: 0,
+            ipv6: None,
+        }
+    }
+
+    /// A source at this address and TCP port, either family.
+    pub fn of_addr(addr: std::net::SocketAddr) -> DeadKey {
+        match addr {
+            std::net::SocketAddr::V4(a) => DeadKey::high_id(*a.ip(), a.port()),
+            std::net::SocketAddr::V6(a) => DeadKey {
+                id: 0,
+                tcp_port: a.port(),
+                kad_port: 0,
+                server_ip: 0,
+                ipv6: Some(*a.ip()),
+            },
         }
     }
 
@@ -47,6 +64,7 @@ impl DeadKey {
     /// same server.
     pub fn matches(&self, other: &DeadKey) -> bool {
         self.id == other.id
+            && self.ipv6 == other.ipv6
             && (self.tcp_port == other.tcp_port || self.kad_port == other.kad_port)
             && (!self.is_low_id() || self.server_ip == other.server_ip)
     }
@@ -197,6 +215,7 @@ mod tests {
             tcp_port: 4662,
             kad_port: 0,
             server_ip: 7,
+            ipv6: None,
         };
         assert!(low.is_low_id() && !a.is_low_id());
         assert!(low.matches(&low));
@@ -224,5 +243,19 @@ mod tests {
         // Over an hour on, a new entry sweeps the expired ones away.
         d.add(high(2), t + Duration::from_secs(61 * 60));
         assert_eq!(d.len(), 1);
+    }
+
+    /// aMule-org #1787: a native IPv6 source is keyed by its address: the
+    /// same address and port match, another address does not, nor an
+    /// IPv4 one.
+    #[test]
+    fn ipv6_sources_are_keyed_by_address() {
+        let a: std::net::SocketAddr = "[2001:db8::1]:4662".parse().unwrap();
+        let b: std::net::SocketAddr = "[2001:db8::2]:4662".parse().unwrap();
+        let v4: std::net::SocketAddr = "10.0.0.1:4662".parse().unwrap();
+        let k = DeadKey::of_addr(a);
+        assert!(k.matches(&DeadKey::of_addr(a)));
+        assert!(!k.matches(&DeadKey::of_addr(b)));
+        assert!(!k.matches(&DeadKey::of_addr(v4)));
     }
 }

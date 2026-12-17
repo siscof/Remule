@@ -1606,8 +1606,15 @@ pub async fn run(
             .filter(|e| e.prefs.upnp().0)
             .zip(upnp_maps.clone())
             .map(|(_, maps)| crate::upnp::Upnp::start(crate::upnp::SSDP.into(), maps));
-    let listener = match c.egress.listen(c.tcp_port).await {
-        Ok(l) => Some(l),
+    let listener = match c.egress.listen_p2p(c.tcp_port).await {
+        Ok((l, v6)) => {
+            info!(
+                "ed2k TCP port {} listening on {}",
+                c.tcp_port,
+                if v6 { "IPv4 and IPv6" } else { "IPv4" }
+            );
+            Some(l)
+        }
         Err(e) => {
             warn!("TCP port {}: {e} (no callbacks)", c.tcp_port);
             None
@@ -1706,6 +1713,13 @@ pub async fn run(
     qc.filter_lan = !c.allow_lan;
     qc.reask = c.reask;
     qc.ip_filter = c.ip_filter.clone();
+    // IPv6 sources only while our listener takes IPv6, and no proxy is
+    // set (it carries IPv4 only).
+    qc.ipv6 = c.egress.proxy.get().is_none()
+        && listener
+            .as_ref()
+            .and_then(|l| l.local_addr().ok())
+            .is_some_and(|a| a.is_ipv6());
     qc.bans = c.bans.clone();
     qc.src_seeds = c.src_seeds;
     qc.endgame = c.endgame;
@@ -2296,18 +2310,19 @@ pub async fn run(
                 }
                 // `AddServersFromClient`: the server a peer is on.
                 // `CFriend::LinkClient`: a friend's record follows it.
-                if let Report::PeerHello { user, name, ip, port } = &r {
+                // (Friends are kept by IPv4, as aMule's emfriends.met holds them.)
+                if let Report::PeerHello { user, name, ip: std::net::IpAddr::V4(ip), port } = &r {
                     if friends.seen(*user, name, *ip, *port, unix_now()) {
                         friend_set.set(friends.shared());
                     }
                 }
                 // `ProcessSharedFileList`: a browse's list, or its failure.
                 match &r {
-                    Report::Browsed { id, addr, files, .. } => searches.browse_results(*id, files.0.clone(), *addr),
+                    Report::Browsed { id, addr, files, .. } => searches.browse_results(*id, files.0.clone(), remule_core::download_queue::v4_sock(*addr)),
                     Report::BrowseFailed { id, .. } => searches.browse_failed(*id),
                     // `AddIncoming`: for the GUIs' chat.
                     Report::ChatMessage { user, name, addr, text } => {
-                        lock_chats(&chats).add_incoming(Some(*user), name, Some(*addr), text, unix_now());
+                        lock_chats(&chats).add_incoming(Some(*user), name, Some(remule_core::download_queue::v4_sock(*addr)), text, unix_now());
                     }
                     Report::ChatCaptcha { user, image } => {
                         lock_chats(&chats).add_captcha_challenge(*user, image, unix_now());
@@ -2343,7 +2358,9 @@ pub async fn run(
                 // stops Kad's offers.
                 match (&r, &kad_node) {
                     (Report::BuddyLinked { serving: false, addr, kad_port }, _) => {
-                        own_buddy = Some(SocketAddrV4::new(*addr.ip(), *kad_port));
+                        if let std::net::IpAddr::V4(ip) = addr.ip() {
+                            own_buddy = Some(SocketAddrV4::new(ip, *kad_port));
+                        }
                     }
                     (Report::BuddyLost { serving: false, .. }, _) => own_buddy = None,
                     (Report::BuddyLinked { serving: true, .. }, Some(k)) => k.handle.set_serving_buddy(true).await,
@@ -2997,7 +3014,7 @@ pub async fn run(
                         let move_tcp = tcp != c.tcp_port;
                         let new_tcp = if move_tcp {
                             match crate::server_udp::ServerUdp::bind(&c.egress, tcp.saturating_add(3), server_udp_tx.clone(), c.overhead.clone()).await {
-                                Ok(su) => match c.egress.listen(tcp).await {
+                                Ok(su) => match c.egress.listen_p2p(tcp).await.map(|(l, _)| l) {
                                     Ok(l) => Ok(Some((su, l))),
                                     Err(e) => Err(format!("Could not rebind the P2P TCP port {tcp}: {e}. The previous listener and server UDP socket remain active.\n")),
                                 },

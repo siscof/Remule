@@ -405,7 +405,7 @@ impl Buddies {
             });
         }
         out.push(Action::Report(Report::BuddyLinked {
-            addr,
+            addr: addr.into(),
             kad_port: 0,
             serving: true,
         }));
@@ -434,7 +434,7 @@ impl Buddies {
                     l.renew(now);
                     self.stats.own_connected += 1;
                     out.push(Action::Report(Report::BuddyLinked {
-                        addr: l.addr,
+                        addr: l.addr.into(),
                         kad_port: l.kad_port,
                         serving: false,
                     }));
@@ -583,7 +583,7 @@ impl Buddies {
                 self.stats.own_timed_out += 1;
             }
             return vec![Action::Report(Report::BuddyLost {
-                addr: l.addr,
+                addr: l.addr.into(),
                 serving: false,
                 why: why.text().to_owned(),
             })];
@@ -596,7 +596,7 @@ impl Buddies {
                 self.stats.served_timed_out += 1;
             }
             return vec![Action::Report(Report::BuddyLost {
-                addr: l.addr,
+                addr: l.addr.into(),
                 serving: true,
                 why: why.text().to_owned(),
             })];

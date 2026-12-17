@@ -346,6 +346,28 @@ const ROWS: &[Row] = &[
         I(50000),
         Rw,
     ),
+    // IPv6 (aMule-org's docs/IPv6.md): the address families the listener
+    // and the client UDP socket take (0 IPv4 only, 1 both; at the next
+    // start), and when our IPv6 is told to peers (0 when verified, 1
+    // always, 2 never). The boolean is what a client predating the mode
+    // can say: on at Always.
+    row(
+        CONN,
+        EC_TAG_CONN_ADDRESS_FAMILIES,
+        Int,
+        "/eMule/AddressFamilies",
+        I(1),
+        Rw,
+    ),
+    row(CONN, EC_TAG_CONN_ADVERTISE_IPV6, Int, "", I(0), Rw),
+    row(
+        CONN,
+        EC_TAG_CONN_ADVERTISE_IPV6_MODE,
+        Int,
+        "/eMule/AdvertiseIPv6Mode",
+        I(0),
+        Rw,
+    ),
     // Message filter.
     row(
         MSG,
@@ -1382,6 +1404,8 @@ pub struct Switches {
     pub verbose: bool,
     /// `/eMule/LogLevel`: 0 DEBUG, 1 INFO, 2 WARN, 3 ERROR.
     pub log_level: u8,
+    /// `/eMule/AdvertiseIPv6Mode`: 0 when verified, 1 always, 2 never.
+    pub advertise_ipv6: u8,
     /// `/eMule/VerboseDebugLogfile`
     pub verbose_logfile: bool,
     /// `/Obfuscation/IsClientCryptLayerSupported` and the rest.
@@ -1456,6 +1480,16 @@ impl PrefStore {
             categories: load_categories(conf),
         };
         s.sync_verbose();
+        // The old `AdvertiseIPv6=1`, with no mode, is Always.
+        if conf.get("/eMule/AdvertiseIPv6Mode").is_none()
+            && conf
+                .get("/eMule/AdvertiseIPv6")
+                .and_then(ed2k_formats::amule_conf::parse_long)
+                .is_some_and(|v| v != 0)
+        {
+            s.values.insert(EC_TAG_CONN_ADVERTISE_IPV6_MODE, Val::I(1));
+        }
+        s.sync_advertise_bool();
         // What is in use where amule.conf says nothing.
         let fill = |s: &mut PrefStore, tag: u16, key: &str, v: Val| {
             if conf.get(key).is_none() {
@@ -1772,6 +1806,7 @@ impl PrefStore {
             sparse: self.int(EC_TAG_FILES_CREATE_NORMAL) == 0,
             verbose: self.log_level() == LOG_DEBUG,
             log_level: self.log_level().min(3) as u8,
+            advertise_ipv6: self.int(EC_TAG_CONN_ADVERTISE_IPV6_MODE).min(2) as u8,
             verbose_logfile: self.int(EC_TAG_CORETW_VERBOSE_LOGFILE) != 0,
             obfuscation: remule_core::obfuscation::Obfuscation {
                 supported: self.int(EC_TAG_SECURITY_OBFUSCATION_SUPPORTED) != 0,
@@ -1900,6 +1935,14 @@ impl PrefStore {
             Some(Val::I(n)) => *n,
             _ => LOG_INFO,
         }
+    }
+
+    /// The advertise boolean told to clients that know only it: on at
+    /// Always (`IPv6AdvertisingModeAsECBool`).
+    fn sync_advertise_bool(&mut self) {
+        let always = self.int(EC_TAG_CONN_ADVERTISE_IPV6_MODE) == 1;
+        self.values
+            .insert(EC_TAG_CONN_ADVERTISE_IPV6, Val::I(always.into()));
     }
 
     /// The verbose flag told to clients that know only it: on at DEBUG.
@@ -2115,6 +2158,8 @@ impl PrefStore {
         let full = req
             .tag(EC_TAG_DETAIL_LEVEL)
             .is_none_or(|t| t.as_int() == u64::from(EC_DETAIL_FULL));
+        let mode_before = self.int(EC_TAG_CONN_ADVERTISE_IPV6_MODE);
+        let families_before = self.int(EC_TAG_CONN_ADDRESS_FAMILIES);
         let old_tcp = self.int(EC_TAG_CONN_TCP_PORT);
         let old_udp = self.int(EC_TAG_CONN_UDP_PORT);
         let mut changed: Vec<u16> = Vec::new();
@@ -2255,6 +2300,36 @@ impl PrefStore {
                 }
             }
         }
+        // `ResolveAdvertiseIPv6ModeFromEC`: the mode when sent (0 to 2);
+        // else the boolean, true giving Always, false taking Always back to
+        // When verified and leaving Never as it is.
+        if let Some(c) = req.tags.iter().find(|t| t.name == CONN) {
+            if let Some(m) = c.child(EC_TAG_CONN_ADVERTISE_IPV6_MODE) {
+                if m.as_int() > 2 {
+                    self.values
+                        .insert(EC_TAG_CONN_ADVERTISE_IPV6_MODE, Val::I(mode_before));
+                }
+            } else if let Some(b) = c.child(EC_TAG_CONN_ADVERTISE_IPV6) {
+                let mode = if !b.is_int() || b.as_int() != 0 {
+                    1
+                } else if mode_before == 1 {
+                    0
+                } else {
+                    mode_before
+                };
+                self.values
+                    .insert(EC_TAG_CONN_ADVERTISE_IPV6_MODE, Val::I(mode));
+                if !changed.contains(&EC_TAG_CONN_ADVERTISE_IPV6_MODE) {
+                    changed.push(EC_TAG_CONN_ADVERTISE_IPV6_MODE);
+                }
+            }
+            // `FamiliesFromSetting`: 0 or 1; another value kept out.
+            if self.int(EC_TAG_CONN_ADDRESS_FAMILIES) > 1 {
+                self.values
+                    .insert(EC_TAG_CONN_ADDRESS_FAMILIES, Val::I(families_before));
+            }
+        }
+        self.sync_advertise_bool();
         // `ApplyLogLevel`: the level when sent; from an older client the
         // verbose flag, on meaning DEBUG, off INFO only from DEBUG.
         let tweaks = req.tags.iter().find(|t| t.name == TWEAKS);

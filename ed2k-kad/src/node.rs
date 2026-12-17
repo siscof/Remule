@@ -1503,7 +1503,7 @@ impl Kad {
             _ => {
                 let own = OwnKeys {
                     user_hash: self.cfg.user_hash,
-                    sender_ip: *from.ip(),
+                    sender_ip: (*from.ip()).into(),
                     kad_id: Some(self.cfg.kad_id),
                     verify_key: Some(self.verify_key(ip)),
                 };

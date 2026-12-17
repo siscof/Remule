@@ -14,7 +14,7 @@
 //! UDP port and Kad's flood bans all use it.
 
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -27,17 +27,18 @@ pub const MIN_REQUEST_TIME: Duration = Duration::from_millis(590_000);
 /// The banned addresses, each with when its ban started.
 #[derive(Debug, Default)]
 pub struct BanList {
-    banned: Mutex<HashMap<Ipv4Addr, Instant>>,
+    banned: Mutex<HashMap<IpAddr, Instant>>,
 }
 
 impl BanList {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Ipv4Addr, Instant>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, Instant>> {
         self.banned.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// `CBanRecord::Ban`: ban `ip` from `now`, or start its ban again.
     /// `true` when it was not banned. The unspecified address is refused.
-    pub fn ban(&self, ip: Ipv4Addr, now: Instant) -> bool {
+    pub fn ban(&self, ip: impl Into<IpAddr>, now: Instant) -> bool {
+        let ip = ip.into();
         if ip.is_unspecified() {
             return false;
         }
@@ -48,7 +49,8 @@ impl BanList {
     }
 
     /// `IsBannedClient`: a lapsed ban is dropped.
-    pub fn is_banned(&self, ip: Ipv4Addr, now: Instant) -> bool {
+    pub fn is_banned(&self, ip: impl Into<IpAddr>, now: Instant) -> bool {
+        let ip = ip.into();
         let mut b = self.lock();
         match b.get(&ip) {
             Some(&t) if live(t, now) => true,
@@ -61,8 +63,8 @@ impl BanList {
     }
 
     /// `RemoveBannedClient`: `true` when there was a ban to lift.
-    pub fn unban(&self, ip: Ipv4Addr) -> bool {
-        self.lock().remove(&ip).is_some()
+    pub fn unban(&self, ip: impl Into<IpAddr>) -> bool {
+        self.lock().remove(&ip.into()).is_some()
     }
 
     /// `GetBannedCount`: the addresses banned now (aMule's count keeps a
@@ -125,6 +127,7 @@ impl Aggressiveness {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     /// A ban lasts two hours; banning again starts it over without
     /// counting the address twice; the unspecified address is refused.
@@ -167,5 +170,18 @@ mod tests {
         assert!(a.request(t + s(630)), "11");
         a.reset();
         assert_eq!(a.score(), 0);
+    }
+
+    /// A ban is per sender address, IPv6 too (aMule-org #2430).
+    #[test]
+    fn ipv6_senders_are_banned_by_address() {
+        let b = BanList::default();
+        let t = Instant::now();
+        let a: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let other: std::net::Ipv6Addr = "2001:db8::2".parse().unwrap();
+        assert!(b.ban(a, t));
+        assert!(b.is_banned(a, t));
+        assert!(!b.is_banned(other, t), "its neighbour is not");
+        assert!(b.unban(a));
     }
 }

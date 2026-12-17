@@ -49,7 +49,7 @@ fn slot(last: u8, sent: u64) -> UploadView {
 fn peer(last: u8, hash: Option<Md4Hash>) -> SourcePeer {
     SourcePeer {
         next_ask: None,
-        addr: SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, last), 4662),
+        addr: SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, last), 4662).into(),
         user_hash: hash,
         hello: hash.map(|h| Hello::amule(h, 0x0A00_0001, 4662, "source")),
         origin: Origin::Kad,

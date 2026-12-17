@@ -234,7 +234,7 @@ Source: `amule-remote-gui.cpp` (the EC glue), `amuleDlg.cpp`, `ServerWnd`/`Serve
 - **Milestone:** logs in to a real `amuled` and can search, download, pause/resume/cancel, and show stats. *Verified against `remuled` (13.3) and the C++ `amuled` (13.4), in CI: its requests at the model level, and the GUI itself opened on each page under Xvfb.*
 
 ### Later or never
-libutp and QUIC transports, NAT hole punching via server. (Done since: media metadata, through aMule's own helper; GeoIP; the `ed2k` link handler; fileview, wxCas and aLinkCreator as `remule` commands.)
+libutp and QUIC transports, NAT hole punching via server (under way: uTP, then NAT traversal, then QUIC, after IPv6). (Done since: native IPv6's first half, 2026-12-13: aMule-org's IPv6 wire formats (the hello's `CT_MOD_IP_V6`, the server's sentinel sources and callback opcodes, the 35-byte UDP obfuscation key), sources addressed by IPv4 or IPv6, `AddressFamilies` and `AdvertiseIPv6Mode` served over EC, a dual-stack ed2k listener and client UDP socket, IPv6 sources dialled where the listener takes IPv6 (globally routable, never through a proxy), and the IP filter's IPv6 rules applied to peers and servers, eMuleQt's range and bare CIDR lines read (#1422, #2580); still to come: choosing and advertising our IPv6, the server's IPv6 sources and callbacks, Kad's `ip6` sources and showing IPv6 peers; media metadata, through aMule's own helper; GeoIP; the `ed2k` link handler; fileview, wxCas and aLinkCreator as `remule` commands.)
 
 ## 6. Tracking
 

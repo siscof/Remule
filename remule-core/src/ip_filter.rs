@@ -5,7 +5,7 @@
 //! The lists themselves (`ipfilter.dat`, `ipfilter_static.dat`) are read and
 //! resolved by [`ed2k_formats::ipfilter`].
 
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
@@ -108,9 +108,10 @@ impl AddressFilter {
     }
 
     /// `IsFiltered(ip, false)`: a peer, as a source or connecting to us.
-    pub fn blocks_client(&self, ip: Ipv4Addr) -> bool {
+    /// IPv6 peers by the IPv6 rules (aMule-org #1422).
+    pub fn blocks_client(&self, ip: impl Into<IpAddr>) -> bool {
         let f = self.read();
-        let blocked = f.clients && f.filter.is_filtered_v4(ip, f.level);
+        let blocked = f.clients && f.filter.is_filtered(ip.into(), f.level);
         if blocked {
             self.filtered_clients.fetch_add(1, Ordering::Relaxed);
         }
@@ -118,9 +119,9 @@ impl AddressFilter {
     }
 
     /// `IsFiltered(ip, true)`: a server.
-    pub fn blocks_server(&self, ip: Ipv4Addr) -> bool {
+    pub fn blocks_server(&self, ip: impl Into<IpAddr>) -> bool {
         let f = self.read();
-        let blocked = f.servers && f.filter.is_filtered_v4(ip, f.level);
+        let blocked = f.servers && f.filter.is_filtered(ip.into(), f.level);
         if blocked {
             self.filtered_servers.fetch_add(1, Ordering::Relaxed);
         }
@@ -149,6 +150,21 @@ impl AddressFilter {
 mod tests {
     use super::*;
     use ed2k_formats::ipfilter::IpFilterFile;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    /// aMule-org #1422: an IPv6 peer is checked against the IPv6 rules,
+    /// an IPv4-mapped one against the IPv4 ranges.
+    #[test]
+    fn ipv6_peers_are_filtered_by_the_ipv6_rules() {
+        let list = IpFilterFile::parse(b"2001:db8::/32,0,test\n10.0.0.0 - 10.0.0.255 , 0 , v4\n");
+        let f = AddressFilter::new(IpFilter::build(&[&list]), DEFAULT_LEVEL, true, true);
+        let a = |s: &str| s.parse::<Ipv6Addr>().unwrap();
+        assert!(f.blocks_client(a("2001:db8::7")));
+        assert!(!f.blocks_client(a("2001:db9::7")));
+        assert!(f.blocks_server(a("2001:db8::7")));
+        assert!(f.blocks_client(a("::ffff:10.0.0.9")));
+        assert!(f.blocks_client(Ipv4Addr::new(10, 0, 0, 9)));
+    }
 
     fn filter(clients: bool, servers: bool) -> AddressFilter {
         let f = IpFilterFile::parse(b"10.0.0.0 - 10.255.255.255 , 0 , test\n");

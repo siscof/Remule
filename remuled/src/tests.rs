@@ -274,8 +274,11 @@ fn an_amule_directory_loads() {
     assert_eq!(l.client.chat, remule_core::chat::ChatPrefs::default());
     assert_eq!(
         l.client.egress,
-        remule_net::Egress::default(),
-        "every address"
+        remule_net::Egress {
+            dual_stack: true,
+            ..Default::default()
+        },
+        "every address, IPv6 too"
     );
     assert!(l.client.sparse, "on by default");
     assert_eq!(

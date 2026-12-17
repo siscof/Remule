@@ -252,6 +252,7 @@ pub fn parse_global_found_sources(
                     port: r.u16()?,
                     crypt_options: None,
                     user_hash: None,
+                    ipv6: None,
                 });
             }
             Ok((hash, sources))

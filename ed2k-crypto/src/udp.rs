@@ -57,10 +57,12 @@ fn is_client_protocol_byte(b: u8) -> bool {
 /// Which key a client packet is encrypted with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientKey {
-    /// eD2k: the receiver's user hash and the sender's public IP.
+    /// eD2k: the receiver's user hash and the sender's public IP. An IPv6
+    /// sender takes eMuleQt's 35-byte layout (`BuildEd2kUdpKeyDataIPv6`):
+    /// the hash, the 16-byte address, the magic, the random part.
     Ed2k {
         receiver: Md4Hash,
-        sender_ip: Ipv4Addr,
+        sender_ip: std::net::IpAddr,
     },
     /// Kad: the receiver's Kad ID.
     KadId(UInt128),
@@ -77,7 +79,10 @@ impl ClientKey {
                 sender_ip,
             } => {
                 h.update(receiver.0);
-                h.update(sender_ip.octets());
+                match sender_ip {
+                    std::net::IpAddr::V4(v4) => h.update(v4.octets()),
+                    std::net::IpAddr::V6(v6) => h.update(v6.octets()),
+                }
                 h.update([MAGICVALUE_UDP]);
             }
             ClientKey::KadId(id) => h.update(id.to_wire_bytes()),
@@ -172,8 +177,9 @@ pub fn encrypt_client_with(
 pub struct OwnKeys {
     /// Our user hash.
     pub user_hash: Md4Hash,
-    /// The sender's IP as we see it; an eD2k sender keys with its own public IP.
-    pub sender_ip: Ipv4Addr,
+    /// The sender's IP as we see it; an eD2k sender keys with its own public
+    /// IP (an IPv6 one, eMuleQt's 35-byte layout; Kad stays on IPv4).
+    pub sender_ip: std::net::IpAddr,
     /// Our Kad ID, if Kad has run.
     pub kad_id: Option<UInt128>,
     /// Our verify key for the sender ([`udp_verify_key`]), if Kad has run.

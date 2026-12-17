@@ -1052,3 +1052,131 @@ fn global_source_requests_and_answers() {
     assert_eq!((found[1].0, found[1].1[0].port), (Md4Hash([2; 16]), 4663));
     assert!(udp::parse_global_found_sources(&[0xE3, 0x99]).is_none());
 }
+
+/// IPv6_Server_Sources.md: a sentinel record (id 0xFFFFFFFF) carries an
+/// IPv6 address last, after any obfuscation fields, only once this
+/// session advertised one; before, 0xFFFFFFFF is an ordinary id.
+#[test]
+fn ipv6_sentinel_source_records() {
+    use std::net::Ipv6Addr;
+    let v6: Ipv6Addr = "2001:db8::7".parse().unwrap();
+    let mut w = Writer::new();
+    w.hash(Md4Hash([1; 16])).u8(2);
+    w.u32(0x0403_0201).u16(4662);
+    w.u32(0xFFFF_FFFF).u16(4663).bytes(&v6.octets());
+    let plain = w.into_bytes();
+    let ServerPacket::FoundSources { sources, .. } =
+        packets::parse_with(server(Opcode::FoundSources, plain.clone()), true).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(sources[0].ipv6, None);
+    assert_eq!((sources[1].ipv6, sources[1].port), (Some(v6), 4663));
+    // Off: the address is not read (left over at the end).
+    let ServerPacket::FoundSources { sources, .. } =
+        packets::parse_with(server(Opcode::FoundSources, plain), false).unwrap()
+    else {
+        panic!()
+    };
+    assert!(sources.iter().all(|s| s.ipv6.is_none()));
+    // _OBFU: after the crypt options and the user hash.
+    let mut w = Writer::new();
+    w.hash(Md4Hash([1; 16])).u8(1);
+    w.u32(0xFFFF_FFFF)
+        .u16(4662)
+        .u8(0x83)
+        .hash(Md4Hash([9; 16]))
+        .bytes(&v6.octets());
+    let ServerPacket::FoundSources { sources, .. } =
+        packets::parse_with(server(Opcode::FoundSourcesObfu, w.into_bytes()), true).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(sources[0].user_hash, Some(Md4Hash([9; 16])));
+    assert_eq!(sources[0].ipv6, Some(v6));
+    // Cut short: a bad packet.
+    let mut w = Writer::new();
+    w.hash(Md4Hash([1; 16]))
+        .u8(1)
+        .u32(0xFFFF_FFFF)
+        .u16(1)
+        .bytes(&[0; 8]);
+    assert!(packets::parse_with(server(Opcode::FoundSources, w.into_bytes()), true).is_err());
+}
+
+/// The IPv6 extension's other packets: the update (zeros withdraw), the
+/// callback request and opt-in, the callback to dial, and a named refusal.
+#[test]
+fn ipv6_update_and_callback_packets() {
+    use std::net::Ipv6Addr;
+    let v6: Ipv6Addr = "2001:db8::9".parse().unwrap();
+    let p = packets::ipv6_update(Some(v6));
+    assert_eq!((p.opcode, p.payload.clone()), (0x63, v6.octets().to_vec()));
+    assert_eq!(packets::ipv6_update(None).payload, vec![0; 16]);
+    let p = packets::ipv6_callback_request(0x0012_3456);
+    assert_eq!(
+        (p.opcode, p.payload.clone()),
+        (0x64, vec![0x56, 0x34, 0x12, 0])
+    );
+    assert_eq!(packets::ipv6_callback_optin().opcode, 0x65);
+    let mut b = v6.octets().to_vec();
+    b.extend(4662u16.to_le_bytes());
+    let short = server(Opcode::Ipv6CallbackRequested, b.clone());
+    assert_eq!(
+        packets::parse(short).unwrap(),
+        ServerPacket::Ipv6CallbackRequested {
+            ip: v6,
+            port: 4662,
+            crypt_options: None,
+            user_hash: None
+        }
+    );
+    b.push(3);
+    b.extend([7u8; 16]);
+    let ServerPacket::Ipv6CallbackRequested { user_hash, .. } =
+        packets::parse(server(Opcode::Ipv6CallbackRequested, b)).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(user_hash, Some(Md4Hash([7; 16])));
+    assert_eq!(
+        packets::parse(server(Opcode::CallbackFail, vec![])).unwrap(),
+        ServerPacket::CallbackFail(None)
+    );
+    assert_eq!(
+        packets::parse(server(Opcode::CallbackFail, vec![1, 0, 0, 0, 6])).unwrap(),
+        ServerPacket::CallbackFail(Some((1, 6)))
+    );
+}
+
+/// What an ident tells of IPv6: the verdict, the server's own (global)
+/// address, the callback offer.
+#[test]
+fn an_idents_ipv6_fields() {
+    use ed2k_codec::{Tag, TagName, TagValue};
+    use std::net::Ipv6Addr;
+    let v6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+    let tags = vec![
+        Tag::new(TagName::Id(0xAB), TagValue::U8(0x07)),
+        Tag::new(TagName::Id(0xAA), TagValue::U32(1)),
+        Tag::new(TagName::Id(0xAE), TagValue::Hash(Md4Hash(v6.octets()))),
+    ];
+    let i = packets::ident_ipv6(&tags);
+    assert_eq!(
+        (i.status, i.server_ipv6, i.callback),
+        (Some(7), Some(v6), true)
+    );
+    let local: Ipv6Addr = "fe80::1".parse().unwrap();
+    let i = packets::ident_ipv6(&[Tag::new(
+        TagName::Id(0xAE),
+        TagValue::Hash(Md4Hash(local.octets())),
+    )]);
+    assert_eq!(
+        i.server_ipv6, None,
+        "a link-local one is no address to note"
+    );
+    assert_eq!(
+        packets::login_ipv6_tag(v6).value,
+        TagValue::Hash(Md4Hash(v6.octets()))
+    );
+}

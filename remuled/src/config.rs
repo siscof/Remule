@@ -704,8 +704,16 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
             if let Some(w) = warning {
                 tracing::warn!("{w}");
             }
-            e.with_interface(conf.get("/eMule/NetworkInterface").unwrap_or_default())
-                .with_proxy(proxy(&conf))
+            let mut e = e
+                .with_interface(conf.get("/eMule/NetworkInterface").unwrap_or_default())
+                .with_proxy(proxy(&conf));
+            // `AddressFamilies` 1 (the default): dual-stack; an IPv4 address
+            // set keeps us on IPv4 whatever it says.
+            e.dual_stack = conf_int(&conf, "/eMule/AddressFamilies").is_none_or(|v| v == 1);
+            if e.dual_stack && e.address.is_some() {
+                tracing::info!("IPv6 is off: \"Bind local address to IP\" is an IPv4 address.");
+            }
+            e
         },
         obfuscation: remule_core::obfuscation::Obfuscation {
             supported: conf_int(&conf, "/Obfuscation/IsClientCryptLayerSupported")

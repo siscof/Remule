@@ -143,6 +143,14 @@ pub enum Command {
     /// Whether IPv6 sources are taken: the listener takes IPv6 and no
     /// proxy is set.
     SetIpv6Sources(bool),
+    /// The dial-back of the hole punch's target: a peer that punched us
+    /// and has not connected is dialled over uTP at `udp`, as a callback
+    /// answered (the uploader serves it).
+    HolePunchDialBack {
+        udp: SocketAddr,
+        hash: Md4Hash,
+        crypt: u8,
+    },
     /// `OP_LOWID_HOLEPUNCH_INFO` for one of our requests: the LowID source
     /// `low_id` is to be dialled over uTP at `udp`.
     HolePunchInfo {
@@ -1166,6 +1174,12 @@ pub async fn run_with(
                         udp_checks.set_ours(queue.config().ours.clone());
                         Vec::new()
                     }
+                    Some(Command::HolePunchDialBack { udp, hash, crypt }) => match uploader.as_mut() {
+                        Some(up) if !queue.refuses(udp.ip(), now) => {
+                            up.answer_direct_callback(udp, hash, crypt, now, &mut || queue.new_conn_id(), true)
+                        }
+                        _ => Vec::new(),
+                    },
                     Some(Command::HolePunchInfo { low_id, udp, hash, crypt }) => {
                         queue.hole_punch_info(low_id, udp, hash, crypt, now)
                     }
@@ -1274,7 +1288,7 @@ pub async fn run_with(
                             IpAddr::V4(_) => false,
                         };
                         match uploader.as_mut() {
-                            Some(up) if ok => up.answer_direct_callback(addr, user_hash, crypt_options, now, &mut || queue.new_conn_id()),
+                            Some(up) if ok => up.answer_direct_callback(addr, user_hash, crypt_options, now, &mut || queue.new_conn_id(), false),
                             _ => Vec::new(),
                         }
                     }
@@ -1292,7 +1306,7 @@ pub async fn run_with(
                                 {
                                     direct_callbacks.insert(*from.ip(), now);
                                     let addr = SocketAddrV4::new(*from.ip(), tcp_port);
-                                    up.answer_direct_callback(addr.into(), user_hash, connect_options, now, &mut || queue.new_conn_id())
+                                    up.answer_direct_callback(addr.into(), user_hash, connect_options, now, &mut || queue.new_conn_id(), false)
                                 }
                                 _ => Vec::new(),
                             }

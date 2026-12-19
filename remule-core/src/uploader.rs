@@ -1566,6 +1566,7 @@ impl Uploader {
         connect_options: u8,
         now: Instant,
         new_conn: &mut dyn FnMut() -> ConnId,
+        utp: bool,
     ) -> Vec<Action> {
         let Ok((session, hello)) = UploadSession::connect_on_request(self.ours.clone()) else {
             return Vec::new();
@@ -1586,10 +1587,19 @@ impl Uploader {
                 chat_out: Vec::new(),
             },
         );
-        vec![Action::Connect {
-            conn,
-            addr,
-            obfuscate_for: (connect_options & 0x01 != 0).then_some(user_hash),
+        let obfuscate_for = (connect_options & 0x01 != 0).then_some(user_hash);
+        vec![if utp {
+            Action::ConnectUtp {
+                conn,
+                addr,
+                obfuscate_for,
+            }
+        } else {
+            Action::Connect {
+                conn,
+                addr,
+                obfuscate_for,
+            }
         }]
     }
 

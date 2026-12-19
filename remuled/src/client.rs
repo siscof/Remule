@@ -475,6 +475,9 @@ fn attempt(dial: SocketAddr, obfuscate: bool, c: &ClientConfig) -> Attempting {
     login.crypt_supported = c.obfuscation.supported();
     login.crypt_requested = c.obfuscation.requested();
     login.crypt_required = c.obfuscation.required();
+    // `CT_EMULE_UDPPORTS`: lets another LowID's hole punch request name us
+    // (NAT traversal needs the client UDP port).
+    login.udp_port = (c.udp_port != 0).then_some(c.udp_port);
     // `DecideServerLoginIPv6`: what peers are told; a probing server gets
     // the address to test after its OP_IDCHANGE.
     login.ipv6 = c.egress.ipv6_advertised.get();
@@ -1645,6 +1648,8 @@ pub async fn run(
     // The interfaces now, so the IPv6 gates below start from them.
     advertiser.refresh(Instant::now());
 
+    // The ed2k-server LowID hole punch.
+    let mut natt = crate::natt::HolePunch::default();
     // NAT traversal's uTP, in the client UDP port's NAT-T frames: the
     // carrier outlives a rebound port; what it sends goes out of the
     // port of the moment.
@@ -2115,6 +2120,7 @@ pub async fn run(
                         publisher.server_connected();
                         next_offer = now;
                         next_server_ask = now;
+                        natt.new_session();
                         server = Some(s);
                     }
                     Err((e, _)) => {
@@ -2134,7 +2140,44 @@ pub async fn run(
             // uTP's datagrams, framed and keyed for their peer.
             d = async { match &mut utp_out { Some(o) => o.recv().await, None => std::future::pending().await } } => {
                 if let (Some((dg, to)), Some(p), Some(u)) = (d, &udp_port, &utp) {
+                    natt.punches.sent_to(to, Instant::now());
                     p.send_utp(&dg, to, u.key_of(to), public_ip, c.obfuscation.required()).await;
+                }
+            }
+            // The hole punch's punches and dial-backs, when due.
+            _ = async {
+                match natt.next_due() {
+                    Some(t) => tokio::time::sleep_until(t.into()).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let now = Instant::now();
+                if let Some(p) = &udp_port {
+                    for to in natt.punches.due(now) {
+                        // Obfuscated with the vouched hash when the peer
+                        // supports it; plain otherwise, never under
+                        // "require obfuscation".
+                        let key = natt.vouched(to).and_then(|(_, v)| {
+                            v.crypt.is_none_or(|c| c & 0x01 != 0).then_some(v.hash)
+                        });
+                        if key.is_none() && c.obfuscation.required() {
+                            continue;
+                        }
+                        let SocketAddr::V4(to) = to else { continue };
+                        let punch = UdpOut {
+                            to,
+                            payload: vec![0xC5, ed2k_types::ed2k::client_udp::Opcode::HolePunch as u8],
+                            obfuscate_for: key,
+                        };
+                        p.send_ed2k(&punch, public_ip).await;
+                    }
+                }
+                for d in natt.dial_backs_due(now) {
+                    // The peer's own dial came meanwhile: none owed.
+                    if utp.as_ref().is_some_and(|u| u.syn_from(d.udp.ip(), crate::natt::DIAL_BACK_AFTER)) {
+                        continue;
+                    }
+                    let _ = cmd.send(Command::HolePunchDialBack { udp: d.udp, hash: d.hash, crypt: d.crypt.unwrap_or(0) });
                 }
             }
             // A server list fetched: merged, and the list saved.
@@ -2304,6 +2347,11 @@ pub async fn run(
             }
             d = async { match &udp_port { Some(_) => ed2k_udp_rx.recv().await, None => std::future::pending().await } } => {
                 if let Some(d) = d {
+                    // `OP_HOLEPUNCH`: the hole punch's, not the downloader's.
+                    if d.payload.get(1) == Some(&(ed2k_types::ed2k::client_udp::Opcode::HolePunch as u8)) {
+                        natt.punched(SocketAddr::V4(d.from), Instant::now());
+                        continue;
+                    }
                     let _ = cmd.send(Command::Udp { from: d.from, datagram: d.payload });
                 }
             }
@@ -2312,6 +2360,16 @@ pub async fn run(
                 // `MaybeScheduleVerification`: a shared file due for a check.
                 if let (Report::VerifyDue(hash), Some(s)) = (&r, &shares) {
                     crate::ec_shared::verify_local_data_then(s.clone(), *hash, Some(verifying.clone()));
+                }
+                // A LowID source's round: `OP_LOWID_HOLEPUNCH_REQUEST`, within
+                // its limits, to a server that runs the punch.
+                if let (Report::HolePunchRequest { low_id }, Some(s)) = (&r, &server) {
+                    if s.info().tcp_flags & ed2k_types::ed2k::server_tcp::flags::LOWID_HOLEPUNCH != 0
+                        && c.udp_port != 0
+                        && natt.request(*low_id, Instant::now())
+                    {
+                        let _ = s.send(ed2k_server::packets::lowid_holepunch_request(*low_id, c.udp_port)).await;
+                    }
                 }
                 if let (Report::KadFirewallAck { ip }, Some(k)) = (&r, &kad_node) {
                     k.handle.firewall_ack(*ip).await;
@@ -2489,8 +2547,51 @@ pub async fn run(
                             crypt_options: crypt_options.unwrap_or(0),
                         });
                     }
+                    // `HandleLowIdHolePunchInfo`: dial our source, or punch
+                    // and wait for its dial; either way the peer's IP may
+                    // open a uTP stream for 3 minutes.
+                    Some(ServerEvent::HolePunchInfo(i)) => {
+                        let now = Instant::now();
+                        let filter_lan = !c.allow_lan;
+                        let refused = |a: SocketAddr| match a.ip() {
+                            std::net::IpAddr::V4(v4) => {
+                                !remule_core::download_queue::is_good_ip(v4, filter_lan)
+                                    || c.ip_filter.as_ref().is_some_and(|f| f.blocks_client(v4))
+                                    || c.bans.is_banned(v4, now)
+                            }
+                            std::net::IpAddr::V6(_) => true,
+                        };
+                        let a = natt.info(&i, refused, now);
+                        debug!("[{:>5}s] hole punch from the server for {}: {a:?}", start.elapsed().as_secs(), i.peer_ip);
+                        let (udp, hash, crypt) = match a {
+                            crate::natt::InfoAction::Dial { low_id, udp, hash, crypt } => {
+                                let _ = cmd.send(Command::HolePunchInfo { low_id, udp, hash, crypt });
+                                (udp, hash, crypt)
+                            }
+                            crate::natt::InfoAction::Punch { udp, hash, crypt } => (udp, hash, crypt),
+                            crate::natt::InfoAction::Drop(_) => continue,
+                        };
+                        if let Some(u) = &utp {
+                            u.expect(udp.ip(), Duration::from_secs(180));
+                            if crypt.is_none_or(|c| c & 0x01 != 0) {
+                                u.key(udp, hash);
+                            }
+                        }
+                    }
+                    Some(ServerEvent::HolePunchFail { target, reason }) => {
+                        if natt.failed(target) {
+                            debug!("[{:>5}s] the server cannot punch to {target} (reason {reason})", start.elapsed().as_secs());
+                        }
+                    }
                     Some(ServerEvent::FoundSources { hash, sources }) => {
-                        let eps: Vec<Endpoint> = sources.iter().filter_map(Endpoint::from_server).collect();
+                        // `ShouldKeepLowIdServerSource`: a LowID source of a
+                        // server that runs the punch, while we are LowID
+                        // with uTP.
+                        let keep_low = utp.is_some()
+                            && our_id != 0
+                            && our_id < 0x0100_0000
+                            && server.as_ref().is_some_and(|s| s.info().tcp_flags & ed2k_types::ed2k::server_tcp::flags::LOWID_HOLEPUNCH != 0);
+                        let eps: Vec<Endpoint> = sources.iter().filter_map(|s| Endpoint::from_server_as(s, keep_low)).collect();
                         info!("[{:>5}s] server: {} sources ({} reachable) for {}",
                             start.elapsed().as_secs(), sources.len(), eps.len(),
                             names.get(&hash).map(String::as_str).unwrap_or("?"));
@@ -3633,6 +3734,26 @@ pub async fn run(
                 }
             }
             _ = tick.tick() => {
+                // `TrySendLowIdHolePunchKeepalive`: our UDP endpoint to a
+                // server that runs the punch, while we are LowID.
+                if let (Some(s), Some(p), Some((SocketAddr::V4(srv), _))) = (&server, &udp_port, server_since) {
+                    let info = s.info();
+                    if info.tcp_flags & ed2k_types::ed2k::server_tcp::flags::LOWID_HOLEPUNCH != 0
+                        && our_id != 0
+                        && our_id < 0x0100_0000
+                        && c.udp_port != 0
+                    {
+                        if let Some(counter) = natt.keepalive_due(Instant::now()) {
+                            let proof = info.natt_token.as_ref().filter(|_| info.natt_proof).map(|t| (t, counter));
+                            let k = UdpOut {
+                                to: SocketAddrV4::new(*srv.ip(), srv.port().wrapping_add(4)),
+                                payload: ed2k_server::packets::natt_keepalive(c.user_hash, proof),
+                                obfuscate_for: None,
+                            };
+                            p.send_ed2k(&k, public_ip).await;
+                        }
+                    }
+                }
                 // `AdvertisedIPv6ForPeers`: our hellos carry what is decided;
                 // our IPv6 connections leave from the chosen address.
                 {

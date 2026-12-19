@@ -151,6 +151,8 @@ struct Peers {
     pending: HashMap<SocketAddr, Instant>,
     /// The user hash to obfuscate our frames to this endpoint with.
     keys: HashMap<SocketAddr, (Md4Hash, Instant)>,
+    /// When each endpoint's last SYN came.
+    syns: HashMap<SocketAddr, Instant>,
 }
 
 /// uTP over a datagram carrier: dial, accept from expected peers.
@@ -288,6 +290,8 @@ impl UtpCarrier {
                     return false;
                 }
                 p.known.insert(from, now + KNOWN_FOR);
+                p.syns.retain(|_, t| now.duration_since(*t) < KNOWN_FOR);
+                p.syns.insert(from, now);
                 p.pending.entry(from).or_insert(now);
                 p.syn_obfuscated.insert(from, obfuscated);
             } else if !known && !expected {
@@ -297,6 +301,16 @@ impl UtpCarrier {
             }
         }
         self.inbound.try_send((datagram.to_vec(), from)).is_ok()
+    }
+
+    /// Whether a SYN came from any port of `ip` in the last `within` (the
+    /// peer dialled us: no dial-back owed).
+    pub fn syn_from(&self, ip: IpAddr, within: Duration) -> bool {
+        let now = Instant::now();
+        self.peers()
+            .syns
+            .iter()
+            .any(|(a, t)| a.ip() == ip && now.duration_since(*t) < within)
     }
 
     /// A stream to `peer`, within [`DIAL_TIMEOUT`].

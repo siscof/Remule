@@ -1285,3 +1285,116 @@ fn the_session_keeps_the_server_at_our_ipv6() {
         [Event::Ipv6CallbackRequested { port: 4662, .. }]
     ));
 }
+
+/// NAT_T_Protocol.md, ed2k-server LowID hole punch: `0x61` in each of its
+/// lengths, `0x62`, our `0x60`, the `0xF9` login tag and the `0x9F`
+/// keepalive and its proof (a mac checked against Python's hmac).
+#[test]
+fn the_lowid_hole_punch_packets() {
+    use crate::packets::{lowid_holepunch_request, natt_keepalive, HolePunchInfo};
+    let mut info = vec![192, 0, 2, 7, 0x36, 0x12, 0x40, 0x12];
+    info.extend_from_slice(&[0x5A; 16]);
+    info.push(1);
+    let i = HolePunchInfo::parse(&info).unwrap();
+    assert_eq!(i.peer_udp(), Some("192.0.2.7:4672".parse().unwrap()));
+    assert_eq!(
+        (i.tcp_port, i.user_hash, i.role),
+        (4662, Md4Hash([0x5A; 16]), 1)
+    );
+    assert_eq!((i.peer_id, i.peer_crypt, i.own_udp), (None, None, None));
+    assert!(HolePunchInfo::parse(&info[..24]).is_none());
+    info.extend_from_slice(&1234u32.to_le_bytes());
+    assert_eq!(HolePunchInfo::parse(&info).unwrap().peer_id, Some(1234));
+    info.push(0x03);
+    assert_eq!(HolePunchInfo::parse(&info).unwrap().peer_crypt, Some(3));
+    info.extend_from_slice(&[198, 51, 100, 9, 0x41, 0x12]);
+    assert_eq!(
+        HolePunchInfo::parse(&info).unwrap().own_udp,
+        Some("198.51.100.9:4673".parse().unwrap())
+    );
+    let mut v6 = info.clone();
+    v6.extend_from_slice(&"2a00:1::5".parse::<std::net::Ipv6Addr>().unwrap().octets());
+    v6.extend_from_slice(&4672u16.to_le_bytes());
+    assert_eq!(
+        HolePunchInfo::parse(&v6).unwrap().peer_udp6,
+        Some("[2a00:1::5]:4672".parse().unwrap())
+    );
+    // Through the packet parser, and the failure.
+    let ServerPacket::HolePunchInfo(p) =
+        packets::parse(server(Opcode::LowIdHolePunchInfo, info.clone())).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(p.peer_id, Some(1234));
+    assert_eq!(
+        packets::parse(server(Opcode::LowIdHolePunchFail, vec![5, 0, 0, 0, 2])).unwrap(),
+        ServerPacket::HolePunchFail {
+            target: 5,
+            reason: 2
+        }
+    );
+    assert_eq!(
+        lowid_holepunch_request(5, 4672).payload,
+        [5, 0, 0, 0, 0x40, 0x12]
+    );
+    // The login names our UDP port, both halves.
+    let mut login = LoginInfo::new(Md4Hash([1; 16]), 4662, "t");
+    login.udp_port = Some(4672);
+    let l = packets::login(&login).unwrap();
+    let want = ((4672u32 << 16) | 4672).to_le_bytes();
+    assert!(l
+        .payload
+        .windows(8)
+        .any(|w| w[..4] == [0x03, 0x01, 0x00, 0xF9] && w[4..] == want));
+    // The keepalive, plain and with its proof.
+    assert_eq!(natt_keepalive(Md4Hash([0x11; 16]), None)[..2], [0xE3, 0x9F]);
+    assert_eq!(natt_keepalive(Md4Hash([0x11; 16]), None).len(), 18);
+    let token: [u8; 16] = std::array::from_fn(|i| i as u8);
+    let k = natt_keepalive(Md4Hash([0x11; 16]), Some((&token, 7)));
+    assert_eq!(k.len(), 2 + packets::KEEPALIVE_PROOF_SIZE);
+    assert_eq!(&k[18..22], &7u32.to_le_bytes());
+    let mac: Vec<u8> = (0..16)
+        .map(|i| {
+            u8::from_str_radix(&"b364f9abce19d6310963a284c86e4566"[i * 2..i * 2 + 2], 16).unwrap()
+        })
+        .collect();
+    assert_eq!(&k[22..], &mac[..]);
+}
+
+/// The session: the token and proof from the ident; a `0x61` passed on only
+/// from a server that runs the hole punch (`0x20000`).
+#[test]
+fn the_session_reads_the_hole_punch_state() {
+    use ed2k_types::ed2k::server_tcp::flags;
+    let mut s = session();
+    s.start().unwrap();
+    s.handle(ServerPacket::IdChange(IdChange {
+        id: 5,
+        tcp_flags: 0,
+        ..Default::default()
+    }));
+    let mut info = vec![192, 0, 2, 7, 0x36, 0x12, 0x40, 0x12];
+    info.extend_from_slice(&[0x5A; 16]);
+    info.push(0);
+    let p = || packets::parse(server(Opcode::LowIdHolePunchInfo, info.clone())).unwrap();
+    assert!(s.handle(p()).events.is_empty());
+    s.handle(ServerPacket::IdChange(IdChange {
+        id: 5,
+        tcp_flags: flags::LOWID_HOLEPUNCH,
+        ..Default::default()
+    }));
+    assert!(s.supports_lowid_holepunch());
+    assert!(matches!(
+        s.handle(p()).events[..],
+        [Event::HolePunchInfo(_)]
+    ));
+    let tags = [
+        Tag::new(ServerTag::NattToken as u8, TagValue::Hash(Md4Hash([9; 16]))),
+        Tag::new(ServerTag::NattProof as u8, TagValue::U32(1)),
+    ];
+    s.handle(packets::parse(ident(&tags, &[])).unwrap());
+    assert_eq!(
+        (s.info().natt_token, s.info().natt_proof),
+        (Some([9; 16]), true)
+    );
+}

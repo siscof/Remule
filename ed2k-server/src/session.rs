@@ -66,6 +66,10 @@ pub struct ServerInfo {
     pub ipv6_callback_offered: bool,
     /// `ST_IPV6`: the server's own address.
     pub server_ipv6: Option<Ipv6Addr>,
+    /// `ST_NATT_TOKEN`: the session's keepalive token, new at every login.
+    pub natt_token: Option<[u8; 16]>,
+    /// `ST_NATT_PROOF` = 1: the keepalive is to carry the proof.
+    pub natt_proof: bool,
 }
 
 /// The server's verdict on the IPv6 it was given (`ST_IPV6_STATUS`).
@@ -124,6 +128,13 @@ pub enum Event {
         user_hash: Option<Md4Hash>,
     },
     CallbackFail,
+    /// `OP_LOWID_HOLEPUNCH_INFO`, from a server that runs the hole punch.
+    HolePunchInfo(packets::HolePunchInfo),
+    /// `OP_LOWID_HOLEPUNCH_FAIL`.
+    HolePunchFail {
+        target: u32,
+        reason: u8,
+    },
     /// `OP_IPV6_CALLBACKREQUESTED`: a LowID requester's IPv6 to dial.
     Ipv6CallbackRequested {
         ip: Ipv6Addr,
@@ -212,6 +223,12 @@ impl Session {
     /// The IPv6 the server last had from us (none: none, or withdrawn).
     pub fn ipv6_sent(&self) -> Option<Ipv6Addr> {
         self.ipv6_sent
+    }
+
+    /// `SupportsLowIdHolePunch`: `SRV_TCPFLG_LOWID_HOLEPUNCH` in the
+    /// server's `OP_IDCHANGE`.
+    pub fn supports_lowid_holepunch(&self) -> bool {
+        self.info.tcp_flags & ed2k_types::ed2k::server_tcp::flags::LOWID_HOLEPUNCH != 0
     }
 
     /// `SRV_TCPFLG_IPV6_PROBE`: the server dials an address back before
@@ -373,6 +390,17 @@ impl Session {
                 }
                 // Read from every ident: a later one carries the verdict,
                 // and the offer's absence withdraws it.
+                for t in &tags {
+                    use ed2k_types::tags::ServerTag;
+                    if t.name.is_id(ServerTag::NattToken as u8) {
+                        self.info.natt_token = match &t.value {
+                            ed2k_codec::TagValue::Hash(h) => Some(h.0),
+                            _ => None,
+                        };
+                    } else if t.name.is_id(ServerTag::NattProof as u8) {
+                        self.info.natt_proof = t.as_int() == Some(1);
+                    }
+                }
                 let v6 = packets::ident_ipv6(&tags);
                 self.info.ipv6_status = v6.status;
                 self.info.ipv6_callback_offered = v6.callback;
@@ -423,6 +451,14 @@ impl Session {
                 crypt_options,
                 user_hash,
             }),
+            ServerPacket::HolePunchInfo(i) => {
+                if self.supports_lowid_holepunch() {
+                    out.events.push(Event::HolePunchInfo(i));
+                }
+            }
+            ServerPacket::HolePunchFail { target, reason } => {
+                out.events.push(Event::HolePunchFail { target, reason })
+            }
             ServerPacket::Reject => out.events.push(Event::Rejected),
             ServerPacket::Other(p) => out.events.push(Event::Unhandled(p)),
         }

@@ -232,6 +232,13 @@ pub mod server_tcp {
             Ipv6CallbackRequest = 0x64,
             /// `OP_IPV6_CALLBACK_OPTIN`: (null), we take `OP_IPV6_CALLBACKREQUESTED`.
             Ipv6CallbackOptin = 0x65,
+            /// `OP_LOWID_HOLEPUNCH_REQUEST`: `<target ID 4><our UDP port 2>` (ed2k-server
+            /// 0.9.84+, [`flags::LOWID_HOLEPUNCH`]).
+            LowIdHolePunchRequest = 0x60,
+            /// `OP_LOWID_HOLEPUNCH_INFO`: the other side's endpoint, 25 to 54 bytes.
+            LowIdHolePunchInfo = 0x61,
+            /// `OP_LOWID_HOLEPUNCH_FAIL`: `<target ID 4><reason 1>`.
+            LowIdHolePunchFail = 0x62,
         }
     }
 
@@ -298,6 +305,9 @@ pub mod server_udp {
             InvalidLowId = 0x9E,
             /// `OP_SERVER_LIST_REQ`: `<IP 4><PORT 2>`
             ServerListReq = 0xA0,
+            /// `OP_NATT_KEEPALIVE`: from the client UDP socket, our user hash, or the
+            /// proof `<user hash 16><counter 4><mac 16>`.
+            NattKeepalive = 0x9F,
             /// `OP_SERVER_LIST_RES`: `<count 1> (<ip 4><port 2>)[count]`
             ServerListRes = 0xA1,
             /// `OP_SERVER_DESC_REQ`: (null)

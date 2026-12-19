@@ -97,6 +97,7 @@ impl Seeder {
             buddy: None,
             direct_udp: None,
             utp: false,
+            low_id: None,
         }
     }
 
@@ -3305,4 +3306,71 @@ async fn the_downloader_fetches_a_file_over_utp() {
     assert!(done);
     assert_eq!(mine.key_of(theirs), Some(Md4Hash([0x57; 16])));
     assert_eq!(std::fs::read(path).unwrap(), *d);
+}
+
+/// NAT_T_Protocol.md, ed2k-server LowID hole punch: a LowID source of a
+/// server that runs the punch is kept, named by its ID; while we are LowID
+/// each due round asks for a punch, rounds backing off; the `0x61` for it
+/// dials its UDP endpoint over uTP, keyed with the vouched hash; a HighID
+/// of ours asks for none.
+#[test]
+fn lowid_sources_are_reached_by_the_servers_hole_punch() {
+    use ed2k_server::packets::Source;
+    let (dir, _d, h, _q) = setup("q-holepunch");
+    let src = Source {
+        id: 5,
+        port: 4662,
+        crypt_options: None,
+        user_hash: None,
+        ipv6: None,
+    };
+    assert!(Endpoint::from_server(&src).is_none());
+    let ep = Endpoint::from_server_as(&src, true).unwrap();
+    assert_eq!(ep.low_id, Some(5));
+    let mut c = config(&dir);
+    c.ours.id = 77;
+    let mut q = DownloadQueue::new(c);
+    q.add_file(PartFile::create(&dir.temp(), "x", h.ed2k, SIZE).unwrap());
+    let now = Instant::now();
+    q.add_source(h.ed2k, ep, Origin::Server, now);
+    assert_eq!(q.source_count(&h.ed2k), 1);
+    let asks = |a: &[Action]| {
+        a.iter()
+            .filter(|a| matches!(a, Action::Report(Report::HolePunchRequest { low_id: 5 })))
+            .count()
+    };
+    assert_eq!(asks(&q.tick(now)), 1);
+    assert_eq!(
+        asks(&q.tick(now + Duration::from_secs(1))),
+        0,
+        "one per round"
+    );
+    let reask = q.config().reask;
+    assert_eq!(asks(&q.tick(now + reask + Duration::from_secs(1))), 1);
+    // The third round waits twice the reask time.
+    let t2 = now + reask + Duration::from_secs(1);
+    assert_eq!(asks(&q.tick(t2 + reask + Duration::from_secs(1))), 0);
+    assert_eq!(asks(&q.tick(t2 + reask * 2 + Duration::from_secs(1))), 1);
+    // The server's answer: a uTP dial, keyed with the vouched hash.
+    let udp: SocketAddr = "192.0.2.7:4672".parse().unwrap();
+    let a = q.hole_punch_info(5, udp, Md4Hash([0x5A; 16]), Some(0x01), now);
+    assert!(
+        matches!(a[..], [Action::ConnectUtp { addr, obfuscate_for: Some(h), .. }] if addr == udp && h == Md4Hash([0x5A; 16])),
+        "{a:?}"
+    );
+    assert!(
+        q.hole_punch_info(5, udp, Md4Hash([0x5A; 16]), None, now)
+            .is_empty(),
+        "already dialling"
+    );
+    assert!(q
+        .hole_punch_info(6, udp, Md4Hash([0x5A; 16]), None, now)
+        .is_empty());
+    // A HighID of ours asks for no punch.
+    let mut c = config(&dir);
+    c.ours.id = 0x0403_0201;
+    let mut q = DownloadQueue::new(c);
+    q.add_file(PartFile::create(&dir.temp(), "y", h.ed2k, SIZE).unwrap());
+    q.add_source(h.ed2k, ep, Origin::Server, now);
+    assert_eq!(asks(&q.tick(now)), 0);
 }

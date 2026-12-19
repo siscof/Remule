@@ -143,6 +143,14 @@ pub enum Command {
     /// Whether IPv6 sources are taken: the listener takes IPv6 and no
     /// proxy is set.
     SetIpv6Sources(bool),
+    /// `OP_LOWID_HOLEPUNCH_INFO` for one of our requests: the LowID source
+    /// `low_id` is to be dialled over uTP at `udp`.
+    HolePunchInfo {
+        low_id: u32,
+        udp: SocketAddr,
+        hash: Md4Hash,
+        crypt: Option<u8>,
+    },
     /// `UseSecIdent` switched: secure identification offered and done
     /// with this key from now on, or not at all (`CryptoAvailable`).
     SetIdentity(Option<Arc<ed2k_peer::secident::Identity>>),
@@ -1157,6 +1165,9 @@ pub async fn run_with(
                         buddies.set_ours(queue.config().ours.clone());
                         udp_checks.set_ours(queue.config().ours.clone());
                         Vec::new()
+                    }
+                    Some(Command::HolePunchInfo { low_id, udp, hash, crypt }) => {
+                        queue.hole_punch_info(low_id, udp, hash, crypt, now)
                     }
                     Some(Command::SetIpv6Sources(on)) => {
                         queue.set_ipv6_sources(on);

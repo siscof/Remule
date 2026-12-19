@@ -363,6 +363,7 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         | Report::UdpCheckRequested { .. }
         | Report::ChatMessage { .. }
         | Report::Ipv6Hello { .. }
+        | Report::HolePunchRequest { .. }
         | Report::ChatCaptcha { .. }
         | Report::ChatCaptchaResult { .. } => return,
         Report::Queued {

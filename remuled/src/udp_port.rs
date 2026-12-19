@@ -17,12 +17,14 @@ use std::sync::{Arc, Mutex};
 
 use ed2k_crypto::udp::{self, ClientKey, OwnKeys, SendForm, VerifyKeys};
 use ed2k_kad::node::Datagram;
+use ed2k_peer::natt;
 use ed2k_types::ed2k::client_udp::Opcode;
 use ed2k_types::{Md4Hash, Protocol};
 use remule_core::bans::BanList;
 use remule_core::download_queue::UdpOut;
 use remule_net::overhead::{self, Dir, Overhead};
 use remule_net::socks_udp::Route;
+use remule_net::utp::UtpCarrier;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -77,19 +79,33 @@ fn opcode_name(op: u8) -> String {
         .unwrap_or_else(|_| format!("{op:#04x}"))
 }
 
-/// Sort one datagram: an eD2k client packet (decrypted) or not.
-pub fn classify(datagram: &[u8], from: SocketAddrV4, user_hash: Md4Hash) -> Option<Ed2kDatagram> {
+/// One datagram sorted.
+#[derive(Debug)]
+pub enum Sorted {
+    /// An eD2k client packet, decrypted.
+    Ed2k(Ed2kDatagram),
+    /// A NAT-T frame (`0xB2`, then its type), decrypted, and whether it
+    /// came obfuscated.
+    Natt(Vec<u8>, bool),
+    /// Anything else, for Kad.
+    Other,
+}
+
+/// Sort one datagram: plain eD2k, Kad or NAT-T by its first byte, else
+/// what our key opens.
+pub fn sort(datagram: &[u8], from: SocketAddrV4, user_hash: Md4Hash) -> Sorted {
     match datagram.first() {
         Some(&b) if b == Protocol::Emule as u8 => {
-            return Some(Ed2kDatagram {
+            return Sorted::Ed2k(Ed2kDatagram {
                 from,
                 payload: datagram.to_vec(),
                 obfuscated: false,
             })
         }
         Some(&b) if b == Protocol::Kademlia as u8 || b == Protocol::KademliaPacked as u8 => {
-            return None
+            return Sorted::Other
         }
+        Some(&natt::PROTOCOL) => return Sorted::Natt(datagram.to_vec(), false),
         _ => {}
     }
     let own = OwnKeys {
@@ -98,12 +114,56 @@ pub fn classify(datagram: &[u8], from: SocketAddrV4, user_hash: Md4Hash) -> Opti
         kad_id: None,
         verify_key: None,
     };
-    let d = udp::decrypt_client(datagram, &own)?;
-    (!d.kad && d.payload.first() == Some(&(Protocol::Emule as u8))).then_some(Ed2kDatagram {
-        from,
-        payload: d.payload,
-        obfuscated: true,
-    })
+    match udp::decrypt_client(datagram, &own) {
+        Some(d) if !d.kad && d.payload.first() == Some(&(Protocol::Emule as u8)) => {
+            Sorted::Ed2k(Ed2kDatagram {
+                from,
+                payload: d.payload,
+                obfuscated: true,
+            })
+        }
+        Some(d) if !d.kad && d.payload.first() == Some(&natt::PROTOCOL) => {
+            Sorted::Natt(d.payload, true)
+        }
+        _ => Sorted::Other,
+    }
+}
+
+/// Sort one datagram: an eD2k client packet (decrypted) or not.
+pub fn classify(datagram: &[u8], from: SocketAddrV4, user_hash: Md4Hash) -> Option<Ed2kDatagram> {
+    match sort(datagram, from, user_hash) {
+        Sorted::Ed2k(d) => Some(d),
+        _ => None,
+    }
+}
+
+/// A uTP datagram for `to` as a NAT-T frame: obfuscated with `key`, the
+/// peer's user hash, when it is known and our public IP (the sender's part
+/// of the key) is. `None` when it may not go: plain under "require
+/// obfuscation", or too large.
+pub fn utp_frame(
+    datagram: &[u8],
+    key: Option<Md4Hash>,
+    public_ip: Option<Ipv4Addr>,
+    require: bool,
+) -> Option<Vec<u8>> {
+    if datagram.len() > natt::MAX_PAYLOAD {
+        return None;
+    }
+    let f = natt::frame(natt::frame::UTP, datagram);
+    match (key, public_ip) {
+        (Some(receiver), Some(ip)) => Some(udp::encrypt_client(
+            &f,
+            &ClientKey::Ed2k {
+                receiver,
+                sender_ip: ip.into(),
+            },
+            VerifyKeys::default(),
+            &mut rand::thread_rng(),
+        )),
+        _ if require => None,
+        _ => Some(f),
+    }
 }
 
 /// The datagram to send for `d`: obfuscated for its user hash when asked
@@ -141,6 +201,7 @@ impl UdpPort {
         ed2k: mpsc::UnboundedSender<Ed2kDatagram>,
         overhead: Arc<Overhead>,
         bans: Arc<BanList>,
+        utp: Option<Arc<UtpCarrier>>,
     ) -> std::io::Result<UdpPort> {
         let (socket, ipv6) = egress.udp_p2p(port).await?;
         let socket = Arc::new(socket);
@@ -155,7 +216,7 @@ impl UdpPort {
             kad_in.clone(),
             trace,
             overhead.clone(),
-            bans,
+            (bans, utp),
         ));
         Ok(UdpPort {
             socket,
@@ -200,6 +261,24 @@ impl UdpPort {
         (in_rx, out_tx)
     }
 
+    /// Send a uTP datagram of the NAT-T carrier ([`utp_frame`]); IPv4
+    /// only, as aMule's uTP is.
+    pub async fn send_utp(
+        &self,
+        datagram: &[u8],
+        to: SocketAddr,
+        key: Option<Md4Hash>,
+        public_ip: Option<Ipv4Addr>,
+        require: bool,
+    ) {
+        let SocketAddr::V4(to) = remule_net::unmap(to) else {
+            return;
+        };
+        if let Some(bytes) = utp_frame(datagram, key, public_ip, require) {
+            send_to((&self.socket, self.ipv6), &self.route, &bytes, to).await;
+        }
+    }
+
     /// Send an eD2k client datagram.
     pub async fn send_ed2k(&self, d: &UdpOut, public_ip: Option<Ipv4Addr>) {
         let (bytes, obfuscated) = encode(d, public_ip);
@@ -235,7 +314,7 @@ async fn receive(
     kad_in: KadIn,
     trace: bool,
     overhead: Arc<Overhead>,
-    bans: Arc<BanList>,
+    (bans, utp): (Arc<BanList>, Option<Arc<UtpCarrier>>),
 ) {
     let mut buf = vec![0u8; 16384];
     loop {
@@ -258,8 +337,17 @@ async fn receive(
         if bans.is_banned(*from.ip(), std::time::Instant::now()) {
             continue;
         }
-        match classify(datagram, from, user_hash) {
-            Some(d) => {
+        match sort(datagram, from, user_hash) {
+            // NAT-T: uTP to its carrier; the frames not served are
+            // dropped.
+            Sorted::Natt(frame, obfuscated) => {
+                if let (Some((natt::frame::UTP, dg)), Some(c)) = (natt::split(&frame), &utp) {
+                    c.deliver(SocketAddr::V4(from), dg, obfuscated);
+                } else if trace {
+                    eprintln!("udp <- {from} NAT-T frame {:?} dropped", frame.get(1));
+                }
+            }
+            Sorted::Ed2k(d) => {
                 count(&overhead, Dir::Down, &d.payload, n);
                 if trace {
                     eprintln!(
@@ -271,7 +359,7 @@ async fn receive(
                 }
                 let _ = ed2k.send(d);
             }
-            None => {
+            Sorted::Other => {
                 let kad = kad_in.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if let Some(tx) = kad {
                     let _ = tx.try_send((from, datagram.to_vec()));
@@ -355,6 +443,7 @@ mod tests {
             tx,
             Arc::default(),
             bans.clone(),
+            None,
         )
         .await
         .unwrap();
@@ -393,6 +482,7 @@ mod tests {
             tx,
             Arc::default(),
             Arc::default(),
+            None,
         )
         .await
         .unwrap();
@@ -492,6 +582,7 @@ mod tests {
             tx,
             Arc::default(),
             Arc::new(BanList::default()),
+            None,
         )
         .await
         .unwrap();
@@ -543,5 +634,81 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// NAT-T frames on two real client UDP ports: a uTP stream between them
+    /// through `0xB2 0x00` frames, obfuscated with each side's hash, the
+    /// SYN seen as obfuscated; plain frames refused under "require
+    /// obfuscation"; other frame types dropped.
+    #[tokio::test]
+    async fn utp_runs_in_nat_t_frames_between_two_ports() {
+        use remule_net::utp::UtpCarrier;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let lo = Ipv4Addr::LOCALHOST;
+        let (ha, hb) = (Md4Hash([0xA1; 16]), Md4Hash([0xB2; 16]));
+        let mut ends = Vec::new();
+        for hash in [ha, hb] {
+            let (u, out) = UtpCarrier::new(0).unwrap();
+            let u = Arc::new(u);
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let port = UdpPort::bind(
+                &Default::default(),
+                0,
+                hash,
+                tx,
+                Arc::default(),
+                Arc::default(),
+                Some(u.clone()),
+            )
+            .await
+            .unwrap();
+            ends.push((Arc::new(port), u, out));
+        }
+        let addr = |p: &UdpPort| SocketAddr::from((lo, p.port));
+        let (a, b) = (addr(&ends[0].0), addr(&ends[1].0));
+        for (port, u, mut out) in std::mem::take(&mut ends)
+            .into_iter()
+            .map(|(p, u, o)| (p.clone(), u.clone(), o))
+        {
+            let (p2, u2) = (port.clone(), u.clone());
+            tokio::spawn(async move {
+                while let Some((dg, to)) = out.recv().await {
+                    p2.send_utp(&dg, to, u2.key_of(to), Some(lo), false).await;
+                }
+            });
+            ends.push((port, u, mpsc::unbounded_channel().1));
+        }
+        let (ua, ub) = (ends[0].1.clone(), ends[1].1.clone());
+        // Each keys its frames to the other with the other's hash.
+        ua.key(b, hb);
+        ub.key(a, ha);
+        ub.expect(lo.into(), std::time::Duration::from_secs(180));
+        let accept = tokio::spawn({
+            let ub = ub.clone();
+            async move { ub.accept().await.unwrap() }
+        });
+        let mut s = ua.dial(b).await.unwrap();
+        let (mut r, syn_obfuscated) = accept.await.unwrap();
+        assert!(syn_obfuscated);
+        s.write_all(b"through nat-t frames").await.unwrap();
+        let mut got = [0u8; 20];
+        r.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"through nat-t frames");
+
+        // The frame: plain without a key, obfuscated with one, none when
+        // it must be obfuscated and cannot.
+        let dg = [0x41u8; 20];
+        let plain = utp_frame(&dg, None, Some(lo), false).unwrap();
+        assert_eq!(&plain[..2], &[0xB2, 0x00]);
+        let obf = utp_frame(&dg, Some(hb), Some(lo), false).unwrap();
+        assert_ne!(obf[0], 0xB2);
+        let from = SocketAddrV4::new(lo, 4672);
+        match sort(&obf, from, hb) {
+            Sorted::Natt(f, true) => assert_eq!(f, plain),
+            other => panic!("{other:?}"),
+        }
+        assert!(utp_frame(&dg, None, Some(lo), true).is_none());
+        assert!(utp_frame(&dg, Some(hb), None, true).is_none());
+        assert!(utp_frame(&[0u8; 1223], None, None, false).is_none());
     }
 }

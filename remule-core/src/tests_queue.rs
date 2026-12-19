@@ -3197,7 +3197,8 @@ fn kad_sources_firewalled_on_ipv4_are_dialled_at_their_ipv6() {
 
 /// A source reached over uTP (as NAT traversal will reach one): the
 /// downloader dials its UDP endpoint through the carrier and the whole file
-/// comes from it, obfuscated, through a lossy link.
+/// comes from it through a lossy link, the stream plain (its datagrams
+/// carry the obfuscation), the frames to it keyed with its hash.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_downloader_fetches_a_file_over_utp() {
     use remule_net::utp::UtpCarrier;
@@ -3210,10 +3211,10 @@ async fn the_downloader_fetches_a_file_over_utp() {
     let h = Arc::new(hashes(&d));
     let ours: SocketAddr = "198.51.100.1:4672".parse().unwrap();
     let theirs: SocketAddr = "203.0.113.2:4672".parse().unwrap();
-    let (mine, mut out_a) = UtpCarrier::new(ours).unwrap();
-    let (seed, mut out_b) = UtpCarrier::new(theirs).unwrap();
+    let (mine, mut out_a) = UtpCarrier::new(ours.port()).unwrap();
+    let (seed, mut out_b) = UtpCarrier::new(theirs.port()).unwrap();
     let (mine, seed) = (Arc::new(mine), Arc::new(seed));
-    seed.expect(ours, Duration::from_secs(600));
+    seed.expect(ours.ip(), Duration::from_secs(600));
     {
         let (to_b, to_a) = (seed.clone(), mine.clone());
         tokio::spawn(async move {
@@ -3221,13 +3222,13 @@ async fn the_downloader_fetches_a_file_over_utp() {
             while let Some((dg, _)) = out_a.recv().await {
                 n += 1;
                 if !n.is_multiple_of(20) {
-                    to_b.deliver(ours, &dg);
+                    to_b.deliver(ours, &dg, false);
                 }
             }
         });
         tokio::spawn(async move {
             while let Some((dg, _)) = out_b.recv().await {
-                to_a.deliver(theirs, &dg);
+                to_a.deliver(theirs, &dg, false);
             }
         });
     }
@@ -3244,7 +3245,7 @@ async fn the_downloader_fetches_a_file_over_utp() {
     source.utp = true;
     tokio::spawn(async move {
         use remule_net::{establish, Bandwidth, ConnConfig, Handshake, Priority};
-        while let Ok(stream) = seed.accept().await {
+        while let Ok((stream, _)) = seed.accept().await {
             let s = s.clone();
             tokio::spawn(async move {
                 let hs = Handshake::Incoming {
@@ -3273,7 +3274,7 @@ async fn the_downloader_fetches_a_file_over_utp() {
     let mut dl = DownloaderConfig::new(Arc::new(remule_net::Bandwidth::unlimited()));
     dl.tick = Duration::from_millis(50);
     dl.stop_when_done = true;
-    dl.utp = Some(mine);
+    dl.utp = Some(mine.clone());
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (rep_tx, mut rep_rx) = mpsc::unbounded_channel();
     let pf = PartFile::create(&dir.temp(), "utp file.bin", h.ed2k, SIZE).unwrap();
@@ -3302,5 +3303,6 @@ async fn the_downloader_fetches_a_file_over_utp() {
             };
     }
     assert!(done);
+    assert_eq!(mine.key_of(theirs), Some(Md4Hash([0x57; 16])));
     assert_eq!(std::fs::read(path).unwrap(), *d);
 }

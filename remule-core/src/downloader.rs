@@ -458,14 +458,15 @@ enum How {
 /// A connection taken: over TCP, or a uTP stream from an expected peer.
 enum Incoming {
     Tcp(TcpStream),
-    Utp(remule_net::utp::UtpStream),
+    /// A uTP stream, and whether its SYN came obfuscated.
+    Utp(remule_net::utp::UtpStream, bool),
 }
 
 impl Incoming {
     fn peer(&self) -> Option<SocketAddr> {
         match self {
             Incoming::Tcp(s) => remule_net::peer_of(s),
-            Incoming::Utp(s) => Some(s.remote_addr()),
+            Incoming::Utp(s, _) => Some(s.remote_addr()),
         }
     }
 }
@@ -509,7 +510,7 @@ async fn conn_task(
             }
         },
         How::Incoming(Incoming::Tcp(s), hs) => (tcp(s), hs, false),
-        How::Incoming(Incoming::Utp(s), hs) => (Box::new(s), hs, false),
+        How::Incoming(Incoming::Utp(s, _), hs) => (Box::new(s), hs, false),
     };
     let established =
         tokio::time::timeout(CONNECTION_TIMEOUT, establish(stream, handshake, cfg)).await;
@@ -937,10 +938,24 @@ pub async fn run_with(
                         ),
                         _ => false,
                     };
-                    let hs = queue
-                        .config()
-                        .obfuscation
-                        .incoming(own_hash, config.max_padding, test);
+                    let hs = match &stream {
+                        // A uTP stream runs no obfuscation handshake: its
+                        // datagrams carry it. Under "require obfuscation"
+                        // one whose SYN came plain is refused, as a plain
+                        // TCP connection is.
+                        Incoming::Utp(_, syn_obfuscated) => {
+                            if queue.config().obfuscation.required() && !syn_obfuscated {
+                                queue.forget(conn);
+                                peer_addrs.remove(&conn);
+                                continue;
+                            }
+                            Handshake::Plain
+                        }
+                        Incoming::Tcp(_) => queue
+                            .config()
+                            .obfuscation
+                            .incoming(own_hash, config.max_padding, test),
+                    };
                     spawn(conn, How::Incoming(stream, hs), &mut conns);
                     Vec::new()
                 }
@@ -1388,15 +1403,14 @@ pub async fn run_with(
                     addr,
                     obfuscate_for,
                 } => {
-                    let hs = match obfuscate_for {
-                        Some(target) => Handshake::Client {
-                            target,
-                            max_padding: config.max_padding,
-                        },
-                        None => Handshake::Plain,
-                    };
+                    // No obfuscation handshake on uTP: the datagrams are
+                    // obfuscated with the peer's hash instead.
+                    let hs = Handshake::Plain;
                     match &config.utp {
                         Some(c) => {
+                            if let Some(h) = obfuscate_for {
+                                c.key(addr, h);
+                            }
                             peer_addrs.insert(conn, addr);
                             spawn(conn, How::OutgoingUtp(addr, hs, c.clone()), &mut conns);
                         }
@@ -1626,7 +1640,7 @@ async fn accept(listener: Option<&TcpListener>, utp: Option<&UtpCarrier>) -> Opt
     };
     let utp = async {
         match utp {
-            Some(c) => c.accept().await.ok().map(Incoming::Utp),
+            Some(c) => c.accept().await.ok().map(|(s, o)| Incoming::Utp(s, o)),
             None => std::future::pending().await,
         }
     };

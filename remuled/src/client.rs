@@ -1644,6 +1644,18 @@ pub async fn run(
     // The interfaces now, so the IPv6 gates below start from them.
     advertiser.refresh(Instant::now());
 
+    // NAT traversal's uTP, in the client UDP port's NAT-T frames: the
+    // carrier outlives a rebound port; what it sends goes out of the
+    // port of the moment.
+    let (utp, mut utp_out) =
+        match (c.udp_port != 0).then(|| remule_net::utp::UtpCarrier::new(c.udp_port)) {
+            Some(Ok((u, out))) => (Some(Arc::new(u)), Some(out)),
+            Some(Err(e)) => {
+                warn!("uTP: {e} (no NAT traversal)");
+                (None, None)
+            }
+            None => (None, None),
+        };
     // The client UDP port, Kad's too (`CClientUDPSocket`): reasks come and
     // go there.
     let (ed2k_udp_tx, mut ed2k_udp_rx) = mpsc::unbounded_channel();
@@ -1657,6 +1669,7 @@ pub async fn run(
             ed2k_udp_tx.clone(),
             c.overhead.clone(),
             c.bans.clone(),
+            utp.clone(),
         )
         .await
         {
@@ -1760,6 +1773,7 @@ pub async fn run(
     dc.overhead = Some(c.overhead.clone());
     dc.test_ips = c.test_ips.clone();
     dc.egress = c.egress.clone();
+    dc.utp = utp.clone();
     dc.chat = c.chat.clone();
     // `CryptoPaddingLenght`: at most this much random padding in an
     // obfuscated handshake.
@@ -2114,6 +2128,12 @@ pub async fn run(
             d = async { match &udp_port { Some(_) => udp_out_rx.recv().await, None => std::future::pending().await } } => {
                 if let (Some(d), Some(p)) = (d, &udp_port) {
                     p.send_ed2k(&d, public_ip).await;
+                }
+            }
+            // uTP's datagrams, framed and keyed for their peer.
+            d = async { match &mut utp_out { Some(o) => o.recv().await, None => std::future::pending().await } } => {
+                if let (Some((dg, to)), Some(p), Some(u)) = (d, &udp_port, &utp) {
+                    p.send_utp(&dg, to, u.key_of(to), public_ip, c.obfuscation.required()).await;
                 }
             }
             // A server list fetched: merged, and the list saved.
@@ -3064,7 +3084,7 @@ pub async fn run(
                         };
                         let new_udp = match &new_tcp {
                             Ok(_) if move_udp => {
-                                match UdpPort::bind(&c.egress, udp, c.user_hash, ed2k_udp_tx.clone(), c.overhead.clone(), c.bans.clone()).await {
+                                match UdpPort::bind(&c.egress, udp, c.user_hash, ed2k_udp_tx.clone(), c.overhead.clone(), c.bans.clone(), utp.clone()).await {
                                     Ok(p) => Ok(Some(p)),
                                     Err(e) => Err(format!(
                                         "Could not rebind the client UDP port {udp}: {e}. {}",

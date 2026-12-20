@@ -187,10 +187,33 @@ impl KadRendezvous {
         })
     }
 
-    /// The source's stream came up (from `peer`): its attempt is done.
+    /// The source's stream came up from `peer`: its attempt is done, the
+    /// one toward that endpoint, or the only one toward its address (its
+    /// NAT may have moved the port); another source behind the same
+    /// address keeps its own.
     pub fn connected(&mut self, peer: SocketAddr) {
-        self.attempts
-            .retain(|_, a| SocketAddr::V4(a.target.udp).ip() != peer.ip());
+        let exact: Vec<Md4Hash> = self
+            .attempts
+            .iter()
+            .filter(|(_, a)| SocketAddr::V4(a.target.udp) == peer)
+            .map(|(h, _)| *h)
+            .collect();
+        let at: Vec<Md4Hash> = self
+            .attempts
+            .iter()
+            .filter(|(_, a)| SocketAddr::V4(a.target.udp).ip() == peer.ip())
+            .map(|(h, _)| *h)
+            .collect();
+        let done = if !exact.is_empty() {
+            exact
+        } else if at.len() == 1 {
+            at
+        } else {
+            Vec::new()
+        };
+        for h in done {
+            self.attempts.remove(&h);
+        }
     }
 
     /// `TakeFailure`: a failure frame from `from` naming `id`, for an
@@ -375,5 +398,25 @@ mod tests {
         assert_eq!(k.file_not_found("192.0.2.3:1".parse().unwrap()), None);
         assert_eq!(k.file_not_found(ep3), Some(Md4Hash([3; 16])));
         assert!(!k.start(target(3), t + COOLDOWN * 2), "never this session");
+    }
+
+    /// A stream from one source behind a shared address ends its attempt
+    /// only; from a moved port, the only attempt at that address.
+    #[test]
+    fn a_stream_ends_its_own_attempt() {
+        let t = Instant::now();
+        let mut k = KadRendezvous::default();
+        let mut b = target(2);
+        b.udp = SocketAddrV4::new(*target(1).udp.ip(), 4673);
+        k.start(target(1), t);
+        k.start(b, t);
+        k.connected(SocketAddr::V4(target(1).udp));
+        assert!(k.endpoint_of(&Md4Hash([1; 16])).is_none());
+        assert!(k.endpoint_of(&Md4Hash([2; 16])).is_some());
+        k.connected("192.0.2.1:5000".parse().unwrap());
+        assert!(
+            k.endpoint_of(&Md4Hash([2; 16])).is_none(),
+            "the only one left at the address"
+        );
     }
 }

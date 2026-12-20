@@ -3657,6 +3657,16 @@ fn a_moved_source_is_dialled_where_it_punched_from() {
         q.hole_punch_redial(6, moved, hash, None, now).is_empty(),
         "another LowID"
     );
+    // That dial fails: the LowID source stays for its next round.
+    let [_, Action::ConnectUtp { conn, .. }] = a[..] else {
+        panic!()
+    };
+    q.closed(conn, now);
+    assert_eq!(
+        q.source_count(&h.ed2k),
+        1,
+        "a failed punch dial keeps the source"
+    );
 }
 
 /// While we cannot be reached and serve uTP, a firewalled Kad source with a
@@ -3701,9 +3711,9 @@ fn a_firewalled_kad_source_is_asked_for_a_rendezvous() {
                 _ => None,
             })
             .collect();
-        (q, reports, h.ed2k)
+        (q, reports, h.ed2k, dir)
     };
-    let (mut q, r, file) = asks(0x81, 0x80);
+    let (mut q, r, file, _dir) = asks(0x81, 0x80);
     assert_eq!(
         r,
         vec![Report::KadRendezvous {
@@ -3739,6 +3749,24 @@ fn a_firewalled_kad_source_is_asked_for_a_rendezvous() {
     assert!(q
         .dial_kad_source(Md4Hash([0x67; 16]), at, 0, now)
         .is_empty());
+    // The rendezvous dial fails: the source stays, and a later round asks
+    // for a rendezvous again.
+    let Action::ConnectUtp { conn: second, .. } = a[1] else {
+        panic!()
+    };
+    q.closed(second, now);
+    assert_eq!(
+        q.source_count(&file),
+        1,
+        "a failed rendezvous dial keeps the source"
+    );
+    let later = now + q.config().reask * 3;
+    let again = q
+        .tick(later)
+        .into_iter()
+        .filter(|a| matches!(a, Action::Report(Report::KadRendezvous { .. })))
+        .count();
+    assert_eq!(again, 1);
 }
 
 /// `LocalAdvertisedModMiscOptions`: the uTP NAT-T bit in our hello only

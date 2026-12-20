@@ -2213,15 +2213,16 @@ pub async fn run(
                     match due {
                         crate::kad_rendezvous::Due::Send(t) => {
                             if let Some(p) = &udp_port {
-                                let request = ed2k_peer::natt::Rendezvous {
-                                    user_hash: c.user_hash,
-                                    connect_options: c.obfuscation.connect_options()
-                                        | crate::natt::served_natt_transports(utp.is_some()),
-                                    file: t.file,
-                                    tail: Some((public_ip.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED), c.udp_port, 1)),
-                                };
-                                let relayed = ed2k_peer::udp::UdpPacket::ReaskCallbackUdp { buddy_id: t.buddy_id, ping: request.ping() };
-                                let out = UdpOut { to: t.buddy, payload: relayed.to_datagram(0), obfuscate_for: None };
+                                let out = remule_core::buddy::rendezvous_request(
+                                    t.buddy,
+                                    t.buddy_id,
+                                    t.file,
+                                    c.user_hash,
+                                    c.obfuscation.connect_options(),
+                                    crate::natt::served_natt_transports(utp.is_some()),
+                                    public_ip,
+                                    c.udp_port,
+                                );
                                 p.send_ed2k(&out, public_ip).await;
                             }
                         }

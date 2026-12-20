@@ -32,6 +32,40 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 pub const PING_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// `IncomingPingInterval`: pings answered at most this often.
 pub const INCOMING_PING_INTERVAL: Duration = Duration::from_secs(3 * 60);
+/// A Kad buddy rendezvous request to the source whose buddy is at `buddy`
+/// (`buddy_id` as its record has it), for `file`: an
+/// `OP_REASKCALLBACKUDP`, plain as a reask through a buddy is (the record
+/// names the buddy, not a key), naming our hash, our connect options with
+/// the NAT-T transports we serve (no endpoint hint asked), and a tail
+/// with our public IPv4 (zeros while unknown), our UDP port and uTP.
+#[allow(clippy::too_many_arguments)]
+pub fn rendezvous_request(
+    buddy: SocketAddrV4,
+    buddy_id: [u8; 16],
+    file: Md4Hash,
+    ours: Md4Hash,
+    connect_options: u8,
+    served: u8,
+    public_ip: Option<Ipv4Addr>,
+    udp_port: u16,
+) -> crate::download_queue::UdpOut {
+    let request = ed2k_peer::natt::Rendezvous {
+        user_hash: ours,
+        connect_options: (connect_options & 0x07) | served,
+        file,
+        tail: Some((public_ip.unwrap_or(Ipv4Addr::UNSPECIFIED), udp_port, 1)),
+    };
+    let relayed = ed2k_peer::udp::UdpPacket::ReaskCallbackUdp {
+        buddy_id,
+        ping: request.ping(),
+    };
+    crate::download_queue::UdpOut {
+        to: buddy,
+        payload: relayed.to_datagram(0),
+        obfuscate_for: None,
+    }
+}
+
 /// A failure frame goes to an address at most this often.
 pub const FAILURE_EVERY: Duration = Duration::from_secs(3);
 /// `ReceiveTimeout`: silence that ends a link.

@@ -3858,6 +3858,13 @@ impl DownloadQueue {
             Some(CloseReason::HandshakeTimeout) => {
                 self.drop_source(id, "no hello answer", Dead::Global, now, out)
             }
+            // A source only a NAT-T rendezvous reaches (a LowID of its
+            // server, a firewalled Kad source): a dial that did not come up
+            // is one rendezvous lost, not a dead source; its next round asks
+            // again.
+            _ if never_connected && (s.endpoint.low_id.is_some() || s.endpoint.natt.is_some()) => {
+                s.state = SourceState::Idle;
+            }
             _ if never_connected => {
                 self.drop_source(id, "could not connect", Dead::Global, now, out)
             }

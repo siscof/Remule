@@ -153,8 +153,10 @@ impl Endpoint {
     }
 
     /// [`Endpoint::from_server`], a LowID source of `keep_low_id`, the server
-    /// that sent it, kept (`ShouldKeepLowIdServerSource`: it runs the hole
-    /// punch and we can be punched to), named by its ID within 0.0.0.0/8.
+    /// that sent it, kept (`CanAddSource`: we are HighID on it, so it can
+    /// have the source call us back; `ShouldKeepLowIdServerSource`: it runs
+    /// the hole punch and we can be punched to), named by its ID within
+    /// 0.0.0.0/8.
     pub fn from_server_as(
         s: &ed2k_server::packets::Source,
         keep_low_id: Option<SocketAddr>,
@@ -418,7 +420,8 @@ pub struct QueueConfig {
     /// address set). Off, an IPv6 source is passed over.
     pub ipv6: bool,
     /// The server we are on, and whether it runs the LowID hole punch
-    /// (`0x20000`): LowID sources of that server are punched to.
+    /// (`0x20000`): LowID sources of that server are asked to call us back
+    /// while we are HighID, and punched to while we are LowID.
     pub server: Option<(SocketAddr, bool)>,
     /// Tests only: IPv6 sources outside the global unicast space (`::1`)
     /// are taken too.
@@ -579,6 +582,11 @@ pub enum Report {
     /// A LowID source of our server is due: ask the server for a punch
     /// (`OP_LOWID_HOLEPUNCH_REQUEST`).
     HolePunchRequest {
+        low_id: u32,
+    },
+    /// A LowID source of our server is due while we are HighID: ask the
+    /// server to have it connect to us (`OP_CALLBACKREQUEST`).
+    CallbackRequest {
         low_id: u32,
     },
     /// A chat message that got through the filters (`ProcessChatMessage`).
@@ -2840,20 +2848,31 @@ impl DownloadQueue {
                 }
                 continue;
             }
-            // A LowID source of our server: a round of the hole punch, while
-            // we are LowID too (`TrySendLowIdHolePunchRequest`).
+            // A LowID source of our server: while we are HighID, the server
+            // has it connect to us (`TryToConnect`, `OP_CALLBACKREQUEST`);
+            // while we are LowID too, a round of the hole punch
+            // (`TrySendLowIdHolePunchRequest`).
             if let Some(low_id) = self.sources[&id].endpoint.low_id {
-                let we_low = self.config.ours.id != 0 && self.config.ours.id < 0x0100_0000;
-                // Only on the server that gave the ID, while it runs the
-                // punch: a round that sends nothing does not count.
-                let on_its_server = self.config.server.is_some_and(|(srv, punch)| {
-                    punch && Some(srv) == self.sources[&id].endpoint.low_server
-                });
+                let ours = self.config.ours.id;
+                let we_low = ours != 0 && ours < 0x0100_0000;
+                // Only on the server that gave the ID.
+                let on_its_server = self
+                    .config
+                    .server
+                    .filter(|(srv, _)| Some(*srv) == self.sources[&id].endpoint.low_server);
                 let s = self.sources.get_mut(&id).unwrap();
                 s.last_asked = Some(now);
-                if we_low && on_its_server {
-                    s.punch_rounds = s.punch_rounds.saturating_add(1).min(16);
-                    out.push(Action::Report(Report::HolePunchRequest { low_id }));
+                match on_its_server {
+                    Some(_) if ours >= 0x0100_0000 => {
+                        out.push(Action::Report(Report::CallbackRequest { low_id }));
+                    }
+                    // While the server runs the punch: a round that sends
+                    // nothing does not count.
+                    Some((_, true)) if we_low => {
+                        s.punch_rounds = s.punch_rounds.saturating_add(1).min(16);
+                        out.push(Action::Report(Report::HolePunchRequest { low_id }));
+                    }
+                    _ => {}
                 }
                 continue;
             }

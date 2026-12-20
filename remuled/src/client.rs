@@ -364,6 +364,7 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         | Report::ChatMessage { .. }
         | Report::Ipv6Hello { .. }
         | Report::HolePunchRequest { .. }
+        | Report::CallbackRequest { .. }
         | Report::UtpConnected { .. }
         | Report::ChatCaptcha { .. }
         | Report::ChatCaptchaResult { .. } => return,
@@ -2368,6 +2369,10 @@ pub async fn run(
                 }
                 // A LowID source's round: `OP_LOWID_HOLEPUNCH_REQUEST`, within
                 // its limits, to a server that runs the punch.
+                // `OP_CALLBACKREQUEST`: the server has the LowID connect to us.
+                if let (Report::CallbackRequest { low_id }, Some(s)) = (&r, &server) {
+                    let _ = s.send(ed2k_server::packets::callback_request(*low_id)).await;
+                }
                 if let Report::HolePunchRequest { low_id } = &r {
                     let sent = match &server {
                         Some(s) if s.info().tcp_flags & ed2k_types::ed2k::server_tcp::flags::LOWID_HOLEPUNCH != 0
@@ -2557,11 +2562,24 @@ pub async fn run(
                     // `OP_IPV6_CALLBACKREQUESTED`: dial the requester, when
                     // its user hash came with it.
                     Some(ServerEvent::Ipv6CallbackRequested { ip, port, crypt_options, user_hash: Some(user_hash) }) => {
-                        let _ = cmd.send(Command::Ipv6Callback {
+                        let _ = cmd.send(Command::ServerCallback {
+                            addr: SocketAddr::from((ip, port)),
+                            user_hash: Some(user_hash),
+                            crypt_options: crypt_options.unwrap_or(0),
+                        });
+                    }
+                    // `OP_CALLBACKREQUESTED`: a HighID asked our server to
+                    // have us connect to it.
+                    Some(ServerEvent::CallbackRequested { ip, port, crypt_options, user_hash }) => {
+                        debug!("[{:>5}s] server: {ip}:{port} asks us to connect to it", start.elapsed().as_secs());
+                        let _ = cmd.send(Command::ServerCallback {
                             addr: SocketAddr::from((ip, port)),
                             user_hash,
                             crypt_options: crypt_options.unwrap_or(0),
                         });
+                    }
+                    Some(ServerEvent::CallbackFail) => {
+                        debug!("[{:>5}s] server: a callback we asked for was refused", start.elapsed().as_secs());
                     }
                     // `HandleLowIdHolePunchInfo`: dial our source, or punch
                     // and wait for its dial; either way the peer's IP may
@@ -2603,10 +2621,12 @@ pub async fn run(
                         // `ShouldKeepLowIdServerSource`: a LowID source of a
                         // server that runs the punch, while we are LowID
                         // with uTP.
-                        let keep_low = (utp.is_some()
-                            && our_id != 0
-                            && our_id < 0x0100_0000
-                            && server.as_ref().is_some_and(|s| s.info().tcp_flags & ed2k_types::ed2k::server_tcp::flags::LOWID_HOLEPUNCH != 0))
+                        // `CanAddSource`: any LowID source while we are HighID,
+                        // which the server has call us back.
+                        let keep_low = (our_id >= 0x0100_0000
+                            || (utp.is_some()
+                                && our_id != 0
+                                && server.as_ref().is_some_and(|s| s.info().tcp_flags & ed2k_types::ed2k::server_tcp::flags::LOWID_HOLEPUNCH != 0)))
                         .then(|| server_since.map(|(a, _)| a))
                         .flatten();
                         let eps: Vec<Endpoint> = sources.iter().filter_map(|s| Endpoint::from_server_as(s, keep_low)).collect();

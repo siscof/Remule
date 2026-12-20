@@ -3382,6 +3382,103 @@ fn lowid_sources_are_reached_by_the_servers_hole_punch() {
     assert_eq!(asks(&q.tick(now)), 0);
 }
 
+/// `TryToConnect` while we are HighID: a LowID source of our server is
+/// kept, each reask asks the server to have it call us back
+/// (`OP_CALLBACKREQUEST`), none for a source of another server; it
+/// connects to us, its hello naming it by its ID, and the file comes.
+#[test]
+fn a_highid_has_lowid_sources_call_back_through_the_server() {
+    use ed2k_server::packets::Source;
+    let dir = TempDir::new("q-server-callback");
+    let d = Arc::new(data(SIZE, 37));
+    let h = Arc::new(hashes(&d));
+    let srv: SocketAddr = "198.51.100.50:4661".parse().unwrap();
+    let mut c = config(&dir);
+    c.ours.id = 0x0403_0201;
+    c.server = Some((srv, false));
+    let mut q = DownloadQueue::new(c);
+    q.add_file(PartFile::create(&dir.temp(), "cb.bin", h.ed2k, SIZE).unwrap());
+    let low = |id| {
+        let src = Source {
+            id,
+            port: 4662,
+            crypt_options: None,
+            user_hash: None,
+            ipv6: None,
+        };
+        Endpoint::from_server_as(&src, Some(srv)).unwrap()
+    };
+    let mut other = low(6);
+    other.low_server = Some("198.51.100.51:4661".parse().unwrap());
+    let mut w = World::new(q);
+    w.add_source(h.ed2k, low(5));
+    w.add_source(h.ed2k, other);
+    w.tick();
+    let asks = |w: &World, id| {
+        w.reports
+            .iter()
+            .filter(|r| **r == Report::CallbackRequest { low_id: id })
+            .count()
+    };
+    assert_eq!((asks(&w, 5), asks(&w, 6)), (1, 0));
+    assert!(w.conns.is_empty(), "nothing dialled");
+    w.tick();
+    assert_eq!(asks(&w, 5), 1, "one per round");
+    // It calls back, its hello's ID our source's.
+    let mut s = Seeder::new(
+        Ipv4Addr::new(203, 0, 113, 9),
+        4662,
+        d.clone(),
+        h.clone(),
+        PartStatus::Complete,
+    );
+    s.hello.id = 5;
+    let addr = s.endpoint().addr;
+    assert!(w.q.wants_incoming(&s.hello));
+    w.add_seeder(s.clone());
+    let conn = w.q.incoming();
+    w.conns.insert(conn, addr);
+    let a = w.q.packet(conn, wire(s.hello.to_hello().unwrap()), w.now);
+    w.run(a.into());
+    w.tick_until(20, World::completed);
+}
+
+/// `ProcessCallbackRequested`: a HighID's `OP_CALLBACKREQUESTED` is dialled
+/// with the hash and crypt options it came with, plainly without a hash,
+/// and not at all to a port 0, a banned IP, or plainly while obfuscation
+/// is required.
+#[test]
+fn a_servers_callback_request_is_dialled() {
+    use crate::downloader::server_callback;
+    let (dir, _d, _h, q) = setup("q-callback-requested");
+    let now = Instant::now();
+    let to: SocketAddr = "203.0.113.4:4662".parse().unwrap();
+    let hash = Md4Hash([0x44; 16]);
+    assert_eq!(
+        server_callback(&q, to, Some(hash), 0x03, now),
+        Some((hash, 0x03))
+    );
+    assert_eq!(
+        server_callback(&q, to, None, 0x03, now),
+        Some((Md4Hash([0; 16]), 0))
+    );
+    let zero: SocketAddr = "203.0.113.4:0".parse().unwrap();
+    assert_eq!(server_callback(&q, zero, Some(hash), 0x03, now), None);
+    let mut c = config(&dir);
+    c.obfuscation.required = true;
+    let q = DownloadQueue::new(c);
+    assert_eq!(server_callback(&q, to, None, 0x03, now), None);
+    assert_eq!(server_callback(&q, to, Some(hash), 0x00, now), None);
+    assert_eq!(
+        server_callback(&q, to, Some(hash), 0x07, now),
+        Some((hash, 0x07))
+    );
+    let c = config(&dir);
+    c.bans.ban(to.ip(), now);
+    let q = DownloadQueue::new(c);
+    assert_eq!(server_callback(&q, to, Some(hash), 0x03, now), None);
+}
+
 /// `LocalAdvertisedModMiscOptions`: the uTP NAT-T bit in our hello only
 /// while we are LowID with uTP; the hello carries it.
 #[test]

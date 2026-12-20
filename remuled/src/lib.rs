@@ -56,6 +56,7 @@ pub mod kad;
 pub mod logfile;
 pub mod media_parse;
 pub mod media_probe;
+pub mod natt;
 /// `ED2KLinks`, read by the client (kept here under its old path).
 pub use ed2k_formats::links_file;
 pub mod onlinesig;

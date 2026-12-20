@@ -386,6 +386,11 @@ impl Uploader {
         }
     }
 
+    /// `CT_MOD_MISCOPTIONS` in our hellos (none: not sent).
+    pub fn set_mod_misc_options(&mut self, v: Option<u32>) {
+        self.ours.mod_misc_options = v;
+    }
+
     /// The IPv6 our hellos carry; none withdraws it.
     pub fn set_our_ipv6(&mut self, ipv6: Option<std::net::Ipv6Addr>) {
         self.ours.ipv6 = ipv6;
@@ -1566,6 +1571,7 @@ impl Uploader {
         connect_options: u8,
         now: Instant,
         new_conn: &mut dyn FnMut() -> ConnId,
+        utp: bool,
     ) -> Vec<Action> {
         let Ok((session, hello)) = UploadSession::connect_on_request(self.ours.clone()) else {
             return Vec::new();
@@ -1586,10 +1592,19 @@ impl Uploader {
                 chat_out: Vec::new(),
             },
         );
-        vec![Action::Connect {
-            conn,
-            addr,
-            obfuscate_for: (connect_options & 0x01 != 0).then_some(user_hash),
+        let obfuscate_for = (connect_options & 0x01 != 0).then_some(user_hash);
+        vec![if utp {
+            Action::ConnectUtp {
+                conn,
+                addr,
+                obfuscate_for,
+            }
+        } else {
+            Action::Connect {
+                conn,
+                addr,
+                obfuscate_for,
+            }
         }]
     }
 

@@ -1,0 +1,583 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! The ed2k-server LowID hole punch, the daemon's side (aMule-org's
+//! NAT_T_Protocol.md, "ed2k-server LowID hole punch";
+//! `NatServerHolePunch`, `CServerConnect::TrySendLowIdHolePunchKeepalive`,
+//! `HandleLowIdHolePunchInfo`, `CClientUDPSocket::HandleHolePunch`).
+//!
+//! Pure: the caller passes the time and does what the answers say. The
+//! server keeps our UDP endpoint from our `OP_NATT_KEEPALIVE`; a LowID
+//! source of ours is asked for with `OP_LOWID_HOLEPUNCH_REQUEST`; the
+//! server's `OP_LOWID_HOLEPUNCH_INFO` gives each side the other's
+//! endpoint. The side whose request it answers dials over uTP; the other
+//! punches and, when the peer has not connected 5 s after its punch came,
+//! dials back. Both sides punch on the schedule of
+//! [`remule_core::natt_punch`].
+
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use ed2k_server::packets::HolePunchInfo;
+use ed2k_types::Md4Hash;
+use remule_core::natt_punch::PunchSet;
+
+/// `kMaxPendingRequests`: requests in flight per server, one per target.
+pub const MAX_PENDING: usize = 8;
+/// A request without an answer is given up after this.
+pub const PENDING_FOR: Duration = Duration::from_secs(30);
+/// `kMaxRequestsPerWindow`: requests a minute, every file together.
+pub const REQUESTS_PER_MINUTE: usize = 60;
+/// `ActionRateLimiter`: the server actions a minute an unasked `0x61` may
+/// make us take.
+pub const ACTIONS_PER_MINUTE: usize = 20;
+/// Repeated `0x61` for one hash are ignored this long.
+pub const DUPLICATE_FOR: Duration = Duration::from_secs(10);
+/// `NatPunch::kExpectedEndpointTtlMs`: what a `0x61` vouched for an
+/// endpoint lasts.
+pub const EXPECTED_FOR: Duration = Duration::from_secs(30);
+/// The punched peer that has not connected by then is dialled back.
+pub const DIAL_BACK_AFTER: Duration = Duration::from_secs(5);
+/// The keepalive, roughly every 60 s.
+pub const KEEPALIVE_EVERY: Duration = Duration::from_secs(60);
+
+/// A sliding one-minute budget.
+#[derive(Debug, Default)]
+struct PerMinute(VecDeque<Instant>);
+
+impl PerMinute {
+    fn take(&mut self, cap: usize, now: Instant) -> bool {
+        while self
+            .0
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
+        {
+            self.0.pop_front();
+        }
+        if self.0.len() >= cap {
+            return false;
+        }
+        self.0.push_back(now);
+        true
+    }
+}
+
+/// What a `0x61` vouched for an endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Vouched {
+    pub hash: Md4Hash,
+    /// The peer's crypt options, when the frame told them.
+    pub crypt: Option<u8>,
+    /// We dial it (our request's answer); else we wait and dial back.
+    pub requester: bool,
+    until: Instant,
+}
+
+/// What to do about a `0x61`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InfoAction {
+    /// Ours: dial `low_id`'s source at `udp`, punching it meanwhile.
+    Dial {
+        low_id: u32,
+        udp: SocketAddr,
+        hash: Md4Hash,
+        crypt: Option<u8>,
+    },
+    /// Theirs: punch `udp` and wait for its dial.
+    Punch {
+        udp: SocketAddr,
+        hash: Md4Hash,
+        crypt: Option<u8>,
+    },
+    /// Dropped: a repeat, no usable endpoint, or over the action budget.
+    Drop(&'static str),
+}
+
+/// A dial-back owed to a punched peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DialBack {
+    pub udp: SocketAddr,
+    pub hash: Md4Hash,
+    pub crypt: Option<u8>,
+}
+
+/// The hole punch with one server.
+#[derive(Debug, Default)]
+pub struct HolePunch {
+    pending: HashMap<u32, Instant>,
+    requests: PerMinute,
+    actions: PerMinute,
+    recent: HashMap<Md4Hash, Instant>,
+    expected: HashMap<SocketAddr, Vouched>,
+    /// The punches to send.
+    pub punches: PunchSet,
+    dial_backs: HashMap<SocketAddr, (Instant, DialBack)>,
+    /// The peers whose stream came: no dial-back for them.
+    connected: HashMap<SocketAddr, Instant>,
+    counter: u32,
+    next_keepalive: Option<Instant>,
+}
+
+impl HolePunch {
+    /// A new server session: requests, schedules and the keepalive's
+    /// counter start again.
+    pub fn new_session(&mut self) {
+        *self = HolePunch {
+            requests: std::mem::take(&mut self.requests),
+            actions: std::mem::take(&mut self.actions),
+            ..HolePunch::default()
+        };
+    }
+
+    fn expire(&mut self, now: Instant) {
+        self.pending
+            .retain(|_, t| now.duration_since(*t) < PENDING_FOR);
+        self.recent
+            .retain(|_, t| now.duration_since(*t) < DUPLICATE_FOR);
+        self.expected.retain(|_, v| v.until > now);
+        self.connected
+            .retain(|_, t| now.duration_since(*t) < EXPECTED_FOR);
+    }
+
+    /// `TrySendLowIdHolePunchRequest`: whether to ask the server for a
+    /// punch to `low_id` now (at most [`MAX_PENDING`] in flight, one per
+    /// target, and [`REQUESTS_PER_MINUTE`]); a held one waits for the
+    /// source's next round.
+    pub fn request(&mut self, low_id: u32, now: Instant) -> bool {
+        self.expire(now);
+        if self.pending.contains_key(&low_id) || self.pending.len() >= MAX_PENDING {
+            return false;
+        }
+        if !self.requests.take(REQUESTS_PER_MINUTE, now) {
+            return false;
+        }
+        self.pending.insert(low_id, now);
+        true
+    }
+
+    /// `OP_LOWID_HOLEPUNCH_FAIL`: the request for `target` is over.
+    pub fn failed(&mut self, target: u32) -> bool {
+        self.pending.remove(&target).is_some()
+    }
+
+    /// `HandleLowIdHolePunchInfo`. `refused` judges the peer's address (LAN,
+    /// the IP filter, bans). Our own request's answer makes us the
+    /// requester, which dials; any other the target, which punches and
+    /// waits, under the server action budget. Both punch.
+    pub fn info(
+        &mut self,
+        i: &HolePunchInfo,
+        refused: impl Fn(SocketAddr) -> bool,
+        now: Instant,
+    ) -> InfoAction {
+        self.expire(now);
+        let Some(udp) = i.peer_udp().map(SocketAddr::V4) else {
+            return InfoAction::Drop("no IPv4 UDP endpoint");
+        };
+        if refused(udp) {
+            return InfoAction::Drop("refused address");
+        }
+        if self.recent.contains_key(&i.user_hash) {
+            return InfoAction::Drop("a repeat within 10 s");
+        }
+        let ours = i.peer_id.filter(|id| self.pending.contains_key(id));
+        if ours.is_none() && !self.actions.take(ACTIONS_PER_MINUTE, now) {
+            return InfoAction::Drop("over the server action budget");
+        }
+        self.recent.insert(i.user_hash, now);
+        if let Some(id) = ours {
+            self.pending.remove(&id);
+        }
+        self.expected.insert(
+            udp,
+            Vouched {
+                hash: i.user_hash,
+                crypt: i.peer_crypt,
+                requester: ours.is_some(),
+                until: now + EXPECTED_FOR,
+            },
+        );
+        self.punches.start(udp, Vec::new(), now);
+        match ours {
+            Some(low_id) => InfoAction::Dial {
+                low_id,
+                udp,
+                hash: i.user_hash,
+                crypt: i.peer_crypt,
+            },
+            None => InfoAction::Punch {
+                udp,
+                hash: i.user_hash,
+                crypt: i.peer_crypt,
+            },
+        }
+    }
+
+    /// What a `0x61` vouched for the endpoint (exact), or the only one at
+    /// its address (the peer's NAT may move its port).
+    pub fn vouched(&self, from: SocketAddr) -> Option<(SocketAddr, Vouched)> {
+        if let Some(v) = self.expected.get(&from) {
+            return Some((from, *v));
+        }
+        let mut at = self.expected.iter().filter(|(ep, _)| ep.ip() == from.ip());
+        match (at.next(), at.next()) {
+            (Some((ep, v)), None) => Some((*ep, *v)),
+            _ => None,
+        }
+    }
+
+    /// `HandleHolePunch`: an `OP_HOLEPUNCH` from `from`. Taken once, from an
+    /// endpoint a `0x61` vouched for: it ends that endpoint's schedule;
+    /// the target dials back 5 s later unless the peer connected by then
+    /// (a newer punch replaces the dial-back), from the port the punch
+    /// came from, the NAT's real mapping.
+    pub fn punched(&mut self, from: SocketAddr, now: Instant) -> bool {
+        self.expire(now);
+        let Some((ep, v)) = self.vouched(from) else {
+            return false;
+        };
+        self.punches.punched_from(from);
+        self.punches.stop(ep);
+        if !v.requester && !self.connected.contains_key(&ep) {
+            self.dial_backs.insert(
+                ep,
+                (
+                    now + DIAL_BACK_AFTER,
+                    DialBack {
+                        udp: from,
+                        hash: v.hash,
+                        crypt: v.crypt,
+                    },
+                ),
+            );
+        }
+        true
+    }
+
+    /// The peer at `from` connected (its stream came): no dial-back, no
+    /// more punches.
+    pub fn connected(&mut self, from: SocketAddr, now: Instant) {
+        if let Some((ep, _)) = self.vouched(from) {
+            self.dial_backs.remove(&ep);
+            self.punches.stop(ep);
+            self.connected.insert(ep, now);
+        }
+    }
+
+    /// The dial-backs due.
+    pub fn dial_backs_due(&mut self, now: Instant) -> Vec<DialBack> {
+        let due: Vec<SocketAddr> = self
+            .dial_backs
+            .iter()
+            .filter(|(_, (t, _))| *t <= now)
+            .map(|(ep, _)| *ep)
+            .collect();
+        due.into_iter()
+            .filter_map(|ep| self.dial_backs.remove(&ep).map(|(_, d)| d))
+            .collect()
+    }
+
+    /// When something is next due: a punch or a dial-back.
+    pub fn next_due(&self) -> Option<Instant> {
+        let d = self.dial_backs.values().map(|(t, _)| *t).min();
+        match (self.punches.next_due(), d) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// `TrySendLowIdHolePunchKeepalive`: whether the keepalive is due
+    /// (once at login, then every [`KEEPALIVE_EVERY`]), and its counter,
+    /// rising with each one of the login (`ShouldSendKeepalive`: the caller
+    /// checks we are LowID with a UDP port and the server runs the punch).
+    pub fn keepalive_due(&mut self, now: Instant) -> Option<u32> {
+        if self.next_keepalive.is_some_and(|t| now < t) {
+            return None;
+        }
+        self.next_keepalive = Some(now + KEEPALIVE_EVERY);
+        self.counter += 1;
+        Some(self.counter)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    fn info(hash: u8, peer_id: Option<u32>, port: u16) -> HolePunchInfo {
+        HolePunchInfo {
+            peer_ip: Ipv4Addr::new(192, 0, 2, 7),
+            tcp_port: 4662,
+            udp_port: port,
+            user_hash: Md4Hash([hash; 16]),
+            role: 0,
+            peer_id,
+            peer_crypt: Some(1),
+            own_udp: None,
+            peer_udp6: None,
+        }
+    }
+
+    fn at(port: u16) -> SocketAddr {
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 7), port))
+    }
+
+    #[test]
+    fn requests_are_limited() {
+        let t = Instant::now();
+        let mut h = HolePunch::default();
+        assert!(h.request(1, t));
+        assert!(!h.request(1, t), "one per target");
+        for id in 2..=8 {
+            assert!(h.request(id, t));
+        }
+        assert!(!h.request(9, t), "eight in flight");
+        assert!(h.failed(3));
+        assert!(!h.failed(3));
+        assert!(h.request(9, t));
+        assert!(h.request(10, t + PENDING_FOR), "the old ones expired");
+        // Sixty a minute.
+        let mut h = HolePunch::default();
+        let mut sent = 0;
+        for id in 0..100u32 {
+            if h.request(id, t + Duration::from_secs(u64::from(id / 8) * 31)) {
+                sent += 1;
+            }
+        }
+        assert!(sent <= 100);
+        let mut m = PerMinute::default();
+        assert!((0..60).all(|_| m.take(REQUESTS_PER_MINUTE, t)));
+        assert!(!m.take(REQUESTS_PER_MINUTE, t));
+    }
+
+    /// The answer to our request: we dial. Another's: we punch, and dial
+    /// back 5 s after its punch unless it connected. Repeats within 10 s
+    /// and refused addresses are dropped.
+    #[test]
+    fn a_0x61_makes_us_requester_or_target() {
+        let t = Instant::now();
+        let mut h = HolePunch::default();
+        h.request(5, t);
+        let a = h.info(&info(1, Some(5), 4672), |_| false, t);
+        assert!(matches!(a, InfoAction::Dial { low_id: 5, .. }), "{a:?}");
+        assert!(h.punches.runs(at(4672)));
+        assert!(matches!(
+            h.info(&info(1, Some(5), 4672), |_| false, t),
+            InfoAction::Drop(_)
+        ));
+        // Two endpoints at one address: a punch from a moved port matches
+        // neither.
+        let a = h.info(&info(2, Some(99), 5000), |_| false, t);
+        assert!(matches!(a, InfoAction::Punch { .. }));
+        assert!(!h.punched(at(5003), t));
+        let mut h = HolePunch::default();
+        assert!(matches!(
+            h.info(&info(2, None, 5000), |_| false, t),
+            InfoAction::Punch { .. }
+        ));
+        assert!(matches!(
+            h.info(&info(3, None, 6000), |_| true, t),
+            InfoAction::Drop("refused address")
+        ));
+        // The target's punch from the peer, from a moved port: a dial-back
+        // to that port 5 s on.
+        assert!(h.punched(at(5003), t));
+        assert!(!h.punches.runs(at(5000)));
+        assert!(h.dial_backs_due(t + Duration::from_secs(4)).is_empty());
+        let d = h.dial_backs_due(t + DIAL_BACK_AFTER);
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].udp, at(5003));
+        assert_eq!(d[0].hash, Md4Hash([2; 16]));
+        // A peer that connects in time gets none.
+        let mut h = HolePunch::default();
+        h.info(&info(2, None, 5000), |_| false, t);
+        h.punched(at(5000), t);
+        h.connected(at(5000), t);
+        assert!(h.dial_backs_due(t + DIAL_BACK_AFTER).is_empty());
+        // A punch from nowhere vouched is not taken.
+        assert!(!h.punched(SocketAddr::from(([198, 51, 100, 1], 4672)), t));
+    }
+
+    #[test]
+    fn unasked_0x61_spend_the_action_budget() {
+        let t = Instant::now();
+        let mut h = HolePunch::default();
+        for i in 0..ACTIONS_PER_MINUTE as u8 {
+            assert!(matches!(
+                h.info(&info(i, None, 4000 + u16::from(i)), |_| false, t),
+                InfoAction::Punch { .. }
+            ));
+        }
+        assert!(matches!(
+            h.info(&info(200, None, 4999), |_| false, t),
+            InfoAction::Drop("over the server action budget")
+        ));
+        // Our own request's answer spends none.
+        h.request(7, t);
+        assert!(matches!(
+            h.info(&info(201, Some(7), 4998), |_| false, t),
+            InfoAction::Dial { .. }
+        ));
+    }
+
+    #[test]
+    fn the_keepalive_goes_at_login_then_every_minute() {
+        let t = Instant::now();
+        let mut h = HolePunch::default();
+        assert_eq!(h.keepalive_due(t), Some(1));
+        assert_eq!(h.keepalive_due(t + Duration::from_secs(30)), None);
+        assert_eq!(h.keepalive_due(t + KEEPALIVE_EVERY), Some(2));
+        h.new_session();
+        assert_eq!(
+            h.keepalive_due(t + KEEPALIVE_EVERY),
+            Some(1),
+            "a new login counts again"
+        );
+    }
+}
+
+#[cfg(test)]
+mod e2e {
+    use super::*;
+    use crate::udp_port::UdpPort;
+    use remule_core::download_queue::UdpOut;
+    use remule_net::utp::UtpCarrier;
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::mpsc;
+
+    struct Side {
+        port: Arc<UdpPort>,
+        utp: Arc<UtpCarrier>,
+        hash: Md4Hash,
+        udp_in: mpsc::UnboundedReceiver<crate::udp_port::Ed2kDatagram>,
+    }
+
+    async fn side(hash: Md4Hash) -> Side {
+        let (utp, mut out) = UtpCarrier::new(0).unwrap();
+        let utp = Arc::new(utp);
+        let (tx, udp_in) = mpsc::unbounded_channel();
+        let port = Arc::new(
+            UdpPort::bind(
+                &Default::default(),
+                0,
+                hash,
+                tx,
+                Arc::default(),
+                Arc::default(),
+                Some(utp.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        let (p, u) = (port.clone(), utp.clone());
+        tokio::spawn(async move {
+            while let Some((dg, to)) = out.recv().await {
+                p.send_utp(&dg, to, u.key_of(to), Some(Ipv4Addr::LOCALHOST), false)
+                    .await;
+            }
+        });
+        Side {
+            port,
+            utp,
+            hash,
+            udp_in,
+        }
+    }
+
+    fn info_for(peer: &Side, peer_id: Option<u32>) -> HolePunchInfo {
+        HolePunchInfo {
+            peer_ip: Ipv4Addr::LOCALHOST,
+            tcp_port: 4662,
+            udp_port: peer.port.port,
+            user_hash: peer.hash,
+            role: 0,
+            peer_id,
+            peer_crypt: Some(0x01),
+            own_udp: None,
+            peer_udp6: None,
+        }
+    }
+
+    /// Send what `h` owes now, obfuscated with the vouched hash, as the
+    /// daemon does.
+    async fn send_punches(h: &mut HolePunch, s: &Side) {
+        for to in h.punches.due(Instant::now()) {
+            let key = h.vouched(to).map(|(_, v)| v.hash);
+            let SocketAddr::V4(to) = to else { continue };
+            let punch = UdpOut {
+                to,
+                payload: vec![0xC5, 0xA1],
+                obfuscate_for: key,
+            };
+            s.port.send_ed2k(&punch, Some(Ipv4Addr::LOCALHOST)).await;
+        }
+    }
+
+    /// Two client UDP ports on 127.0.0.1, a `0x61` given each: the punches
+    /// cross as obfuscated `OP_HOLEPUNCH`, each ending the other's
+    /// schedule; the requester dials over uTP in NAT-T frames; the target,
+    /// whose peer connected, owes no dial-back.
+    #[tokio::test]
+    async fn a_hole_punch_between_two_ports() {
+        let (mut a, mut b) = (
+            side(Md4Hash([0xA1; 16])).await,
+            side(Md4Hash([0xB2; 16])).await,
+        );
+        let (mut ha, mut hb) = (HolePunch::default(), HolePunch::default());
+        let t = Instant::now();
+        assert!(ha.request(5, t));
+        let da = ha.info(&info_for(&b, Some(5)), |_| false, t);
+        let db = hb.info(&info_for(&a, Some(9)), |_| false, t);
+        let InfoAction::Dial {
+            udp: to_b, hash, ..
+        } = da
+        else {
+            panic!("{da:?}")
+        };
+        assert_eq!(hash, b.hash);
+        assert!(matches!(db, InfoAction::Punch { .. }));
+        for (s, peer) in [(&a, &b), (&b, &a)] {
+            let at = SocketAddr::from((Ipv4Addr::LOCALHOST, peer.port.port));
+            s.utp.expect(at.ip(), Duration::from_secs(180));
+            s.utp.key(at, peer.hash);
+        }
+        // The punches, until each side got the other's.
+        let (mut a_got, mut b_got) = (false, false);
+        let until = Instant::now() + Duration::from_secs(5);
+        while !(a_got && b_got) && Instant::now() < until {
+            send_punches(&mut ha, &a).await;
+            send_punches(&mut hb, &b).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            while let Ok(d) = a.udp_in.try_recv() {
+                assert!(d.obfuscated, "punches go obfuscated with the vouched hash");
+                a_got |=
+                    d.payload == [0xC5, 0xA1] && ha.punched(SocketAddr::V4(d.from), Instant::now());
+            }
+            while let Ok(d) = b.udp_in.try_recv() {
+                b_got |=
+                    d.payload == [0xC5, 0xA1] && hb.punched(SocketAddr::V4(d.from), Instant::now());
+            }
+        }
+        assert!(a_got && b_got);
+        assert!(!ha.punches.runs(to_b));
+        // The requester dials; the target takes the stream.
+        let accept = tokio::spawn({
+            let u = b.utp.clone();
+            async move { u.accept().await.unwrap() }
+        });
+        let mut s = a.utp.dial(to_b).await.unwrap();
+        let (mut r, syn_obfuscated) = accept.await.unwrap();
+        assert!(syn_obfuscated);
+        hb.connected(r.remote_addr(), Instant::now());
+        s.write_all(b"punched").await.unwrap();
+        let mut got = [0u8; 7];
+        r.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"punched");
+        assert!(hb
+            .dial_backs_due(Instant::now() + DIAL_BACK_AFTER)
+            .is_empty());
+        assert!(b.utp.syn_from(Ipv4Addr::LOCALHOST.into(), DIAL_BACK_AFTER));
+    }
+}

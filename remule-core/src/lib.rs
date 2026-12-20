@@ -42,6 +42,7 @@ pub mod ip_filter;
 pub mod ipv6_advert;
 pub mod link;
 pub mod mojibake;
+pub mod natt_punch;
 pub mod obfuscation;
 pub mod part_file;
 pub mod publish;

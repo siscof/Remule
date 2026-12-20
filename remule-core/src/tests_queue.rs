@@ -97,6 +97,8 @@ impl Seeder {
             buddy: None,
             direct_udp: None,
             utp: false,
+            low_id: None,
+            low_server: None,
         }
     }
 
@@ -3197,7 +3199,8 @@ fn kad_sources_firewalled_on_ipv4_are_dialled_at_their_ipv6() {
 
 /// A source reached over uTP (as NAT traversal will reach one): the
 /// downloader dials its UDP endpoint through the carrier and the whole file
-/// comes from it, obfuscated, through a lossy link.
+/// comes from it through a lossy link, the stream plain (its datagrams
+/// carry the obfuscation), the frames to it keyed with its hash.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_downloader_fetches_a_file_over_utp() {
     use remule_net::utp::UtpCarrier;
@@ -3210,10 +3213,10 @@ async fn the_downloader_fetches_a_file_over_utp() {
     let h = Arc::new(hashes(&d));
     let ours: SocketAddr = "198.51.100.1:4672".parse().unwrap();
     let theirs: SocketAddr = "203.0.113.2:4672".parse().unwrap();
-    let (mine, mut out_a) = UtpCarrier::new(ours).unwrap();
-    let (seed, mut out_b) = UtpCarrier::new(theirs).unwrap();
+    let (mine, mut out_a) = UtpCarrier::new(ours.port()).unwrap();
+    let (seed, mut out_b) = UtpCarrier::new(theirs.port()).unwrap();
     let (mine, seed) = (Arc::new(mine), Arc::new(seed));
-    seed.expect(ours, Duration::from_secs(600));
+    seed.expect(ours.ip(), Duration::from_secs(600));
     {
         let (to_b, to_a) = (seed.clone(), mine.clone());
         tokio::spawn(async move {
@@ -3221,13 +3224,13 @@ async fn the_downloader_fetches_a_file_over_utp() {
             while let Some((dg, _)) = out_a.recv().await {
                 n += 1;
                 if !n.is_multiple_of(20) {
-                    to_b.deliver(ours, &dg);
+                    to_b.deliver(ours, &dg, false);
                 }
             }
         });
         tokio::spawn(async move {
             while let Some((dg, _)) = out_b.recv().await {
-                to_a.deliver(theirs, &dg);
+                to_a.deliver(theirs, &dg, false);
             }
         });
     }
@@ -3244,7 +3247,7 @@ async fn the_downloader_fetches_a_file_over_utp() {
     source.utp = true;
     tokio::spawn(async move {
         use remule_net::{establish, Bandwidth, ConnConfig, Handshake, Priority};
-        while let Ok(stream) = seed.accept().await {
+        while let Ok((stream, _)) = seed.accept().await {
             let s = s.clone();
             tokio::spawn(async move {
                 let hs = Handshake::Incoming {
@@ -3273,7 +3276,7 @@ async fn the_downloader_fetches_a_file_over_utp() {
     let mut dl = DownloaderConfig::new(Arc::new(remule_net::Bandwidth::unlimited()));
     dl.tick = Duration::from_millis(50);
     dl.stop_when_done = true;
-    dl.utp = Some(mine);
+    dl.utp = Some(mine.clone());
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (rep_tx, mut rep_rx) = mpsc::unbounded_channel();
     let pf = PartFile::create(&dir.temp(), "utp file.bin", h.ed2k, SIZE).unwrap();
@@ -3302,5 +3305,225 @@ async fn the_downloader_fetches_a_file_over_utp() {
             };
     }
     assert!(done);
+    assert_eq!(mine.key_of(theirs), Some(Md4Hash([0x57; 16])));
+    assert_eq!(std::fs::read(path).unwrap(), *d);
+}
+
+/// NAT_T_Protocol.md, ed2k-server LowID hole punch: a LowID source of a
+/// server that runs the punch is kept, named by its ID; while we are LowID
+/// each due round asks for a punch, rounds backing off; the `0x61` for it
+/// dials its UDP endpoint over uTP, keyed with the vouched hash; a HighID
+/// of ours asks for none.
+#[test]
+fn lowid_sources_are_reached_by_the_servers_hole_punch() {
+    use ed2k_server::packets::Source;
+    let (dir, _d, h, _q) = setup("q-holepunch");
+    let src = Source {
+        id: 5,
+        port: 4662,
+        crypt_options: None,
+        user_hash: None,
+        ipv6: None,
+    };
+    assert!(Endpoint::from_server(&src).is_none());
+    let srv: SocketAddr = "198.51.100.50:4661".parse().unwrap();
+    let ep = Endpoint::from_server_as(&src, Some(srv)).unwrap();
+    assert_eq!((ep.low_id, ep.low_server), (Some(5), Some(srv)));
+    assert!(
+        ep.addr.ip().to_string().starts_with("0."),
+        "named within 0.0.0.0/8"
+    );
+    let mut c = config(&dir);
+    c.ours.id = 77;
+    c.server = Some((srv, true));
+    let mut q = DownloadQueue::new(c);
+    q.add_file(PartFile::create(&dir.temp(), "x", h.ed2k, SIZE).unwrap());
+    let now = Instant::now();
+    q.add_source(h.ed2k, ep, Origin::Server, now);
+    assert_eq!(q.source_count(&h.ed2k), 1);
+    let asks = |a: &[Action]| {
+        a.iter()
+            .filter(|a| matches!(a, Action::Report(Report::HolePunchRequest { low_id: 5 })))
+            .count()
+    };
+    assert_eq!(asks(&q.tick(now)), 1);
+    assert_eq!(
+        asks(&q.tick(now + Duration::from_secs(1))),
+        0,
+        "one per round"
+    );
+    let reask = q.config().reask;
+    assert_eq!(asks(&q.tick(now + reask + Duration::from_secs(1))), 1);
+    // The third round waits twice the reask time.
+    let t2 = now + reask + Duration::from_secs(1);
+    assert_eq!(asks(&q.tick(t2 + reask + Duration::from_secs(1))), 0);
+    assert_eq!(asks(&q.tick(t2 + reask * 2 + Duration::from_secs(1))), 1);
+    // The server's answer: a uTP dial, keyed with the vouched hash.
+    let udp: SocketAddr = "192.0.2.7:4672".parse().unwrap();
+    let a = q.hole_punch_info(5, udp, Md4Hash([0x5A; 16]), Some(0x01), now);
+    assert!(
+        matches!(a[..], [Action::ConnectUtp { addr, obfuscate_for: Some(h), .. }] if addr == udp && h == Md4Hash([0x5A; 16])),
+        "{a:?}"
+    );
+    assert!(
+        q.hole_punch_info(5, udp, Md4Hash([0x5A; 16]), None, now)
+            .is_empty(),
+        "already dialling"
+    );
+    assert!(q
+        .hole_punch_info(6, udp, Md4Hash([0x5A; 16]), None, now)
+        .is_empty());
+    // A HighID of ours asks for no punch.
+    let mut c = config(&dir);
+    c.ours.id = 0x0403_0201;
+    let mut q = DownloadQueue::new(c);
+    q.add_file(PartFile::create(&dir.temp(), "y", h.ed2k, SIZE).unwrap());
+    q.add_source(h.ed2k, ep, Origin::Server, now);
+    assert_eq!(asks(&q.tick(now)), 0);
+}
+
+/// `LocalAdvertisedModMiscOptions`: the uTP NAT-T bit in our hello only
+/// while we are LowID with uTP; the hello carries it.
+#[test]
+fn our_hello_declares_utp_only_while_firewalled() {
+    use crate::downloader::{mod_misc_options, MOD_MISCOPT_NAT_TRAVERSAL};
+    assert_eq!(mod_misc_options(77, true), Some(MOD_MISCOPT_NAT_TRAVERSAL));
+    assert_eq!(mod_misc_options(0x0403_0201, true), None);
+    assert_eq!(mod_misc_options(0, true), None);
+    assert_eq!(mod_misc_options(77, false), None);
+    let mut h = ours();
+    h.mod_misc_options = mod_misc_options(77, true);
+    let ed2k_peer::packets::PeerPacket::Hello(back) =
+        ed2k_peer::packets::PeerPacket::parse(wire(h.to_hello().unwrap()), Default::default())
+            .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(back.mod_misc_options, Some(0x02));
+}
+
+/// The hole punch when the requester's own dial is lost (its SYN met the
+/// target's NAT before the target's punch opened it): the target dials
+/// back, its hello names it by its LowID on our server, the stream takes
+/// the source over from our dial still in its handshake, and the whole file
+/// comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lowid_source_dialling_back_delivers_the_file() {
+    use ed2k_server::packets::Source;
+    use remule_net::utp::UtpCarrier;
+    use tokio::sync::mpsc;
+
+    use crate::downloader::{run, Command, DownloaderConfig};
+
+    let dir = TempDir::new("q-dialback");
+    let d = Arc::new(data(SIZE, 36));
+    let h = Arc::new(hashes(&d));
+    let ours: SocketAddr = "198.51.100.1:4672".parse().unwrap();
+    let theirs: SocketAddr = "203.0.113.2:4672".parse().unwrap();
+    let srv: SocketAddr = "198.51.100.50:4661".parse().unwrap();
+    let (mine, mut out_a) = UtpCarrier::new(ours.port()).unwrap();
+    let (seed, mut out_b) = UtpCarrier::new(theirs.port()).unwrap();
+    let (mine, seed) = (Arc::new(mine), Arc::new(seed));
+    // Both sides expect each other, as a 0x61 makes them.
+    seed.expect(ours.ip(), Duration::from_secs(600));
+    mine.expect(theirs.ip(), Duration::from_secs(600));
+    {
+        let (to_b, to_a) = (seed.clone(), mine.clone());
+        tokio::spawn(async move {
+            while let Some((dg, _)) = out_a.recv().await {
+                // Our SYNs never reach the target.
+                if dg.first() != Some(&0x41) {
+                    to_b.deliver(ours, &dg, false);
+                }
+            }
+        });
+        tokio::spawn(async move {
+            while let Some((dg, _)) = out_b.recv().await {
+                to_a.deliver(theirs, &dg, false);
+            }
+        });
+    }
+    let mut s = Seeder::new(
+        Ipv4Addr::new(203, 0, 113, 2),
+        4662,
+        d.clone(),
+        h.clone(),
+        PartStatus::Complete,
+    );
+    s.hello.user_hash = Md4Hash([0x58; 16]);
+    s.hello.id = 5;
+    let src = Source {
+        id: 5,
+        port: 4662,
+        crypt_options: None,
+        user_hash: None,
+        ipv6: None,
+    };
+    let source = Endpoint::from_server_as(&src, Some(srv)).unwrap();
+
+    let mut cfg = config(&dir);
+    cfg.ours.id = 77;
+    cfg.server = Some((srv, true));
+    let queue = DownloadQueue::new(cfg);
+    let mut dl = DownloaderConfig::new(Arc::new(remule_net::Bandwidth::unlimited()));
+    dl.tick = Duration::from_millis(50);
+    dl.stop_when_done = true;
+    dl.utp = Some(mine.clone());
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (rep_tx, mut rep_rx) = mpsc::unbounded_channel();
+    let pf = PartFile::create(&dir.temp(), "dialback.bin", h.ed2k, SIZE).unwrap();
+    cmd_tx.send(Command::AddFile(Box::new(pf))).unwrap();
+    cmd_tx
+        .send(Command::AddSources {
+            file: h.ed2k,
+            sources: vec![source],
+            origin: Origin::Server,
+        })
+        .unwrap();
+    // The server's answer: we dial (in vain), then the target dials back.
+    cmd_tx
+        .send(Command::HolePunchInfo {
+            low_id: 5,
+            udp: theirs,
+            hash: s.hello.user_hash,
+            crypt: Some(0x01),
+        })
+        .unwrap();
+    tokio::spawn(async move {
+        use remule_net::{establish, Bandwidth, ConnConfig, Handshake, Priority};
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let stream = seed.dial(ours).await.unwrap();
+        let cfg = ConnConfig::new(Arc::new(Bandwidth::unlimited()));
+        let (mut r, mut w) = establish(stream, Handshake::Plain, cfg).await.unwrap();
+        w.send(&s.hello.to_hello().unwrap(), Priority::Standard)
+            .await
+            .unwrap();
+        while let Ok(Some(p)) = r.recv().await {
+            for reply in s.answer(p) {
+                if w.send(&reply, Priority::Standard).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    let queue = tokio::time::timeout(
+        Duration::from_secs(120),
+        run(queue, dl, None, cmd_rx, rep_tx),
+    )
+    .await
+    .expect("download timed out");
+    assert!(queue.all_done());
+    let path = dir.incoming().join("dialback.bin");
+    let mut done = false;
+    let mut utp_up = false;
+    while let Ok(r) = rep_rx.try_recv() {
+        done |= r
+            == Report::Completed {
+                file: h.ed2k,
+                path: path.clone(),
+            };
+        utp_up |= matches!(r, Report::UtpConnected { peer } if peer == theirs);
+    }
+    assert!(done && utp_up);
     assert_eq!(std::fs::read(path).unwrap(), *d);
 }

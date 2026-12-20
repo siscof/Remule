@@ -16,6 +16,7 @@
 
 pub mod download;
 pub mod hello;
+pub mod natt;
 pub mod packets;
 pub mod part_status;
 pub mod secident;

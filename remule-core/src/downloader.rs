@@ -143,6 +143,28 @@ pub enum Command {
     /// Whether IPv6 sources are taken: the listener takes IPv6 and no
     /// proxy is set.
     SetIpv6Sources(bool),
+    /// The dial-back of the hole punch's target: a peer that punched us
+    /// and has not connected is dialled over uTP at `udp`, as a callback
+    /// answered (the uploader serves it).
+    HolePunchDialBack {
+        udp: SocketAddr,
+        hash: Md4Hash,
+        crypt: u8,
+    },
+    /// The server we are on and whether it runs the hole punch (none: on
+    /// none).
+    SetServer(Option<(SocketAddr, bool)>),
+    /// The hole punch request for `low_id` did not leave: its round does
+    /// not count.
+    HolePunchHeld(u32),
+    /// `OP_LOWID_HOLEPUNCH_INFO` for one of our requests: the LowID source
+    /// `low_id` is to be dialled over uTP at `udp`.
+    HolePunchInfo {
+        low_id: u32,
+        udp: SocketAddr,
+        hash: Md4Hash,
+        crypt: Option<u8>,
+    },
     /// `UseSecIdent` switched: secure identification offered and done
     /// with this key from now on, or not at all (`CryptoAvailable`).
     SetIdentity(Option<Arc<ed2k_peer::secident::Identity>>),
@@ -458,14 +480,15 @@ enum How {
 /// A connection taken: over TCP, or a uTP stream from an expected peer.
 enum Incoming {
     Tcp(TcpStream),
-    Utp(remule_net::utp::UtpStream),
+    /// A uTP stream, and whether its SYN came obfuscated.
+    Utp(remule_net::utp::UtpStream, bool),
 }
 
 impl Incoming {
     fn peer(&self) -> Option<SocketAddr> {
         match self {
             Incoming::Tcp(s) => remule_net::peer_of(s),
-            Incoming::Utp(s) => Some(s.remote_addr()),
+            Incoming::Utp(s, _) => Some(s.remote_addr()),
         }
     }
 }
@@ -509,7 +532,7 @@ async fn conn_task(
             }
         },
         How::Incoming(Incoming::Tcp(s), hs) => (tcp(s), hs, false),
-        How::Incoming(Incoming::Utp(s), hs) => (Box::new(s), hs, false),
+        How::Incoming(Incoming::Utp(s, _), hs) => (Box::new(s), hs, false),
     };
     let established =
         tokio::time::timeout(CONNECTION_TIMEOUT, establish(stream, handshake, cfg)).await;
@@ -636,6 +659,8 @@ pub async fn run_with(
 ) -> (DownloadQueue, Option<Uploader>) {
     // Where each connection goes (or came from).
     let mut peer_addrs: HashMap<ConnId, SocketAddr> = HashMap::new();
+    // Our uTP dials not yet up, to report when they are.
+    let mut utp_conns: std::collections::HashSet<ConnId> = Default::default();
     let (net_tx, mut net_rx) = mpsc::unbounded_channel();
     let mut conns: HashMap<ConnId, ConnHandle> = HashMap::new();
     let mut conn_cfg = ConnConfig::new(config.bandwidth.clone());
@@ -720,6 +745,17 @@ pub async fn run_with(
             }
             Some(ev) = net_rx.recv() => {
                 let now = Instant::now();
+                match &ev {
+                    NetEvent::Connected(c) if utp_conns.remove(c) => {
+                        if let Some(&peer) = peer_addrs.get(c) {
+                            let _ = reports.send(Report::UtpConnected { peer });
+                        }
+                    }
+                    NetEvent::Closed(c) => {
+                        utp_conns.remove(c);
+                    }
+                    _ => {}
+                }
                 if let NetEvent::Packet(c, p) = &ev {
                     let peer = peer_addrs.get(c).copied().or_else(|| queue.conn_peer(*c));
                     if let Some(r) = ipv6_hello(p, peer) {
@@ -937,10 +973,27 @@ pub async fn run_with(
                         ),
                         _ => false,
                     };
-                    let hs = queue
-                        .config()
-                        .obfuscation
-                        .incoming(own_hash, config.max_padding, test);
+                    if let (Incoming::Utp(..), Some(peer)) = (&stream, stream.peer()) {
+                        let _ = reports.send(Report::UtpConnected { peer });
+                    }
+                    let hs = match &stream {
+                        // A uTP stream runs no obfuscation handshake: its
+                        // datagrams carry it. Under "require obfuscation"
+                        // one whose SYN came plain is refused, as a plain
+                        // TCP connection is.
+                        Incoming::Utp(_, syn_obfuscated) => {
+                            if queue.config().obfuscation.required() && !syn_obfuscated {
+                                queue.forget(conn);
+                                peer_addrs.remove(&conn);
+                                continue;
+                            }
+                            Handshake::Plain
+                        }
+                        Incoming::Tcp(_) => queue
+                            .config()
+                            .obfuscation
+                            .incoming(own_hash, config.max_padding, test),
+                    };
                     spawn(conn, How::Incoming(stream, hs), &mut conns);
                     Vec::new()
                 }
@@ -1143,6 +1196,23 @@ pub async fn run_with(
                         udp_checks.set_ours(queue.config().ours.clone());
                         Vec::new()
                     }
+                    Some(Command::HolePunchDialBack { udp, hash, crypt }) => match uploader.as_mut() {
+                        Some(up) if !queue.refuses(udp.ip(), now) => {
+                            up.answer_direct_callback(udp, hash, crypt, now, &mut || queue.new_conn_id(), true)
+                        }
+                        _ => Vec::new(),
+                    },
+                    Some(Command::SetServer(s)) => {
+                        queue.set_server(s);
+                        Vec::new()
+                    }
+                    Some(Command::HolePunchHeld(id)) => {
+                        queue.hole_punch_held(id);
+                        Vec::new()
+                    }
+                    Some(Command::HolePunchInfo { low_id, udp, hash, crypt }) => {
+                        queue.hole_punch_info(low_id, udp, hash, crypt, now)
+                    }
                     Some(Command::SetIpv6Sources(on)) => {
                         queue.set_ipv6_sources(on);
                         Vec::new()
@@ -1195,8 +1265,11 @@ pub async fn run_with(
                     }
                     Some(Command::SetOurId { id, public_ip }) => {
                         queue.set_our_id(id, public_ip);
+                        let misc = mod_misc_options(id, config.utp.is_some());
+                        queue.set_mod_misc_options(misc);
                         if let Some(up) = uploader.as_mut() {
                             up.set_our_id(id);
+                            up.set_mod_misc_options(misc);
                         }
                         buddies.set_ours(queue.config().ours.clone());
                         udp_checks.set_ours(queue.config().ours.clone());
@@ -1248,7 +1321,7 @@ pub async fn run_with(
                             IpAddr::V4(_) => false,
                         };
                         match uploader.as_mut() {
-                            Some(up) if ok => up.answer_direct_callback(addr, user_hash, crypt_options, now, &mut || queue.new_conn_id()),
+                            Some(up) if ok => up.answer_direct_callback(addr, user_hash, crypt_options, now, &mut || queue.new_conn_id(), false),
                             _ => Vec::new(),
                         }
                     }
@@ -1266,7 +1339,7 @@ pub async fn run_with(
                                 {
                                     direct_callbacks.insert(*from.ip(), now);
                                     let addr = SocketAddrV4::new(*from.ip(), tcp_port);
-                                    up.answer_direct_callback(addr.into(), user_hash, connect_options, now, &mut || queue.new_conn_id())
+                                    up.answer_direct_callback(addr.into(), user_hash, connect_options, now, &mut || queue.new_conn_id(), false)
                                 }
                                 _ => Vec::new(),
                             }
@@ -1388,15 +1461,15 @@ pub async fn run_with(
                     addr,
                     obfuscate_for,
                 } => {
-                    let hs = match obfuscate_for {
-                        Some(target) => Handshake::Client {
-                            target,
-                            max_padding: config.max_padding,
-                        },
-                        None => Handshake::Plain,
-                    };
+                    // No obfuscation handshake on uTP: the datagrams are
+                    // obfuscated with the peer's hash instead.
+                    let hs = Handshake::Plain;
                     match &config.utp {
                         Some(c) => {
+                            utp_conns.insert(conn);
+                            if let Some(h) = obfuscate_for {
+                                c.key(addr, h);
+                            }
                             peer_addrs.insert(conn, addr);
                             spawn(conn, How::OutgoingUtp(addr, hs, c.clone()), &mut conns);
                         }
@@ -1569,6 +1642,17 @@ fn incoming_hash_in_use(
     }
 }
 
+/// `MOD_MISCOPT_NAT_TRAVERSAL`: the hello bit that declares uTP NAT-T.
+pub const MOD_MISCOPT_NAT_TRAVERSAL: u32 = 0x02;
+
+/// `LocalAdvertisedModMiscOptions`: our hello declares the NAT-T transports
+/// we serve only while firewalled (a LowID; a HighID is reached over TCP).
+/// eMuleAI asks for a file on a uTP stream only from a peer whose hello
+/// declares uTP.
+pub fn mod_misc_options(our_id: u32, utp: bool) -> Option<u32> {
+    (utp && our_id != 0 && our_id < 0x0100_0000).then_some(MOD_MISCOPT_NAT_TRAVERSAL)
+}
+
 /// [`Report::Ipv6Hello`] for a hello (inbound) or a hello answer (to our
 /// dial) from a peer at an IPv6 address.
 pub fn ipv6_hello(p: &Packet, from: Option<SocketAddr>) -> Option<Report> {
@@ -1626,7 +1710,7 @@ async fn accept(listener: Option<&TcpListener>, utp: Option<&UtpCarrier>) -> Opt
     };
     let utp = async {
         match utp {
-            Some(c) => c.accept().await.ok().map(Incoming::Utp),
+            Some(c) => c.accept().await.ok().map(|(s, o)| Incoming::Utp(s, o)),
             None => std::future::pending().await,
         }
     };

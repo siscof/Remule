@@ -94,6 +94,13 @@ pub struct Endpoint {
     /// Dialled over uTP at `addr` (its UDP endpoint), not TCP: a peer
     /// reached by NAT traversal.
     pub utp: bool,
+    /// A LowID source of our server that runs the hole punch: no address
+    /// of its own (`addr` names it by its ID, never dialled), reached by
+    /// asking the server for a punch (`OP_LOWID_HOLEPUNCH_REQUEST`).
+    pub low_id: Option<u32>,
+    /// The server that gave [`Endpoint::low_id`]: the ID means something
+    /// only there.
+    pub low_server: Option<SocketAddr>,
 }
 
 /// A firewalled source's Kad buddy (source types 3 and 5).
@@ -132,6 +139,8 @@ impl Endpoint {
             buddy: None,
             direct_udp: None,
             utp: false,
+            low_id: None,
+            low_server: None,
         }
     }
 
@@ -140,8 +149,23 @@ impl Endpoint {
     /// is its IPv6 (IPv6_Server_Sources.md), dialled whatever our own ID;
     /// the queue's IPv6 gates still apply.
     pub fn from_server(s: &ed2k_server::packets::Source) -> Option<Endpoint> {
+        Self::from_server_as(s, None)
+    }
+
+    /// [`Endpoint::from_server`], a LowID source of `keep_low_id`, the server
+    /// that sent it, kept (`ShouldKeepLowIdServerSource`: it runs the hole
+    /// punch and we can be punched to), named by its ID within 0.0.0.0/8.
+    pub fn from_server_as(
+        s: &ed2k_server::packets::Source,
+        keep_low_id: Option<SocketAddr>,
+    ) -> Option<Endpoint> {
+        let mut low_id = None;
         let addr = match s.ipv6 {
             Some(v6) => SocketAddr::from((v6, s.port)),
+            None if s.id < 0x0100_0000 && keep_low_id.is_some() && s.id != 0 => {
+                low_id = Some(s.id);
+                SocketAddrV4::new(Ipv4Addr::from(s.id), s.port).into()
+            }
             None if s.id < 0x0100_0000 => return None,
             None => SocketAddrV4::new(ed2k_server::packets::id_to_ip(s.id), s.port).into(),
         };
@@ -152,6 +176,8 @@ impl Endpoint {
             buddy: None,
             direct_udp: None,
             utp: false,
+            low_id,
+            low_server: low_id.and(keep_low_id),
         })
     }
 
@@ -192,6 +218,8 @@ impl Endpoint {
                     buddy: None,
                     direct_udp: None,
                     utp: false,
+                    low_id: None,
+                    low_server: None,
                 });
             }
         }
@@ -221,6 +249,8 @@ impl Endpoint {
             buddy,
             direct_udp,
             utp: false,
+            low_id: None,
+            low_server: None,
         })
     }
 
@@ -233,6 +263,8 @@ impl Endpoint {
             buddy: None,
             direct_udp: None,
             utp: false,
+            low_id: None,
+            low_server: None,
         })
     }
 }
@@ -385,6 +417,9 @@ pub struct QueueConfig {
     /// `AddressFamilies` 1 and a listener that takes IPv6, so no IPv4
     /// address set). Off, an IPv6 source is passed over.
     pub ipv6: bool,
+    /// The server we are on, and whether it runs the LowID hole punch
+    /// (`0x20000`): LowID sources of that server are punched to.
+    pub server: Option<(SocketAddr, bool)>,
     /// Tests only: IPv6 sources outside the global unicast space (`::1`)
     /// are taken too.
     #[doc(hidden)]
@@ -433,6 +468,7 @@ impl QueueConfig {
             filter_lan: true,
             ip_filter: None,
             ipv6: false,
+            server: None,
             ipv6_any_scope: false,
             bans: Arc::default(),
             free_space: None,
@@ -535,6 +571,15 @@ pub enum Report {
         peer: IpAddr,
         inbound: bool,
         your_ip: Option<std::net::Ipv6Addr>,
+    },
+    /// A uTP stream came up, dialled or taken, with this peer endpoint.
+    UtpConnected {
+        peer: SocketAddr,
+    },
+    /// A LowID source of our server is due: ask the server for a punch
+    /// (`OP_LOWID_HOLEPUNCH_REQUEST`).
+    HolePunchRequest {
+        low_id: u32,
     },
     /// A chat message that got through the filters (`ProcessChatMessage`).
     ChatMessage {
@@ -739,6 +784,9 @@ struct Source {
     /// (`NextBuddyIdUsesAmuleLayout`).
     callback_unanswered: bool,
     callback_other_layout: bool,
+    /// Hole punch rounds asked for a LowID source without a connection
+    /// (`SourceRetryPolicy::LowToLowRoundDelay`).
+    punch_rounds: u32,
     /// A UDP reask went out unanswered (`m_bUDPPending`).
     udp_pending: bool,
     /// It said its queue is full (`IsRemoteQueueFull`).
@@ -1245,9 +1293,105 @@ impl DownloadQueue {
         }
     }
 
+    /// An `OP_LOWID_HOLEPUNCH_INFO` answering our request for `low_id`: dial
+    /// its UDP endpoint over uTP, keyed with the hash the server vouched for
+    /// when its crypt options allow (never written into the source: its
+    /// hello says who it is).
+    pub fn hole_punch_info(
+        &mut self,
+        low_id: u32,
+        udp: SocketAddr,
+        hash: Md4Hash,
+        crypt: Option<u8>,
+        now: Instant,
+    ) -> Vec<Action> {
+        let server = self.config.server.map(|(a, _)| a);
+        let Some(id) = self
+            .sources
+            .iter()
+            .filter(|(_, s)| {
+                s.endpoint.low_id == Some(low_id)
+                    && s.endpoint.low_server.is_some()
+                    && s.endpoint.low_server == server
+                    && s.conn.is_none()
+            })
+            .filter(|(_, s)| {
+                self.files
+                    .get(&s.file)
+                    .is_some_and(|e| !e.done && !e.stopped)
+            })
+            .map(|(id, _)| *id)
+            .min()
+        else {
+            return Vec::new();
+        };
+        let conn = self.id();
+        let s = self.sources.get_mut(&id).unwrap();
+        s.conn = Some(conn);
+        s.state = SourceState::Connecting;
+        s.last_asked = Some(now);
+        s.punch_rounds = 0;
+        self.asked_file.insert(s.endpoint.addr, s.file);
+        self.conns.insert(
+            conn,
+            Conn {
+                source: Some(id),
+                session: None,
+            },
+        );
+        let supports = crypt.is_none_or(|c| c & crypt::SUPPORTED != 0);
+        let obfuscate_for = (supports && self.config.obfuscation.supported()).then_some(hash);
+        self.opened_in_interval += 1;
+        vec![Action::ConnectUtp {
+            conn,
+            addr: udp,
+            obfuscate_for,
+        }]
+    }
+
+    /// The server we are on, and whether it runs the hole punch.
+    pub fn set_server(&mut self, server: Option<(SocketAddr, bool)>) {
+        self.config.server = server;
+    }
+
+    /// The request for `low_id`'s round did not leave (held back by its
+    /// limits): the round does not count.
+    pub fn hole_punch_held(&mut self, low_id: u32) {
+        for s in self.sources.values_mut() {
+            if s.endpoint.low_id == Some(low_id) {
+                s.punch_rounds = s.punch_rounds.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Whether a source may take an incoming stream: it has no connection,
+    /// or (a LowID source of the hole punch) only our dial still in its
+    /// handshake, which loses to the stream that brings the hello.
+    fn free_for_incoming(&self, s: &Source) -> bool {
+        match s.conn {
+            None => true,
+            Some(c) => {
+                s.endpoint.low_id.is_some()
+                    && self.conns.get(&c).is_some_and(|c| c.session.is_none())
+            }
+        }
+    }
+
+    /// A LowID source of our current server under the ID a hello gives.
+    fn low_id_of_hello(&self, s: &Source, hello_id: u32) -> bool {
+        s.endpoint.low_id == Some(hello_id)
+            && s.endpoint.low_server.is_some()
+            && s.endpoint.low_server == self.config.server.map(|(a, _)| a)
+    }
+
     /// Whether IPv6 sources are taken from now on ([`QueueConfig::ipv6`]).
     pub fn set_ipv6_sources(&mut self, on: bool) {
         self.config.ipv6 = on;
+    }
+
+    /// `CT_MOD_MISCOPTIONS` in our hellos (none: not sent).
+    pub fn set_mod_misc_options(&mut self, v: Option<u32>) {
+        self.config.ours.mod_misc_options = v;
     }
 
     /// The IPv6 our hellos carry (`CT_MOD_IP_V6`); none withdraws it.
@@ -2191,6 +2335,8 @@ impl DownloadQueue {
             _ => return false,
         }
         let good = match ep.addr.ip() {
+            // A LowID source has no address to judge yet.
+            IpAddr::V4(_) if ep.low_id.is_some() => true,
             IpAddr::V4(v4) => is_good_ip(v4, self.config.filter_lan),
             IpAddr::V6(v6) => {
                 self.config.ipv6 && (self.config.ipv6_any_scope || is_global_ipv6(v6))
@@ -2199,7 +2345,7 @@ impl DownloadQueue {
         if ep.addr.port() == 0 || !good {
             return false;
         }
-        if self.refuses(ep.addr.ip(), now) {
+        if ep.low_id.is_none() && self.refuses(ep.addr.ip(), now) {
             return false;
         }
         if self
@@ -2265,6 +2411,7 @@ impl DownloadQueue {
                 crypt_udp: false,
                 callback_unanswered: false,
                 callback_other_layout: false,
+                punch_rounds: 0,
                 file_name: None,
                 rating: 0,
                 comment: String::new(),
@@ -2512,6 +2659,11 @@ impl DownloadQueue {
         }
         let wait = match s.state {
             SourceState::NoNeededParts => self.config.reask * 2,
+            // `LowToLowRoundDelay`: the reask time, doubled for each round
+            // that reached no one, up to 4 hours.
+            _ if s.endpoint.low_id.is_some() && s.punch_rounds > 1 => (self.config.reask
+                * 2u32.saturating_pow(s.punch_rounds - 1))
+            .min(Duration::from_secs(4 * 3600)),
             _ => self.config.reask,
         };
         s.last_asked
@@ -2685,6 +2837,23 @@ impl DownloadQueue {
                         payload: req.to_datagram(0),
                         obfuscate_for,
                     }));
+                }
+                continue;
+            }
+            // A LowID source of our server: a round of the hole punch, while
+            // we are LowID too (`TrySendLowIdHolePunchRequest`).
+            if let Some(low_id) = self.sources[&id].endpoint.low_id {
+                let we_low = self.config.ours.id != 0 && self.config.ours.id < 0x0100_0000;
+                // Only on the server that gave the ID, while it runs the
+                // punch: a round that sends nothing does not count.
+                let on_its_server = self.config.server.is_some_and(|(srv, punch)| {
+                    punch && Some(srv) == self.sources[&id].endpoint.low_server
+                });
+                let s = self.sources.get_mut(&id).unwrap();
+                s.last_asked = Some(now);
+                if we_low && on_its_server {
+                    s.punch_rounds = s.punch_rounds.saturating_add(1).min(16);
+                    out.push(Action::Report(Report::HolePunchRequest { low_id }));
                 }
                 continue;
             }
@@ -2977,10 +3146,11 @@ impl DownloadQueue {
     pub fn wants_incoming(&self, hello: &Hello) -> bool {
         let ip = Ipv4Addr::from(hello.id.to_le_bytes());
         self.sources.values().any(|s| {
-            s.conn.is_none()
+            self.free_for_incoming(s)
                 && self.files.get(&s.file).is_some_and(|e| !e.done)
                 && (s.endpoint.user_hash == Some(hello.user_hash)
-                    || s.endpoint.addr.ip() == IpAddr::V4(ip))
+                    || (s.endpoint.low_id.is_none() && s.endpoint.addr.ip() == IpAddr::V4(ip))
+                    || self.low_id_of_hello(s, hello.id))
         })
     }
 
@@ -3045,10 +3215,13 @@ impl DownloadQueue {
         let found = self
             .sources
             .iter()
-            .filter(|(_, s)| s.conn.is_none() && self.files.get(&s.file).is_some_and(|e| !e.done))
+            .filter(|(_, s)| {
+                self.free_for_incoming(s) && self.files.get(&s.file).is_some_and(|e| !e.done)
+            })
             .find(|(_, s)| {
                 s.endpoint.user_hash == Some(hello.user_hash)
-                    || s.endpoint.addr.ip() == IpAddr::from(ip)
+                    || (s.endpoint.low_id.is_none() && s.endpoint.addr.ip() == IpAddr::from(ip))
+                    || self.low_id_of_hello(s, hello.id)
             })
             .map(|(&id, _)| id);
         let Some(id) = found else {
@@ -3057,6 +3230,12 @@ impl DownloadQueue {
             out.push(Action::Close { conn });
             return;
         };
+        // Our own dial to it, still in its handshake, gives way to the
+        // stream that brought the hello (the peer may never answer it).
+        if let Some(old) = self.sources[&id].conn {
+            self.conns.remove(&old);
+            out.push(Action::Close { conn: old });
+        }
         let ours = self.config.ours.clone();
         let s = self.sources.get_mut(&id).unwrap();
         let queued = (s.state == SourceState::OnQueue)

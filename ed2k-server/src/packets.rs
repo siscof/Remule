@@ -56,6 +56,10 @@ pub struct LoginInfo {
     /// `ED2KAcceleratedPublication`: ask the server how fast it takes our
     /// files (`offerfiles_v` = 1; [`crate::offer_files`]).
     pub offer_files_v1: bool,
+    /// `CT_EMULE_UDPPORTS`: our client UDP port (Kad shares it), what lets
+    /// another LowID's `OP_LOWID_HOLEPUNCH_REQUEST` name us (ed2k-server
+    /// refuses a target with none). None without UDP.
+    pub udp_port: Option<u16>,
     /// The IPv6 we advertise to peers, told the server as `CT_MOD_IP_V6`
     /// (`DecideServerLoginIPv6`): it then sends us IPv6 sources.
     pub ipv6: Option<Ipv6Addr>,
@@ -72,6 +76,7 @@ impl LoginInfo {
             crypt_required: false,
             version: ed2k_version(3, 2, 0),
             offer_files_v1: false,
+            udp_port: None,
             ipv6: None,
         }
     }
@@ -114,6 +119,13 @@ pub fn login(info: &LoginInfo) -> Result<Packet, ed2k_codec::TagError> {
     if info.offer_files_v1 {
         // `CTagInt32("offerfiles_v", 1)`: named by string.
         tags.push(Tag::new("offerfiles_v", TagValue::U32(1)));
+    }
+    if let Some(p) = info.udp_port.filter(|p| *p != 0) {
+        // `(kadUDPPort << 16) | clientUDPPort`: one socket for both.
+        tags.push(int(
+            ClientTag::EmuleUdpPorts,
+            (u32::from(p) << 16) | u32::from(p),
+        ));
     }
     if let Some(a) = info.ipv6 {
         tags.push(login_ipv6_tag(a));
@@ -352,6 +364,13 @@ pub enum ServerPacket {
     },
     /// `OP_CALLBACK_FAIL`: empty, or naming the LowID it refuses and why.
     CallbackFail(Option<(u32, u8)>),
+    /// `OP_LOWID_HOLEPUNCH_INFO`: the endpoint of a LowID to punch.
+    HolePunchInfo(HolePunchInfo),
+    /// `OP_LOWID_HOLEPUNCH_FAIL`: the punch to this LowID will not happen.
+    HolePunchFail {
+        target: u32,
+        reason: u8,
+    },
     /// `OP_IPV6_CALLBACKREQUESTED`: dial this IPv6 peer.
     Ipv6CallbackRequested {
         ip: Ipv6Addr,
@@ -429,6 +448,98 @@ pub fn ident_ipv6(tags: &[Tag]) -> IdentIpv6 {
         }
     }
     out
+}
+
+/// `OP_LOWID_HOLEPUNCH_INFO` (`NatServerHolePunch::Info`): the peer's
+/// endpoint, from 25 bytes; later fields when the frame is long enough.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HolePunchInfo {
+    pub peer_ip: Ipv4Addr,
+    pub tcp_port: u16,
+    pub udp_port: u16,
+    pub user_hash: Md4Hash,
+    /// Opaque: decoding it authorises nothing.
+    pub role: u8,
+    /// 29 bytes on (0.9.84+): the server ID of the peer described; one of
+    /// our own requests' targets makes us the requester.
+    pub peer_id: Option<u32>,
+    /// 30 bytes on: the peer's crypt options, `(CT_SERVER_FLAGS >> 9) & 7`.
+    pub peer_crypt: Option<u8>,
+    /// 36 bytes on (0.9.88+): our own UDP endpoint as the server saw it.
+    pub own_udp: Option<SocketAddrV4>,
+    /// 54 bytes: the peer's IPv6 UDP endpoint (a global unicast address
+    /// and a nonzero port).
+    pub peer_udp6: Option<std::net::SocketAddrV6>,
+}
+
+impl HolePunchInfo {
+    /// `ParseInfo`: `None` under 25 bytes.
+    pub fn parse(d: &[u8]) -> Option<HolePunchInfo> {
+        if d.len() < 25 {
+            return None;
+        }
+        let le16 = |i: usize| u16::from_le_bytes([d[i], d[i + 1]]);
+        let le32 = |i: usize| u32::from_le_bytes(d[i..i + 4].try_into().unwrap());
+        let ip4 = |i: usize| Ipv4Addr::new(d[i], d[i + 1], d[i + 2], d[i + 3]);
+        let peer_udp6 = (d.len() >= 54)
+            .then(|| {
+                let a = Ipv6Addr::from(<[u8; 16]>::try_from(&d[36..52]).unwrap());
+                let port = le16(52);
+                (a.segments()[0] & 0xE000 == 0x2000 && port != 0)
+                    .then(|| std::net::SocketAddrV6::new(a, port, 0, 0))
+            })
+            .flatten();
+        Some(HolePunchInfo {
+            peer_ip: ip4(0),
+            tcp_port: le16(4),
+            udp_port: le16(6),
+            user_hash: Md4Hash(d[8..24].try_into().unwrap()),
+            role: d[24],
+            peer_id: (d.len() >= 29).then(|| le32(25)),
+            peer_crypt: (d.len() >= 30).then(|| d[29]),
+            own_udp: (d.len() >= 36).then(|| SocketAddrV4::new(ip4(30), le16(34))),
+            peer_udp6,
+        })
+    }
+
+    /// The peer's IPv4 UDP endpoint, when there is one.
+    pub fn peer_udp(&self) -> Option<SocketAddrV4> {
+        (!self.peer_ip.is_unspecified() && self.udp_port != 0)
+            .then(|| SocketAddrV4::new(self.peer_ip, self.udp_port))
+    }
+}
+
+/// `OP_LOWID_HOLEPUNCH_REQUEST`: ask for a punch to the LowID `target`,
+/// naming our UDP port.
+pub fn lowid_holepunch_request(target: u32, our_udp_port: u16) -> Packet {
+    let mut p = target.to_le_bytes().to_vec();
+    p.extend_from_slice(&our_udp_port.to_le_bytes());
+    edonkey(Opcode::LowIdHolePunchRequest, p)
+}
+
+/// `kKeepaliveProofSize`: hash, counter, mac.
+pub const KEEPALIVE_PROOF_SIZE: usize = 36;
+
+/// `OP_NATT_KEEPALIVE`, a server UDP datagram from the client UDP socket:
+/// our user hash alone (the server takes it only from the session's
+/// address), or with the session's `ST_NATT_TOKEN` and `ST_NATT_PROOF`
+/// the proof `<user hash 16><counter u32 LE><mac 16>`, the mac the first 16
+/// bytes of HMAC-SHA256 keyed with the token over the hash and counter
+/// (`BuildKeepaliveProof`). The token never goes on UDP.
+pub fn natt_keepalive(user_hash: Md4Hash, proof: Option<(&[u8; 16], u32)>) -> Vec<u8> {
+    use hmac::{Hmac, Mac};
+    let mut d = vec![
+        Protocol::Edonkey as u8,
+        ed2k_types::ed2k::server_udp::Opcode::NattKeepalive as u8,
+    ];
+    d.extend_from_slice(&user_hash.0);
+    if let Some((token, counter)) = proof {
+        d.extend_from_slice(&counter.to_le_bytes());
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(token).expect("any key length");
+        mac.update(&d[2..]);
+        d.extend_from_slice(&mac.finalize().into_bytes()[..16]);
+    }
+    d
 }
 
 /// `CT_MOD_IP_V6` for `OP_LOGINREQUEST`: the address we advertise, as the
@@ -621,6 +732,16 @@ pub fn parse_with(mut packet: Packet, ipv6_sentinel: bool) -> Result<ServerPacke
                 user_hash,
             }
         }
+        Opcode::LowIdHolePunchInfo => {
+            ServerPacket::HolePunchInfo(HolePunchInfo::parse(p).ok_or_else(|| BadPacket {
+                what: "hole punch info",
+                why: format!("{} bytes", p.len()),
+            })?)
+        }
+        Opcode::LowIdHolePunchFail if p.len() >= 5 => ServerPacket::HolePunchFail {
+            target: u32::from_le_bytes(p[0..4].try_into().unwrap()),
+            reason: p[4],
+        },
         Opcode::CallbackFail => ServerPacket::CallbackFail(
             (p.len() >= 5).then(|| (u32::from_le_bytes(p[0..4].try_into().unwrap()), p[4])),
         ),

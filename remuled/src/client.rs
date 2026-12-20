@@ -2367,6 +2367,19 @@ pub async fn run(
                         }
                     }
                 }
+                // The IPv6 proof `0x9F`, its gap after the IPv4 one passed.
+                if let (Some(s), Some(p)) = (&server, &udp_port) {
+                    let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), quic: quic.as_deref(), cmd: &cmd };
+                    if let Some(to) = ipv6_keepalive_to(&k, p) {
+                        if let Some(n) = natt.v6_keepalive_due(now) {
+                            let info = s.info();
+                            if let Some(token) = info.natt_token.as_ref() {
+                                let payload = ed2k_server::packets::natt_keepalive(c.user_hash, Some((token, n)));
+                                p.send_v6(&payload, to, None, c.obfuscation.required()).await;
+                            }
+                        }
+                    }
+                }
                 // Wakes: their `0x9F` burst; those no `0x61` answered in 5 s
                 // dialled the NAT callback way.
                 let burst = natt.burst_due(now);
@@ -4460,6 +4473,10 @@ pub async fn run(
                         if let Some(counter) = natt.keepalive_due(Instant::now()) {
                             let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), quic: quic.as_deref(), cmd: &cmd };
                             send_keepalive(&k, p, counter).await;
+                            // `ShouldSendIPv6Keepalive`: one more proof over
+                            // IPv6, for the server's IPv6 slot.
+                            let v6 = ipv6_keepalive_to(&k, p).is_some();
+                            natt.v4_keepalive_sent(v6, Instant::now());
                         }
                     }
                 }
@@ -5372,6 +5389,28 @@ fn open_natt(
 fn caps_options(utp: bool, quic: bool) -> u8 {
     use ed2k_peer::natt::caps;
     (if utp { caps::UTP } else { 0 }) | (if quic { caps::QUIC } else { 0 })
+}
+
+/// Where the IPv6 proof `0x9F` goes: `[ST_IPV6]` at the server's TCP port
+/// + 4, while the server takes it (`ST_NATT_IPV6` bit 0x01), names a global
+///   IPv6 the server IP filter allows, asks for proofs, and we have a
+///   pinned IPv6 source; plain, so never under "require obfuscation" (the
+///   obfuscated variant, bit 0x02, is not ported).
+fn ipv6_keepalive_to(
+    k: &NatCallbackCtx<'_>,
+    p: &crate::udp_port::UdpPort,
+) -> Option<std::net::SocketAddrV6> {
+    let info = k.server.info();
+    let v6 = info.server_ipv6?;
+    let port = k.server_addr?.port();
+    let ok = info.natt_ipv6 & 0x01 != 0
+        && info.natt_proof
+        && info.natt_token.is_some()
+        && remule_core::download_queue::is_global_ipv6(v6)
+        && !k.c.ip_filter.as_ref().is_some_and(|f| f.blocks_server(v6))
+        && !k.c.obfuscation.required()
+        && p.natt_source_v6().is_some();
+    ok.then(|| std::net::SocketAddrV6::new(v6, port.wrapping_add(4), 0, 0))
 }
 
 /// What our server runs, for [`crate::natt::classify_forward`].

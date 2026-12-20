@@ -946,6 +946,10 @@ wire_enum! {
         TcpPortObfuscation = 0x97,
         /// `ST_UDPPORTOBFUSCATION`: uint16
         UdpPortObfuscation = 0x98,
+        /// `ST_NATT_IPV6`: uint8 bit mask; 0x01 the server takes the proof 0x9F
+        /// over IPv6 and appends the peer's IPv6 endpoint to 0x61, 0x02 IPv6
+        /// obfuscated UDP
+        NattIpv6 = 0xA7,
         /// `ST_NATT_PROOF`: uint32; 1 means ed2k-server takes a proof 0x9F instead of the token
         NattProof = 0xA9,
         /// `ST_IPV6_CALLBACK`: uint, bit 0: the server takes the IPv6 callback

@@ -488,6 +488,9 @@ pub struct HolePunch {
     served_addresses: HashMap<std::net::IpAddr, Instant>,
     served_minute: PerMinute,
     direct_minute: PerMinute,
+    /// The IPv6 proof `0x9F` owed, and when the last IPv4 one went.
+    v6_keepalive_pending: bool,
+    last_v4_keepalive: Option<Instant>,
     /// Wakes waiting for their `0x61`, by requester ID: until when, and the
     /// forward to dial if none comes.
     wakes: HashMap<u32, (Instant, NatCallbackForward)>,
@@ -957,6 +960,30 @@ impl HolePunch {
         self.bursts.len() != before
     }
 
+    /// The regular IPv4 keepalive went (with a proof): the IPv6 one is owed
+    /// when `v6` (the server takes it, we have a source).
+    pub fn v4_keepalive_sent(&mut self, v6: bool, now: Instant) {
+        self.last_v4_keepalive = Some(now);
+        self.v6_keepalive_pending |= v6;
+    }
+
+    /// `ShouldSendPendingIPv6Keepalive`: the IPv6 proof `0x9F` goes only 3 s
+    /// after the last IPv4 one and with no wake `0x9F` due within that gap
+    /// (the server takes one monotonic counter for both families, and the
+    /// two crossing on their routes would turn the IPv4 one into a replay);
+    /// its counter is taken now, as it goes.
+    pub fn v6_keepalive_due(&mut self, now: Instant) -> Option<u32> {
+        let gap = Duration::from_secs(3);
+        if !self.v6_keepalive_pending
+            || self.last_v4_keepalive.is_some_and(|t| now < t + gap)
+            || self.bursts.iter().any(|t| *t < now + gap)
+        {
+            return None;
+        }
+        self.v6_keepalive_pending = false;
+        Some(self.next_counter())
+    }
+
     /// The next keepalive's counter (a wake's `0x9F` carries one too).
     pub fn next_counter(&mut self) -> u32 {
         self.counter += 1;
@@ -1187,6 +1214,10 @@ impl HolePunch {
     pub fn next_due(&self) -> Option<Instant> {
         let d = self.dial_backs.values().map(|(t, _)| *t).min();
         let w = self.wakes.values().map(|(t, _)| *t).min();
+        let v6 = self
+            .last_v4_keepalive
+            .filter(|_| self.v6_keepalive_pending)
+            .map(|t| t + Duration::from_secs(3));
         let b = self.bursts.iter().min().copied();
         [
             self.punches.next_due(),
@@ -1195,6 +1226,7 @@ impl HolePunch {
             w,
             b,
             self.kad.next_due(),
+            v6,
         ]
         .into_iter()
         .flatten()
@@ -1810,6 +1842,43 @@ mod tests {
                 t
             ),
             None
+        );
+    }
+
+    /// The IPv6 keepalive: owed after an IPv4 one, sent 3 s later, never
+    /// within 3 s of a wake's burst, its counter taken as it goes.
+    #[test]
+    fn the_ipv6_keepalive_waits_its_gap() {
+        let t = Instant::now();
+        let mut h = HolePunch::default();
+        assert_eq!(
+            h.v6_keepalive_due(t + Duration::from_secs(10)),
+            None,
+            "none owed"
+        );
+        let c4 = h.keepalive_due(t).unwrap();
+        h.v4_keepalive_sent(true, t);
+        assert_eq!(h.v6_keepalive_due(t + Duration::from_secs(2)), None);
+        assert_eq!(h.v6_keepalive_due(t + Duration::from_secs(3)), Some(c4 + 1));
+        assert_eq!(h.v6_keepalive_due(t + Duration::from_secs(4)), None, "once");
+        h.v4_keepalive_sent(false, t);
+        assert_eq!(
+            h.v6_keepalive_due(t + Duration::from_secs(9)),
+            None,
+            "not owed without a source"
+        );
+        h.v4_keepalive_sent(true, t);
+        h.bursts.push(t + Duration::from_secs(4));
+        assert_eq!(
+            h.v6_keepalive_due(t + Duration::from_secs(3)),
+            None,
+            "a burst due within the gap"
+        );
+        h.new_session();
+        assert_eq!(
+            h.v6_keepalive_due(t + Duration::from_secs(30)),
+            None,
+            "a login clears it"
         );
     }
 }

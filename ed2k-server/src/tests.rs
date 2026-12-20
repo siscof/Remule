@@ -1392,12 +1392,20 @@ fn the_session_reads_the_hole_punch_state() {
     let tags = [
         Tag::new(ServerTag::NattToken as u8, TagValue::Hash(Md4Hash([9; 16]))),
         Tag::new(ServerTag::NattProof as u8, TagValue::U32(1)),
+        Tag::new(ServerTag::NattIpv6 as u8, TagValue::U8(1)),
     ];
     s.handle(packets::parse(ident(&tags, &[])).unwrap());
     assert_eq!(
-        (s.info().natt_token, s.info().natt_proof),
-        (Some([9; 16]), true)
+        (s.info().natt_token, s.info().natt_proof, s.info().natt_ipv6),
+        (Some([9; 16]), true, 1)
     );
+    // An ident without it withdraws it.
+    let without = [
+        Tag::string(ServerTag::ServerName as u8, "srv"),
+        Tag::new(ServerTag::NattProof as u8, TagValue::U32(1)),
+    ];
+    s.handle(packets::parse(ident(&without, &[])).unwrap());
+    assert_eq!(s.info().natt_ipv6, 0);
 }
 
 /// Lugdunum's NAT callback: the opt-in flag in the login; the 24-byte

@@ -1299,7 +1299,7 @@ pub async fn run_with(
                     }
                     Some(Command::SetOurId { id, public_ip }) => {
                         queue.set_our_id(id, public_ip);
-                        let misc = mod_misc_options(id, config.utp.is_some());
+                        let misc = mod_misc_options(id, queue.config().reachable, config.utp.is_some());
                         queue.set_mod_misc_options(misc);
                         if let Some(up) = uploader.as_mut() {
                             up.set_our_id(id);
@@ -1336,6 +1336,11 @@ pub async fn run_with(
                     }
                     Some(Command::SetReachable(r)) => {
                         queue.set_reachable(r);
+                        let misc = mod_misc_options(queue.config().ours.id, r, config.utp.is_some());
+                        queue.set_mod_misc_options(misc);
+                        if let Some(up) = uploader.as_mut() {
+                            up.set_mod_misc_options(misc);
+                        }
                         Vec::new()
                     }
                     Some(Command::BuddyRequest { buddy_id, user_hash, tcp, transports }) => {
@@ -1748,11 +1753,13 @@ fn incoming_hash_in_use(
 pub const MOD_MISCOPT_NAT_TRAVERSAL: u32 = 0x02;
 
 /// `LocalAdvertisedModMiscOptions`: our hello declares the NAT-T transports
-/// we serve only while firewalled (a LowID; a HighID is reached over TCP).
-/// eMuleAI asks for a file on a uTP stream only from a peer whose hello
-/// declares uTP.
-pub fn mod_misc_options(our_id: u32, utp: bool) -> Option<u32> {
-    (utp && our_id != 0 && our_id < 0x0100_0000).then_some(MOD_MISCOPT_NAT_TRAVERSAL)
+/// we serve only while firewalled: a LowID, or not reachable at all (a
+/// Kad-only session behind a NAT has no ID); a HighID is reached over
+/// TCP. eMuleAI asks for a file on a uTP stream only from a peer whose
+/// hello declares uTP.
+pub fn mod_misc_options(our_id: u32, reachable: bool, utp: bool) -> Option<u32> {
+    let low = our_id != 0 && our_id < 0x0100_0000;
+    (utp && our_id < 0x0100_0000 && (low || !reachable)).then_some(MOD_MISCOPT_NAT_TRAVERSAL)
 }
 
 /// [`Report::Ipv6Hello`] for a hello (inbound) or a hello answer (to our

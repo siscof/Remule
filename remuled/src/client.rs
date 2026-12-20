@@ -1894,6 +1894,7 @@ pub async fn run(
                     strict_aich_publishers: c.kad_strict_aich,
                     protocol10: c.kad_protocol10,
                     connect_options: c.obfuscation.connect_options(),
+                    natt_transports: crate::natt::served_natt_transports(c.udp_port != 0),
                     test_ips: c.test_ips.clone(),
                     egress: c.egress.clone(),
                     ip_filter: c.ip_filter.clone(),
@@ -4533,7 +4534,13 @@ pub async fn run(
                             running,
                             route,
                             c.tcp_port,
-                            c.obfuscation.connect_options(),
+                            // Our firewalled records (types 3, 5, 6) declare
+                            // the NAT-T transports we serve.
+                            c.obfuscation.connect_options()
+                                | match route {
+                                    Some(remule_core::publish::SourceRoute::Open) | None => 0,
+                                    _ => crate::natt::served_natt_transports(utp.is_some()),
+                                },
                             unix_now().into(),
                         );
                         // `PublishNotes`: our comments and ratings.
@@ -4851,6 +4858,7 @@ async fn restart_kad(
                 strict_aich_publishers: c.kad_strict_aich,
                 protocol10: c.kad_protocol10,
                 connect_options: c.obfuscation.connect_options(),
+                natt_transports: crate::natt::served_natt_transports(c.udp_port != 0),
                 test_ips: c.test_ips.clone(),
                 egress: c.egress.clone(),
                 ip_filter: c.ip_filter.clone(),

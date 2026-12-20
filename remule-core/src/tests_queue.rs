@@ -3848,12 +3848,20 @@ fn the_direct_natt_path() {
 #[test]
 fn our_hello_declares_utp_only_while_firewalled() {
     use crate::downloader::{mod_misc_options, MOD_MISCOPT_NAT_TRAVERSAL};
-    assert_eq!(mod_misc_options(77, true), Some(MOD_MISCOPT_NAT_TRAVERSAL));
-    assert_eq!(mod_misc_options(0x0403_0201, true), None);
-    assert_eq!(mod_misc_options(0, true), None);
-    assert_eq!(mod_misc_options(77, false), None);
+    assert_eq!(
+        mod_misc_options(77, true, true),
+        Some(MOD_MISCOPT_NAT_TRAVERSAL)
+    );
+    assert_eq!(mod_misc_options(0x0403_0201, false, true), None, "a HighID");
+    assert_eq!(mod_misc_options(0, true, true), None, "reachable over Kad");
+    assert_eq!(
+        mod_misc_options(0, false, true),
+        Some(MOD_MISCOPT_NAT_TRAVERSAL),
+        "Kad-only, firewalled"
+    );
+    assert_eq!(mod_misc_options(77, false, false), None, "no uTP");
     let mut h = ours();
-    h.mod_misc_options = mod_misc_options(77, true);
+    h.mod_misc_options = mod_misc_options(77, true, true);
     let ed2k_peer::packets::PeerPacket::Hello(back) =
         ed2k_peer::packets::PeerPacket::parse(wire(h.to_hello().unwrap()), Default::default())
             .unwrap()

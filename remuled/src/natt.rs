@@ -14,7 +14,7 @@
 //! [`remule_core::natt_punch`].
 
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
 use ed2k_server::packets::{HolePunchInfo, NatCallbackForward};
@@ -46,6 +46,83 @@ pub const KEEPALIVE_EVERY: Duration = Duration::from_secs(60);
 pub const ANSWER_WINDOW: Duration = Duration::from_secs(60);
 /// A failed punch is remembered this long for the fallback.
 pub const FAILED_FOR: Duration = Duration::from_secs(10 * 60);
+
+/// `NatSourceEcho::CKeyIps`: a key IP is kept this long without use.
+pub const KEY_IP_FOR: Duration = Duration::from_secs(60 * 60);
+/// An echo goes to a punched endpoint at most this often.
+pub const ECHO_EVERY: Duration = Duration::from_secs(30);
+
+/// The key IP per peer (NAT_T_Protocol.md, Split TCP and UDP exit): the
+/// address that peer sees our UDP at, kept only when it differs from our
+/// login address, which the ed2k client UDP key is made with. At most 256,
+/// each until an hour without use, all until our login address changes.
+#[derive(Debug, Default)]
+pub struct KeyIps {
+    login: Option<Ipv4Addr>,
+    by_peer: HashMap<Ipv4Addr, (Ipv4Addr, Instant)>,
+}
+
+impl KeyIps {
+    /// Our login address: a new one forgets every key IP.
+    pub fn set_login_ip(&mut self, ip: Option<Ipv4Addr>) {
+        if ip != self.login {
+            self.login = ip;
+            self.by_peer.clear();
+        }
+    }
+
+    /// `peer` sees our UDP at `ours`; kept when it is not our login address.
+    pub fn learn(&mut self, peer: Ipv4Addr, ours: Ipv4Addr, now: Instant) {
+        if self.login.is_none() || Some(ours) == self.login {
+            self.by_peer.remove(&peer);
+            return;
+        }
+        self.by_peer
+            .retain(|_, (_, t)| now.duration_since(*t) < KEY_IP_FOR);
+        if self.by_peer.len() >= 256 && !self.by_peer.contains_key(&peer) {
+            return;
+        }
+        self.by_peer.insert(peer, (ours, now));
+    }
+
+    /// The server has no fresh view of us for this peer: none kept.
+    pub fn forget(&mut self, peer: Ipv4Addr) {
+        self.by_peer.remove(&peer);
+    }
+
+    /// The address to key datagrams to `peer` with: its key IP, else our
+    /// login address (`ClientCryptKeyIP`).
+    pub fn for_peer(&mut self, peer: Ipv4Addr, now: Instant) -> Option<Ipv4Addr> {
+        match self.by_peer.get_mut(&peer) {
+            Some((ip, t)) if now.duration_since(*t) < KEY_IP_FOR => {
+                *t = now;
+                Some(*ip)
+            }
+            _ => self.login,
+        }
+    }
+}
+
+/// `OP_NATT_SOURCE_ECHO`: `<IPv4 4 (as 0x61 writes it)><port 2 LE>`, the
+/// source we saw a punched peer's undecodable datagram come from.
+pub fn source_echo(from: SocketAddrV4) -> Vec<u8> {
+    let mut d = vec![
+        0xC5,
+        ed2k_types::ed2k::client_udp::Opcode::NattSourceEcho as u8,
+    ];
+    d.extend_from_slice(&from.ip().octets());
+    d.extend_from_slice(&from.port().to_le_bytes());
+    d
+}
+
+/// The address an echo names, from its payload after the opcode.
+pub fn parse_source_echo(payload: &[u8]) -> Option<SocketAddrV4> {
+    let d = payload.get(..6)?;
+    Some(SocketAddrV4::new(
+        Ipv4Addr::new(d[0], d[1], d[2], d[3]),
+        u16::from_le_bytes([d[4], d[5]]),
+    ))
+}
 
 /// Our key frame goes to an endpoint at most this often.
 pub const KEY_FRAME_EVERY: Duration = Duration::from_secs(10);
@@ -206,6 +283,9 @@ pub struct HolePunch {
     dial_backs: HashMap<SocketAddr, (Instant, DialBack)>,
     /// Sources to dial again where their punch came from.
     redials: Vec<Redial>,
+    /// When an echo last went to each punched endpoint (the moved ports of
+    /// an address counted as one).
+    echoes: HashMap<(SocketAddr, bool), Instant>,
     /// The peers whose stream came: no dial-back for them.
     connected: HashMap<SocketAddr, Instant>,
     counter: u32,
@@ -516,6 +596,60 @@ impl HolePunch {
         }
     }
 
+    /// The addresses punched in the last 30 s, whose undecodable datagrams
+    /// may get an echo.
+    pub fn punched_ips(&self) -> std::collections::HashSet<Ipv4Addr> {
+        self.expected
+            .keys()
+            .filter_map(|ep| match ep {
+                SocketAddr::V4(a) => Some(*a.ip()),
+                SocketAddr::V6(_) => None,
+            })
+            .collect()
+    }
+
+    /// `NatSourceEcho`: a datagram from `from` no key opened. When it is
+    /// an endpoint punched in the last 30 s (or the one live punch at its
+    /// address: a moved port), the echo to send it and the vouched hash to
+    /// obfuscate it with; none without a hash, and at most one every 30 s
+    /// per endpoint, and one for all the moved ports of an address.
+    pub fn echo_due(&mut self, from: SocketAddr, now: Instant) -> Option<(Vec<u8>, Md4Hash)> {
+        self.expire(now);
+        let SocketAddr::V4(f) = from else {
+            return None;
+        };
+        let (ep, v) = self.vouched(from)?;
+        let hash = v.hash?;
+        self.echoes
+            .retain(|_, t| now.duration_since(*t) < ECHO_EVERY);
+        let slot = (ep, ep != from);
+        if self.echoes.contains_key(&slot) {
+            return None;
+        }
+        self.echoes.insert(slot, now);
+        Some((source_echo(f), hash))
+    }
+
+    /// An echo from `from`, `obfuscated` or not: the address it says we
+    /// are at, taken only obfuscated, from the exact endpoint punched in
+    /// the last 30 s (never a moved port: an echo keys the whole address,
+    /// which a neighbour behind the same carrier NAT must not do), and
+    /// only a public IPv4.
+    pub fn take_echo(
+        &mut self,
+        from: SocketAddr,
+        payload: &[u8],
+        obfuscated: bool,
+        now: Instant,
+    ) -> Option<Ipv4Addr> {
+        self.expire(now);
+        if !obfuscated || !self.expected.contains_key(&from) {
+            return None;
+        }
+        let ours = parse_source_echo(payload)?;
+        remule_core::download_queue::is_good_ip(*ours.ip(), true).then_some(*ours.ip())
+    }
+
     /// The redials owed ([`Redial`]).
     pub fn take_redials(&mut self) -> Vec<Redial> {
         std::mem::take(&mut self.redials)
@@ -769,6 +903,75 @@ mod tests {
         assert!(!k.due(a, t + Duration::from_secs(9)));
         assert!(k.due("192.0.2.2:4672".parse().unwrap(), t));
         assert!(k.due(a, t + KEY_FRAME_EVERY));
+    }
+
+    /// Key IPs: kept only when not our login address, for an hour without
+    /// use, all forgotten when the login address changes.
+    #[test]
+    fn key_ips_follow_what_peers_see() {
+        let t = Instant::now();
+        let (login, split) = (
+            Ipv4Addr::new(203, 0, 113, 9),
+            Ipv4Addr::new(203, 0, 113, 77),
+        );
+        let peer = Ipv4Addr::new(192, 0, 2, 7);
+        let mut k = KeyIps::default();
+        k.learn(peer, split, t);
+        assert_eq!(k.for_peer(peer, t), None, "no login address yet");
+        k.set_login_ip(Some(login));
+        k.learn(peer, split, t);
+        assert_eq!(k.for_peer(peer, t), Some(split));
+        assert_eq!(k.for_peer(Ipv4Addr::new(192, 0, 2, 8), t), Some(login));
+        assert_eq!(
+            k.for_peer(peer, t + KEY_IP_FOR),
+            Some(login),
+            "an hour unused"
+        );
+        k.learn(peer, split, t);
+        k.learn(peer, login, t);
+        assert_eq!(k.for_peer(peer, t), Some(login));
+        k.learn(peer, split, t);
+        k.set_login_ip(Some(Ipv4Addr::new(203, 0, 113, 10)));
+        assert_eq!(k.for_peer(peer, t), Some(Ipv4Addr::new(203, 0, 113, 10)));
+    }
+
+    /// The source echo: sent once per 30 s to a punched endpoint with a
+    /// vouched hash (and once for its moved ports); taken only obfuscated,
+    /// from the exact punched endpoint, naming a public IPv4.
+    #[test]
+    fn the_source_echo() {
+        let t = Instant::now();
+        let mut h = HolePunch::default();
+        h.info(&info(0x55, None, 4672), |_| false, t);
+        let ep: SocketAddr = "192.0.2.7:4672".parse().unwrap();
+        let (bytes, key) = h.echo_due(ep, t).unwrap();
+        assert_eq!(bytes, [0xC5, 0xAB, 192, 0, 2, 7, 0x40, 0x12]);
+        assert_eq!(key, Md4Hash([0x55; 16]));
+        assert!(h.echo_due(ep, t).is_none(), "once per 30 s");
+        let moved: SocketAddr = "192.0.2.7:5000".parse().unwrap();
+        assert!(h.echo_due(moved, t).is_some(), "the moved ports once");
+        assert!(h.echo_due("192.0.2.7:5001".parse().unwrap(), t).is_none());
+        assert!(
+            h.echo_due("198.51.100.1:4672".parse().unwrap(), t)
+                .is_none(),
+            "not punched"
+        );
+        let echo = [203, 0, 113, 77, 0x40, 0x12];
+        assert_eq!(
+            h.take_echo(ep, &echo, true, t),
+            Some(Ipv4Addr::new(203, 0, 113, 77))
+        );
+        assert_eq!(h.take_echo(ep, &echo, false, t), None, "plain");
+        assert_eq!(h.take_echo(moved, &echo, true, t), None, "a moved port");
+        assert_eq!(
+            h.take_echo(ep, &[10, 0, 0, 1, 0x40, 0x12], true, t),
+            None,
+            "not public"
+        );
+        assert!(
+            h.echo_due(ep, t + ECHO_EVERY).is_none(),
+            "its punch window over too"
+        );
     }
 }
 

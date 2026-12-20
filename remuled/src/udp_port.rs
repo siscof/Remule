@@ -33,10 +33,30 @@ use tokio::task::JoinHandle;
 #[derive(Debug, Clone)]
 pub struct Ed2kDatagram {
     pub from: SocketAddrV4,
-    /// Protocol byte first.
+    /// Protocol byte first; empty for [`Ed2kDatagram::undecoded`].
     pub payload: Vec<u8>,
     pub obfuscated: bool,
 }
+
+impl Ed2kDatagram {
+    /// A notice, not a packet: a datagram from a watched address (a peer
+    /// punched lately) that no key opened, for the source echo.
+    pub fn undecoded(from: SocketAddrV4) -> Self {
+        Ed2kDatagram {
+            from,
+            payload: Vec::new(),
+            obfuscated: false,
+        }
+    }
+
+    pub fn is_undecoded(&self) -> bool {
+        self.payload.is_empty()
+    }
+}
+
+/// The addresses whose undecodable datagrams are told
+/// ([`Ed2kDatagram::undecoded`]).
+pub type Watched = Arc<Mutex<std::collections::HashSet<Ipv4Addr>>>;
 
 type KadIn = Arc<Mutex<Option<mpsc::Sender<(SocketAddrV4, Vec<u8>)>>>>;
 
@@ -78,6 +98,7 @@ pub struct UdpPort {
     kad_out: Mutex<Option<JoinHandle<()>>>,
     overhead: Arc<Overhead>,
     server_key: ServerKey,
+    watched: Watched,
     pub port: u16,
 }
 
@@ -109,8 +130,11 @@ pub enum Sorted {
     /// A NAT-T frame (`0xB2`, then its type), decrypted, and whether it
     /// came obfuscated.
     Natt(Vec<u8>, bool),
-    /// Anything else, for Kad.
+    /// Anything else, for Kad: a Kad packet by its protocol byte.
     Other,
+    /// No protocol byte and our key does not open it: for Kad, which tries
+    /// its own keys.
+    Opaque,
 }
 
 /// Sort one datagram: plain eD2k, Kad or NAT-T by its first byte, else
@@ -147,7 +171,8 @@ pub fn sort(datagram: &[u8], from: SocketAddrV4, user_hash: Md4Hash) -> Sorted {
         Some(d) if !d.kad && d.payload.first() == Some(&natt::PROTOCOL) => {
             Sorted::Natt(d.payload, true)
         }
-        _ => Sorted::Other,
+        Some(_) => Sorted::Other,
+        None => Sorted::Opaque,
     }
 }
 
@@ -246,6 +271,7 @@ impl UdpPort {
         let route = Route::for_socket(egress, SocketAddrV4::new(egress.listen_ip(), port));
         let kad_in: KadIn = Arc::default();
         let server_key: ServerKey = Arc::default();
+        let watched: Watched = Arc::default();
         let trace = crate::kad::trace_from_env();
         let task = tokio::spawn(receive(
             (socket.clone(), route.clone()),
@@ -254,7 +280,7 @@ impl UdpPort {
             kad_in.clone(),
             trace,
             overhead.clone(),
-            (bans, utp, server_key.clone()),
+            (bans, utp, server_key.clone(), watched.clone()),
         ));
         Ok(UdpPort {
             socket,
@@ -266,8 +292,15 @@ impl UdpPort {
             kad_out: Mutex::new(None),
             overhead,
             server_key,
+            watched,
             port,
         })
+    }
+
+    /// The addresses whose undecodable datagrams to tell (peers punched in
+    /// the last 30 s).
+    pub fn set_watched(&self, ips: std::collections::HashSet<Ipv4Addr>) {
+        *self.watched.lock().unwrap_or_else(|e| e.into_inner()) = ips;
     }
 
     /// The server whose NAT callback forwards to take (its IP and UDP
@@ -384,7 +417,7 @@ async fn receive(
     kad_in: KadIn,
     trace: bool,
     overhead: Arc<Overhead>,
-    (bans, utp, server_key): (Arc<BanList>, Option<Arc<UtpCarrier>>, ServerKey),
+    (bans, utp, server_key, watched): (Arc<BanList>, Option<Arc<UtpCarrier>>, ServerKey, Watched),
 ) {
     let mut buf = vec![0u8; 16384];
     loop {
@@ -452,7 +485,17 @@ async fn receive(
                 }
                 let _ = ed2k.send(d);
             }
-            Sorted::Other => {
+            sorted @ (Sorted::Other | Sorted::Opaque) => {
+                // A punched peer's that no key opened: maybe keyed with an
+                // address of ours it does not see (the source echo).
+                if matches!(sorted, Sorted::Opaque)
+                    && watched
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(from.ip())
+                {
+                    let _ = ed2k.send(Ed2kDatagram::undecoded(from));
+                }
                 let kad = kad_in.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if let Some(tx) = kad {
                     let _ = tx.try_send((from, datagram.to_vec()));

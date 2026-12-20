@@ -1658,6 +1658,8 @@ pub async fn run(
     // told we are on.
     let mut natt = crate::natt::HolePunch::default();
     let mut key_frames = crate::natt::KeyFrames::default();
+    // The address each split peer sees our UDP at.
+    let mut key_ips = crate::natt::KeyIps::default();
     // `NatCallbackAwaitsServerKey`, checked at most every 30 s.
     let mut next_key_check = Instant::now();
     let mut queue_server: Option<(SocketAddr, bool)> = None;
@@ -2145,7 +2147,9 @@ pub async fn run(
             // is known), and in (to the downloader).
             d = async { match &udp_port { Some(_) => udp_out_rx.recv().await, None => std::future::pending().await } } => {
                 if let (Some(d), Some(p)) = (d, &udp_port) {
-                    p.send_ed2k(&d, public_ip).await;
+                    key_ips.set_login_ip(public_ip);
+                    let ip = key_ips.for_peer(*d.to.ip(), Instant::now());
+                    p.send_ed2k(&d, ip).await;
                 }
             }
             // uTP's datagrams, framed and keyed for their peer.
@@ -2154,17 +2158,22 @@ pub async fn run(
                     let now = Instant::now();
                     natt.punches.sent_to(to, now);
                     let key = u.key_of(to);
+                    key_ips.set_login_ip(public_ip);
+                    let key_ip = match to {
+                        SocketAddr::V4(a) => key_ips.for_peer(*a.ip(), now),
+                        SocketAddr::V6(_) => public_ip,
+                    };
                     // Our key frame, obfuscated with the peer's hash, ahead
                     // of our SYN or of our answer to a plain SYN, so the
                     // stream is obfuscated from its start (NatKeyFrame.h);
                     // once per endpoint every 10 s, never plain.
-                    if let (Some(k), Some(ip)) = (key, public_ip) {
+                    if let (Some(k), Some(ip)) = (key, key_ip) {
                         let syn = dg.first() == Some(&0x41);
                         if (syn || u.answering_plain_syn(to)) && key_frames.due(to, now) {
                             p.send_key_frame(to, c.user_hash, k, ip).await;
                         }
                     }
-                    p.send_utp(&dg, to, key, public_ip, c.obfuscation.required()).await;
+                    p.send_utp(&dg, to, key, key_ip, c.obfuscation.required()).await;
                 }
             }
             // The hole punch's punches and dial-backs, when due.
@@ -2190,7 +2199,9 @@ pub async fn run(
                             payload: vec![0xC5, ed2k_types::ed2k::client_udp::Opcode::HolePunch as u8],
                             obfuscate_for: key,
                         };
-                        p.send_ed2k(&punch, public_ip).await;
+                        key_ips.set_login_ip(public_ip);
+                        let ip = key_ips.for_peer(*punch.to.ip(), now);
+                        p.send_ed2k(&punch, ip).await;
                     }
                 }
                 // The NAT callback: keep-open punches, copies of lost
@@ -2216,7 +2227,9 @@ pub async fn run(
                         }
                         let SocketAddr::V4(to) = to else { continue };
                         let punch = UdpOut { to, payload: vec![0xC5, ed2k_types::ed2k::client_udp::Opcode::HolePunch as u8], obfuscate_for: key };
-                        p.send_ed2k(&punch, public_ip).await;
+                        key_ips.set_login_ip(public_ip);
+                        let ip = key_ips.for_peer(*punch.to.ip(), now);
+                        p.send_ed2k(&punch, ip).await;
                     }
                     if let Some(route) = route {
                         for t in copies.into_iter().chain(reverses) {
@@ -2410,6 +2423,28 @@ pub async fn run(
                                 u.key(r.udp, r.hash);
                             }
                             let _ = cmd.send(Command::HolePunchRedial { low_id: r.low_id, udp: r.udp, hash: r.hash, crypt: r.crypt });
+                        }
+                        continue;
+                    }
+                    // A punched peer's datagram no key opened: tell it the
+                    // address we saw it from (`OP_NATT_SOURCE_ECHO`).
+                    if d.is_undecoded() {
+                        if let (Some((bytes, hash)), Some(p)) = (natt.echo_due(SocketAddr::V4(d.from), Instant::now()), &udp_port) {
+                            key_ips.set_login_ip(public_ip);
+                            let ip = key_ips.for_peer(*d.from.ip(), Instant::now());
+                            if ip.is_some() {
+                                p.send_ed2k(&UdpOut { to: d.from, payload: bytes, obfuscate_for: Some(hash) }, ip).await;
+                            }
+                        }
+                        continue;
+                    }
+                    // Its echo to us: the address it sees our UDP at keys
+                    // what we send it from now on.
+                    if d.payload.get(1) == Some(&(ed2k_types::ed2k::client_udp::Opcode::NattSourceEcho as u8)) && d.payload.first() == Some(&0xC5) {
+                        if let Some(ours) = natt.take_echo(SocketAddr::V4(d.from), &d.payload[2..], d.obfuscated, Instant::now()) {
+                            key_ips.set_login_ip(public_ip);
+                            key_ips.learn(*d.from.ip(), ours, Instant::now());
+                            debug!("{} sees our UDP at {ours}", d.from);
                         }
                         continue;
                     }
@@ -2685,6 +2720,13 @@ pub async fn run(
                             }
                             std::net::IpAddr::V6(_) => true,
                         };
+                        // `ExpectNatTPeer`: the address the server saw our UDP
+                        // at keys datagrams to this peer (none: no fresh view).
+                        key_ips.set_login_ip(public_ip);
+                        match i.own_udp {
+                            Some(own) => key_ips.learn(i.peer_ip, *own.ip(), now),
+                            None => key_ips.forget(i.peer_ip),
+                        }
                         let a = natt.info(&i, refused, now);
                         debug!("[{:>5}s] hole punch from the server for {}: {a:?}", start.elapsed().as_secs(), i.peer_ip);
                         let (udp, hash, crypt) = match a {
@@ -3882,8 +3924,10 @@ pub async fn run(
                             || s.info().nat_callback_active)
                     });
                     // The client socket takes the forwards of a server whose
-                    // NAT callback is active, with its key for our IP.
+                    // NAT callback is active, with its key for our IP; and
+                    // tells what no key opened from a peer punched lately.
                     if let Some(p) = &udp_port {
+                        p.set_watched(natt.punched_ips());
                         let key = server.as_ref().filter(|s| s.info().nat_callback_active).and_then(|s| {
                             let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), cmd: &cmd };
                             nat_callback_route(&k).map(|(to, key)| (*to.ip(), key))

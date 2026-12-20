@@ -1,0 +1,804 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! QUIC streams over a datagram carrier, for NAT traversal (aMule-org's
+//! NAT_T_Protocol.md: Sender behavior, Who may open a uTP or QUIC stream,
+//! Inbound QUIC admission).
+//!
+//! aMule carries QUIC only in the client UDP socket's NAT-T frames
+//! (`0xB2 0x01`). [`QuicCarrier`] runs a quinn endpoint over such a
+//! carrier, as [`crate::utp::UtpCarrier`] runs uTP: what it sends comes out
+//! of a channel for the caller to frame, obfuscate and send; what arrives
+//! is handed in with [`QuicCarrier::deliver`], which drops before quinn
+//! sees it an Initial from an address no rendezvous announced, and
+//! anything from an address that has neither a connection nor an
+//! announcement (no Retry, no stateless reset: nothing is sent back). A
+//! connection so never follows its peer to another IP, only to another
+//! port.
+//!
+//! The connection is as eMuleAI's and eMuleQt's: TLS 1.3 with the ALPN
+//! `ed2k-ai-natt-quic-v1`, an ephemeral self-signed ECDSA P-256
+//! certificate that nobody checks (the peer is who its EAQN1 proof and
+//! then its hello say), BBR, datagrams of at most 1222 bytes without path
+//! MTU discovery, 60 s idle timeout, a PING after 15 s quiet. Each side
+//! opens one bidirectional stream, writes its EAQN1 proof first, then its
+//! eD2k data, and reads the first stream the peer sends on: the peer's own,
+//! or ours when the peer answers there (aMule 3.2.0). Inbound, every
+//! address is proved with a Retry first (its token good for 10 s), then at
+//! most 256 connections, 16 per address scope and one new one per scope a
+//! second; the handshake must end within 10 s, and the proof within 20 s
+//! of the first datagram.
+
+use std::collections::HashMap;
+use std::io::IoSliceMut;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use ed2k_types::Md4Hash;
+use quinn::udp::{RecvMeta, Transmit};
+use quinn::{AsyncUdpSocket, UdpPoller};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::mpsc;
+
+/// What the carrier sends: (datagram, destination), for the caller to
+/// frame as `0xB2 0x01`.
+pub type Outgoing = mpsc::UnboundedReceiver<(Vec<u8>, SocketAddr)>;
+
+/// The largest QUIC datagram: with the NAT-T envelope and the obfuscation
+/// header it fits the IPv6 minimum link.
+pub const MAX_DATAGRAM: u16 = 1222;
+/// The handshake gives up after this.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A connection with no valid proof this long after it began is closed.
+pub const PROOF_TIMEOUT: Duration = Duration::from_secs(20);
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const KEEP_ALIVE: Duration = Duration::from_secs(15);
+/// A Retry token is good this long.
+pub const RETRY_TOKEN_FOR: Duration = Duration::from_secs(10);
+pub const MAX_CONNECTIONS: usize = 256;
+pub const MAX_PER_SCOPE: usize = 16;
+/// A rendezvous's peer may open a stream this long ("3 minutes").
+const KNOWN_FOR: Duration = Duration::from_secs(30 * 60);
+const INBOUND_QUEUE: usize = 1024;
+
+/// `RateLimitScope`: one IPv4 address, or one IPv6 /64.
+fn scope(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+    }
+}
+
+/// A long-header Initial (RFC 9000 17.2.2; version 1's type bits 00).
+fn is_initial(d: &[u8]) -> bool {
+    d.first()
+        .is_some_and(|b| b & 0xC0 == 0xC0 && (b >> 4) & 0x03 == 0)
+}
+
+#[derive(Debug, Default)]
+struct Gate {
+    expected: HashMap<IpAddr, Instant>,
+    open_until: Option<Instant>,
+    /// Addresses with a connection, dialled or taken.
+    known: HashMap<IpAddr, Instant>,
+}
+
+impl Gate {
+    fn expects(&mut self, ip: IpAddr, now: Instant) -> bool {
+        self.expected.retain(|_, t| *t > now);
+        self.open_until.is_some_and(|t| t > now) || self.expected.contains_key(&ip)
+    }
+
+    fn knows(&mut self, ip: IpAddr, now: Instant) -> bool {
+        self.known.retain(|_, t| *t > now);
+        self.known.contains_key(&ip)
+    }
+}
+
+/// The datagram socket quinn runs on: datagrams in from a channel, out to
+/// one, one datagram per transmit.
+#[derive(Debug)]
+struct FrameSocket {
+    local: SocketAddr,
+    inbound: Mutex<mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
+    outbound: mpsc::UnboundedSender<(Vec<u8>, SocketAddr)>,
+}
+
+#[derive(Debug)]
+struct AlwaysWritable;
+
+impl UdpPoller for AlwaysWritable {
+    fn poll_writable(self: Pin<&mut Self>, _: &mut Context) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncUdpSocket for FrameSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Box::pin(AlwaysWritable)
+    }
+
+    fn try_send(&self, t: &Transmit) -> std::io::Result<()> {
+        // One datagram per transmit (max_transmit_segments is 1).
+        let _ = self.outbound.send((t.contents.to_vec(), t.destination));
+        Ok(())
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<std::io::Result<usize>> {
+        let mut rx = self.inbound.lock().unwrap_or_else(|e| e.into_inner());
+        match rx.poll_recv(cx) {
+            Poll::Ready(Some((d, from))) => {
+                let n = d.len().min(bufs[0].len());
+                bufs[0][..n].copy_from_slice(&d[..n]);
+                meta[0] = RecvMeta {
+                    addr: from,
+                    len: n,
+                    stride: n,
+                    ecn: None,
+                    dst_ip: None,
+                };
+                Poll::Ready(Ok(1))
+            }
+            Poll::Ready(None) => Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into())),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        Ok(self.local)
+    }
+
+    fn may_fragment(&self) -> bool {
+        false
+    }
+}
+
+/// Skips the certificate chain, which nobody checks, and still verifies
+/// the TLS 1.3 handshake signature.
+#[derive(Debug)]
+struct NoChain(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for NoChain {
+    fn verify_server_cert(
+        &self,
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &[rustls::pki_types::CertificateDer<'_>],
+        _: &rustls::pki_types::ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::PeerIncompatible(
+            rustls::PeerIncompatible::Tls12NotOffered,
+        ))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+fn transport() -> quinn::TransportConfig {
+    let mut t = quinn::TransportConfig::default();
+    t.max_concurrent_bidi_streams(1u32.into())
+        .max_concurrent_uni_streams(0u32.into())
+        .max_idle_timeout(Some(IDLE_TIMEOUT.try_into().expect("small")))
+        .keep_alive_interval(Some(KEEP_ALIVE))
+        .initial_mtu(MAX_DATAGRAM)
+        .min_mtu(MAX_DATAGRAM)
+        .mtu_discovery_config(None)
+        .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    t
+}
+
+fn configs() -> std::io::Result<(quinn::ServerConfig, quinn::ClientConfig)> {
+    let err = |e: &dyn std::fmt::Display| std::io::Error::other(e.to_string());
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let ck = rcgen::generate_simple_self_signed(vec!["amule".to_owned()]).map_err(|e| err(&e))?;
+    let cert = rustls::pki_types::CertificateDer::from(ck.cert.der().to_vec());
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(ck.signing_key.serialize_der().into());
+    let mut server = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| err(&e))?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .map_err(|e| err(&e))?;
+    server.alpn_protocols = vec![ed2k_alpn()];
+    let mut client = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| err(&e))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoChain(provider)))
+        .with_no_client_auth();
+    client.alpn_protocols = vec![ed2k_alpn()];
+    let transport = Arc::new(transport());
+    let mut s = quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(server).map_err(|e| err(&e))?,
+    ));
+    s.transport_config(transport.clone())
+        .retry_token_lifetime(RETRY_TOKEN_FOR)
+        .migration(true);
+    let mut c = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(client).map_err(|e| err(&e))?,
+    ));
+    c.transport_config(transport);
+    Ok((s, c))
+}
+
+fn ed2k_alpn() -> Vec<u8> {
+    b"ed2k-ai-natt-quic-v1".to_vec()
+}
+
+/// A QUIC stream: what we write on the stream we opened, what the peer
+/// writes on the first stream it sent on; the other halves kept (dropping
+/// a receive half would stop the peer's sending).
+pub struct QuicStream {
+    conn: quinn::Connection,
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    _spare: (Option<quinn::SendStream>, Option<quinn::RecvStream>),
+    peer_hash: Md4Hash,
+}
+
+impl QuicStream {
+    pub fn remote_addr(&self) -> SocketAddr {
+        self.conn.remote_address()
+    }
+
+    /// The user hash the peer's EAQN1 proof named.
+    pub fn peer_hash(&self) -> Md4Hash {
+        self.peer_hash
+    }
+}
+
+impl std::fmt::Debug for QuicStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuicStream")
+            .field("peer", &self.conn.remote_address())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AsyncRead for QuicStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.recv).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for QuicStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf).map_err(std::io::Error::other)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        AsyncWrite::poll_flush(Pin::new(&mut self.send), cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        AsyncWrite::poll_shutdown(Pin::new(&mut self.send), cx)
+    }
+}
+
+/// Open our stream with our proof, and take the peer's: on its own stream
+/// or on ours, whichever comes first, from `expected` when we know whom we
+/// meet.
+async fn streams(
+    conn: quinn::Connection,
+    ours: Md4Hash,
+    expected: Option<Md4Hash>,
+) -> std::io::Result<QuicStream> {
+    let bad = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, what.to_owned());
+    let (mut send, mut own_recv) = conn.open_bi().await.map_err(std::io::Error::other)?;
+    send.write_all(&ed2k_peer_proof(ours, expected))
+        .await
+        .map_err(std::io::Error::other)?;
+    let mut proof = [0u8; 37];
+    let (recv, spare) = tokio::select! {
+        r = own_recv.read_exact(&mut proof) => {
+            r.map_err(std::io::Error::other)?;
+            (own_recv, (None, None))
+        }
+        r = conn.accept_bi() => {
+            let (s2, mut r2) = r.map_err(std::io::Error::other)?;
+            r2.read_exact(&mut proof).await.map_err(std::io::Error::other)?;
+            (r2, (Some(s2), Some(own_recv)))
+        }
+    };
+    let peer_hash = check_proof(&proof, ours, expected).ok_or_else(|| bad("bad EAQN1 proof"))?;
+    Ok(QuicStream {
+        conn,
+        send,
+        recv,
+        _spare: spare,
+        peer_hash,
+    })
+}
+
+/// The EAQN1 proof (see `ed2k_peer::natt::proof`; here to keep this crate
+/// free of the peer protocol).
+fn ed2k_peer_proof(ours: Md4Hash, peer: Option<Md4Hash>) -> [u8; 37] {
+    let mut p = [0u8; 37];
+    p[..5].copy_from_slice(b"EAQN1");
+    p[5..21].copy_from_slice(&ours.0);
+    if let Some(h) = peer {
+        p[21..37].copy_from_slice(&h.0);
+    }
+    p
+}
+
+fn check_proof(p: &[u8; 37], ours: Md4Hash, expected: Option<Md4Hash>) -> Option<Md4Hash> {
+    if &p[..5] != b"EAQN1" {
+        return None;
+    }
+    let target = &p[21..37];
+    if target != [0; 16] && target != ours.0 {
+        return None;
+    }
+    let sender = Md4Hash(p[5..21].try_into().unwrap());
+    expected.is_none_or(|e| e == sender).then_some(sender)
+}
+
+/// The inbound limits.
+#[derive(Debug, Default)]
+struct Admission {
+    per_scope: HashMap<IpAddr, usize>,
+    last_new: HashMap<IpAddr, Instant>,
+}
+
+/// The hash a rendezvous vouched for an endpoint (the accepted
+/// connection's proof must name it); two different ones refuse it.
+#[derive(Debug, Default)]
+struct Vouched(HashMap<SocketAddr, (Option<Md4Hash>, Instant)>);
+
+/// QUIC over a datagram carrier: dial, and take connections from expected
+/// peers.
+pub struct QuicCarrier {
+    endpoint: quinn::Endpoint,
+    client: quinn::ClientConfig,
+    inbound: mpsc::Sender<(Vec<u8>, SocketAddr)>,
+    gate: Arc<Mutex<Gate>>,
+    vouched: Arc<Mutex<Vouched>>,
+    ours: Md4Hash,
+    accepted: tokio::sync::Mutex<mpsc::Receiver<QuicStream>>,
+    accepter: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for QuicCarrier {
+    fn drop(&mut self) {
+        self.accepter.abort();
+        self.endpoint.close(0u32.into(), b"");
+    }
+}
+
+impl std::fmt::Debug for QuicCarrier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuicCarrier").finish_non_exhaustive()
+    }
+}
+
+impl QuicCarrier {
+    /// A carrier for the client UDP socket on `port`, as user `ours`: what
+    /// to send comes out of the returned receiver. Needs a tokio runtime.
+    pub fn new(port: u16, ours: Md4Hash) -> std::io::Result<(QuicCarrier, Outgoing)> {
+        let (out_tx, out_rx) = mpsc::unbounded_channel();
+        let (in_tx, in_rx) = mpsc::channel(INBOUND_QUEUE);
+        let socket = Arc::new(FrameSocket {
+            local: SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
+            inbound: Mutex::new(in_rx),
+            outbound: out_tx,
+        });
+        let (server, client) = configs()?;
+        let mut ec = quinn::EndpointConfig::default();
+        ec.max_udp_payload_size(MAX_DATAGRAM)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let endpoint = quinn::Endpoint::new_with_abstract_socket(
+            ec,
+            Some(server),
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )?;
+        let gate: Arc<Mutex<Gate>> = Arc::default();
+        let vouched: Arc<Mutex<Vouched>> = Arc::default();
+        let (acc_tx, acc_rx) = mpsc::channel(16);
+        let accepter = tokio::spawn(accept_loop(
+            endpoint.clone(),
+            ours,
+            gate.clone(),
+            vouched.clone(),
+            acc_tx,
+        ));
+        Ok((
+            QuicCarrier {
+                endpoint,
+                client,
+                inbound: in_tx,
+                gate,
+                vouched,
+                ours,
+                accepted: tokio::sync::Mutex::new(acc_rx),
+                accepter,
+            },
+            out_rx,
+        ))
+    }
+
+    /// `ExpectNatTPeer`: take an Initial from any port of `ip` for `for_`;
+    /// `hash`, when the rendezvous gave one for `at`, is what that
+    /// endpoint's proof must name.
+    pub fn expect(&self, at: SocketAddr, hash: Option<Md4Hash>, for_: Duration) {
+        let now = Instant::now();
+        let until = now + for_;
+        let mut g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let e = g.expected.entry(at.ip()).or_insert(until);
+        *e = (*e).max(until);
+        let mut v = self.vouched.lock().unwrap_or_else(|e| e.into_inner());
+        v.0.retain(|_, (_, t)| now.saturating_duration_since(*t) < Duration::from_secs(30));
+        match v.0.get_mut(&at) {
+            // Two rendezvous vouching different peers: refused.
+            Some((h, t)) if *h != hash => {
+                *h = Some(Md4Hash([0xFF; 16]));
+                *t = now;
+            }
+            _ => {
+                v.0.insert(at, (hash, now));
+            }
+        }
+    }
+
+    /// Take an Initial from anyone for `for_`.
+    pub fn open_for(&self, for_: Duration) {
+        let until = Instant::now() + for_;
+        let mut g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        g.open_until = Some(g.open_until.map_or(until, |t| t.max(until)));
+    }
+
+    /// A QUIC datagram from `from`, its frame taken off. `false` when it was
+    /// dropped: an Initial no announcement admits, or anything from an
+    /// address with neither a connection nor an announcement.
+    pub fn deliver(&self, from: SocketAddr, datagram: &[u8]) -> bool {
+        let now = Instant::now();
+        {
+            let mut g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+            // Only an Initial may come on an announcement; anything else
+            // needs a connection with that IP.
+            let ok = g.knows(from.ip(), now) || (is_initial(datagram) && g.expects(from.ip(), now));
+            if !ok {
+                return false;
+            }
+        }
+        self.inbound.try_send((datagram.to_vec(), from)).is_ok()
+    }
+
+    fn know(&self, ip: IpAddr) {
+        self.gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .known
+            .insert(ip, Instant::now() + KNOWN_FOR);
+    }
+
+    /// A stream to the peer `peer` at `at`: the handshake within 10 s, then
+    /// its proof, which must name `peer`.
+    pub async fn dial(&self, at: SocketAddr, peer: Md4Hash) -> std::io::Result<QuicStream> {
+        self.know(at.ip());
+        let connecting = self
+            .endpoint
+            .connect_with(self.client.clone(), at, "amule")
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let conn = tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting)
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "no QUIC answer"))?
+            .map_err(std::io::Error::other)?;
+        tokio::time::timeout(PROOF_TIMEOUT, streams(conn, self.ours, Some(peer)))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "no EAQN1 proof"))?
+    }
+
+    /// The next stream an expected peer opened. Cancellation-safe.
+    pub async fn accept(&self) -> std::io::Result<QuicStream> {
+        self.accepted.lock().await.recv().await.ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the QUIC endpoint is gone")
+        })
+    }
+}
+
+/// One task alone awaits quinn's accept (as the uTP carrier's): proves the
+/// address with a Retry, applies the limits, and hands over the streams.
+async fn accept_loop(
+    endpoint: quinn::Endpoint,
+    ours: Md4Hash,
+    gate: Arc<Mutex<Gate>>,
+    vouched: Arc<Mutex<Vouched>>,
+    out: mpsc::Sender<QuicStream>,
+) {
+    let admission: Arc<Mutex<Admission>> = Arc::default();
+    while let Some(incoming) = endpoint.accept().await {
+        if !incoming.remote_address_validated() {
+            if incoming.may_retry() {
+                let _ = incoming.retry();
+            } else {
+                incoming.ignore();
+            }
+            continue;
+        }
+        let from = incoming.remote_address();
+        let s = scope(from.ip());
+        let now = Instant::now();
+        {
+            let mut a = admission.lock().unwrap_or_else(|e| e.into_inner());
+            let n = a.per_scope.get(&s).copied().unwrap_or(0);
+            let recent = a
+                .last_new
+                .get(&s)
+                .is_some_and(|t| now.saturating_duration_since(*t) < Duration::from_secs(1));
+            if endpoint.open_connections() >= MAX_CONNECTIONS || n >= MAX_PER_SCOPE || recent {
+                incoming.ignore();
+                continue;
+            }
+            a.last_new
+                .retain(|_, t| now.saturating_duration_since(*t) < Duration::from_secs(1));
+            a.last_new.insert(s, now);
+            *a.per_scope.entry(s).or_default() += 1;
+        }
+        let expected = {
+            let v = vouched.lock().unwrap_or_else(|e| e.into_inner());
+            v.0.get(&from)
+                .filter(|(_, t)| now.saturating_duration_since(*t) < Duration::from_secs(30))
+                .and_then(|(h, _)| *h)
+        };
+        gate.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .known
+            .insert(from.ip(), now + KNOWN_FOR);
+        let (out, admission) = (out.clone(), admission.clone());
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let r = async {
+                let conn = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming)
+                    .await
+                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+                    .map_err(std::io::Error::other)?;
+                let left = PROOF_TIMEOUT.saturating_sub(started.elapsed());
+                tokio::time::timeout(left, streams(conn, ours, expected))
+                    .await
+                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+            }
+            .await;
+            if let Ok(stream) = r {
+                let conn = stream.conn.clone();
+                let _ = out.send(stream).await;
+                conn.closed().await;
+            }
+            let mut a = admission.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(n) = a.per_scope.get_mut(&s) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    a.per_scope.remove(&s);
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Two carriers joined in memory, one datagram in `lose_every` lost on
+    /// the way from `a` (0: none); every datagram checked for its size.
+    fn pair(
+        a: SocketAddr,
+        b: SocketAddr,
+        lose_every: usize,
+    ) -> (Arc<QuicCarrier>, Arc<QuicCarrier>, Arc<Mutex<usize>>) {
+        let (ca, mut out_a) = QuicCarrier::new(a.port(), Md4Hash([0xA1; 16])).unwrap();
+        let (cb, mut out_b) = QuicCarrier::new(b.port(), Md4Hash([0xB2; 16])).unwrap();
+        let (ca, cb) = (Arc::new(ca), Arc::new(cb));
+        let sent_by_b: Arc<Mutex<usize>> = Arc::default();
+        {
+            let to_b = cb.clone();
+            tokio::spawn(async move {
+                let mut n = 0;
+                while let Some((d, _)) = out_a.recv().await {
+                    assert!(d.len() <= MAX_DATAGRAM as usize, "{} bytes", d.len());
+                    n += 1;
+                    if lose_every != 0 && n % lose_every == 0 {
+                        continue;
+                    }
+                    to_b.deliver(a, &d);
+                }
+            });
+            let (to_a, sent) = (ca.clone(), sent_by_b.clone());
+            tokio::spawn(async move {
+                while let Some((d, _)) = out_b.recv().await {
+                    assert!(d.len() <= MAX_DATAGRAM as usize);
+                    *sent.lock().unwrap() += 1;
+                    to_a.deliver(b, &d);
+                }
+            });
+        }
+        (ca, cb, sent_by_b)
+    }
+
+    const A: &str = "198.51.100.1:4672";
+    const B: &str = "203.0.113.2:4672";
+
+    /// A megabyte each way through a link losing one datagram in ten, the
+    /// dialled side expecting the dialler (Retry and all), the proofs
+    /// naming each other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_megabyte_each_way_over_a_lossy_link() {
+        let (a, b): (SocketAddr, SocketAddr) = (A.parse().unwrap(), B.parse().unwrap());
+        let (ca, cb, _) = pair(a, b, 10);
+        cb.expect(a, Some(Md4Hash([0xA1; 16])), Duration::from_secs(180));
+        let accept = tokio::spawn({
+            let cb = cb.clone();
+            async move { cb.accept().await.unwrap() }
+        });
+        let mut s = ca.dial(b, Md4Hash([0xB2; 16])).await.unwrap();
+        let mut r = accept.await.unwrap();
+        assert_eq!(s.peer_hash(), Md4Hash([0xB2; 16]));
+        assert_eq!(r.peer_hash(), Md4Hash([0xA1; 16]));
+        let data: Vec<u8> = (0..1 << 20).map(|i| (i * 7 % 251) as u8).collect();
+        let (d1, d2) = (data.clone(), data.clone());
+        let w1 = tokio::spawn(async move {
+            s.write_all(&d1).await.unwrap();
+            let mut got = vec![0u8; 1 << 20];
+            s.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, d1);
+            s
+        });
+        r.write_all(&d2).await.unwrap();
+        let mut got = vec![0u8; 1 << 20];
+        r.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, data);
+        let _s = tokio::time::timeout(Duration::from_secs(60), w1)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// An Initial from an address no rendezvous announced is dropped, and
+    /// nothing goes back; a proof naming another peer fails the dial.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unexpected_peers_and_wrong_proofs() {
+        let (a, b): (SocketAddr, SocketAddr) = (A.parse().unwrap(), B.parse().unwrap());
+        let (ca, cb, sent_by_b) = pair(a, b, 0);
+        let r = tokio::time::timeout(Duration::from_secs(3), ca.dial(b, Md4Hash([0xB2; 16]))).await;
+        assert!(r.is_err() || r.unwrap().is_err());
+        assert_eq!(
+            *sent_by_b.lock().unwrap(),
+            0,
+            "no Retry, no reset: nothing sent back"
+        );
+        cb.expect(a, None, Duration::from_secs(180));
+        let e = ca.dial(b, Md4Hash([0x99; 16])).await;
+        assert!(e.is_err(), "its proof names another peer");
+    }
+
+    /// Anything from an address with neither a connection nor an
+    /// announcement is dropped before quinn sees it.
+    #[tokio::test]
+    async fn the_gate() {
+        let (c, _out) = QuicCarrier::new(4672, Md4Hash([1; 16])).unwrap();
+        let x: SocketAddr = "192.0.2.9:4672".parse().unwrap();
+        let initial = [0xC3u8, 0, 0, 0, 1, 8, 1, 2, 3, 4, 5, 6, 7, 8];
+        let short = [0x43u8, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        assert!(!c.deliver(x, &initial));
+        assert!(!c.deliver(x, &short));
+        c.expect(x, None, Duration::from_secs(1));
+        assert!(c.deliver(x, &initial));
+        assert!(!c.deliver(x, &short), "no connection yet");
+        assert!(
+            !c.deliver("192.0.2.10:4672".parse().unwrap(), &short),
+            "another IP"
+        );
+        c.open_for(Duration::from_secs(1));
+        assert!(c.deliver("192.0.2.11:1".parse().unwrap(), &initial));
+    }
+
+    /// A peer that opens no stream of its own and answers on ours (aMule
+    /// 3.2.0): its proof and data are read there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_answering_on_our_stream() {
+        let (a, b): (SocketAddr, SocketAddr) = (A.parse().unwrap(), B.parse().unwrap());
+        let (ca, mut out_a) = QuicCarrier::new(a.port(), Md4Hash([0xA1; 16])).unwrap();
+        let ca = Arc::new(ca);
+        // The legacy peer: a bare quinn endpoint on the same kind of socket.
+        let (out_tx, mut out_b) = mpsc::unbounded_channel();
+        let (in_tx, in_rx) = mpsc::channel(64);
+        let socket = Arc::new(FrameSocket {
+            local: b,
+            inbound: Mutex::new(in_rx),
+            outbound: out_tx,
+        });
+        let (server, _) = configs().unwrap();
+        let mut ec = quinn::EndpointConfig::default();
+        ec.max_udp_payload_size(MAX_DATAGRAM).unwrap();
+        let legacy = quinn::Endpoint::new_with_abstract_socket(
+            ec,
+            Some(server),
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+        tokio::spawn(async move {
+            while let Some((d, _)) = out_a.recv().await {
+                let _ = in_tx.send((d, a)).await;
+            }
+        });
+        {
+            let to_a = ca.clone();
+            tokio::spawn(async move {
+                while let Some((d, _)) = out_b.recv().await {
+                    to_a.deliver(b, &d);
+                }
+            });
+        }
+        tokio::spawn(async move {
+            let conn = legacy.accept().await.unwrap().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let mut proof = [0u8; 37];
+            recv.read_exact(&mut proof).await.unwrap();
+            send.write_all(&ed2k_peer_proof(
+                Md4Hash([0xB2; 16]),
+                Some(Md4Hash([0xA1; 16])),
+            ))
+            .await
+            .unwrap();
+            send.write_all(b"legacy").await.unwrap();
+            let mut got = [0u8; 2];
+            recv.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"ok");
+            send.finish().unwrap();
+            conn.closed().await;
+        });
+        let mut s = ca.dial(b, Md4Hash([0xB2; 16])).await.unwrap();
+        let mut got = [0u8; 6];
+        s.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"legacy");
+        s.write_all(b"ok").await.unwrap();
+        s.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}

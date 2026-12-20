@@ -47,6 +47,27 @@ pub const ANSWER_WINDOW: Duration = Duration::from_secs(60);
 /// A failed punch is remembered this long for the fallback.
 pub const FAILED_FOR: Duration = Duration::from_secs(10 * 60);
 
+/// Our key frame goes to an endpoint at most this often.
+pub const KEY_FRAME_EVERY: Duration = Duration::from_secs(10);
+
+/// When our key frame last went to each endpoint (at most 256).
+#[derive(Debug, Default)]
+pub struct KeyFrames(HashMap<SocketAddr, Instant>);
+
+impl KeyFrames {
+    /// Whether ours may go to `to` now (once per endpoint every
+    /// [`KEY_FRAME_EVERY`]); taken if so.
+    pub fn due(&mut self, to: SocketAddr, now: Instant) -> bool {
+        self.0
+            .retain(|_, t| now.duration_since(*t) < KEY_FRAME_EVERY);
+        if self.0.contains_key(&to) || self.0.len() >= 256 {
+            return false;
+        }
+        self.0.insert(to, now);
+        true
+    }
+}
+
 /// A sliding one-minute budget.
 #[derive(Debug, Default)]
 struct PerMinute(VecDeque<Instant>);
@@ -736,6 +757,18 @@ mod tests {
         h.info(&info(0x56, None, 4672), |_| false, t);
         assert!(h.punched(moved, t));
         assert!(h.take_redials().is_empty(), "the target dials back instead");
+    }
+
+    /// Our key frame: once per endpoint every 10 s.
+    #[test]
+    fn key_frames_are_paced() {
+        let t = Instant::now();
+        let a: SocketAddr = "192.0.2.1:4672".parse().unwrap();
+        let mut k = KeyFrames::default();
+        assert!(k.due(a, t));
+        assert!(!k.due(a, t + Duration::from_secs(9)));
+        assert!(k.due("192.0.2.2:4672".parse().unwrap(), t));
+        assert!(k.due(a, t + KEY_FRAME_EVERY));
     }
 }
 

@@ -263,6 +263,39 @@ impl UtpCarrier {
         Some(k.0)
     }
 
+    /// A key frame from `from` (`OP_NATT_FRAME_KEY`, NatKeyFrame.h): the
+    /// hash to obfuscate our frames to it with. Taken only from an address
+    /// a rendezvous announced (the gate expects it), and only while no
+    /// hash keys that endpoint: a server-vouched one, or the identity we
+    /// dialled, outranks it; nothing authenticates the frame. It never
+    /// makes a stream count as obfuscated. `true` when taken.
+    pub fn key_frame(&self, from: SocketAddr, hash: Md4Hash) -> bool {
+        let now = Instant::now();
+        if !self
+            .gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allows(from.ip(), now)
+        {
+            return false;
+        }
+        let mut p = self.peers();
+        p.keys.retain(|_, (_, until)| *until > now);
+        if p.keys.contains_key(&from) {
+            return false;
+        }
+        p.keys.insert(from, (hash, now + KEY_FOR));
+        true
+    }
+
+    /// Whether a stream from `peer` is still in its handshake and its SYN
+    /// came plain: our key frame goes ahead of our answer, so a dialler
+    /// that did not know our hash can switch.
+    pub fn answering_plain_syn(&self, peer: SocketAddr) -> bool {
+        let p = self.peers();
+        p.syn_obfuscated.get(&peer) == Some(&false) && p.pending.contains_key(&peer)
+    }
+
     fn know(&self, peer: SocketAddr) {
         self.peers().known.insert(peer, Instant::now() + KNOWN_FOR);
     }
@@ -512,5 +545,26 @@ mod tests {
         w.send(&p, Priority::Standard).await.unwrap();
         assert_eq!(r.recv().await.unwrap().unwrap(), p);
         assert!(!w.is_obfuscated() && !server.await.unwrap());
+    }
+
+    /// A key frame keys an endpoint a rendezvous announced that no hash
+    /// keys yet; never one already keyed, nor one from an address nobody
+    /// announced.
+    #[tokio::test]
+    async fn key_frames_key_only_announced_unkeyed_endpoints() {
+        let (c, _out) = UtpCarrier::new(0).unwrap();
+        let a: SocketAddr = "192.0.2.1:4672".parse().unwrap();
+        let b: SocketAddr = "192.0.2.2:4672".parse().unwrap();
+        assert!(!c.key_frame(a, Md4Hash([1; 16])), "not announced");
+        c.expect(a.ip(), Duration::from_secs(30));
+        c.expect(b.ip(), Duration::from_secs(30));
+        assert!(c.key_frame(a, Md4Hash([1; 16])));
+        assert_eq!(c.key_of(a), Some(Md4Hash([1; 16])));
+        c.key(b, Md4Hash([2; 16]));
+        assert!(
+            !c.key_frame(b, Md4Hash([3; 16])),
+            "a vouched hash outranks it"
+        );
+        assert_eq!(c.key_of(b), Some(Md4Hash([2; 16])));
     }
 }

@@ -1657,6 +1657,7 @@ pub async fn run(
     // The ed2k-server LowID hole punch, and the server the queue was last
     // told we are on.
     let mut natt = crate::natt::HolePunch::default();
+    let mut key_frames = crate::natt::KeyFrames::default();
     // `NatCallbackAwaitsServerKey`, checked at most every 30 s.
     let mut next_key_check = Instant::now();
     let mut queue_server: Option<(SocketAddr, bool)> = None;
@@ -2150,8 +2151,20 @@ pub async fn run(
             // uTP's datagrams, framed and keyed for their peer.
             d = async { match &mut utp_out { Some(o) => o.recv().await, None => std::future::pending().await } } => {
                 if let (Some((dg, to)), Some(p), Some(u)) = (d, &udp_port, &utp) {
-                    natt.punches.sent_to(to, Instant::now());
-                    p.send_utp(&dg, to, u.key_of(to), public_ip, c.obfuscation.required()).await;
+                    let now = Instant::now();
+                    natt.punches.sent_to(to, now);
+                    let key = u.key_of(to);
+                    // Our key frame, obfuscated with the peer's hash, ahead
+                    // of our SYN or of our answer to a plain SYN, so the
+                    // stream is obfuscated from its start (NatKeyFrame.h);
+                    // once per endpoint every 10 s, never plain.
+                    if let (Some(k), Some(ip)) = (key, public_ip) {
+                        let syn = dg.first() == Some(&0x41);
+                        if (syn || u.answering_plain_syn(to)) && key_frames.due(to, now) {
+                            p.send_key_frame(to, c.user_hash, k, ip).await;
+                        }
+                    }
+                    p.send_utp(&dg, to, key, public_ip, c.obfuscation.required()).await;
                 }
             }
             // The hole punch's punches and dial-backs, when due.

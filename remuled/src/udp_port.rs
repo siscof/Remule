@@ -188,6 +188,21 @@ pub fn utp_frame(
     }
 }
 
+/// Our key frame for `to` (`OP_NATT_FRAME_KEY`: our user hash), obfuscated
+/// with its hash `key` and our IP; never plain, so none without both.
+pub fn key_frame(ours: Md4Hash, key: Md4Hash, public_ip: Ipv4Addr) -> Vec<u8> {
+    let f = natt::frame(natt::frame::KEY, &ours.0);
+    udp::encrypt_client(
+        &f,
+        &ClientKey::Ed2k {
+            receiver: key,
+            sender_ip: public_ip.into(),
+        },
+        VerifyKeys::default(),
+        &mut rand::thread_rng(),
+    )
+}
+
 /// The datagram to send for `d`: obfuscated for its user hash when asked
 /// and our public IP is known (`EncryptSendClient` keys with it), plain
 /// otherwise. `true` when obfuscated.
@@ -314,6 +329,26 @@ impl UdpPort {
         }
     }
 
+    /// Send our key frame ([`key_frame`]) to `to`.
+    pub async fn send_key_frame(
+        &self,
+        to: SocketAddr,
+        ours: Md4Hash,
+        key: Md4Hash,
+        public_ip: Ipv4Addr,
+    ) {
+        let SocketAddr::V4(to) = remule_net::unmap(to) else {
+            return;
+        };
+        send_to(
+            (&self.socket, self.ipv6),
+            &self.route,
+            &key_frame(ours, key, public_ip),
+            to,
+        )
+        .await;
+    }
+
     /// Send an eD2k client datagram.
     pub async fn send_ed2k(&self, d: &UdpOut, public_ip: Option<Ipv4Addr>) {
         let (bytes, obfuscated) = encode(d, public_ip);
@@ -384,13 +419,27 @@ async fn receive(
         match sort(datagram, from, user_hash) {
             // NAT-T: uTP to its carrier; the frames not served are
             // dropped.
-            Sorted::Natt(frame, obfuscated) => {
-                if let (Some((natt::frame::UTP, dg)), Some(c)) = (natt::split(&frame), &utp) {
+            Sorted::Natt(frame, obfuscated) => match (natt::split(&frame), &utp) {
+                (Some((natt::frame::UTP, dg)), Some(c)) => {
                     c.deliver(SocketAddr::V4(from), dg, obfuscated);
-                } else if trace {
+                }
+                // A key frame, plain (eMuleAI without a key) or not.
+                (Some((natt::frame::KEY, payload)), Some(c)) => {
+                    if let Some(h) = natt::key_frame_hash(payload) {
+                        let taken = c.key_frame(SocketAddr::V4(from), h);
+                        if trace {
+                            eprintln!(
+                                "udp <- {from} key frame {}",
+                                if taken { "taken" } else { "ignored" }
+                            );
+                        }
+                    }
+                }
+                _ if trace => {
                     eprintln!("udp <- {from} NAT-T frame {:?} dropped", frame.get(1));
                 }
-            }
+                _ => {}
+            },
             Sorted::Ed2k(d) => {
                 count(&overhead, Dir::Down, &d.payload, n);
                 if trace {
@@ -434,6 +483,21 @@ fn count(o: &Overhead, dir: Dir, payload: &[u8], wire: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Our key frame reads, with the receiver's hash and our IP, as an
+    /// obfuscated NAT-T key frame naming our hash.
+    #[test]
+    fn our_key_frame_reads_as_one() {
+        let (ours, theirs) = (Md4Hash([0x11; 16]), Md4Hash([0x22; 16]));
+        let ip = Ipv4Addr::new(203, 0, 113, 9);
+        let bytes = key_frame(ours, theirs, ip);
+        let Sorted::Natt(f, true) = sort(&bytes, SocketAddrV4::new(ip, 4672), theirs) else {
+            panic!()
+        };
+        let (ty, payload) = natt::split(&f).unwrap();
+        assert_eq!(ty, natt::frame::KEY);
+        assert_eq!(natt::key_frame_hash(payload), Some(ours));
+    }
 
     /// Lugdunum's UDP forward is taken only from our server's IP, opened
     /// with its key, and only as `OP_NAT_CALLBACKREQUESTED_UDP`.

@@ -432,3 +432,39 @@ fn rendezvous_requests_through_a_buddy() {
     let a = none.relay_reask(asker, [1; 16], &r(0x80).ping(), t0);
     assert!(matches!(&a[..], [Action::SendUdp(_)]));
 }
+
+/// The served node: a rendezvous our buddy forwards is handed on as one,
+/// never as a reask (which would answer `OP_FILENOTFOUND`); a zero file
+/// hash without `0xA0` is dropped.
+#[test]
+fn our_buddy_forwards_a_rendezvous() {
+    use ed2k_peer::natt::Rendezvous;
+    use ed2k_peer::packets::reask_callback_tcp;
+    let t0 = Instant::now();
+    let asker = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 4672);
+    let mut f = Buddies::new(ours());
+    f.set_kad_id(Some(UInt128::new(5)));
+    let addr = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4662);
+    f.offer(addr, 4672, Md4Hash([0x22; 16]), 0, 7, t0);
+    let answer = Hello::amule(Md4Hash([0x22; 16]), 0x0700_A8C0, 4662, "buddy");
+    f.packet(7, wire(answer.to_hello_answer().unwrap()), t0);
+    let request = Rendezvous {
+        user_hash: Md4Hash([0x44; 16]),
+        connect_options: 0x81,
+        file: Md4Hash([0x55; 16]),
+        tail: None,
+    };
+    let (_, work) = f.packet(7, wire(reask_callback_tcp(asker, &request.ping())), t0);
+    assert_eq!(
+        work,
+        vec![ForUploader::Rendezvous {
+            from: asker,
+            request
+        }]
+    );
+    let zero = [0u8; 20];
+    let (_, work) = f.packet(7, wire(reask_callback_tcp(asker, &zero)), t0);
+    assert!(work.is_empty());
+    let s = f.view(t0).stats;
+    assert_eq!((s.own_rendezvous_received, s.own_reasks_received), (1, 0));
+}

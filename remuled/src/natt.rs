@@ -56,6 +56,37 @@ pub const WAKE_BURST: [Duration; 3] = [
     Duration::from_millis(1000),
 ];
 
+/// A rendezvous repeated to one endpoint this soon joins the one in flight.
+pub const RENDEZVOUS_JOIN: Duration = Duration::from_secs(20);
+/// One rendezvous per requester address this often.
+pub const RENDEZVOUS_PER_ADDRESS: Duration = Duration::from_secs(5);
+/// Rendezvous a minute, every requester together (apart from the server
+/// paths' actions).
+pub const RENDEZVOUS_PER_MINUTE: usize = 20;
+
+/// `ServedNatTTransports`: the NAT-T transports we serve, which our hello,
+/// our `0x51`, our Kad records and the served side's checks all declare
+/// alike: uTP while its carrier runs.
+pub fn served_natt_transports(utp: bool) -> u8 {
+    if utp {
+        ed2k_peer::natt::transport::UTP
+    } else {
+        0
+    }
+}
+
+/// What a served node does with a request (a forwarded rendezvous, or a
+/// direct request).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServedAction {
+    /// Expect the requester and punch it; it dials.
+    Punch(SocketAddr),
+    /// Tell it, with a failure frame of this reason.
+    Fail(u8),
+    /// Nothing, not even a frame.
+    Drop(&'static str),
+}
+
 /// A failed punch is remembered this long for the fallback.
 pub const FAILED_FOR: Duration = Duration::from_secs(10 * 60);
 
@@ -186,8 +217,12 @@ pub struct Vouched {
     pub hash: Option<Md4Hash>,
     /// The peer's crypt options, when the frame told them.
     pub crypt: Option<u8>,
-    /// We dial it (our request's answer); else we wait and dial back.
+    /// We dial it (our request's answer); else we wait.
     pub requester: bool,
+    /// Waiting, we dial back when it has not connected 5 s after its
+    /// punch (the server punch's target); never where only the requester
+    /// dials (the Kad buddy and direct paths' served side).
+    pub dial_back: bool,
     /// The LowID source we dial there, when we dial a source.
     pub low_id: Option<u32>,
     /// Dialled again at the port its punch came from.
@@ -368,6 +403,10 @@ pub struct HolePunch {
     dial_backs: HashMap<SocketAddr, (Instant, DialBack)>,
     /// Sources to dial again where their punch came from.
     redials: Vec<Redial>,
+    /// The rendezvous served lately: by endpoint, and by address.
+    served_endpoints: HashMap<SocketAddr, Instant>,
+    served_addresses: HashMap<std::net::IpAddr, Instant>,
+    served_minute: PerMinute,
     /// Wakes waiting for their `0x61`, by requester ID: until when, and the
     /// forward to dial if none comes.
     wakes: HashMap<u32, (Instant, NatCallbackForward)>,
@@ -428,6 +467,7 @@ impl HolePunch {
                     hash,
                     crypt,
                     requester: true,
+                    dial_back: false,
                     low_id: ours.then_some(requester_id),
                     redialled: false,
                     // As long as its rendezvous: keep-open punches stay keyed.
@@ -536,6 +576,7 @@ impl HolePunch {
                 hash: Some(i.user_hash),
                 crypt: i.peer_crypt,
                 requester: ours.is_some(),
+                dial_back: true,
                 low_id: ours,
                 redialled: false,
                 until: now + EXPECTED_FOR,
@@ -665,7 +706,7 @@ impl HolePunch {
                 });
             }
         }
-        if !v.requester && !self.connected.contains_key(&ep) {
+        if !v.requester && v.dial_back && !self.connected.contains_key(&ep) {
             self.dial_backs.insert(
                 ep,
                 (
@@ -779,6 +820,7 @@ impl HolePunch {
                 hash: f.user_hash,
                 crypt: f.crypt,
                 requester: true,
+                dial_back: false,
                 low_id: None,
                 redialled: false,
                 until: now + RENDEZVOUS_FOR,
@@ -818,6 +860,65 @@ impl HolePunch {
     pub fn next_counter(&mut self) -> u32 {
         self.counter += 1;
         self.counter
+    }
+
+    /// The served side of the Kad buddy rendezvous (and of the direct
+    /// path, `sweep` off: its request came straight from the requester's
+    /// mapping): a requester at `from` declaring `theirs` NAT-T transports,
+    /// with `hash` and `crypt` (connect options). We serve `ours`.
+    /// Refused addresses are ignored; no transport in common, a frame
+    /// (reason 1); a repeat to the endpoint within 20 s joins the one in
+    /// flight; one per address every 5 s and 20 a minute in all, else a
+    /// frame (reason 2). Taken: the requester is expected, keyed with its
+    /// hash when it takes obfuscation, and punched; we never dial (no
+    /// dial-back), the requester does.
+    #[allow(clippy::too_many_arguments)]
+    pub fn serve(
+        &mut self,
+        from: SocketAddr,
+        theirs: u8,
+        ours: u8,
+        hash: Md4Hash,
+        crypt: u8,
+        refused: impl Fn(SocketAddr) -> bool,
+        now: Instant,
+    ) -> ServedAction {
+        use ed2k_peer::natt::failure;
+        self.expire(now);
+        if refused(from) {
+            return ServedAction::Drop("refused address");
+        }
+        if theirs & ours == 0 {
+            return ServedAction::Fail(failure::NO_SHARED_TRANSPORT);
+        }
+        self.served_endpoints
+            .retain(|_, t| now.duration_since(*t) < RENDEZVOUS_JOIN);
+        self.served_addresses
+            .retain(|_, t| now.duration_since(*t) < RENDEZVOUS_PER_ADDRESS);
+        if self.served_endpoints.contains_key(&from) {
+            return ServedAction::Drop("joins the rendezvous in flight");
+        }
+        if self.served_addresses.contains_key(&from.ip())
+            || !self.served_minute.take(RENDEZVOUS_PER_MINUTE, now)
+        {
+            return ServedAction::Fail(failure::REFUSED_FOR_NOW);
+        }
+        self.served_endpoints.insert(from, now);
+        self.served_addresses.insert(from.ip(), now);
+        self.expected.insert(
+            from,
+            Vouched {
+                hash: Some(hash),
+                crypt: Some(crypt),
+                requester: false,
+                dial_back: false,
+                low_id: None,
+                redialled: false,
+                until: now + EXPECTED_FOR,
+            },
+        );
+        self.punches.start(from, Vec::new(), now);
+        ServedAction::Punch(from)
     }
 
     /// The redials owed ([`Redial`]).
@@ -1280,6 +1381,70 @@ mod tests {
             h.vouched(ep).and_then(|(_, v)| v.key()),
             Some(Md4Hash([0x33; 16]))
         );
+    }
+
+    /// The served side: punched and expected, never dialled back; no shared
+    /// transport, or over the limits, a frame; a repeat joins; a refused
+    /// address nothing.
+    #[test]
+    fn a_rendezvous_is_served_by_punching_only() {
+        use ed2k_peer::natt::{failure, transport};
+        let t = Instant::now();
+        let h = Md4Hash([0x44; 16]);
+        let ep: SocketAddr = "203.0.113.9:4672".parse().unwrap();
+        let utp = served_natt_transports(true);
+        assert_eq!(served_natt_transports(false), 0);
+        let mut n = HolePunch::default();
+        assert_eq!(
+            n.serve(ep, transport::UTP, utp, h, 0x01, |_| false, t),
+            ServedAction::Punch(ep)
+        );
+        assert!(n.punches.runs(ep, t));
+        assert_eq!(n.vouched(ep).and_then(|(_, v)| v.key()), Some(h));
+        assert!(n.punched(ep, t));
+        assert!(
+            n.dial_backs_due(t + DIAL_BACK_AFTER).is_empty(),
+            "the requester dials"
+        );
+        assert!(
+            matches!(
+                n.serve(ep, transport::UTP, utp, h, 1, |_| false, t),
+                ServedAction::Drop(_)
+            ),
+            "joins"
+        );
+        let other: SocketAddr = "203.0.113.9:4673".parse().unwrap();
+        assert_eq!(
+            n.serve(other, transport::UTP, utp, h, 1, |_| false, t),
+            ServedAction::Fail(failure::REFUSED_FOR_NOW),
+            "one per address every 5 s"
+        );
+        assert_eq!(
+            n.serve(
+                "198.51.100.3:4672".parse().unwrap(),
+                transport::QUIC,
+                utp,
+                h,
+                1,
+                |_| false,
+                t
+            ),
+            ServedAction::Fail(failure::NO_SHARED_TRANSPORT)
+        );
+        assert!(matches!(
+            n.serve(other, transport::UTP, utp, h, 1, |_| true, t),
+            ServedAction::Drop(_)
+        ));
+        let mut n = HolePunch::default();
+        let mut taken = 0;
+        for i in 0..25u8 {
+            let a = SocketAddr::from((Ipv4Addr::new(198, 51, 100, i + 1), 4672));
+            taken += matches!(
+                n.serve(a, transport::UTP, utp, h, 1, |_| false, t),
+                ServedAction::Punch(_)
+            ) as usize;
+        }
+        assert_eq!(taken, RENDEZVOUS_PER_MINUTE);
     }
 }
 

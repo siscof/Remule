@@ -911,14 +911,18 @@ pub async fn run_with(
                     // the upload side.
                     NetEvent::Packet(c, p) if buddies.owns(c) => {
                         let (mut a, work) = buddies.packet(c, p, now);
-                        if let Some(up) = uploader.as_mut() {
-                            for w in work {
-                                a.extend(match w {
-                                    ForUploader::CallBack { addr, file } => {
-                                        up.answer_callback(addr, file, now, &mut || queue.new_conn_id())
-                                    }
-                                    ForUploader::Reask { from, datagram } => up.udp_reask(from, &datagram, now),
-                                });
+                        for w in work {
+                            match (w, uploader.as_mut()) {
+                                (ForUploader::Rendezvous { from, request }, _) => {
+                                    a.push(Action::Report(Report::Rendezvous { from, request }));
+                                }
+                                (ForUploader::CallBack { addr, file }, Some(up)) => {
+                                    a.extend(up.answer_callback(addr, file, now, &mut || queue.new_conn_id()));
+                                }
+                                (ForUploader::Reask { from, datagram }, Some(up)) => {
+                                    a.extend(up.udp_reask(from, &datagram, now));
+                                }
+                                _ => {}
                             }
                         }
                         a

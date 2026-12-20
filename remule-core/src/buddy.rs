@@ -103,6 +103,12 @@ pub enum ForUploader {
         from: SocketAddrV4,
         datagram: Vec<u8>,
     },
+    /// A Kad buddy rendezvous request our buddy forwarded: the requester
+    /// at `from` (the endpoint the buddy saw) will dial us; punch it.
+    Rendezvous {
+        from: SocketAddrV4,
+        request: ed2k_peer::natt::Rendezvous,
+    },
 }
 
 /// `CBuddyStats`, the part the links count: the buddy we serve and our
@@ -131,6 +137,8 @@ pub struct BuddyStats {
     pub reask_bytes: u64,
     /// `OP_REASKCALLBACKUDP` not passed on: no buddy, another, too short.
     pub reasks_no_buddy: u64,
+    /// Rendezvous requests our buddy forwarded to us.
+    pub own_rendezvous_received: u64,
     /// Rendezvous requests passed on to the node we serve.
     pub rendezvous_relayed: u64,
     /// Rendezvous requests dropped: no NAT-T transport shared.
@@ -473,6 +481,17 @@ impl Buddies {
                             addr: SocketAddrV4::new(c.ip, c.tcp_port),
                             file: c.file,
                         });
+                    }
+                }
+                // A rendezvous request is no reask, and a payload with a
+                // zero file hash and no `0xA0` is malformed: neither is
+                // answered `OP_FILENOTFOUND`.
+                Ok(PeerPacket::ReaskCallbackTcp { from, ping })
+                    if ping.get(..16).is_some_and(|h| h == [0; 16]) =>
+                {
+                    if let Some(request) = ed2k_peer::natt::Rendezvous::parse(&ping) {
+                        self.stats.own_rendezvous_received += 1;
+                        callbacks.push(ForUploader::Rendezvous { from, request });
                     }
                 }
                 Ok(PeerPacket::ReaskCallbackTcp { from, ping }) => {

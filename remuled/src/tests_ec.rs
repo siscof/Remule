@@ -1608,6 +1608,7 @@ pub(crate) fn buddy_status() -> ec::BuddyStatus {
                 reask_bytes: 42,
                 reasks_no_buddy: 43,
                 rendezvous_relayed: 0,
+                own_rendezvous_received: 0,
                 rendezvous_no_shared_transport: 0,
                 reasks_mismatched: 44,
                 reasks_malformed: 45,

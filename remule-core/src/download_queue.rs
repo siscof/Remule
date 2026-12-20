@@ -598,6 +598,12 @@ pub enum Report {
     HolePunchRequest {
         low_id: u32,
     },
+    /// Our Kad buddy forwarded a rendezvous request: the requester at
+    /// `from` will dial us over a NAT-T transport.
+    Rendezvous {
+        from: SocketAddrV4,
+        request: ed2k_peer::natt::Rendezvous,
+    },
     /// A LowID source of our server connected to us, named by its ID: what
     /// we asked the server to reach it with is answered.
     LowIdConnected {

@@ -366,6 +366,7 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         | Report::HolePunchRequest { .. }
         | Report::CallbackRequest { .. }
         | Report::LowIdConnected { .. }
+        | Report::Rendezvous { .. }
         | Report::UtpConnected { .. }
         | Report::ChatCaptcha { .. }
         | Report::ChatCaptchaResult { .. } => return,
@@ -2533,6 +2534,44 @@ pub async fn run(
                     // A round that sent nothing does not count.
                     if !sent {
                         let _ = cmd.send(Command::HolePunchHeld(*low_id));
+                    }
+                }
+                // A Kad buddy rendezvous our buddy forwarded: the requester
+                // is punched and dials us; or told why not.
+                if let Report::Rendezvous { from, request } = &r {
+                    let now = Instant::now();
+                    let ours = crate::natt::served_natt_transports(utp.is_some());
+                    let a = natt.serve(
+                        SocketAddr::V4(*from),
+                        request.transports(),
+                        ours,
+                        request.user_hash,
+                        request.connect_options,
+                        |a| rendezvous_refused(&c, a, now),
+                        now,
+                    );
+                    debug!("[{:>5}s] Kad buddy rendezvous from {from}: {a:?}", start.elapsed().as_secs());
+                    let key = (request.connect_options & 0x01 != 0).then_some(request.user_hash);
+                    match a {
+                        crate::natt::ServedAction::Punch(udp) => {
+                            if let Some(u) = &utp {
+                                u.expect(udp.ip(), Duration::from_secs(180));
+                                if let Some(k) = key {
+                                    u.key(udp, k);
+                                }
+                            }
+                        }
+                        crate::natt::ServedAction::Fail(reason) => {
+                            if let Some(p) = &udp_port {
+                                key_ips.set_login_ip(public_ip);
+                                let ip = key_ips.for_peer(*from.ip(), now);
+                                if key.is_some() || !c.obfuscation.required() {
+                                    let f = UdpOut { to: *from, payload: ed2k_peer::natt::failure_frame(c.user_hash.0, reason), obfuscate_for: key };
+                                    p.send_ed2k(&f, ip).await;
+                                }
+                            }
+                        }
+                        crate::natt::ServedAction::Drop(_) => {}
                     }
                 }
                 // The LowID we asked the NAT callback for connected: no more

@@ -150,6 +150,9 @@ pub struct NatCallback {
     failed: HashMap<(u32, SocketAddr), Instant>,
     /// Reverses the pacer held back, oldest first.
     held_reverses: VecDeque<u32>,
+    /// When our last `0xA6` to our server went (a request, a copy or a
+    /// reverse).
+    last_sent: Option<Instant>,
 }
 
 impl NatCallback {
@@ -197,7 +200,16 @@ impl NatCallback {
                 hello: false,
             },
         );
+        self.last_sent = Some(now);
         true
+    }
+
+    /// Whether we sent our server an `0xA6` in the last 20 s: only then
+    /// does it send a wake by UDP (its quick path), which with requester
+    /// ID 0 comes from a client of another server.
+    pub fn sent_recently(&self, now: Instant) -> bool {
+        self.last_sent
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(20))
     }
 
     /// Our server can take no `0xA6` now (no UDP key for our IP, or its
@@ -236,6 +248,9 @@ impl NatCallback {
             }
             sent
         });
+        if !due.is_empty() {
+            self.last_sent = Some(now);
+        }
         due
     }
 
@@ -326,6 +341,7 @@ impl NatCallback {
     /// requests); a held one goes from [`NatCallback::reverses_due`].
     pub fn reverse(&mut self, requester: u32, now: Instant) -> bool {
         if self.pacer.take(0, now) {
+            self.last_sent = Some(now);
             return true;
         }
         if !self.held_reverses.contains(&requester) {
@@ -339,6 +355,9 @@ impl NatCallback {
         let mut out = Vec::new();
         while !self.held_reverses.is_empty() && self.pacer.take(0, now) {
             out.extend(self.held_reverses.pop_front());
+        }
+        if !out.is_empty() {
+            self.last_sent = Some(now);
         }
         out
     }

@@ -28,9 +28,6 @@ pub const TARGETS_WINDOW: Duration = Duration::from_secs(10 * 60);
 pub const PENDING_FOR: Duration = Duration::from_secs(30);
 pub const COOLDOWN: Duration = Duration::from_secs(10 * 60);
 pub const RETRY_EVERY: Duration = Duration::from_secs(30);
-/// A target that sent a cross-server request this recently reads a wake
-/// with requester ID 0 from its own server as one (see the wake).
-pub const SENT_RECENTLY: Duration = Duration::from_secs(20);
 
 #[derive(Debug)]
 struct Server {
@@ -62,7 +59,6 @@ pub struct CrossServer {
     pending: HashMap<(SocketAddr, u32), Pending>,
     cooldown: HashMap<(SocketAddr, u32), Instant>,
     last_try: HashMap<(SocketAddr, u32), Instant>,
-    last_sent: Option<Instant>,
 }
 
 impl CrossServer {
@@ -128,7 +124,6 @@ impl CrossServer {
             s.targets.push_back((low_id, now));
         }
         self.pending.insert(k, Pending { hash, sent: now });
-        self.last_sent = Some(now);
         true
     }
 
@@ -169,12 +164,6 @@ impl CrossServer {
             hash,
             crypt,
         })
-    }
-
-    /// Whether we sent a cross-server request in the last 20 s.
-    pub fn sent_recently(&self, now: Instant) -> bool {
-        self.last_sent
-            .is_some_and(|t| now.saturating_duration_since(t) < SENT_RECENTLY)
     }
 
     /// Whether a request to `server` waits for its answer.
@@ -239,7 +228,6 @@ mod tests {
             n += x.request(a, 100 + i, None, t + EVERY * (i * 3)) as usize;
         }
         assert_eq!(n, MAX_TARGETS);
-        assert!(x.sent_recently(t + EVERY * 87));
     }
 
     /// An answer: exactly 27 bytes, pending, with the hash source exchange

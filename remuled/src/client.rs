@@ -2555,9 +2555,18 @@ pub async fn run(
                     if d.payload.first() == Some(&(ed2k_types::Protocol::Edonkey as u8)) {
                         let f = ed2k_server::packets::NatCallbackForward::parse(&d.payload[2..]);
                         let ours = server_since.is_some_and(|(a, _)| a.ip() == std::net::IpAddr::V4(*d.from.ip()));
+                        let paths = match &server {
+                            Some(s) => {
+                                let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), cmd: &cmd };
+                                server_paths(&k)
+                            }
+                            None => crate::natt::ServerPaths::default(),
+                        };
+                        let requester = f.map_or(0, |f| f.requester_id);
+                        let kind = crate::natt::classify_forward(ours, false, d.payload.len() - 2, requester, paths, natt.callback.sent_recently(Instant::now()));
                         // Another server's: only an answer to a cross-server
                         // request of ours, never a forward to dial back.
-                        if !ours {
+                        if kind == crate::natt::ForwardKind::CrossAnswer {
                             let at = server_list.entries().iter()
                                 .find(|e| e.ip == Some(*d.from.ip()))
                                 .map(|e| SocketAddr::from((*d.from.ip(), e.port)));
@@ -2585,8 +2594,19 @@ pub async fn run(
                         }
                         if let (Some(f), Some(s), Some(p)) = (f, &server, &udp_port) {
                             let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), cmd: &cmd };
-                            match crate::natt::classify_forward(false, f.requester_id, server_paths(&k)) {
+                            match kind {
                                 crate::natt::ForwardKind::Drop(why) => debug!("callback from the server for {}: {why}", f.ip),
+                                crate::natt::ForwardKind::CrossTarget => {
+                                    let now = Instant::now();
+                                    if let (Some(udp), Some(u)) = (natt.cross_target(&f, c.obfuscation.required(), |a| rendezvous_refused(&c, a, now), now), &utp) {
+                                        u.expect(udp.ip(), Duration::from_secs(180));
+                                        if let (Some(h), true) = (f.user_hash, f.crypt.is_some_and(|c| c & 0x01 != 0)) {
+                                            u.key(udp, h);
+                                        }
+                                    }
+                                    debug!("[{:>5}s] cross-server callback target for {}", start.elapsed().as_secs(), f.ip);
+                                }
+                                crate::natt::ForwardKind::CrossAnswer => {}
                                 _ => nat_callback_forward(&k, p, &mut natt, &f, start).await,
                             }
                         }
@@ -3032,9 +3052,18 @@ pub async fn run(
                     Some(ServerEvent::NatCallbackRequested(f)) => {
                         if let (Some(s), Some(p)) = (&server, &udp_port) {
                             let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), cmd: &cmd };
-                            let kind = crate::natt::classify_forward(true, f.requester_id, server_paths(&k));
+                            let kind = crate::natt::classify_forward(true, true, 27, f.requester_id, server_paths(&k), natt.callback.sent_recently(Instant::now()));
                             if let crate::natt::ForwardKind::Drop(why) = kind {
                                 debug!("[{:>5}s] callback from the server for {}: {why}", start.elapsed().as_secs(), f.ip);
+                            } else if kind == crate::natt::ForwardKind::CrossTarget {
+                                let now = Instant::now();
+                                if let (Some(udp), Some(u)) = (natt.cross_target(&f, c.obfuscation.required(), |a| rendezvous_refused(&c, a, now), now), &utp) {
+                                    u.expect(udp.ip(), Duration::from_secs(180));
+                                    if let (Some(h), true) = (f.user_hash, f.crypt.is_some_and(|c| c & 0x01 != 0)) {
+                                        u.key(udp, h);
+                                    }
+                                }
+                                debug!("[{:>5}s] cross-server callback target for {}", start.elapsed().as_secs(), f.ip);
                             } else if kind == crate::natt::ForwardKind::Wake {
                                 let now = Instant::now();
                                 let keyed = f.user_hash.is_some() && f.crypt.is_some_and(|c| c & 0x01 != 0);

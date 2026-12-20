@@ -2421,15 +2421,22 @@ pub async fn run(
                 // Else, on a server whose NAT callback is active, an odd
                 // LowID's `OP_NAT_CALLBACKREQUEST` (even ones cannot answer).
                 if let Report::HolePunchRequest { low_id } = &r {
+                    // The server's own capability picks the path, the hole
+                    // punch first; its limits apply within it. After a punch
+                    // failed, one round takes the NAT callback where both run.
+                    let callback_now = server.as_ref().is_some_and(|s| {
+                        s.info().nat_callback_active
+                            && low_id & 1 == 1
+                            && (s.info().tcp_flags & ed2k_types::ed2k::server_tcp::flags::LOWID_HOLEPUNCH == 0
+                                || natt.falls_back(*low_id, Instant::now()))
+                    });
                     let sent = match (&server, &udp_port) {
-                        // The server's own capability picks the path; its
-                        // limits apply within it.
-                        (Some(s), _) if s.info().tcp_flags & ed2k_types::ed2k::server_tcp::flags::LOWID_HOLEPUNCH != 0 => {
+                        (Some(s), _) if !callback_now && s.info().tcp_flags & ed2k_types::ed2k::server_tcp::flags::LOWID_HOLEPUNCH != 0 => {
                             c.udp_port != 0
                                 && natt.request(*low_id, Instant::now())
                                 && s.send(ed2k_server::packets::lowid_holepunch_request(*low_id, c.udp_port)).await.is_ok()
                         }
-                        (Some(s), Some(p)) if s.info().nat_callback_active && low_id & 1 == 1 => {
+                        (Some(s), Some(p)) if callback_now => {
                             let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), cmd: &cmd };
                             match nat_callback_route(&k) {
                                 Some(route) if natt.callback.request(*low_id, Instant::now()) => {
@@ -2683,7 +2690,7 @@ pub async fn run(
                         }
                     }
                     Some(ServerEvent::HolePunchFail { target, reason }) => {
-                        if natt.failed(target) {
+                        if natt.failed(target, Instant::now()) {
                             debug!("[{:>5}s] the server cannot punch to {target} (reason {reason})", start.elapsed().as_secs());
                         }
                     }

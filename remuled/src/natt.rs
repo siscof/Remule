@@ -41,6 +41,11 @@ pub const EXPECTED_FOR: Duration = Duration::from_secs(30);
 pub const DIAL_BACK_AFTER: Duration = Duration::from_secs(5);
 /// The keepalive, roughly every 60 s.
 pub const KEEPALIVE_EVERY: Duration = Duration::from_secs(60);
+/// `kNatStepAnswerWindowMs`: a punch request that brought no `0x61` by
+/// then has failed, and the source's next round may take the NAT callback.
+pub const ANSWER_WINDOW: Duration = Duration::from_secs(60);
+/// A failed punch is remembered this long for the fallback.
+pub const FAILED_FOR: Duration = Duration::from_secs(10 * 60);
 
 /// A sliding one-minute budget.
 #[derive(Debug, Default)]
@@ -151,6 +156,11 @@ pub struct DialBack {
 #[derive(Debug, Default)]
 pub struct HolePunch {
     pending: HashMap<u32, Instant>,
+    /// Our requests still within their answer window.
+    answering: HashMap<u32, Instant>,
+    /// Targets whose punch failed (a `0x62`, or no `0x61` within the
+    /// window): their next round takes the NAT callback where it runs.
+    punch_failed: HashMap<u32, Instant>,
     requests: PerMinute,
     actions: PerMinute,
     recent: HashMap<Md4Hash, Instant>,
@@ -216,6 +226,18 @@ impl HolePunch {
     fn expire(&mut self, now: Instant) {
         self.pending
             .retain(|_, t| now.duration_since(*t) < PENDING_FOR);
+        let lapsed: Vec<u32> = self
+            .answering
+            .iter()
+            .filter(|(_, t)| now.duration_since(**t) >= ANSWER_WINDOW)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in lapsed {
+            self.answering.remove(&id);
+            self.punch_failed.insert(id, now);
+        }
+        self.punch_failed
+            .retain(|_, t| now.duration_since(*t) < FAILED_FOR);
         self.recent
             .retain(|_, t| now.duration_since(*t) < DUPLICATE_FOR);
         self.expected.retain(|_, v| v.until > now);
@@ -236,12 +258,26 @@ impl HolePunch {
             return false;
         }
         self.pending.insert(low_id, now);
+        self.answering.insert(low_id, now);
         true
     }
 
-    /// `OP_LOWID_HOLEPUNCH_FAIL`: the request for `target` is over.
-    pub fn failed(&mut self, target: u32) -> bool {
+    /// `OP_LOWID_HOLEPUNCH_FAIL`: the request for `target` is over, and
+    /// failed.
+    pub fn failed(&mut self, target: u32, now: Instant) -> bool {
+        if self.answering.remove(&target).is_some() {
+            self.punch_failed.insert(target, now);
+        }
         self.pending.remove(&target).is_some()
+    }
+
+    /// The contact order on a server that runs both paths: the hole punch
+    /// first; after it failed for `low_id` (a `0x62`, or its 60 s answer
+    /// window passed), the next round takes the NAT callback, and the one
+    /// after tries the punch again.
+    pub fn falls_back(&mut self, low_id: u32, now: Instant) -> bool {
+        self.expire(now);
+        self.punch_failed.remove(&low_id).is_some()
     }
 
     /// `HandleLowIdHolePunchInfo`. `refused` judges the peer's address (LAN,
@@ -271,6 +307,7 @@ impl HolePunch {
         self.recent.insert(i.user_hash, now);
         if let Some(id) = ours {
             self.pending.remove(&id);
+            self.answering.remove(&id);
         }
         self.expected.insert(
             udp,
@@ -490,8 +527,8 @@ mod tests {
             assert!(h.request(id, t));
         }
         assert!(!h.request(9, t), "eight in flight");
-        assert!(h.failed(3));
-        assert!(!h.failed(3));
+        assert!(h.failed(3, t));
+        assert!(!h.failed(3, t));
         assert!(h.request(9, t));
         assert!(h.request(10, t + PENDING_FOR), "the old ones expired");
         // Sixty a minute.
@@ -591,6 +628,28 @@ mod tests {
             Some(1),
             "a new login counts again"
         );
+    }
+
+    /// The fallback: a punch refused (`0x62`) or unanswered for 60 s makes
+    /// the source's next round take the NAT callback, once; an answered one
+    /// does not.
+    #[test]
+    fn a_failed_punch_falls_back_to_the_nat_callback() {
+        let t = Instant::now();
+        let mut h = HolePunch::default();
+        assert!(!h.falls_back(5, t));
+        assert!(h.request(5, t));
+        assert!(h.failed(5, t));
+        assert!(h.falls_back(5, t));
+        assert!(!h.falls_back(5, t), "once");
+        assert!(h.request(6, t));
+        assert!(!h.falls_back(6, t + Duration::from_secs(59)));
+        assert!(h.falls_back(6, t + ANSWER_WINDOW));
+        assert!(h.request(7, t));
+        let mut i = info(0x77, Some(7), 4672);
+        i.peer_ip = Ipv4Addr::new(192, 0, 2, 70);
+        assert!(matches!(h.info(&i, |_| false, t), InfoAction::Dial { .. }));
+        assert!(!h.falls_back(7, t + ANSWER_WINDOW));
     }
 }
 

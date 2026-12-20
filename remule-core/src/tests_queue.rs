@@ -3480,6 +3480,51 @@ fn a_servers_callback_request_is_dialled() {
     assert_eq!(server_callback(&q, to, Some(hash), 0x03, now), None);
 }
 
+/// The hole punch's source punched from a port its NAT moved: our dial to
+/// the named port, still in its handshake, gives way to one to the port
+/// the punch came from.
+#[test]
+fn a_moved_source_is_dialled_where_it_punched_from() {
+    use ed2k_server::packets::Source;
+    let (dir, _d, h, _q) = setup("q-redial");
+    let srv: SocketAddr = "198.51.100.50:4661".parse().unwrap();
+    let src = Source {
+        id: 5,
+        port: 4662,
+        crypt_options: None,
+        user_hash: None,
+        ipv6: None,
+    };
+    let mut c = config(&dir);
+    c.ours.id = 77;
+    c.server = Some((srv, true));
+    let mut q = DownloadQueue::new(c);
+    q.add_file(PartFile::create(&dir.temp(), "x", h.ed2k, SIZE).unwrap());
+    let now = Instant::now();
+    q.add_source(
+        h.ed2k,
+        Endpoint::from_server_as(&src, Some(srv)).unwrap(),
+        Origin::Server,
+        now,
+    );
+    let named: SocketAddr = "192.0.2.7:4672".parse().unwrap();
+    let moved: SocketAddr = "192.0.2.7:40001".parse().unwrap();
+    let hash = Md4Hash([0x5A; 16]);
+    let a = q.hole_punch_info(5, named, hash, Some(0x01), now);
+    let [Action::ConnectUtp { conn: first, .. }] = a[..] else {
+        panic!("{a:?}")
+    };
+    let a = q.hole_punch_redial(5, moved, hash, Some(0x01), now);
+    assert!(
+        matches!(a[..], [Action::Close { conn }, Action::ConnectUtp { addr, obfuscate_for: Some(k), .. }] if conn == first && addr == moved && k == hash),
+        "{a:?}"
+    );
+    assert!(
+        q.hole_punch_redial(6, moved, hash, None, now).is_empty(),
+        "another LowID"
+    );
+}
+
 /// `LocalAdvertisedModMiscOptions`: the uTP NAT-T bit in our hello only
 /// while we are LowID with uTP; the hello carries it.
 #[test]

@@ -151,6 +151,14 @@ pub enum Command {
         hash: Md4Hash,
         crypt: u8,
     },
+    /// The hole punch's source `low_id` punched from `udp`, another port
+    /// than the server named: dialled there too.
+    HolePunchRedial {
+        low_id: u32,
+        udp: SocketAddr,
+        hash: Md4Hash,
+        crypt: Option<u8>,
+    },
     /// The server we are on and whether it runs the hole punch (none: on
     /// none).
     SetServer(Option<(SocketAddr, bool)>),
@@ -1205,6 +1213,9 @@ pub async fn run_with(
                         }
                         _ => Vec::new(),
                     },
+                    Some(Command::HolePunchRedial { low_id, udp, hash, crypt }) => {
+                        queue.hole_punch_redial(low_id, udp, hash, crypt, now)
+                    }
                     Some(Command::SetServer(s)) => {
                         queue.set_server(s);
                         Vec::new()

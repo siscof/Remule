@@ -78,6 +78,10 @@ pub struct Vouched {
     pub crypt: Option<u8>,
     /// We dial it (our request's answer); else we wait and dial back.
     pub requester: bool,
+    /// The LowID source we dial there, when we dial a source.
+    pub low_id: Option<u32>,
+    /// Dialled again at the port its punch came from.
+    redialled: bool,
     until: Instant,
 }
 
@@ -152,6 +156,17 @@ pub struct DialBack {
     pub crypt: Option<u8>,
 }
 
+/// A source dialled again: its punch came from another port than the
+/// server named (its NAT moved it), which our dial to the named one never
+/// reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Redial {
+    pub low_id: u32,
+    pub udp: SocketAddr,
+    pub hash: Md4Hash,
+    pub crypt: Option<u8>,
+}
+
 /// The hole punch with one server.
 #[derive(Debug, Default)]
 pub struct HolePunch {
@@ -168,6 +183,8 @@ pub struct HolePunch {
     /// The punches to send.
     pub punches: PunchSet,
     dial_backs: HashMap<SocketAddr, (Instant, DialBack)>,
+    /// Sources to dial again where their punch came from.
+    redials: Vec<Redial>,
     /// The peers whose stream came: no dial-back for them.
     connected: HashMap<SocketAddr, Instant>,
     counter: u32,
@@ -206,7 +223,12 @@ impl HolePunch {
             .callback
             .forward(f, refused, || actions.take(ACTIONS_PER_MINUTE, now), now);
         if let ForwardAction::Dial {
-            udp, hash, crypt, ..
+            udp,
+            hash,
+            crypt,
+            requester_id,
+            ours,
+            ..
         } = a
         {
             self.expected.insert(
@@ -215,6 +237,8 @@ impl HolePunch {
                     hash,
                     crypt,
                     requester: true,
+                    low_id: ours.then_some(requester_id),
+                    redialled: false,
                     until: now + EXPECTED_FOR,
                 },
             );
@@ -315,6 +339,8 @@ impl HolePunch {
                 hash: Some(i.user_hash),
                 crypt: i.peer_crypt,
                 requester: ours.is_some(),
+                low_id: ours,
+                redialled: false,
                 until: now + EXPECTED_FOR,
             },
         );
@@ -423,6 +449,25 @@ impl HolePunch {
         };
         self.punches.punched_from(from);
         self.punches.stop(ep);
+        // The requester whose source punched from a moved port dials that
+        // port too, once.
+        if let (true, Some(low_id), false) = (v.requester, v.low_id, v.redialled) {
+            if from != ep && !self.connected.contains_key(&ep) {
+                if let Some(e) = self.expected.get_mut(&ep) {
+                    e.redialled = true;
+                }
+                let (hash, crypt) = match v.hash {
+                    Some(h) => (h, v.crypt),
+                    None => (Md4Hash([0; 16]), Some(0)),
+                };
+                self.redials.push(Redial {
+                    low_id,
+                    udp: from,
+                    hash,
+                    crypt,
+                });
+            }
+        }
         if !v.requester && !self.connected.contains_key(&ep) {
             self.dial_backs.insert(
                 ep,
@@ -448,6 +493,11 @@ impl HolePunch {
             self.punches.stop(ep);
             self.connected.insert(ep, now);
         }
+    }
+
+    /// The redials owed ([`Redial`]).
+    pub fn take_redials(&mut self) -> Vec<Redial> {
+        std::mem::take(&mut self.redials)
     }
 
     /// The dial-backs due.
@@ -650,6 +700,42 @@ mod tests {
         i.peer_ip = Ipv4Addr::new(192, 0, 2, 70);
         assert!(matches!(h.info(&i, |_| false, t), InfoAction::Dial { .. }));
         assert!(!h.falls_back(7, t + ANSWER_WINDOW));
+    }
+
+    /// The requester's source punches from another port than the server
+    /// named: dialled there, once; a punch from the named port, or the
+    /// target's side, owes none.
+    #[test]
+    fn a_punch_from_a_moved_port_is_dialled() {
+        let t = Instant::now();
+        let mut h = HolePunch::default();
+        assert!(h.request(5, t));
+        assert!(matches!(
+            h.info(&info(0x55, Some(5), 4672), |_| false, t),
+            InfoAction::Dial { .. }
+        ));
+        let moved: SocketAddr = "192.0.2.7:40001".parse().unwrap();
+        assert!(h.punched(moved, t));
+        assert_eq!(
+            h.take_redials(),
+            vec![Redial {
+                low_id: 5,
+                udp: moved,
+                hash: Md4Hash([0x55; 16]),
+                crypt: Some(1)
+            }]
+        );
+        assert!(h.punched("192.0.2.7:40002".parse().unwrap(), t));
+        assert!(h.take_redials().is_empty(), "once");
+        let mut h = HolePunch::default();
+        assert!(h.request(5, t));
+        h.info(&info(0x55, Some(5), 4672), |_| false, t);
+        assert!(h.punched("192.0.2.7:4672".parse().unwrap(), t));
+        assert!(h.take_redials().is_empty(), "the named port");
+        let mut h = HolePunch::default();
+        h.info(&info(0x56, None, 4672), |_| false, t);
+        assert!(h.punched(moved, t));
+        assert!(h.take_redials().is_empty(), "the target dials back instead");
     }
 }
 

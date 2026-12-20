@@ -2391,6 +2391,13 @@ pub async fn run(
                     // `OP_HOLEPUNCH`: the hole punch's, not the downloader's.
                     if d.payload.get(1) == Some(&(ed2k_types::ed2k::client_udp::Opcode::HolePunch as u8)) {
                         natt.punched(SocketAddr::V4(d.from), Instant::now());
+                        // A source whose NAT moved its port: dialled there.
+                        for r in natt.take_redials() {
+                            if let (Some(u), true) = (&utp, r.crypt.is_none_or(|c| c & 0x01 != 0) && r.hash.0 != [0; 16]) {
+                                u.key(r.udp, r.hash);
+                            }
+                            let _ = cmd.send(Command::HolePunchRedial { low_id: r.low_id, udp: r.udp, hash: r.hash, crypt: r.crypt });
+                        }
                         continue;
                     }
                     // Our server's NAT callback forward, server-way

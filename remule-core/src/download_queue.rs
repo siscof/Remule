@@ -1318,6 +1318,32 @@ impl DownloadQueue {
         crypt: Option<u8>,
         now: Instant,
     ) -> Vec<Action> {
+        self.dial_low_id(low_id, udp, hash, crypt, false, now)
+    }
+
+    /// The hole punch's source punched from another port than the server
+    /// named (its NAT moved it): dialled there, our dial to the named port
+    /// given up while still in its handshake.
+    pub fn hole_punch_redial(
+        &mut self,
+        low_id: u32,
+        udp: SocketAddr,
+        hash: Md4Hash,
+        crypt: Option<u8>,
+        now: Instant,
+    ) -> Vec<Action> {
+        self.dial_low_id(low_id, udp, hash, crypt, true, now)
+    }
+
+    fn dial_low_id(
+        &mut self,
+        low_id: u32,
+        udp: SocketAddr,
+        hash: Md4Hash,
+        crypt: Option<u8>,
+        replace: bool,
+        now: Instant,
+    ) -> Vec<Action> {
         let server = self.config.server.map(|(a, _)| a);
         let Some(id) = self
             .sources
@@ -1326,7 +1352,7 @@ impl DownloadQueue {
                 s.endpoint.low_id == Some(low_id)
                     && s.endpoint.low_server.is_some()
                     && s.endpoint.low_server == server
-                    && s.conn.is_none()
+                    && (s.conn.is_none() || (replace && s.state == SourceState::Connecting))
             })
             .filter(|(_, s)| {
                 self.files
@@ -1338,6 +1364,11 @@ impl DownloadQueue {
         else {
             return Vec::new();
         };
+        let mut out = Vec::new();
+        if let Some(old) = self.sources[&id].conn {
+            self.conns.remove(&old);
+            out.push(Action::Close { conn: old });
+        }
         let conn = self.id();
         let s = self.sources.get_mut(&id).unwrap();
         s.conn = Some(conn);
@@ -1355,11 +1386,12 @@ impl DownloadQueue {
         let supports = crypt.is_none_or(|c| c & crypt::SUPPORTED != 0);
         let obfuscate_for = (supports && self.config.obfuscation.supported()).then_some(hash);
         self.opened_in_interval += 1;
-        vec![Action::ConnectUtp {
+        out.push(Action::ConnectUtp {
             conn,
             addr: udp,
             obfuscate_for,
-        }]
+        });
+        out
     }
 
     /// The server we are on, and whether it runs the hole punch.

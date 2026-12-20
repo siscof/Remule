@@ -1822,6 +1822,7 @@ pub async fn run(
     dc.test_ips = c.test_ips.clone();
     dc.egress = c.egress.clone();
     dc.utp = utp.clone();
+    dc.quic = quic.clone();
     dc.chat = c.chat.clone();
     // `CryptoPaddingLenght`: at most this much random padding in an
     // obfuscated handshake.

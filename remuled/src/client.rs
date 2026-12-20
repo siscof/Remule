@@ -1663,6 +1663,9 @@ pub async fn run(
     // The ed2k-server LowID hole punch, and the server the queue was last
     // told we are on.
     let mut natt = crate::natt::HolePunch::default();
+    // `InvitesDirectNatTDial`: until when a type 6 record of ours with NAT-T
+    // transports may still be stored.
+    let mut direct_invite_until: Option<Instant> = None;
     let mut key_frames = crate::natt::KeyFrames::default();
     // The address each split peer sees our UDP at.
     let mut key_ips = crate::natt::KeyIps::default();
@@ -2305,7 +2308,7 @@ pub async fn run(
                     }
                     if let Some(route) = route {
                         for t in copies.into_iter().chain(reverses) {
-                            send_nat_callback_request(p, route, t, our_id).await;
+                            send_nat_callback_request(p, route, t, our_id, utp.as_deref()).await;
                         }
                     }
                 }
@@ -2662,7 +2665,7 @@ pub async fn run(
                             let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), cmd: &cmd };
                             match nat_callback_route(&k) {
                                 Some(route) if natt.callback.request(*low_id, Instant::now()) => {
-                                    send_nat_callback_request(p, route, *low_id, our_id).await;
+                                    send_nat_callback_request(p, route, *low_id, our_id, utp.as_deref()).await;
                                     true
                                 }
                                 _ => false,
@@ -2796,6 +2799,9 @@ pub async fn run(
                             let plain = crate::cross_server::request_bytes(*low_id, ours & 0x07, hash);
                             let bytes = ed2k_crypto::udp::encrypt_server(&plain, key, &mut rand::thread_rng());
                             p.add_server_key(*at.ip(), key);
+                            if let Some(u) = &utp {
+                                u.open_for(crate::natt::OPEN_AFTER_CALLBACK_REQUEST);
+                            }
                             p.send_raw(&bytes, SocketAddrV4::new(*at.ip(), port)).await;
                             debug!("[{:>5}s] cross-server callback asked of {at} for {low_id}", start.elapsed().as_secs());
                         }
@@ -4285,6 +4291,15 @@ pub async fn run(
                         let _ = cmd.send(Command::SetForeignServers { usable: foreign.0, keyless: foreign.1 });
                     }
                 }
+                // Our type 6 record invites direct NAT-T dials: anyone may open
+                // a uTP stream meanwhile.
+                if let (Some(u), Some(t)) = (&utp, direct_invite_until) {
+                    if Instant::now() < t {
+                        u.open_for(Duration::from_secs(30));
+                    } else {
+                        direct_invite_until = None;
+                    }
+                }
                 // `RecoverServerKeyUDP`: our server's NAT callback waits for
                 // its UDP key for our IP (none since our IP changed, or its
                 // obfuscated ping lost): its status ping brought forward.
@@ -4630,6 +4645,12 @@ pub async fn run(
                     let route = if reach.reachable() {
                         Some(SourceRoute::Open)
                     } else if let Some(udp_port) = k.handle.direct_callback().await {
+                        // A type 6 record with our NAT-T transports invites a
+                        // firewalled eMuleAI to dial us directly, with no
+                        // request first, for as long as nodes keep it (5 h).
+                        if utp.is_some() {
+                            direct_invite_until = Some(Instant::now() + crate::natt::DIRECT_INVITE_FOR);
+                        }
                         Some(SourceRoute::DirectCallback { udp_port })
                     } else {
                         own_buddy.map(|at| SourceRoute::Buddy {
@@ -5197,14 +5218,22 @@ fn server_entry<'a>(k: &NatCallbackCtx<'a>) -> Option<&'a ed2k_formats::server_m
 
 /// `OP_NAT_CALLBACKREQUEST` naming `target`, server-way obfuscated, from the
 /// client UDP socket (the server forwards the endpoint it came from).
+///
+/// Its target dials us before we are told who it is (the server tells
+/// only the target): a uTP stream is taken from anyone for 30 s after
+/// each one ("Who may open a uTP or QUIC stream").
 async fn send_nat_callback_request(
     p: &crate::udp_port::UdpPort,
     (to, key): (SocketAddrV4, u32),
     target: u32,
     our_id: u32,
+    utp: Option<&remule_net::utp::UtpCarrier>,
 ) {
     let plain = ed2k_server::packets::nat_callback_request(target, our_id);
     let bytes = ed2k_crypto::udp::encrypt_server(&plain, key, &mut rand::thread_rng());
+    if let Some(u) = utp {
+        u.open_for(crate::natt::OPEN_AFTER_CALLBACK_REQUEST);
+    }
     p.send_raw(&bytes, to).await;
 }
 
@@ -5265,7 +5294,7 @@ async fn nat_callback_forward(
     }
     if let (Some(id), Some(route)) = (plan.reverse, nat_callback_route(k)) {
         if natt.callback.reverse(id, now) {
-            send_nat_callback_request(p, route, id, k.our_id).await;
+            send_nat_callback_request(p, route, id, k.our_id, k.utp).await;
         }
     }
 }

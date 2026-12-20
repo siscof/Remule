@@ -87,6 +87,13 @@ pub enum ServedAction {
     Drop(&'static str),
 }
 
+/// After each `0xA6` we send, a uTP stream is taken from anyone this long:
+/// its target dials before we learn who it is.
+pub const OPEN_AFTER_CALLBACK_REQUEST: Duration = Duration::from_secs(30);
+/// Nodes keep a Kad source record this long (`KADEMLIAREPUBLISHTIMES`): a
+/// type 6 record of ours invites direct NAT-T dials so long after it went.
+pub const DIRECT_INVITE_FOR: Duration = Duration::from_secs(5 * 3600);
+
 /// A failed punch is remembered this long for the fallback.
 pub const FAILED_FOR: Duration = Duration::from_secs(10 * 60);
 

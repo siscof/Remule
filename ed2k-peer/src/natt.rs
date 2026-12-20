@@ -141,6 +141,104 @@ impl Rendezvous {
     }
 }
 
+/// The ALPN of a NAT-T QUIC connection.
+pub const QUIC_ALPN: &[u8] = b"ed2k-ai-natt-quic-v1";
+/// The TLS server name a dial sends; nobody checks it (eMuleAI and eMuleQt
+/// send `emuleai-natt`).
+pub const QUIC_SERVER_NAME: &str = "amule";
+
+/// CAPS options: what a peer serves.
+pub mod caps {
+    pub const DIRECT_CALLBACK: u8 = 0x08;
+    pub const QUIC: u8 = 0x40;
+    pub const UTP: u8 = 0x80;
+}
+
+/// An EAQC capability frame (CAPS `0x02`, CAPS_ACK `0x03`): `EAQC`, version
+/// 1, options, the sender's hash, the hash it expects of the recipient (0:
+/// anyone), and a file hash. 54 bytes; a receiver reads those and ignores
+/// what follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Eaqc {
+    pub options: u8,
+    pub sender: Md4Hash,
+    pub expected: Md4Hash,
+    pub file: Md4Hash,
+}
+
+pub const EAQC_SIZE: usize = 54;
+
+impl Eaqc {
+    pub fn encode(&self) -> [u8; EAQC_SIZE] {
+        let mut f = [0u8; EAQC_SIZE];
+        f[..4].copy_from_slice(b"EAQC");
+        f[4] = 1;
+        f[5] = self.options;
+        f[6..22].copy_from_slice(&self.sender.0);
+        f[22..38].copy_from_slice(&self.expected.0);
+        f[38..54].copy_from_slice(&self.file.0);
+        f
+    }
+
+    /// `DecodeEaqcFrame`: `None` when short, of another magic or version,
+    /// or expecting another recipient than `ours`.
+    pub fn decode(d: &[u8], ours: Md4Hash) -> Option<Eaqc> {
+        if d.len() < EAQC_SIZE || &d[..4] != b"EAQC" || d[4] != 1 {
+            return None;
+        }
+        let h = |i: usize| Md4Hash(d[i..i + 16].try_into().unwrap());
+        let expected = h(22);
+        if expected.0 != [0; 16] && expected != ours {
+            return None;
+        }
+        Some(Eaqc {
+            options: d[5],
+            sender: h(6),
+            expected,
+            file: h(38),
+        })
+    }
+
+    /// The CAPS_ACK to `self`: our options and hash, its sender expected,
+    /// its file echoed.
+    pub fn ack(&self, ours: Md4Hash, options: u8) -> Eaqc {
+        Eaqc {
+            options,
+            sender: ours,
+            expected: self.sender,
+            file: self.file,
+        }
+    }
+}
+
+/// The EAQN1 proof each side writes first on the QUIC stream it opens:
+/// `EAQN1`, its own hash, the hash of the peer it means (0: anyone).
+pub const PROOF_SIZE: usize = 37;
+
+pub fn proof(ours: Md4Hash, peer: Option<Md4Hash>) -> [u8; PROOF_SIZE] {
+    let mut p = [0u8; PROOF_SIZE];
+    p[..5].copy_from_slice(b"EAQN1");
+    p[5..21].copy_from_slice(&ours.0);
+    if let Some(h) = peer {
+        p[21..37].copy_from_slice(&h.0);
+    }
+    p
+}
+
+/// `ValidateEaqn1Proof`: the peer's proof, meaning us or anyone, and from
+/// `expected` when we know whom we meet. The sender's hash when valid.
+pub fn check_proof(p: &[u8], ours: Md4Hash, expected: Option<Md4Hash>) -> Option<Md4Hash> {
+    if p.len() < PROOF_SIZE || &p[..5] != b"EAQN1" {
+        return None;
+    }
+    let target = &p[21..37];
+    if target != [0; 16] && target != ours.0 {
+        return None;
+    }
+    let sender = Md4Hash(p[5..21].try_into().unwrap());
+    expected.is_none_or(|e| e == sender).then_some(sender)
+}
+
 /// The most a uTP or QUIC frame carries: with the envelope and the 8-byte
 /// obfuscation header the datagram fits the IPv6 minimum link, 1232 bytes.
 pub const MAX_PAYLOAD: usize = 1222;
@@ -186,6 +284,60 @@ mod tests {
         assert_eq!(key_frame_hash(&key), Some(Md4Hash([7; 16])));
         assert_eq!(key_frame_hash(&[0; 16]), None);
         assert_eq!(key_frame_hash(&[7; 15]), None);
+    }
+
+    #[test]
+    fn eaqc_frames_and_proofs() {
+        let ours = Md4Hash([1; 16]);
+        let caps = Eaqc {
+            options: caps::QUIC | caps::UTP,
+            sender: Md4Hash([2; 16]),
+            expected: ours,
+            file: Md4Hash([0; 16]),
+        };
+        let wire = caps.encode();
+        assert_eq!(&wire[..6], &[0x45, 0x41, 0x51, 0x43, 1, 0xC0]);
+        let mut longer = wire.to_vec();
+        longer.extend_from_slice(&[9, 9]);
+        assert_eq!(Eaqc::decode(&longer, ours), Some(caps), "the rest ignored");
+        assert_eq!(Eaqc::decode(&wire, Md4Hash([3; 16])), None, "for another");
+        let any = Eaqc {
+            expected: Md4Hash([0; 16]),
+            ..caps
+        };
+        assert_eq!(
+            Eaqc::decode(&any.encode(), Md4Hash([3; 16])),
+            Some(any),
+            "wildcard"
+        );
+        assert_eq!(Eaqc::decode(&wire[..53], ours), None);
+        let ack = caps.ack(ours, caps::UTP);
+        assert_eq!(
+            (ack.sender, ack.expected, ack.options),
+            (ours, Md4Hash([2; 16]), 0x80)
+        );
+        let p = proof(Md4Hash([2; 16]), Some(ours));
+        assert_eq!(&p[..5], b"EAQN1");
+        assert_eq!(
+            check_proof(&p, ours, Some(Md4Hash([2; 16]))),
+            Some(Md4Hash([2; 16]))
+        );
+        assert_eq!(check_proof(&p, ours, None), Some(Md4Hash([2; 16])));
+        assert_eq!(
+            check_proof(&p, ours, Some(Md4Hash([4; 16]))),
+            None,
+            "another peer"
+        );
+        assert_eq!(
+            check_proof(&p, Md4Hash([5; 16]), None),
+            None,
+            "meant for another"
+        );
+        assert_eq!(
+            check_proof(&proof(Md4Hash([2; 16]), None), Md4Hash([5; 16]), None),
+            Some(Md4Hash([2; 16]))
+        );
+        assert_eq!(check_proof(&p[..36], ours, None), None);
     }
 
     #[test]

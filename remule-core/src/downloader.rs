@@ -555,7 +555,11 @@ async fn natt_dial(t: NattTarget) -> Option<Box<dyn PeerIo>> {
             .quic(&p, Instant::now()),
         _ => Quic::Unknown,
     };
-    let (quic_ok, utp_ok) = (t.quic.is_some() && t.dial.is_some(), t.utp.is_some());
+    // uTP rides IPv4 only: an IPv6 dial is QUIC's.
+    let (quic_ok, utp_ok) = (
+        t.quic.is_some() && t.dial.is_some(),
+        t.utp.is_some() && t.addr.is_ipv4(),
+    );
     let peer_known = t.peer.is_some();
     let plan = match order(state(&t.dial), peer_known, quic_ok, utp_ok, false) {
         Some(p) => p,

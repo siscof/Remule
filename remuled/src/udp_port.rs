@@ -102,8 +102,16 @@ pub struct UdpPort {
     server_key: ServerKey,
     watched: Watched,
     quic: QuicIn,
+    /// Our IPv6 to send IPv6 NAT-T datagrams from, and how.
+    egress: remule_net::Egress,
+    pin: Option<remule_net::udp6::PinnedSend>,
+    v6_in: V6In,
     pub port: u16,
 }
+
+/// Where the NAT-T datagrams that come from IPv6 peers (a punch, CAPS, a
+/// failure frame), opened, go: (sender, the datagram, whether obfuscated).
+pub type V6In = Arc<Mutex<Option<mpsc::UnboundedSender<(std::net::SocketAddrV6, Vec<u8>, bool)>>>>;
 
 impl Drop for UdpPort {
     fn drop(&mut self) {
@@ -229,7 +237,7 @@ pub fn natt_frame(
 
 /// Our key frame for `to` (`OP_NATT_FRAME_KEY`: our user hash), obfuscated
 /// with its hash `key` and our IP; never plain, so none without both.
-pub fn key_frame(ours: Md4Hash, key: Md4Hash, public_ip: Ipv4Addr) -> Vec<u8> {
+pub fn key_frame(ours: Md4Hash, key: Md4Hash, public_ip: impl Into<std::net::IpAddr>) -> Vec<u8> {
     let f = natt::frame(natt::frame::KEY, &ours.0);
     udp::encrypt_client(
         &f,
@@ -287,6 +295,13 @@ impl UdpPort {
         let server_key: ServerKey = Arc::default();
         let watched: Watched = Arc::default();
         let quic: QuicIn = Arc::default();
+        let v6_in: V6In = Arc::default();
+        // Pinning the source needs the dual-stack socket.
+        let pin = if ipv6 {
+            remule_net::udp6::PinnedSend::new(&socket).ok()
+        } else {
+            None
+        };
         let trace = crate::kad::trace_from_env();
         let task = tokio::spawn(receive(
             (socket.clone(), route.clone()),
@@ -295,7 +310,14 @@ impl UdpPort {
             kad_in.clone(),
             trace,
             overhead.clone(),
-            (bans, utp, server_key.clone(), watched.clone(), quic.clone()),
+            (
+                bans,
+                utp,
+                server_key.clone(),
+                watched.clone(),
+                quic.clone(),
+                v6_in.clone(),
+            ),
         ));
         Ok(UdpPort {
             socket,
@@ -309,8 +331,63 @@ impl UdpPort {
             server_key,
             watched,
             quic,
+            egress: egress.clone(),
+            pin,
+            v6_in,
             port,
         })
+    }
+
+    /// Where IPv6 peers' NAT-T control datagrams go.
+    pub fn set_v6_in(
+        &self,
+        tx: Option<mpsc::UnboundedSender<(std::net::SocketAddrV6, Vec<u8>, bool)>>,
+    ) {
+        *self.v6_in.lock().unwrap_or_else(|e| e.into_inner()) = tx;
+    }
+
+    /// `NatTSourceIPv6`: the IPv6 our NAT-T datagrams leave from and are
+    /// keyed with, the advertised one, else the stable local one chosen;
+    /// none without the dual-stack socket, without a way to pin it, or
+    /// through a proxy (whose relay carries IPv4 only).
+    pub fn natt_source_v6(&self) -> Option<std::net::Ipv6Addr> {
+        if self.pin.is_none() || self.egress.proxy.get().is_some() {
+            return None;
+        }
+        self.egress
+            .ipv6_advertised
+            .get()
+            .or_else(|| self.egress.ipv6_source.get())
+    }
+
+    /// A NAT-T datagram (`0xB2` frame, or a client packet such as a punch)
+    /// to an IPv6 peer: obfuscated with `key` and our IPv6 source, plain
+    /// without a key but never under "require obfuscation", always from
+    /// [`UdpPort::natt_source_v6`]; nothing without it.
+    pub async fn send_v6(
+        &self,
+        plain: &[u8],
+        to: std::net::SocketAddrV6,
+        key: Option<Md4Hash>,
+        require: bool,
+    ) -> bool {
+        let (Some(src), Some(pin)) = (self.natt_source_v6(), &self.pin) else {
+            return false;
+        };
+        let bytes = match key {
+            Some(receiver) => udp::encrypt_client(
+                plain,
+                &ClientKey::Ed2k {
+                    receiver,
+                    sender_ip: src.into(),
+                },
+                VerifyKeys::default(),
+                &mut rand::thread_rng(),
+            ),
+            None if require => return false,
+            None => plain.to_vec(),
+        };
+        pin.send(&self.socket, &bytes, to, src).await.is_ok()
     }
 
     /// The QUIC carrier to hand QUIC frames to.
@@ -327,8 +404,15 @@ impl UdpPort {
         public_ip: Option<Ipv4Addr>,
         require: bool,
     ) {
-        let SocketAddr::V4(to) = remule_net::unmap(to) else {
-            return;
+        let to = match remule_net::unmap(to) {
+            SocketAddr::V4(to) => to,
+            SocketAddr::V6(to6) => {
+                if datagram.len() <= natt::MAX_PAYLOAD {
+                    let f = natt::frame(natt::frame::QUIC, datagram);
+                    self.send_v6(&f, to6, key, require).await;
+                }
+                return;
+            }
         };
         if let Some(bytes) = natt_frame(natt::frame::QUIC, datagram, key, public_ip, require) {
             send_to((&self.socket, self.ipv6), &self.route, &bytes, to).await;
@@ -418,8 +502,18 @@ impl UdpPort {
         key: Md4Hash,
         public_ip: Ipv4Addr,
     ) {
-        let SocketAddr::V4(to) = remule_net::unmap(to) else {
-            return;
+        let to = match remule_net::unmap(to) {
+            SocketAddr::V4(to) => to,
+            SocketAddr::V6(to6) => {
+                self.send_v6(
+                    &natt::frame(natt::frame::KEY, &ours.0),
+                    to6,
+                    Some(key),
+                    true,
+                )
+                .await;
+                return;
+            }
         };
         send_to(
             (&self.socket, self.ipv6),
@@ -465,12 +559,13 @@ async fn receive(
     kad_in: KadIn,
     trace: bool,
     overhead: Arc<Overhead>,
-    (bans, utp, server_key, watched, quic): (
+    (bans, utp, server_key, watched, quic, v6_in): (
         Arc<BanList>,
         Option<Arc<UtpCarrier>>,
         ServerKey,
         Watched,
         QuicIn,
+        V6In,
     ),
 ) {
     let mut buf = vec![0u8; 16384];
@@ -487,7 +582,51 @@ async fn receive(
         let Some((from, datagram)) = route.incoming(source, &buf[..n]) else {
             continue;
         };
-        let SocketAddr::V4(from) = from else { continue };
+        let from = match from {
+            SocketAddr::V4(from) => from,
+            // IPv6: only NAT-T (QUIC to its carrier; a punch, CAPS and the
+            // like to the client), opened with the 35-byte IPv6 key.
+            SocketAddr::V6(from6) => {
+                if bans.is_banned(std::net::IpAddr::V6(*from6.ip()), std::time::Instant::now()) {
+                    continue;
+                }
+                let (plain, obfuscated) = match datagram.first() {
+                    Some(&b) if b == natt::PROTOCOL || b == Protocol::Emule as u8 => {
+                        (datagram.to_vec(), false)
+                    }
+                    _ => {
+                        let own = OwnKeys {
+                            user_hash,
+                            sender_ip: std::net::IpAddr::V6(*from6.ip()),
+                            kad_id: None,
+                            verify_key: None,
+                        };
+                        match udp::decrypt_client(datagram, &own) {
+                            Some(d) if !d.kad => (d.payload, true),
+                            _ => continue,
+                        }
+                    }
+                };
+                match natt::split(&plain) {
+                    Some((natt::frame::QUIC, dg)) => {
+                        let q = quic.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        if let Some(q) = q {
+                            q.deliver(SocketAddr::V6(from6), dg);
+                        }
+                    }
+                    _ if plain.first() == Some(&natt::PROTOCOL)
+                        || plain.first() == Some(&(Protocol::Emule as u8)) =>
+                    {
+                        let tx = v6_in.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        if let Some(tx) = tx {
+                            let _ = tx.send((from6, plain, obfuscated));
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+        };
         let n = datagram.len();
         // `CMuleUDPSocket::OnReceive`: nothing from a banned address, eD2k
         // or Kad.

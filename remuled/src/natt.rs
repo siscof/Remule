@@ -2286,4 +2286,83 @@ mod e2e {
             assert_eq!(ca.quic(&b.hash, t), Quic::Compatible);
         }
     }
+
+    /// QUIC between two dual-stack client UDP ports over IPv6 (loopback):
+    /// the frames leave from the pinned IPv6 source, obfuscated with the
+    /// 35-byte IPv6 key, and the stream comes up; a punch over IPv6 reaches
+    /// the client's IPv6 channel.
+    #[tokio::test]
+    async fn quic_over_ipv6_between_two_ports() {
+        use remule_net::quic::QuicCarrier;
+        let egress = remule_net::Egress {
+            dual_stack: true,
+            ..Default::default()
+        };
+        egress.ipv6_source.set(Some(std::net::Ipv6Addr::LOCALHOST));
+        let sides = [Md4Hash([0xA1; 16]), Md4Hash([0xB2; 16])];
+        let mut ports = Vec::new();
+        let mut carriers = Vec::new();
+        let mut v6 = Vec::new();
+        for h in sides {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let Ok(port) =
+                UdpPort::bind(&egress, 0, h, tx, Arc::default(), Arc::default(), None).await
+            else {
+                return;
+            };
+            if port.natt_source_v6().is_none() {
+                return; // no dual-stack socket here
+            }
+            let port = Arc::new(port);
+            let (q, mut out) = QuicCarrier::new(port.port, h).unwrap();
+            let q = Arc::new(q);
+            port.set_quic(Some(q.clone()));
+            let (vtx, vrx) = mpsc::unbounded_channel();
+            port.set_v6_in(Some(vtx));
+            v6.push(vrx);
+            let p = port.clone();
+            let peer_of = sides[(ports.len() + 1) % 2];
+            tokio::spawn(async move {
+                while let Some((dg, to)) = out.recv().await {
+                    p.send_quic(&dg, to, Some(peer_of), None, true).await;
+                }
+            });
+            ports.push(port);
+            carriers.push(q);
+        }
+        let at = |i: usize| SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, ports[i].port));
+        carriers[1].expect(at(0), Some(sides[0]), Duration::from_secs(60));
+        let accept = tokio::spawn({
+            let q = carriers[1].clone();
+            async move { q.accept().await.unwrap() }
+        });
+        let mut s = carriers[0].dial(at(1), sides[1]).await.unwrap();
+        let mut r = accept.await.unwrap();
+        assert_eq!(r.remote_addr(), at(0));
+        s.write_all(b"v6 quic").await.unwrap();
+        let mut got = [0u8; 7];
+        r.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"v6 quic");
+        // A punch over IPv6, obfuscated, to the client.
+        let SocketAddr::V6(to) = at(1) else {
+            unreachable!()
+        };
+        assert!(
+            ports[0]
+                .send_v6(&[0xC5, 0xA1], to, Some(sides[1]), true)
+                .await
+        );
+        let (from, plain, obfuscated) = tokio::time::timeout(Duration::from_secs(2), v6[1].recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (SocketAddr::V6(from), plain.as_slice(), obfuscated),
+            (at(0), &[0xC5u8, 0xA1][..], true)
+        );
+        assert!(
+            !ports[0].send_v6(&[0xC5, 0xA1], to, None, true).await,
+            "never plain under require"
+        );
+    }
 }

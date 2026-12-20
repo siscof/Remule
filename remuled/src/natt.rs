@@ -427,6 +427,8 @@ pub struct HolePunch {
     pub callback: NatCallback,
     /// The Kad buddy rendezvous we ask for; a server login does not end it.
     pub kad: crate::kad_rendezvous::KadRendezvous,
+    /// Our cross-server callback requests, to servers other than ours.
+    pub cross: crate::cross_server::CrossServer,
 }
 
 impl HolePunch {
@@ -451,6 +453,7 @@ impl HolePunch {
             served_minute: std::mem::take(&mut self.served_minute),
             direct_minute: std::mem::take(&mut self.direct_minute),
             kad: std::mem::take(&mut self.kad),
+            cross: std::mem::take(&mut self.cross),
             ..HolePunch::default()
         };
     }
@@ -980,6 +983,27 @@ impl HolePunch {
         self.punches
             .start_with(from, Vec::new(), remule_core::natt_punch::Sweep::Off, now);
         ServedAction::Punch(from)
+    }
+
+    /// A cross-server callback's answer: its source at `udp` is expected
+    /// and punched on the server paths' schedule, keyed with the answer's
+    /// hash; we dial it (no dial-back, no redial: its server is not ours).
+    pub fn expect_cross(&mut self, udp: SocketAddr, hash: Md4Hash, crypt: u8, now: Instant) {
+        self.expire(now);
+        self.expected.insert(
+            udp,
+            Vouched {
+                hash: Some(hash),
+                crypt: Some(crypt),
+                requester: true,
+                dial_back: false,
+                kad: false,
+                low_id: None,
+                redialled: false,
+                until: now + EXPECTED_FOR,
+            },
+        );
+        self.punches.start(udp, Vec::new(), now);
     }
 
     /// The requester's side of a Kad rendezvous: the source at `udp` is

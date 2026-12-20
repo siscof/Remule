@@ -60,23 +60,22 @@ pub type Watched = Arc<Mutex<std::collections::HashSet<Ipv4Addr>>>;
 
 type KadIn = Arc<Mutex<Option<mpsc::Sender<(SocketAddrV4, Vec<u8>)>>>>;
 
-/// The server whose obfuscated datagrams the client socket takes (its IP
-/// and UDP key): Lugdunum's `OP_NAT_CALLBACKREQUESTED_UDP` comes there.
-pub type ServerKey = Arc<Mutex<Option<(Ipv4Addr, u32)>>>;
+/// The servers whose obfuscated datagrams the client socket takes (each
+/// IP and its UDP key): our server's `OP_NAT_CALLBACKREQUESTED_UDP`, and a
+/// foreign server's answer to our cross-server request, come there.
+pub type ServerKey = Arc<Mutex<Vec<(Ipv4Addr, u32)>>>;
 
-/// A server-way datagram from the server of `key` that opens to
-/// `OP_NAT_CALLBACKREQUESTED_UDP` (`ServerUdpReceiveKeys`): only then is it
-/// the server's and not a peer's.
+/// A server-way datagram from one of the servers of `keys`, opened with
+/// that server's own key, to `OP_NAT_CALLBACKREQUESTED_UDP`
+/// (`ServerUdpReceiveKeys`): only then is it that server's and not a
+/// peer's. The sender's IP tells which server it is.
 pub fn server_forward(
     datagram: &[u8],
     from: SocketAddrV4,
-    key: Option<(Ipv4Addr, u32)>,
+    keys: &[(Ipv4Addr, u32)],
 ) -> Option<Vec<u8>> {
-    let (ip, key) = key?;
-    if *from.ip() != ip {
-        return None;
-    }
-    let p = udp::decrypt_server(datagram, key)?;
+    let (_, key) = keys.iter().find(|(ip, _)| ip == from.ip())?;
+    let p = udp::decrypt_server(datagram, *key)?;
     let op = ed2k_types::ed2k::server_udp::Opcode::NatCallbackRequestedUdp as u8;
     (p.len() >= 2 && p[0] == Protocol::Edonkey as u8 && p[1] == op).then_some(p)
 }
@@ -303,10 +302,20 @@ impl UdpPort {
         *self.watched.lock().unwrap_or_else(|e| e.into_inner()) = ips;
     }
 
-    /// The server whose NAT callback forwards to take (its IP and UDP
-    /// key), none while its callback is not active.
-    pub fn set_server_key(&self, key: Option<(Ipv4Addr, u32)>) {
-        *self.server_key.lock().unwrap_or_else(|e| e.into_inner()) = key;
+    /// The servers whose NAT callback datagrams to take (each IP and UDP
+    /// key): ours while its callback is active, and those a cross-server
+    /// request of ours waits on.
+    pub fn set_server_keys(&self, keys: Vec<(Ipv4Addr, u32)>) {
+        *self.server_key.lock().unwrap_or_else(|e| e.into_inner()) = keys;
+    }
+
+    /// Take one more server's datagrams from now on (a cross-server
+    /// request just sent: its answer may come before the next update).
+    pub fn add_server_key(&self, ip: Ipv4Addr, key: u32) {
+        let mut k = self.server_key.lock().unwrap_or_else(|e| e.into_inner());
+        if !k.contains(&(ip, key)) {
+            k.push((ip, key));
+        }
     }
 
     /// Send bytes as they are (a server-way datagram, already obfuscated).
@@ -440,8 +449,8 @@ async fn receive(
         if bans.is_banned(*from.ip(), std::time::Instant::now()) {
             continue;
         }
-        let key = *server_key.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(payload) = server_forward(datagram, from, key) {
+        let keys = server_key.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(payload) = server_forward(datagram, from, &keys) {
             let _ = ed2k.send(Ed2kDatagram {
                 from,
                 payload,
@@ -535,6 +544,33 @@ fn count(o: &Overhead, dir: Dir, payload: &[u8], wire: usize) {
 mod tests {
     use super::*;
 
+    /// With several servers' keys, each server's datagram opens only with
+    /// its own key, and only from its own IP.
+    #[test]
+    fn several_servers_each_by_its_own_key() {
+        let (a, b) = (
+            Ipv4Addr::new(198, 51, 100, 50),
+            Ipv4Addr::new(198, 51, 100, 51),
+        );
+        let keys = [(a, 0x1111), (b, 0x2222)];
+        let fwd = [0xE3, 0xA7, 192, 0, 2, 9, 0x40, 0x12, 5, 0, 0, 0];
+        let from_b = udp::encrypt_from_server(&fwd, 0x2222, 0x5A, 0x0102);
+        assert_eq!(
+            server_forward(&from_b, SocketAddrV4::new(b, 4665), &keys).as_deref(),
+            Some(&fwd[..])
+        );
+        assert_eq!(
+            server_forward(&from_b, SocketAddrV4::new(a, 4665), &keys),
+            None,
+            "a's key does not open b's"
+        );
+        let from_a = udp::encrypt_from_server(&fwd, 0x1111, 0x5A, 0x0102);
+        assert_eq!(
+            server_forward(&from_a, SocketAddrV4::new(a, 4665), &keys).as_deref(),
+            Some(&fwd[..])
+        );
+    }
+
     /// Our key frame reads, with the receiver's hash and our IP, as an
     /// obfuscated NAT-T key frame naming our hash.
     #[test]
@@ -559,24 +595,24 @@ mod tests {
         let fwd = [0xE3, 0xA7, 192, 0, 2, 9, 0x40, 0x12, 41, 0, 0, 0];
         let wire = udp::encrypt_from_server(&fwd, 0xABCD, 0x5A, 0x0102);
         assert_eq!(
-            server_forward(&wire, from, Some((srv, 0xABCD))).as_deref(),
+            server_forward(&wire, from, &[(srv, 0xABCD)]).as_deref(),
             Some(&fwd[..])
         );
-        assert_eq!(server_forward(&wire, from, None), None);
+        assert_eq!(server_forward(&wire, from, &[]), None);
         assert_eq!(
-            server_forward(&wire, from, Some((srv, 0x1234))),
+            server_forward(&wire, from, &[(srv, 0x1234)]),
             None,
             "another key"
         );
         let other = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 51), 4665);
         assert_eq!(
-            server_forward(&wire, other, Some((srv, 0xABCD))),
+            server_forward(&wire, other, &[(srv, 0xABCD)]),
             None,
             "another IP"
         );
         let ping = udp::encrypt_from_server(&[0xE3, 0x97, 1, 2, 3, 4], 0xABCD, 0x5A, 0x0102);
         assert_eq!(
-            server_forward(&ping, from, Some((srv, 0xABCD))),
+            server_forward(&ping, from, &[(srv, 0xABCD)]),
             None,
             "another opcode"
         );

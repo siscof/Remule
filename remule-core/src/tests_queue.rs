@@ -3925,6 +3925,39 @@ fn lowid_sources_of_other_servers_are_kept_apart() {
         now,
     );
     assert_eq!(q.source_count(&h.ed2k), 2, "the same one again");
+    // Each round asks its own server for a cross-server callback.
+    let mut asked: Vec<SocketAddr> = q
+        .tick(now)
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::Report(Report::CrossServerRequest {
+                low_id: 5,
+                server,
+                crypt: 1,
+                ..
+            }) => Some(server),
+            _ => None,
+        })
+        .collect();
+    asked.sort();
+    assert_eq!(asked, vec![a, b]);
+    // The answer from b dials b's source, not a's.
+    let udp: SocketAddr = "192.0.2.9:4672".parse().unwrap();
+    let d = q.cross_server_dial(b, 5, udp, Md4Hash([0x55; 16]), Some(1), now);
+    assert!(
+        matches!(d[..], [Action::ConnectUtp { addr, .. }] if addr == udp),
+        "{d:?}"
+    );
+    assert!(
+        q.cross_server_dial(b, 5, udp, Md4Hash([0x55; 16]), Some(1), now)
+            .is_empty(),
+        "already dialling"
+    );
+    assert_eq!(
+        q.cross_server_dial(a, 5, udp, Md4Hash([0x55; 16]), Some(1), now)
+            .len(),
+        1
+    );
     // Reachable, or without NAT-T: not kept.
     q.set_reachable(true);
     q.set_our_id(0x0403_0201, None);

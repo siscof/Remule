@@ -159,6 +159,15 @@ pub enum Command {
         hash: Md4Hash,
         crypt: Option<u8>,
     },
+    /// A cross-server callback's answer: dial `server`'s LowID source
+    /// `low_id` over uTP at `udp`.
+    CrossServerDial {
+        server: SocketAddr,
+        low_id: u32,
+        udp: SocketAddr,
+        hash: Md4Hash,
+        crypt: Option<u8>,
+    },
     /// A Kad source's rendezvous: it punched from `udp`, or did not in
     /// time; dial it there over uTP.
     DialKadSource {
@@ -1236,6 +1245,9 @@ pub async fn run_with(
                         }
                         _ => Vec::new(),
                     },
+                    Some(Command::CrossServerDial { server, low_id, udp, hash, crypt }) => {
+                        queue.cross_server_dial(server, low_id, udp, hash, crypt, now)
+                    }
                     Some(Command::DialKadSource { user_hash, udp, crypt }) => {
                         queue.dial_kad_source(user_hash, udp, crypt, now)
                     }

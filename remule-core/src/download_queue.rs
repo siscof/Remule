@@ -657,6 +657,15 @@ pub enum Report {
         buddy_id: [u8; 16],
         file: Md4Hash,
     },
+    /// A LowID source of another listed server is due: ask that server
+    /// for a cross-server callback (`OP_NAT_CALLBACKREQUEST`, requester ID
+    /// 0); `user_hash` and `crypt` as source exchange gave them.
+    CrossServerRequest {
+        low_id: u32,
+        server: SocketAddr,
+        user_hash: Option<Md4Hash>,
+        crypt: u8,
+    },
     /// A LowID source of this listed server came while we lack its UDP
     /// key: recover it (`RecoverServerKeyUDP`), so later ones are kept.
     ServerKeyWanted {
@@ -1419,7 +1428,22 @@ impl DownloadQueue {
         crypt: Option<u8>,
         now: Instant,
     ) -> Vec<Action> {
-        self.dial_low_id(low_id, udp, hash, crypt, false, now)
+        let server = self.config.server.map(|(a, _)| a);
+        self.dial_low_id(server, low_id, udp, hash, crypt, false, now)
+    }
+
+    /// A cross-server callback's answer: the LowID source `low_id` of
+    /// `server` (another than ours) is dialled over uTP at `udp`.
+    pub fn cross_server_dial(
+        &mut self,
+        server: SocketAddr,
+        low_id: u32,
+        udp: SocketAddr,
+        hash: Md4Hash,
+        crypt: Option<u8>,
+        now: Instant,
+    ) -> Vec<Action> {
+        self.dial_low_id(Some(server), low_id, udp, hash, crypt, false, now)
     }
 
     /// A firewalled Kad source reached by a NAT-T rendezvous: dialled over
@@ -1518,11 +1542,14 @@ impl DownloadQueue {
         crypt: Option<u8>,
         now: Instant,
     ) -> Vec<Action> {
-        self.dial_low_id(low_id, udp, hash, crypt, true, now)
+        let server = self.config.server.map(|(a, _)| a);
+        self.dial_low_id(server, low_id, udp, hash, crypt, true, now)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dial_low_id(
         &mut self,
+        server: Option<SocketAddr>,
         low_id: u32,
         udp: SocketAddr,
         hash: Md4Hash,
@@ -1530,7 +1557,6 @@ impl DownloadQueue {
         replace: bool,
         now: Instant,
     ) -> Vec<Action> {
-        let server = self.config.server.map(|(a, _)| a);
         let Some(id) = self
             .sources
             .iter()
@@ -3001,11 +3027,12 @@ impl DownloadQueue {
         // (asking it for several files over parallel connections confuses
         // it): a peer that is a source of several files is asked for one at
         // a time.
-        let mut busy: Vec<SocketAddr> = self
+        // A LowID is a peer only with its server.
+        let mut busy: Vec<(SocketAddr, Option<SocketAddr>)> = self
             .sources
             .values()
             .filter(|s| s.conn.is_some())
-            .map(|s| s.endpoint.addr)
+            .map(|s| (s.endpoint.addr, s.endpoint.low_server))
             .collect();
         let mut started = 0;
         for (_, _, id) in due {
@@ -3013,7 +3040,8 @@ impl DownloadQueue {
                 break;
             }
             let addr = self.sources[&id].endpoint.addr;
-            if busy.contains(&addr) {
+            let peer = (addr, self.sources[&id].endpoint.low_server);
+            if busy.contains(&peer) {
                 continue;
             }
             // `TooManySockets`: more opened in these five seconds than
@@ -3037,7 +3065,7 @@ impl DownloadQueue {
             if !self.asks.get(&addr).is_none_or(|a| ask_allowed(a, now)) {
                 continue;
             }
-            busy.push(addr);
+            busy.push(peer);
             started += 1;
             // A source that takes UDP only (`SupportsDirectUDPCallback`):
             // ask it to connect to us, if it can (we are reachable, and have
@@ -3102,8 +3130,25 @@ impl DownloadQueue {
                     .config
                     .server
                     .filter(|(srv, _)| Some(*srv) == self.sources[&id].endpoint.low_server);
+                // Another listed server that takes the cross-server
+                // callback: an odd LowID of it is asked there.
+                let foreign = self.sources[&id]
+                    .endpoint
+                    .low_server
+                    .filter(|srv| on_its_server.is_none() && self.keeps_low_id_of(*srv))
+                    .filter(|srv| self.config.foreign_servers.contains(srv))
+                    .filter(|_| low_id & 1 == 1);
                 let s = self.sources.get_mut(&id).unwrap();
                 s.last_asked = Some(now);
+                if let Some(server) = foreign {
+                    out.push(Action::Report(Report::CrossServerRequest {
+                        low_id,
+                        server,
+                        user_hash: s.endpoint.user_hash,
+                        crypt: s.endpoint.crypt,
+                    }));
+                    continue;
+                }
                 match on_its_server {
                     Some(_) if ours >= 0x0100_0000 => {
                         out.push(Action::Report(Report::CallbackRequest { low_id }));

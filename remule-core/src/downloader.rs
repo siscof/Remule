@@ -814,9 +814,17 @@ pub async fn run_with(
     }
     let own_hash = queue.config().ours.user_hash;
     // What NAT-T we serve: uTP while its carrier runs.
-    if config.utp.is_some() {
-        queue.set_natt_transports(ed2k_peer::natt::transport::UTP);
-    }
+    queue.set_natt_transports(
+        (if config.utp.is_some() {
+            ed2k_peer::natt::transport::UTP
+        } else {
+            0
+        }) | (if config.quic.is_some() {
+            ed2k_peer::natt::transport::QUIC
+        } else {
+            0
+        }),
+    );
     let mut buddies = Buddies::new(queue.config().ours.clone());
     let mut udp_checks = UdpChecks::new(queue.config().ours.clone());
     let mut chat = crate::chat::Chat::new(config.chat.clone());
@@ -1439,7 +1447,7 @@ pub async fn run_with(
                     }
                     Some(Command::SetOurId { id, public_ip }) => {
                         queue.set_our_id(id, public_ip);
-                        let misc = mod_misc_options(id, queue.config().reachable, config.utp.is_some());
+                        let misc = mod_misc_options(id, queue.config().reachable, queue.config().natt_transports);
                         queue.set_mod_misc_options(misc);
                         if let Some(up) = uploader.as_mut() {
                             up.set_our_id(id);
@@ -1476,7 +1484,7 @@ pub async fn run_with(
                     }
                     Some(Command::SetReachable(r)) => {
                         queue.set_reachable(r);
-                        let misc = mod_misc_options(queue.config().ours.id, r, config.utp.is_some());
+                        let misc = mod_misc_options(queue.config().ours.id, r, queue.config().natt_transports);
                         queue.set_mod_misc_options(misc);
                         if let Some(up) = uploader.as_mut() {
                             up.set_mod_misc_options(misc);
@@ -1908,15 +1916,27 @@ fn incoming_hash_in_use(
 
 /// `MOD_MISCOPT_NAT_TRAVERSAL`: the hello bit that declares uTP NAT-T.
 pub const MOD_MISCOPT_NAT_TRAVERSAL: u32 = 0x02;
+/// `MOD_MISCOPT_NAT_TRAVERSAL_QUIC`: the one that declares QUIC NAT-T.
+pub const MOD_MISCOPT_NAT_TRAVERSAL_QUIC: u32 = 0x10;
 
 /// `LocalAdvertisedModMiscOptions`: our hello declares the NAT-T transports
 /// we serve only while firewalled: a LowID, or not reachable at all (a
 /// Kad-only session behind a NAT has no ID); a HighID is reached over
-/// TCP. eMuleAI asks for a file on a uTP stream only from a peer whose
-/// hello declares uTP.
-pub fn mod_misc_options(our_id: u32, reachable: bool, utp: bool) -> Option<u32> {
+/// TCP. eMuleAI asks for a file on a uTP or QUIC stream only from a peer
+/// whose hello declares that transport. `natt`: the transports we serve
+/// (`0x80` uTP, `0x40` QUIC).
+pub fn mod_misc_options(our_id: u32, reachable: bool, natt: u8) -> Option<u32> {
     let low = our_id != 0 && our_id < 0x0100_0000;
-    (utp && our_id < 0x0100_0000 && (low || !reachable)).then_some(MOD_MISCOPT_NAT_TRAVERSAL)
+    let bits = (if natt & ed2k_peer::natt::transport::UTP != 0 {
+        MOD_MISCOPT_NAT_TRAVERSAL
+    } else {
+        0
+    }) | (if natt & ed2k_peer::natt::transport::QUIC != 0 {
+        MOD_MISCOPT_NAT_TRAVERSAL_QUIC
+    } else {
+        0
+    });
+    (bits != 0 && our_id < 0x0100_0000 && (low || !reachable)).then_some(bits)
 }
 
 /// [`Report::Ipv6Hello`] for a hello (inbound) or a hello answer (to our

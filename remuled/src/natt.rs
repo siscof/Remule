@@ -65,14 +65,18 @@ pub const RENDEZVOUS_PER_ADDRESS: Duration = Duration::from_secs(5);
 pub const RENDEZVOUS_PER_MINUTE: usize = 20;
 
 /// `ServedNatTTransports`: the NAT-T transports we serve, which our hello,
-/// our `0x51`, our Kad records and the served side's checks all declare
-/// alike: uTP while its carrier runs.
-pub fn served_natt_transports(utp: bool) -> u8 {
-    if utp {
+/// our `0x51`, our Kad records, our CAPS and the served side's checks all
+/// declare alike: uTP and QUIC, each while its carrier runs.
+pub fn served_natt_transports(utp: bool, quic: bool) -> u8 {
+    (if utp {
         ed2k_peer::natt::transport::UTP
     } else {
         0
-    }
+    }) | (if quic {
+        ed2k_peer::natt::transport::QUIC
+    } else {
+        0
+    })
 }
 
 /// What a served node does with a request (a forwarded rendezvous, or a
@@ -1615,8 +1619,9 @@ mod tests {
         let t = Instant::now();
         let h = Md4Hash([0x44; 16]);
         let ep: SocketAddr = "203.0.113.9:4672".parse().unwrap();
-        let utp = served_natt_transports(true);
-        assert_eq!(served_natt_transports(false), 0);
+        let utp = served_natt_transports(true, false);
+        assert_eq!(served_natt_transports(false, false), 0);
+        assert_eq!(served_natt_transports(true, true), 0xC0);
         let mut n = HolePunch::default();
         assert_eq!(
             n.serve(ep, transport::UTP, utp, h, 0x01, |_| false, t),
@@ -2037,7 +2042,7 @@ mod e2e {
         let served = hb.serve(
             to_a,
             transport::UTP,
-            served_natt_transports(true),
+            served_natt_transports(true, false),
             a.hash,
             0x01,
             |_| false,

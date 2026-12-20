@@ -37,7 +37,8 @@ pub const INCOMING_PING_INTERVAL: Duration = Duration::from_secs(3 * 60);
 /// `OP_REASKCALLBACKUDP`, plain as a reask through a buddy is (the record
 /// names the buddy, not a key), naming our hash, our connect options with
 /// the NAT-T transports we serve (no endpoint hint asked), and a tail
-/// with our public IPv4 (zeros while unknown), our UDP port and uTP.
+/// with our public IPv4 (zeros while unknown), our UDP port and the
+/// transport we prefer.
 #[allow(clippy::too_many_arguments)]
 pub fn rendezvous_request(
     buddy: SocketAddrV4,
@@ -53,7 +54,16 @@ pub fn rendezvous_request(
         user_hash: ours,
         connect_options: (connect_options & 0x07) | served,
         file,
-        tail: Some((public_ip.unwrap_or(Ipv4Addr::UNSPECIFIED), udp_port, 1)),
+        // The tail names QUIC (2) when we serve it, else uTP (1).
+        tail: Some((
+            public_ip.unwrap_or(Ipv4Addr::UNSPECIFIED),
+            udp_port,
+            if served & ed2k_peer::natt::transport::QUIC != 0 {
+                2
+            } else {
+                1
+            },
+        )),
     };
     let relayed = ed2k_peer::udp::UdpPacket::ReaskCallbackUdp {
         buddy_id,

@@ -4032,19 +4032,21 @@ fn a_held_cross_server_request_comes_round_in_30_s() {
 fn our_hello_declares_utp_only_while_firewalled() {
     use crate::downloader::{mod_misc_options, MOD_MISCOPT_NAT_TRAVERSAL};
     assert_eq!(
-        mod_misc_options(77, true, true),
+        mod_misc_options(77, true, 0x80),
         Some(MOD_MISCOPT_NAT_TRAVERSAL)
     );
-    assert_eq!(mod_misc_options(0x0403_0201, false, true), None, "a HighID");
-    assert_eq!(mod_misc_options(0, true, true), None, "reachable over Kad");
+    assert_eq!(mod_misc_options(0x0403_0201, false, 0x80), None, "a HighID");
+    assert_eq!(mod_misc_options(0, true, 0x80), None, "reachable over Kad");
     assert_eq!(
-        mod_misc_options(0, false, true),
+        mod_misc_options(0, false, 0x80),
         Some(MOD_MISCOPT_NAT_TRAVERSAL),
         "Kad-only, firewalled"
     );
-    assert_eq!(mod_misc_options(77, false, false), None, "no uTP");
+    assert_eq!(mod_misc_options(77, false, 0), None, "no uTP");
+    assert_eq!(mod_misc_options(77, true, 0xC0), Some(0x12), "uTP and QUIC");
+    assert_eq!(mod_misc_options(77, true, 0x40), Some(0x10), "QUIC alone");
     let mut h = ours();
-    h.mod_misc_options = mod_misc_options(77, true, true);
+    h.mod_misc_options = mod_misc_options(77, true, 0x80);
     let ed2k_peer::packets::PeerPacket::Hello(back) =
         ed2k_peer::packets::PeerPacket::parse(wire(h.to_hello().unwrap()), Default::default())
             .unwrap()

@@ -219,6 +219,9 @@ pub struct Vouched {
     pub crypt: Option<u8>,
     /// We dial it (our request's answer); else we wait.
     pub requester: bool,
+    /// A Kad path's (the buddy rendezvous, the direct path): a server login
+    /// does not end it.
+    pub kad: bool,
     /// Waiting, we dial back when it has not connected 5 s after its
     /// punch (the server punch's target); never where only the requester
     /// dials (the Kad buddy and direct paths' served side).
@@ -429,10 +432,20 @@ impl HolePunch {
     pub fn new_session(&mut self) {
         let mut callback = std::mem::take(&mut self.callback);
         callback.new_session();
+        // The Kad paths' rendezvous, punches and limits go on.
+        let mut expected = std::mem::take(&mut self.expected);
+        expected.retain(|_, v| v.kad);
+        let mut punches = std::mem::take(&mut self.punches);
+        punches.retain(|ep| expected.contains_key(&ep));
         *self = HolePunch {
             requests: std::mem::take(&mut self.requests),
             actions: std::mem::take(&mut self.actions),
             callback,
+            expected,
+            punches,
+            served_endpoints: std::mem::take(&mut self.served_endpoints),
+            served_addresses: std::mem::take(&mut self.served_addresses),
+            served_minute: std::mem::take(&mut self.served_minute),
             ..HolePunch::default()
         };
     }
@@ -468,6 +481,7 @@ impl HolePunch {
                     crypt,
                     requester: true,
                     dial_back: false,
+                    kad: false,
                     low_id: ours.then_some(requester_id),
                     redialled: false,
                     // As long as its rendezvous: keep-open punches stay keyed.
@@ -577,6 +591,7 @@ impl HolePunch {
                 crypt: i.peer_crypt,
                 requester: ours.is_some(),
                 dial_back: true,
+                kad: false,
                 low_id: ours,
                 redialled: false,
                 until: now + EXPECTED_FOR,
@@ -821,6 +836,7 @@ impl HolePunch {
                 crypt: f.crypt,
                 requester: true,
                 dial_back: false,
+                kad: false,
                 low_id: None,
                 redialled: false,
                 until: now + RENDEZVOUS_FOR,
@@ -862,9 +878,7 @@ impl HolePunch {
         self.counter
     }
 
-    /// The served side of the Kad buddy rendezvous (and of the direct
-    /// path, `sweep` off: its request came straight from the requester's
-    /// mapping): a requester at `from` declaring `theirs` NAT-T transports,
+    /// The served side of the Kad buddy rendezvous: a requester at `from` declaring `theirs` NAT-T transports,
     /// with `hash` and `crypt` (connect options). We serve `ours`.
     /// Refused addresses are ignored; no transport in common, a frame
     /// (reason 1); a repeat to the endpoint within 20 s joins the one in
@@ -912,12 +926,14 @@ impl HolePunch {
                 crypt: Some(crypt),
                 requester: false,
                 dial_back: false,
+                kad: true,
                 low_id: None,
                 redialled: false,
                 until: now + EXPECTED_FOR,
             },
         );
-        self.punches.start(from, Vec::new(), now);
+        self.punches
+            .start_with(from, Vec::new(), remule_core::natt_punch::Sweep::Kad, now);
         ServedAction::Punch(from)
     }
 

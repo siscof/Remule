@@ -1109,6 +1109,130 @@ fn peers_behind_one_address_have_their_own_ask_budget() {
     assert_eq!(connects, 2);
 }
 
+/// The served side of a NAT-T rendezvous only accepts: a uTP stream another
+/// client opened reaches the upload side, which serves it the whole file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_utp_stream_opened_to_us_is_served() {
+    use std::sync::Mutex;
+
+    use remule_net::utp::UtpCarrier;
+    use tokio::sync::mpsc;
+
+    use crate::downloader::{run, run_with, Command, DownloaderConfig};
+    use crate::shared::{mtime, ScanOptions, SharedFiles};
+    use crate::upload_queue::{UploadConfig, UploadQueue};
+    use crate::uploader::Uploader;
+
+    let dir = TempDir::new("q-utp-served");
+    let content = data(SIZE, 56);
+    let share_dir = dir.0.join("share");
+    std::fs::create_dir_all(&share_dir).unwrap();
+    std::fs::write(share_dir.join("served.bin"), &content).unwrap();
+    let mut shares = SharedFiles::load(&dir.0.join("config-a")).unwrap();
+    let r = shares.scan(
+        &ScanOptions {
+            dirs: vec![share_dir.clone()],
+            ..Default::default()
+        },
+        1,
+    );
+    for p in &r.to_hash {
+        let h = SharedFiles::hash(p).unwrap();
+        shares.add_hashed(p, &h, mtime(&std::fs::metadata(p).unwrap()), 1);
+    }
+    let h = hashes(&content);
+
+    // Two carriers joined in memory: the sharer at `served`, the
+    // downloader at `opener`; the sharer expects the opener, as a
+    // rendezvous makes it.
+    let served: SocketAddr = "203.0.113.2:4672".parse().unwrap();
+    let opener: SocketAddr = "198.51.100.1:4672".parse().unwrap();
+    let (a, mut out_a) = UtpCarrier::new(served.port()).unwrap();
+    let (b, mut out_b) = UtpCarrier::new(opener.port()).unwrap();
+    let (a, b) = (Arc::new(a), Arc::new(b));
+    a.expect(opener.ip(), Duration::from_secs(600));
+    {
+        let (to_b, to_a) = (b.clone(), a.clone());
+        tokio::spawn(async move {
+            while let Some((dg, _)) = out_a.recv().await {
+                to_b.deliver(served, &dg, false);
+            }
+        });
+        tokio::spawn(async move {
+            while let Some((dg, _)) = out_b.recv().await {
+                to_a.deliver(opener, &dg, false);
+            }
+        });
+    }
+
+    let a_hello = Hello::amule(Md4Hash([0xA2; 16]), 5, 4662, "served");
+    let uploader = Uploader::new(
+        a_hello.clone(),
+        None,
+        Arc::new(Mutex::new(shares)),
+        UploadQueue::new(UploadConfig::default()),
+        None,
+    );
+    let mut a_cfg = QueueConfig::new(a_hello, dir.0.join("incoming-a"));
+    a_cfg.filter_lan = false;
+    a_cfg.paranoid = false;
+    let mut a_dl = DownloaderConfig::new(Arc::new(remule_net::Bandwidth::unlimited()));
+    a_dl.tick = Duration::from_millis(50);
+    a_dl.utp = Some(a.clone());
+    let (a_cmd, a_cmd_rx) = mpsc::unbounded_channel();
+    let (a_rep, _a_reports) = mpsc::unbounded_channel();
+    let sharer = tokio::spawn(run_with(
+        DownloadQueue::new(a_cfg),
+        Some(uploader),
+        a_dl,
+        None,
+        a_cmd_rx,
+        a_rep,
+    ));
+
+    let mut cfg = config(&dir);
+    cfg.ours.id = 7;
+    let mut dl = DownloaderConfig::new(Arc::new(remule_net::Bandwidth::unlimited()));
+    dl.tick = Duration::from_millis(50);
+    dl.stop_when_done = true;
+    dl.utp = Some(b.clone());
+    let (cmd, cmd_rx) = mpsc::unbounded_channel();
+    let (rep, mut reports) = mpsc::unbounded_channel();
+    let pf = PartFile::create(&dir.temp(), "served.bin", h.ed2k, SIZE).unwrap();
+    cmd.send(Command::AddFile(Box::new(pf))).unwrap();
+    let SocketAddr::V4(at) = served else {
+        unreachable!()
+    };
+    let mut source = Endpoint::new(at);
+    source.utp = true;
+    cmd.send(Command::AddSources {
+        file: h.ed2k,
+        sources: vec![source],
+        origin: Origin::Manual,
+    })
+    .unwrap();
+    let queue = tokio::time::timeout(
+        Duration::from_secs(120),
+        run(DownloadQueue::new(cfg), dl, None, cmd_rx, rep),
+    )
+    .await
+    .expect("download timed out");
+    assert!(queue.all_done());
+    let path = dir.incoming().join("served.bin");
+    let mut done = false;
+    while let Ok(r) = reports.try_recv() {
+        done |= r
+            == Report::Completed {
+                file: h.ed2k,
+                path: path.clone(),
+            };
+    }
+    assert!(done);
+    assert_eq!(std::fs::read(path).unwrap(), content);
+    a_cmd.send(Command::Shutdown).unwrap();
+    let _ = sharer.await;
+}
+
 /// Two remule clients over TCP: one shares a file from disk, the other
 /// downloads it from the first. Uploads, the upload queue and secure
 /// ident on one side, the download queue on the other.

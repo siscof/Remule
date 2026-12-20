@@ -558,10 +558,14 @@ pub enum Action {
         obfuscate_for: Option<Md4Hash>,
     },
     /// [`Action::Connect`] over uTP, to this UDP endpoint.
+    /// A NAT-T dial of `addr`, a UDP endpoint: over QUIC or uTP, as the
+    /// transport choice goes (only one with the `peer`'s hash can use
+    /// QUIC); uTP datagrams obfuscated with `obfuscate_for`.
     ConnectUtp {
         conn: ConnId,
         addr: SocketAddr,
         obfuscate_for: Option<Md4Hash>,
+        peer: Option<Md4Hash>,
     },
     /// Dial `addr`, a UDP endpoint, over QUIC in NAT-T frames, the peer
     /// `peer` (its EAQN1 proof must name it); its datagrams obfuscated
@@ -1531,6 +1535,7 @@ impl DownloadQueue {
                 conn,
                 addr: udp,
                 obfuscate_for,
+                peer: Some(user_hash),
             }
         });
         out
@@ -1635,6 +1640,7 @@ impl DownloadQueue {
             conn,
             addr: udp,
             obfuscate_for,
+            peer: Some(hash).filter(|h| h.0 != [0; 16]),
         });
         out
     }
@@ -3287,6 +3293,7 @@ impl DownloadQueue {
                     conn,
                     addr: ep.addr,
                     obfuscate_for,
+                    peer: ep.user_hash,
                 }
             } else {
                 Action::Connect {

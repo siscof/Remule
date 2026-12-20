@@ -1700,7 +1700,9 @@ pub async fn run(
         None => (None, None),
     };
     // What the EAQC capability exchange knows.
-    let mut quic_caps = crate::quic_caps::QuicCaps::default();
+    let quic_caps: Arc<std::sync::Mutex<remule_core::quic_caps::QuicCaps>> = Arc::default();
+    // The CAPS a NAT-T dial asks for, to send.
+    let (caps_tx, mut caps_rx) = mpsc::unbounded_channel::<(SocketAddr, Md4Hash)>();
     // The client UDP port, Kad's too (`CClientUDPSocket`): reasks come and
     // go there.
     let (ed2k_udp_tx, mut ed2k_udp_rx) = mpsc::unbounded_channel();
@@ -1823,6 +1825,10 @@ pub async fn run(
     dc.egress = c.egress.clone();
     dc.utp = utp.clone();
     dc.quic = quic.clone();
+    dc.natt_dial = quic.as_ref().map(|_| remule_core::downloader::NattDial {
+        caps: quic_caps.clone(),
+        caps_out: caps_tx.clone(),
+    });
     dc.chat = c.chat.clone();
     // `CryptoPaddingLenght`: at most this much random padding in an
     // obfuscated handshake.
@@ -2187,6 +2193,25 @@ pub async fn run(
                 }
             }
             // uTP's datagrams, framed and keyed for their peer.
+            // A CAPS a NAT-T dial waits on: obfuscated with the dialled peer's
+            // hash, never plain under "require obfuscation".
+            d = caps_rx.recv() => {
+                if let (Some((to @ SocketAddr::V4(to4), peer)), Some(p)) = (d, &udp_port) {
+                    let now = Instant::now();
+                    let opts = caps_options(utp.is_some(), false);
+                    let req = quic_caps.lock().unwrap_or_else(|e| e.into_inner()).request(to, peer, c.user_hash, opts, now);
+                    key_ips.set_login_ip(public_ip);
+                    let ip = key_ips.for_peer(*to4.ip(), now);
+                    if ip.is_some() || !c.obfuscation.required() {
+                        let out = UdpOut {
+                            to: to4,
+                            payload: ed2k_peer::natt::frame(ed2k_peer::natt::frame::CAPS, &req.encode()),
+                            obfuscate_for: (c.obfuscation.supported() && ip.is_some()).then_some(peer),
+                        };
+                        p.send_ed2k(&out, ip).await;
+                    }
+                }
+            }
             // QUIC's datagrams, framed and keyed as uTP's: our key frame
             // ahead of a long-header packet, once per endpoint every 10 s.
             d = async { match &mut quic_out { Some(o) => o.recv().await, None => std::future::pending().await } } => {
@@ -2550,12 +2575,13 @@ pub async fn run(
                             let from = SocketAddr::V4(d.from);
                             if let Some(f) = ed2k_peer::natt::Eaqc::decode(body, c.user_hash) {
                                 if ty == ed2k_peer::natt::frame::CAPS_ACK {
-                                    quic_caps.take_ack(from, &f, now);
+                                    quic_caps.lock().unwrap_or_else(|e| e.into_inner()).take_ack(from, &f, now);
                                 } else if let Some(p) = &udp_port {
                                     let announced = natt.vouched(from).is_some();
                                     let refused = c.ip_filter.as_ref().is_some_and(|x| x.blocks_client(*d.from.ip()));
                                     let ours = caps_options(utp.is_some(), false);
-                                    if let Some(ack) = quic_caps.answer(from, &f, c.user_hash, ours, announced, refused, now) {
+                                    let ack = quic_caps.lock().unwrap_or_else(|e| e.into_inner()).answer(from, &f, c.user_hash, ours, announced, refused, now);
+                                    if let Some(ack) = ack {
                                         key_ips.set_login_ip(public_ip);
                                         let ip = key_ips.for_peer(*d.from.ip(), now);
                                         let key = (f.sender.0 != [0; 16]).then_some(f.sender);

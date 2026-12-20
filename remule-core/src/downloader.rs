@@ -301,6 +301,14 @@ pub enum Command {
     Shutdown,
 }
 
+/// The transport choice's shared state: the EAQC capability cache, and
+/// where to ask for a CAPS to be sent (to an endpoint, the peer of a hash).
+#[derive(Debug, Clone)]
+pub struct NattDial {
+    pub caps: Arc<std::sync::Mutex<crate::quic_caps::QuicCaps>>,
+    pub caps_out: mpsc::UnboundedSender<(SocketAddr, Md4Hash)>,
+}
+
 /// What [`Command::File`] does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileOp {
@@ -442,6 +450,9 @@ pub struct DownloaderConfig {
     pub utp: Option<Arc<UtpCarrier>>,
     /// The QUIC carrier ([`Action::ConnectQuic`], and streams taken).
     pub quic: Option<Arc<remule_net::quic::QuicCarrier>>,
+    /// What the transport choice of a NAT-T dial consults
+    /// ([`Action::ConnectUtp`]): without it, uTP only.
+    pub natt_dial: Option<NattDial>,
     /// The message filter, at start.
     pub chat: crate::chat::ChatPrefs,
     /// Our friends (the application keeps the list up to date).
@@ -461,6 +472,7 @@ impl DownloaderConfig {
             egress: Default::default(),
             utp: None,
             quic: None,
+            natt_dial: None,
             chat: Default::default(),
             friends: Default::default(),
         }
@@ -520,11 +532,80 @@ fn send_priority(p: &Packet) -> Priority {
 enum How {
     /// To this address, leaving as the egress says.
     Outgoing(SocketAddr, Handshake, remule_net::Egress),
-    /// To this UDP endpoint, over uTP.
-    OutgoingUtp(SocketAddr, Handshake, Arc<UtpCarrier>),
     /// To this UDP endpoint, over QUIC, the peer of this hash.
     OutgoingQuic(SocketAddr, Md4Hash, Arc<remule_net::quic::QuicCarrier>),
+    /// A NAT-T dial to this UDP endpoint: QUIC or uTP, as chosen.
+    OutgoingNatt(NattTarget),
     Incoming(Incoming, Handshake),
+}
+
+/// A NAT-T dial's target and what it may use.
+struct NattTarget {
+    addr: SocketAddr,
+    peer: Option<Md4Hash>,
+    utp: Option<Arc<UtpCarrier>>,
+    quic: Option<Arc<remule_net::quic::QuicCarrier>>,
+    dial: Option<NattDial>,
+}
+
+/// `TryNatTDial`: the transports in the order the choice gives, each at
+/// most once; an unknown peer is asked with CAPS (three times, 500 ms
+/// apart) and waited for 1.5 s first; a failed QUIC dial cools the peer
+/// down for 30 s and goes on with the next.
+async fn natt_dial(t: NattTarget) -> Option<Box<dyn PeerIo>> {
+    use crate::quic_caps::{order, Quic, Transport, CAPS_EVERY, CAPS_SENDS, CAPS_WAIT};
+    let state = |d: &Option<NattDial>| match (d, t.peer) {
+        (Some(d), Some(p)) => d
+            .caps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .quic(&p, Instant::now()),
+        _ => Quic::Unknown,
+    };
+    let (quic_ok, utp_ok) = (t.quic.is_some() && t.dial.is_some(), t.utp.is_some());
+    let peer_known = t.peer.is_some();
+    let plan = match order(state(&t.dial), peer_known, quic_ok, utp_ok, false) {
+        Some(p) => p,
+        None => {
+            let (d, peer) = (t.dial.as_ref().unwrap(), t.peer.unwrap());
+            let started = Instant::now();
+            for i in 0..CAPS_SENDS {
+                let _ = d.caps_out.send((t.addr, peer));
+                tokio::time::sleep(CAPS_EVERY).await;
+                if state(&t.dial) != Quic::Unknown || i + 1 == CAPS_SENDS {
+                    break;
+                }
+            }
+            while state(&t.dial) == Quic::Unknown && started.elapsed() < CAPS_WAIT {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            order(state(&t.dial), peer_known, quic_ok, utp_ok, true).unwrap_or_default()
+        }
+    };
+    for tr in plan {
+        match tr {
+            Transport::Quic => {
+                let (q, peer) = (t.quic.as_ref()?, t.peer?);
+                match q.dial(t.addr, peer).await {
+                    Ok(s) => return Some(Box::new(s)),
+                    Err(_) => {
+                        if let Some(d) = &t.dial {
+                            d.caps
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .cool(peer, Instant::now());
+                        }
+                    }
+                }
+            }
+            Transport::Utp => {
+                if let Ok(s) = t.utp.as_ref()?.dial(t.addr).await {
+                    return Some(Box::new(s));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// A connection taken: over TCP, or a uTP stream from an expected peer.
@@ -560,7 +641,8 @@ async fn conn_task(
     obfuscated: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let how_addr = match &how {
-        How::Outgoing(a, ..) | How::OutgoingUtp(a, ..) | How::OutgoingQuic(a, ..) => Some(*a),
+        How::Outgoing(a, ..) | How::OutgoingQuic(a, ..) => Some(*a),
+        How::OutgoingNatt(t) => Some(t.addr),
         How::Incoming(s, _) => s.peer(),
     };
     let tcp = |s: TcpStream| -> Box<dyn PeerIo> {
@@ -577,9 +659,10 @@ async fn conn_task(
                 }
             }
         }
-        How::OutgoingUtp(addr, hs, carrier) => match carrier.dial(addr).await {
-            Ok(s) => (Box::new(s), hs, true),
-            Err(_) => {
+        // Neither transport runs the obfuscation handshake.
+        How::OutgoingNatt(t) => match natt_dial(t).await {
+            Some(s) => (s, Handshake::Plain, true),
+            None => {
                 let _ = events.send(NetEvent::Closed(conn));
                 return;
             }
@@ -1566,23 +1649,27 @@ pub async fn run_with(
                     conn,
                     addr,
                     obfuscate_for,
+                    peer,
                 } => {
-                    // No obfuscation handshake on uTP: the datagrams are
-                    // obfuscated with the peer's hash instead.
-                    let hs = Handshake::Plain;
-                    match &config.utp {
-                        Some(c) => {
-                            utp_conns.insert(conn);
-                            if let Some(h) = obfuscate_for {
-                                c.key(addr, h);
-                            }
-                            peer_addrs.insert(conn, addr);
-                            spawn(conn, How::OutgoingUtp(addr, hs, c.clone()), &mut conns);
+                    // No obfuscation handshake on uTP or QUIC: the datagrams
+                    // are obfuscated with the peer's hash instead.
+                    if config.utp.is_none() && config.quic.is_none() {
+                        // No carrier: the dial fails at once.
+                        let _ = net_tx.send(NetEvent::Closed(conn));
+                    } else {
+                        utp_conns.insert(conn);
+                        if let (Some(c), Some(h)) = (&config.utp, obfuscate_for) {
+                            c.key(addr, h);
                         }
-                        // No uTP carrier: the dial fails at once.
-                        None => {
-                            let _ = net_tx.send(NetEvent::Closed(conn));
-                        }
+                        peer_addrs.insert(conn, addr);
+                        let t = NattTarget {
+                            addr,
+                            peer,
+                            utp: config.utp.clone(),
+                            quic: config.quic.clone(),
+                            dial: config.natt_dial.clone(),
+                        };
+                        spawn(conn, How::OutgoingNatt(t), &mut conns);
                     }
                 }
                 Action::ConnectQuic { conn, addr, peer } => match &config.quic {

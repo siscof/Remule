@@ -1598,6 +1598,7 @@ impl Uploader {
                 conn,
                 addr,
                 obfuscate_for,
+                peer: Some(user_hash).filter(|h| h.0 != [0; 16]),
             }
         } else {
             Action::Connect {

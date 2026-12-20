@@ -46,6 +46,7 @@ pub mod natt_punch;
 pub mod obfuscation;
 pub mod part_file;
 pub mod publish;
+pub mod quic_caps;
 pub mod share_exclude;
 pub mod shared;
 pub mod source_seeds;

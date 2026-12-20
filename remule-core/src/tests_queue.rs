@@ -3737,6 +3737,7 @@ fn a_firewalled_kad_source_is_asked_for_a_rendezvous() {
         conn: first,
         addr,
         obfuscate_for: Some(k),
+        ..
     }] = a[..]
     else {
         panic!("{a:?}")
@@ -4279,6 +4280,206 @@ async fn the_downloader_fetches_a_file_over_quic() {
     }
     assert!(done);
     assert_eq!(std::fs::read(path).unwrap(), *d);
+}
+
+/// The transport choice of a NAT-T dial, through the downloader: `case` 0,
+/// a peer known to serve QUIC gets a QUIC dial; 1, an unknown peer is asked
+/// with CAPS, says it does not, and gets a uTP dial; 2, a QUIC dial that
+/// fails (the peer's QUIC gate closed) goes on over uTP, the peer cooling
+/// down.
+async fn natt_dial_case(case: u8) {
+    use ed2k_peer::natt::{caps, Eaqc};
+    use remule_net::quic::QuicCarrier;
+    use remule_net::utp::UtpCarrier;
+    use tokio::sync::mpsc;
+
+    use crate::downloader::{run, Command, DownloaderConfig, NattDial};
+    use crate::quic_caps::{Quic, QuicCaps};
+
+    let dir = TempDir::new(&format!("q-natt-dial-{case}"));
+    let d = Arc::new(data(SIZE, 40 + case as u64));
+    let h = Arc::new(hashes(&d));
+    let ours: SocketAddr = "198.51.100.1:4672".parse().unwrap();
+    let theirs: SocketAddr = "203.0.113.2:4672".parse().unwrap();
+    let peer = Md4Hash([0x58; 16]);
+    let (mq, mut qa) = QuicCarrier::new(ours.port(), Md4Hash([0x77; 16])).unwrap();
+    let (sq, mut qb) = QuicCarrier::new(theirs.port(), peer).unwrap();
+    let (mu, mut ua) = UtpCarrier::new(ours.port()).unwrap();
+    let (su, mut ub) = UtpCarrier::new(theirs.port()).unwrap();
+    let (mq, sq, mu, su) = (Arc::new(mq), Arc::new(sq), Arc::new(mu), Arc::new(su));
+    if case != 2 {
+        sq.expect(ours, None, Duration::from_secs(600));
+    }
+    su.expect(ours.ip(), Duration::from_secs(600));
+    {
+        let (b, a) = (sq.clone(), mq.clone());
+        tokio::spawn(async move {
+            while let Some((x, _)) = qa.recv().await {
+                b.deliver(ours, &x);
+            }
+        });
+        tokio::spawn(async move {
+            while let Some((x, _)) = qb.recv().await {
+                a.deliver(theirs, &x);
+            }
+        });
+        let (b, a) = (su.clone(), mu.clone());
+        tokio::spawn(async move {
+            while let Some((x, _)) = ua.recv().await {
+                b.deliver(ours, &x, false);
+            }
+        });
+        tokio::spawn(async move {
+            while let Some((x, _)) = ub.recv().await {
+                a.deliver(theirs, &x, false);
+            }
+        });
+    }
+    let used = Arc::new(std::sync::Mutex::new(None::<&'static str>));
+    let mut s = Seeder::new(
+        Ipv4Addr::new(203, 0, 113, 2),
+        4662,
+        d.clone(),
+        h.clone(),
+        PartStatus::Complete,
+    );
+    s.hello.user_hash = peer;
+    {
+        let (sq, su, used, s) = (sq.clone(), su.clone(), used.clone(), s.clone());
+        tokio::spawn(async move {
+            use remule_net::{establish, Bandwidth, ConnConfig, Handshake, Priority};
+            let cfg = ConnConfig::new(Arc::new(Bandwidth::unlimited()));
+            let stream: Box<dyn PeerIoTest> = tokio::select! {
+                q = sq.accept() => { *used.lock().unwrap() = Some("quic"); Box::new(q.unwrap()) }
+                u = su.accept() => { *used.lock().unwrap() = Some("utp"); Box::new(u.unwrap().0) }
+            };
+            let (mut r, mut w) = establish(stream, Handshake::Plain, cfg).await.unwrap();
+            while let Ok(Some(p)) = r.recv().await {
+                for reply in s.answer(p) {
+                    if w.send(&reply, Priority::Standard).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+    let caps_cache: Arc<std::sync::Mutex<QuicCaps>> = Arc::default();
+    let (caps_tx, mut caps_rx) = mpsc::unbounded_channel::<(SocketAddr, Md4Hash)>();
+    let t0 = Instant::now();
+    let ours_hash = Md4Hash([0x77; 16]);
+    if case != 1 {
+        // Known to serve QUIC: an ACK taken earlier.
+        let mut c = caps_cache.lock().unwrap();
+        c.request(theirs, peer, ours_hash, caps::UTP, t0);
+        assert!(c.take_ack(
+            theirs,
+            &Eaqc {
+                options: caps::QUIC | caps::UTP,
+                sender: peer,
+                expected: ours_hash,
+                file: Md4Hash([0; 16])
+            },
+            t0
+        ));
+    }
+    {
+        // The peer's answer to our CAPS: uTP only.
+        let cache = caps_cache.clone();
+        tokio::spawn(async move {
+            while let Some((to, p)) = caps_rx.recv().await {
+                let mut c = cache.lock().unwrap();
+                c.request(to, p, ours_hash, caps::UTP, Instant::now());
+                c.take_ack(
+                    to,
+                    &Eaqc {
+                        options: caps::UTP,
+                        sender: p,
+                        expected: ours_hash,
+                        file: Md4Hash([0; 16]),
+                    },
+                    Instant::now(),
+                );
+            }
+        });
+    }
+    let queue = DownloadQueue::new(config(&dir));
+    let mut dl = DownloaderConfig::new(Arc::new(remule_net::Bandwidth::unlimited()));
+    dl.tick = Duration::from_millis(50);
+    dl.stop_when_done = true;
+    dl.quic = Some(mq);
+    dl.utp = Some(mu);
+    dl.natt_dial = Some(NattDial {
+        caps: caps_cache.clone(),
+        caps_out: caps_tx,
+    });
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (rep_tx, mut rep_rx) = mpsc::unbounded_channel();
+    let name = format!("natt{case}.bin");
+    let pf = PartFile::create(&dir.temp(), &name, h.ed2k, SIZE).unwrap();
+    cmd_tx.send(Command::AddFile(Box::new(pf))).unwrap();
+    let mut source = Endpoint::new(match theirs {
+        SocketAddr::V4(a) => a,
+        _ => unreachable!(),
+    });
+    source.user_hash = Some(peer);
+    source.natt = Some((theirs.port(), 0xC0));
+    cmd_tx
+        .send(Command::AddSources {
+            file: h.ed2k,
+            sources: vec![source],
+            origin: Origin::Kad,
+        })
+        .unwrap();
+    cmd_tx
+        .send(Command::DialKadSource {
+            user_hash: peer,
+            udp: theirs,
+            crypt: 0x01,
+        })
+        .unwrap();
+    let queue = tokio::time::timeout(
+        Duration::from_secs(120),
+        run(queue, dl, None, cmd_rx, rep_tx),
+    )
+    .await
+    .expect("download timed out");
+    assert!(queue.all_done());
+    let path = dir.incoming().join(&name);
+    let mut done = false;
+    while let Ok(r) = rep_rx.try_recv() {
+        done |= r
+            == Report::Completed {
+                file: h.ed2k,
+                path: path.clone(),
+            };
+    }
+    assert!(done);
+    let want = if case == 0 { "quic" } else { "utp" };
+    assert_eq!(*used.lock().unwrap(), Some(want));
+    if case == 2 {
+        assert_eq!(
+            caps_cache.lock().unwrap().quic(&peer, Instant::now()),
+            Quic::CoolingDown
+        );
+    }
+}
+
+trait PeerIoTest: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> PeerIoTest for T {}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_natt_dial_takes_quic_when_the_peer_serves_it() {
+    natt_dial_case(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_natt_dial_asks_caps_and_takes_utp() {
+    natt_dial_case(1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_quic_dial_goes_on_over_utp() {
+    natt_dial_case(2).await;
 }
 
 /// The NAT callback, where both sides dial (the target on the forward, the

@@ -14,6 +14,11 @@
 //! last request went out); an `OP_FILENOTFOUND` from the source says it
 //! does not speak the rendezvous: ended, and never asked again this
 //! session, the source kept.
+//!
+//! The direct NAT-T path (Kad type 6) runs as an attempt too
+//! ([`Target::direct`]): its requests (`OP_DIRECTCALLBACKREQ`) go to the
+//! source itself, 2 s apart, its endpoint is dialled after 1 s without a
+//! punch, and any failure frame ends it at once.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, SocketAddrV4};
@@ -33,6 +38,9 @@ pub const ATTEMPT_FOR: Duration = Duration::from_secs(45);
 pub const COOLDOWN: Duration = Duration::from_secs(10 * 60);
 /// At most this many attempts at once.
 pub const MAX_ATTEMPTS: usize = 32;
+/// The direct path's request spacing and fallback dial.
+pub const DIRECT_SEND_EVERY: Duration = Duration::from_secs(2);
+pub const DIRECT_FALLBACK_AFTER: Duration = Duration::from_secs(1);
 
 /// A source to reach through its buddy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +54,9 @@ pub struct Target {
     pub buddy: SocketAddrV4,
     pub buddy_id: [u8; 16],
     pub file: Md4Hash,
+    /// The direct path (type 6): asked itself, with these NAT-T
+    /// transports; no buddy (`buddy` and `buddy_id` unused).
+    pub direct: Option<u8>,
 }
 
 /// Something to do now.
@@ -139,13 +150,17 @@ impl KadRendezvous {
         keys.sort_by_key(|h| h.0);
         for h in keys {
             let a = self.attempts.get_mut(&h).unwrap();
+            let (every, fallback) = match a.target.direct {
+                Some(_) => (DIRECT_SEND_EVERY, DIRECT_FALLBACK_AFTER),
+                None => (SEND_EVERY, FALLBACK_AFTER),
+            };
             if !a.punched && a.sends < SENDS && now >= a.next_send {
                 a.sends += 1;
-                a.next_send = now + SEND_EVERY;
+                a.next_send = now + every;
                 out.push(Due::Send(a.target));
             }
             let at = SocketAddr::V4(a.target.udp);
-            if !a.punched && now >= a.started + FALLBACK_AFTER && a.dialled.insert(at) {
+            if !a.punched && now >= a.started + fallback && a.dialled.insert(at) {
                 out.push(Due::Dial {
                     user_hash: h,
                     udp: at,
@@ -236,7 +251,12 @@ impl KadRendezvous {
             return false;
         };
         let a = &self.attempts[&h];
-        if reason == ed2k_peer::natt::failure::REFUSED_FOR_NOW && a.sends < SENDS {
+        // A direct attempt ends at once: the source's stock limit drops
+        // its resends.
+        if reason == ed2k_peer::natt::failure::REFUSED_FOR_NOW
+            && a.sends < SENDS
+            && a.target.direct.is_none()
+        {
             return true;
         }
         self.attempts.remove(&h);
@@ -271,8 +291,12 @@ impl KadRendezvous {
             .values()
             .flat_map(|a| {
                 let send = (!a.punched && a.sends < SENDS).then_some(a.next_send);
+                let fallback = match a.target.direct {
+                    Some(_) => DIRECT_FALLBACK_AFTER,
+                    None => FALLBACK_AFTER,
+                };
                 let dial = (!a.punched && !a.dialled.contains(&SocketAddr::V4(a.target.udp)))
-                    .then_some(a.started + FALLBACK_AFTER);
+                    .then_some(a.started + fallback);
                 [send, dial, Some(a.started + ATTEMPT_FOR)]
             })
             .flatten()
@@ -293,7 +317,35 @@ mod tests {
             buddy: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 4672),
             buddy_id: [0xB0; 16],
             file: Md4Hash([0xF1; 16]),
+            direct: None,
         }
+    }
+
+    /// The direct path: requests 2 s apart, the fallback dial at 1 s, any
+    /// failure frame from the source ending it at once.
+    #[test]
+    fn a_direct_attempt() {
+        use ed2k_peer::natt::failure;
+        let t = Instant::now();
+        let mut k = KadRendezvous::default();
+        let d = Target {
+            direct: Some(0x80),
+            ..target(6)
+        };
+        assert!(k.start(d, t));
+        assert_eq!(k.due(t), vec![Due::Send(d)]);
+        let ep = SocketAddr::V4(d.udp);
+        assert_eq!(
+            k.due(t + DIRECT_FALLBACK_AFTER),
+            vec![Due::Dial {
+                user_hash: d.user_hash,
+                udp: ep,
+                crypt: 1
+            }]
+        );
+        assert_eq!(k.due(t + DIRECT_SEND_EVERY), vec![Due::Send(d)]);
+        assert!(k.failure(ep, d.user_hash.0, failure::REFUSED_FOR_NOW, t));
+        assert!(k.endpoint_of(&d.user_hash).is_none(), "ended at once");
     }
 
     /// Three requests 5 s apart; the fallback dial at 3 s; over at 45 s,

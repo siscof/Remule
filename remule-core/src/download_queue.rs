@@ -614,6 +614,23 @@ pub enum Report {
         buddy_id: [u8; 16],
         file: Md4Hash,
     },
+    /// A type 6 Kad source is due while we cannot be reached and both
+    /// serve `transports`: ask it directly (`OP_DIRECTCALLBACKREQ` with
+    /// those bits) to punch and take our NAT-T stream.
+    DirectNatt {
+        user_hash: Md4Hash,
+        udp: SocketAddrV4,
+        crypt: u8,
+        transports: u8,
+    },
+    /// A requester asked us directly for a NAT-T stream
+    /// (`OP_DIRECTCALLBACKREQ` with NAT-T bits we serve, while we are
+    /// firewalled): punch it; it dials.
+    DirectNattRequest {
+        from: SocketAddrV4,
+        user_hash: Md4Hash,
+        connect_options: u8,
+    },
     /// Our Kad buddy forwarded a rendezvous request: the requester at
     /// `from` will dial us over a NAT-T transport.
     Rendezvous {
@@ -2980,6 +2997,24 @@ impl DownloadQueue {
                         payload: req.to_datagram(0),
                         obfuscate_for,
                     }));
+                } else if !self.config.reachable {
+                    // Neither side can be reached: the direct NAT-T path,
+                    // when its record declares a transport we serve
+                    // (`KeepsType6WhileFirewalled`).
+                    let natt = self.config.natt_transports;
+                    let ep = self.sources[&id].endpoint;
+                    if let (Some((port, bits)), Some(user_hash), IpAddr::V4(ip)) =
+                        (ep.natt, ep.user_hash, ep.addr.ip())
+                    {
+                        if bits & natt != 0 {
+                            out.push(Action::Report(Report::DirectNatt {
+                                user_hash,
+                                udp: SocketAddrV4::new(ip, port),
+                                crypt: ep.crypt,
+                                transports: bits & natt,
+                            }));
+                        }
+                    }
                 }
                 continue;
             }

@@ -1364,6 +1364,20 @@ pub async fn run_with(
                             // firewalled, one per IP every three minutes.
                             direct_callbacks.retain(|_, t| now.saturating_duration_since(*t) < DIRECT_CALLBACK_THROTTLE);
                             match (ed2k_peer::udp::UdpPacket::parse(&datagram, None), uploader.as_mut()) {
+                                // `DecideDirectCallback`: its NAT-T bits shared
+                                // with ours, a direct NAT-T request: no TCP
+                                // dial-back, which nothing would reach.
+                                (Ok(ed2k_peer::udp::UdpPacket::DirectCallbackReq { user_hash, connect_options, .. }), _)
+                                    if direct_callback_kind(
+                                        queue.config().reachable,
+                                        direct_callbacks.contains_key(from.ip()),
+                                        connect_options,
+                                        queue.config().natt_transports,
+                                    ) == DirectCallback::Natt =>
+                                {
+                                    direct_callbacks.insert(*from.ip(), now);
+                                    vec![Action::Report(Report::DirectNattRequest { from, user_hash, connect_options })]
+                                }
                                 (Ok(ed2k_peer::udp::UdpPacket::DirectCallbackReq { tcp_port, user_hash, connect_options }), Some(up))
                                     if !queue.config().reachable && !direct_callbacks.contains_key(from.ip()) =>
                                 {
@@ -1634,6 +1648,33 @@ pub fn hash_in_use(
         verdict = HashInUse::Refuse;
     }
     verdict
+}
+
+/// What an `OP_DIRECTCALLBACKREQ` gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectCallback {
+    /// Punched for its NAT-T stream; no TCP dial-back.
+    Natt,
+    /// The stock TCP dial-back.
+    DialBack,
+    /// Nothing: we can be reached, or the IP asked within 3 minutes.
+    Ignore,
+}
+
+/// `DecideDirectCallback`: only while we are firewalled and the IP has not
+/// asked in the last 3 minutes; a request whose options share a NAT-T bit
+/// with what we serve is a direct NAT-T request, any other the stock one.
+pub fn direct_callback_kind(
+    reachable: bool,
+    throttled: bool,
+    options: u8,
+    natt: u8,
+) -> DirectCallback {
+    match () {
+        _ if reachable || throttled => DirectCallback::Ignore,
+        _ if options & natt & ed2k_peer::natt::transport::MASK != 0 => DirectCallback::Natt,
+        _ => DirectCallback::DialBack,
+    }
 }
 
 /// [`Command::ServerCallback`]: whether to dial `addr`, and with which

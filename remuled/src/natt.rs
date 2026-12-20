@@ -410,6 +410,7 @@ pub struct HolePunch {
     served_endpoints: HashMap<SocketAddr, Instant>,
     served_addresses: HashMap<std::net::IpAddr, Instant>,
     served_minute: PerMinute,
+    direct_minute: PerMinute,
     /// Wakes waiting for their `0x61`, by requester ID: until when, and the
     /// forward to dial if none comes.
     wakes: HashMap<u32, (Instant, NatCallbackForward)>,
@@ -448,6 +449,7 @@ impl HolePunch {
             served_endpoints: std::mem::take(&mut self.served_endpoints),
             served_addresses: std::mem::take(&mut self.served_addresses),
             served_minute: std::mem::take(&mut self.served_minute),
+            direct_minute: std::mem::take(&mut self.direct_minute),
             kad: std::mem::take(&mut self.kad),
             ..HolePunch::default()
         };
@@ -937,6 +939,46 @@ impl HolePunch {
         );
         self.punches
             .start_with(from, Vec::new(), remule_core::natt_punch::Sweep::Kad, now);
+        ServedAction::Punch(from)
+    }
+
+    /// The served side of the direct NAT-T path (type 6): a request that
+    /// passed the stock limit (one per IP every 3 minutes) and shares a
+    /// NAT-T bit with ours. Refused addresses are ignored; all senders
+    /// together start 20 a minute, else a frame (reason 2). Taken: the
+    /// sender is expected and punched where its request came from, which
+    /// is already its mapping, so no port is swept and a forged request
+    /// costs its victim only those punches; it dials, we never dial back.
+    pub fn serve_direct(
+        &mut self,
+        from: SocketAddr,
+        hash: Md4Hash,
+        crypt: u8,
+        refused: impl Fn(SocketAddr) -> bool,
+        now: Instant,
+    ) -> ServedAction {
+        self.expire(now);
+        if refused(from) {
+            return ServedAction::Drop("refused address");
+        }
+        if !self.direct_minute.take(RENDEZVOUS_PER_MINUTE, now) {
+            return ServedAction::Fail(ed2k_peer::natt::failure::REFUSED_FOR_NOW);
+        }
+        self.expected.insert(
+            from,
+            Vouched {
+                hash: Some(hash),
+                crypt: Some(crypt),
+                requester: false,
+                dial_back: false,
+                kad: true,
+                low_id: None,
+                redialled: false,
+                until: now + EXPECTED_FOR,
+            },
+        );
+        self.punches
+            .start_with(from, Vec::new(), remule_core::natt_punch::Sweep::Off, now);
         ServedAction::Punch(from)
     }
 
@@ -1494,6 +1536,44 @@ mod tests {
         }
         assert_eq!(taken, RENDEZVOUS_PER_MINUTE);
     }
+
+    /// The direct path's served side: punched without a sweep, never
+    /// dialled back, 20 a minute.
+    #[test]
+    fn a_direct_request_is_served_by_punching_only() {
+        let t = Instant::now();
+        let h = Md4Hash([0x44; 16]);
+        let ep: SocketAddr = "203.0.113.9:4672".parse().unwrap();
+        let mut n = HolePunch::default();
+        assert_eq!(
+            n.serve_direct(ep, h, 0x01, |_| false, t),
+            ServedAction::Punch(ep)
+        );
+        let mut sent = Vec::new();
+        let mut at = t;
+        while at < t + Duration::from_secs(30) {
+            sent.extend(n.punches.due(at));
+            at += Duration::from_millis(25);
+        }
+        assert!(sent.iter().all(|a| *a == ep), "no sweep");
+        assert!(n.punched(ep, t));
+        assert!(n.dial_backs_due(t + DIAL_BACK_AFTER).is_empty());
+        assert!(matches!(
+            n.serve_direct(ep, h, 1, |_| true, t),
+            ServedAction::Drop(_)
+        ));
+        let mut n = HolePunch::default();
+        let taken = (0..25u8)
+            .filter(|i| {
+                let a = SocketAddr::from((Ipv4Addr::new(198, 51, 100, i + 1), 4672));
+                matches!(
+                    n.serve_direct(a, h, 1, |_| false, t),
+                    ServedAction::Punch(_)
+                )
+            })
+            .count();
+        assert_eq!(taken, RENDEZVOUS_PER_MINUTE);
+    }
 }
 
 #[cfg(test)]
@@ -1751,6 +1831,7 @@ mod e2e {
             buddy: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 4672),
             buddy_id: [0xB0; 16],
             file: Md4Hash([0xF1; 16]),
+            direct: None,
         };
         assert!(ha.kad.start(target, t));
         ha.expect_kad(SocketAddr::V4(to_b), b.hash, 0x01, t);

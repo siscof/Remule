@@ -368,6 +368,8 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         | Report::LowIdConnected { .. }
         | Report::Rendezvous { .. }
         | Report::KadRendezvous { .. }
+        | Report::DirectNatt { .. }
+        | Report::DirectNattRequest { .. }
         | Report::UtpConnected { .. }
         | Report::ChatCaptcha { .. }
         | Report::ChatCaptchaResult { .. } => return,
@@ -2211,6 +2213,26 @@ pub async fn run(
                 // fallback dials.
                 for due in natt.kad.due(now) {
                     match due {
+                        // `DirectRequestOptions`: our crypt bits and the
+                        // transports both sides serve; obfuscated when the
+                        // source takes obfuscated UDP.
+                        crate::kad_rendezvous::Due::Send(t) if t.direct.is_some() => {
+                            if let Some(p) = &udp_port {
+                                let req = ed2k_peer::udp::UdpPacket::DirectCallbackReq {
+                                    tcp_port: c.tcp_port,
+                                    user_hash: c.user_hash,
+                                    connect_options: (c.obfuscation.connect_options() & 0x07) | t.direct.unwrap_or(0),
+                                };
+                                let out = UdpOut {
+                                    to: t.udp,
+                                    payload: req.to_datagram(0),
+                                    obfuscate_for: (t.crypt & 0x01 != 0 && c.obfuscation.supported()).then_some(t.user_hash),
+                                };
+                                key_ips.set_login_ip(public_ip);
+                                let ip = key_ips.for_peer(*t.udp.ip(), now);
+                                p.send_ed2k(&out, ip).await;
+                            }
+                        }
                         crate::kad_rendezvous::Due::Send(t) => {
                             if let Some(p) = &udp_port {
                                 let out = remule_core::buddy::rendezvous_request(
@@ -2589,7 +2611,7 @@ pub async fn run(
                 // and punched before the first request leaves.
                 if let Report::KadRendezvous { user_hash, udp, crypt, buddy, buddy_id, file } = &r {
                     let now = Instant::now();
-                    let t = crate::kad_rendezvous::Target { user_hash: *user_hash, udp: *udp, crypt: *crypt, buddy: *buddy, buddy_id: *buddy_id, file: *file };
+                    let t = crate::kad_rendezvous::Target { user_hash: *user_hash, udp: *udp, crypt: *crypt, buddy: *buddy, buddy_id: *buddy_id, file: *file, direct: None };
                     let to = SocketAddr::V4(*udp);
                     if utp.is_some() && !rendezvous_refused(&c, to, now) && natt.kad.start(t, now) {
                         natt.expect_kad(to, *user_hash, *crypt, now);
@@ -2600,6 +2622,49 @@ pub async fn run(
                             }
                         }
                         debug!("[{:>5}s] Kad buddy rendezvous with {udp} through {buddy}", start.elapsed().as_secs());
+                    }
+                }
+                // A type 6 source to ask directly: an attempt like the buddy
+                // rendezvous's, its requests to the source itself.
+                if let Report::DirectNatt { user_hash, udp, crypt, transports } = &r {
+                    let now = Instant::now();
+                    let t = crate::kad_rendezvous::Target { user_hash: *user_hash, udp: *udp, crypt: *crypt, buddy: *udp, buddy_id: [0; 16], file: Md4Hash([0; 16]), direct: Some(*transports) };
+                    let to = SocketAddr::V4(*udp);
+                    if utp.is_some() && !rendezvous_refused(&c, to, now) && natt.kad.start(t, now) {
+                        natt.expect_kad(to, *user_hash, *crypt, now);
+                        if let Some(u) = &utp {
+                            u.expect(to.ip(), Duration::from_secs(180));
+                            if crypt & 0x01 != 0 {
+                                u.key(to, *user_hash);
+                            }
+                        }
+                        debug!("[{:>5}s] direct NAT-T request to {udp}", start.elapsed().as_secs());
+                    }
+                }
+                // A direct NAT-T request to us: the sender punched; it dials.
+                if let Report::DirectNattRequest { from, user_hash, connect_options } = &r {
+                    let now = Instant::now();
+                    let a = natt.serve_direct(SocketAddr::V4(*from), *user_hash, *connect_options, |a| rendezvous_refused(&c, a, now), now);
+                    debug!("[{:>5}s] direct NAT-T request from {from}: {a:?}", start.elapsed().as_secs());
+                    let key = (connect_options & 0x01 != 0).then_some(*user_hash);
+                    match a {
+                        crate::natt::ServedAction::Punch(udp) => {
+                            if let Some(u) = &utp {
+                                u.expect(udp.ip(), Duration::from_secs(180));
+                                if let Some(k) = key {
+                                    u.key(udp, k);
+                                }
+                            }
+                        }
+                        crate::natt::ServedAction::Fail(reason) => {
+                            if let (Some(p), true) = (&udp_port, key.is_some() || !c.obfuscation.required()) {
+                                key_ips.set_login_ip(public_ip);
+                                let ip = key_ips.for_peer(*from.ip(), now);
+                                let f = UdpOut { to: *from, payload: ed2k_peer::natt::failure_frame(c.user_hash.0, reason), obfuscate_for: key };
+                                p.send_ed2k(&f, ip).await;
+                            }
+                        }
+                        crate::natt::ServedAction::Drop(_) => {}
                     }
                 }
                 // A Kad buddy rendezvous our buddy forwarded: the requester

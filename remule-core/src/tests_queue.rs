@@ -3769,6 +3769,80 @@ fn a_firewalled_kad_source_is_asked_for_a_rendezvous() {
     assert_eq!(again, 1);
 }
 
+/// Type 6: a direct callback request sharing a NAT-T bit with ours is a
+/// direct NAT-T request (no TCP dial-back), others the stock one, nothing
+/// while reachable or throttled; and while we cannot be reached, a type 6
+/// source whose record declares a transport we serve is asked directly.
+#[test]
+fn the_direct_natt_path() {
+    use crate::downloader::{direct_callback_kind, DirectCallback};
+    use ed2k_kad::search::SourceResult;
+    assert_eq!(
+        direct_callback_kind(false, false, 0x81, 0x80),
+        DirectCallback::Natt
+    );
+    assert_eq!(
+        direct_callback_kind(false, false, 0x41, 0x80),
+        DirectCallback::DialBack
+    );
+    assert_eq!(
+        direct_callback_kind(false, false, 0x81, 0),
+        DirectCallback::DialBack
+    );
+    assert_eq!(
+        direct_callback_kind(true, false, 0x81, 0x80),
+        DirectCallback::Ignore
+    );
+    assert_eq!(
+        direct_callback_kind(false, true, 0x81, 0x80),
+        DirectCallback::Ignore
+    );
+    let kad = |crypt| SourceResult {
+        user_hash: Md4Hash([0x66; 16]),
+        source_type: 6,
+        ip: Ipv4Addr::new(192, 0, 2, 6),
+        tcp_port: 4662,
+        udp_port: 4672,
+        buddy_ip: Ipv4Addr::UNSPECIFIED,
+        buddy_port: 0,
+        buddy_id: None,
+        crypt_options: crypt,
+        ipv6: None,
+    };
+    let asks = |crypt| {
+        let (dir, _d, h, _q) = setup("q-direct-natt");
+        let mut c = config(&dir);
+        c.natt_transports = 0x80;
+        let mut q = DownloadQueue::new(c);
+        q.add_file(PartFile::create(&dir.temp(), "x", h.ed2k, SIZE).unwrap());
+        let now = Instant::now();
+        q.add_source(
+            h.ed2k,
+            Endpoint::from_kad(&kad(crypt)).unwrap(),
+            Origin::Kad,
+            now,
+        );
+        q.tick(now)
+            .into_iter()
+            .filter_map(|a| match a {
+                Action::Report(r @ Report::DirectNatt { .. }) => Some(r),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        asks(0x89),
+        vec![Report::DirectNatt {
+            user_hash: Md4Hash([0x66; 16]),
+            udp: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 6), 4672),
+            crypt: 0x01,
+            transports: 0x80,
+        }]
+    );
+    assert!(asks(0x09).is_empty(), "declares no NAT-T transport");
+    assert!(asks(0x49).is_empty(), "QUIC only");
+}
+
 /// `LocalAdvertisedModMiscOptions`: the uTP NAT-T bit in our hello only
 /// while we are LowID with uTP; the hello carries it.
 #[test]

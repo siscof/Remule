@@ -260,15 +260,63 @@ fn ed2k_alpn() -> Vec<u8> {
     b"ed2k-ai-natt-quic-v1".to_vec()
 }
 
+/// How long a stream dropped waits for the peer to acknowledge what it
+/// sent before the connection closes (eMuleAI never answers our FIN).
+pub const CLOSE_WITHIN: Duration = Duration::from_secs(10);
+
 /// A QUIC stream: what we write on the stream we opened, what the peer
 /// writes on the first stream it sent on; the other halves kept (dropping
-/// a receive half would stop the peer's sending).
+/// a receive half would stop the peer's sending). Dropped, it sends its
+/// FIN and closes the connection once the peer acknowledged all it sent,
+/// at most [`CLOSE_WITHIN`] later, at once when the peer's FIN came.
 pub struct QuicStream {
     conn: quinn::Connection,
     send: quinn::SendStream,
     recv: quinn::RecvStream,
     _spare: (Option<quinn::SendStream>, Option<quinn::RecvStream>),
     peer_hash: Md4Hash,
+    /// The peer's FIN was read.
+    peer_done: bool,
+    /// An inbound connection's admission slot, given back with the stream.
+    slot: Option<Slot>,
+}
+
+impl Drop for QuicStream {
+    fn drop(&mut self) {
+        let _ = self.send.finish();
+        let conn = self.conn.clone();
+        if self.peer_done {
+            conn.close(0u32.into(), b"");
+            return;
+        }
+        let acked = self.send.stopped();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let _ = tokio::time::timeout(CLOSE_WITHIN, acked).await;
+                conn.close(0u32.into(), b"");
+            });
+        } else {
+            conn.close(0u32.into(), b"");
+        }
+    }
+}
+
+/// An inbound connection's place in the per-scope limit.
+struct Slot {
+    admission: Arc<Mutex<Admission>>,
+    scope: IpAddr,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut a = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = a.per_scope.get_mut(&self.scope) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                a.per_scope.remove(&self.scope);
+            }
+        }
+    }
 }
 
 impl QuicStream {
@@ -296,7 +344,12 @@ impl AsyncRead for QuicStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.recv).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let r = Pin::new(&mut self.recv).poll_read(cx, buf);
+        if matches!(r, Poll::Ready(Ok(()))) && buf.filled().len() == before && buf.remaining() > 0 {
+            self.peer_done = true;
+        }
+        r
     }
 }
 
@@ -350,6 +403,8 @@ async fn streams(
         recv,
         _spare: spare,
         peer_hash,
+        peer_done: false,
+        slot: None,
     })
 }
 
@@ -384,10 +439,32 @@ struct Admission {
     last_new: HashMap<IpAddr, Instant>,
 }
 
-/// The hash a rendezvous vouched for an endpoint (the accepted
-/// connection's proof must name it); two different ones refuse it.
+/// What rendezvous vouched for an endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Voucher {
+    /// No hash: any sender's proof is taken.
+    Any,
+    /// The accepted connection's proof must name this one.
+    Peer(Md4Hash),
+    /// Two rendezvous vouched different peers: refused.
+    Conflict,
+}
+
+impl Voucher {
+    /// Another rendezvous's word for the same endpoint: a hash replaces
+    /// none, none keeps a hash, two different hashes conflict.
+    fn merge(self, hash: Option<Md4Hash>) -> Voucher {
+        match (self, hash) {
+            (v, None) => v,
+            (Voucher::Any, Some(h)) => Voucher::Peer(h),
+            (Voucher::Peer(p), Some(h)) if p == h => self,
+            (_, Some(_)) => Voucher::Conflict,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
-struct Vouched(HashMap<SocketAddr, (Option<Md4Hash>, Instant)>);
+struct Vouched(HashMap<SocketAddr, (Voucher, Instant)>);
 
 /// QUIC over a datagram carrier: dial, and take connections from expected
 /// peers.
@@ -472,16 +549,8 @@ impl QuicCarrier {
         *e = (*e).max(until);
         let mut v = self.vouched.lock().unwrap_or_else(|e| e.into_inner());
         v.0.retain(|_, (_, t)| now.saturating_duration_since(*t) < Duration::from_secs(30));
-        match v.0.get_mut(&at) {
-            // Two rendezvous vouching different peers: refused.
-            Some((h, t)) if *h != hash => {
-                *h = Some(Md4Hash([0xFF; 16]));
-                *t = now;
-            }
-            _ => {
-                v.0.insert(at, (hash, now));
-            }
-        }
+        let was = v.0.get(&at).map_or(Voucher::Any, |(w, _)| *w);
+        v.0.insert(at, (was.merge(hash), now));
     }
 
     /// Take an Initial from anyone for `for_`.
@@ -579,17 +648,29 @@ async fn accept_loop(
             a.last_new.insert(s, now);
             *a.per_scope.entry(s).or_default() += 1;
         }
-        let expected = {
+        let voucher = {
             let v = vouched.lock().unwrap_or_else(|e| e.into_inner());
             v.0.get(&from)
                 .filter(|(_, t)| now.saturating_duration_since(*t) < Duration::from_secs(30))
-                .and_then(|(h, _)| *h)
+                .map_or(Voucher::Any, |(w, _)| *w)
+        };
+        let expected = match voucher {
+            Voucher::Any => None,
+            Voucher::Peer(h) => Some(h),
+            Voucher::Conflict => {
+                incoming.ignore();
+                continue;
+            }
         };
         gate.lock()
             .unwrap_or_else(|e| e.into_inner())
             .known
             .insert(from.ip(), now + KNOWN_FOR);
-        let (out, admission) = (out.clone(), admission.clone());
+        let slot = Slot {
+            admission: admission.clone(),
+            scope: s,
+        };
+        let out = out.clone();
         tokio::spawn(async move {
             let started = Instant::now();
             let r = async {
@@ -603,17 +684,11 @@ async fn accept_loop(
                     .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
             }
             .await;
-            if let Ok(stream) = r {
-                let conn = stream.conn.clone();
+            // The stream holds the slot from now on; a failed one gives it
+            // back here.
+            if let Ok(mut stream) = r {
+                stream.slot = Some(slot);
                 let _ = out.send(stream).await;
-                conn.closed().await;
-            }
-            let mut a = admission.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(n) = a.per_scope.get_mut(&s) {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    a.per_scope.remove(&s);
-                }
             }
         });
     }
@@ -800,5 +875,89 @@ mod tests {
         s.write_all(b"ok").await.unwrap();
         s.flush().await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    #[test]
+    fn vouchers_merge() {
+        let (a, b) = (Md4Hash([1; 16]), Md4Hash([2; 16]));
+        assert_eq!(Voucher::Any.merge(None), Voucher::Any);
+        assert_eq!(Voucher::Any.merge(Some(a)), Voucher::Peer(a));
+        assert_eq!(
+            Voucher::Peer(a).merge(None),
+            Voucher::Peer(a),
+            "none keeps a hash"
+        );
+        assert_eq!(Voucher::Peer(a).merge(Some(a)), Voucher::Peer(a));
+        assert_eq!(Voucher::Peer(a).merge(Some(b)), Voucher::Conflict);
+        assert_eq!(Voucher::Conflict.merge(None), Voucher::Conflict);
+        assert_eq!(Voucher::Conflict.merge(Some(a)), Voucher::Conflict);
+    }
+
+    /// The accepting side writes 256 KB and drops its stream: the dialler
+    /// reads every byte, then the end; and the slot comes back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_stream_delivers_all_then_ends() {
+        let (a, b): (SocketAddr, SocketAddr) = (A.parse().unwrap(), B.parse().unwrap());
+        let (ca, cb, _) = pair(a, b, 0);
+        cb.expect(a, None, Duration::from_secs(180));
+        let accept = tokio::spawn({
+            let cb = cb.clone();
+            async move {
+                let mut r = cb.accept().await.unwrap();
+                let data = vec![7u8; 256 * 1024];
+                r.write_all(&data).await.unwrap();
+                drop(r);
+            }
+        });
+        let mut s = ca.dial(b, Md4Hash([0xB2; 16])).await.unwrap();
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(20), s.read_to_end(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.len(), 256 * 1024);
+        accept.await.unwrap();
+        drop(s);
+        // Both connections close; the dialled side's scope admits again.
+        let until = Instant::now() + Duration::from_secs(5);
+        while cb.endpoint.open_connections() + ca.endpoint.open_connections() > 0
+            && Instant::now() < until
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            (
+                ca.endpoint.open_connections(),
+                cb.endpoint.open_connections()
+            ),
+            (0, 0)
+        );
+    }
+
+    /// A peer that never closes (eMuleAI answers no FIN): dropping our
+    /// stream still closes the connection within the bound.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_silent_peer_is_closed_after_our_fin() {
+        let (a, b): (SocketAddr, SocketAddr) = (A.parse().unwrap(), B.parse().unwrap());
+        let (ca, cb, _) = pair(a, b, 0);
+        cb.expect(a, None, Duration::from_secs(180));
+        let held = tokio::spawn({
+            let cb = cb.clone();
+            async move {
+                // Taken and held, never dropped while the test looks.
+                let r = cb.accept().await.unwrap();
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                drop(r);
+            }
+        });
+        let mut s = ca.dial(b, Md4Hash([0xB2; 16])).await.unwrap();
+        s.write_all(b"bye").await.unwrap();
+        drop(s);
+        let until = Instant::now() + CLOSE_WITHIN + Duration::from_secs(3);
+        while ca.endpoint.open_connections() > 0 && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(ca.endpoint.open_connections(), 0);
+        held.abort();
     }
 }

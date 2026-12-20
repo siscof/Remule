@@ -91,6 +91,11 @@ pub struct Endpoint {
     /// A Kad source that takes UDP but not TCP (type 6): asked over UDP,
     /// at this port, to connect to us (`OP_DIRECTCALLBACKREQ`).
     pub direct_udp: Option<u16>,
+    /// A firewalled Kad source's UDP endpoint port (types 3, 5 and 6, at
+    /// `addr`'s IP) and the NAT-T transports its record declares
+    /// (`TAG_ENCRYPTION` `0x80` uTP, `0x40` QUIC): where a NAT-T
+    /// rendezvous punches and dials it.
+    pub natt: Option<(u16, u8)>,
     /// Dialled over uTP at `addr` (its UDP endpoint), not TCP: a peer
     /// reached by NAT traversal.
     pub utp: bool,
@@ -138,6 +143,7 @@ impl Endpoint {
             crypt: 0,
             buddy: None,
             direct_udp: None,
+            natt: None,
             utp: false,
             low_id: None,
             low_server: None,
@@ -177,6 +183,7 @@ impl Endpoint {
             crypt: s.crypt_options.unwrap_or(0) & 0x07,
             buddy: None,
             direct_udp: None,
+            natt: None,
             utp: false,
             low_id,
             low_server: low_id.and(keep_low_id),
@@ -219,6 +226,7 @@ impl Endpoint {
                     crypt: s.crypt_options & 0x07,
                     buddy: None,
                     direct_udp: None,
+                    natt: None,
                     utp: false,
                     low_id: None,
                     low_server: None,
@@ -226,6 +234,10 @@ impl Endpoint {
             }
         }
         let mut direct_udp = None;
+        let natt = (matches!(s.source_type, 3 | 5 | 6) && s.udp_port != 0).then_some((
+            s.udp_port,
+            s.crypt_options & ed2k_peer::natt::transport::MASK,
+        ));
         let buddy = match s.source_type {
             1 | 4 => None,
             // Direct callback: only with its flag set (0x08) and a UDP port.
@@ -250,6 +262,7 @@ impl Endpoint {
             crypt: s.crypt_options & 0x07,
             buddy,
             direct_udp,
+            natt,
             utp: false,
             low_id: None,
             low_server: None,
@@ -264,6 +277,7 @@ impl Endpoint {
             crypt: s.crypt_options.unwrap_or(0) & 0x07,
             buddy: None,
             direct_udp: None,
+            natt: None,
             utp: false,
             low_id: None,
             low_server: None,

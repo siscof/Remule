@@ -96,6 +96,7 @@ impl Seeder {
             crypt: crypt::SUPPORTED,
             buddy: None,
             direct_udp: None,
+            natt: None,
             utp: false,
             low_id: None,
             low_server: None,
@@ -1754,6 +1755,15 @@ fn a_udp_only_source_is_asked_to_call_back() {
     assert!(Endpoint::from_kad(&kad(0x01)).is_none());
     let ep = Endpoint::from_kad(&kad(0x09)).unwrap();
     assert_eq!(ep.direct_udp, Some(4672));
+    assert_eq!(
+        ep.natt,
+        Some((4672, 0)),
+        "its NAT-T endpoint, no transport declared"
+    );
+    assert_eq!(
+        Endpoint::from_kad(&kad(0xC9)).unwrap().natt,
+        Some((4672, 0xC0))
+    );
 
     let (_dir, _d, h, q) = setup("q-direct-callback");
     let mut w = World::new(q);

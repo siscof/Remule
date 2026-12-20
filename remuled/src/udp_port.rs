@@ -456,6 +456,14 @@ async fn receive(
                 (Some((natt::frame::UTP, dg)), Some(c)) => {
                     c.deliver(SocketAddr::V4(from), dg, obfuscated);
                 }
+                // A failure frame: for the client's NAT-T attempts.
+                (Some((natt::frame::FAILED, _)), _) => {
+                    let _ = ed2k.send(Ed2kDatagram {
+                        from,
+                        payload: frame,
+                        obfuscated,
+                    });
+                }
                 // A key frame, plain (eMuleAI without a key) or not.
                 (Some((natt::frame::KEY, payload)), Some(c)) => {
                     if let Some(h) = natt::key_frame_hash(payload) {

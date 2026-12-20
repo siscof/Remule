@@ -3659,6 +3659,88 @@ fn a_moved_source_is_dialled_where_it_punched_from() {
     );
 }
 
+/// While we cannot be reached and serve uTP, a firewalled Kad source with a
+/// buddy is asked for a Kad buddy rendezvous (none when its record
+/// declares only transports we do not serve, nor without NAT-T of ours);
+/// the rendezvous's dial binds it by its user hash, replacing a dial still
+/// in its handshake.
+#[test]
+fn a_firewalled_kad_source_is_asked_for_a_rendezvous() {
+    use ed2k_kad::search::SourceResult;
+    use ed2k_types::UInt128;
+    let kad = |crypt| SourceResult {
+        user_hash: Md4Hash([0x66; 16]),
+        source_type: 3,
+        ip: Ipv4Addr::new(192, 0, 2, 66),
+        tcp_port: 4662,
+        udp_port: 4672,
+        buddy_ip: Ipv4Addr::new(198, 51, 100, 1),
+        buddy_port: 4672,
+        buddy_id: Some(UInt128::new(0x77)),
+        crypt_options: crypt,
+        ipv6: None,
+    };
+    let asks = |crypt, natt| {
+        let (dir, _d, h, _q) = setup("q-kad-rendezvous");
+        let mut c = config(&dir);
+        c.natt_transports = natt;
+        let mut q = DownloadQueue::new(c);
+        q.add_file(PartFile::create(&dir.temp(), "x", h.ed2k, SIZE).unwrap());
+        let now = Instant::now();
+        q.add_source(
+            h.ed2k,
+            Endpoint::from_kad(&kad(crypt)).unwrap(),
+            Origin::Kad,
+            now,
+        );
+        let reports: Vec<Report> = q
+            .tick(now)
+            .into_iter()
+            .filter_map(|a| match a {
+                Action::Report(r @ Report::KadRendezvous { .. }) => Some(r),
+                _ => None,
+            })
+            .collect();
+        (q, reports, h.ed2k)
+    };
+    let (mut q, r, file) = asks(0x81, 0x80);
+    assert_eq!(
+        r,
+        vec![Report::KadRendezvous {
+            user_hash: Md4Hash([0x66; 16]),
+            udp: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 66), 4672),
+            crypt: 0x01,
+            buddy: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 4672),
+            buddy_id: UInt128::new(0x77).to_be_bytes(),
+            file,
+        }]
+    );
+    assert!(asks(0x01, 0x80).1.len() == 1, "a record that declares none");
+    assert!(asks(0x41, 0x80).1.is_empty(), "QUIC only");
+    assert!(asks(0x81, 0).1.is_empty(), "no NAT-T of ours");
+    let now = Instant::now();
+    let at: SocketAddr = "192.0.2.66:4672".parse().unwrap();
+    let a = q.dial_kad_source(Md4Hash([0x66; 16]), at, 0x01, now);
+    let [Action::ConnectUtp {
+        conn: first,
+        addr,
+        obfuscate_for: Some(k),
+    }] = a[..]
+    else {
+        panic!("{a:?}")
+    };
+    assert_eq!((addr, k), (at, Md4Hash([0x66; 16])));
+    let moved: SocketAddr = "192.0.2.66:40000".parse().unwrap();
+    let a = q.dial_kad_source(Md4Hash([0x66; 16]), moved, 0x01, now);
+    assert!(
+        matches!(a[..], [Action::Close { conn }, Action::ConnectUtp { addr, .. }] if conn == first && addr == moved),
+        "{a:?}"
+    );
+    assert!(q
+        .dial_kad_source(Md4Hash([0x67; 16]), at, 0, now)
+        .is_empty());
+}
+
 /// `LocalAdvertisedModMiscOptions`: the uTP NAT-T bit in our hello only
 /// while we are LowID with uTP; the hello carries it.
 #[test]

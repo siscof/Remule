@@ -424,6 +424,8 @@ pub struct HolePunch {
     next_keepalive: Option<Instant>,
     /// Lugdunum's NAT callback, sharing the punches and the action budget.
     pub callback: NatCallback,
+    /// The Kad buddy rendezvous we ask for; a server login does not end it.
+    pub kad: crate::kad_rendezvous::KadRendezvous,
 }
 
 impl HolePunch {
@@ -446,6 +448,7 @@ impl HolePunch {
             served_endpoints: std::mem::take(&mut self.served_endpoints),
             served_addresses: std::mem::take(&mut self.served_addresses),
             served_minute: std::mem::take(&mut self.served_minute),
+            kad: std::mem::take(&mut self.kad),
             ..HolePunch::default()
         };
     }
@@ -937,6 +940,28 @@ impl HolePunch {
         ServedAction::Punch(from)
     }
 
+    /// The requester's side of a Kad rendezvous: the source at `udp` is
+    /// expected, keyed with its hash when it takes obfuscation, and punched
+    /// on the Kad paths' own sweep budget, before the first request leaves.
+    pub fn expect_kad(&mut self, udp: SocketAddr, hash: Md4Hash, crypt: u8, now: Instant) {
+        self.expire(now);
+        self.expected.insert(
+            udp,
+            Vouched {
+                hash: Some(hash),
+                crypt: Some(crypt),
+                requester: true,
+                dial_back: false,
+                kad: true,
+                low_id: None,
+                redialled: false,
+                until: now + crate::kad_rendezvous::ATTEMPT_FOR,
+            },
+        );
+        self.punches
+            .start_with(udp, Vec::new(), remule_core::natt_punch::Sweep::Kad, now);
+    }
+
     /// The redials owed ([`Redial`]).
     pub fn take_redials(&mut self) -> Vec<Redial> {
         std::mem::take(&mut self.redials)
@@ -961,10 +986,17 @@ impl HolePunch {
         let d = self.dial_backs.values().map(|(t, _)| *t).min();
         let w = self.wakes.values().map(|(t, _)| *t).min();
         let b = self.bursts.iter().min().copied();
-        [self.punches.next_due(), d, self.callback.next_due(), w, b]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.punches.next_due(),
+            d,
+            self.callback.next_due(),
+            w,
+            b,
+            self.kad.next_due(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// The NAT callback's keep-open punches due: not while a schedule
@@ -1692,5 +1724,117 @@ mod e2e {
                 None
             )
         );
+    }
+
+    /// The Kad buddy rendezvous between two ports: the requester expects
+    /// and punches the source; the served side (its buddy having
+    /// forwarded the request) punches back; the requester dials on that
+    /// punch and the served side takes the stream; the served side owes
+    /// no dial-back. A failure frame from the source ends another attempt.
+    #[tokio::test]
+    async fn a_kad_buddy_rendezvous_between_two_ports() {
+        use crate::kad_rendezvous::{Due, Target};
+        use ed2k_peer::natt::transport;
+        let (mut a, mut b) = (
+            side(Md4Hash([0xA1; 16])).await,
+            side(Md4Hash([0xB2; 16])).await,
+        );
+        let (mut ha, mut hb) = (HolePunch::default(), HolePunch::default());
+        let t = Instant::now();
+        let to_b = SocketAddrV4::new(Ipv4Addr::LOCALHOST, b.port.port);
+        let to_a = SocketAddr::from((Ipv4Addr::LOCALHOST, a.port.port));
+        // The requester.
+        let target = Target {
+            user_hash: b.hash,
+            udp: to_b,
+            crypt: 0x01,
+            buddy: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 4672),
+            buddy_id: [0xB0; 16],
+            file: Md4Hash([0xF1; 16]),
+        };
+        assert!(ha.kad.start(target, t));
+        ha.expect_kad(SocketAddr::V4(to_b), b.hash, 0x01, t);
+        a.utp
+            .expect(to_b.ip().to_owned().into(), Duration::from_secs(180));
+        a.utp.key(SocketAddr::V4(to_b), b.hash);
+        assert_eq!(ha.kad.due(t), vec![Due::Send(target)]);
+        // The served side, the forwarded request taken.
+        let served = hb.serve(
+            to_a,
+            transport::UTP,
+            served_natt_transports(true),
+            a.hash,
+            0x01,
+            |_| false,
+            t,
+        );
+        assert_eq!(served, ServedAction::Punch(to_a));
+        b.utp.expect(to_a.ip(), Duration::from_secs(180));
+        b.utp.key(to_a, a.hash);
+        // Punches cross; the requester's first one from b names its dial.
+        let mut dial = None;
+        let until = Instant::now() + Duration::from_secs(5);
+        while dial.is_none() && Instant::now() < until {
+            send_punches(&mut ha, &a).await;
+            send_punches(&mut hb, &b).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            while let Ok(d) = a.udp_in.try_recv() {
+                if d.payload == [0xC5, 0xA1] {
+                    ha.punched(SocketAddr::V4(d.from), Instant::now());
+                    if let Some(Due::Dial { udp, .. }) = ha.kad.punched(SocketAddr::V4(d.from)) {
+                        dial = Some(udp);
+                    }
+                }
+            }
+            while let Ok(d) = b.udp_in.try_recv() {
+                if d.payload == [0xC5, 0xA1] {
+                    hb.punched(SocketAddr::V4(d.from), Instant::now());
+                }
+            }
+        }
+        let dial = dial.expect("the source punched back");
+        assert_eq!(dial, SocketAddr::V4(to_b));
+        let accept = tokio::spawn({
+            let u = b.utp.clone();
+            async move { u.accept().await.unwrap() }
+        });
+        let mut s = a.utp.dial(dial).await.unwrap();
+        let (mut r, syn_obfuscated) = accept.await.unwrap();
+        assert!(syn_obfuscated);
+        s.write_all(b"rendezvous").await.unwrap();
+        let mut got = [0u8; 10];
+        r.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"rendezvous");
+        ha.kad.connected(dial);
+        assert!(
+            hb.dial_backs_due(Instant::now() + DIAL_BACK_AFTER)
+                .is_empty(),
+            "the requester dials"
+        );
+        // A failure frame from a source ends its attempt.
+        let mut other = target;
+        other.user_hash = Md4Hash([0xC3; 16]);
+        other.udp = SocketAddrV4::new(Ipv4Addr::LOCALHOST, b.port.port);
+        assert!(ha.kad.start(other, t));
+        let f = UdpOut {
+            to: SocketAddrV4::new(Ipv4Addr::LOCALHOST, a.port.port),
+            payload: ed2k_peer::natt::failure_frame(
+                [0xC3; 16],
+                ed2k_peer::natt::failure::NO_SHARED_TRANSPORT,
+            ),
+            obfuscate_for: Some(a.hash),
+        };
+        b.port.send_ed2k(&f, Some(Ipv4Addr::LOCALHOST)).await;
+        let got = tokio::time::timeout(Duration::from_secs(2), a.udp_in.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (ty, p) = ed2k_peer::natt::split(&got.payload).unwrap();
+        assert_eq!(ty, ed2k_peer::natt::frame::FAILED);
+        let (id, reason) = ed2k_peer::natt::parse_failure(p).unwrap();
+        assert!(ha
+            .kad
+            .failure(SocketAddr::V4(got.from), id, reason, Instant::now()));
+        assert!(ha.kad.endpoint_of(&Md4Hash([0xC3; 16])).is_none());
     }
 }

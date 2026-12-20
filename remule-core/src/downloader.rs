@@ -159,6 +159,13 @@ pub enum Command {
         hash: Md4Hash,
         crypt: Option<u8>,
     },
+    /// A Kad source's rendezvous: it punched from `udp`, or did not in
+    /// time; dial it there over uTP.
+    DialKadSource {
+        user_hash: Md4Hash,
+        udp: SocketAddr,
+        crypt: u8,
+    },
     /// The server we are on and whether it runs the hole punch (none: on
     /// none).
     SetServer(Option<(SocketAddr, bool)>),
@@ -681,6 +688,10 @@ pub async fn run_with(
         conn_cfg = conn_cfg.counted(o.clone(), remule_net::overhead::Link::Peer);
     }
     let own_hash = queue.config().ours.user_hash;
+    // What NAT-T we serve: uTP while its carrier runs.
+    if config.utp.is_some() {
+        queue.set_natt_transports(ed2k_peer::natt::transport::UTP);
+    }
     let mut buddies = Buddies::new(queue.config().ours.clone());
     let mut udp_checks = UdpChecks::new(queue.config().ours.clone());
     let mut chat = crate::chat::Chat::new(config.chat.clone());
@@ -1219,6 +1230,9 @@ pub async fn run_with(
                         }
                         _ => Vec::new(),
                     },
+                    Some(Command::DialKadSource { user_hash, udp, crypt }) => {
+                        queue.dial_kad_source(user_hash, udp, crypt, now)
+                    }
                     Some(Command::HolePunchRedial { low_id, udp, hash, crypt }) => {
                         queue.hole_punch_redial(low_id, udp, hash, crypt, now)
                     }

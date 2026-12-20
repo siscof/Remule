@@ -454,6 +454,10 @@ pub struct QueueConfig {
     /// Others can connect to us (`!IsFirewalled`): firewalled Kad sources
     /// can be asked, through their buddy, to connect.
     pub reachable: bool,
+    /// The NAT-T transports we serve (`ServedNatTTransports`): while we
+    /// cannot be reached, a firewalled Kad source with a buddy is asked
+    /// for a Kad buddy rendezvous over one of them.
+    pub natt_transports: u8,
 }
 
 impl QueueConfig {
@@ -493,6 +497,7 @@ impl QueueConfig {
             identity: None,
             our_public_ip: None,
             reachable: false,
+            natt_transports: 0,
         }
     }
 }
@@ -597,6 +602,17 @@ pub enum Report {
     /// (`OP_LOWID_HOLEPUNCH_REQUEST`).
     HolePunchRequest {
         low_id: u32,
+    },
+    /// A firewalled Kad source with a buddy is due while we cannot be
+    /// reached: ask it for a Kad buddy rendezvous, through `buddy` (its IP
+    /// and Kad port), punching it at `udp`.
+    KadRendezvous {
+        user_hash: Md4Hash,
+        udp: SocketAddrV4,
+        crypt: u8,
+        buddy: SocketAddrV4,
+        buddy_id: [u8; 16],
+        file: Md4Hash,
     },
     /// Our Kad buddy forwarded a rendezvous request: the requester at
     /// `from` will dial us over a NAT-T transport.
@@ -1339,6 +1355,68 @@ impl DownloadQueue {
         now: Instant,
     ) -> Vec<Action> {
         self.dial_low_id(low_id, udp, hash, crypt, false, now)
+    }
+
+    /// A firewalled Kad source reached by a NAT-T rendezvous: dialled over
+    /// uTP at `udp`, keyed with its hash when it takes obfuscation; a dial
+    /// of ours still in its handshake gives way.
+    pub fn dial_kad_source(
+        &mut self,
+        user_hash: Md4Hash,
+        udp: SocketAddr,
+        crypt: u8,
+        now: Instant,
+    ) -> Vec<Action> {
+        let Some(id) = self
+            .sources
+            .iter()
+            .filter(|(_, s)| {
+                s.endpoint.user_hash == Some(user_hash)
+                    && s.endpoint.natt.is_some()
+                    && (s.conn.is_none() || s.state == SourceState::Connecting)
+            })
+            .filter(|(_, s)| {
+                self.files
+                    .get(&s.file)
+                    .is_some_and(|e| !e.done && !e.stopped)
+            })
+            .map(|(id, _)| *id)
+            .min()
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(old) = self.sources[&id].conn {
+            self.conns.remove(&old);
+            out.push(Action::Close { conn: old });
+        }
+        let conn = self.id();
+        let s = self.sources.get_mut(&id).unwrap();
+        s.conn = Some(conn);
+        s.state = SourceState::Connecting;
+        s.last_asked = Some(now);
+        self.asked_file.insert(s.endpoint.addr, s.file);
+        self.conns.insert(
+            conn,
+            Conn {
+                source: Some(id),
+                session: None,
+            },
+        );
+        let obfuscate_for = (crypt & crypt::SUPPORTED != 0 && self.config.obfuscation.supported())
+            .then_some(user_hash);
+        self.opened_in_interval += 1;
+        out.push(Action::ConnectUtp {
+            conn,
+            addr: udp,
+            obfuscate_for,
+        });
+        out
+    }
+
+    /// We serve these NAT-T transports ([`QueueConfig::natt_transports`]).
+    pub fn set_natt_transports(&mut self, t: u8) {
+        self.config.natt_transports = t;
     }
 
     /// The hole punch's source punched from another port than the server
@@ -2937,9 +3015,28 @@ impl DownloadQueue {
             // (`DS_WAITCALLBACKKAD`), unless we cannot be reached either.
             if let Some(route) = self.sources[&id].endpoint.buddy {
                 let reachable = self.config.reachable;
+                let natt = self.config.natt_transports;
                 let s = self.sources.get_mut(&id).unwrap();
                 s.last_asked = Some(now);
                 if !reachable {
+                    // Neither side can be reached: a NAT-T rendezvous,
+                    // when its record declares no transport or one we
+                    // serve.
+                    let ep = &s.endpoint;
+                    if let (true, Some((udp, bits)), Some(user_hash), IpAddr::V4(ip)) =
+                        (natt != 0, ep.natt, ep.user_hash, ep.addr.ip())
+                    {
+                        if bits == 0 || bits & natt != 0 {
+                            out.push(Action::Report(Report::KadRendezvous {
+                                user_hash,
+                                udp: SocketAddrV4::new(ip, udp),
+                                crypt: ep.crypt,
+                                buddy: route.kad,
+                                buddy_id: route.id.to_be_bytes(),
+                                file: s.file,
+                            }));
+                        }
+                    }
                     continue;
                 }
                 self.asks.entry(addr).or_default().request(now);

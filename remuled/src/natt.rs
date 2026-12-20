@@ -985,6 +985,25 @@ impl HolePunch {
         ServedAction::Punch(from)
     }
 
+    /// A cross-server answer ([`crate::cross_server::CrossServer::answer`]),
+    /// spending a server action only once it would be taken.
+    pub fn cross_answer(
+        &mut self,
+        server: SocketAddr,
+        len: usize,
+        f: &NatCallbackForward,
+        now: Instant,
+    ) -> Option<crate::cross_server::Answer> {
+        let actions = &mut self.actions;
+        self.cross.answer(
+            server,
+            len,
+            f,
+            || actions.take(ACTIONS_PER_MINUTE, now),
+            now,
+        )
+    }
+
     /// A cross-server callback's answer: its source at `udp` is expected
     /// and punched on the server paths' schedule, keyed with the answer's
     /// hash; we dial it (no dial-back, no redial: its server is not ours).

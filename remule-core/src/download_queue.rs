@@ -131,6 +131,9 @@ enum Dead {
 }
 
 /// A source's `CDeadSourceKey`: its address (a HighID's ID is its IP).
+/// A cross-server request held back is asked again this soon.
+pub const CROSS_SERVER_RETRY: Duration = Duration::from_secs(30);
+
 fn dead_key(ep: &Endpoint) -> DeadKey {
     // A LowID means something only on its server: keyed by both.
     match (ep.low_id, ep.low_server) {
@@ -1617,6 +1620,18 @@ impl DownloadQueue {
         for s in self.sources.values_mut() {
             if s.endpoint.low_id == Some(low_id) {
                 s.punch_rounds = s.punch_rounds.saturating_sub(1);
+            }
+        }
+    }
+
+    /// The cross-server request for `server`'s LowID `low_id` did not leave
+    /// (paced, capped, or the key missing): asked again in 30 s, not a
+    /// whole reask later.
+    pub fn cross_server_held(&mut self, server: SocketAddr, low_id: u32, now: Instant) {
+        let back = self.config.reask.saturating_sub(CROSS_SERVER_RETRY);
+        for s in self.sources.values_mut() {
+            if s.endpoint.low_id == Some(low_id) && s.endpoint.low_server == Some(server) {
+                s.last_asked = Some(now.checked_sub(back).unwrap_or(now));
             }
         }
     }

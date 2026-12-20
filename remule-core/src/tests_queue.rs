@@ -3964,6 +3964,65 @@ fn lowid_sources_of_other_servers_are_kept_apart() {
     assert!(!q.keeps_low_id_of(a));
 }
 
+/// A cross-server request the pacer held is asked again 30 s later, not a
+/// whole reask later.
+#[test]
+fn a_held_cross_server_request_comes_round_in_30_s() {
+    let (dir, _d, h, _q) = setup("q-cross-held");
+    let a: SocketAddr = "198.51.100.10:4661".parse().unwrap();
+    let mut c = config(&dir);
+    c.natt_transports = 0x80;
+    c.ours.id = 77;
+    c.foreign_servers = [a].into_iter().collect();
+    c.max_new_per_tick = 100;
+    c.reask = Duration::from_secs(15 * 60);
+    let mut q = DownloadQueue::new(c);
+    q.add_file(PartFile::create(&dir.temp(), "x", h.ed2k, SIZE).unwrap());
+    let now = Instant::now();
+    for i in 0..8u32 {
+        let sx = ExchangedSource {
+            id: 2 * i + 1,
+            port: 4662,
+            server: match a {
+                SocketAddr::V4(s) => s,
+                _ => unreachable!(),
+            },
+            user_hash: None,
+            crypt_options: None,
+        };
+        q.add_source(
+            h.ed2k,
+            Endpoint::from_exchange_as(&sx, |_| true).unwrap(),
+            Origin::SourceExchange,
+            now,
+        );
+    }
+    let asked = |q: &mut DownloadQueue, t| -> Vec<u32> {
+        q.tick(t)
+            .into_iter()
+            .filter_map(|a| match a {
+                Action::Report(Report::CrossServerRequest { low_id, .. }) => Some(low_id),
+                _ => None,
+            })
+            .collect()
+    };
+    let first = asked(&mut q, now);
+    assert_eq!(first.len(), 8);
+    // The pacer let five go; the other three were held.
+    for id in &first[5..] {
+        q.cross_server_held(a, *id, now);
+    }
+    assert!(asked(&mut q, now + Duration::from_secs(20)).is_empty());
+    let mut again = asked(
+        &mut q,
+        now + crate::download_queue::CROSS_SERVER_RETRY + Duration::from_secs(1),
+    );
+    again.sort();
+    let mut held = first[5..].to_vec();
+    held.sort();
+    assert_eq!(again, held);
+}
+
 /// `LocalAdvertisedModMiscOptions`: the uTP NAT-T bit in our hello only
 /// while we are LowID with uTP; the hello carries it.
 #[test]

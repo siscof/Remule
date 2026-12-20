@@ -2563,7 +2563,7 @@ pub async fn run(
                                 .map(|e| SocketAddr::from((*d.from.ip(), e.port)));
                             let now = Instant::now();
                             let taken = match (f, at) {
-                                (Some(f), Some(at)) => natt.cross.answer(at, d.payload.len() - 2, &f, now),
+                                (Some(f), Some(at)) => natt.cross_answer(at, d.payload.len() - 2, &f, now),
                                 _ => None,
                             };
                             match taken {
@@ -2756,12 +2756,15 @@ pub async fn run(
                 // settings cannot meet, or without its key (then recovered).
                 if let (Report::CrossServerRequest { low_id, server: SocketAddr::V4(at), user_hash, crypt }, Some(p)) = (&r, &udp_port) {
                     let now = Instant::now();
-                    let theirs = user_hash.map(|_| *crypt);
+                    // Source exchange before v4 gives no crypt options: 0 is
+                    // as good as unknown.
+                    let theirs = user_hash.filter(|_| *crypt != 0).map(|_| *crypt);
                     let ours = c.obfuscation.connect_options();
                     let e = server_list.entries().iter().find(|e| e.ip == Some(*at.ip()) && e.port == at.port());
                     match e.map(|e| (crate::server_udp::key_for(e, public_ip), e.obfuscation_port_udp)) {
                         Some((0, _)) | None => {
                             server_stats.recover_key(*at, public_ip, u64::from(unix_now()), &mut server_list);
+                            let _ = cmd.send(Command::CrossServerHeld { server: SocketAddr::V4(*at), low_id: *low_id });
                         }
                         Some((key, port)) if crate::cross_server::crypt_allows(ours, theirs)
                             && natt.cross.request(SocketAddr::V4(*at), *low_id, *user_hash, now) =>
@@ -2772,6 +2775,10 @@ pub async fn run(
                             p.add_server_key(*at.ip(), key);
                             p.send_raw(&bytes, SocketAddrV4::new(*at.ip(), port)).await;
                             debug!("[{:>5}s] cross-server callback asked of {at} for {low_id}", start.elapsed().as_secs());
+                        }
+                        // Paced or capped: asked again in 30 s.
+                        Some(_) if crate::cross_server::crypt_allows(ours, theirs) => {
+                            let _ = cmd.send(Command::CrossServerHeld { server: SocketAddr::V4(*at), low_id: *low_id });
                         }
                         Some(_) => {}
                     }

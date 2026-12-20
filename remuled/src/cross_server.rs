@@ -138,11 +138,14 @@ impl CrossServer {
     /// gave us when it did; the first copy only (the server resends). The
     /// target then rests 10 minutes, so a dial that fails is not asked
     /// again at once.
+    /// `action` spends one of the server actions every server-ordered dial
+    /// shares; an answer it refuses is not taken, so a resend still can be.
     pub fn answer(
         &mut self,
         server: SocketAddr,
         len: usize,
         f: &NatCallbackForward,
+        action: impl FnOnce() -> bool,
         now: Instant,
     ) -> Option<Answer> {
         self.expire(now);
@@ -154,7 +157,7 @@ impl CrossServer {
         };
         let k = (server, f.requester_id);
         let p = self.pending.get(&k)?;
-        if p.hash.is_some_and(|h| h != hash) {
+        if p.hash.is_some_and(|h| h != hash) || !action() {
             return None;
         }
         self.pending.remove(&k);
@@ -249,25 +252,43 @@ mod tests {
         let mut x = CrossServer::default();
         assert!(x.request(a, 5, Some(Md4Hash([0x55; 16])), t));
         assert!(x.awaits(a));
-        assert_eq!(x.answer(a, 26, &answer(5, 0x55), t), None, "not 27 bytes");
-        assert_eq!(x.answer(a, 27, &answer(5, 0x66), t), None, "another hash");
+        assert_eq!(
+            x.answer(a, 26, &answer(5, 0x55), || true, t),
+            None,
+            "not 27 bytes"
+        );
+        assert_eq!(
+            x.answer(a, 27, &answer(5, 0x66), || true, t),
+            None,
+            "another hash"
+        );
         assert_eq!(
             x.answer(
                 "198.51.100.11:4661".parse().unwrap(),
                 27,
                 &answer(5, 0x55),
+                || true,
                 t
             ),
             None
         );
-        assert_eq!(x.answer(a, 27, &answer(6, 0x55), t), None, "not pending");
-        let got = x.answer(a, 27, &answer(5, 0x55), t).unwrap();
+        assert_eq!(
+            x.answer(a, 27, &answer(6, 0x55), || true, t),
+            None,
+            "not pending"
+        );
+        assert_eq!(
+            x.answer(a, 27, &answer(5, 0x55), || false, t),
+            None,
+            "over the action budget"
+        );
+        let got = x.answer(a, 27, &answer(5, 0x55), || true, t).unwrap();
         assert_eq!(
             (got.low_id, got.udp, got.crypt),
             (5, "192.0.2.9:4672".parse().unwrap(), 1)
         );
         assert_eq!(
-            x.answer(a, 27, &answer(5, 0x55), t),
+            x.answer(a, 27, &answer(5, 0x55), || true, t),
             None,
             "the first copy only"
         );

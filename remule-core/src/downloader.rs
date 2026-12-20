@@ -159,6 +159,11 @@ pub enum Command {
         hash: Md4Hash,
         crypt: Option<u8>,
     },
+    /// The cross-server request for `server`'s `low_id` did not leave.
+    CrossServerHeld {
+        server: SocketAddr,
+        low_id: u32,
+    },
     /// A cross-server callback's answer: dial `server`'s LowID source
     /// `low_id` over uTP at `udp`.
     CrossServerDial {
@@ -1245,6 +1250,10 @@ pub async fn run_with(
                         }
                         _ => Vec::new(),
                     },
+                    Some(Command::CrossServerHeld { server, low_id }) => {
+                        queue.cross_server_held(server, low_id, now);
+                        Vec::new()
+                    }
                     Some(Command::CrossServerDial { server, low_id, udp, hash, crypt }) => {
                         queue.cross_server_dial(server, low_id, udp, hash, crypt, now)
                     }

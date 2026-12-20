@@ -3878,6 +3878,59 @@ fn a_stray_file_not_found_keeps_a_natt_source() {
     assert_eq!(q.source_count(&h.ed2k), 1);
 }
 
+/// LowID sources of other servers: a source-exchange LowID kept bound to
+/// its server when that server takes the cross-server callback (only while
+/// we are firewalled with NAT-T); one LowID on two servers is two sources,
+/// each on its own dead-list key.
+#[test]
+fn lowid_sources_of_other_servers_are_kept_apart() {
+    let (dir, _d, h, _q) = setup("q-foreign-lowid");
+    let a: SocketAddr = "198.51.100.10:4661".parse().unwrap();
+    let b: SocketAddr = "198.51.100.11:4661".parse().unwrap();
+    let sx = |server: SocketAddr| ExchangedSource {
+        id: 5,
+        port: 4662,
+        server: match server {
+            SocketAddr::V4(s) => s,
+            _ => unreachable!(),
+        },
+        user_hash: None,
+        crypt_options: Some(0x01),
+    };
+    assert!(Endpoint::from_exchange(&sx(a)).is_none());
+    let ep = Endpoint::from_exchange_as(&sx(a), |s| s == a).unwrap();
+    assert_eq!((ep.low_id, ep.low_server), (Some(5), Some(a)));
+    assert!(Endpoint::from_exchange_as(&sx(b), |s| s == a).is_none());
+    let mut c = config(&dir);
+    c.natt_transports = 0x80;
+    c.ours.id = 77;
+    c.foreign_servers = [a, b].into_iter().collect();
+    let mut q = DownloadQueue::new(c);
+    assert!(q.keeps_low_id_of(a));
+    assert!(!q.keeps_low_id_of("198.51.100.12:4661".parse().unwrap()));
+    q.add_file(PartFile::create(&dir.temp(), "x", h.ed2k, SIZE).unwrap());
+    let now = Instant::now();
+    q.add_source(h.ed2k, ep, Origin::SourceExchange, now);
+    q.add_source(
+        h.ed2k,
+        Endpoint::from_exchange_as(&sx(b), |_| true).unwrap(),
+        Origin::SourceExchange,
+        now,
+    );
+    assert_eq!(q.source_count(&h.ed2k), 2, "LowID 5 on two servers");
+    q.add_source(
+        h.ed2k,
+        Endpoint::from_exchange_as(&sx(a), |_| true).unwrap(),
+        Origin::SourceExchange,
+        now,
+    );
+    assert_eq!(q.source_count(&h.ed2k), 2, "the same one again");
+    // Reachable, or without NAT-T: not kept.
+    q.set_reachable(true);
+    q.set_our_id(0x0403_0201, None);
+    assert!(!q.keeps_low_id_of(a));
+}
+
 /// `LocalAdvertisedModMiscOptions`: the uTP NAT-T bit in our hello only
 /// while we are LowID with uTP; the hello carries it.
 #[test]

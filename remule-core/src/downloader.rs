@@ -166,6 +166,12 @@ pub enum Command {
         udp: SocketAddr,
         crypt: u8,
     },
+    /// The listed servers that take the cross-server callback with their
+    /// key for our IP, and those whose key we lack.
+    SetForeignServers {
+        usable: std::collections::HashSet<SocketAddr>,
+        keyless: std::collections::HashSet<SocketAddr>,
+    },
     /// The server we are on and whether it runs the hole punch (none: on
     /// none).
     SetServer(Option<(SocketAddr, bool)>),
@@ -1238,6 +1244,10 @@ pub async fn run_with(
                     }
                     Some(Command::SetServer(s)) => {
                         queue.set_server(s);
+                        Vec::new()
+                    }
+                    Some(Command::SetForeignServers { usable, keyless }) => {
+                        queue.set_foreign_servers(usable, keyless);
                         Vec::new()
                     }
                     Some(Command::HolePunchHeld(id)) => {

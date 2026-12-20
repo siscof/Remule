@@ -54,6 +54,9 @@ impl Ed2kDatagram {
     }
 }
 
+/// The QUIC carrier the port hands QUIC frames to, when one runs.
+pub type QuicIn = Arc<Mutex<Option<Arc<remule_net::quic::QuicCarrier>>>>;
+
 /// The addresses whose undecodable datagrams are told
 /// ([`Ed2kDatagram::undecoded`]).
 pub type Watched = Arc<Mutex<std::collections::HashSet<Ipv4Addr>>>;
@@ -98,6 +101,7 @@ pub struct UdpPort {
     overhead: Arc<Overhead>,
     server_key: ServerKey,
     watched: Watched,
+    quic: QuicIn,
     pub port: u16,
 }
 
@@ -193,10 +197,21 @@ pub fn utp_frame(
     public_ip: Option<Ipv4Addr>,
     require: bool,
 ) -> Option<Vec<u8>> {
+    natt_frame(natt::frame::UTP, datagram, key, public_ip, require)
+}
+
+/// [`utp_frame`] for a frame of type `ty` (a QUIC datagram's too).
+pub fn natt_frame(
+    ty: u8,
+    datagram: &[u8],
+    key: Option<Md4Hash>,
+    public_ip: Option<Ipv4Addr>,
+    require: bool,
+) -> Option<Vec<u8>> {
     if datagram.len() > natt::MAX_PAYLOAD {
         return None;
     }
-    let f = natt::frame(natt::frame::UTP, datagram);
+    let f = natt::frame(ty, datagram);
     match (key, public_ip) {
         (Some(receiver), Some(ip)) => Some(udp::encrypt_client(
             &f,
@@ -271,6 +286,7 @@ impl UdpPort {
         let kad_in: KadIn = Arc::default();
         let server_key: ServerKey = Arc::default();
         let watched: Watched = Arc::default();
+        let quic: QuicIn = Arc::default();
         let trace = crate::kad::trace_from_env();
         let task = tokio::spawn(receive(
             (socket.clone(), route.clone()),
@@ -279,7 +295,7 @@ impl UdpPort {
             kad_in.clone(),
             trace,
             overhead.clone(),
-            (bans, utp, server_key.clone(), watched.clone()),
+            (bans, utp, server_key.clone(), watched.clone(), quic.clone()),
         ));
         Ok(UdpPort {
             socket,
@@ -292,8 +308,31 @@ impl UdpPort {
             overhead,
             server_key,
             watched,
+            quic,
             port,
         })
+    }
+
+    /// The QUIC carrier to hand QUIC frames to.
+    pub fn set_quic(&self, q: Option<Arc<remule_net::quic::QuicCarrier>>) {
+        *self.quic.lock().unwrap_or_else(|e| e.into_inner()) = q;
+    }
+
+    /// Send a QUIC datagram of the NAT-T carrier, as [`UdpPort::send_utp`].
+    pub async fn send_quic(
+        &self,
+        datagram: &[u8],
+        to: SocketAddr,
+        key: Option<Md4Hash>,
+        public_ip: Option<Ipv4Addr>,
+        require: bool,
+    ) {
+        let SocketAddr::V4(to) = remule_net::unmap(to) else {
+            return;
+        };
+        if let Some(bytes) = natt_frame(natt::frame::QUIC, datagram, key, public_ip, require) {
+            send_to((&self.socket, self.ipv6), &self.route, &bytes, to).await;
+        }
     }
 
     /// The addresses whose undecodable datagrams to tell (peers punched in
@@ -426,7 +465,13 @@ async fn receive(
     kad_in: KadIn,
     trace: bool,
     overhead: Arc<Overhead>,
-    (bans, utp, server_key, watched): (Arc<BanList>, Option<Arc<UtpCarrier>>, ServerKey, Watched),
+    (bans, utp, server_key, watched, quic): (
+        Arc<BanList>,
+        Option<Arc<UtpCarrier>>,
+        ServerKey,
+        Watched,
+        QuicIn,
+    ),
 ) {
     let mut buf = vec![0u8; 16384];
     loop {
@@ -465,8 +510,15 @@ async fn receive(
                 (Some((natt::frame::UTP, dg)), Some(c)) => {
                     c.deliver(SocketAddr::V4(from), dg, obfuscated);
                 }
-                // A failure frame: for the client's NAT-T attempts.
-                (Some((natt::frame::FAILED, _)), _) => {
+                // QUIC to its carrier.
+                (Some((natt::frame::QUIC, dg)), _) => {
+                    let q = quic.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    if let Some(q) = q {
+                        q.deliver(SocketAddr::V4(from), dg);
+                    }
+                }
+                // A failure frame, CAPS and CAPS_ACK: for the client.
+                (Some((natt::frame::FAILED | natt::frame::CAPS | natt::frame::CAPS_ACK, _)), _) => {
                     let _ = ed2k.send(Ed2kDatagram {
                         from,
                         payload: frame,

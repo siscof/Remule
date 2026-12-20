@@ -1411,7 +1411,7 @@ fn the_nat_callback_packets_and_state() {
     let mut login = LoginInfo::new(Md4Hash([1; 16]), 4662, "n");
     assert_eq!(login.server_flags() & 0x1000, 0);
     login.nat_callback = true;
-    assert_eq!(login.server_flags() & 0x1000, 0x1000);
+    assert_eq!(login.server_flags() & 0x10_1000, 0x10_1000);
     let mut id24 = Vec::new();
     for v in [7u32, flags::NATTRAVERSAL, 4661, 0, 4665, 40000] {
         id24.extend_from_slice(&v.to_le_bytes());

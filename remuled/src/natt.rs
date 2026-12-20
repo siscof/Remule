@@ -44,6 +44,18 @@ pub const KEEPALIVE_EVERY: Duration = Duration::from_secs(60);
 /// `kNatStepAnswerWindowMs`: a punch request that brought no `0x61` by
 /// then has failed, and the source's next round may take the NAT callback.
 pub const ANSWER_WINDOW: Duration = Duration::from_secs(60);
+/// A woken target waits this long for the `0x61` naming the requester, then
+/// dials it the NAT callback way.
+pub const WAKE_WAIT: Duration = Duration::from_secs(5);
+/// `NatServerHolePunch::PendingWakeSet`: at most this many wakes wait.
+pub const MAX_WAKES: usize = 16;
+/// The `0x9F` burst a wake sends, after the wake.
+pub const WAKE_BURST: [Duration; 3] = [
+    Duration::ZERO,
+    Duration::from_millis(500),
+    Duration::from_millis(1000),
+];
+
 /// A failed punch is remembered this long for the fallback.
 pub const FAILED_FOR: Duration = Duration::from_secs(10 * 60);
 
@@ -192,6 +204,18 @@ impl Vouched {
     }
 }
 
+/// What a wake does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeAction {
+    /// The first: the `0x9F` burst, and the requester punched (keyed with
+    /// the forwarded hash when there is one).
+    Punch(SocketAddr),
+    /// Another for a requester whose wake still waits: the burst again,
+    /// since the `0x9F` releases the `0x61`, but no punch.
+    Burst,
+    Drop(&'static str),
+}
+
 /// What to do about a `0x61`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InfoAction {
@@ -283,6 +307,11 @@ pub struct HolePunch {
     dial_backs: HashMap<SocketAddr, (Instant, DialBack)>,
     /// Sources to dial again where their punch came from.
     redials: Vec<Redial>,
+    /// Wakes waiting for their `0x61`, by requester ID: until when, and the
+    /// forward to dial if none comes.
+    wakes: HashMap<u32, (Instant, NatCallbackForward)>,
+    /// When the wakes' `0x9F` are due.
+    bursts: Vec<Instant>,
     /// When an echo last went to each punched endpoint (the moved ports of
     /// an address counted as one).
     echoes: HashMap<(SocketAddr, bool), Instant>,
@@ -416,6 +445,11 @@ impl HolePunch {
         now: Instant,
     ) -> InfoAction {
         self.expire(now);
+        // Any `0x61` naming a woken requester answers its wake, even one
+        // the limits keep us from acting on.
+        if let Some(id) = i.peer_id {
+            self.wakes.remove(&id);
+        }
         let Some(udp) = i.peer_udp().map(SocketAddr::V4) else {
             return InfoAction::Drop("no IPv4 UDP endpoint");
         };
@@ -650,6 +684,80 @@ impl HolePunch {
         remule_core::download_queue::is_good_ip(*ours.ip(), true).then_some(*ours.ip())
     }
 
+    /// `ShouldAnswerWakeWithKeepalive`: a `0x37` from a server that runs
+    /// the hole punch and the wake keepalive wakes us as a punch target:
+    /// a `0x9F` burst, the requester punched, no dial and no reverse; the
+    /// `0x61` that follows decides who dials. A refused endpoint, or more
+    /// than [`MAX_WAKES`] waiting, is dropped.
+    pub fn wake(
+        &mut self,
+        f: &NatCallbackForward,
+        refused: impl Fn(SocketAddr) -> bool,
+        now: Instant,
+    ) -> WakeAction {
+        self.expire(now);
+        let Some(udp) = f.endpoint().map(SocketAddr::V4) else {
+            return WakeAction::Drop("no endpoint");
+        };
+        if refused(udp) {
+            return WakeAction::Drop("refused address");
+        }
+        self.bursts.extend(WAKE_BURST.iter().map(|d| now + *d));
+        if self.wakes.contains_key(&f.requester_id) {
+            return WakeAction::Burst;
+        }
+        if self.wakes.len() >= MAX_WAKES {
+            self.bursts.truncate(self.bursts.len() - WAKE_BURST.len());
+            return WakeAction::Drop("too many wakes waiting");
+        }
+        self.wakes.insert(f.requester_id, (now + WAKE_WAIT, *f));
+        self.expected.insert(
+            udp,
+            Vouched {
+                hash: f.user_hash,
+                crypt: f.crypt,
+                requester: true,
+                low_id: None,
+                redialled: false,
+                until: now + EXPECTED_FOR,
+            },
+        );
+        self.punches.start(udp, Vec::new(), now);
+        WakeAction::Punch(udp)
+    }
+
+    /// The wakes no `0x61` answered in [`WAKE_WAIT`]: their forwards, to
+    /// dial the NAT callback way (the server's wake came from a NAT
+    /// callback request, which no `0x61` follows).
+    pub fn wakes_unanswered(&mut self, now: Instant) -> Vec<NatCallbackForward> {
+        let due: Vec<u32> = self
+            .wakes
+            .iter()
+            .filter(|(_, (t, _))| *t <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut out: Vec<NatCallbackForward> = due
+            .into_iter()
+            .filter_map(|id| self.wakes.remove(&id).map(|(_, f)| f))
+            .collect();
+        out.sort_by_key(|f| f.requester_id);
+        out
+    }
+
+    /// Whether a wake's `0x9F` is due now (several due at once count as
+    /// one).
+    pub fn burst_due(&mut self, now: Instant) -> bool {
+        let before = self.bursts.len();
+        self.bursts.retain(|t| *t > now);
+        self.bursts.len() != before
+    }
+
+    /// The next keepalive's counter (a wake's `0x9F` carries one too).
+    pub fn next_counter(&mut self) -> u32 {
+        self.counter += 1;
+        self.counter
+    }
+
     /// The redials owed ([`Redial`]).
     pub fn take_redials(&mut self) -> Vec<Redial> {
         std::mem::take(&mut self.redials)
@@ -672,7 +780,9 @@ impl HolePunch {
     /// callback's copy, keep-open punch or held reverse.
     pub fn next_due(&self) -> Option<Instant> {
         let d = self.dial_backs.values().map(|(t, _)| *t).min();
-        [self.punches.next_due(), d, self.callback.next_due()]
+        let w = self.wakes.values().map(|(t, _)| *t).min();
+        let b = self.bursts.iter().min().copied();
+        [self.punches.next_due(), d, self.callback.next_due(), w, b]
             .into_iter()
             .flatten()
             .min()
@@ -694,8 +804,7 @@ impl HolePunch {
             return None;
         }
         self.next_keepalive = Some(now + KEEPALIVE_EVERY);
-        self.counter += 1;
-        Some(self.counter)
+        Some(self.next_counter())
     }
 }
 
@@ -971,6 +1080,62 @@ mod tests {
         assert!(
             h.echo_due(ep, t + ECHO_EVERY).is_none(),
             "its punch window over too"
+        );
+    }
+
+    /// A wake: the `0x9F` burst at 0, 0.5 and 1 s and the requester punched;
+    /// a second one bursts again without a punch; a `0x61` naming the
+    /// requester answers it; one unanswered for 5 s is dialled the NAT
+    /// callback way; at most 16 wait.
+    #[test]
+    fn a_wake_bursts_punches_and_waits_for_its_0x61() {
+        let t = Instant::now();
+        let mut h = HolePunch::default();
+        let f = |id: u32, port: u16| NatCallbackForward {
+            ip: Ipv4Addr::new(192, 0, 2, 7),
+            udp_port: port,
+            requester_id: id,
+            crypt: Some(1),
+            user_hash: Some(Md4Hash([0x44; 16])),
+        };
+        let ep: SocketAddr = "192.0.2.7:4672".parse().unwrap();
+        assert_eq!(h.wake(&f(41, 4672), |_| false, t), WakeAction::Punch(ep));
+        assert!(h.punches.runs(ep));
+        assert_eq!(
+            h.vouched(ep).and_then(|(_, v)| v.key()),
+            Some(Md4Hash([0x44; 16]))
+        );
+        assert!(h.burst_due(t));
+        assert!(!h.burst_due(t + Duration::from_millis(100)));
+        assert!(h.burst_due(t + Duration::from_millis(500)));
+        assert!(h.burst_due(t + Duration::from_millis(1000)));
+        assert!(!h.burst_due(t + Duration::from_secs(2)));
+        assert_eq!(h.wake(&f(41, 4672), |_| false, t), WakeAction::Burst);
+        // The 0x61 naming the requester answers it, even a repeat.
+        let mut i = info(0x44, Some(41), 4672);
+        i.peer_id = Some(41);
+        h.info(&i, |_| false, t);
+        assert!(h.wakes_unanswered(t + WAKE_WAIT).is_empty());
+        // Unanswered: dialled the NAT callback way after 5 s.
+        assert_eq!(
+            h.wake(&f(42, 4680), |_| false, t),
+            WakeAction::Punch("192.0.2.7:4680".parse().unwrap())
+        );
+        assert!(h.wakes_unanswered(t + Duration::from_secs(4)).is_empty());
+        assert_eq!(h.wakes_unanswered(t + WAKE_WAIT), vec![f(42, 4680)]);
+        for id in 100..116 {
+            assert!(matches!(
+                h.wake(&f(id, 5000), |_| false, t),
+                WakeAction::Punch(_)
+            ));
+        }
+        assert_eq!(
+            h.wake(&f(200, 5000), |_| false, t),
+            WakeAction::Drop("too many wakes waiting")
+        );
+        assert_eq!(
+            h.wake(&f(201, 5000), |_| true, t),
+            WakeAction::Drop("refused address")
         );
     }
 }

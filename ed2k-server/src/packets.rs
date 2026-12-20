@@ -101,8 +101,9 @@ impl LoginInfo {
         if self.crypt_required {
             f |= server_caps::REQUIRECRYPT;
         }
+        // `SRVCAP_HOLEPUNCH_EXTENSION` (the wake keepalive) always with it.
         if self.nat_callback {
-            f |= server_caps::NATTRAVERSAL;
+            f |= server_caps::NATTRAVERSAL | server_caps::HOLEPUNCH_EXTENSION;
         }
         f
     }

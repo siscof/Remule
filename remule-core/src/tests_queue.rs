@@ -3624,3 +3624,125 @@ async fn a_lowid_source_dialling_back_delivers_the_file() {
     assert!(done && utp_up);
     assert_eq!(std::fs::read(path).unwrap(), *d);
 }
+
+/// The NAT callback, where both sides dial (the target on the forward, the
+/// requester on the reverse): two uTP streams cross, the source is held by
+/// one of them, the other gives way, and the whole file comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn both_sides_dialling_at_once_deliver_the_file() {
+    use ed2k_server::packets::Source;
+    use remule_net::utp::UtpCarrier;
+    use tokio::sync::mpsc;
+
+    use crate::downloader::{run, Command, DownloaderConfig};
+
+    let dir = TempDir::new("q-both-dial");
+    let d = Arc::new(data(SIZE, 36));
+    let h = Arc::new(hashes(&d));
+    let ours: SocketAddr = "198.51.100.1:4672".parse().unwrap();
+    let theirs: SocketAddr = "203.0.113.2:4672".parse().unwrap();
+    let srv: SocketAddr = "198.51.100.50:4661".parse().unwrap();
+    let (mine, mut out_a) = UtpCarrier::new(ours.port()).unwrap();
+    let (seed, mut out_b) = UtpCarrier::new(theirs.port()).unwrap();
+    let (mine, seed) = (Arc::new(mine), Arc::new(seed));
+    // Both sides expect each other, as a 0x61 makes them.
+    seed.expect(ours.ip(), Duration::from_secs(600));
+    mine.expect(theirs.ip(), Duration::from_secs(600));
+    {
+        let (to_b, to_a) = (seed.clone(), mine.clone());
+        tokio::spawn(async move {
+            while let Some((dg, _)) = out_a.recv().await {
+                to_b.deliver(ours, &dg, false);
+            }
+        });
+        tokio::spawn(async move {
+            while let Some((dg, _)) = out_b.recv().await {
+                to_a.deliver(theirs, &dg, false);
+            }
+        });
+    }
+    let mut s = Seeder::new(
+        Ipv4Addr::new(203, 0, 113, 2),
+        4662,
+        d.clone(),
+        h.clone(),
+        PartStatus::Complete,
+    );
+    s.hello.user_hash = Md4Hash([0x58; 16]);
+    s.hello.id = 5;
+    let src = Source {
+        id: 5,
+        port: 4662,
+        crypt_options: None,
+        user_hash: None,
+        ipv6: None,
+    };
+    let source = Endpoint::from_server_as(&src, Some(srv)).unwrap();
+
+    let mut cfg = config(&dir);
+    cfg.ours.id = 77;
+    cfg.server = Some((srv, true));
+    let queue = DownloadQueue::new(cfg);
+    let mut dl = DownloaderConfig::new(Arc::new(remule_net::Bandwidth::unlimited()));
+    dl.tick = Duration::from_millis(50);
+    dl.stop_when_done = true;
+    dl.utp = Some(mine.clone());
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (rep_tx, mut rep_rx) = mpsc::unbounded_channel();
+    let pf = PartFile::create(&dir.temp(), "bothdial.bin", h.ed2k, SIZE).unwrap();
+    cmd_tx.send(Command::AddFile(Box::new(pf))).unwrap();
+    cmd_tx
+        .send(Command::AddSources {
+            file: h.ed2k,
+            sources: vec![source],
+            origin: Origin::Server,
+        })
+        .unwrap();
+    // The NAT callback: the target's forward and ours come together, and
+    // both sides dial at once.
+    cmd_tx
+        .send(Command::HolePunchInfo {
+            low_id: 5,
+            udp: theirs,
+            hash: s.hello.user_hash,
+            crypt: Some(0x01),
+        })
+        .unwrap();
+    tokio::spawn(async move {
+        use remule_net::{establish, Bandwidth, ConnConfig, Handshake, Priority};
+
+        let stream = seed.dial(ours).await.unwrap();
+        let cfg = ConnConfig::new(Arc::new(Bandwidth::unlimited()));
+        let (mut r, mut w) = establish(stream, Handshake::Plain, cfg).await.unwrap();
+        w.send(&s.hello.to_hello().unwrap(), Priority::Standard)
+            .await
+            .unwrap();
+        while let Ok(Some(p)) = r.recv().await {
+            for reply in s.answer(p) {
+                if w.send(&reply, Priority::Standard).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    let queue = tokio::time::timeout(
+        Duration::from_secs(120),
+        run(queue, dl, None, cmd_rx, rep_tx),
+    )
+    .await
+    .expect("download timed out");
+    assert!(queue.all_done());
+    let path = dir.incoming().join("bothdial.bin");
+    let mut done = false;
+    let mut utp_up = false;
+    while let Ok(r) = rep_rx.try_recv() {
+        done |= r
+            == Report::Completed {
+                file: h.ed2k,
+                path: path.clone(),
+            };
+        utp_up |= matches!(r, Report::UtpConnected { peer } if peer == theirs);
+    }
+    assert!(done && utp_up);
+    assert_eq!(std::fs::read(path).unwrap(), *d);
+}

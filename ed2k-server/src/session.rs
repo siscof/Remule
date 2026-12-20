@@ -70,6 +70,10 @@ pub struct ServerInfo {
     pub natt_token: Option<[u8; 16]>,
     /// `ST_NATT_PROOF` = 1: the keepalive is to carry the proof.
     pub natt_proof: bool,
+    /// `IsNatCallbackActive`: we opted in and one `OP_IDCHANGE` came in the
+    /// 24-byte form with `SRV_TCPFLG_NATTRAVERSAL` (the flag alone proves
+    /// nothing: another server family uses it).
+    pub nat_callback_active: bool,
 }
 
 /// The server's verdict on the IPv6 it was given (`ST_IPV6_STATUS`).
@@ -130,6 +134,8 @@ pub enum Event {
     CallbackFail,
     /// `OP_LOWID_HOLEPUNCH_INFO`, from a server that runs the hole punch.
     HolePunchInfo(packets::HolePunchInfo),
+    /// `OP_NAT_CALLBACKREQUESTED`, after our opt-in.
+    NatCallbackRequested(packets::NatCallbackForward),
     /// `OP_LOWID_HOLEPUNCH_FAIL`.
     HolePunchFail {
         target: u32,
@@ -456,6 +462,11 @@ impl Session {
                     out.events.push(Event::HolePunchInfo(i));
                 }
             }
+            ServerPacket::NatCallbackRequested(f) => {
+                if self.login.nat_callback {
+                    out.events.push(Event::NatCallbackRequested(f));
+                }
+            }
             ServerPacket::HolePunchFail { target, reason } => {
                 out.events.push(Event::HolePunchFail { target, reason })
             }
@@ -498,6 +509,12 @@ impl Session {
 
     fn id_change(&mut self, c: IdChange, out: &mut Output) {
         self.info.tcp_flags = c.tcp_flags;
+        if self.login.nat_callback
+            && c.your_port.is_some()
+            && c.tcp_flags & ed2k_types::ed2k::server_tcp::flags::NATTRAVERSAL != 0
+        {
+            self.info.nat_callback_active = true;
+        }
         if c.aux_port.is_some() {
             self.info.aux_port = c.aux_port;
         }

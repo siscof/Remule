@@ -40,6 +40,27 @@ pub struct Ed2kDatagram {
 
 type KadIn = Arc<Mutex<Option<mpsc::Sender<(SocketAddrV4, Vec<u8>)>>>>;
 
+/// The server whose obfuscated datagrams the client socket takes (its IP
+/// and UDP key): Lugdunum's `OP_NAT_CALLBACKREQUESTED_UDP` comes there.
+pub type ServerKey = Arc<Mutex<Option<(Ipv4Addr, u32)>>>;
+
+/// A server-way datagram from the server of `key` that opens to
+/// `OP_NAT_CALLBACKREQUESTED_UDP` (`ServerUdpReceiveKeys`): only then is it
+/// the server's and not a peer's.
+pub fn server_forward(
+    datagram: &[u8],
+    from: SocketAddrV4,
+    key: Option<(Ipv4Addr, u32)>,
+) -> Option<Vec<u8>> {
+    let (ip, key) = key?;
+    if *from.ip() != ip {
+        return None;
+    }
+    let p = udp::decrypt_server(datagram, key)?;
+    let op = ed2k_types::ed2k::server_udp::Opcode::NatCallbackRequestedUdp as u8;
+    (p.len() >= 2 && p[0] == Protocol::Edonkey as u8 && p[1] == op).then_some(p)
+}
+
 /// The bound port.
 pub struct UdpPort {
     socket: Arc<UdpSocket>,
@@ -56,6 +77,7 @@ pub struct UdpPort {
     /// lingered).
     kad_out: Mutex<Option<JoinHandle<()>>>,
     overhead: Arc<Overhead>,
+    server_key: ServerKey,
     pub port: u16,
 }
 
@@ -208,6 +230,7 @@ impl UdpPort {
         let port = socket.local_addr()?.port();
         let route = Route::for_socket(egress, SocketAddrV4::new(egress.listen_ip(), port));
         let kad_in: KadIn = Arc::default();
+        let server_key: ServerKey = Arc::default();
         let trace = crate::kad::trace_from_env();
         let task = tokio::spawn(receive(
             (socket.clone(), route.clone()),
@@ -216,7 +239,7 @@ impl UdpPort {
             kad_in.clone(),
             trace,
             overhead.clone(),
-            (bans, utp),
+            (bans, utp, server_key.clone()),
         ));
         Ok(UdpPort {
             socket,
@@ -227,8 +250,20 @@ impl UdpPort {
             task,
             kad_out: Mutex::new(None),
             overhead,
+            server_key,
             port,
         })
+    }
+
+    /// The server whose NAT callback forwards to take (its IP and UDP
+    /// key), none while its callback is not active.
+    pub fn set_server_key(&self, key: Option<(Ipv4Addr, u32)>) {
+        *self.server_key.lock().unwrap_or_else(|e| e.into_inner()) = key;
+    }
+
+    /// Send bytes as they are (a server-way datagram, already obfuscated).
+    pub async fn send_raw(&self, bytes: &[u8], to: SocketAddrV4) {
+        send_to((&self.socket, self.ipv6), &self.route, bytes, to).await;
     }
 
     /// The channels a Kad node runs on ([`ed2k_kad::driver::spawn_on`]):
@@ -314,7 +349,7 @@ async fn receive(
     kad_in: KadIn,
     trace: bool,
     overhead: Arc<Overhead>,
-    (bans, utp): (Arc<BanList>, Option<Arc<UtpCarrier>>),
+    (bans, utp, server_key): (Arc<BanList>, Option<Arc<UtpCarrier>>, ServerKey),
 ) {
     let mut buf = vec![0u8; 16384];
     loop {
@@ -335,6 +370,15 @@ async fn receive(
         // `CMuleUDPSocket::OnReceive`: nothing from a banned address, eD2k
         // or Kad.
         if bans.is_banned(*from.ip(), std::time::Instant::now()) {
+            continue;
+        }
+        let key = *server_key.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(payload) = server_forward(datagram, from, key) {
+            let _ = ed2k.send(Ed2kDatagram {
+                from,
+                payload,
+                obfuscated: true,
+            });
             continue;
         }
         match sort(datagram, from, user_hash) {
@@ -390,6 +434,38 @@ fn count(o: &Overhead, dir: Dir, payload: &[u8], wire: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lugdunum's UDP forward is taken only from our server's IP, opened
+    /// with its key, and only as `OP_NAT_CALLBACKREQUESTED_UDP`.
+    #[test]
+    fn the_servers_forward_is_taken_from_it_alone() {
+        let srv = Ipv4Addr::new(198, 51, 100, 50);
+        let from = SocketAddrV4::new(srv, 4665);
+        let fwd = [0xE3, 0xA7, 192, 0, 2, 9, 0x40, 0x12, 41, 0, 0, 0];
+        let wire = udp::encrypt_from_server(&fwd, 0xABCD, 0x5A, 0x0102);
+        assert_eq!(
+            server_forward(&wire, from, Some((srv, 0xABCD))).as_deref(),
+            Some(&fwd[..])
+        );
+        assert_eq!(server_forward(&wire, from, None), None);
+        assert_eq!(
+            server_forward(&wire, from, Some((srv, 0x1234))),
+            None,
+            "another key"
+        );
+        let other = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 51), 4665);
+        assert_eq!(
+            server_forward(&wire, other, Some((srv, 0xABCD))),
+            None,
+            "another IP"
+        );
+        let ping = udp::encrypt_from_server(&[0xE3, 0x97, 1, 2, 3, 4], 0xABCD, 0x5A, 0x0102);
+        assert_eq!(
+            server_forward(&ping, from, Some((srv, 0xABCD))),
+            None,
+            "another opcode"
+        );
+    }
 
     /// What one client obfuscates for another's user hash, keyed with its
     /// public IP, the other reads as the same packet from that IP; Kad

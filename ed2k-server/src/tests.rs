@@ -11,7 +11,7 @@ use ed2k_types::ed2k::server_tcp::Opcode;
 use ed2k_types::tags::{FileTag, FileType, ServerTag};
 use ed2k_types::{Md4Hash, Protocol};
 
-use crate::packets::{self, IdChange, LoginInfo, ServerPacket};
+use crate::packets::{self, IdChange, LoginInfo, NatCallbackForward, ServerPacket};
 use crate::search::{encode_search, parse_query, QueryError, SearchParams, Term};
 use crate::session::{CloseReason, Event, Session, SessionOptions, State};
 use crate::udp;
@@ -334,6 +334,7 @@ fn other_server_packets() {
             aux_port: Some(4661),
             reported_ip: Some(0x0403_0201),
             obfuscation_port: Some(4665),
+            your_port: None,
         })
     );
     // An address ending in .0 (10.0.132.0) reads as a LowID but is ours.
@@ -1397,4 +1398,80 @@ fn the_session_reads_the_hole_punch_state() {
         (s.info().natt_token, s.info().natt_proof),
         (Some([9; 16]), true)
     );
+}
+
+/// Lugdunum's NAT callback: the opt-in flag in the login; the 24-byte
+/// `OP_IDCHANGE` and its "your port"; the callback active only when we
+/// opted in and one `OP_IDCHANGE` is both 24 bytes and flagged; a TCP
+/// forward passed on only after the opt-in; the forward's two lengths;
+/// the request's bytes.
+#[test]
+fn the_nat_callback_packets_and_state() {
+    use ed2k_types::ed2k::server_tcp::flags;
+    let mut login = LoginInfo::new(Md4Hash([1; 16]), 4662, "n");
+    assert_eq!(login.server_flags() & 0x1000, 0);
+    login.nat_callback = true;
+    assert_eq!(login.server_flags() & 0x1000, 0x1000);
+    let mut id24 = Vec::new();
+    for v in [7u32, flags::NATTRAVERSAL, 4661, 0, 4665, 40000] {
+        id24.extend_from_slice(&v.to_le_bytes());
+    }
+    let ServerPacket::IdChange(c) = packets::parse(server(Opcode::IdChange, id24.clone())).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!((c.id, c.your_port), (7, Some(40000)));
+    let ServerPacket::IdChange(c20) =
+        packets::parse(server(Opcode::IdChange, id24[..20].to_vec())).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(c20.your_port, None);
+
+    let mut fwd = vec![192, 0, 2, 9, 0x40, 0x12, 41, 0, 0, 0];
+    let short = NatCallbackForward::parse(&fwd).unwrap();
+    assert_eq!(
+        (
+            short.endpoint(),
+            short.requester_id,
+            short.crypt,
+            short.user_hash
+        ),
+        (Some("192.0.2.9:4672".parse().unwrap()), 41, None, None)
+    );
+    fwd.push(0x03);
+    fwd.extend_from_slice(&[0x33; 16]);
+    let full = NatCallbackForward::parse(&fwd).unwrap();
+    assert_eq!(
+        (full.crypt, full.user_hash),
+        (Some(0x03), Some(Md4Hash([0x33; 16])))
+    );
+    assert!(NatCallbackForward::parse(&fwd[..9]).is_none());
+    assert_eq!(
+        packets::nat_callback_request(0x0102_0304, 7),
+        [0xE3, 0xA6, 4, 3, 2, 1, 7, 0, 0, 0]
+    );
+
+    // Opted in: active only with both the flag and the long form.
+    let fwd_packet = || packets::parse(server(Opcode::NatCallbackRequested, fwd.clone())).unwrap();
+    let mut s = Session::new(login.clone(), SessionOptions::default());
+    s.start().unwrap();
+    s.handle(ServerPacket::IdChange(c20));
+    assert!(!s.info().nat_callback_active, "flag without the long form");
+    s.handle(ServerPacket::IdChange(IdChange { tcp_flags: 0, ..c }));
+    assert!(!s.info().nat_callback_active, "long form without the flag");
+    assert!(
+        matches!(s.handle(fwd_packet()).events[..], [Event::NatCallbackRequested(f)] if f == full)
+    );
+    s.handle(ServerPacket::IdChange(c));
+    assert!(s.info().nat_callback_active);
+    // Not opted in: neither.
+    let mut s = Session::new(
+        LoginInfo::new(Md4Hash([1; 16]), 4662, "n"),
+        SessionOptions::default(),
+    );
+    s.start().unwrap();
+    s.handle(ServerPacket::IdChange(c));
+    assert!(!s.info().nat_callback_active);
+    assert!(s.handle(fwd_packet()).events.is_empty());
 }

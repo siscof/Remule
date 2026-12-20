@@ -17,9 +17,11 @@ use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use ed2k_server::packets::HolePunchInfo;
+use ed2k_server::packets::{HolePunchInfo, NatCallbackForward};
 use ed2k_types::Md4Hash;
 use remule_core::natt_punch::PunchSet;
+
+use crate::nat_callback::{ForwardAction, NatCallback};
 
 /// `kMaxPendingRequests`: requests in flight per server, one per target.
 pub const MAX_PENDING: usize = 8;
@@ -115,17 +117,57 @@ pub struct HolePunch {
     connected: HashMap<SocketAddr, Instant>,
     counter: u32,
     next_keepalive: Option<Instant>,
+    /// Lugdunum's NAT callback, sharing the punches and the action budget.
+    pub callback: NatCallback,
 }
 
 impl HolePunch {
     /// A new server session: requests, schedules and the keepalive's
     /// counter start again.
     pub fn new_session(&mut self) {
+        let mut callback = std::mem::take(&mut self.callback);
+        callback.new_session();
         *self = HolePunch {
             requests: std::mem::take(&mut self.requests),
             actions: std::mem::take(&mut self.actions),
+            callback,
             ..HolePunch::default()
         };
+    }
+
+    /// A forwarded NAT callback ([`NatCallback::forward`]), under the
+    /// server action budget the hole punch spends too. A dial punches the
+    /// endpoint, keyed with the forwarded hash when there is one, and its
+    /// punch is taken as the peer's (no dial-back: both sides dial).
+    pub fn forward_callback(
+        &mut self,
+        f: &NatCallbackForward,
+        refused: impl Fn(SocketAddr) -> bool,
+        now: Instant,
+    ) -> ForwardAction {
+        self.expire(now);
+        let actions = &mut self.actions;
+        let a = self
+            .callback
+            .forward(f, refused, || actions.take(ACTIONS_PER_MINUTE, now), now);
+        if let ForwardAction::Dial {
+            udp, hash, crypt, ..
+        } = a
+        {
+            if let Some(hash) = hash {
+                self.expected.insert(
+                    udp,
+                    Vouched {
+                        hash,
+                        crypt,
+                        requester: true,
+                        until: now + EXPECTED_FOR,
+                    },
+                );
+            }
+            self.punches.start(udp, Vec::new(), now);
+        }
+        a
     }
 
     fn expire(&mut self, now: Instant) {
@@ -256,6 +298,7 @@ impl HolePunch {
     /// The peer at `from` connected (its stream came): no dial-back, no
     /// more punches.
     pub fn connected(&mut self, from: SocketAddr, now: Instant) {
+        self.callback.connected(from);
         if let Some((ep, _)) = self.vouched(from) {
             self.dial_backs.remove(&ep);
             self.punches.stop(ep);
@@ -276,13 +319,21 @@ impl HolePunch {
             .collect()
     }
 
-    /// When something is next due: a punch or a dial-back.
+    /// When something is next due: a punch, a dial-back, or a NAT
+    /// callback's copy, keep-open punch or held reverse.
     pub fn next_due(&self) -> Option<Instant> {
         let d = self.dial_backs.values().map(|(t, _)| *t).min();
-        match (self.punches.next_due(), d) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        [self.punches.next_due(), d, self.callback.next_due()]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// The NAT callback's keep-open punches due: not while a schedule
+    /// still punches that endpoint.
+    pub fn keep_open_due(&mut self, now: Instant) -> Vec<SocketAddr> {
+        let punches = &self.punches;
+        self.callback.keep_open_due(|ep| punches.runs(ep), now)
     }
 
     /// `TrySendLowIdHolePunchKeepalive`: whether the keepalive is due

@@ -1894,7 +1894,7 @@ pub async fn run(
                     strict_aich_publishers: c.kad_strict_aich,
                     protocol10: c.kad_protocol10,
                     connect_options: c.obfuscation.connect_options(),
-                    natt_transports: crate::natt::served_natt_transports(c.udp_port != 0),
+                    natt_transports: crate::natt::served_natt_transports(utp.is_some()),
                     test_ips: c.test_ips.clone(),
                     egress: c.egress.clone(),
                     ip_filter: c.ip_filter.clone(),
@@ -2370,7 +2370,7 @@ pub async fn run(
                         if let Err(e) = std::fs::write(&tmp, &body).and_then(|()| std::fs::rename(&tmp, &file)) {
                             warn!("Failed to replace nodes.dat: {e}");
                         }
-                        match restart_kad(&c, udp_port.as_ref(), listening, Vec::new()).await {
+                        match restart_kad(&c, udp_port.as_ref(), listening, utp.is_some(), Vec::new()).await {
                             Ok(n) => {
                                 info!("[{:>5}s] Kad started from the new nodes.dat", t.as_secs());
                                 let _ = cmd.send(Command::SetKadId(Some(n.prefs.kad_id)));
@@ -3053,7 +3053,7 @@ pub async fn run(
                         reach.kad_open = false;
                         log_reach(t, was, reach);
                         if c.reconnect {
-                            match restart_kad(&c, udp_port.as_ref(), listening, Vec::new()).await {
+                            match restart_kad(&c, udp_port.as_ref(), listening, utp.is_some(), Vec::new()).await {
                                 Ok(n) => {
                                     info!("[{:>5}s] Kad started again", t.as_secs());
                                     let _ = cmd.send(Command::SetKadId(Some(n.prefs.kad_id)));
@@ -3402,7 +3402,7 @@ pub async fn run(
                                     reach.kad_open = false;
                                     log_reach(t, was, reach);
                                 }
-                                Effect::StartKad => match restart_kad(&c, udp_port.as_ref(), listening, Vec::new()).await {
+                                Effect::StartKad => match restart_kad(&c, udp_port.as_ref(), listening, utp.is_some(), Vec::new()).await {
                                     Ok(n) => {
                                         info!("[{:>5}s] Kad started", t.as_secs());
                                         let _ = cmd.send(Command::SetKadId(Some(n.prefs.kad_id)));
@@ -3413,7 +3413,7 @@ pub async fn run(
                                 // BootstrapKad: started first if it is not running.
                                 Effect::BootstrapKad(a) => match &kad_node {
                                     Some(k) => k.handle.bootstrap(a).await,
-                                    None => match restart_kad(&c, udp_port.as_ref(), listening, vec![a]).await {
+                                    None => match restart_kad(&c, udp_port.as_ref(), listening, utp.is_some(), vec![a]).await {
                                         Ok(n) => {
                                             info!("[{:>5}s] Kad started, bootstrapping from {a}", t.as_secs());
                                             let _ = cmd.send(Command::SetKadId(Some(n.prefs.kad_id)));
@@ -3657,7 +3657,7 @@ pub async fn run(
                             kad_since = None;
                             next_kad_ask = None;
                             kad_searches.clear();
-                            match restart_kad(&c, udp_port.as_ref(), listening, Vec::new()).await {
+                            match restart_kad(&c, udp_port.as_ref(), listening, utp.is_some(), Vec::new()).await {
                                 Ok(n) => {
                                     info!("[{:>5}s] Kad started again on the new ports", t.as_secs());
                                     let _ = cmd.send(Command::SetKadId(Some(n.prefs.kad_id)));
@@ -4828,6 +4828,7 @@ async fn restart_kad(
     c: &ClientConfig,
     port: Option<&UdpPort>,
     listening: bool,
+    utp: bool,
     bootstrap: Vec<SocketAddrV4>,
 ) -> Result<kad::KadNode, String> {
     // `StartKad`: "Kad makes no sense without the Client-UDP socket".
@@ -4858,7 +4859,7 @@ async fn restart_kad(
                 strict_aich_publishers: c.kad_strict_aich,
                 protocol10: c.kad_protocol10,
                 connect_options: c.obfuscation.connect_options(),
-                natt_transports: crate::natt::served_natt_transports(c.udp_port != 0),
+                natt_transports: crate::natt::served_natt_transports(utp),
                 test_ips: c.test_ips.clone(),
                 egress: c.egress.clone(),
                 ip_filter: c.ip_filter.clone(),

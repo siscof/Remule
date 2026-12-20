@@ -3843,6 +3843,41 @@ fn the_direct_natt_path() {
     assert!(asks(0x49).is_empty(), "QUIC only");
 }
 
+/// An `OP_FILENOTFOUND` from a firewalled Kad source's address but another
+/// port (its NAT moved it: the client's rendezvous does not take it) does
+/// not drop the source, which we never asked over UDP.
+#[test]
+fn a_stray_file_not_found_keeps_a_natt_source() {
+    use ed2k_kad::search::SourceResult;
+    use ed2k_types::UInt128;
+    let (dir, _d, h, _q) = setup("q-stray-fnf");
+    let mut c = config(&dir);
+    c.natt_transports = 0x80;
+    let mut q = DownloadQueue::new(c);
+    q.add_file(PartFile::create(&dir.temp(), "x", h.ed2k, SIZE).unwrap());
+    let now = Instant::now();
+    let src = SourceResult {
+        user_hash: Md4Hash([0x66; 16]),
+        source_type: 3,
+        ip: Ipv4Addr::new(192, 0, 2, 66),
+        tcp_port: 4662,
+        udp_port: 4672,
+        buddy_ip: Ipv4Addr::new(198, 51, 100, 1),
+        buddy_port: 4672,
+        buddy_id: Some(UInt128::new(0x77)),
+        crypt_options: 0x81,
+        ipv6: None,
+    };
+    q.add_source(h.ed2k, Endpoint::from_kad(&src).unwrap(), Origin::Kad, now);
+    q.tick(now);
+    q.udp_packet(
+        SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 66), 40000),
+        &[0xC5, 0x92],
+        now,
+    );
+    assert_eq!(q.source_count(&h.ed2k), 1);
+}
+
 /// `LocalAdvertisedModMiscOptions`: the uTP NAT-T bit in our hello only
 /// while we are LowID with uTP; the hello carries it.
 #[test]

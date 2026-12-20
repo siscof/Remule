@@ -396,17 +396,21 @@ pub enum WakeAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InfoAction {
     /// Ours: dial `low_id`'s source at `udp`, punching it meanwhile.
+    /// `udp6`: its IPv6 endpoint beside, expected and burst-punched, not
+    /// dialled (an IPv6-only pair's `udp` is IPv6, dialled over QUIC).
     Dial {
         low_id: u32,
         udp: SocketAddr,
         hash: Md4Hash,
         crypt: Option<u8>,
+        udp6: Option<SocketAddr>,
     },
-    /// Theirs: punch `udp` and wait for its dial.
+    /// Theirs: punch `udp` (and `udp6`) and wait for its dial.
     Punch {
         udp: SocketAddr,
         hash: Md4Hash,
         crypt: Option<u8>,
+        udp6: Option<SocketAddr>,
     },
     /// Dropped: a repeat, no usable endpoint, or over the action budget.
     Drop(&'static str),
@@ -509,6 +513,9 @@ pub struct HolePunch {
     pub kad: crate::kad_rendezvous::KadRendezvous,
     /// Our cross-server callback requests, to servers other than ours.
     pub cross: crate::cross_server::CrossServer,
+    /// We can do IPv6 NAT-T (a pinned IPv6 source, QUIC): a `0x61`'s IPv6
+    /// endpoint is taken.
+    pub v6: bool,
 }
 
 impl HolePunch {
@@ -534,6 +541,7 @@ impl HolePunch {
             direct_minute: std::mem::take(&mut self.direct_minute),
             kad: std::mem::take(&mut self.kad),
             cross: std::mem::take(&mut self.cross),
+            v6: self.v6,
             ..HolePunch::default()
         };
     }
@@ -654,12 +662,19 @@ impl HolePunch {
         if let Some(id) = i.peer_id {
             self.wakes.remove(&id);
         }
-        let Some(udp) = i.peer_udp().map(SocketAddr::V4) else {
-            return InfoAction::Drop("no IPv4 UDP endpoint");
+        // The peer's IPv6 endpoint (54 bytes), when we can do IPv6 NAT-T and
+        // it is allowed; its IPv4 one, else that alone (an IPv6-only pair).
+        let v6 = i
+            .peer_udp6
+            .map(SocketAddr::V6)
+            .filter(|a| self.v6 && !refused(*a));
+        let v4 = i.peer_udp().map(SocketAddr::V4);
+        let (udp, udp6) = match (v4, v6) {
+            (Some(a), v6) if !refused(a) => (a, v6),
+            (_, Some(a)) => (a, None),
+            (Some(_), None) => return InfoAction::Drop("refused address"),
+            (None, None) => return InfoAction::Drop("no usable UDP endpoint"),
         };
-        if refused(udp) {
-            return InfoAction::Drop("refused address");
-        }
         if self.recent.contains_key(&i.user_hash) {
             return InfoAction::Drop("a repeat within 10 s");
         }
@@ -685,18 +700,40 @@ impl HolePunch {
                 until: now + EXPECTED_FOR,
             },
         );
-        self.punches.start(udp, Vec::new(), now);
+        if udp.is_ipv6() {
+            self.punches.start_burst(udp, now);
+        } else {
+            self.punches.start(udp, Vec::new(), now);
+        }
+        if let Some(a) = udp6 {
+            self.expected.insert(
+                a,
+                Vouched {
+                    hash: Some(i.user_hash),
+                    crypt: i.peer_crypt,
+                    requester: true,
+                    dial_back: false,
+                    kad: false,
+                    low_id: None,
+                    redialled: false,
+                    until: now + EXPECTED_FOR,
+                },
+            );
+            self.punches.start_burst(a, now);
+        }
         match ours {
             Some(low_id) => InfoAction::Dial {
                 low_id,
                 udp,
                 hash: i.user_hash,
                 crypt: i.peer_crypt,
+                udp6,
             },
             None => InfoAction::Punch {
                 udp,
                 hash: i.user_hash,
                 crypt: i.peer_crypt,
+                udp6,
             },
         }
     }
@@ -770,6 +807,10 @@ impl HolePunch {
     pub fn vouched(&self, from: SocketAddr) -> Option<(SocketAddr, Vouched)> {
         if let Some(v) = self.expected.get(&from) {
             return Some((from, *v));
+        }
+        // IPv6 has no port remapping: its exact endpoint only.
+        if from.is_ipv6() {
+            return None;
         }
         let mut at = self.expected.iter().filter(|(ep, _)| ep.ip() == from.ip());
         match (at.next(), at.next()) {
@@ -1880,6 +1921,59 @@ mod tests {
             None,
             "a login clears it"
         );
+    }
+
+    /// A 54-byte `0x61`: the IPv6 endpoint expected and burst-punched
+    /// beside the IPv4 one, not dialled; an IPv6-only pair's requester
+    /// dials the IPv6 one; IPv6 punches only from the exact endpoint; none
+    /// of it without IPv6 NAT-T of ours.
+    #[test]
+    fn a_0x61_with_an_ipv6_endpoint() {
+        let t = Instant::now();
+        let v6: std::net::SocketAddrV6 = "[2001:db8::7]:4672".parse().unwrap();
+        let mut i = info(0x55, Some(5), 4672);
+        i.peer_udp6 = Some(v6);
+        let mut h = HolePunch {
+            v6: true,
+            ..Default::default()
+        };
+        assert!(h.request(5, t));
+        let a = h.info(&i, |_| false, t);
+        assert!(
+            matches!(a, InfoAction::Dial { udp, udp6: Some(u6), .. } if udp.is_ipv4() && u6 == SocketAddr::V6(v6)),
+            "{a:?}"
+        );
+        let mut sent = Vec::new();
+        let mut at = t;
+        while at < t + Duration::from_secs(1) {
+            sent.extend(h.punches.due(at).into_iter().filter(|a| a.is_ipv6()));
+            at += Duration::from_millis(25);
+        }
+        assert_eq!(sent.len(), 5, "a burst of five");
+        assert!(
+            h.vouched("[2001:db8::7]:4673".parse().unwrap()).is_none(),
+            "exact endpoint only"
+        );
+        assert!(h.punched(SocketAddr::V6(v6), t));
+        // IPv6 only: no IPv4 endpoint.
+        let mut only = info(0x66, Some(6), 0);
+        only.peer_ip = Ipv4Addr::UNSPECIFIED;
+        only.peer_udp6 = Some(v6);
+        assert!(h.request(6, t));
+        let a = h.info(&only, |_| false, t);
+        assert!(
+            matches!(a, InfoAction::Dial { udp, udp6: None, .. } if udp == SocketAddr::V6(v6)),
+            "{a:?}"
+        );
+        // Without IPv6 NAT-T of ours, or an IPv6 refused: the IPv4 alone.
+        let mut h = HolePunch::default();
+        assert!(matches!(h.info(&only, |_| false, t), InfoAction::Drop(_)));
+        let mut h = HolePunch {
+            v6: true,
+            ..Default::default()
+        };
+        let a = h.info(&i, |a| a.is_ipv6(), t);
+        assert!(matches!(a, InfoAction::Punch { udp6: None, .. }), "{a:?}");
     }
 }
 

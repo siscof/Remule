@@ -2308,6 +2308,12 @@ pub async fn run(
                         // supports it; plain otherwise, never under
                         // "require obfuscation".
                         let key = natt.vouched(to).and_then(|(_, v)| v.key());
+                        // An IPv6 endpoint's burst: from our pinned source.
+                        if let SocketAddr::V6(to6) = to {
+                            let punch = [0xC5, ed2k_types::ed2k::client_udp::Opcode::HolePunch as u8];
+                            p.send_v6(&punch, to6, key, c.obfuscation.required()).await;
+                            continue;
+                        }
                         if (key.is_none() || public_ip.is_none()) && c.obfuscation.required() {
                             continue;
                         }
@@ -2412,6 +2418,11 @@ pub async fn run(
                 if let Some(p) = &udp_port {
                     for to in keep_open {
                         let key = natt.vouched(to).and_then(|(_, v)| v.key());
+                        if let SocketAddr::V6(to6) = to {
+                            let punch = [0xC5, ed2k_types::ed2k::client_udp::Opcode::HolePunch as u8];
+                            p.send_v6(&punch, to6, key, c.obfuscation.required()).await;
+                            continue;
+                        }
                         if (key.is_none() || public_ip.is_none()) && c.obfuscation.required() {
                             continue;
                         }
@@ -3167,15 +3178,6 @@ pub async fn run(
                     // open a uTP stream for 3 minutes.
                     Some(ServerEvent::HolePunchInfo(i)) => {
                         let now = Instant::now();
-                        let filter_lan = !c.allow_lan;
-                        let refused = |a: SocketAddr| match a.ip() {
-                            std::net::IpAddr::V4(v4) => {
-                                !remule_core::download_queue::is_good_ip(v4, filter_lan)
-                                    || c.ip_filter.as_ref().is_some_and(|f| f.blocks_client(v4))
-                                    || c.bans.is_banned(v4, now)
-                            }
-                            std::net::IpAddr::V6(_) => true,
-                        };
                         // `ExpectNatTPeer`: the address the server saw our UDP
                         // at keys datagrams to this peer (none: no fresh view).
                         key_ips.set_login_ip(public_ip);
@@ -3183,20 +3185,25 @@ pub async fn run(
                             Some(own) => key_ips.learn(i.peer_ip, *own.ip(), now),
                             None => key_ips.forget(i.peer_ip),
                         }
-                        let a = natt.info(&i, refused, now);
+                        // An IPv6 endpoint is taken only where we can pin and
+                        // key IPv6 NAT-T and serve QUIC.
+                        natt.v6 = quic.is_some() && udp_port.as_ref().is_some_and(|p| p.natt_source_v6().is_some());
+                        let a = natt.info(&i, |a| rendezvous_refused(&c, a, now), now);
                         debug!("[{:>5}s] hole punch from the server for {}: {a:?}", start.elapsed().as_secs(), i.peer_ip);
-                        let (udp, hash, crypt) = match a {
-                            crate::natt::InfoAction::Dial { low_id, udp, hash, crypt } => {
+                        let (udp, hash, crypt, udp6) = match a {
+                            crate::natt::InfoAction::Dial { low_id, udp, hash, crypt, udp6 } => {
                                 let _ = cmd.send(Command::HolePunchInfo { low_id, udp, hash, crypt });
-                                (udp, hash, crypt)
+                                (udp, hash, crypt, udp6)
                             }
-                            crate::natt::InfoAction::Punch { udp, hash, crypt } => (udp, hash, crypt),
+                            crate::natt::InfoAction::Punch { udp, hash, crypt, udp6 } => (udp, hash, crypt, udp6),
                             crate::natt::InfoAction::Drop(_) => continue,
                         };
                         if let Some(u) = &utp {
-                            expect_natt(Some(u), quic.as_deref(), udp, Some(hash));
-                            if crypt.is_none_or(|c| c & 0x01 != 0) {
-                                u.key(udp, hash);
+                            for at in std::iter::once(udp).chain(udp6) {
+                                expect_natt(Some(u), quic.as_deref(), at, Some(hash));
+                                if crypt.is_none_or(|c| c & 0x01 != 0) {
+                                    u.key(at, hash);
+                                }
                             }
                         }
                     }

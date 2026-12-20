@@ -1329,6 +1329,11 @@ impl DownloadQueue {
         self.config.ipv6 = on;
     }
 
+    /// `CT_MOD_MISCOPTIONS` in our hellos (none: not sent).
+    pub fn set_mod_misc_options(&mut self, v: Option<u32>) {
+        self.config.ours.mod_misc_options = v;
+    }
+
     /// The IPv6 our hellos carry (`CT_MOD_IP_V6`); none withdraws it.
     pub fn set_our_ipv6(&mut self, ipv6: Option<std::net::Ipv6Addr>) {
         self.config.ours.ipv6 = ipv6;

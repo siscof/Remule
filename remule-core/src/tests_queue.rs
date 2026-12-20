@@ -3374,3 +3374,23 @@ fn lowid_sources_are_reached_by_the_servers_hole_punch() {
     q.add_source(h.ed2k, ep, Origin::Server, now);
     assert_eq!(asks(&q.tick(now)), 0);
 }
+
+/// `LocalAdvertisedModMiscOptions`: the uTP NAT-T bit in our hello only
+/// while we are LowID with uTP; the hello carries it.
+#[test]
+fn our_hello_declares_utp_only_while_firewalled() {
+    use crate::downloader::{mod_misc_options, MOD_MISCOPT_NAT_TRAVERSAL};
+    assert_eq!(mod_misc_options(77, true), Some(MOD_MISCOPT_NAT_TRAVERSAL));
+    assert_eq!(mod_misc_options(0x0403_0201, true), None);
+    assert_eq!(mod_misc_options(0, true), None);
+    assert_eq!(mod_misc_options(77, false), None);
+    let mut h = ours();
+    h.mod_misc_options = mod_misc_options(77, true);
+    let ed2k_peer::packets::PeerPacket::Hello(back) =
+        ed2k_peer::packets::PeerPacket::parse(wire(h.to_hello().unwrap()), Default::default())
+            .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(back.mod_misc_options, Some(0x02));
+}

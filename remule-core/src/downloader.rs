@@ -1235,8 +1235,11 @@ pub async fn run_with(
                     }
                     Some(Command::SetOurId { id, public_ip }) => {
                         queue.set_our_id(id, public_ip);
+                        let misc = mod_misc_options(id, config.utp.is_some());
+                        queue.set_mod_misc_options(misc);
                         if let Some(up) = uploader.as_mut() {
                             up.set_our_id(id);
+                            up.set_mod_misc_options(misc);
                         }
                         buddies.set_ours(queue.config().ours.clone());
                         udp_checks.set_ours(queue.config().ours.clone());
@@ -1606,6 +1609,17 @@ fn incoming_hash_in_use(
         HashInUse::Free => None,
         v => Some((ip, v)),
     }
+}
+
+/// `MOD_MISCOPT_NAT_TRAVERSAL`: the hello bit that declares uTP NAT-T.
+pub const MOD_MISCOPT_NAT_TRAVERSAL: u32 = 0x02;
+
+/// `LocalAdvertisedModMiscOptions`: our hello declares the NAT-T transports
+/// we serve only while firewalled (a LowID; a HighID is reached over TCP).
+/// eMuleAI asks for a file on a uTP stream only from a peer whose hello
+/// declares uTP.
+pub fn mod_misc_options(our_id: u32, utp: bool) -> Option<u32> {
+    (utp && our_id != 0 && our_id < 0x0100_0000).then_some(MOD_MISCOPT_NAT_TRAVERSAL)
 }
 
 /// [`Report::Ipv6Hello`] for a hello (inbound) or a hello answer (to our

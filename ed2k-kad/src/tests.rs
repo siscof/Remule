@@ -1280,6 +1280,13 @@ fn buddy_packets_round_trip() {
             buddy_id: a,
             user_hash: b,
             tcp_port: 4662,
+            connect_options: None,
+        },
+        KadPacket::FindBuddyReq {
+            buddy_id: a,
+            user_hash: b,
+            tcp_port: 4662,
+            connect_options: Some(0x81),
         },
         KadPacket::FindBuddyRes {
             buddy_id: a,
@@ -1307,7 +1314,8 @@ fn buddy_packets_round_trip() {
         KadPacket::FindBuddyReq {
             buddy_id: a,
             user_hash: b,
-            tcp_port: 1
+            tcp_port: 1,
+            connect_options: None,
         }
         .to_datagram()[1],
         0x51
@@ -1396,6 +1404,7 @@ fn a_firewalled_node_finds_a_buddy() {
             buddy_id,
             user_hash,
             tcp,
+            ..
         } if *i == 5 => Some((*buddy_id, *user_hash, *tcp)),
         _ => None,
     });
@@ -1425,6 +1434,7 @@ fn a_firewalled_node_finds_a_buddy() {
         buddy_id: UInt128::new(5),
         user_hash: UInt128::new(6),
         tcp_port: 7,
+        connect_options: None,
     };
     let out = net.nodes[0].handle(net.addrs[9], &req.to_datagram(), net.now);
     assert!(out.send.is_empty() && out.events.is_empty());
@@ -1490,6 +1500,7 @@ fn callback_requests_reach_the_application() {
         buddy_id: UInt128::new(5),
         user_hash: UInt128::new(6),
         tcp_port: 7,
+        connect_options: None,
     };
     for t in 1020..1023 {
         net.nodes[0].handle(net.addrs[1], &find.to_datagram(), t);
@@ -1903,6 +1914,7 @@ fn receiver_keys_are_counted_per_request() {
         buddy_id: UInt128::new(1),
         user_hash: UInt128::new(2),
         tcp_port: 4662,
+        connect_options: None,
     };
     // Keyed with node 0's key: valid.
     let d = net.nodes[1].packet_for_test(&buddy, a, 9, Some(ids[0]), key, net.now);

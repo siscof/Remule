@@ -243,6 +243,8 @@ pub enum Command {
         buddy_id: ed2k_types::UInt128,
         user_hash: Md4Hash,
         tcp: SocketAddrV4,
+        /// The NAT-T transports its `0x51` declared.
+        transports: u8,
     },
     /// A callback request for a buddy came over Kad
     /// (`ed2k_kad::Event::CallbackRequest`).
@@ -1318,8 +1320,8 @@ pub async fn run_with(
                         queue.set_reachable(r);
                         Vec::new()
                     }
-                    Some(Command::BuddyRequest { buddy_id, user_hash, tcp }) => {
-                        buddies.expect(buddy_id, user_hash, *tcp.ip(), now);
+                    Some(Command::BuddyRequest { buddy_id, user_hash, tcp, transports }) => {
+                        buddies.expect(buddy_id, user_hash, *tcp.ip(), transports, now);
                         Vec::new()
                     }
                     Some(Command::ServerCallback { addr, user_hash, crypt_options }) => {

@@ -32,6 +32,8 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 pub const PING_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// `IncomingPingInterval`: pings answered at most this often.
 pub const INCOMING_PING_INTERVAL: Duration = Duration::from_secs(3 * 60);
+/// A failure frame goes to an address at most this often.
+pub const FAILURE_EVERY: Duration = Duration::from_secs(3);
 /// `ReceiveTimeout`: silence that ends a link.
 pub const RECEIVE_TIMEOUT: Duration = Duration::from_secs(25 * 60);
 
@@ -52,6 +54,8 @@ struct Link {
     last_received: Instant,
     next_ping: Instant,
     last_incoming_ping: Option<Instant>,
+    /// The NAT-T transports a node we serve declared in its `0x51`.
+    transports: u8,
 }
 
 impl Link {
@@ -67,6 +71,7 @@ impl Link {
             last_received: now,
             next_ping: now + PING_INTERVAL,
             last_incoming_ping: None,
+            transports: 0,
         }
     }
 
@@ -83,6 +88,7 @@ struct Expected {
     buddy_id: UInt128,
     user_hash: Md4Hash,
     ip: Ipv4Addr,
+    transports: u8,
     until: Instant,
 }
 
@@ -125,6 +131,10 @@ pub struct BuddyStats {
     pub reask_bytes: u64,
     /// `OP_REASKCALLBACKUDP` not passed on: no buddy, another, too short.
     pub reasks_no_buddy: u64,
+    /// Rendezvous requests passed on to the node we serve.
+    pub rendezvous_relayed: u64,
+    /// Rendezvous requests dropped: no NAT-T transport shared.
+    pub rendezvous_no_shared_transport: u64,
     pub reasks_mismatched: u64,
     pub reasks_malformed: u64,
     /// The most bytes passed on to the buddy we serve within a minute.
@@ -196,6 +206,8 @@ pub struct Buddies {
     own: Option<Link>,
     served: Option<(Link, UInt128)>,
     expected: Vec<Expected>,
+    /// When a failure frame last went to each address.
+    failures_sent: std::collections::HashMap<Ipv4Addr, Instant>,
     stats: BuddyStats,
     /// Bytes passed on to the served buddy in the minute that started
     /// then.
@@ -210,6 +222,7 @@ impl Buddies {
             own: None,
             served: None,
             expected: Vec::new(),
+            failures_sent: Default::default(),
             stats: BuddyStats::default(),
             relay_minute: None,
         }
@@ -349,13 +362,23 @@ impl Buddies {
 
     /// `IncomingBuddy`: Kad offered to serve a firewalled node; it should
     /// connect within two minutes.
-    pub fn expect(&mut self, buddy_id: UInt128, user_hash: Md4Hash, ip: Ipv4Addr, now: Instant) {
+    /// `transports`: the NAT-T transports its `0x51` declared (0: none),
+    /// which a rendezvous for it is checked against.
+    pub fn expect(
+        &mut self,
+        buddy_id: UInt128,
+        user_hash: Md4Hash,
+        ip: Ipv4Addr,
+        transports: u8,
+        now: Instant,
+    ) {
         self.expire(now);
         self.expected.retain(|e| e.user_hash != user_hash);
         self.expected.push(Expected {
             buddy_id,
             user_hash,
             ip,
+            transports,
             until: now + REQUEST_TIMEOUT,
         });
     }
@@ -390,6 +413,7 @@ impl Buddies {
         let mut link = Link::new(conn, addr, e.user_hash, now);
         link.up = true;
         link.udp_port = hello.udp_port;
+        link.transports = e.transports;
         self.served = Some((link, e.buddy_id));
         self.stats.served_started += 1;
         self.relay_minute = None;
@@ -521,9 +545,13 @@ impl Buddies {
         }
     }
 
-    /// `OP_REASKCALLBACKUDP` for the buddy we serve (its ID in either
-    /// layout): pass it on over TCP, with the asker's address
-    /// (`OP_REASKCALLBACKTCP`).
+    /// `OP_REASKCALLBACKUDP` for the node we serve: passed on as
+    /// `OP_REASKCALLBACKTCP`, with the asker's address. A Kad buddy
+    /// rendezvous request in it (NAT_T_Protocol.md, Kad buddy rendezvous)
+    /// is rebuilt from what was parsed, not copied, and dropped when both
+    /// sides declared NAT-T transports and share none; the asker then gets
+    /// a failure frame, as it does when we serve no node with that ID
+    /// (never for a plain reask).
     pub fn relay_reask(
         &mut self,
         from: SocketAddrV4,
@@ -531,9 +559,30 @@ impl Buddies {
         ping: &[u8],
         now: Instant,
     ) -> Vec<Action> {
+        use ed2k_peer::natt::{failure, Rendezvous};
+        let rendezvous = Rendezvous::parse(ping);
+        let target = UInt128::from_be_bytes(buddy_id);
         match &self.served {
-            Some((l, id)) if l.up && same_buddy_id(UInt128::from_be_bytes(buddy_id), *id) => {
-                let p = ed2k_peer::packets::reask_callback_tcp(from, ping);
+            Some((l, id)) if l.up && same_buddy_id(target, *id) => {
+                let ping = match rendezvous {
+                    Some(r) => {
+                        let theirs = r.transports();
+                        if theirs != 0 && l.transports != 0 && theirs & l.transports == 0 {
+                            self.stats.rendezvous_no_shared_transport += 1;
+                            return self.failure(
+                                from,
+                                buddy_id,
+                                failure::NO_SHARED_TRANSPORT,
+                                &r,
+                                now,
+                            );
+                        }
+                        self.stats.rendezvous_relayed += 1;
+                        r.ping()
+                    }
+                    None => ping.to_vec(),
+                };
+                let p = ed2k_peer::packets::reask_callback_tcp(from, &ping);
                 let conn = l.conn;
                 let bytes = packet_size(&p);
                 self.stats.reasks += 1;
@@ -546,13 +595,44 @@ impl Buddies {
             }
             Some((l, _)) if l.up => {
                 self.stats.reasks_mismatched += 1;
-                Vec::new()
+                match rendezvous {
+                    Some(r) => self.failure(from, buddy_id, failure::NO_SUCH_NODE, &r, now),
+                    None => Vec::new(),
+                }
             }
             _ => {
                 self.stats.reasks_no_buddy += 1;
-                Vec::new()
+                match rendezvous {
+                    Some(r) => self.failure(from, buddy_id, failure::NO_SUCH_NODE, &r, now),
+                    None => Vec::new(),
+                }
             }
         }
+    }
+
+    /// `SendNatTFailure`: the buddy's failure frame (its ID the buddy ID the
+    /// request named), keyed with the asker's hash when its connect
+    /// options take obfuscation; at most one to an address every 3 s,
+    /// since the source can be forged.
+    fn failure(
+        &mut self,
+        to: SocketAddrV4,
+        buddy_id: [u8; 16],
+        reason: u8,
+        r: &ed2k_peer::natt::Rendezvous,
+        now: Instant,
+    ) -> Vec<Action> {
+        self.failures_sent
+            .retain(|_, t| now.saturating_duration_since(*t) < FAILURE_EVERY);
+        if self.failures_sent.contains_key(to.ip()) {
+            return Vec::new();
+        }
+        self.failures_sent.insert(*to.ip(), now);
+        vec![Action::SendUdp(crate::download_queue::UdpOut {
+            to,
+            payload: ed2k_peer::natt::failure_frame(buddy_id, reason),
+            obfuscate_for: (r.connect_options & 0x01 != 0).then_some(r.user_hash),
+        })]
     }
 
     /// An `OP_REASKCALLBACKUDP` too short to pass on.

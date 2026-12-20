@@ -152,6 +152,8 @@ pub enum Event {
         buddy_id: UInt128,
         user_hash: Md4Hash,
         tcp: SocketAddrV4,
+        /// The NAT-T transports its request declared (0: none).
+        transports: u8,
     },
     /// The UDP firewall test wants this node asked, over TCP
     /// (`DoRequestFirewallCheckUDP`): connect, say hello, send
@@ -1165,6 +1167,7 @@ impl Kad {
                         buddy_id: search_target,
                         user_hash: UInt128::from_be_bytes(self.cfg.user_hash.0),
                         tcp_port: self.cfg.tcp_port,
+                        connect_options: None,
                     },
                     &to,
                     now,
@@ -1908,6 +1911,7 @@ impl Kad {
                 buddy_id,
                 user_hash,
                 tcp_port,
+                connect_options,
             } => {
                 self.stats.buddy.requests_received += 1;
                 if self.is_firewalled(now) || self.udp_firewalled(now) {
@@ -1932,6 +1936,7 @@ impl Kad {
                     buddy_id,
                     user_hash: Md4Hash(user_hash.to_be_bytes()),
                     tcp: SocketAddrV4::new(*from.ip(), tcp_port),
+                    transports: connect_options.unwrap_or(0) & 0xC0,
                 });
             }
             // `ProcessFindBuddyResponse`: an offer for the ID we searched.

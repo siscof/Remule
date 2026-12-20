@@ -205,6 +205,9 @@ pub enum KadPacket {
         /// The asker's user hash, as `WriteUInt128` writes it.
         user_hash: UInt128,
         tcp_port: u16,
+        /// A 35th byte: connect options declaring the NAT-T transports the
+        /// asker serves (`0x80` uTP, `0x40` QUIC); none in a 34-byte one.
+        connect_options: Option<u8>,
     },
     /// `KADEMLIA_FINDBUDDY_RES`: an offer.
     /// `<buddy ID 16><user hash 16><tcp port 2>[<connect options 1>]`
@@ -365,8 +368,12 @@ impl KadPacket {
                 buddy_id,
                 user_hash,
                 tcp_port,
+                connect_options,
             } => {
                 w.uint128(*buddy_id).uint128(*user_hash).u16(*tcp_port);
+                if let Some(o) = connect_options {
+                    w.u8(*o);
+                }
             }
             KadPacket::FirewallUdp {
                 error,
@@ -542,12 +549,22 @@ impl KadPacket {
                 exact(0)?;
                 return Ok(KadPacket::FirewalledAckRes);
             }
-            // CHECK_PACKET_MIN_SIZE(34): more is read past.
+            // CHECK_PACKET_MIN_SIZE(34): a 35th byte declares NAT-T
+            // transports; more is read past.
             Ok(V1::FindBuddyReq) => {
+                let buddy_id = r.uint128().map_err(e)?;
+                let user_hash = r.uint128().map_err(e)?;
+                let tcp_port = r.u16().map_err(e)?;
+                let connect_options = if r.remaining() == 0 {
+                    None
+                } else {
+                    Some(r.u8().map_err(e)?)
+                };
                 return Ok(KadPacket::FindBuddyReq {
-                    buddy_id: r.uint128().map_err(e)?,
-                    user_hash: r.uint128().map_err(e)?,
-                    tcp_port: r.u16().map_err(e)?,
+                    buddy_id,
+                    user_hash,
+                    tcp_port,
+                    connect_options,
                 });
             }
             Ok(V1::FindBuddyRes) => {

@@ -2965,9 +2965,9 @@ pub async fn run(
                         info!("[{:>5}s] Kad: buddy offer from {tcp}", start.elapsed().as_secs());
                         let _ = cmd.send(Command::BuddyOffer { tcp, kad_port, user_hash, connect_options });
                     }
-                    Some(KadEvent::BuddyRequest { buddy_id, user_hash, tcp }) => {
+                    Some(KadEvent::BuddyRequest { buddy_id, user_hash, tcp, transports }) => {
                         info!("[{:>5}s] Kad: buddy request from {tcp}, offered", start.elapsed().as_secs());
-                        let _ = cmd.send(Command::BuddyRequest { buddy_id, user_hash, tcp });
+                        let _ = cmd.send(Command::BuddyRequest { buddy_id, user_hash, tcp, transports });
                     }
                     // The UDP firewall test: ask this node over TCP.
                     Some(KadEvent::UdpFirewallCheck { tcp }) => {

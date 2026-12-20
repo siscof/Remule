@@ -913,6 +913,8 @@ struct Source {
     /// Hole punch rounds asked for a LowID source without a connection
     /// (`SourceRetryPolicy::LowToLowRoundDelay`).
     punch_rounds: u32,
+    /// A round held back is due again then, whatever the reask.
+    retry_at: Option<Instant>,
     /// A UDP reask went out unanswered (`m_bUDPPending`).
     udp_pending: bool,
     /// It said its queue is full (`IsRemoteQueueFull`).
@@ -1628,10 +1630,9 @@ impl DownloadQueue {
     /// (paced, capped, or the key missing): asked again in 30 s, not a
     /// whole reask later.
     pub fn cross_server_held(&mut self, server: SocketAddr, low_id: u32, now: Instant) {
-        let back = self.config.reask.saturating_sub(CROSS_SERVER_RETRY);
         for s in self.sources.values_mut() {
             if s.endpoint.low_id == Some(low_id) && s.endpoint.low_server == Some(server) {
-                s.last_asked = Some(now.checked_sub(back).unwrap_or(now));
+                s.retry_at = Some(now + CROSS_SERVER_RETRY);
             }
         }
     }
@@ -2685,6 +2686,7 @@ impl DownloadQueue {
                 callback_unanswered: false,
                 callback_other_layout: false,
                 punch_rounds: 0,
+                retry_at: None,
                 file_name: None,
                 rating: 0,
                 comment: String::new(),
@@ -2930,6 +2932,9 @@ impl DownloadQueue {
         if s.conn.is_some() {
             return false;
         }
+        if s.retry_at.is_some_and(|t| now >= t) {
+            return true;
+        }
         let wait = match s.state {
             SourceState::NoNeededParts => self.config.reask * 2,
             // `LowToLowRoundDelay`: the reask time, doubled for each round
@@ -3155,6 +3160,7 @@ impl DownloadQueue {
                     .filter(|_| low_id & 1 == 1);
                 let s = self.sources.get_mut(&id).unwrap();
                 s.last_asked = Some(now);
+                s.retry_at = None;
                 if let Some(server) = foreign {
                     out.push(Action::Report(Report::CrossServerRequest {
                         low_id,

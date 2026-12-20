@@ -2144,6 +2144,9 @@ pub async fn run(
                         next_offer = now;
                         next_server_ask = now;
                         natt.new_session();
+                        if let Some((a, _)) = server_since {
+                            natt.cross.forget_server(a);
+                        }
                         server = Some(s);
                     }
                     Err((e, _)) => {

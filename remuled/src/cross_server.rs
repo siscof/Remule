@@ -166,6 +166,12 @@ impl CrossServer {
         })
     }
 
+    /// We logged into `server`: what we asked of it as a foreign server is
+    /// over (its answer would now read as our server's forward).
+    pub fn forget_server(&mut self, server: SocketAddr) {
+        self.pending.retain(|(s, _), _| *s != server);
+    }
+
     /// Whether a request to `server` waits for its answer.
     pub fn awaits(&self, server: SocketAddr) -> bool {
         self.pending.keys().any(|(s, _)| *s == server)
@@ -284,6 +290,9 @@ mod tests {
             !x.request(a, 5, None, t + RETRY_EVERY),
             "resting after an answer"
         );
+        assert!(x.request(a, 8, None, t));
+        x.forget_server(a);
+        assert!(!x.awaits(a), "logged into it: forgotten");
         assert!(x.request(a, 7, None, t));
         assert!(
             !x.request(a, 7, None, t + PENDING_FOR + RETRY_EVERY),

@@ -151,6 +151,12 @@ pub enum Command {
         hash: Md4Hash,
         crypt: u8,
     },
+    /// The server we are on and whether it runs the hole punch (none: on
+    /// none).
+    SetServer(Option<(SocketAddr, bool)>),
+    /// The hole punch request for `low_id` did not leave: its round does
+    /// not count.
+    HolePunchHeld(u32),
     /// `OP_LOWID_HOLEPUNCH_INFO` for one of our requests: the LowID source
     /// `low_id` is to be dialled over uTP at `udp`.
     HolePunchInfo {
@@ -653,6 +659,8 @@ pub async fn run_with(
 ) -> (DownloadQueue, Option<Uploader>) {
     // Where each connection goes (or came from).
     let mut peer_addrs: HashMap<ConnId, SocketAddr> = HashMap::new();
+    // Our uTP dials not yet up, to report when they are.
+    let mut utp_conns: std::collections::HashSet<ConnId> = Default::default();
     let (net_tx, mut net_rx) = mpsc::unbounded_channel();
     let mut conns: HashMap<ConnId, ConnHandle> = HashMap::new();
     let mut conn_cfg = ConnConfig::new(config.bandwidth.clone());
@@ -737,6 +745,17 @@ pub async fn run_with(
             }
             Some(ev) = net_rx.recv() => {
                 let now = Instant::now();
+                match &ev {
+                    NetEvent::Connected(c) if utp_conns.remove(c) => {
+                        if let Some(&peer) = peer_addrs.get(c) {
+                            let _ = reports.send(Report::UtpConnected { peer });
+                        }
+                    }
+                    NetEvent::Closed(c) => {
+                        utp_conns.remove(c);
+                    }
+                    _ => {}
+                }
                 if let NetEvent::Packet(c, p) = &ev {
                     let peer = peer_addrs.get(c).copied().or_else(|| queue.conn_peer(*c));
                     if let Some(r) = ipv6_hello(p, peer) {
@@ -954,6 +973,9 @@ pub async fn run_with(
                         ),
                         _ => false,
                     };
+                    if let (Incoming::Utp(..), Some(peer)) = (&stream, stream.peer()) {
+                        let _ = reports.send(Report::UtpConnected { peer });
+                    }
                     let hs = match &stream {
                         // A uTP stream runs no obfuscation handshake: its
                         // datagrams carry it. Under "require obfuscation"
@@ -1180,6 +1202,14 @@ pub async fn run_with(
                         }
                         _ => Vec::new(),
                     },
+                    Some(Command::SetServer(s)) => {
+                        queue.set_server(s);
+                        Vec::new()
+                    }
+                    Some(Command::HolePunchHeld(id)) => {
+                        queue.hole_punch_held(id);
+                        Vec::new()
+                    }
                     Some(Command::HolePunchInfo { low_id, udp, hash, crypt }) => {
                         queue.hole_punch_info(low_id, udp, hash, crypt, now)
                     }
@@ -1436,6 +1466,7 @@ pub async fn run_with(
                     let hs = Handshake::Plain;
                     match &config.utp {
                         Some(c) => {
+                            utp_conns.insert(conn);
                             if let Some(h) = obfuscate_for {
                                 c.key(addr, h);
                             }

@@ -67,7 +67,8 @@ pub enum Transport {
 /// - Compatible: QUIC, then uTP.
 /// - Incompatible, or cooling down after a failed QUIC dial: uTP, if
 ///   there is a uTP carrier; else nothing.
-/// - Unknown after asking: uTP, else QUIC anyway (eMuleQt does so).
+/// - Unknown after asking: uTP, then QUIC (each tried at most once: a
+///   peer that never answers a SYN, as eMuleQt, still gets QUIC).
 pub fn order(
     state: Quic,
     peer_known: bool,
@@ -83,10 +84,10 @@ pub fn order(
         Quic::Compatible => std::iter::once(Transport::Quic).chain(u).collect(),
         Quic::Incompatible | Quic::CoolingDown => u.into_iter().collect(),
         Quic::Unknown if !asked => return None,
-        Quic::Unknown => match u {
-            Some(u) => vec![u],
-            None => vec![Transport::Quic],
-        },
+        Quic::Unknown => u
+            .into_iter()
+            .chain(std::iter::once(Transport::Quic))
+            .collect(),
     })
 }
 
@@ -306,7 +307,11 @@ mod tests {
             None,
             "ask first"
         );
-        assert_eq!(order(Quic::Unknown, true, true, true, true), Some(vec![U]));
+        assert_eq!(
+            order(Quic::Unknown, true, true, true, true),
+            Some(vec![U, Q]),
+            "uTP, then QUIC"
+        );
         assert_eq!(
             order(Quic::Unknown, true, true, false, true),
             Some(vec![Q]),

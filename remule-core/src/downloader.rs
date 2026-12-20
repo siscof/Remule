@@ -173,11 +173,6 @@ pub enum Command {
         hash: Md4Hash,
         crypt: Option<u8>,
     },
-    /// Dial the NAT-T source `user_hash` over QUIC at `udp`.
-    DialQuic {
-        user_hash: Md4Hash,
-        udp: SocketAddr,
-    },
     /// A Kad source's rendezvous: it punched from `udp`, or did not in
     /// time; dial it there over uTP.
     DialKadSource {
@@ -448,7 +443,7 @@ pub struct DownloaderConfig {
     /// reached by NAT traversal ([`Action::ConnectUtp`]), and streams
     /// expected peers open (none: no uTP).
     pub utp: Option<Arc<UtpCarrier>>,
-    /// The QUIC carrier ([`Action::ConnectQuic`], and streams taken).
+    /// The QUIC carrier (NAT-T dials over QUIC, and streams taken).
     pub quic: Option<Arc<remule_net::quic::QuicCarrier>>,
     /// What the transport choice of a NAT-T dial consults
     /// ([`Action::ConnectUtp`]): without it, uTP only.
@@ -532,8 +527,6 @@ fn send_priority(p: &Packet) -> Priority {
 enum How {
     /// To this address, leaving as the egress says.
     Outgoing(SocketAddr, Handshake, remule_net::Egress),
-    /// To this UDP endpoint, over QUIC, the peer of this hash.
-    OutgoingQuic(SocketAddr, Md4Hash, Arc<remule_net::quic::QuicCarrier>),
     /// A NAT-T dial to this UDP endpoint: QUIC or uTP, as chosen.
     OutgoingNatt(NattTarget),
     Incoming(Incoming, Handshake),
@@ -586,6 +579,10 @@ async fn natt_dial(t: NattTarget) -> Option<Box<dyn PeerIo>> {
         match tr {
             Transport::Quic => {
                 let (q, peer) = (t.quic.as_ref()?, t.peer?);
+                // An answer that came meanwhile may say it serves none.
+                if matches!(state(&t.dial), Quic::Incompatible | Quic::CoolingDown) {
+                    continue;
+                }
                 match q.dial(t.addr, peer).await {
                     Ok(s) => return Some(Box::new(s)),
                     Err(_) => {
@@ -641,7 +638,7 @@ async fn conn_task(
     obfuscated: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let how_addr = match &how {
-        How::Outgoing(a, ..) | How::OutgoingQuic(a, ..) => Some(*a),
+        How::Outgoing(a, ..) => Some(*a),
         How::OutgoingNatt(t) => Some(t.addr),
         How::Incoming(s, _) => s.peer(),
     };
@@ -663,14 +660,6 @@ async fn conn_task(
         How::OutgoingNatt(t) => match natt_dial(t).await {
             Some(s) => (s, Handshake::Plain, true),
             None => {
-                let _ = events.send(NetEvent::Closed(conn));
-                return;
-            }
-        },
-        // No obfuscation handshake on QUIC either: TLS protects it.
-        How::OutgoingQuic(addr, peer, carrier) => match carrier.dial(addr, peer).await {
-            Ok(s) => (Box::new(s), Handshake::Plain, true),
-            Err(_) => {
                 let _ = events.send(NetEvent::Closed(conn));
                 return;
             }
@@ -1371,9 +1360,6 @@ pub async fn run_with(
                     Some(Command::CrossServerDial { server, low_id, udp, hash, crypt }) => {
                         queue.cross_server_dial(server, low_id, udp, hash, crypt, now)
                     }
-                    Some(Command::DialQuic { user_hash, udp }) => {
-                        queue.dial_natt_source(user_hash, udp, 0x01, true, now)
-                    }
                     Some(Command::DialKadSource { user_hash, udp, crypt }) => {
                         queue.dial_kad_source(user_hash, udp, crypt, now)
                     }
@@ -1680,19 +1666,6 @@ pub async fn run_with(
                         spawn(conn, How::OutgoingNatt(t), &mut conns);
                     }
                 }
-                Action::ConnectQuic { conn, addr, peer } => match &config.quic {
-                    Some(q) => {
-                        utp_conns.insert(conn);
-                        if let Some(u) = &config.utp {
-                            u.key(addr, peer);
-                        }
-                        peer_addrs.insert(conn, addr);
-                        spawn(conn, How::OutgoingQuic(addr, peer, q.clone()), &mut conns);
-                    }
-                    None => {
-                        let _ = net_tx.send(NetEvent::Closed(conn));
-                    }
-                },
                 Action::Send { conn, packets } => {
                     if let Some(h) = conns.get(&conn) {
                         for p in packets {

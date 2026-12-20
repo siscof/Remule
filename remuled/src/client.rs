@@ -1689,7 +1689,9 @@ pub async fn run(
         };
     // NAT traversal's QUIC, in the same NAT-T frames, outliving a rebound
     // port as the uTP carrier does.
-    let (quic, mut quic_out) = match (c.udp_port != 0)
+    // Only beside a uTP carrier: QUIC's datagram keys and every rendezvous
+    // path's arming live with it.
+    let (quic, mut quic_out) = match (c.udp_port != 0 && utp.is_some())
         .then(|| remule_net::quic::QuicCarrier::new(c.udp_port, c.user_hash))
     {
         Some(Ok((q, out))) => (Some(Arc::new(q)), Some(out)),
@@ -2379,9 +2381,10 @@ pub async fn run(
                 }
                 for d in natt.dial_backs_due(now) {
                     // The peer's own dial came meanwhile: none owed.
-                    if utp.as_ref().is_some_and(|u| {
-                        u.syn_from(d.udp.ip(), crate::natt::EXPECTED_FOR + crate::natt::DIAL_BACK_AFTER)
-                    }) {
+                    let within = crate::natt::EXPECTED_FOR + crate::natt::DIAL_BACK_AFTER;
+                    if utp.as_ref().is_some_and(|u| u.syn_from(d.udp.ip(), within))
+                        || quic.as_ref().is_some_and(|q| q.initial_from(d.udp.ip(), within))
+                    {
                         continue;
                     }
                     let _ = cmd.send(Command::HolePunchDialBack { udp: d.udp, hash: d.hash, crypt: d.crypt.unwrap_or(0) });
@@ -2576,30 +2579,24 @@ pub async fn run(
                         if let Some((ty @ (ed2k_peer::natt::frame::CAPS | ed2k_peer::natt::frame::CAPS_ACK), body)) = split {
                             let now = Instant::now();
                             let from = SocketAddr::V4(d.from);
-                            if let Some(f) = ed2k_peer::natt::Eaqc::decode(body, c.user_hash) {
-                                if ty == ed2k_peer::natt::frame::CAPS_ACK {
-                                    quic_caps.lock().unwrap_or_else(|e| e.into_inner()).take_ack(from, &f, now);
-                                } else if let Some(p) = &udp_port {
-                                    let announced = natt.vouched(from).is_some();
-                                    let refused = c.ip_filter.as_ref().is_some_and(|x| x.blocks_client(*d.from.ip()));
-                                    let ours = caps_options(utp.is_some(), quic.is_some());
-                                    // Serving nothing, no answer (options 0 are dropped anyway).
-                                    let ack = (ours != 0)
-                                        .then(|| quic_caps.lock().unwrap_or_else(|e| e.into_inner()).answer(from, &f, c.user_hash, ours, announced, refused, now))
-                                        .flatten();
-                                    if let Some(ack) = ack {
-                                        key_ips.set_login_ip(public_ip);
-                                        let ip = key_ips.for_peer(*d.from.ip(), now);
-                                        let key = (f.sender.0 != [0; 16]).then_some(f.sender);
-                                        if (key.is_some() && ip.is_some()) || !c.obfuscation.required() {
-                                            let out = UdpOut {
-                                                to: d.from,
-                                                payload: ed2k_peer::natt::frame(ed2k_peer::natt::frame::CAPS_ACK, &ack.encode()),
-                                                obfuscate_for: key,
-                                            };
-                                            p.send_ed2k(&out, ip).await;
-                                        }
-                                    }
+                            let announced = natt.vouched(from).is_some();
+                            let refused = c.ip_filter.as_ref().is_some_and(|x| x.blocks_client(*d.from.ip()));
+                            let ours = caps_options(utp.is_some(), quic.is_some());
+                            let outcome = crate::natt::caps_frame(
+                                &mut quic_caps.lock().unwrap_or_else(|e| e.into_inner()),
+                                ty, body, from, c.user_hash, ours, announced, refused, now,
+                            );
+                            if let (crate::natt::CapsOutcome::Reply(ack), Some(p)) = (outcome, &udp_port) {
+                                key_ips.set_login_ip(public_ip);
+                                let ip = key_ips.for_peer(*d.from.ip(), now);
+                                let key = (ack.expected.0 != [0; 16]).then_some(ack.expected);
+                                if (key.is_some() && ip.is_some()) || !c.obfuscation.required() {
+                                    let out = UdpOut {
+                                        to: d.from,
+                                        payload: ed2k_peer::natt::frame(ed2k_peer::natt::frame::CAPS_ACK, &ack.encode()),
+                                        obfuscate_for: key,
+                                    };
+                                    p.send_ed2k(&out, ip).await;
                                 }
                             }
                             continue;

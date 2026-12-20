@@ -79,6 +79,45 @@ pub fn served_natt_transports(utp: bool, quic: bool) -> u8 {
     })
 }
 
+/// What a CAPS or CAPS_ACK frame comes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapsOutcome {
+    /// Send this CAPS_ACK back, obfuscated with the CAPS sender's hash.
+    Reply(ed2k_peer::natt::Eaqc),
+    /// A CAPS_ACK matched a CAPS of ours: the cache knows the peer now.
+    Taken,
+    Drop,
+}
+
+/// A CAPS (`ty` 0x02) or CAPS_ACK (0x03) frame's body from `from`: a CAPS
+/// from a peer a rendezvous announced (`announced`) and the IP filter
+/// allows gets our ACK naming `options`, within the per-scope limit, none
+/// when we serve nothing; an ACK is matched to our CAPS.
+#[allow(clippy::too_many_arguments)]
+pub fn caps_frame(
+    caps: &mut remule_core::quic_caps::QuicCaps,
+    ty: u8,
+    body: &[u8],
+    from: SocketAddr,
+    ours: Md4Hash,
+    options: u8,
+    announced: bool,
+    refused: bool,
+    now: Instant,
+) -> CapsOutcome {
+    use ed2k_peer::natt::{frame, Eaqc};
+    let Some(f) = Eaqc::decode(body, ours) else {
+        return CapsOutcome::Drop;
+    };
+    match ty {
+        frame::CAPS_ACK if caps.take_ack(from, &f, now) => CapsOutcome::Taken,
+        frame::CAPS if options != 0 => caps
+            .answer(from, &f, ours, options, announced, refused, now)
+            .map_or(CapsOutcome::Drop, CapsOutcome::Reply),
+        _ => CapsOutcome::Drop,
+    }
+}
+
 /// What a served node does with a request (a forwarded rendezvous, or a
 /// direct request).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2158,5 +2197,93 @@ mod e2e {
         let mut got = [0u8; 9];
         r.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"over quic");
+    }
+
+    /// CAPS over two real client UDP ports: obfuscated with the recipient's
+    /// hash; not answered before a rendezvous announced the sender; then
+    /// answered, the ACK taken, the peer known to serve QUIC.
+    #[tokio::test]
+    async fn caps_between_two_ports() {
+        use ed2k_peer::natt::{caps, frame};
+        use remule_core::quic_caps::{Quic, QuicCaps};
+        let (mut a, mut b) = (
+            side(Md4Hash([0xA1; 16])).await,
+            side(Md4Hash([0xB2; 16])).await,
+        );
+        let at_a = SocketAddr::from((Ipv4Addr::LOCALHOST, a.port.port));
+        let at_b = SocketAddr::from((Ipv4Addr::LOCALHOST, b.port.port));
+        let (mut ca, mut cb) = (QuicCaps::default(), QuicCaps::default());
+        let mut hb = HolePunch::default();
+        let t = Instant::now();
+        let send = |port: &Arc<UdpPort>,
+                    to: SocketAddr,
+                    ty: u8,
+                    f: ed2k_peer::natt::Eaqc,
+                    key: Md4Hash| {
+            let port = port.clone();
+            async move {
+                let SocketAddr::V4(to) = to else {
+                    unreachable!()
+                };
+                let out = UdpOut {
+                    to,
+                    payload: ed2k_peer::natt::frame(ty, &f.encode()),
+                    obfuscate_for: Some(key),
+                };
+                port.send_ed2k(&out, Some(Ipv4Addr::LOCALHOST)).await;
+            }
+        };
+        for round in 0..2 {
+            let req = ca.request(at_b, b.hash, a.hash, caps::UTP | caps::QUIC, t);
+            send(&a.port, at_b, frame::CAPS, req, b.hash).await;
+            let got = tokio::time::timeout(Duration::from_secs(2), b.udp_in.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(got.obfuscated);
+            let (ty, body) = ed2k_peer::natt::split(&got.payload).unwrap();
+            let announced = hb.vouched(SocketAddr::V4(got.from)).is_some();
+            let o = caps_frame(
+                &mut cb,
+                ty,
+                body,
+                SocketAddr::V4(got.from),
+                b.hash,
+                caps::UTP | caps::QUIC,
+                announced,
+                false,
+                t,
+            );
+            if round == 0 {
+                assert_eq!(o, CapsOutcome::Drop, "nobody announced it");
+                // A rendezvous announces it.
+                hb.serve(at_a, 0x80, 0xC0, a.hash, 0x01, |_| false, t);
+                continue;
+            }
+            let CapsOutcome::Reply(ack) = o else {
+                panic!("{o:?}")
+            };
+            send(&b.port, at_a, frame::CAPS_ACK, ack, a.hash).await;
+            let back = tokio::time::timeout(Duration::from_secs(2), a.udp_in.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let (ty, body) = ed2k_peer::natt::split(&back.payload).unwrap();
+            assert_eq!(
+                caps_frame(
+                    &mut ca,
+                    ty,
+                    body,
+                    SocketAddr::V4(back.from),
+                    a.hash,
+                    0xC0,
+                    false,
+                    false,
+                    t
+                ),
+                CapsOutcome::Taken
+            );
+            assert_eq!(ca.quic(&b.hash, t), Quic::Compatible);
+        }
     }
 }

@@ -267,7 +267,9 @@ impl World {
     fn run(&mut self, mut work: VecDeque<Action>) {
         while let Some(a) = work.pop_front() {
             match a {
-                Action::Connect { conn, addr, .. } | Action::ConnectUtp { conn, addr, .. } => {
+                Action::Connect { conn, addr, .. }
+                | Action::ConnectUtp { conn, addr, .. }
+                | Action::ConnectQuic { conn, addr, .. } => {
                     if self.unreachable.contains(&addr) || !self.seeders.contains_key(&addr) {
                         work.extend(self.q.closed(conn, self.now));
                     } else {
@@ -4174,6 +4176,108 @@ async fn a_lowid_source_dialling_back_delivers_the_file() {
         utp_up |= matches!(r, Report::UtpConnected { peer } if peer == theirs);
     }
     assert!(done && utp_up);
+    assert_eq!(std::fs::read(path).unwrap(), *d);
+}
+
+/// A whole download over QUIC: the downloader dials its source over QUIC
+/// (in memory, through two QUIC carriers), the source's upload side takes
+/// the stream, and the file comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_downloader_fetches_a_file_over_quic() {
+    use remule_net::quic::QuicCarrier;
+    use tokio::sync::mpsc;
+
+    use crate::downloader::{run, Command, DownloaderConfig};
+
+    let dir = TempDir::new("q-quic");
+    let d = Arc::new(data(SIZE, 38));
+    let h = Arc::new(hashes(&d));
+    let ours: SocketAddr = "198.51.100.1:4672".parse().unwrap();
+    let theirs: SocketAddr = "203.0.113.2:4672".parse().unwrap();
+    let (mine, mut out_a) = QuicCarrier::new(ours.port(), Md4Hash([0x77; 16])).unwrap();
+    let (seed, mut out_b) = QuicCarrier::new(theirs.port(), Md4Hash([0x58; 16])).unwrap();
+    let (mine, seed) = (Arc::new(mine), Arc::new(seed));
+    seed.expect(ours, None, Duration::from_secs(600));
+    {
+        let (to_b, to_a) = (seed.clone(), mine.clone());
+        tokio::spawn(async move {
+            while let Some((dg, _)) = out_a.recv().await {
+                to_b.deliver(ours, &dg);
+            }
+        });
+        tokio::spawn(async move {
+            while let Some((dg, _)) = out_b.recv().await {
+                to_a.deliver(theirs, &dg);
+            }
+        });
+    }
+    let mut s = Seeder::new(
+        Ipv4Addr::new(203, 0, 113, 2),
+        4662,
+        d.clone(),
+        h.clone(),
+        PartStatus::Complete,
+    );
+    s.hello.user_hash = Md4Hash([0x58; 16]);
+    tokio::spawn(async move {
+        use remule_net::{establish, Bandwidth, ConnConfig, Handshake, Priority};
+        let stream = seed.accept().await.unwrap();
+        let cfg = ConnConfig::new(Arc::new(Bandwidth::unlimited()));
+        let (mut r, mut w) = establish(stream, Handshake::Plain, cfg).await.unwrap();
+        while let Ok(Some(p)) = r.recv().await {
+            for reply in s.answer(p) {
+                if w.send(&reply, Priority::Standard).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    let queue = DownloadQueue::new(config(&dir));
+    let mut dl = DownloaderConfig::new(Arc::new(remule_net::Bandwidth::unlimited()));
+    dl.tick = Duration::from_millis(50);
+    dl.stop_when_done = true;
+    dl.quic = Some(mine);
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (rep_tx, mut rep_rx) = mpsc::unbounded_channel();
+    let pf = PartFile::create(&dir.temp(), "quic.bin", h.ed2k, SIZE).unwrap();
+    cmd_tx.send(Command::AddFile(Box::new(pf))).unwrap();
+    // A NAT-T source, dialled once over QUIC.
+    let mut source = Endpoint::new(match theirs {
+        SocketAddr::V4(a) => a,
+        _ => unreachable!(),
+    });
+    source.user_hash = Some(Md4Hash([0x58; 16]));
+    source.natt = Some((theirs.port(), 0x40));
+    cmd_tx
+        .send(Command::AddSources {
+            file: h.ed2k,
+            sources: vec![source],
+            origin: Origin::Kad,
+        })
+        .unwrap();
+    cmd_tx
+        .send(Command::DialQuic {
+            user_hash: Md4Hash([0x58; 16]),
+            udp: theirs,
+        })
+        .unwrap();
+    let queue = tokio::time::timeout(
+        Duration::from_secs(120),
+        run(queue, dl, None, cmd_rx, rep_tx),
+    )
+    .await
+    .expect("download timed out");
+    assert!(queue.all_done());
+    let path = dir.incoming().join("quic.bin");
+    let mut done = false;
+    while let Ok(r) = rep_rx.try_recv() {
+        done |= r
+            == Report::Completed {
+                file: h.ed2k,
+                path: path.clone(),
+            };
+    }
+    assert!(done);
     assert_eq!(std::fs::read(path).unwrap(), *d);
 }
 

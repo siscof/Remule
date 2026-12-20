@@ -66,6 +66,9 @@ struct Pinging {
     real_pinged: u64,
     /// A status answer came this run (`IsUDPStatusKnown`).
     status_known: bool,
+    /// The round under way was brought forward to recover the key
+    /// (`IsKeyRecoveryPing`): its unanswered plain ping is no failure.
+    recovery: bool,
 }
 
 /// `kFirstServerStatusWaitS`: how long after a ping a server that never
@@ -204,7 +207,10 @@ impl ServerStats {
         let c = udp::ping_challenge(rng);
         st.challenge = c;
         e.last_ping = unix.saturating_sub(rng.gen_range(0..3600));
-        e.failed += 1;
+        // Only the regular rounds count towards dropping a server.
+        if !std::mem::take(&mut st.recovery) {
+            e.failed += 1;
+        }
         let server = e.clone();
         list.mark_changed();
         Some(Out::Packet {
@@ -225,6 +231,55 @@ impl ServerStats {
         let ping_due = e.last_ping == 0 || unix >= e.last_ping + REASK_SECS;
         let real = st.map_or(0, |s| s.real_pinged);
         !known && (ping_due || unix < real + FIRST_STATUS_WAIT_SECS)
+    }
+
+    /// `RecoverServerKeyUDP` (`ServerKeyRecovery::RecoveryLastPingedTime`):
+    /// the server at `addr` has no UDP key for our IP and something waits
+    /// for it, so its next status ping is brought forward to now, or to 20
+    /// minutes after its last one; never pushed later. Nothing while an
+    /// obfuscated ping still waits for its answer, without UDP obfuscation
+    /// on the server or our side, or while our public IP is unknown (the
+    /// ping would go plain). `true` when brought forward.
+    pub fn recover_key(
+        &mut self,
+        addr: SocketAddrV4,
+        public_ip: Option<Ipv4Addr>,
+        unix: u64,
+        list: &mut ServerList,
+    ) -> bool {
+        if self.no_crypt || public_ip.is_none() {
+            return false;
+        }
+        let st = self.state.entry(addr).or_default();
+        if st.crypt_pending {
+            return false;
+        }
+        let Some(e) = list
+            .entries_mut()
+            .iter_mut()
+            .find(|e| addr_of(e) == Some(addr))
+        else {
+            return false;
+        };
+        if e.udp_flags & flags::UDPOBFUSCATION == 0 {
+            return false;
+        }
+        let at = match st.real_pinged {
+            r if r != 0 && unix < r + MIN_REASK_SECS => r + MIN_REASK_SECS,
+            _ => unix,
+        };
+        let last = at.saturating_sub(REASK_SECS);
+        if e.last_ping != 0 && last >= e.last_ping {
+            return false;
+        }
+        if e.last_ping == 0 && at > unix {
+            return false;
+        }
+        e.last_ping = last;
+        st.recovery = true;
+        list.mark_changed();
+        debug!("Recovering the UDP key of server {addr}");
+        true
     }
 
     /// `CheckForExpiredUDPKeys`, our public IP now `ip`: a server holding
@@ -361,6 +416,7 @@ impl ServerStats {
         st.challenge = 0;
         st.crypt_pending = false;
         st.status_known = true;
+        st.recovery = false;
         e.last_ping = unix.saturating_sub(rng.gen_range(0..3600));
         if let Some(t) = st.sent {
             e.ping = now.saturating_duration_since(t).as_millis() as u32;
@@ -821,6 +877,63 @@ mod tests {
         let mut l2 = ServerList::new(&addrs[2..3], None);
         s.public_ip_changed(OURS, UNIX, &mut l2);
         assert!(!l2.changed());
+    }
+
+    /// `RecoverServerKeyUDP`: a server whose key we lack is pinged at its
+    /// next turn (or 20 minutes after its last ping), obfuscated first; the
+    /// round's unanswered plain ping counts no failure; nothing is brought
+    /// forward while its obfuscated ping waits, without its obfuscation,
+    /// or without our IP.
+    #[test]
+    fn a_missing_key_is_recovered() {
+        let mut rng = rand::thread_rng();
+        let (mut l, a, b) = list();
+        for e in l.entries_mut() {
+            e.udp_flags = flags::UDPOBFUSCATION;
+            e.obfuscation_port_udp = 4669;
+            e.last_ping = UNIX - 60;
+        }
+        let mut s = ServerStats::default();
+        assert!(!s.recover_key(a, None, UNIX, &mut l), "no IP of ours");
+        assert!(s.recover_key(a, Some(OURS), UNIX, &mut l));
+        assert_eq!(entry(&l, a).last_ping, UNIX - REASK_SECS);
+        assert!(!s.recover_key(a, Some(OURS), UNIX, &mut l), "never later");
+        let t0 = Instant::now();
+        let Some(Out::Raw { to, .. }) = s.tick(t0, UNIX, &mut l, Some(OURS), None, &mut rng) else {
+            panic!()
+        };
+        assert_eq!(*to.ip(), *a.ip());
+        assert!(
+            !s.recover_key(a, Some(OURS), UNIX, &mut l),
+            "its obfuscated ping waits"
+        );
+        let failed = entry(&l, a).failed;
+        let Some(Out::Packet { .. }) = s.tick(
+            t0 + STAT_EVERY,
+            UNIX + 21,
+            &mut l,
+            Some(OURS),
+            None,
+            &mut rng,
+        ) else {
+            panic!()
+        };
+        assert_eq!(
+            entry(&l, a).failed,
+            failed,
+            "a recovery round counts no failure"
+        );
+        // Pinged 39 s before: brought to 20 minutes after that ping.
+        assert!(s.recover_key(a, Some(OURS), UNIX + 60, &mut l));
+        assert_eq!(
+            entry(&l, a).last_ping,
+            UNIX + 21 + MIN_REASK_SECS - REASK_SECS
+        );
+        l.entries_mut().iter_mut().for_each(|e| e.udp_flags = 0);
+        assert!(
+            !s.recover_key(b, Some(OURS), UNIX, &mut l),
+            "no obfuscation"
+        );
     }
 
     /// IsPastDeadThreshold: a static server is pinged, never dropped.

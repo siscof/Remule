@@ -1657,6 +1657,8 @@ pub async fn run(
     // The ed2k-server LowID hole punch, and the server the queue was last
     // told we are on.
     let mut natt = crate::natt::HolePunch::default();
+    // `NatCallbackAwaitsServerKey`, checked at most every 30 s.
+    let mut next_key_check = Instant::now();
     let mut queue_server: Option<(SocketAddr, bool)> = None;
     // NAT traversal's uTP, in the client UDP port's NAT-T frames: the
     // carrier outlives a rebound port; what it sends goes out of the
@@ -3864,6 +3866,18 @@ pub async fn run(
                     if now_server != queue_server {
                         queue_server = now_server;
                         let _ = cmd.send(Command::SetServer(now_server));
+                    }
+                }
+                // `RecoverServerKeyUDP`: our server's NAT callback waits for
+                // its UDP key for our IP (none since our IP changed, or its
+                // obfuscated ping lost): its status ping brought forward.
+                if Instant::now() >= next_key_check {
+                    next_key_check = Instant::now() + Duration::from_secs(30);
+                    if let (Some(s), Some((SocketAddr::V4(at), _))) = (&server, server_since) {
+                        let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), cmd: &cmd };
+                        if s.info().nat_callback_active && nat_callback_route(&k).is_none() {
+                            server_stats.recover_key(at, public_ip, u64::from(unix_now()), &mut server_list);
+                        }
                     }
                 }
                 // `TrySendLowIdHolePunchKeepalive`: our UDP endpoint to a

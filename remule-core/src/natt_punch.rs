@@ -129,9 +129,12 @@ impl PunchSet {
         );
     }
 
-    /// Whether a schedule runs for `endpoint`.
-    pub fn runs(&self, endpoint: SocketAddr) -> bool {
-        self.schedules.contains_key(&endpoint)
+    /// Whether a schedule runs for `endpoint` (started, not stopped, and
+    /// within its lifetime, whether or not [`PunchSet::due`] pruned it).
+    pub fn runs(&self, endpoint: SocketAddr, now: Instant) -> bool {
+        self.schedules
+            .get(&endpoint)
+            .is_some_and(|s| now.duration_since(s.started) < LIFETIME)
     }
 
     fn held(&self, ip: IpAddr, now: Instant) -> bool {
@@ -382,12 +385,12 @@ mod tests {
             Some(ep(5000)),
             "the NAT moved its port"
         );
-        assert!(!s.runs(ep(5000)));
+        assert!(!s.runs(ep(5000), t0));
         s.start(ep(5000), vec![], t0);
         s.start(ep(6000), vec![], t0);
         assert_eq!(s.punched_from(ep(5003)), None, "two at that address");
         assert_eq!(s.punched_from(ep(6000)), Some(ep(6000)));
         assert!(s.due(t0 + LIFETIME).is_empty());
-        assert!(!s.runs(ep(5000)));
+        assert!(!s.runs(ep(5000), t0));
     }
 }

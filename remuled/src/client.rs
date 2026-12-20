@@ -2468,7 +2468,10 @@ pub async fn run(
                         let f = ed2k_server::packets::NatCallbackForward::parse(&d.payload[2..]);
                         if let (Some(f), Some(s), Some(p)) = (f, &server, &udp_port) {
                             let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), cmd: &cmd };
-                            nat_callback_forward(&k, p, &mut natt, &f, start).await;
+                            match crate::natt::classify_forward(false, f.requester_id, server_paths(&k)) {
+                                crate::natt::ForwardKind::Drop(why) => debug!("callback from the server for {}: {why}", f.ip),
+                                _ => nat_callback_forward(&k, p, &mut natt, &f, start).await,
+                            }
                         }
                         continue;
                     }
@@ -2775,10 +2778,10 @@ pub async fn run(
                     Some(ServerEvent::NatCallbackRequested(f)) => {
                         if let (Some(s), Some(p)) = (&server, &udp_port) {
                             let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), cmd: &cmd };
-                            let wake = wake_keepalive_active(&k)
-                                && s.info().tcp_flags & ed2k_types::ed2k::server_tcp::flags::LOWID_HOLEPUNCH != 0
-                                && f.requester_id != 0;
-                            if wake {
+                            let kind = crate::natt::classify_forward(true, f.requester_id, server_paths(&k));
+                            if let crate::natt::ForwardKind::Drop(why) = kind {
+                                debug!("[{:>5}s] callback from the server for {}: {why}", start.elapsed().as_secs(), f.ip);
+                            } else if kind == crate::natt::ForwardKind::Wake {
                                 let now = Instant::now();
                                 let keyed = f.user_hash.is_some() && f.crypt.is_some_and(|c| c & 0x01 != 0);
                                 let a = natt.wake(&f, |a| rendezvous_refused(&c, a, now), now);
@@ -4782,17 +4785,7 @@ fn wake_keepalive_active(k: &NatCallbackCtx<'_>) -> bool {
     if !info.nat_callback_active {
         return false;
     }
-    let udp_flags = k
-        .server_addr
-        .and_then(|a| match a {
-            SocketAddr::V4(a) => k
-                .server_list
-                .entries()
-                .iter()
-                .find(|e| e.ip == Some(*a.ip()) && e.port == a.port()),
-            SocketAddr::V6(_) => None,
-        })
-        .map_or(0, |e| e.udp_flags);
+    let udp_flags = server_entry(k).map_or(0, |e| e.udp_flags);
     info.tcp_flags & ed2k_types::ed2k::server_tcp::flags::HOLEPUNCH_EXTENSION != 0
         || udp_flags & ed2k_types::ed2k::server_udp::flags::FOREIGN_NAT_CALLBACK != 0
 }
@@ -4815,6 +4808,7 @@ fn rendezvous_refused(c: &ClientConfig, a: SocketAddr, now: Instant) -> bool {
 /// obfuscated to its obfuscation port once its key for our IP is known;
 /// else plain to its UDP port, but never under required obfuscation.
 async fn send_keepalive(k: &NatCallbackCtx<'_>, p: &crate::udp_port::UdpPort, counter: u32) {
+    use crate::natt::KeepaliveRoute;
     let info = k.server.info();
     let proof = info
         .natt_token
@@ -4822,23 +4816,48 @@ async fn send_keepalive(k: &NatCallbackCtx<'_>, p: &crate::udp_port::UdpPort, co
         .filter(|_| info.natt_proof)
         .map(|t| (t, counter));
     let payload = ed2k_server::packets::natt_keepalive(k.c.user_hash, proof);
-    if wake_keepalive_active(k) {
-        if let Some((to, key)) = nat_callback_route(k) {
+    let route = nat_callback_route(k);
+    let how = crate::natt::keepalive_route(
+        wake_keepalive_active(k),
+        route.is_some(),
+        k.c.obfuscation.required(),
+    );
+    match (how, route) {
+        (KeepaliveRoute::Obfuscated, Some((to, key))) => {
             let bytes = ed2k_crypto::udp::encrypt_server(&payload, key, &mut rand::thread_rng());
             p.send_raw(&bytes, to).await;
-            return;
         }
+        (KeepaliveRoute::Plain, _) => {
+            if let Some(SocketAddr::V4(srv)) = k.server_addr {
+                let to = SocketAddrV4::new(*srv.ip(), srv.port().wrapping_add(4));
+                p.send_raw(&payload, to).await;
+            }
+        }
+        _ => {}
     }
-    if k.c.obfuscation.required() {
-        return;
+}
+
+/// What our server runs, for [`crate::natt::classify_forward`].
+fn server_paths(k: &NatCallbackCtx<'_>) -> crate::natt::ServerPaths {
+    let info = k.server.info();
+    let udp_flags = server_entry(k).map_or(0, |e| e.udp_flags);
+    crate::natt::ServerPaths {
+        punch: info.tcp_flags & ed2k_types::ed2k::server_tcp::flags::LOWID_HOLEPUNCH != 0,
+        wake: wake_keepalive_active(k),
+        foreign: info.tcp_flags & ed2k_types::ed2k::server_tcp::flags::HOLEPUNCH_EXTENSION != 0
+            || udp_flags & ed2k_types::ed2k::server_udp::flags::FOREIGN_NAT_CALLBACK != 0,
     }
-    if let Some(SocketAddr::V4(srv)) = k.server_addr {
-        p.send_raw(
-            &payload,
-            SocketAddrV4::new(*srv.ip(), srv.port().wrapping_add(4)),
-        )
-        .await;
-    }
+}
+
+/// Our server's entry in the list.
+fn server_entry<'a>(k: &NatCallbackCtx<'a>) -> Option<&'a ed2k_formats::server_met::ServerInfo> {
+    let SocketAddr::V4(a) = k.server_addr? else {
+        return None;
+    };
+    k.server_list
+        .entries()
+        .iter()
+        .find(|e| e.ip == Some(*a.ip()) && e.port == a.port())
 }
 
 /// `OP_NAT_CALLBACKREQUEST` naming `target`, server-way obfuscated, from the

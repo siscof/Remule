@@ -66,10 +66,12 @@ impl Default for Pacer {
 }
 
 impl Pacer {
-    /// When the next slot comes (now when one is free).
-    fn next_slot(&self, now: Instant) -> Instant {
+    /// When a slot leaving `reserve` behind comes (now when there is one).
+    fn next_slot(&self, reserve: u32, now: Instant) -> Instant {
         match self.last {
-            Some(t) if self.tokens == 0 => t + Duration::from_secs(1),
+            Some(t) if self.tokens <= reserve => {
+                t + Duration::from_secs(u64::from(reserve + 1 - self.tokens))
+            }
             _ => now,
         }
     }
@@ -224,7 +226,7 @@ impl NatCallback {
             } else {
                 // Held: tried again when the pacer has a slot more.
                 self.pacer
-                    .next_slot(now)
+                    .next_slot(COPY_RESERVE, now)
                     .max(now + Duration::from_millis(100))
             };
             let r = self.requested.get_mut(t).unwrap();
@@ -463,6 +465,10 @@ mod tests {
         let sent = n2.copies_due(t5);
         assert!(sent.len() < 8);
         assert!(n2.next_due().unwrap() > t5, "no busy loop on held copies");
+        assert!(
+            n2.next_due().unwrap() >= t5 + Duration::from_secs(1),
+            "held until the pacer has a slot beyond the reserve"
+        );
         n2.route_lost();
         assert_eq!(n2.next_due(), None);
         // A reverse for a source that said hello finds it connected.

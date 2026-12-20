@@ -3440,6 +3440,7 @@ fn a_highid_has_lowid_sources_call_back_through_the_server() {
     w.conns.insert(conn, addr);
     let a = w.q.packet(conn, wire(s.hello.to_hello().unwrap()), w.now);
     w.run(a.into());
+    assert!(w.reports.contains(&Report::LowIdConnected { low_id: 5 }));
     w.tick_until(20, World::completed);
 }
 
@@ -3708,9 +3709,28 @@ async fn both_sides_dialling_at_once_deliver_the_file() {
             crypt: Some(0x01),
         })
         .unwrap();
+    // The target takes and serves our dial too: two streams come up, and
+    // whichever brings the first hello holds the source.
+    let served_ours = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let (seed, s, served) = (seed.clone(), s.clone(), served_ours.clone());
+        tokio::spawn(async move {
+            use remule_net::{establish, Bandwidth, ConnConfig, Handshake, Priority};
+            let (stream, _) = seed.accept().await.unwrap();
+            served.store(true, std::sync::atomic::Ordering::SeqCst);
+            let cfg = ConnConfig::new(Arc::new(Bandwidth::unlimited()));
+            let (mut r, mut w) = establish(stream, Handshake::Plain, cfg).await.unwrap();
+            while let Ok(Some(p)) = r.recv().await {
+                for reply in s.answer(p) {
+                    if w.send(&reply, Priority::Standard).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+    }
     tokio::spawn(async move {
         use remule_net::{establish, Bandwidth, ConnConfig, Handshake, Priority};
-
         let stream = seed.dial(ours).await.unwrap();
         let cfg = ConnConfig::new(Arc::new(Bandwidth::unlimited()));
         let (mut r, mut w) = establish(stream, Handshake::Plain, cfg).await.unwrap();
@@ -3744,5 +3764,9 @@ async fn both_sides_dialling_at_once_deliver_the_file() {
         utp_up |= matches!(r, Report::UtpConnected { peer } if peer == theirs);
     }
     assert!(done && utp_up);
+    assert!(
+        served_ours.load(std::sync::atomic::Ordering::SeqCst),
+        "our dial came up beside the target's"
+    );
     assert_eq!(std::fs::read(path).unwrap(), *d);
 }

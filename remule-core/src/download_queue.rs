@@ -584,6 +584,11 @@ pub enum Report {
     HolePunchRequest {
         low_id: u32,
     },
+    /// A LowID source of our server connected to us, named by its ID: what
+    /// we asked the server to reach it with is answered.
+    LowIdConnected {
+        low_id: u32,
+    },
     /// A LowID source of our server is due while we are HighID: ask the
     /// server to have it connect to us (`OP_CALLBACKREQUEST`).
     CallbackRequest {
@@ -3249,6 +3254,11 @@ impl DownloadQueue {
             out.push(Action::Close { conn });
             return;
         };
+        // A LowID source of our server came: a request of ours to reach it
+        // is answered.
+        if self.low_id_of_hello(&self.sources[&id], hello.id) {
+            out.push(Action::Report(Report::LowIdConnected { low_id: hello.id }));
+        }
         // Our own dial to it, still in its handshake, gives way to the
         // stream that brought the hello (the peer may never answer it).
         if let Some(old) = self.sources[&id].conn {

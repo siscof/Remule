@@ -66,6 +66,14 @@ impl Default for Pacer {
 }
 
 impl Pacer {
+    /// When the next slot comes (now when one is free).
+    fn next_slot(&self, now: Instant) -> Instant {
+        match self.last {
+            Some(t) if self.tokens == 0 => t + Duration::from_secs(1),
+            _ => now,
+        }
+    }
+
     /// One slot, leaving `reserve` behind.
     fn take(&mut self, reserve: u32, now: Instant) -> bool {
         match self.last {
@@ -90,10 +98,14 @@ impl Pacer {
 #[derive(Debug, Clone, Copy)]
 struct Requested {
     latest: Instant,
-    last_sent: Instant,
+    /// When its next copy is due (5 s after the last, or when the pacer
+    /// has room again for one it held).
+    next_copy: Instant,
     copies: u8,
-    /// Its hello or its reverse forward came: no more copies.
+    /// Its reverse forward or the source's hello came: no more copies.
     answered: bool,
+    /// The source's hello came: a later reverse finds it connected.
+    hello: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -177,12 +189,20 @@ impl NatCallback {
             target,
             Requested {
                 latest: now,
-                last_sent: now,
+                next_copy: now + RESEND_AFTER,
                 copies: 0,
                 answered: false,
+                hello: false,
             },
         );
         true
+    }
+
+    /// Our server can take no `0xA6` now (no UDP key for our IP, or its
+    /// callback gone): requests in flight and held reverses are over.
+    pub fn route_lost(&mut self) {
+        self.requested.clear();
+        self.held_reverses.clear();
     }
 
     /// `ResendNatCallbackRequest`: the targets whose request brought
@@ -193,20 +213,26 @@ impl NatCallback {
         let mut due: Vec<u32> = self
             .requested
             .iter()
-            .filter(|(_, r)| {
-                !r.answered && r.copies < MAX_COPIES && now >= r.last_sent + RESEND_AFTER
-            })
+            .filter(|(_, r)| !r.answered && r.copies < MAX_COPIES && now >= r.next_copy)
             .map(|(t, _)| *t)
             .collect();
         due.sort_unstable();
         due.retain(|t| {
-            if !self.pacer.take(COPY_RESERVE, now) {
-                return false;
-            }
+            let sent = self.pacer.take(COPY_RESERVE, now);
+            let next = if sent {
+                now + RESEND_AFTER
+            } else {
+                // Held: tried again when the pacer has a slot more.
+                self.pacer
+                    .next_slot(now)
+                    .max(now + Duration::from_millis(100))
+            };
             let r = self.requested.get_mut(t).unwrap();
-            r.copies += 1;
-            r.last_sent = now;
-            true
+            r.next_copy = next;
+            if sent {
+                r.copies += 1;
+            }
+            sent
         });
         due
     }
@@ -215,6 +241,7 @@ impl NatCallback {
     pub fn answered(&mut self, target: u32) {
         if let Some(r) = self.requested.get_mut(&target) {
             r.answered = true;
+            r.hello = true;
         }
     }
 
@@ -252,14 +279,16 @@ impl NatCallback {
         }
         self.duplicates.insert(tuple, now);
         // The target we asked about, sending its reverse.
-        let ours = f.requester_id != 0
-            && match self.requested.get_mut(&f.requester_id) {
-                Some(r) => {
-                    r.answered = true;
-                    true
-                }
-                None => false,
-            };
+        let (ours, connected) = match self.requested.get_mut(&f.requester_id) {
+            Some(r) if f.requester_id != 0 => {
+                r.answered = true;
+                (true, r.hello)
+            }
+            _ => (false, false),
+        };
+        if connected {
+            return ForwardAction::Drop("its source is connected");
+        }
         let reverse = (f.requester_id != 0 && !ours).then_some(f.requester_id);
         if self.rendezvous.contains_key(&udp) {
             return match reverse {
@@ -364,7 +393,7 @@ impl NatCallback {
             .requested
             .values()
             .filter(|r| !r.answered && r.copies < MAX_COPIES)
-            .map(|r| r.last_sent + RESEND_AFTER);
+            .map(|r| r.next_copy);
         let keep = self.rendezvous.values().map(|r| r.next_keep_open);
         let held = self
             .held_reverses
@@ -424,6 +453,27 @@ mod tests {
             copies += n.copies_due(t + Duration::from_secs(s)).len();
         }
         assert_eq!(copies, 4);
+        // Copies the pacer holds are due again when it has room, not at
+        // once.
+        let mut n2 = NatCallback::default();
+        for id in 1..=8 {
+            assert!(n2.request(id, t));
+        }
+        let t5 = t + Duration::from_secs(5);
+        let sent = n2.copies_due(t5);
+        assert!(sent.len() < 8);
+        assert!(n2.next_due().unwrap() > t5, "no busy loop on held copies");
+        n2.route_lost();
+        assert_eq!(n2.next_due(), None);
+        // A reverse for a source that said hello finds it connected.
+        let mut n3 = NatCallback::default();
+        assert!(n3.request(9, t));
+        n3.answered(9);
+        assert_eq!(
+            n3.forward(&fwd(9, 4672), |_| false, || true, t),
+            ForwardAction::Drop("its source is connected")
+        );
+        assert!(n3.runs_with("192.0.2.9:4672".parse().unwrap()).is_none());
         // The target's reverse forward answers it too.
         let t2 = t + Duration::from_secs(100);
         assert!(n.request(9, t2));

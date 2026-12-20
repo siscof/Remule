@@ -66,12 +66,23 @@ impl PerMinute {
 /// What a `0x61` vouched for an endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Vouched {
-    pub hash: Md4Hash,
+    /// The peer's hash, when the rendezvous gave one (a NAT callback
+    /// forward may not).
+    pub hash: Option<Md4Hash>,
     /// The peer's crypt options, when the frame told them.
     pub crypt: Option<u8>,
     /// We dial it (our request's answer); else we wait and dial back.
     pub requester: bool,
     until: Instant,
+}
+
+impl Vouched {
+    /// The hash to obfuscate punches to the peer with: when there is one
+    /// and the peer supports obfuscation (or did not say).
+    pub fn key(&self) -> Option<Md4Hash> {
+        self.hash
+            .filter(|_| self.crypt.is_none_or(|c| c & 0x01 != 0))
+    }
 }
 
 /// What to do about a `0x61`.
@@ -92,6 +103,40 @@ pub enum InfoAction {
     },
     /// Dropped: a repeat, no usable endpoint, or over the action budget.
     Drop(&'static str),
+}
+
+/// The dial a NAT callback forward makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardDial {
+    /// The target's reverse to our request: its LowID source is dialled
+    /// (`Command::HolePunchInfo`).
+    Source {
+        low_id: u32,
+        udp: SocketAddr,
+        hash: Md4Hash,
+        crypt: Option<u8>,
+    },
+    /// A requester's forward: the upload side dials back
+    /// (`Command::HolePunchDialBack`).
+    Back {
+        udp: SocketAddr,
+        hash: Md4Hash,
+        crypt: u8,
+    },
+}
+
+/// What to do about a NAT callback forward, all of it
+/// ([`HolePunch::plan_forward`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForwardPlan {
+    /// The IP to take a uTP stream from, and the hash to key the stream's
+    /// datagrams to that endpoint with.
+    pub expect: Option<(SocketAddr, Option<Md4Hash>)>,
+    pub dial: Option<ForwardDial>,
+    /// The reverse callback to ask, naming this requester.
+    pub reverse: Option<u32>,
+    /// Why nothing is dialled, when nothing is.
+    pub dropped: Option<&'static str>,
 }
 
 /// A dial-back owed to a punched peer.
@@ -154,17 +199,15 @@ impl HolePunch {
             udp, hash, crypt, ..
         } = a
         {
-            if let Some(hash) = hash {
-                self.expected.insert(
-                    udp,
-                    Vouched {
-                        hash,
-                        crypt,
-                        requester: true,
-                        until: now + EXPECTED_FOR,
-                    },
-                );
-            }
+            self.expected.insert(
+                udp,
+                Vouched {
+                    hash,
+                    crypt,
+                    requester: true,
+                    until: now + EXPECTED_FOR,
+                },
+            );
             self.punches.start(udp, Vec::new(), now);
         }
         a
@@ -232,7 +275,7 @@ impl HolePunch {
         self.expected.insert(
             udp,
             Vouched {
-                hash: i.user_hash,
+                hash: Some(i.user_hash),
                 crypt: i.peer_crypt,
                 requester: ours.is_some(),
                 until: now + EXPECTED_FOR,
@@ -250,6 +293,70 @@ impl HolePunch {
                 udp,
                 hash: i.user_hash,
                 crypt: i.peer_crypt,
+            },
+        }
+    }
+
+    /// A forward's whole decision: under required obfuscation one without
+    /// a key is refused; else [`HolePunch::forward_callback`], and the
+    /// dial it makes keyed with the forwarded hash when the requester
+    /// takes obfuscation (no hash: a plain dial).
+    pub fn plan_forward(
+        &mut self,
+        f: &NatCallbackForward,
+        required: bool,
+        refused: impl Fn(SocketAddr) -> bool,
+        now: Instant,
+    ) -> ForwardPlan {
+        let keyed = f.user_hash.is_some() && f.crypt.is_some_and(|c| c & 0x01 != 0);
+        if required && !keyed {
+            return ForwardPlan {
+                dropped: Some("no key under required obfuscation"),
+                ..ForwardPlan::default()
+            };
+        }
+        match self.forward_callback(f, refused, now) {
+            ForwardAction::Dial {
+                udp,
+                hash,
+                crypt,
+                requester_id,
+                ours,
+                reverse,
+            } => {
+                let (h, crypt) = match hash {
+                    Some(h) => (h, crypt),
+                    None => (Md4Hash([0; 16]), Some(0)),
+                };
+                let dial = if ours {
+                    ForwardDial::Source {
+                        low_id: requester_id,
+                        udp,
+                        hash: h,
+                        crypt,
+                    }
+                } else {
+                    ForwardDial::Back {
+                        udp,
+                        hash: h,
+                        crypt: crypt.unwrap_or(0),
+                    }
+                };
+                ForwardPlan {
+                    expect: Some((udp, hash.filter(|_| keyed))),
+                    dial: Some(dial),
+                    reverse,
+                    dropped: None,
+                }
+            }
+            ForwardAction::Reverse(id) => ForwardPlan {
+                reverse: Some(id),
+                dropped: Some("its rendezvous still runs"),
+                ..ForwardPlan::default()
+            },
+            ForwardAction::Drop(why) => ForwardPlan {
+                dropped: Some(why),
+                ..ForwardPlan::default()
             },
         }
     }
@@ -286,8 +393,8 @@ impl HolePunch {
                     now + DIAL_BACK_AFTER,
                     DialBack {
                         udp: from,
-                        hash: v.hash,
-                        crypt: v.crypt,
+                        hash: v.hash.unwrap_or(Md4Hash([0; 16])),
+                        crypt: v.hash.and(v.crypt),
                     },
                 ),
             );
@@ -555,7 +662,7 @@ mod e2e {
     /// daemon does.
     async fn send_punches(h: &mut HolePunch, s: &Side) {
         for to in h.punches.due(Instant::now()) {
-            let key = h.vouched(to).map(|(_, v)| v.hash);
+            let key = h.vouched(to).and_then(|(_, v)| v.hash);
             let SocketAddr::V4(to) = to else { continue };
             let punch = UdpOut {
                 to,
@@ -630,5 +737,90 @@ mod e2e {
             .dial_backs_due(Instant::now() + DIAL_BACK_AFTER)
             .is_empty());
         assert!(b.utp.syn_from(Ipv4Addr::LOCALHOST.into(), DIAL_BACK_AFTER));
+    }
+
+    fn forward(requester_id: u32, port: u16, hash: Option<Md4Hash>) -> NatCallbackForward {
+        NatCallbackForward {
+            ip: Ipv4Addr::new(192, 0, 2, 9),
+            udp_port: port,
+            requester_id,
+            crypt: hash.map(|_| 0x01),
+            user_hash: hash,
+        }
+    }
+
+    /// A NAT callback forward's plan: the target dials back keyed with the
+    /// hash, or plainly without one; the target's reverse to our request
+    /// dials our source by that LowID and asks no reverse; nothing under
+    /// required obfuscation without a hash; a forward while its rendezvous
+    /// runs asks the reverse only. A hashless endpoint's punch is still
+    /// taken as the peer's.
+    #[test]
+    fn a_forwards_plan() {
+        let t = Instant::now();
+        let ep: SocketAddr = "192.0.2.9:4672".parse().unwrap();
+        let h = Md4Hash([0x33; 16]);
+        let mut n = HolePunch::default();
+        let p = n.plan_forward(&forward(41, 4672, Some(h)), false, |_| false, t);
+        assert_eq!(
+            p,
+            ForwardPlan {
+                expect: Some((ep, Some(h))),
+                dial: Some(ForwardDial::Back {
+                    udp: ep,
+                    hash: h,
+                    crypt: 0x01
+                }),
+                reverse: Some(41),
+                dropped: None,
+            }
+        );
+        assert_eq!(
+            n.vouched(ep).and_then(|(_, v)| v.key()),
+            Some(h),
+            "punches keyed"
+        );
+        let later = t + Duration::from_secs(11);
+        let p = n.plan_forward(&forward(41, 4672, Some(h)), false, |_| false, later);
+        assert_eq!((p.dial, p.reverse), (None, Some(41)));
+
+        let mut n = HolePunch::default();
+        let p = n.plan_forward(&forward(42, 4672, None), false, |_| false, t);
+        assert_eq!(p.expect, Some((ep, None)));
+        assert_eq!(
+            p.dial,
+            Some(ForwardDial::Back {
+                udp: ep,
+                hash: Md4Hash([0; 16]),
+                crypt: 0
+            })
+        );
+        assert!(
+            n.punched("192.0.2.9:5000".parse().unwrap(), t),
+            "a hashless endpoint's punch"
+        );
+        assert!(!n.punches.runs(ep));
+
+        let mut n = HolePunch::default();
+        assert!(n
+            .plan_forward(&forward(42, 4672, None), true, |_| false, t)
+            .dial
+            .is_none());
+
+        let mut n = HolePunch::default();
+        assert!(n.callback.request(7, t));
+        let p = n.plan_forward(&forward(7, 4672, Some(h)), false, |_| false, t);
+        assert_eq!(
+            (p.dial, p.reverse),
+            (
+                Some(ForwardDial::Source {
+                    low_id: 7,
+                    udp: ep,
+                    hash: h,
+                    crypt: Some(0x01)
+                }),
+                None
+            )
+        );
     }
 }

@@ -365,6 +365,7 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         | Report::Ipv6Hello { .. }
         | Report::HolePunchRequest { .. }
         | Report::CallbackRequest { .. }
+        | Report::LowIdConnected { .. }
         | Report::UtpConnected { .. }
         | Report::ChatCaptcha { .. }
         | Report::ChatCaptchaResult { .. } => return,
@@ -2164,9 +2165,7 @@ pub async fn run(
                         // Obfuscated with the vouched hash when the peer
                         // supports it; plain otherwise, never under
                         // "require obfuscation".
-                        let key = natt.vouched(to).and_then(|(_, v)| {
-                            v.crypt.is_none_or(|c| c & 0x01 != 0).then_some(v.hash)
-                        });
+                        let key = natt.vouched(to).and_then(|(_, v)| v.key());
                         if (key.is_none() || public_ip.is_none()) && c.obfuscation.required() {
                             continue;
                         }
@@ -2182,11 +2181,21 @@ pub async fn run(
                 // The NAT callback: keep-open punches, copies of lost
                 // requests, the reverses the pacer held.
                 let keep_open = natt.keep_open_due(now);
-                let copies = natt.callback.copies_due(now);
-                let reverses = natt.callback.reverses_due(now);
+                let route = server.as_ref().and_then(|s| {
+                    let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), cmd: &cmd };
+                    nat_callback_route(&k)
+                });
+                // No way to the server: what waited for it is over.
+                let (copies, reverses) = match route {
+                    Some(_) => (natt.callback.copies_due(now), natt.callback.reverses_due(now)),
+                    None => {
+                        natt.callback.route_lost();
+                        (Vec::new(), Vec::new())
+                    }
+                };
                 if let Some(p) = &udp_port {
                     for to in keep_open {
-                        let key = natt.vouched(to).and_then(|(_, v)| v.crypt.is_none_or(|c| c & 0x01 != 0).then_some(v.hash));
+                        let key = natt.vouched(to).and_then(|(_, v)| v.key());
                         if (key.is_none() || public_ip.is_none()) && c.obfuscation.required() {
                             continue;
                         }
@@ -2194,12 +2203,9 @@ pub async fn run(
                         let punch = UdpOut { to, payload: vec![0xC5, ed2k_types::ed2k::client_udp::Opcode::HolePunch as u8], obfuscate_for: key };
                         p.send_ed2k(&punch, public_ip).await;
                     }
-                    if let Some(s) = &server {
-                        let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), cmd: &cmd };
-                        if let Some(route) = nat_callback_route(&k) {
-                            for t in copies.into_iter().chain(reverses) {
-                                send_nat_callback_request(p, route, t, our_id).await;
-                            }
+                    if let Some(route) = route {
+                        for t in copies.into_iter().chain(reverses) {
+                            send_nat_callback_request(p, route, t, our_id).await;
                         }
                     }
                 }
@@ -2414,11 +2420,12 @@ pub async fn run(
                 // LowID's `OP_NAT_CALLBACKREQUEST` (even ones cannot answer).
                 if let Report::HolePunchRequest { low_id } = &r {
                     let sent = match (&server, &udp_port) {
-                        (Some(s), _) if s.info().tcp_flags & ed2k_types::ed2k::server_tcp::flags::LOWID_HOLEPUNCH != 0
-                            && c.udp_port != 0
-                            && natt.request(*low_id, Instant::now()) =>
-                        {
-                            s.send(ed2k_server::packets::lowid_holepunch_request(*low_id, c.udp_port)).await.is_ok()
+                        // The server's own capability picks the path; its
+                        // limits apply within it.
+                        (Some(s), _) if s.info().tcp_flags & ed2k_types::ed2k::server_tcp::flags::LOWID_HOLEPUNCH != 0 => {
+                            c.udp_port != 0
+                                && natt.request(*low_id, Instant::now())
+                                && s.send(ed2k_server::packets::lowid_holepunch_request(*low_id, c.udp_port)).await.is_ok()
                         }
                         (Some(s), Some(p)) if s.info().nat_callback_active && low_id & 1 == 1 => {
                             let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), cmd: &cmd };
@@ -2436,6 +2443,11 @@ pub async fn run(
                     if !sent {
                         let _ = cmd.send(Command::HolePunchHeld(*low_id));
                     }
+                }
+                // The LowID we asked the NAT callback for connected: no more
+                // copies of the request.
+                if let Report::LowIdConnected { low_id } = &r {
+                    natt.callback.answered(*low_id);
                 }
                 // A uTP stream up: its punches and dial-back are over.
                 if let Report::UtpConnected { peer } = &r {
@@ -4656,9 +4668,8 @@ async fn send_nat_callback_request(
     p.send_raw(&bytes, to).await;
 }
 
-/// A forwarded NAT callback (`0xA7` or `0x37`): punched and dialled over
-/// uTP, by the source it answers or by the upload side, and the reverse
-/// asked (`NatCallback::ChooseForwardedCallbackAction`).
+/// A forwarded NAT callback (`0xA7` or `0x37`): what
+/// [`crate::natt::HolePunch::plan_forward`] decides, done.
 async fn nat_callback_forward(
     k: &NatCallbackCtx<'_>,
     p: &crate::udp_port::UdpPort,
@@ -4666,18 +4677,10 @@ async fn nat_callback_forward(
     f: &ed2k_server::packets::NatCallbackForward,
     start: Instant,
 ) {
-    use crate::nat_callback::ForwardAction;
+    use crate::natt::ForwardDial;
     let now = Instant::now();
-    if !k.server.info().nat_callback_active || k.utp.is_none() {
-        return;
-    }
-    // No key, no obfuscated dial: none under "require obfuscation".
-    let keyed = f.user_hash.is_some() && f.crypt.is_some_and(|c| c & 0x01 != 0);
-    if k.c.obfuscation.required() && !keyed {
-        debug!(
-            "NAT callback to {}: no key, refused under required obfuscation",
-            f.ip
-        );
+    let Some(u) = k.utp else { return };
+    if !k.server.info().nat_callback_active {
         return;
     }
     let filter_lan = !k.c.allow_lan;
@@ -4689,51 +4692,38 @@ async fn nat_callback_forward(
         }
         std::net::IpAddr::V6(_) => true,
     };
-    let a = natt.forward_callback(f, refused, now);
+    let plan = natt.plan_forward(f, k.c.obfuscation.required(), refused, now);
     debug!(
-        "[{:>5}s] NAT callback from the server for {}: {a:?}",
+        "[{:>5}s] NAT callback from the server for {}: {plan:?}",
         start.elapsed().as_secs(),
         f.ip
     );
-    let reverse = match a {
-        ForwardAction::Dial {
+    if let Some((udp, key)) = plan.expect {
+        u.expect(udp.ip(), Duration::from_secs(180));
+        if let Some(h) = key {
+            u.key(udp, h);
+        }
+    }
+    match plan.dial {
+        Some(ForwardDial::Source {
+            low_id,
             udp,
             hash,
             crypt,
-            requester_id,
-            ours,
-            reverse,
-        } => {
-            if let Some(u) = k.utp {
-                u.expect(udp.ip(), Duration::from_secs(180));
-                if let (Some(h), true) = (hash, keyed) {
-                    u.key(udp, h);
-                }
-            }
-            let (hash, crypt) = match hash {
-                Some(h) => (h, crypt),
-                None => (Md4Hash([0; 16]), Some(0)),
-            };
-            if ours {
-                let _ = k.cmd.send(Command::HolePunchInfo {
-                    low_id: requester_id,
-                    udp,
-                    hash,
-                    crypt,
-                });
-            } else {
-                let _ = k.cmd.send(Command::HolePunchDialBack {
-                    udp,
-                    hash,
-                    crypt: crypt.unwrap_or(0),
-                });
-            }
-            reverse
+        }) => {
+            let _ = k.cmd.send(Command::HolePunchInfo {
+                low_id,
+                udp,
+                hash,
+                crypt,
+            });
         }
-        ForwardAction::Reverse(id) => Some(id),
-        ForwardAction::Drop(_) => None,
-    };
-    if let (Some(id), Some(route)) = (reverse, nat_callback_route(k)) {
+        Some(ForwardDial::Back { udp, hash, crypt }) => {
+            let _ = k.cmd.send(Command::HolePunchDialBack { udp, hash, crypt });
+        }
+        None => {}
+    }
+    if let (Some(id), Some(route)) = (plan.reverse, nat_callback_route(k)) {
         if natt.callback.reverse(id, now) {
             send_nat_callback_request(p, route, id, k.our_id).await;
         }

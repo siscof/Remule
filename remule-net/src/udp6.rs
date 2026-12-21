@@ -25,7 +25,13 @@ impl PinnedSend {
     /// turns on receive coalescing on Linux (GRO), which a plain receive
     /// would read as one glued datagram, so it is turned off again.
     pub fn new(socket: &UdpSocket) -> io::Result<PinnedSend> {
+        // quinn-udp also sets "don't fragment" (path MTU probing) for both
+        // families, which the socket's other traffic (Kad, reasks, uTP)
+        // must not get: aMule's UDP socket sets none. What was there is put
+        // back.
+        let saved = df::save(socket);
         let state = UdpSocketState::new(UdpSockRef::from(socket))?;
+        df::restore(socket, &saved);
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
@@ -68,9 +74,137 @@ impl PinnedSend {
     }
 }
 
+/// The fragmentation options of a socket: read, and written back.
+mod df {
+    use tokio::net::UdpSocket;
+
+    #[cfg(unix)]
+    const OPTS: &[(libc::c_int, libc::c_int)] = &[
+        #[cfg(target_os = "linux")]
+        (libc::IPPROTO_IP, libc::IP_MTU_DISCOVER),
+        #[cfg(target_os = "linux")]
+        (libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER),
+    ];
+
+    #[cfg(unix)]
+    pub fn save(s: &UdpSocket) -> Vec<Option<libc::c_int>> {
+        use std::os::fd::AsRawFd;
+        OPTS.iter()
+            .map(|(level, name)| {
+                let mut v: libc::c_int = 0;
+                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                // SAFETY: a valid fd and a c_int-sized buffer.
+                let r = unsafe {
+                    libc::getsockopt(
+                        s.as_raw_fd(),
+                        *level,
+                        *name,
+                        &mut v as *mut _ as *mut libc::c_void,
+                        &mut len,
+                    )
+                };
+                (r == 0).then_some(v)
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    pub fn restore(s: &UdpSocket, saved: &[Option<libc::c_int>]) {
+        use std::os::fd::AsRawFd;
+        for ((level, name), v) in OPTS.iter().zip(saved) {
+            if let Some(v) = v {
+                // SAFETY: as above.
+                unsafe {
+                    libc::setsockopt(
+                        s.as_raw_fd(),
+                        *level,
+                        *name,
+                        v as *const _ as *const libc::c_void,
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    const OPTS: &[(i32, i32)] = &[
+        (
+            windows_sys::Win32::Networking::WinSock::IPPROTO_IP,
+            windows_sys::Win32::Networking::WinSock::IP_DONTFRAGMENT,
+        ),
+        (
+            windows_sys::Win32::Networking::WinSock::IPPROTO_IPV6,
+            windows_sys::Win32::Networking::WinSock::IPV6_DONTFRAG,
+        ),
+    ];
+
+    #[cfg(windows)]
+    pub fn save(s: &UdpSocket) -> Vec<Option<u32>> {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::getsockopt;
+        OPTS.iter()
+            .map(|(level, name)| {
+                let mut v: u32 = 0;
+                let mut len = std::mem::size_of::<u32>() as i32;
+                // SAFETY: a valid socket and a u32-sized buffer.
+                let r = unsafe {
+                    getsockopt(
+                        s.as_raw_socket() as usize,
+                        *level,
+                        *name,
+                        &mut v as *mut _ as *mut u8,
+                        &mut len,
+                    )
+                };
+                (r == 0).then_some(v)
+            })
+            .collect()
+    }
+
+    #[cfg(windows)]
+    pub fn restore(s: &UdpSocket, saved: &[Option<u32>]) {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::setsockopt;
+        for ((level, name), v) in OPTS.iter().zip(saved) {
+            if let Some(v) = v {
+                // SAFETY: as above.
+                unsafe {
+                    setsockopt(
+                        s.as_raw_socket() as usize,
+                        *level,
+                        *name,
+                        v as *const _ as *const u8,
+                        std::mem::size_of::<u32>() as i32,
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub fn save(_: &UdpSocket) -> Vec<Option<i32>> {
+        Vec::new()
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub fn restore(_: &UdpSocket, _: &[Option<i32>]) {}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pinning leaves the socket's fragmentation options as they were.
+    #[tokio::test]
+    async fn the_fragmentation_options_are_kept() {
+        let Ok(a) = UdpSocket::bind("[::]:0").await else {
+            return;
+        };
+        let before = df::save(&a);
+        let _p = PinnedSend::new(&a).unwrap();
+        assert_eq!(df::save(&a), before);
+    }
 
     /// A datagram sent from `::1` by name arrives from `::1`, and a plain
     /// receive still reads datagrams one by one.

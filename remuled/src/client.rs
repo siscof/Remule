@@ -2376,8 +2376,11 @@ pub async fn run(
                 // The IPv6 proof `0x9F`, its gap after the IPv4 one passed.
                 if let (Some(s), Some(p)) = (&server, &udp_port) {
                     let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), quic: quic.as_deref(), cmd: &cmd };
-                    if let Some(to) = ipv6_keepalive_to(&k, p) {
-                        if let Some(n) = natt.v6_keepalive_due(now) {
+                    match ipv6_keepalive_to(&k, p) {
+                        // Withdrawn (the bit, the address, our source): what
+                        // was owed is not sent.
+                        None => natt.v6_keepalive_cancel(),
+                        Some(to) => if let Some(n) = natt.v6_keepalive_due(now) {
                             let info = s.info();
                             if let Some(token) = info.natt_token.as_ref() {
                                 let payload = ed2k_server::packets::natt_keepalive(c.user_hash, Some((token, n)));
@@ -2395,6 +2398,7 @@ pub async fn run(
                     if burst {
                         let n = natt.next_counter();
                         send_keepalive(&k, p, n).await;
+                        natt.v4_keepalive_sent(false, Instant::now());
                     }
                     for f in unanswered {
                         nat_callback_forward(&k, p, &mut natt, &f, start).await;
@@ -2814,6 +2818,7 @@ pub async fn run(
                                 if wake_keepalive_active(&k) {
                                     let n = natt.next_counter();
                                     send_keepalive(&k, p, n).await;
+                        natt.v4_keepalive_sent(false, Instant::now());
                                 }
                             }
                             sent

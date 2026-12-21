@@ -87,6 +87,13 @@ pub enum ServedAction {
     Drop(&'static str),
 }
 
+/// After each `0xA6` we send, a uTP stream is taken from anyone this long:
+/// its target dials before we learn who it is.
+pub const OPEN_AFTER_CALLBACK_REQUEST: Duration = Duration::from_secs(30);
+/// Nodes keep a Kad source record this long (`KADEMLIAREPUBLISHTIMES`): a
+/// type 6 record of ours invites direct NAT-T dials so long after it went.
+pub const DIRECT_INVITE_FOR: Duration = Duration::from_secs(5 * 3600);
+
 /// A failed punch is remembered this long for the fallback.
 pub const FAILED_FOR: Duration = Duration::from_secs(10 * 60);
 
@@ -2104,5 +2111,47 @@ mod e2e {
             .kad
             .failure(SocketAddr::V4(got.from), id, reason, Instant::now()));
         assert!(ha.kad.endpoint_of(&Md4Hash([0xC3; 16])).is_none());
+    }
+
+    /// QUIC between two real client UDP ports: the frames go through the
+    /// ports (0xB2 0x01, obfuscated with the peer's hash), the dialled side
+    /// expects the dialler, and the proofs name each other.
+    #[tokio::test]
+    async fn quic_between_two_ports() {
+        use remule_net::quic::QuicCarrier;
+        let sides = [Md4Hash([0xA1; 16]), Md4Hash([0xB2; 16])];
+        let mut ports = Vec::new();
+        let mut carriers = Vec::new();
+        for h in sides {
+            let s = side(h).await;
+            let (q, mut out) = QuicCarrier::new(s.port.port, h).unwrap();
+            let q = Arc::new(q);
+            s.port.set_quic(Some(q.clone()));
+            let (p, keys) = (s.port.clone(), s.utp.clone());
+            tokio::spawn(async move {
+                while let Some((dg, to)) = out.recv().await {
+                    p.send_quic(&dg, to, keys.key_of(to), Some(Ipv4Addr::LOCALHOST), false)
+                        .await;
+                }
+            });
+            ports.push(s);
+            carriers.push(q);
+        }
+        let at = |i: usize| SocketAddr::from((Ipv4Addr::LOCALHOST, ports[i].port.port));
+        for (i, j) in [(0, 1), (1, 0)] {
+            ports[i].utp.key(at(j), sides[j]);
+        }
+        carriers[1].expect(at(0), Some(sides[0]), Duration::from_secs(180));
+        let accept = tokio::spawn({
+            let q = carriers[1].clone();
+            async move { q.accept().await.unwrap() }
+        });
+        let mut s = carriers[0].dial(at(1), sides[1]).await.unwrap();
+        let mut r = accept.await.unwrap();
+        assert_eq!(r.peer_hash(), sides[0]);
+        s.write_all(b"over quic").await.unwrap();
+        let mut got = [0u8; 9];
+        r.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"over quic");
     }
 }

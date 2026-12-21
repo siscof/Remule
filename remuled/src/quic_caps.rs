@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! The EAQC capability exchange (aMule-org's NAT_T_Protocol.md, "NAT-T UDP
+//! EAQC CAPS/CAPS_ACK": Receiver behavior, Sender behavior;
+//! `QuicCapabilityCache`, `QuicCapsRequestLedger`, the CAPS limiter).
+//!
+//! Pure: the caller passes the time and the facts. A CAPS is answered with
+//! a CAPS_ACK only from a peer a rendezvous announced, not refused by the
+//! IP filter, at most once per address scope every 3 s. A CAPS we send is
+//! recorded for 30 s; an ACK is taken only when it matches one, and tells
+//! for 29 minutes whether that peer serves QUIC.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
+
+use ed2k_peer::natt::{caps, Eaqc};
+use ed2k_types::Md4Hash;
+
+/// One CAPS_ACK per scope this often.
+pub const ANSWER_EVERY: Duration = Duration::from_secs(3);
+/// A CAPS we sent waits this long for its ACK.
+pub const REQUEST_FOR: Duration = Duration::from_secs(30);
+/// What an ACK told is kept this long.
+pub const CACHE_FOR: Duration = Duration::from_secs(29 * 60);
+/// The limiter, the ledger and the cache each hold at most this many.
+pub const MAX_ENTRIES: usize = 256;
+
+/// `RateLimitScope`: one IPv4 address, or one IPv6 /64.
+pub fn scope(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+    }
+}
+
+/// What a peer told of QUIC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quic {
+    Compatible,
+    Incompatible,
+    Unknown,
+}
+
+#[derive(Debug, Default)]
+pub struct QuicCaps {
+    answered: HashMap<IpAddr, Instant>,
+    /// Our CAPS by peer endpoint: the peer hash we sent it to, when.
+    requests: HashMap<SocketAddr, (Md4Hash, Instant)>,
+    /// What each peer's ACK said, by its hash.
+    cache: HashMap<Md4Hash, (bool, Instant)>,
+}
+
+fn bounded<K: Eq + std::hash::Hash + Copy, V>(m: &mut HashMap<K, V>, at: impl Fn(&V) -> Instant) {
+    if m.len() >= MAX_ENTRIES {
+        if let Some(k) = m.iter().min_by_key(|(_, v)| at(v)).map(|(k, _)| *k) {
+            m.remove(&k);
+        }
+    }
+}
+
+impl QuicCaps {
+    /// A CAPS from `from` (decoded for us): the CAPS_ACK to send when the
+    /// sender is a peer a rendezvous announced (`announced`) and not
+    /// IP-filtered (`refused`), within the per-scope limit. `options` are
+    /// what we serve.
+    #[allow(clippy::too_many_arguments)]
+    pub fn answer(
+        &mut self,
+        from: SocketAddr,
+        caps_frame: &Eaqc,
+        ours: Md4Hash,
+        options: u8,
+        announced: bool,
+        refused: bool,
+        now: Instant,
+    ) -> Option<Eaqc> {
+        if !announced || refused {
+            return None;
+        }
+        self.answered
+            .retain(|_, t| now.saturating_duration_since(*t) < ANSWER_EVERY);
+        let s = scope(from.ip());
+        if self.answered.contains_key(&s) {
+            return None;
+        }
+        bounded(&mut self.answered, |t| *t);
+        self.answered.insert(s, now);
+        Some(caps_frame.ack(ours, options))
+    }
+
+    /// A CAPS of ours to `to`, the peer `peer`: the frame to send, our
+    /// options, and the request recorded (the first one to an endpoint for
+    /// 30 s).
+    pub fn request(
+        &mut self,
+        to: SocketAddr,
+        peer: Md4Hash,
+        ours: Md4Hash,
+        options: u8,
+        now: Instant,
+    ) -> Eaqc {
+        self.requests
+            .retain(|_, (_, t)| now.saturating_duration_since(*t) < REQUEST_FOR);
+        if !self.requests.contains_key(&to) {
+            bounded(&mut self.requests, |(_, t)| *t);
+            self.requests.insert(to, (peer, now));
+        }
+        Eaqc {
+            options,
+            sender: ours,
+            expected: peer,
+            file: Md4Hash([0; 16]),
+        }
+    }
+
+    /// A CAPS_ACK from `from`: taken only with a nonzero sender hash and
+    /// options, matching an unexpired CAPS of ours to that endpoint and
+    /// hash; the first matching ACK consumes it. Whether taken.
+    pub fn take_ack(&mut self, from: SocketAddr, ack: &Eaqc, now: Instant) -> bool {
+        self.requests
+            .retain(|_, (_, t)| now.saturating_duration_since(*t) < REQUEST_FOR);
+        if ack.sender.0 == [0; 16] || ack.options == 0 {
+            return false;
+        }
+        match self.requests.get(&from) {
+            Some((peer, _)) if *peer == ack.sender => {}
+            _ => return false,
+        }
+        self.requests.remove(&from);
+        bounded(&mut self.cache, |(_, t)| *t);
+        self.cache
+            .insert(ack.sender, (ack.options & caps::QUIC != 0, now));
+        true
+    }
+
+    /// What we know of `peer`'s QUIC.
+    pub fn quic(&self, peer: &Md4Hash, now: Instant) -> Quic {
+        match self.cache.get(peer) {
+            Some((q, t)) if now.saturating_duration_since(*t) < CACHE_FOR => {
+                if *q {
+                    Quic::Compatible
+                } else {
+                    Quic::Incompatible
+                }
+            }
+            _ => Quic::Unknown,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(sender: u8) -> Eaqc {
+        Eaqc {
+            options: caps::QUIC,
+            sender: Md4Hash([sender; 16]),
+            expected: Md4Hash([0; 16]),
+            file: Md4Hash([7; 16]),
+        }
+    }
+
+    /// Answered only to an announced, unfiltered peer, once per scope every
+    /// 3 s (an IPv6 /64 is one scope); the ACK names us, expects the
+    /// sender and echoes the file.
+    #[test]
+    fn caps_are_answered_within_limits() {
+        let t = Instant::now();
+        let ours = Md4Hash([1; 16]);
+        let a: SocketAddr = "192.0.2.1:4672".parse().unwrap();
+        let mut c = QuicCaps::default();
+        assert_eq!(
+            c.answer(a, &frame(2), ours, caps::UTP, false, false, t),
+            None,
+            "not announced"
+        );
+        assert_eq!(
+            c.answer(a, &frame(2), ours, caps::UTP, true, true, t),
+            None,
+            "filtered"
+        );
+        let ack = c
+            .answer(a, &frame(2), ours, caps::UTP, true, false, t)
+            .unwrap();
+        assert_eq!(
+            (ack.sender, ack.expected, ack.file, ack.options),
+            (ours, Md4Hash([2; 16]), Md4Hash([7; 16]), caps::UTP)
+        );
+        assert_eq!(
+            c.answer(
+                "192.0.2.1:5000".parse().unwrap(),
+                &frame(2),
+                ours,
+                0x80,
+                true,
+                false,
+                t
+            ),
+            None
+        );
+        assert!(c
+            .answer(a, &frame(2), ours, 0x80, true, false, t + ANSWER_EVERY)
+            .is_some());
+        let v6a: SocketAddr = "[2001:db8:1:2::1]:4672".parse().unwrap();
+        let v6b: SocketAddr = "[2001:db8:1:2::9]:4672".parse().unwrap();
+        assert!(c
+            .answer(v6a, &frame(2), ours, 0x80, true, false, t)
+            .is_some());
+        assert_eq!(
+            c.answer(v6b, &frame(2), ours, 0x80, true, false, t),
+            None,
+            "one /64"
+        );
+    }
+
+    /// An ACK is taken only for our CAPS to that endpoint and hash, once,
+    /// within 30 s; it tells QUIC or not for 29 minutes.
+    #[test]
+    fn acks_match_our_caps() {
+        let t = Instant::now();
+        let ours = Md4Hash([1; 16]);
+        let peer = Md4Hash([2; 16]);
+        let a: SocketAddr = "192.0.2.1:4672".parse().unwrap();
+        let mut c = QuicCaps::default();
+        assert_eq!(c.quic(&peer, t), Quic::Unknown);
+        let ack = frame(2).ack(peer, caps::QUIC | caps::UTP);
+        assert!(!c.take_ack(a, &ack, t), "no CAPS sent");
+        let req = c.request(a, peer, ours, caps::UTP, t);
+        assert_eq!(
+            (req.sender, req.expected, req.file),
+            (ours, peer, Md4Hash([0; 16]))
+        );
+        assert!(
+            !c.take_ack("192.0.2.1:4673".parse().unwrap(), &ack, t),
+            "another port"
+        );
+        assert!(
+            !c.take_ack(a, &frame(3).ack(Md4Hash([3; 16]), caps::QUIC), t),
+            "another peer"
+        );
+        assert!(!c.take_ack(a, &Eaqc { options: 0, ..ack }, t), "no options");
+        assert!(c.take_ack(a, &ack, t));
+        assert!(!c.take_ack(a, &ack, t), "consumed");
+        assert_eq!(c.quic(&peer, t), Quic::Compatible);
+        assert_eq!(c.quic(&peer, t + CACHE_FOR), Quic::Unknown);
+        c.request(a, peer, ours, 0x80, t);
+        assert!(c.take_ack(a, &frame(2).ack(peer, caps::UTP), t));
+        assert_eq!(c.quic(&peer, t), Quic::Incompatible);
+        c.request(a, peer, ours, 0x80, t);
+        assert!(!c.take_ack(a, &ack, t + REQUEST_FOR), "expired");
+    }
+}

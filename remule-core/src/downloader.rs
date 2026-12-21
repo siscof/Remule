@@ -173,6 +173,11 @@ pub enum Command {
         hash: Md4Hash,
         crypt: Option<u8>,
     },
+    /// Dial the NAT-T source `user_hash` over QUIC at `udp`.
+    DialQuic {
+        user_hash: Md4Hash,
+        udp: SocketAddr,
+    },
     /// A Kad source's rendezvous: it punched from `udp`, or did not in
     /// time; dial it there over uTP.
     DialKadSource {
@@ -435,6 +440,8 @@ pub struct DownloaderConfig {
     /// reached by NAT traversal ([`Action::ConnectUtp`]), and streams
     /// expected peers open (none: no uTP).
     pub utp: Option<Arc<UtpCarrier>>,
+    /// The QUIC carrier ([`Action::ConnectQuic`], and streams taken).
+    pub quic: Option<Arc<remule_net::quic::QuicCarrier>>,
     /// The message filter, at start.
     pub chat: crate::chat::ChatPrefs,
     /// Our friends (the application keeps the list up to date).
@@ -453,6 +460,7 @@ impl DownloaderConfig {
             test_ips: Default::default(),
             egress: Default::default(),
             utp: None,
+            quic: None,
             chat: Default::default(),
             friends: Default::default(),
         }
@@ -514,6 +522,8 @@ enum How {
     Outgoing(SocketAddr, Handshake, remule_net::Egress),
     /// To this UDP endpoint, over uTP.
     OutgoingUtp(SocketAddr, Handshake, Arc<UtpCarrier>),
+    /// To this UDP endpoint, over QUIC, the peer of this hash.
+    OutgoingQuic(SocketAddr, Md4Hash, Arc<remule_net::quic::QuicCarrier>),
     Incoming(Incoming, Handshake),
 }
 
@@ -522,6 +532,8 @@ enum Incoming {
     Tcp(TcpStream),
     /// A uTP stream, and whether its SYN came obfuscated.
     Utp(remule_net::utp::UtpStream, bool),
+    /// A QUIC stream (TLS protects it: it counts as obfuscated).
+    Quic(remule_net::quic::QuicStream),
 }
 
 impl Incoming {
@@ -529,6 +541,7 @@ impl Incoming {
         match self {
             Incoming::Tcp(s) => remule_net::peer_of(s),
             Incoming::Utp(s, _) => Some(s.remote_addr()),
+            Incoming::Quic(s) => Some(s.remote_addr()),
         }
     }
 }
@@ -547,7 +560,7 @@ async fn conn_task(
     obfuscated: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let how_addr = match &how {
-        How::Outgoing(a, ..) | How::OutgoingUtp(a, ..) => Some(*a),
+        How::Outgoing(a, ..) | How::OutgoingUtp(a, ..) | How::OutgoingQuic(a, ..) => Some(*a),
         How::Incoming(s, _) => s.peer(),
     };
     let tcp = |s: TcpStream| -> Box<dyn PeerIo> {
@@ -571,8 +584,17 @@ async fn conn_task(
                 return;
             }
         },
+        // No obfuscation handshake on QUIC either: TLS protects it.
+        How::OutgoingQuic(addr, peer, carrier) => match carrier.dial(addr, peer).await {
+            Ok(s) => (Box::new(s), Handshake::Plain, true),
+            Err(_) => {
+                let _ = events.send(NetEvent::Closed(conn));
+                return;
+            }
+        },
         How::Incoming(Incoming::Tcp(s), hs) => (tcp(s), hs, false),
         How::Incoming(Incoming::Utp(s, _), hs) => (Box::new(s), hs, false),
+        How::Incoming(Incoming::Quic(s), hs) => (Box::new(s), hs, false),
     };
     let established =
         tokio::time::timeout(CONNECTION_TIMEOUT, establish(stream, handshake, cfg)).await;
@@ -1001,7 +1023,7 @@ pub async fn run_with(
                     }
                 }
             }
-            accepted = accept(listener.as_ref(), config.utp.as_deref()) => match accepted {
+            accepted = accept(listener.as_ref(), config.utp.as_deref(), config.quic.as_deref()) => match accepted {
                 // `CListenSocket::OnAccept`: a peer the IP filter blocks, or
                 // a banned one, is hung up on before anything is read.
                 Some(stream) if stream.peer().is_some_and(|a| queue.refuses(a.ip(), Instant::now())) => {
@@ -1021,7 +1043,7 @@ pub async fn run_with(
                         ),
                         _ => false,
                     };
-                    if let (Incoming::Utp(..), Some(peer)) = (&stream, stream.peer()) {
+                    if let (Incoming::Utp(..) | Incoming::Quic(..), Some(peer)) = (&stream, stream.peer()) {
                         let _ = reports.send(Report::UtpConnected { peer });
                     }
                     let hs = match &stream {
@@ -1037,6 +1059,7 @@ pub async fn run_with(
                             }
                             Handshake::Plain
                         }
+                        Incoming::Quic(_) => Handshake::Plain,
                         Incoming::Tcp(_) => queue
                             .config()
                             .obfuscation
@@ -1256,6 +1279,9 @@ pub async fn run_with(
                     }
                     Some(Command::CrossServerDial { server, low_id, udp, hash, crypt }) => {
                         queue.cross_server_dial(server, low_id, udp, hash, crypt, now)
+                    }
+                    Some(Command::DialQuic { user_hash, udp }) => {
+                        queue.dial_natt_source(user_hash, udp, 0x01, true, now)
                     }
                     Some(Command::DialKadSource { user_hash, udp, crypt }) => {
                         queue.dial_kad_source(user_hash, udp, crypt, now)
@@ -1559,6 +1585,19 @@ pub async fn run_with(
                         }
                     }
                 }
+                Action::ConnectQuic { conn, addr, peer } => match &config.quic {
+                    Some(q) => {
+                        utp_conns.insert(conn);
+                        if let Some(u) = &config.utp {
+                            u.key(addr, peer);
+                        }
+                        peer_addrs.insert(conn, addr);
+                        spawn(conn, How::OutgoingQuic(addr, peer, q.clone()), &mut conns);
+                    }
+                    None => {
+                        let _ = net_tx.send(NetEvent::Closed(conn));
+                    }
+                },
                 Action::Send { conn, packets } => {
                     if let Some(h) = conns.get(&conn) {
                         for p in packets {
@@ -1841,7 +1880,17 @@ fn is_kad_firewall_ack(p: &Packet) -> bool {
 /// The next incoming connection, or never without a listener.
 /// The next connection: on the listener, or a uTP stream an expected peer
 /// opened; never without either.
-async fn accept(listener: Option<&TcpListener>, utp: Option<&UtpCarrier>) -> Option<Incoming> {
+async fn accept(
+    listener: Option<&TcpListener>,
+    utp: Option<&UtpCarrier>,
+    quic: Option<&remule_net::quic::QuicCarrier>,
+) -> Option<Incoming> {
+    let quic = async {
+        match quic {
+            Some(c) => c.accept().await.ok().map(Incoming::Quic),
+            None => std::future::pending().await,
+        }
+    };
     let tcp = async {
         match listener {
             Some(l) => l.accept().await.ok().map(|(s, _)| Incoming::Tcp(s)),
@@ -1857,6 +1906,7 @@ async fn accept(listener: Option<&TcpListener>, utp: Option<&UtpCarrier>) -> Opt
     tokio::select! {
         s = tcp => s,
         s = utp => s,
+        s = quic => s,
     }
 }
 

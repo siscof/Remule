@@ -17,6 +17,7 @@ pub mod interfaces;
 pub mod limits;
 pub mod overhead;
 pub mod proxy;
+pub mod quic;
 pub mod socks_udp;
 pub mod throttle;
 pub mod udp;

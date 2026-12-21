@@ -721,6 +721,11 @@ impl Incoming {
     }
 }
 
+/// `kUtpTieBreakLoserGraceMs`: a stream a tie-break gave up stays open,
+/// deaf, this long; its peer moves off it once the hello on the kept one
+/// comes, and must not see it close first (it would drop us as dead).
+const NATT_TIE_GRACE: Duration = Duration::from_secs(5);
+
 /// A peer connection's stream, whichever transport carries it.
 trait PeerIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> PeerIo for T {}
@@ -897,6 +902,11 @@ pub async fn run_with(
     let mut peer_addrs: HashMap<ConnId, SocketAddr> = HashMap::new();
     // Our uTP dials not yet up, to report when they are.
     let mut utp_conns: std::collections::HashSet<ConnId> = Default::default();
+    // Every NAT-T connection (uTP or QUIC, either way) while it lasts, and
+    // those a tie-break gave up: deaf until they close
+    // (`kUtpTieBreakLoserGraceMs`).
+    let mut natt_conns: std::collections::HashSet<ConnId> = Default::default();
+    let mut deaf: HashMap<ConnId, Instant> = HashMap::new();
     let (net_tx, mut net_rx) = mpsc::unbounded_channel();
     let mut conns: HashMap<ConnId, ConnHandle> = HashMap::new();
     let mut conn_cfg = ConnConfig::new(config.bandwidth.clone());
@@ -989,6 +999,13 @@ pub async fn run_with(
                 }
                 a.extend(buddies.tick(now));
                 a.extend(udp_checks.tick(now));
+                deaf.retain(|&conn, until| {
+                    let keep = *until > now;
+                    if !keep {
+                        a.push(Action::Close { conn });
+                    }
+                    keep
+                });
                 a
             }
             Some(ev) = net_rx.recv() => {
@@ -1001,6 +1018,7 @@ pub async fn run_with(
                     }
                     NetEvent::Closed(c) => {
                         utp_conns.remove(c);
+                        natt_conns.remove(c);
                     }
                     _ => {}
                 }
@@ -1011,6 +1029,13 @@ pub async fn run_with(
                     }
                 }
                 match ev {
+                    // A stream a tie-break gave up hears nothing more.
+                    NetEvent::Packet(c, _) if deaf.contains_key(&c) => Vec::new(),
+                    NetEvent::Closed(c) if deaf.remove(&c).is_some() => {
+                        conns.remove(&c);
+                        peer_addrs.remove(&c);
+                        Vec::new()
+                    }
                     NetEvent::Connected(c) if buddies.owns(c) => buddies.connected(c, now),
                     NetEvent::Connected(c) if udp_checks.owns(c) => udp_checks.connected(c, now),
                     NetEvent::Connected(c) => match uploader.as_mut() {
@@ -1184,7 +1209,27 @@ pub async fn run_with(
                                     let ip = peer_addrs
                                         .get(&c)
                                         .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |a| a.ip());
-                                    up.accept(c, h, ip, now)
+                                    // Two NAT-T streams to one peer (both
+                                    // dialled at once): one is kept, as the
+                                    // peer keeps it.
+                                    let mut out = Vec::new();
+                                    let tie = if natt_conns.contains(&c) {
+                                        up.natt_tie_break(c, &h.user_hash, ip, &natt_conns)
+                                    } else {
+                                        crate::uploader::NattTieBreak::None
+                                    };
+                                    match tie {
+                                        crate::uploader::NattTieBreak::KeepFound => {
+                                            deaf.insert(c, now + NATT_TIE_GRACE);
+                                        }
+                                        crate::uploader::NattTieBreak::KeepNew { lost } => {
+                                            out.extend(up.give_up(lost));
+                                            deaf.insert(lost, now + NATT_TIE_GRACE);
+                                            out.extend(up.accept(c, h, ip, now));
+                                        }
+                                        crate::uploader::NattTieBreak::None => out.extend(up.accept(c, h, ip, now)),
+                                    }
+                                    out
                                 }
                                 _ => queue.packet(c, p, now),
                             }
@@ -1247,6 +1292,9 @@ pub async fn run_with(
                             .obfuscation
                             .incoming(own_hash, config.max_padding, test),
                     };
+                    if !matches!(stream, Incoming::Tcp(_)) {
+                        natt_conns.insert(conn);
+                    }
                     spawn(conn, How::Incoming(stream, hs), &mut conns);
                     Vec::new()
                 }
@@ -1754,6 +1802,7 @@ pub async fn run_with(
                         let _ = net_tx.send(NetEvent::Closed(conn));
                     } else {
                         utp_conns.insert(conn);
+                        natt_conns.insert(conn);
                         if let (Some(c), Some(h)) = (&config.utp, obfuscate_for) {
                             c.key(addr, h);
                         }

@@ -1515,3 +1515,38 @@ fn the_ipv6_preferences() {
     let old = store(&d.0, "[eMule]\nAdvertiseIPv6=1\n");
     assert_eq!(conn(&old).child_int(EC_TAG_CONN_ADVERTISE_IPV6_MODE), 1);
 }
+
+/// `NatTPreferredTransport`: QUIC first unless set to 1, saved and read
+/// back; both transports told available, which no client changes.
+#[test]
+fn the_nat_traversal_preferences() {
+    let d = TempDir::new("natt-prefs");
+    let mut s = store(&d.0, "");
+    let r = get(&s, EC_PREFS_GENERAL | EC_PREFS_CONNECTIONS);
+    let g = r.tag(EC_TAG_PREFS_GENERAL).unwrap();
+    assert_eq!(g.child_int(EC_TAG_GENERAL_NATT_UTP_AVAILABLE), 1);
+    assert_eq!(g.child_int(EC_TAG_GENERAL_NATT_QUIC_AVAILABLE), 1);
+    let c = r.tag(EC_TAG_PREFS_CONNECTIONS).unwrap();
+    assert_eq!(c.child_int(EC_TAG_CONN_NATT_PREFERRED_TRANSPORT), 0);
+    assert!(!s.switches().natt_utp_first);
+    set(
+        &mut s,
+        Tag::empty(EC_TAG_PREFS_CONNECTIONS)
+            .with(Tag::int(EC_TAG_CONN_NATT_PREFERRED_TRANSPORT, 1)),
+    );
+    assert!(s.switches().natt_utp_first);
+    assert_eq!(conf(&d.0).get("/eMule/NatTPreferredTransport"), Some("1"));
+    set(
+        &mut s,
+        Tag::empty(EC_TAG_PREFS_GENERAL).with(Tag::int(EC_TAG_GENERAL_NATT_QUIC_AVAILABLE, 0)),
+    );
+    let r = get(&s, EC_PREFS_GENERAL);
+    assert_eq!(
+        r.tag(EC_TAG_PREFS_GENERAL)
+            .unwrap()
+            .child_int(EC_TAG_GENERAL_NATT_QUIC_AVAILABLE),
+        1
+    );
+    let s = store(&d.0, "[eMule]\nNatTPreferredTransport=1\n");
+    assert!(s.switches().natt_utp_first);
+}

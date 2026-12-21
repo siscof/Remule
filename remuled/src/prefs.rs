@@ -169,6 +169,25 @@ const ROWS: &[Row] = &[
         Ro,
     ),
     row(GENERAL, EC_TAG_GENERAL_UPNP_AVAILABLE, Int, "", I(1), Ro),
+    // `ECNatTCapabilities::AddCapabilityTags`: always both, so a client
+    // tells a core without a transport from one predating the tags; remuled
+    // has both.
+    row(
+        GENERAL,
+        EC_TAG_GENERAL_NATT_UTP_AVAILABLE,
+        Int,
+        "",
+        I(1),
+        Ro,
+    ),
+    row(
+        GENERAL,
+        EC_TAG_GENERAL_NATT_QUIC_AVAILABLE,
+        Int,
+        "",
+        I(1),
+        Ro,
+    ),
     // Connections.
     row(
         CONN,

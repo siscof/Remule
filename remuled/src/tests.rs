@@ -419,6 +419,7 @@ async fn the_daemon_shares_from_an_amule_directory() {
         log_level: 1,
         verbose_logfile: false,
         advertise_ipv6: 0,
+        natt_utp_first: false,
         debug_categories: Vec::new(),
         user_events: Default::default(),
         test_ips: Default::default(),

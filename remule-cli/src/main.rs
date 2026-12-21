@@ -212,6 +212,10 @@ enum Command {
         /// Take sources on LAN and loopback addresses.
         #[arg(long)]
         allow_lan: bool,
+        /// A NAT-T dial tries uTP first, then QUIC (aMule's
+        /// NatTPreferredTransport 1; QUIC first by default).
+        #[arg(long)]
+        natt_utp_first: bool,
         /// Seconds before asking a source again (aMule's SourceReaskMinutes,
         /// 15 minutes); a queued source is asked over UDP 20 s before.
         /// Peers ban a client that asks within about 10 minutes.
@@ -533,6 +537,7 @@ fn main() -> ExitCode {
             config,
             reachable,
             allow_lan,
+            natt_utp_first,
             reask,
             show_shares,
             proxy,
@@ -558,6 +563,7 @@ fn main() -> ExitCode {
             config,
             reachable,
             allow_lan,
+            natt_utp_first,
             reask,
             show_shares,
             proxy,

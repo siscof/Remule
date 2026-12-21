@@ -473,6 +473,8 @@ pub const EC_TAG_CONN_UPNP_TCP_PORT: u16 = 0x1319;
 pub const EC_TAG_CONN_ADDRESS_FAMILIES: u16 = 0x131A;
 pub const EC_TAG_CONN_ADVERTISE_IPV6: u16 = 0x131B;
 pub const EC_TAG_CONN_ADVERTISE_IPV6_MODE: u16 = 0x131C;
+/// `NatTPreferredTransport`: 0 QUIC first, 1 uTP first (NAT-T builds).
+pub const EC_TAG_CONN_NATT_PREFERRED_TRANSPORT: u16 = 0x131D;
 /// `ExtraUploadSlots`, a flag (aMule-org #2902).
 pub const EC_TAG_CONN_EXTRA_UPLOAD_SLOTS: u16 = 0x131E;
 pub const EC_TAG_PREFS_MESSAGEFILTER: u16 = 0x1400;

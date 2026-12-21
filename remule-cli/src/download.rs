@@ -53,6 +53,8 @@ pub struct DownloadArgs {
     pub reachable: bool,
     /// Take sources on LAN and loopback addresses (aMule's FilterLanIPs off).
     pub allow_lan: bool,
+    /// NAT-T dials try uTP first.
+    pub natt_utp_first: bool,
     /// Seconds before asking a source again.
     pub reask: u64,
     /// Let everybody see our shared files (`SeeShare` everybody), else nobody.
@@ -262,6 +264,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         log_level: 1,
         verbose_logfile: false,
         advertise_ipv6: 0,
+        natt_utp_first: a.natt_utp_first,
         debug_categories: Vec::new(),
         user_events: Default::default(),
         test_ips: Default::default(),

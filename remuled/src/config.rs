@@ -696,6 +696,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
             Some(_) => 0,
             None => u8::from(conf_int(&conf, "/eMule/AdvertiseIPv6").is_some_and(|v| v != 0)),
         },
+        natt_utp_first: conf_int(&conf, "/eMule/NatTPreferredTransport") == Some(1),
         // `/Debug/Cat_<name>`, each off unless set on.
         debug_categories: crate::applog::CATEGORIES
             .iter()

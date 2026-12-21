@@ -1929,70 +1929,41 @@ fn a_known_clients_origin_outlives_a_visit_as_a_downloader() {
     assert_eq!(origin, 2);
 }
 
-/// `DecideUtpHelloAttachment`: a hello on a second NAT-T stream to one
-/// peer. A dial of ours the peer has not answered loses to it (the peer
-/// gave it up, or never answers it); with hellos both ways on both, the
-/// hash order keeps the found one when it came in and ours is the
-/// greater, or went out and ours is the smaller. A TCP stream, or another
-/// address, is no tie.
+/// In a NAT callback both sides dial. Our dial-back, unanswered, is no
+/// client connected under the peer's hash, so the peer's own stream (the
+/// one it may have kept) is not refused for it (`AttachToAlreadyKnown`);
+/// once the peer answers ours, it is.
 #[test]
-fn a_second_nat_t_stream_to_one_peer() {
-    use std::collections::HashSet;
+fn an_unanswered_dial_back_is_no_connected_client() {
     use std::sync::{Arc, Mutex};
 
     use crate::shared::SharedFiles;
-    use crate::uploader::{NattTieBreak, Uploader};
+    use crate::uploader::Uploader;
 
-    let dir = TempDir::new("natt-tie-break");
+    let dir = TempDir::new("natt-unanswered");
     let ip = Ipv4Addr::new(10, 77, 0, 2);
-    let at = std::net::SocketAddr::from((ip, 4672));
     let now = Instant::now();
-    let up = || {
-        let ours = ed2k_peer::Hello::amule(Md4Hash([0x22; 16]), 3, 4663, "ours");
-        let shares = SharedFiles::load(&dir.0.join("config")).unwrap();
-        Uploader::new(ours, None, Arc::new(Mutex::new(shares)), two_slots(), None)
-    };
-    let lost = NattTieBreak::KeepNew { lost: 1 };
-    let natt: HashSet<_> = [1, 2].into();
-    for (peer, want_answered) in [(0x11u8, lost), (0x33, NattTieBreak::KeepFound)] {
-        // Our dial-back, conn 1: open, its hello sent.
-        let mut u = up();
-        let h = Md4Hash([peer; 16]);
-        let mut ids = 0;
-        u.answer_direct_callback(
-            at,
-            h,
-            0,
-            now,
-            &mut || {
-                ids += 1;
-                ids
-            },
-            true,
-        );
-        u.connected(1, now);
-        let tie = |u: &Uploader, natt: &HashSet<_>| u.natt_tie_break(2, &h, IpAddr::V4(ip), natt);
-        assert_eq!(tie(&u, &natt), lost, "unanswered, peer {peer:#x}");
-        assert_eq!(tie(&u, &[2].into()), NattTieBreak::None, "TCP");
-        let elsewhere = u.natt_tie_break(2, &h, IpAddr::V4(Ipv4Addr::new(10, 77, 0, 9)), &natt);
-        assert_eq!(elsewhere, NattTieBreak::None);
-        // The peer answers it: the hashes.
-        let answer = ed2k_peer::Hello::amule(h, 1, 4662, "theirs")
-            .to_hello_answer()
-            .unwrap();
-        u.packet(1, answer, now);
-        assert_eq!(tie(&u, &natt), want_answered, "answered, peer {peer:#x}");
-    }
-    // The found stream came in (conn 1).
-    for (peer, want) in [(0x11u8, NattTieBreak::KeepFound), (0x33, lost)] {
-        let mut u = up();
-        let hello = ed2k_peer::Hello::amule(Md4Hash([peer; 16]), 1, 4662, "theirs");
-        u.accept(1, hello, IpAddr::V4(ip), now);
-        let h = Md4Hash([peer; 16]);
-        assert_eq!(
-            u.natt_tie_break(2, &h, IpAddr::V4(ip), &natt),
-            want,
-            "came in, peer {peer:#x}"
-        );
-    }
+    let ours = ed2k_peer::Hello::amule(Md4Hash([0x22; 16]), 3, 4663, "ours");
+    let shares = SharedFiles::load(&dir.0.join("config")).unwrap();
+    let mut u = Uploader::new(ours, None, Arc::new(Mutex::new(shares)), two_slots(), None);
+    let h = Md4Hash([0x11; 16]);
+    let mut ids = 0;
+    u.answer_direct_callback(
+        std::net::SocketAddr::from((ip, 4672)),
+        h,
+        0,
+        now,
+        &mut || {
+            ids += 1;
+            ids
+        },
+        true,
+    );
+    u.connected(1, now);
+    assert!(u.connected_as(&h).is_empty(), "unanswered");
+    let answer = ed2k_peer::Hello::amule(h, 1, 4662, "theirs")
+        .to_hello_answer()
+        .unwrap();
+    u.packet(1, answer, now);
+    assert_eq!(u.connected_as(&h), vec![(IpAddr::V4(ip), 4662, false)]);
 }

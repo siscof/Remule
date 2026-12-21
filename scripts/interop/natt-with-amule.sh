@@ -33,6 +33,10 @@
 #   SIZE=12000000                  bytes to share
 #   TIMEOUT=180                    seconds the download gets
 #   KEEP=1                         keep the work directory
+#   AMULE_IP=10.77.0.2 REMULE_IP=10.77.0.3
+#                                  the clients' addresses (/24 of the
+#                                  server's): swapped, aMule's SYN
+#                                  arbitration takes its other branch
 
 set -uo pipefail
 
@@ -75,8 +79,8 @@ REMULE_FLAGS=(--debug-log)
 [ -n "${AMULE_DIR:-}" ] && PATH="$AMULE_DIR:$PATH"
 HERE=$(dirname "$(realpath "$0")")
 SERVER=10.77.0.1
-AMULE=10.77.0.2
-REMULE_IP=10.77.0.3
+AMULE=${AMULE_IP:-10.77.0.2}
+REMULE_IP=${REMULE_IP:-10.77.0.3}
 SERVER_PORT=4242
 AMULE_PORT=4662
 REMULE_PORT=4663

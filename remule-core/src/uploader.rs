@@ -31,9 +31,6 @@ use crate::upload_queue::{Answer, Asker, QueueAction, UdpReask, UploadQueue};
 
 struct Peer {
     session: UploadSession,
-    /// We connected to it (a callback, a dial-back, a browse, a chat);
-    /// else it connected to us.
-    outbound: bool,
     user_hash: Md4Hash,
     ip: IpAddr,
     ident: IdentState,
@@ -51,17 +48,6 @@ struct Peer {
     browse: Option<BrowseState>,
     /// Chat messages of ours to send once it has said hello.
     chat_out: Vec<String>,
-}
-
-/// What [`Uploader::natt_tie_break`] decides.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NattTieBreak {
-    /// No other NAT-T stream to that peer.
-    None,
-    /// The newcomer is kept; `lost`, the other, is given up.
-    KeepNew { lost: ConnId },
-    /// The other is kept; the newcomer is given up.
-    KeepFound,
 }
 
 /// A browse of ours: its ID; whether the list was asked for yet; when the
@@ -581,7 +567,9 @@ impl Uploader {
         self.peers
             .values()
             // A dial of ours its hello has not answered yet is no client
-            // connected: its hash is only the one we expect.
+            // connected: its hash is only the one we expect. (In a NAT
+            // callback both sides dial: the peer's stream must not be
+            // refused for ours, which the peer may already have given up.)
             .filter(|p| p.user_hash == *user_hash && p.session.peer().is_some())
             .map(|p| {
                 (
@@ -619,47 +607,6 @@ impl Uploader {
         Md4Hash(k)
     }
 
-    /// `DecideUtpHelloAttachment`: a hello on `conn`, a NAT-T stream from
-    /// `ip`, while another NAT-T stream to that peer (`natt` holds the
-    /// NAT-T connections) is ours: both dialled at once. A dial of ours the
-    /// peer has not answered with its hello loses to the stream that
-    /// brought one: the peer gave it up (its SYN arbitration keeps one
-    /// stream, and it answers no hello there) or never answers it (eMuleQt
-    /// has no uTP). Between two streams with hellos both ways, the hash
-    /// order keeps one: the found stream stays when it came in and our
-    /// hash is the greater, or went out and ours is the smaller
-    /// (`ShouldKeepFoundUtp`), as the peer decides too.
-    pub fn natt_tie_break(
-        &self,
-        conn: ConnId,
-        user_hash: &Md4Hash,
-        ip: IpAddr,
-        natt: &std::collections::HashSet<ConnId>,
-    ) -> NattTieBreak {
-        let ours = self.ours.user_hash;
-        let found = self.peers.iter().find(|(c, p)| {
-            **c != conn && natt.contains(c) && p.user_hash == *user_hash && p.ip == ip
-        });
-        let Some((&found, p)) = found else {
-            return NattTieBreak::None;
-        };
-        let valid = !ours.is_bad_user_hash() && !user_hash.is_bad_user_hash();
-        // One that came in brought its hello; one of ours, once answered.
-        let live = p.session.peer().is_some();
-        let keep_found = valid && live && (!p.outbound == (ours.0 > user_hash.0));
-        if keep_found {
-            NattTieBreak::KeepFound
-        } else {
-            NattTieBreak::KeepNew { lost: found }
-        }
-    }
-
-    /// A stream [`natt_tie_break`](Self::natt_tie_break) gave up: forgotten
-    /// here, not closed (the caller closes it after a grace).
-    pub fn give_up(&mut self, conn: ConnId) -> Vec<Action> {
-        self.drop_peer(conn, false)
-    }
-
     /// A peer connected to us and said hello, and it is not a source of
     /// ours calling back: answer it and serve it.
     pub fn accept(&mut self, conn: ConnId, hello: Hello, ip: IpAddr, now: Instant) -> Vec<Action> {
@@ -691,7 +638,6 @@ impl Uploader {
             conn,
             Peer {
                 session,
-                outbound: false,
                 user_hash,
                 ip,
                 ident: IdentState::NotAvailable,
@@ -1330,7 +1276,6 @@ impl Uploader {
             conn,
             Peer {
                 session,
-                outbound: true,
                 user_hash: user,
                 ip: IpAddr::V4(*addr.ip()),
                 ident: IdentState::NotAvailable,
@@ -1373,7 +1318,6 @@ impl Uploader {
             conn,
             Peer {
                 session,
-                outbound: true,
                 // Known once it answers.
                 user_hash: user.unwrap_or(Md4Hash([0; 16])),
                 ip: IpAddr::V4(*addr.ip()),
@@ -1536,9 +1480,16 @@ impl Uploader {
         for a in self.queue.process_skipping(self.rate, now, &banned) {
             match a {
                 QueueAction::GiveSlot(user) => {
-                    let found = self.peers.iter_mut().find(|(_, p)| {
-                        p.user_hash == user && p.session.state() != UploadState::Closed
-                    });
+                    // Two streams to one peer (both dialled in a NAT
+                    // callback, the peer keeping one): the one it asked on,
+                    // heard from last.
+                    let found = self
+                        .peers
+                        .iter_mut()
+                        .filter(|(_, p)| {
+                            p.user_hash == user && p.session.state() != UploadState::Closed
+                        })
+                        .max_by_key(|(_, p)| (p.session.file().is_some(), p.last_seen));
                     match found {
                         Some((&conn, p)) => {
                             let file = p.session.file().unwrap_or(Md4Hash([0; 16]));
@@ -1602,7 +1553,6 @@ impl Uploader {
             conn,
             Peer {
                 session,
-                outbound: true,
                 // Known once it answers.
                 user_hash: Md4Hash([0; 16]),
                 ip: IpAddr::V4(*addr.ip()),
@@ -1642,7 +1592,6 @@ impl Uploader {
             conn,
             Peer {
                 session,
-                outbound: true,
                 user_hash,
                 ip: addr.ip(),
                 ident: IdentState::NotAvailable,
@@ -1693,7 +1642,6 @@ impl Uploader {
             conn,
             Peer {
                 session,
-                outbound: true,
                 user_hash: user,
                 ip: cb.addr.ip(),
                 ident: IdentState::NotAvailable,

@@ -1318,6 +1318,38 @@ impl HolePunch {
         self.punches.start(udp, Vec::new(), now);
     }
 
+    /// A forwarded rendezvous the served side took, its IPv6 handoff
+    /// decided: when the request names the requester's IPv6 endpoint and
+    /// [`handoff_refusal`] lets it through (`refused` judges it, `own_v6`
+    /// we have a pinned IPv6, `ours` the transports we serve), the endpoint
+    /// is expected, burst-punched and owed handoffs; its endpoint and the
+    /// key to obfuscate with (the requester's hash when it takes it).
+    pub fn serve_handoff(
+        &mut self,
+        request: &ed2k_peer::natt::Rendezvous,
+        refused: impl Fn(SocketAddr) -> bool,
+        own_v6: bool,
+        ours: u8,
+        required: bool,
+        now: Instant,
+    ) -> Result<(std::net::SocketAddrV6, Option<Md4Hash>), &'static str> {
+        let v6 = request.requester_udp6.ok_or("no IPv6 endpoint named")?;
+        let key = (request.connect_options & 0x01 != 0).then_some(request.user_hash);
+        if let Some(why) = handoff_refusal(
+            v6,
+            refused(SocketAddr::V6(v6)),
+            own_v6,
+            request.transports() & ours,
+            required,
+            key.is_some(),
+        ) {
+            return Err(why);
+        }
+        self.serve_v6(v6, request.user_hash, request.connect_options, now);
+        self.handoffs.start(v6, key, now);
+        Ok((v6, key))
+    }
+
     /// The served side of a Kad rendezvous's IPv6 handoff: the requester's
     /// IPv6 endpoint is expected and burst-punched (as the IPv4 one is
     /// punched), never dialled.
@@ -2196,6 +2228,67 @@ mod tests {
             );
         }
         assert_eq!(h.due(t + Duration::from_millis(20)).len(), MAX_HANDOFFS);
+    }
+
+    /// From a forwarded request's bytes: the requester's IPv6 element
+    /// read, the endpoint vouched with its key, five IPv6 punches, the
+    /// handoff owed, its frame; a uTP-only requester gets none.
+    #[test]
+    fn a_handoff_from_a_forwarded_request() {
+        use ed2k_peer::natt::{handoff_frame, transport, Rendezvous};
+        let v6: std::net::SocketAddrV6 = "[2a00:1450::5]:4672".parse().unwrap();
+        let sent = Rendezvous {
+            user_hash: Md4Hash([0x44; 16]),
+            connect_options: 0x41,
+            file: Md4Hash([0x55; 16]),
+            tail: Some((Ipv4Addr::UNSPECIFIED, 0, 2)),
+            requester_udp6: Some(v6),
+        };
+        let request = Rendezvous::parse(&sent.ping()).unwrap();
+        let t = Instant::now();
+        let mut h = HolePunch::default();
+        let served = served_natt_transports(true, true);
+        assert_eq!(
+            h.serve_handoff(&request, |_| false, true, served, false, t),
+            Ok((v6, Some(Md4Hash([0x44; 16]))))
+        );
+        assert_eq!(
+            h.vouched(SocketAddr::V6(v6)).and_then(|(_, v)| v.key()),
+            Some(Md4Hash([0x44; 16]))
+        );
+        let mut punches = Vec::new();
+        let mut at = t;
+        while at < t + Duration::from_secs(1) {
+            punches.extend(h.punches.due(at));
+            at += Duration::from_millis(25);
+        }
+        assert_eq!(punches, vec![SocketAddr::V6(v6); 5]);
+        assert_eq!(h.handoffs.due(t), vec![(v6, Some(Md4Hash([0x44; 16])))]);
+        let f = handoff_frame(
+            7,
+            Md4Hash([0x11; 16]),
+            served,
+            4662,
+            Some("2a00:1450::9".parse().unwrap()),
+        );
+        assert_eq!(
+            (&f[..4], f[2 + 22]),
+            (&[0xB2u8, 0x11, 1, 0x07][..], transport::QUIC)
+        );
+        let utp_only = Rendezvous {
+            connect_options: 0x81,
+            tail: Some((Ipv4Addr::UNSPECIFIED, 0, 1)),
+            ..request
+        };
+        let mut h = HolePunch::default();
+        assert!(h
+            .serve_handoff(&utp_only, |_| false, true, served, false, t)
+            .is_err());
+        assert!(
+            h.serve_handoff(&request, |_| false, false, served, false, t)
+                .is_err(),
+            "no IPv6 of ours"
+        );
     }
 }
 

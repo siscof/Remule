@@ -2936,25 +2936,16 @@ pub async fn run(
                             }
                             // The requester's IPv6 endpoint: punched, expected,
                             // and handed ours (`0x11`) from our IPv6, never dialled.
-                            if let (Some(v6), Some(p)) = (request.requester_udp6, &udp_port) {
-                                let at = SocketAddr::V6(v6);
-                                let refusal = crate::natt::handoff_refusal(
-                                    v6,
-                                    rendezvous_refused(&c, at, now),
-                                    p.natt_source_v6().is_some(),
-                                    request.transports() & ours,
-                                    c.obfuscation.required(),
-                                    key.is_some(),
-                                );
-                                match refusal {
-                                    Some(why) => debug!("no IPv6 handoff to {v6}: {why}"),
-                                    None => {
+                            if let (Some(_), Some(p)) = (request.requester_udp6, &udp_port) {
+                                let own_v6 = p.natt_source_v6().is_some();
+                                match natt.serve_handoff(request, |a| rendezvous_refused(&c, a, now), own_v6, ours, c.obfuscation.required(), now) {
+                                    Err(why) => debug!("no IPv6 handoff: {why}"),
+                                    Ok((v6, key)) => {
+                                        let at = SocketAddr::V6(v6);
                                         expect_natt(utp.as_deref(), quic.as_deref(), at, Some(request.user_hash));
                                         if let (Some(u), Some(k)) = (&utp, key) {
                                             u.key(at, k);
                                         }
-                                        natt.serve_v6(v6, request.user_hash, request.connect_options, now);
-                                        natt.handoffs.start(v6, key, now);
                                     }
                                 }
                             }

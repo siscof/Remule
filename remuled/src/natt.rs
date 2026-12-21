@@ -254,27 +254,54 @@ pub struct ServerPaths {
     pub foreign: bool,
 }
 
-/// What a forwarded callback is.
+/// What a server's callback datagram is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForwardKind {
     /// A wake: burst, punch, and wait for the `0x61`.
     Wake,
     /// A NAT callback: punched and dialled.
     NatCallback,
+    /// A wake from a client of another server (requester ID 0): punch,
+    /// burst, and wait to be dialled; never dial.
+    CrossTarget,
+    /// Another server's answer to a cross-server request of ours.
+    CrossAnswer,
     Drop(&'static str),
 }
 
-/// `ShouldAnswerWakeWithKeepalive` and the cross-server rule: a TCP `0x37`
+/// Every server callback datagram's route, from: whether `ours` (our
+/// server's, by the key that opened it) or another listed server's; `tcp`
+/// (`0x37`) or UDP (`0xA7`); its body's length and requester ID; what our
+/// server runs; and whether we sent it an `0xA6` in the last 20 s.
+///
+/// Another server's is only ever an answer to our request (27 bytes),
+/// never a forward to dial back. On a `0x100000` server a requester ID 0
+/// comes from a client of another server: a target's wake, by TCP, or by
+/// UDP while we asked our server lately (its quick path). A TCP `0x37`
 /// with a requester ID on a server that runs the hole punch and the wake
-/// keepalive is a wake; a requester ID 0 on a `0x100000` server comes from
-/// a client of another server, whose target waits to be dialled (not
-/// served yet: dropped, never dialled, which would make the requester's
-/// SYN ambiguous); anything else, a requester ID 0 on another server too,
-/// is a NAT callback, dialled at once (a UDP `0xA7` answers our own
-/// request).
-pub fn classify_forward(tcp: bool, requester_id: u32, s: ServerPaths) -> ForwardKind {
+/// keepalive is a wake; everything else is a NAT callback, a requester ID
+/// 0 on another server too.
+pub fn classify_forward(
+    ours: bool,
+    tcp: bool,
+    len: usize,
+    requester_id: u32,
+    s: ServerPaths,
+    sent_recently: bool,
+) -> ForwardKind {
+    if !ours {
+        return if !tcp && len == 27 {
+            ForwardKind::CrossAnswer
+        } else {
+            ForwardKind::Drop("another server's, not an answer")
+        };
+    }
     if requester_id == 0 && s.foreign {
-        return ForwardKind::Drop("a cross-server callback, not served yet");
+        return if tcp || sent_recently {
+            ForwardKind::CrossTarget
+        } else {
+            ForwardKind::Drop("a UDP wake we did not ask for")
+        };
     }
     if tcp && requester_id != 0 && s.punch && s.wake {
         return ForwardKind::Wake;
@@ -427,6 +454,8 @@ pub struct HolePunch {
     pub callback: NatCallback,
     /// The Kad buddy rendezvous we ask for; a server login does not end it.
     pub kad: crate::kad_rendezvous::KadRendezvous,
+    /// Our cross-server callback requests, to servers other than ours.
+    pub cross: crate::cross_server::CrossServer,
 }
 
 impl HolePunch {
@@ -451,6 +480,7 @@ impl HolePunch {
             served_minute: std::mem::take(&mut self.served_minute),
             direct_minute: std::mem::take(&mut self.direct_minute),
             kad: std::mem::take(&mut self.kad),
+            cross: std::mem::take(&mut self.cross),
             ..HolePunch::default()
         };
     }
@@ -982,6 +1012,86 @@ impl HolePunch {
         ServedAction::Punch(from)
     }
 
+    /// A cross-server answer ([`crate::cross_server::CrossServer::answer`]),
+    /// spending a server action only once it would be taken.
+    pub fn cross_answer(
+        &mut self,
+        server: SocketAddr,
+        len: usize,
+        f: &NatCallbackForward,
+        now: Instant,
+    ) -> Option<crate::cross_server::Answer> {
+        let actions = &mut self.actions;
+        self.cross.answer(
+            server,
+            len,
+            f,
+            || actions.take(ACTIONS_PER_MINUTE, now),
+            now,
+        )
+    }
+
+    /// The cross-server callback's target (NAT_T_Protocol.md, target): a
+    /// client of another server will dial us; its endpoint is punched,
+    /// keyed with the wake's hash when it carries one, plain otherwise,
+    /// never plain under required obfuscation; a `0x9F` burst goes; we
+    /// never dial, not even as a fallback. A repeat for the endpoint while
+    /// its entry lasts only bursts again.
+    pub fn cross_target(
+        &mut self,
+        f: &NatCallbackForward,
+        required: bool,
+        refused: impl Fn(SocketAddr) -> bool,
+        now: Instant,
+    ) -> Option<SocketAddr> {
+        self.expire(now);
+        let udp = SocketAddr::V4(f.endpoint()?);
+        let keyed = f.user_hash.is_some() && f.crypt.is_some_and(|c| c & 0x01 != 0);
+        if refused(udp) || (required && !keyed) {
+            return None;
+        }
+        self.bursts.extend(WAKE_BURST.iter().map(|d| now + *d));
+        if self.expected.contains_key(&udp) {
+            return None;
+        }
+        self.expected.insert(
+            udp,
+            Vouched {
+                hash: f.user_hash,
+                crypt: f.crypt,
+                requester: false,
+                dial_back: false,
+                kad: false,
+                low_id: None,
+                redialled: false,
+                until: now + RENDEZVOUS_FOR,
+            },
+        );
+        self.punches.start(udp, Vec::new(), now);
+        Some(udp)
+    }
+
+    /// A cross-server callback's answer: its source at `udp` is expected
+    /// and punched on the server paths' schedule, keyed with the answer's
+    /// hash; we dial it (no dial-back, no redial: its server is not ours).
+    pub fn expect_cross(&mut self, udp: SocketAddr, hash: Md4Hash, crypt: u8, now: Instant) {
+        self.expire(now);
+        self.expected.insert(
+            udp,
+            Vouched {
+                hash: Some(hash),
+                crypt: Some(crypt),
+                requester: true,
+                dial_back: false,
+                kad: false,
+                low_id: None,
+                redialled: false,
+                until: now + EXPECTED_FOR,
+            },
+        );
+        self.punches.start(udp, Vec::new(), now);
+    }
+
     /// The requester's side of a Kad rendezvous: the source at `udp` is
     /// expected, keyed with its hash when it takes obfuscation, and punched
     /// on the Kad paths' own sweep budget, before the first request leaves.
@@ -1401,27 +1511,43 @@ mod tests {
             wake: true,
             foreign: true,
         };
-        assert_eq!(classify_forward(true, 41, all), ForwardKind::Wake);
+        let c = classify_forward;
+        assert_eq!(c(true, true, 27, 41, all, false), ForwardKind::Wake);
         assert_eq!(
-            classify_forward(false, 41, all),
+            c(true, false, 27, 41, all, false),
             ForwardKind::NatCallback,
             "a UDP answer to ours"
         );
+        assert_eq!(c(true, true, 27, 0, all, false), ForwardKind::CrossTarget);
+        assert_eq!(
+            c(true, false, 27, 0, all, true),
+            ForwardKind::CrossTarget,
+            "UDP, we asked lately"
+        );
         assert!(matches!(
-            classify_forward(true, 0, all),
+            c(true, false, 27, 0, all, false),
+            ForwardKind::Drop(_)
+        ));
+        // Another server's: an answer, never a forward to dial back.
+        assert_eq!(
+            c(false, false, 27, 41, all, false),
+            ForwardKind::CrossAnswer
+        );
+        assert!(matches!(
+            c(false, false, 10, 41, all, false),
             ForwardKind::Drop(_)
         ));
         assert!(matches!(
-            classify_forward(false, 0, all),
+            c(false, true, 27, 41, all, false),
             ForwardKind::Drop(_)
         ));
         let lugdunum = ServerPaths::default();
         assert_eq!(
-            classify_forward(true, 41, lugdunum),
+            c(true, true, 27, 41, lugdunum, false),
             ForwardKind::NatCallback
         );
         assert_eq!(
-            classify_forward(true, 0, lugdunum),
+            c(true, true, 27, 0, lugdunum, false),
             ForwardKind::NatCallback,
             "requester ID 0 keeps its meaning"
         );
@@ -1431,7 +1557,7 @@ mod tests {
             foreign: true,
         };
         assert_eq!(
-            classify_forward(true, 41, no_punch),
+            c(true, true, 27, 41, no_punch, false),
             ForwardKind::NatCallback,
             "eNode-go"
         );
@@ -1573,6 +1699,67 @@ mod tests {
             })
             .count();
         assert_eq!(taken, RENDEZVOUS_PER_MINUTE);
+    }
+
+    /// The cross-server target: punched, keyed, a burst, never a dial; a
+    /// repeat bursts only; nothing plain under required obfuscation.
+    #[test]
+    fn a_cross_server_target_punches_and_waits() {
+        let t = Instant::now();
+        let f = NatCallbackForward {
+            ip: Ipv4Addr::new(192, 0, 2, 9),
+            udp_port: 4672,
+            requester_id: 0,
+            crypt: Some(1),
+            user_hash: Some(Md4Hash([0x33; 16])),
+        };
+        let ep: SocketAddr = "192.0.2.9:4672".parse().unwrap();
+        let mut n = HolePunch::default();
+        assert_eq!(n.cross_target(&f, false, |_| false, t), Some(ep));
+        assert!(n.punches.runs(ep, t));
+        assert_eq!(
+            n.vouched(ep).and_then(|(_, v)| v.key()),
+            Some(Md4Hash([0x33; 16]))
+        );
+        assert!(n.burst_due(t));
+        assert_eq!(
+            n.cross_target(&f, false, |_| false, t),
+            None,
+            "a repeat bursts only"
+        );
+        assert!(n.punched(ep, t));
+        assert!(n.dial_backs_due(t + DIAL_BACK_AFTER).is_empty());
+        assert!(
+            n.wakes_unanswered(t + WAKE_WAIT).is_empty(),
+            "no fallback dial"
+        );
+        let plain = NatCallbackForward {
+            user_hash: None,
+            crypt: None,
+            udp_port: 4673,
+            ..f
+        };
+        assert_eq!(
+            n.cross_target(&plain, true, |_| false, t),
+            None,
+            "required: none plain"
+        );
+        assert_eq!(
+            n.cross_target(&plain, false, |_| false, t),
+            Some("192.0.2.9:4673".parse().unwrap())
+        );
+        assert_eq!(
+            n.cross_target(
+                &NatCallbackForward {
+                    udp_port: 4674,
+                    ..f
+                },
+                false,
+                |_| true,
+                t
+            ),
+            None
+        );
     }
 }
 

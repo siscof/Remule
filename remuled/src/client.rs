@@ -368,6 +368,8 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         | Report::LowIdConnected { .. }
         | Report::Rendezvous { .. }
         | Report::KadRendezvous { .. }
+        | Report::ServerKeyWanted { .. }
+        | Report::CrossServerRequest { .. }
         | Report::DirectNatt { .. }
         | Report::DirectNattRequest { .. }
         | Report::UtpConnected { .. }
@@ -1667,6 +1669,9 @@ pub async fn run(
     // `NatCallbackAwaitsServerKey`, checked at most every 30 s.
     let mut next_key_check = Instant::now();
     let mut queue_server: Option<(SocketAddr, bool)> = None;
+    // The listed servers the cross-server callback can use, and those whose
+    // key we lack, as the queue last heard them.
+    let mut queue_foreign: (HashSet<SocketAddr>, HashSet<SocketAddr>) = Default::default();
     // NAT traversal's uTP, in the client UDP port's NAT-T frames: the
     // carrier outlives a rebound port; what it sends goes out of the
     // port of the moment.
@@ -2139,6 +2144,9 @@ pub async fn run(
                         next_offer = now;
                         next_server_ask = now;
                         natt.new_session();
+                        if let Some((a, _)) = server_since {
+                            natt.cross.forget_server(a);
+                        }
                         server = Some(s);
                     }
                     Err((e, _)) => {
@@ -2461,7 +2469,17 @@ pub async fn run(
                             debug!("Sources received for unknown file");
                             continue;
                         }
-                        let eps: Vec<Endpoint> = sources.iter().filter_map(Endpoint::from_server).collect();
+                        // A LowID of a server that takes the cross-server
+                        // callback is kept while we are firewalled with NAT-T;
+                        // one lacking only that server's key wants it.
+                        let at = crate::server_udp::sender(server_list.entries(), from)
+                            .and_then(|e| e.ip.map(|ip| SocketAddr::from((ip, e.port))));
+                        let firewalled = (our_id != 0 && our_id < 0x0100_0000) || !reach.reachable();
+                        let keep = at.filter(|a| firewalled && utp.is_some() && queue_foreign.0.contains(a));
+                        if let Some(SocketAddr::V4(a4)) = at.filter(|a| firewalled && utp.is_some() && queue_foreign.1.contains(a)) {
+                            server_stats.recover_key(a4, public_ip, u64::from(unix_now()), &mut server_list);
+                        }
+                        let eps: Vec<Endpoint> = sources.iter().filter_map(|s| Endpoint::from_server_as(s, keep)).collect();
                         info!("[{:>5}s] server {from} (UDP): {} sources ({} reachable) for {}",
                             start.elapsed().as_secs(), sources.len(), eps.len(),
                             names.get(&hash).map(String::as_str).unwrap_or("?"));
@@ -2539,10 +2557,59 @@ pub async fn run(
                     // obfuscated (the port takes none from anyone else).
                     if d.payload.first() == Some(&(ed2k_types::Protocol::Edonkey as u8)) {
                         let f = ed2k_server::packets::NatCallbackForward::parse(&d.payload[2..]);
+                        let ours = server_since.is_some_and(|(a, _)| a.ip() == std::net::IpAddr::V4(*d.from.ip()));
+                        let paths = match &server {
+                            Some(s) => {
+                                let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), cmd: &cmd };
+                                server_paths(&k)
+                            }
+                            None => crate::natt::ServerPaths::default(),
+                        };
+                        let requester = f.map_or(0, |f| f.requester_id);
+                        let kind = crate::natt::classify_forward(ours, false, d.payload.len() - 2, requester, paths, natt.callback.sent_recently(Instant::now()));
+                        // Another server's: only an answer to a cross-server
+                        // request of ours, never a forward to dial back.
+                        if kind == crate::natt::ForwardKind::CrossAnswer {
+                            let at = server_list.entries().iter()
+                                .find(|e| e.ip == Some(*d.from.ip()))
+                                .map(|e| SocketAddr::from((*d.from.ip(), e.port)));
+                            let now = Instant::now();
+                            let taken = match (f, at) {
+                                (Some(f), Some(at)) => natt.cross_answer(at, d.payload.len() - 2, &f, now),
+                                _ => None,
+                            };
+                            match taken {
+                                Some(a) if !rendezvous_refused(&c, a.udp, now) => {
+                                    debug!("[{:>5}s] cross-server callback from {}: {} at {}", start.elapsed().as_secs(), a.server, a.low_id, a.udp);
+                                    natt.expect_cross(a.udp, a.hash, a.crypt, now);
+                                    if let Some(u) = &utp {
+                                        u.expect(a.udp.ip(), Duration::from_secs(180));
+                                        if a.crypt & 0x01 != 0 {
+                                            u.key(a.udp, a.hash);
+                                        }
+                                    }
+                                    let _ = cmd.send(Command::CrossServerDial { server: a.server, low_id: a.low_id, udp: a.udp, hash: a.hash, crypt: Some(a.crypt) });
+                                }
+                                Some(a) => debug!("cross-server callback to {}: refused address", a.udp),
+                                None => {}
+                            }
+                            continue;
+                        }
                         if let (Some(f), Some(s), Some(p)) = (f, &server, &udp_port) {
                             let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), cmd: &cmd };
-                            match crate::natt::classify_forward(false, f.requester_id, server_paths(&k)) {
+                            match kind {
                                 crate::natt::ForwardKind::Drop(why) => debug!("callback from the server for {}: {why}", f.ip),
+                                crate::natt::ForwardKind::CrossTarget => {
+                                    let now = Instant::now();
+                                    if let (Some(udp), Some(u)) = (natt.cross_target(&f, c.obfuscation.required(), |a| rendezvous_refused(&c, a, now), now), &utp) {
+                                        u.expect(udp.ip(), Duration::from_secs(180));
+                                        if let (Some(h), true) = (f.user_hash, f.crypt.is_some_and(|c| c & 0x01 != 0)) {
+                                            u.key(udp, h);
+                                        }
+                                    }
+                                    debug!("[{:>5}s] cross-server callback target for {}", start.elapsed().as_secs(), f.ip);
+                                }
+                                crate::natt::ForwardKind::CrossAnswer => {}
                                 _ => nat_callback_forward(&k, p, &mut natt, &f, start).await,
                             }
                         }
@@ -2705,6 +2772,44 @@ pub async fn run(
                         }
                         crate::natt::ServedAction::Drop(_) => {}
                     }
+                }
+                // `OP_NAT_CALLBACKREQUEST` to another listed server for its
+                // LowID source: server-key obfuscated, from the client UDP
+                // socket, to its UDP obfuscation port; none when the crypt
+                // settings cannot meet, or without its key (then recovered).
+                if let (Report::CrossServerRequest { low_id, server: SocketAddr::V4(at), user_hash, crypt }, Some(p)) = (&r, &udp_port) {
+                    let now = Instant::now();
+                    // Source exchange before v4 gives no crypt options: 0 is
+                    // as good as unknown.
+                    let theirs = user_hash.filter(|_| *crypt != 0).map(|_| *crypt);
+                    let ours = c.obfuscation.connect_options();
+                    let e = server_list.entries().iter().find(|e| e.ip == Some(*at.ip()) && e.port == at.port());
+                    match e.map(|e| (crate::server_udp::key_for(e, public_ip), e.obfuscation_port_udp)) {
+                        Some((0, _)) | None => {
+                            server_stats.recover_key(*at, public_ip, u64::from(unix_now()), &mut server_list);
+                            let _ = cmd.send(Command::CrossServerHeld { server: SocketAddr::V4(*at), low_id: *low_id });
+                        }
+                        Some((key, port)) if crate::cross_server::crypt_allows(ours, theirs)
+                            && natt.cross.request(SocketAddr::V4(*at), *low_id, *user_hash, now) =>
+                        {
+                            let hash = (ours & 0x01 != 0).then_some(c.user_hash);
+                            let plain = crate::cross_server::request_bytes(*low_id, ours & 0x07, hash);
+                            let bytes = ed2k_crypto::udp::encrypt_server(&plain, key, &mut rand::thread_rng());
+                            p.add_server_key(*at.ip(), key);
+                            p.send_raw(&bytes, SocketAddrV4::new(*at.ip(), port)).await;
+                            debug!("[{:>5}s] cross-server callback asked of {at} for {low_id}", start.elapsed().as_secs());
+                        }
+                        // Paced or capped: asked again in 30 s.
+                        Some(_) if crate::cross_server::crypt_allows(ours, theirs) => {
+                            let _ = cmd.send(Command::CrossServerHeld { server: SocketAddr::V4(*at), low_id: *low_id });
+                        }
+                        Some(_) => {}
+                    }
+                }
+                // A source-exchange LowID of a listed server whose key we
+                // lack: recovered, so its next ones are kept.
+                if let Report::ServerKeyWanted { server: SocketAddr::V4(a) } = &r {
+                    server_stats.recover_key(*a, public_ip, u64::from(unix_now()), &mut server_list);
                 }
                 // The LowID we asked the NAT callback for connected: no more
                 // copies of the request.
@@ -2950,9 +3055,18 @@ pub async fn run(
                     Some(ServerEvent::NatCallbackRequested(f)) => {
                         if let (Some(s), Some(p)) = (&server, &udp_port) {
                             let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), cmd: &cmd };
-                            let kind = crate::natt::classify_forward(true, f.requester_id, server_paths(&k));
+                            let kind = crate::natt::classify_forward(true, true, 27, f.requester_id, server_paths(&k), natt.callback.sent_recently(Instant::now()));
                             if let crate::natt::ForwardKind::Drop(why) = kind {
                                 debug!("[{:>5}s] callback from the server for {}: {why}", start.elapsed().as_secs(), f.ip);
+                            } else if kind == crate::natt::ForwardKind::CrossTarget {
+                                let now = Instant::now();
+                                if let (Some(udp), Some(u)) = (natt.cross_target(&f, c.obfuscation.required(), |a| rendezvous_refused(&c, a, now), now), &utp) {
+                                    u.expect(udp.ip(), Duration::from_secs(180));
+                                    if let (Some(h), true) = (f.user_hash, f.crypt.is_some_and(|c| c & 0x01 != 0)) {
+                                        u.key(udp, h);
+                                    }
+                                }
+                                debug!("[{:>5}s] cross-server callback target for {}", start.elapsed().as_secs(), f.ip);
                             } else if kind == crate::natt::ForwardKind::Wake {
                                 let now = Instant::now();
                                 let keyed = f.user_hash.is_some() && f.crypt.is_some_and(|c| c & 0x01 != 0);
@@ -4150,11 +4264,25 @@ pub async fn run(
                             let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), cmd: &cmd };
                             nat_callback_route(&k).map(|(to, key)| (*to.ip(), key))
                         });
-                        p.set_server_key(key);
+                        // And the foreign servers a request of ours waits on.
+                        let ours_at = server_since.map(|(a, _)| a);
+                        let foreign = server_list.entries().iter().filter_map(|e| {
+                            let at = SocketAddr::from((e.ip?, e.port));
+                            let key = crate::server_udp::key_for(e, public_ip);
+                            (Some(at) != ours_at && key != 0 && natt.cross.awaits(at)).then(|| (e.ip.unwrap(), key))
+                        });
+                        p.set_server_keys(key.into_iter().chain(foreign).collect());
                     }
                     if now_server != queue_server {
                         queue_server = now_server;
                         let _ = cmd.send(Command::SetServer(now_server));
+                    }
+                    // `ServerTakesForeignCallback`: a listed server that sets
+                    // 0x100000 in its UDP flags, with its key for our IP.
+                    let foreign = foreign_servers(&server_list, now_server.map(|(a, _)| a), public_ip);
+                    if foreign != queue_foreign {
+                        queue_foreign = foreign.clone();
+                        let _ = cmd.send(Command::SetForeignServers { usable: foreign.0, keyless: foreign.1 });
                     }
                 }
                 // `RecoverServerKeyUDP`: our server's NAT callback waits for
@@ -5015,6 +5143,33 @@ async fn send_keepalive(k: &NatCallbackCtx<'_>, p: &crate::udp_port::UdpPort, co
         }
         _ => {}
     }
+}
+
+/// The listed servers other than ours that take a NAT callback request from
+/// a client of another server (`SRV_UDPFLG_FOREIGN_NAT_CALLBACK`): those
+/// with their UDP key for our IP, and those without.
+fn foreign_servers(
+    list: &ServerList,
+    ours: Option<SocketAddr>,
+    public_ip: Option<std::net::Ipv4Addr>,
+) -> (HashSet<SocketAddr>, HashSet<SocketAddr>) {
+    let mut usable = HashSet::new();
+    let mut keyless = HashSet::new();
+    for e in list.entries() {
+        let Some(ip) = e.ip else { continue };
+        let at = SocketAddr::from((ip, e.port));
+        if Some(at) == ours
+            || e.udp_flags & ed2k_types::ed2k::server_udp::flags::FOREIGN_NAT_CALLBACK == 0
+        {
+            continue;
+        }
+        if crate::server_udp::key_for(e, public_ip) != 0 {
+            usable.insert(at);
+        } else {
+            keyless.insert(at);
+        }
+    }
+    (usable, keyless)
 }
 
 /// What our server runs, for [`crate::natt::classify_forward`].

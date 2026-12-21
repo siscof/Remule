@@ -3878,6 +3878,151 @@ fn a_stray_file_not_found_keeps_a_natt_source() {
     assert_eq!(q.source_count(&h.ed2k), 1);
 }
 
+/// LowID sources of other servers: a source-exchange LowID kept bound to
+/// its server when that server takes the cross-server callback (only while
+/// we are firewalled with NAT-T); one LowID on two servers is two sources,
+/// each on its own dead-list key.
+#[test]
+fn lowid_sources_of_other_servers_are_kept_apart() {
+    let (dir, _d, h, _q) = setup("q-foreign-lowid");
+    let a: SocketAddr = "198.51.100.10:4661".parse().unwrap();
+    let b: SocketAddr = "198.51.100.11:4661".parse().unwrap();
+    let sx = |server: SocketAddr| ExchangedSource {
+        id: 5,
+        port: 4662,
+        server: match server {
+            SocketAddr::V4(s) => s,
+            _ => unreachable!(),
+        },
+        user_hash: None,
+        crypt_options: Some(0x01),
+    };
+    assert!(Endpoint::from_exchange(&sx(a)).is_none());
+    let ep = Endpoint::from_exchange_as(&sx(a), |s| s == a).unwrap();
+    assert_eq!((ep.low_id, ep.low_server), (Some(5), Some(a)));
+    assert!(Endpoint::from_exchange_as(&sx(b), |s| s == a).is_none());
+    let mut c = config(&dir);
+    c.natt_transports = 0x80;
+    c.ours.id = 77;
+    c.foreign_servers = [a, b].into_iter().collect();
+    let mut q = DownloadQueue::new(c);
+    assert!(q.keeps_low_id_of(a));
+    assert!(!q.keeps_low_id_of("198.51.100.12:4661".parse().unwrap()));
+    q.add_file(PartFile::create(&dir.temp(), "x", h.ed2k, SIZE).unwrap());
+    let now = Instant::now();
+    q.add_source(h.ed2k, ep, Origin::SourceExchange, now);
+    q.add_source(
+        h.ed2k,
+        Endpoint::from_exchange_as(&sx(b), |_| true).unwrap(),
+        Origin::SourceExchange,
+        now,
+    );
+    assert_eq!(q.source_count(&h.ed2k), 2, "LowID 5 on two servers");
+    q.add_source(
+        h.ed2k,
+        Endpoint::from_exchange_as(&sx(a), |_| true).unwrap(),
+        Origin::SourceExchange,
+        now,
+    );
+    assert_eq!(q.source_count(&h.ed2k), 2, "the same one again");
+    // Each round asks its own server for a cross-server callback.
+    let mut asked: Vec<SocketAddr> = q
+        .tick(now)
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::Report(Report::CrossServerRequest {
+                low_id: 5,
+                server,
+                crypt: 1,
+                ..
+            }) => Some(server),
+            _ => None,
+        })
+        .collect();
+    asked.sort();
+    assert_eq!(asked, vec![a, b]);
+    // The answer from b dials b's source, not a's.
+    let udp: SocketAddr = "192.0.2.9:4672".parse().unwrap();
+    let d = q.cross_server_dial(b, 5, udp, Md4Hash([0x55; 16]), Some(1), now);
+    assert!(
+        matches!(d[..], [Action::ConnectUtp { addr, .. }] if addr == udp),
+        "{d:?}"
+    );
+    assert!(
+        q.cross_server_dial(b, 5, udp, Md4Hash([0x55; 16]), Some(1), now)
+            .is_empty(),
+        "already dialling"
+    );
+    assert_eq!(
+        q.cross_server_dial(a, 5, udp, Md4Hash([0x55; 16]), Some(1), now)
+            .len(),
+        1
+    );
+    // Reachable, or without NAT-T: not kept.
+    q.set_reachable(true);
+    q.set_our_id(0x0403_0201, None);
+    assert!(!q.keeps_low_id_of(a));
+}
+
+/// A cross-server request the pacer held is asked again 30 s later, not a
+/// whole reask later.
+#[test]
+fn a_held_cross_server_request_comes_round_in_30_s() {
+    let (dir, _d, h, _q) = setup("q-cross-held");
+    let a: SocketAddr = "198.51.100.10:4661".parse().unwrap();
+    let mut c = config(&dir);
+    c.natt_transports = 0x80;
+    c.ours.id = 77;
+    c.foreign_servers = [a].into_iter().collect();
+    c.max_new_per_tick = 100;
+    c.reask = Duration::from_secs(15 * 60);
+    let mut q = DownloadQueue::new(c);
+    q.add_file(PartFile::create(&dir.temp(), "x", h.ed2k, SIZE).unwrap());
+    let now = Instant::now();
+    for i in 0..8u32 {
+        let sx = ExchangedSource {
+            id: 2 * i + 1,
+            port: 4662,
+            server: match a {
+                SocketAddr::V4(s) => s,
+                _ => unreachable!(),
+            },
+            user_hash: None,
+            crypt_options: None,
+        };
+        q.add_source(
+            h.ed2k,
+            Endpoint::from_exchange_as(&sx, |_| true).unwrap(),
+            Origin::SourceExchange,
+            now,
+        );
+    }
+    let asked = |q: &mut DownloadQueue, t| -> Vec<u32> {
+        q.tick(t)
+            .into_iter()
+            .filter_map(|a| match a {
+                Action::Report(Report::CrossServerRequest { low_id, .. }) => Some(low_id),
+                _ => None,
+            })
+            .collect()
+    };
+    let first = asked(&mut q, now);
+    assert_eq!(first.len(), 8);
+    // The pacer let five go; the other three were held.
+    for id in &first[5..] {
+        q.cross_server_held(a, *id, now);
+    }
+    assert!(asked(&mut q, now + Duration::from_secs(20)).is_empty());
+    let mut again = asked(
+        &mut q,
+        now + crate::download_queue::CROSS_SERVER_RETRY + Duration::from_secs(1),
+    );
+    again.sort();
+    let mut held = first[5..].to_vec();
+    held.sort();
+    assert_eq!(again, held);
+}
+
 /// `LocalAdvertisedModMiscOptions`: the uTP NAT-T bit in our hello only
 /// while we are LowID with uTP; the hello carries it.
 #[test]

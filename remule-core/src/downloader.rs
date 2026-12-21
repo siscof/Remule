@@ -159,12 +159,32 @@ pub enum Command {
         hash: Md4Hash,
         crypt: Option<u8>,
     },
+    /// The cross-server request for `server`'s `low_id` did not leave.
+    CrossServerHeld {
+        server: SocketAddr,
+        low_id: u32,
+    },
+    /// A cross-server callback's answer: dial `server`'s LowID source
+    /// `low_id` over uTP at `udp`.
+    CrossServerDial {
+        server: SocketAddr,
+        low_id: u32,
+        udp: SocketAddr,
+        hash: Md4Hash,
+        crypt: Option<u8>,
+    },
     /// A Kad source's rendezvous: it punched from `udp`, or did not in
     /// time; dial it there over uTP.
     DialKadSource {
         user_hash: Md4Hash,
         udp: SocketAddr,
         crypt: u8,
+    },
+    /// The listed servers that take the cross-server callback with their
+    /// key for our IP, and those whose key we lack.
+    SetForeignServers {
+        usable: std::collections::HashSet<SocketAddr>,
+        keyless: std::collections::HashSet<SocketAddr>,
     },
     /// The server we are on and whether it runs the hole punch (none: on
     /// none).
@@ -1230,6 +1250,13 @@ pub async fn run_with(
                         }
                         _ => Vec::new(),
                     },
+                    Some(Command::CrossServerHeld { server, low_id }) => {
+                        queue.cross_server_held(server, low_id, now);
+                        Vec::new()
+                    }
+                    Some(Command::CrossServerDial { server, low_id, udp, hash, crypt }) => {
+                        queue.cross_server_dial(server, low_id, udp, hash, crypt, now)
+                    }
                     Some(Command::DialKadSource { user_hash, udp, crypt }) => {
                         queue.dial_kad_source(user_hash, udp, crypt, now)
                     }
@@ -1238,6 +1265,10 @@ pub async fn run_with(
                     }
                     Some(Command::SetServer(s)) => {
                         queue.set_server(s);
+                        Vec::new()
+                    }
+                    Some(Command::SetForeignServers { usable, keyless }) => {
+                        queue.set_foreign_servers(usable, keyless);
                         Vec::new()
                     }
                     Some(Command::HolePunchHeld(id)) => {

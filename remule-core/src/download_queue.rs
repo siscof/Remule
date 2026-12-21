@@ -131,8 +131,21 @@ enum Dead {
 }
 
 /// A source's `CDeadSourceKey`: its address (a HighID's ID is its IP).
+/// A cross-server request held back is asked again this soon.
+pub const CROSS_SERVER_RETRY: Duration = Duration::from_secs(30);
+
 fn dead_key(ep: &Endpoint) -> DeadKey {
-    DeadKey::of_addr(ep.addr)
+    // A LowID means something only on its server: keyed by both.
+    match (ep.low_id, ep.low_server) {
+        (Some(id), Some(std::net::SocketAddr::V4(srv))) => DeadKey {
+            id,
+            tcp_port: ep.addr.port(),
+            kad_port: 0,
+            server_ip: u32::from_le_bytes(srv.ip().octets()),
+            ipv6: None,
+        },
+        _ => DeadKey::of_addr(ep.addr),
+    }
 }
 
 impl Endpoint {
@@ -271,6 +284,29 @@ impl Endpoint {
 
     /// A source from source exchange; `None` for a LowID.
     pub fn from_exchange(s: &ExchangedSource) -> Option<Endpoint> {
+        Self::from_exchange_as(s, |_| false)
+    }
+
+    /// [`Endpoint::from_exchange`], a LowID kept, named by its ID within
+    /// 0.0.0.0/8 and bound to its server, when `keep` says that server can
+    /// reach it (`ShouldKeepLowIdServerSource`).
+    pub fn from_exchange_as(
+        s: &ExchangedSource,
+        keep: impl Fn(SocketAddr) -> bool,
+    ) -> Option<Endpoint> {
+        if s.is_low_id() && s.id != 0 && s.port != 0 && keep(SocketAddr::V4(s.server)) {
+            return Some(Endpoint {
+                addr: SocketAddrV4::new(Ipv4Addr::from(s.id), s.port).into(),
+                user_hash: s.user_hash,
+                crypt: s.crypt_options.unwrap_or(0) & 0x07,
+                buddy: None,
+                direct_udp: None,
+                natt: None,
+                utp: false,
+                low_id: Some(s.id),
+                low_server: Some(SocketAddr::V4(s.server)),
+            });
+        }
         Some(Endpoint {
             addr: SocketAddrV4::new(s.ip()?, s.port).into(),
             user_hash: s.user_hash,
@@ -454,6 +490,14 @@ pub struct QueueConfig {
     /// Others can connect to us (`!IsFirewalled`): firewalled Kad sources
     /// can be asked, through their buddy, to connect.
     pub reachable: bool,
+    /// Listed servers that take a NAT callback request from a client of
+    /// another server (`SRV_UDPFLG_FOREIGN_NAT_CALLBACK`) and gave us their
+    /// UDP key for our IP: their LowID sources are kept while we are
+    /// firewalled, reached by the cross-server callback.
+    pub foreign_servers: std::collections::HashSet<SocketAddr>,
+    /// Listed ones of those whose key we lack: a LowID source of theirs is
+    /// dropped, and their key wanted ([`Report::ServerKeyWanted`]).
+    pub foreign_keyless: std::collections::HashSet<SocketAddr>,
     /// The NAT-T transports we serve (`ServedNatTTransports`): while we
     /// cannot be reached, a firewalled Kad source with a buddy is asked
     /// for a Kad buddy rendezvous over one of them.
@@ -498,6 +542,8 @@ impl QueueConfig {
             our_public_ip: None,
             reachable: false,
             natt_transports: 0,
+            foreign_servers: Default::default(),
+            foreign_keyless: Default::default(),
         }
     }
 }
@@ -613,6 +659,20 @@ pub enum Report {
         buddy: SocketAddrV4,
         buddy_id: [u8; 16],
         file: Md4Hash,
+    },
+    /// A LowID source of another listed server is due: ask that server
+    /// for a cross-server callback (`OP_NAT_CALLBACKREQUEST`, requester ID
+    /// 0); `user_hash` and `crypt` as source exchange gave them.
+    CrossServerRequest {
+        low_id: u32,
+        server: SocketAddr,
+        user_hash: Option<Md4Hash>,
+        crypt: u8,
+    },
+    /// A LowID source of this listed server came while we lack its UDP
+    /// key: recover it (`RecoverServerKeyUDP`), so later ones are kept.
+    ServerKeyWanted {
+        server: SocketAddr,
     },
     /// A type 6 Kad source is due while we cannot be reached and both
     /// serve `transports`: ask it directly (`OP_DIRECTCALLBACKREQ` with
@@ -853,6 +913,8 @@ struct Source {
     /// Hole punch rounds asked for a LowID source without a connection
     /// (`SourceRetryPolicy::LowToLowRoundDelay`).
     punch_rounds: u32,
+    /// A round held back is due again then, whatever the reask.
+    retry_at: Option<Instant>,
     /// A UDP reask went out unanswered (`m_bUDPPending`).
     udp_pending: bool,
     /// It said its queue is full (`IsRemoteQueueFull`).
@@ -1371,7 +1433,22 @@ impl DownloadQueue {
         crypt: Option<u8>,
         now: Instant,
     ) -> Vec<Action> {
-        self.dial_low_id(low_id, udp, hash, crypt, false, now)
+        let server = self.config.server.map(|(a, _)| a);
+        self.dial_low_id(server, low_id, udp, hash, crypt, false, now)
+    }
+
+    /// A cross-server callback's answer: the LowID source `low_id` of
+    /// `server` (another than ours) is dialled over uTP at `udp`.
+    pub fn cross_server_dial(
+        &mut self,
+        server: SocketAddr,
+        low_id: u32,
+        udp: SocketAddr,
+        hash: Md4Hash,
+        crypt: Option<u8>,
+        now: Instant,
+    ) -> Vec<Action> {
+        self.dial_low_id(Some(server), low_id, udp, hash, crypt, false, now)
     }
 
     /// A firewalled Kad source reached by a NAT-T rendezvous: dialled over
@@ -1431,6 +1508,29 @@ impl DownloadQueue {
         out
     }
 
+    /// The servers whose LowID sources the cross-server callback reaches,
+    /// and those whose key we lack ([`QueueConfig::foreign_servers`]).
+    pub fn set_foreign_servers(
+        &mut self,
+        usable: std::collections::HashSet<SocketAddr>,
+        keyless: std::collections::HashSet<SocketAddr>,
+    ) {
+        self.config.foreign_servers = usable;
+        self.config.foreign_keyless = keyless;
+    }
+
+    /// Whether a LowID source of `server` is kept: we are firewalled with
+    /// NAT-T, and the server is ours with a LowID path, or a usable foreign
+    /// one.
+    pub fn keeps_low_id_of(&self, server: SocketAddr) -> bool {
+        let ours = self.config.ours.id;
+        let firewalled = (ours != 0 && ours < 0x0100_0000) || !self.config.reachable;
+        firewalled
+            && self.config.natt_transports != 0
+            && (self.config.server == Some((server, true))
+                || self.config.foreign_servers.contains(&server))
+    }
+
     /// We serve these NAT-T transports ([`QueueConfig::natt_transports`]).
     pub fn set_natt_transports(&mut self, t: u8) {
         self.config.natt_transports = t;
@@ -1447,11 +1547,14 @@ impl DownloadQueue {
         crypt: Option<u8>,
         now: Instant,
     ) -> Vec<Action> {
-        self.dial_low_id(low_id, udp, hash, crypt, true, now)
+        let server = self.config.server.map(|(a, _)| a);
+        self.dial_low_id(server, low_id, udp, hash, crypt, true, now)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dial_low_id(
         &mut self,
+        server: Option<SocketAddr>,
         low_id: u32,
         udp: SocketAddr,
         hash: Md4Hash,
@@ -1459,7 +1562,6 @@ impl DownloadQueue {
         replace: bool,
         now: Instant,
     ) -> Vec<Action> {
-        let server = self.config.server.map(|(a, _)| a);
         let Some(id) = self
             .sources
             .iter()
@@ -1520,6 +1622,17 @@ impl DownloadQueue {
         for s in self.sources.values_mut() {
             if s.endpoint.low_id == Some(low_id) {
                 s.punch_rounds = s.punch_rounds.saturating_sub(1);
+            }
+        }
+    }
+
+    /// The cross-server request for `server`'s LowID `low_id` did not leave
+    /// (paced, capped, or the key missing): asked again in 30 s, not a
+    /// whole reask later.
+    pub fn cross_server_held(&mut self, server: SocketAddr, low_id: u32, now: Instant) {
+        for s in self.sources.values_mut() {
+            if s.endpoint.low_id == Some(low_id) && s.endpoint.low_server == Some(server) {
+                s.retry_at = Some(now + CROSS_SERVER_RETRY);
             }
         }
     }
@@ -2525,9 +2638,10 @@ impl DownloadQueue {
         {
             return false;
         }
+        // A LowID's address names it only on its server.
         if let Some(s) = self.sources.values_mut().find(|s| {
             s.file == file
-                && (s.endpoint.addr == ep.addr
+                && ((s.endpoint.addr == ep.addr && s.endpoint.low_server == ep.low_server)
                     || (ep.user_hash.is_some() && s.endpoint.user_hash == ep.user_hash))
         }) {
             if s.endpoint.user_hash.is_none() {
@@ -2572,6 +2686,7 @@ impl DownloadQueue {
                 callback_unanswered: false,
                 callback_other_layout: false,
                 punch_rounds: 0,
+                retry_at: None,
                 file_name: None,
                 rating: 0,
                 comment: String::new(),
@@ -2817,6 +2932,9 @@ impl DownloadQueue {
         if s.conn.is_some() {
             return false;
         }
+        if s.retry_at.is_some_and(|t| now >= t) {
+            return true;
+        }
         let wait = match s.state {
             SourceState::NoNeededParts => self.config.reask * 2,
             // `LowToLowRoundDelay`: the reask time, doubled for each round
@@ -2929,11 +3047,12 @@ impl DownloadQueue {
         // (asking it for several files over parallel connections confuses
         // it): a peer that is a source of several files is asked for one at
         // a time.
-        let mut busy: Vec<SocketAddr> = self
+        // A LowID is a peer only with its server.
+        let mut busy: Vec<(SocketAddr, Option<SocketAddr>)> = self
             .sources
             .values()
             .filter(|s| s.conn.is_some())
-            .map(|s| s.endpoint.addr)
+            .map(|s| (s.endpoint.addr, s.endpoint.low_server))
             .collect();
         let mut started = 0;
         for (_, _, id) in due {
@@ -2941,7 +3060,8 @@ impl DownloadQueue {
                 break;
             }
             let addr = self.sources[&id].endpoint.addr;
-            if busy.contains(&addr) {
+            let peer = (addr, self.sources[&id].endpoint.low_server);
+            if busy.contains(&peer) {
                 continue;
             }
             // `TooManySockets`: more opened in these five seconds than
@@ -2965,7 +3085,7 @@ impl DownloadQueue {
             if !self.asks.get(&addr).is_none_or(|a| ask_allowed(a, now)) {
                 continue;
             }
-            busy.push(addr);
+            busy.push(peer);
             started += 1;
             // A source that takes UDP only (`SupportsDirectUDPCallback`):
             // ask it to connect to us, if it can (we are reachable, and have
@@ -3030,8 +3150,26 @@ impl DownloadQueue {
                     .config
                     .server
                     .filter(|(srv, _)| Some(*srv) == self.sources[&id].endpoint.low_server);
+                // Another listed server that takes the cross-server
+                // callback: an odd LowID of it is asked there.
+                let foreign = self.sources[&id]
+                    .endpoint
+                    .low_server
+                    .filter(|srv| on_its_server.is_none() && self.keeps_low_id_of(*srv))
+                    .filter(|srv| self.config.foreign_servers.contains(srv))
+                    .filter(|_| low_id & 1 == 1);
                 let s = self.sources.get_mut(&id).unwrap();
                 s.last_asked = Some(now);
+                s.retry_at = None;
+                if let Some(server) = foreign {
+                    out.push(Action::Report(Report::CrossServerRequest {
+                        low_id,
+                        server,
+                        user_hash: s.endpoint.user_hash,
+                        crypt: s.endpoint.crypt,
+                    }));
+                    continue;
+                }
                 match on_its_server {
                     Some(_) if ours >= 0x0100_0000 => {
                         out.push(Action::Report(Report::CallbackRequest { low_id }));
@@ -3612,6 +3750,18 @@ impl DownloadQueue {
         let mut aich_answered = false;
         let mut starved = None;
         let mut exchanged = Vec::new();
+        let mut wanted_keys: Vec<SocketAddr> = Vec::new();
+        // The servers whose LowID sources we keep, and those whose key we
+        // would need for that.
+        let keep_low: std::collections::HashSet<SocketAddr> = self
+            .config
+            .foreign_servers
+            .iter()
+            .copied()
+            .chain(self.config.server.filter(|(_, p)| *p).map(|(a, _)| a))
+            .filter(|a| self.keeps_low_id_of(*a))
+            .collect();
+        let keyless = self.config.foreign_keyless.clone();
         for ev in output.events {
             let Some(s) = self.sources.get_mut(&sid) else {
                 break;
@@ -3693,7 +3843,14 @@ impl DownloadQueue {
                 Event::SourcesRequested => e.last_sources_asked = Some(now),
                 Event::Sources(list) => {
                     s.last_source_answer = Some(now);
-                    exchanged.extend(list.iter().filter_map(Endpoint::from_exchange));
+                    for x in list.iter() {
+                        if x.is_low_id() && keyless.contains(&SocketAddr::V4(x.server)) {
+                            wanted_keys.push(SocketAddr::V4(x.server));
+                        }
+                    }
+                    exchanged.extend(list.iter().filter_map(|x| {
+                        Endpoint::from_exchange_as(x, |srv| keep_low.contains(&srv))
+                    }));
                 }
                 Event::AichFileHash(root) => {
                     s.aich_root = Some(root);
@@ -3756,6 +3913,11 @@ impl DownloadQueue {
         }
         for ep in exchanged {
             self.add_source_into(file, ep, Origin::SourceExchange, now, out);
+        }
+        wanted_keys.sort();
+        wanted_keys.dedup();
+        for server in wanted_keys {
+            out.push(Action::Report(Report::ServerKeyWanted { server }));
         }
         if let Some(reason) = closed {
             if reason != CloseReason::Disconnected {

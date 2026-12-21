@@ -660,8 +660,7 @@ async fn natt_dial_utp_first(
     if plan.first() != Some(&Transport::Utp) {
         return natt_dial_in_order(t, plan).await;
     }
-    let dial = t.utp.as_ref()?.dial(t.addr);
-    tokio::pin!(dial);
+    let utp_carrier = t.utp.as_ref()?;
     // CAPS while the SYN is out, and the answer watched.
     let watch = async {
         let (Some(d), Some(peer), true) = (&t.dial, t.peer, quic_ok && state == Quic::Unknown)
@@ -686,13 +685,17 @@ async fn natt_dial_utp_first(
             }
         }
     };
-    tokio::select! {
-        r = &mut dial => {
-            if let Ok(s) = r {
-                return Some((Box::new(s), "uTP"));
-            }
+    // The SYN's dial lives in this block alone: dropped (and with it its
+    // resends) before any QUIC dial, so one dial at a time is in flight.
+    let won = {
+        let dial = utp_carrier.dial(t.addr);
+        tokio::select! {
+            r = dial => r.ok(),
+            _ = watch => None,
         }
-        _ = watch => {}
+    };
+    if let Some(s) = won {
+        return Some((Box::new(s), "uTP"));
     }
     let (state, _) = known();
     let rest = order_utp_first(state, false, peer_known, quic_ok, false);

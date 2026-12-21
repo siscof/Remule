@@ -216,6 +216,9 @@ enum Command {
         /// NatTPreferredTransport 1; QUIC first by default).
         #[arg(long)]
         natt_utp_first: bool,
+        /// Log debug lines too (aMule's VerboseDebug).
+        #[arg(long)]
+        debug_log: bool,
         /// Seconds before asking a source again (aMule's SourceReaskMinutes,
         /// 15 minutes); a queued source is asked over UDP 20 s before.
         /// Peers ban a client that asks within about 10 minutes.
@@ -444,13 +447,26 @@ fn default_config_dir() -> Option<PathBuf> {
 fn main() -> ExitCode {
     // The client and Kad log through `tracing`: print their lines as the
     // tool always has, bare on stdout.
+    let cli = Cli::parse();
+    // `download --debug-log`: debug lines too (the uTP library's with them).
+    let debug = matches!(
+        &cli.command,
+        Command::Download {
+            debug_log: true,
+            ..
+        }
+    );
     tracing_subscriber::fmt()
         .without_time()
         .with_target(false)
         .with_level(false)
         .with_writer(std::io::stdout)
+        .with_max_level(if debug {
+            tracing_subscriber::filter::LevelFilter::DEBUG
+        } else {
+            tracing_subscriber::filter::LevelFilter::INFO
+        })
         .init();
-    let cli = Cli::parse();
     match cli.command {
         Command::Hash {
             files,
@@ -538,6 +554,7 @@ fn main() -> ExitCode {
             reachable,
             allow_lan,
             natt_utp_first,
+            debug_log,
             reask,
             show_shares,
             proxy,
@@ -564,6 +581,7 @@ fn main() -> ExitCode {
             reachable,
             allow_lan,
             natt_utp_first,
+            debug_log,
             reask,
             show_shares,
             proxy,

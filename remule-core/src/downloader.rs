@@ -800,9 +800,13 @@ async fn conn_task(
         let h: String = p.payload.iter().map(|b| format!("{b:02x}")).collect();
         format!(" {h}")
     };
-    let peer = match &how_addr {
-        Some(a) => a.to_string(),
-        None => format!("conn {conn}"),
+    // A NAT-T stream's lines name their carrier and connection
+    // ("1.2.3.4:4672/uTP#7"): a callback can leave two streams to one
+    // endpoint.
+    let peer = match (&how_addr, carrier) {
+        (Some(a), "TCP") => a.to_string(),
+        (Some(a), c) => format!("{a}/{c}#{conn}"),
+        (None, _) => format!("conn {conn}"),
     };
     let write = async {
         while let Some(p) = rx.recv().await {

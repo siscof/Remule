@@ -173,11 +173,6 @@ pub enum Command {
         hash: Md4Hash,
         crypt: Option<u8>,
     },
-    /// Dial the NAT-T source `user_hash` over QUIC at `udp`.
-    DialQuic {
-        user_hash: Md4Hash,
-        udp: SocketAddr,
-    },
     /// A Kad source's rendezvous: it punched from `udp`, or did not in
     /// time; dial it there over uTP.
     DialKadSource {
@@ -299,6 +294,14 @@ pub enum Command {
     },
     /// Hang up, save the files, and return the queue.
     Shutdown,
+}
+
+/// The transport choice's shared state: the EAQC capability cache, and
+/// where to ask for a CAPS to be sent (to an endpoint, the peer of a hash).
+#[derive(Debug, Clone)]
+pub struct NattDial {
+    pub caps: Arc<std::sync::Mutex<crate::quic_caps::QuicCaps>>,
+    pub caps_out: mpsc::UnboundedSender<(SocketAddr, Md4Hash)>,
 }
 
 /// What [`Command::File`] does.
@@ -440,8 +443,11 @@ pub struct DownloaderConfig {
     /// reached by NAT traversal ([`Action::ConnectUtp`]), and streams
     /// expected peers open (none: no uTP).
     pub utp: Option<Arc<UtpCarrier>>,
-    /// The QUIC carrier ([`Action::ConnectQuic`], and streams taken).
+    /// The QUIC carrier (NAT-T dials over QUIC, and streams taken).
     pub quic: Option<Arc<remule_net::quic::QuicCarrier>>,
+    /// What the transport choice of a NAT-T dial consults
+    /// ([`Action::ConnectUtp`]): without it, uTP only.
+    pub natt_dial: Option<NattDial>,
     /// The message filter, at start.
     pub chat: crate::chat::ChatPrefs,
     /// Our friends (the application keeps the list up to date).
@@ -461,6 +467,7 @@ impl DownloaderConfig {
             egress: Default::default(),
             utp: None,
             quic: None,
+            natt_dial: None,
             chat: Default::default(),
             friends: Default::default(),
         }
@@ -520,11 +527,82 @@ fn send_priority(p: &Packet) -> Priority {
 enum How {
     /// To this address, leaving as the egress says.
     Outgoing(SocketAddr, Handshake, remule_net::Egress),
-    /// To this UDP endpoint, over uTP.
-    OutgoingUtp(SocketAddr, Handshake, Arc<UtpCarrier>),
-    /// To this UDP endpoint, over QUIC, the peer of this hash.
-    OutgoingQuic(SocketAddr, Md4Hash, Arc<remule_net::quic::QuicCarrier>),
+    /// A NAT-T dial to this UDP endpoint: QUIC or uTP, as chosen.
+    OutgoingNatt(NattTarget),
     Incoming(Incoming, Handshake),
+}
+
+/// A NAT-T dial's target and what it may use.
+struct NattTarget {
+    addr: SocketAddr,
+    peer: Option<Md4Hash>,
+    utp: Option<Arc<UtpCarrier>>,
+    quic: Option<Arc<remule_net::quic::QuicCarrier>>,
+    dial: Option<NattDial>,
+}
+
+/// `TryNatTDial`: the transports in the order the choice gives, each at
+/// most once; an unknown peer is asked with CAPS (three times, 500 ms
+/// apart) and waited for 1.5 s first; a failed QUIC dial cools the peer
+/// down for 30 s and goes on with the next.
+async fn natt_dial(t: NattTarget) -> Option<Box<dyn PeerIo>> {
+    use crate::quic_caps::{order, Quic, Transport, CAPS_EVERY, CAPS_SENDS, CAPS_WAIT};
+    let state = |d: &Option<NattDial>| match (d, t.peer) {
+        (Some(d), Some(p)) => d
+            .caps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .quic(&p, Instant::now()),
+        _ => Quic::Unknown,
+    };
+    let (quic_ok, utp_ok) = (t.quic.is_some() && t.dial.is_some(), t.utp.is_some());
+    let peer_known = t.peer.is_some();
+    let plan = match order(state(&t.dial), peer_known, quic_ok, utp_ok, false) {
+        Some(p) => p,
+        None => {
+            let (d, peer) = (t.dial.as_ref().unwrap(), t.peer.unwrap());
+            let started = Instant::now();
+            for i in 0..CAPS_SENDS {
+                let _ = d.caps_out.send((t.addr, peer));
+                tokio::time::sleep(CAPS_EVERY).await;
+                if state(&t.dial) != Quic::Unknown || i + 1 == CAPS_SENDS {
+                    break;
+                }
+            }
+            while state(&t.dial) == Quic::Unknown && started.elapsed() < CAPS_WAIT {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            order(state(&t.dial), peer_known, quic_ok, utp_ok, true).unwrap_or_default()
+        }
+    };
+    for tr in plan {
+        match tr {
+            Transport::Quic => {
+                let (q, peer) = (t.quic.as_ref()?, t.peer?);
+                // An answer that came meanwhile may say it serves none.
+                if matches!(state(&t.dial), Quic::Incompatible | Quic::CoolingDown) {
+                    continue;
+                }
+                match q.dial(t.addr, peer).await {
+                    Ok(s) => return Some(Box::new(s)),
+                    Err(_) => {
+                        if let Some(d) = &t.dial {
+                            d.caps
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .cool(peer, Instant::now());
+                        }
+                    }
+                }
+            }
+            Transport::Utp => {
+                if let Ok(s) = t.utp.as_ref()?.dial(t.addr).await {
+                    return Some(Box::new(s));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// A connection taken: over TCP, or a uTP stream from an expected peer.
@@ -560,7 +638,8 @@ async fn conn_task(
     obfuscated: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let how_addr = match &how {
-        How::Outgoing(a, ..) | How::OutgoingUtp(a, ..) | How::OutgoingQuic(a, ..) => Some(*a),
+        How::Outgoing(a, ..) => Some(*a),
+        How::OutgoingNatt(t) => Some(t.addr),
         How::Incoming(s, _) => s.peer(),
     };
     let tcp = |s: TcpStream| -> Box<dyn PeerIo> {
@@ -577,17 +656,10 @@ async fn conn_task(
                 }
             }
         }
-        How::OutgoingUtp(addr, hs, carrier) => match carrier.dial(addr).await {
-            Ok(s) => (Box::new(s), hs, true),
-            Err(_) => {
-                let _ = events.send(NetEvent::Closed(conn));
-                return;
-            }
-        },
-        // No obfuscation handshake on QUIC either: TLS protects it.
-        How::OutgoingQuic(addr, peer, carrier) => match carrier.dial(addr, peer).await {
-            Ok(s) => (Box::new(s), Handshake::Plain, true),
-            Err(_) => {
+        // Neither transport runs the obfuscation handshake.
+        How::OutgoingNatt(t) => match natt_dial(t).await {
+            Some(s) => (s, Handshake::Plain, true),
+            None => {
                 let _ = events.send(NetEvent::Closed(conn));
                 return;
             }
@@ -731,9 +803,17 @@ pub async fn run_with(
     }
     let own_hash = queue.config().ours.user_hash;
     // What NAT-T we serve: uTP while its carrier runs.
-    if config.utp.is_some() {
-        queue.set_natt_transports(ed2k_peer::natt::transport::UTP);
-    }
+    queue.set_natt_transports(
+        (if config.utp.is_some() {
+            ed2k_peer::natt::transport::UTP
+        } else {
+            0
+        }) | (if config.quic.is_some() {
+            ed2k_peer::natt::transport::QUIC
+        } else {
+            0
+        }),
+    );
     let mut buddies = Buddies::new(queue.config().ours.clone());
     let mut udp_checks = UdpChecks::new(queue.config().ours.clone());
     let mut chat = crate::chat::Chat::new(config.chat.clone());
@@ -1280,9 +1360,6 @@ pub async fn run_with(
                     Some(Command::CrossServerDial { server, low_id, udp, hash, crypt }) => {
                         queue.cross_server_dial(server, low_id, udp, hash, crypt, now)
                     }
-                    Some(Command::DialQuic { user_hash, udp }) => {
-                        queue.dial_natt_source(user_hash, udp, 0x01, true, now)
-                    }
                     Some(Command::DialKadSource { user_hash, udp, crypt }) => {
                         queue.dial_kad_source(user_hash, udp, crypt, now)
                     }
@@ -1356,7 +1433,7 @@ pub async fn run_with(
                     }
                     Some(Command::SetOurId { id, public_ip }) => {
                         queue.set_our_id(id, public_ip);
-                        let misc = mod_misc_options(id, queue.config().reachable, config.utp.is_some());
+                        let misc = mod_misc_options(id, queue.config().reachable, queue.config().natt_transports);
                         queue.set_mod_misc_options(misc);
                         if let Some(up) = uploader.as_mut() {
                             up.set_our_id(id);
@@ -1393,7 +1470,7 @@ pub async fn run_with(
                     }
                     Some(Command::SetReachable(r)) => {
                         queue.set_reachable(r);
-                        let misc = mod_misc_options(queue.config().ours.id, r, config.utp.is_some());
+                        let misc = mod_misc_options(queue.config().ours.id, r, queue.config().natt_transports);
                         queue.set_mod_misc_options(misc);
                         if let Some(up) = uploader.as_mut() {
                             up.set_mod_misc_options(misc);
@@ -1566,38 +1643,29 @@ pub async fn run_with(
                     conn,
                     addr,
                     obfuscate_for,
+                    peer,
                 } => {
-                    // No obfuscation handshake on uTP: the datagrams are
-                    // obfuscated with the peer's hash instead.
-                    let hs = Handshake::Plain;
-                    match &config.utp {
-                        Some(c) => {
-                            utp_conns.insert(conn);
-                            if let Some(h) = obfuscate_for {
-                                c.key(addr, h);
-                            }
-                            peer_addrs.insert(conn, addr);
-                            spawn(conn, How::OutgoingUtp(addr, hs, c.clone()), &mut conns);
-                        }
-                        // No uTP carrier: the dial fails at once.
-                        None => {
-                            let _ = net_tx.send(NetEvent::Closed(conn));
-                        }
-                    }
-                }
-                Action::ConnectQuic { conn, addr, peer } => match &config.quic {
-                    Some(q) => {
+                    // No obfuscation handshake on uTP or QUIC: the datagrams
+                    // are obfuscated with the peer's hash instead.
+                    if config.utp.is_none() && config.quic.is_none() {
+                        // No carrier: the dial fails at once.
+                        let _ = net_tx.send(NetEvent::Closed(conn));
+                    } else {
                         utp_conns.insert(conn);
-                        if let Some(u) = &config.utp {
-                            u.key(addr, peer);
+                        if let (Some(c), Some(h)) = (&config.utp, obfuscate_for) {
+                            c.key(addr, h);
                         }
                         peer_addrs.insert(conn, addr);
-                        spawn(conn, How::OutgoingQuic(addr, peer, q.clone()), &mut conns);
+                        let t = NattTarget {
+                            addr,
+                            peer,
+                            utp: config.utp.clone(),
+                            quic: config.quic.clone(),
+                            dial: config.natt_dial.clone(),
+                        };
+                        spawn(conn, How::OutgoingNatt(t), &mut conns);
                     }
-                    None => {
-                        let _ = net_tx.send(NetEvent::Closed(conn));
-                    }
-                },
+                }
                 Action::Send { conn, packets } => {
                     if let Some(h) = conns.get(&conn) {
                         for p in packets {
@@ -1821,15 +1889,27 @@ fn incoming_hash_in_use(
 
 /// `MOD_MISCOPT_NAT_TRAVERSAL`: the hello bit that declares uTP NAT-T.
 pub const MOD_MISCOPT_NAT_TRAVERSAL: u32 = 0x02;
+/// `MOD_MISCOPT_NAT_TRAVERSAL_QUIC`: the one that declares QUIC NAT-T.
+pub const MOD_MISCOPT_NAT_TRAVERSAL_QUIC: u32 = 0x10;
 
 /// `LocalAdvertisedModMiscOptions`: our hello declares the NAT-T transports
 /// we serve only while firewalled: a LowID, or not reachable at all (a
 /// Kad-only session behind a NAT has no ID); a HighID is reached over
-/// TCP. eMuleAI asks for a file on a uTP stream only from a peer whose
-/// hello declares uTP.
-pub fn mod_misc_options(our_id: u32, reachable: bool, utp: bool) -> Option<u32> {
+/// TCP. eMuleAI asks for a file on a uTP or QUIC stream only from a peer
+/// whose hello declares that transport. `natt`: the transports we serve
+/// (`0x80` uTP, `0x40` QUIC).
+pub fn mod_misc_options(our_id: u32, reachable: bool, natt: u8) -> Option<u32> {
     let low = our_id != 0 && our_id < 0x0100_0000;
-    (utp && our_id < 0x0100_0000 && (low || !reachable)).then_some(MOD_MISCOPT_NAT_TRAVERSAL)
+    let bits = (if natt & ed2k_peer::natt::transport::UTP != 0 {
+        MOD_MISCOPT_NAT_TRAVERSAL
+    } else {
+        0
+    }) | (if natt & ed2k_peer::natt::transport::QUIC != 0 {
+        MOD_MISCOPT_NAT_TRAVERSAL_QUIC
+    } else {
+        0
+    });
+    (bits != 0 && our_id < 0x0100_0000 && (low || !reachable)).then_some(bits)
 }
 
 /// [`Report::Ipv6Hello`] for a hello (inbound) or a hello answer (to our

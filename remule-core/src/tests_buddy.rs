@@ -528,6 +528,29 @@ fn a_rendezvous_request_end_to_end() {
     assert_eq!(request.transports(), transport::UTP);
     assert_eq!(request.connect_options & 0x20, 0, "no endpoint hint asked");
     assert_eq!(request.tail, Some((Ipv4Addr::UNSPECIFIED, 4672, 1)));
+    let quic = rendezvous_request(
+        buddy_addr,
+        [1; 16],
+        Md4Hash([0x55; 16]),
+        Md4Hash([0x44; 16]),
+        0x03,
+        0xC0,
+        None,
+        4672,
+    );
+    let Ok(UdpPacket::ReaskCallbackUdp { ping: qp, .. }) = UdpPacket::parse(&quic.payload, None)
+    else {
+        panic!()
+    };
+    assert_eq!(
+        ed2k_peer::natt::Rendezvous::parse(&qp)
+            .unwrap()
+            .tail
+            .unwrap()
+            .2,
+        2,
+        "QUIC served: named in the tail"
+    );
     // A buddy serving no node with that ID: the same bytes come back.
     let mut none = Buddies::new(ours());
     let a = none.relay_reask(me, id, &ping, t0);

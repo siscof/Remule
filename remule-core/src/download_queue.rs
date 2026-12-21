@@ -558,18 +558,14 @@ pub enum Action {
         obfuscate_for: Option<Md4Hash>,
     },
     /// [`Action::Connect`] over uTP, to this UDP endpoint.
+    /// A NAT-T dial of `addr`, a UDP endpoint: over QUIC or uTP, as the
+    /// transport choice goes (only one with the `peer`'s hash can use
+    /// QUIC); uTP datagrams obfuscated with `obfuscate_for`.
     ConnectUtp {
         conn: ConnId,
         addr: SocketAddr,
         obfuscate_for: Option<Md4Hash>,
-    },
-    /// Dial `addr`, a UDP endpoint, over QUIC in NAT-T frames, the peer
-    /// `peer` (its EAQN1 proof must name it); its datagrams obfuscated
-    /// with that hash.
-    ConnectQuic {
-        conn: ConnId,
-        addr: SocketAddr,
-        peer: Md4Hash,
+        peer: Option<Md4Hash>,
     },
     Send {
         conn: ConnId,
@@ -1469,18 +1465,6 @@ impl DownloadQueue {
         crypt: u8,
         now: Instant,
     ) -> Vec<Action> {
-        self.dial_natt_source(user_hash, udp, crypt, false, now)
-    }
-
-    /// [`DownloadQueue::dial_kad_source`], over QUIC (`quic`) or uTP.
-    pub fn dial_natt_source(
-        &mut self,
-        user_hash: Md4Hash,
-        udp: SocketAddr,
-        crypt: u8,
-        quic: bool,
-        now: Instant,
-    ) -> Vec<Action> {
         let Some(id) = self
             .sources
             .iter()
@@ -1520,18 +1504,11 @@ impl DownloadQueue {
         let obfuscate_for = (crypt & crypt::SUPPORTED != 0 && self.config.obfuscation.supported())
             .then_some(user_hash);
         self.opened_in_interval += 1;
-        out.push(if quic {
-            Action::ConnectQuic {
-                conn,
-                addr: udp,
-                peer: user_hash,
-            }
-        } else {
-            Action::ConnectUtp {
-                conn,
-                addr: udp,
-                obfuscate_for,
-            }
+        out.push(Action::ConnectUtp {
+            conn,
+            addr: udp,
+            obfuscate_for,
+            peer: Some(user_hash),
         });
         out
     }
@@ -1635,6 +1612,7 @@ impl DownloadQueue {
             conn,
             addr: udp,
             obfuscate_for,
+            peer: Some(hash).filter(|h| h.0 != [0; 16]),
         });
         out
     }
@@ -3287,6 +3265,7 @@ impl DownloadQueue {
                     conn,
                     addr: ep.addr,
                     obfuscate_for,
+                    peer: ep.user_hash,
                 }
             } else {
                 Action::Connect {

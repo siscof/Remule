@@ -1689,7 +1689,9 @@ pub async fn run(
         };
     // NAT traversal's QUIC, in the same NAT-T frames, outliving a rebound
     // port as the uTP carrier does.
-    let (quic, mut quic_out) = match (c.udp_port != 0)
+    // Only beside a uTP carrier: QUIC's datagram keys and every rendezvous
+    // path's arming live with it.
+    let (quic, mut quic_out) = match (c.udp_port != 0 && utp.is_some())
         .then(|| remule_net::quic::QuicCarrier::new(c.udp_port, c.user_hash))
     {
         Some(Ok((q, out))) => (Some(Arc::new(q)), Some(out)),
@@ -1700,7 +1702,9 @@ pub async fn run(
         None => (None, None),
     };
     // What the EAQC capability exchange knows.
-    let mut quic_caps = crate::quic_caps::QuicCaps::default();
+    let quic_caps: Arc<std::sync::Mutex<remule_core::quic_caps::QuicCaps>> = Arc::default();
+    // The CAPS a NAT-T dial asks for, to send.
+    let (caps_tx, mut caps_rx) = mpsc::unbounded_channel::<(SocketAddr, Md4Hash)>();
     // The client UDP port, Kad's too (`CClientUDPSocket`): reasks come and
     // go there.
     let (ed2k_udp_tx, mut ed2k_udp_rx) = mpsc::unbounded_channel();
@@ -1823,6 +1827,10 @@ pub async fn run(
     dc.egress = c.egress.clone();
     dc.utp = utp.clone();
     dc.quic = quic.clone();
+    dc.natt_dial = quic.as_ref().map(|_| remule_core::downloader::NattDial {
+        caps: quic_caps.clone(),
+        caps_out: caps_tx.clone(),
+    });
     dc.chat = c.chat.clone();
     // `CryptoPaddingLenght`: at most this much random padding in an
     // obfuscated handshake.
@@ -1920,7 +1928,10 @@ pub async fn run(
                     strict_aich_publishers: c.kad_strict_aich,
                     protocol10: c.kad_protocol10,
                     connect_options: c.obfuscation.connect_options(),
-                    natt_transports: crate::natt::served_natt_transports(utp.is_some()),
+                    natt_transports: crate::natt::served_natt_transports(
+                        utp.is_some(),
+                        quic.is_some(),
+                    ),
                     test_ips: c.test_ips.clone(),
                     egress: c.egress.clone(),
                     ip_filter: c.ip_filter.clone(),
@@ -2187,6 +2198,25 @@ pub async fn run(
                 }
             }
             // uTP's datagrams, framed and keyed for their peer.
+            // A CAPS a NAT-T dial waits on: obfuscated with the dialled peer's
+            // hash, never plain under "require obfuscation".
+            d = caps_rx.recv() => {
+                if let (Some((to @ SocketAddr::V4(to4), peer)), Some(p)) = (d, &udp_port) {
+                    let now = Instant::now();
+                    let opts = caps_options(utp.is_some(), quic.is_some());
+                    let req = quic_caps.lock().unwrap_or_else(|e| e.into_inner()).request(to, peer, c.user_hash, opts, now);
+                    key_ips.set_login_ip(public_ip);
+                    let ip = key_ips.for_peer(*to4.ip(), now);
+                    if ip.is_some() || !c.obfuscation.required() {
+                        let out = UdpOut {
+                            to: to4,
+                            payload: ed2k_peer::natt::frame(ed2k_peer::natt::frame::CAPS, &req.encode()),
+                            obfuscate_for: (c.obfuscation.supported() && ip.is_some()).then_some(peer),
+                        };
+                        p.send_ed2k(&out, ip).await;
+                    }
+                }
+            }
             // QUIC's datagrams, framed and keyed as uTP's: our key frame
             // ahead of a long-header packet, once per endpoint every 10 s.
             d = async { match &mut quic_out { Some(o) => o.recv().await, None => std::future::pending().await } } => {
@@ -2290,7 +2320,7 @@ pub async fn run(
                                     t.file,
                                     c.user_hash,
                                     c.obfuscation.connect_options(),
-                                    crate::natt::served_natt_transports(utp.is_some()),
+                                    crate::natt::served_natt_transports(utp.is_some(), quic.is_some()),
                                     public_ip,
                                     c.udp_port,
                                 );
@@ -2307,7 +2337,7 @@ pub async fn run(
                 let burst = natt.burst_due(now);
                 let unanswered = natt.wakes_unanswered(now);
                 if let (Some(s), Some(p)) = (&server, &udp_port) {
-                    let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), cmd: &cmd };
+                    let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), quic: quic.as_deref(), cmd: &cmd };
                     if burst {
                         let n = natt.next_counter();
                         send_keepalive(&k, p, n).await;
@@ -2320,7 +2350,7 @@ pub async fn run(
                 // requests, the reverses the pacer held.
                 let keep_open = natt.keep_open_due(now);
                 let route = server.as_ref().and_then(|s| {
-                    let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), cmd: &cmd };
+                    let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), quic: quic.as_deref(), cmd: &cmd };
                     nat_callback_route(&k)
                 });
                 // No way to the server: what waited for it is over.
@@ -2345,15 +2375,16 @@ pub async fn run(
                     }
                     if let Some(route) = route {
                         for t in copies.into_iter().chain(reverses) {
-                            send_nat_callback_request(p, route, t, our_id, utp.as_deref()).await;
+                            send_nat_callback_request(p, route, t, our_id, utp.as_deref(), quic.as_deref()).await;
                         }
                     }
                 }
                 for d in natt.dial_backs_due(now) {
                     // The peer's own dial came meanwhile: none owed.
-                    if utp.as_ref().is_some_and(|u| {
-                        u.syn_from(d.udp.ip(), crate::natt::EXPECTED_FOR + crate::natt::DIAL_BACK_AFTER)
-                    }) {
+                    let within = crate::natt::EXPECTED_FOR + crate::natt::DIAL_BACK_AFTER;
+                    if utp.as_ref().is_some_and(|u| u.syn_from(d.udp.ip(), within))
+                        || quic.as_ref().is_some_and(|q| q.initial_from(d.udp.ip(), within))
+                    {
                         continue;
                     }
                     let _ = cmd.send(Command::HolePunchDialBack { udp: d.udp, hash: d.hash, crypt: d.crypt.unwrap_or(0) });
@@ -2418,7 +2449,7 @@ pub async fn run(
                         if let Err(e) = std::fs::write(&tmp, &body).and_then(|()| std::fs::rename(&tmp, &file)) {
                             warn!("Failed to replace nodes.dat: {e}");
                         }
-                        match restart_kad(&c, udp_port.as_ref(), listening, utp.is_some(), Vec::new()).await {
+                        match restart_kad(&c, udp_port.as_ref(), listening, crate::natt::served_natt_transports(utp.is_some(), quic.is_some()), Vec::new()).await {
                             Ok(n) => {
                                 info!("[{:>5}s] Kad started from the new nodes.dat", t.as_secs());
                                 let _ = cmd.send(Command::SetKadId(Some(n.prefs.kad_id)));
@@ -2548,26 +2579,24 @@ pub async fn run(
                         if let Some((ty @ (ed2k_peer::natt::frame::CAPS | ed2k_peer::natt::frame::CAPS_ACK), body)) = split {
                             let now = Instant::now();
                             let from = SocketAddr::V4(d.from);
-                            if let Some(f) = ed2k_peer::natt::Eaqc::decode(body, c.user_hash) {
-                                if ty == ed2k_peer::natt::frame::CAPS_ACK {
-                                    quic_caps.take_ack(from, &f, now);
-                                } else if let Some(p) = &udp_port {
-                                    let announced = natt.vouched(from).is_some();
-                                    let refused = c.ip_filter.as_ref().is_some_and(|x| x.blocks_client(*d.from.ip()));
-                                    let ours = caps_options(utp.is_some(), false);
-                                    if let Some(ack) = quic_caps.answer(from, &f, c.user_hash, ours, announced, refused, now) {
-                                        key_ips.set_login_ip(public_ip);
-                                        let ip = key_ips.for_peer(*d.from.ip(), now);
-                                        let key = (f.sender.0 != [0; 16]).then_some(f.sender);
-                                        if (key.is_some() && ip.is_some()) || !c.obfuscation.required() {
-                                            let out = UdpOut {
-                                                to: d.from,
-                                                payload: ed2k_peer::natt::frame(ed2k_peer::natt::frame::CAPS_ACK, &ack.encode()),
-                                                obfuscate_for: key,
-                                            };
-                                            p.send_ed2k(&out, ip).await;
-                                        }
-                                    }
+                            let announced = natt.vouched(from).is_some();
+                            let refused = c.ip_filter.as_ref().is_some_and(|x| x.blocks_client(*d.from.ip()));
+                            let ours = caps_options(utp.is_some(), quic.is_some());
+                            let outcome = crate::natt::caps_frame(
+                                &mut quic_caps.lock().unwrap_or_else(|e| e.into_inner()),
+                                ty, body, from, c.user_hash, ours, announced, refused, now,
+                            );
+                            if let (crate::natt::CapsOutcome::Reply(ack), Some(p)) = (outcome, &udp_port) {
+                                key_ips.set_login_ip(public_ip);
+                                let ip = key_ips.for_peer(*d.from.ip(), now);
+                                let key = (ack.expected.0 != [0; 16]).then_some(ack.expected);
+                                if (key.is_some() && ip.is_some()) || !c.obfuscation.required() {
+                                    let out = UdpOut {
+                                        to: d.from,
+                                        payload: ed2k_peer::natt::frame(ed2k_peer::natt::frame::CAPS_ACK, &ack.encode()),
+                                        obfuscate_for: key,
+                                    };
+                                    p.send_ed2k(&out, ip).await;
                                 }
                             }
                             continue;
@@ -2632,7 +2661,7 @@ pub async fn run(
                         let ours = server_since.is_some_and(|(a, _)| a.ip() == std::net::IpAddr::V4(*d.from.ip()));
                         let paths = match &server {
                             Some(s) => {
-                                let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), cmd: &cmd };
+                                let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), quic: quic.as_deref(), cmd: &cmd };
                                 server_paths(&k)
                             }
                             None => crate::natt::ServerPaths::default(),
@@ -2655,7 +2684,7 @@ pub async fn run(
                                     debug!("[{:>5}s] cross-server callback from {}: {} at {}", start.elapsed().as_secs(), a.server, a.low_id, a.udp);
                                     natt.expect_cross(a.udp, a.hash, a.crypt, now);
                                     if let Some(u) = &utp {
-                                        u.expect(a.udp.ip(), Duration::from_secs(180));
+                                        expect_natt(Some(u), quic.as_deref(), a.udp, Some(a.hash));
                                         if a.crypt & 0x01 != 0 {
                                             u.key(a.udp, a.hash);
                                         }
@@ -2668,13 +2697,13 @@ pub async fn run(
                             continue;
                         }
                         if let (Some(f), Some(s), Some(p)) = (f, &server, &udp_port) {
-                            let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), cmd: &cmd };
+                            let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), quic: quic.as_deref(), cmd: &cmd };
                             match kind {
                                 crate::natt::ForwardKind::Drop(why) => debug!("callback from the server for {}: {why}", f.ip),
                                 crate::natt::ForwardKind::CrossTarget => {
                                     let now = Instant::now();
                                     if let (Some(udp), Some(u)) = (natt.cross_target(&f, c.obfuscation.required(), |a| rendezvous_refused(&c, a, now), now), &utp) {
-                                        u.expect(udp.ip(), Duration::from_secs(180));
+                                        expect_natt(Some(u), quic.as_deref(), udp, f.user_hash);
                                         if let (Some(h), true) = (f.user_hash, f.crypt.is_some_and(|c| c & 0x01 != 0)) {
                                             u.key(udp, h);
                                         }
@@ -2722,7 +2751,7 @@ pub async fn run(
                             // On a wake keepalive server, a fresh `0x9F` with
                             // each `0x60`: its port is what the server hands out.
                             if let (true, Some(p)) = (sent, &udp_port) {
-                                let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), cmd: &cmd };
+                                let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), quic: quic.as_deref(), cmd: &cmd };
                                 if wake_keepalive_active(&k) {
                                     let n = natt.next_counter();
                                     send_keepalive(&k, p, n).await;
@@ -2731,10 +2760,10 @@ pub async fn run(
                             sent
                         }
                         (Some(s), Some(p)) if callback_now => {
-                            let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), cmd: &cmd };
+                            let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), quic: quic.as_deref(), cmd: &cmd };
                             match nat_callback_route(&k) {
                                 Some(route) if natt.callback.request(*low_id, Instant::now()) => {
-                                    send_nat_callback_request(p, route, *low_id, our_id, utp.as_deref()).await;
+                                    send_nat_callback_request(p, route, *low_id, our_id, utp.as_deref(), quic.as_deref()).await;
                                     true
                                 }
                                 _ => false,
@@ -2756,7 +2785,7 @@ pub async fn run(
                     if utp.is_some() && !rendezvous_refused(&c, to, now) && natt.kad.start(t, now) {
                         natt.expect_kad(to, *user_hash, *crypt, now);
                         if let Some(u) = &utp {
-                            u.expect(to.ip(), Duration::from_secs(180));
+                            expect_natt(Some(u), quic.as_deref(), to, Some(*user_hash));
                             if crypt & 0x01 != 0 {
                                 u.key(to, *user_hash);
                             }
@@ -2773,7 +2802,7 @@ pub async fn run(
                     if utp.is_some() && !rendezvous_refused(&c, to, now) && natt.kad.start(t, now) {
                         natt.expect_kad(to, *user_hash, *crypt, now);
                         if let Some(u) = &utp {
-                            u.expect(to.ip(), Duration::from_secs(180));
+                            expect_natt(Some(u), quic.as_deref(), to, Some(*user_hash));
                             if crypt & 0x01 != 0 {
                                 u.key(to, *user_hash);
                             }
@@ -2790,7 +2819,7 @@ pub async fn run(
                     match a {
                         crate::natt::ServedAction::Punch(udp) => {
                             if let Some(u) = &utp {
-                                u.expect(udp.ip(), Duration::from_secs(180));
+                                expect_natt(Some(u), quic.as_deref(), udp, Some(*user_hash));
                                 if let Some(k) = key {
                                     u.key(udp, k);
                                 }
@@ -2811,7 +2840,7 @@ pub async fn run(
                 // is punched and dials us; or told why not.
                 if let Report::Rendezvous { from, request } = &r {
                     let now = Instant::now();
-                    let ours = crate::natt::served_natt_transports(utp.is_some());
+                    let ours = crate::natt::served_natt_transports(utp.is_some(), quic.is_some());
                     let a = natt.serve(
                         SocketAddr::V4(*from),
                         request.transports(),
@@ -2826,7 +2855,7 @@ pub async fn run(
                     match a {
                         crate::natt::ServedAction::Punch(udp) => {
                             if let Some(u) = &utp {
-                                u.expect(udp.ip(), Duration::from_secs(180));
+                                expect_natt(Some(u), quic.as_deref(), udp, Some(request.user_hash));
                                 if let Some(k) = key {
                                     u.key(udp, k);
                                 }
@@ -2869,7 +2898,7 @@ pub async fn run(
                             let bytes = ed2k_crypto::udp::encrypt_server(&plain, key, &mut rand::thread_rng());
                             p.add_server_key(*at.ip(), key);
                             if let Some(u) = &utp {
-                                u.open_for(crate::natt::OPEN_AFTER_CALLBACK_REQUEST);
+                                open_natt(Some(u), quic.as_deref(), crate::natt::OPEN_AFTER_CALLBACK_REQUEST);
                             }
                             p.send_raw(&bytes, SocketAddrV4::new(*at.ip(), port)).await;
                             debug!("[{:>5}s] cross-server callback asked of {at} for {low_id}", start.elapsed().as_secs());
@@ -3117,7 +3146,7 @@ pub async fn run(
                             crate::natt::InfoAction::Drop(_) => continue,
                         };
                         if let Some(u) = &utp {
-                            u.expect(udp.ip(), Duration::from_secs(180));
+                            expect_natt(Some(u), quic.as_deref(), udp, Some(hash));
                             if crypt.is_none_or(|c| c & 0x01 != 0) {
                                 u.key(udp, hash);
                             }
@@ -3129,14 +3158,14 @@ pub async fn run(
                     // that follows decides who dials.
                     Some(ServerEvent::NatCallbackRequested(f)) => {
                         if let (Some(s), Some(p)) = (&server, &udp_port) {
-                            let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), cmd: &cmd };
+                            let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), quic: quic.as_deref(), cmd: &cmd };
                             let kind = crate::natt::classify_forward(true, true, 27, f.requester_id, server_paths(&k), natt.callback.sent_recently(Instant::now()));
                             if let crate::natt::ForwardKind::Drop(why) = kind {
                                 debug!("[{:>5}s] callback from the server for {}: {why}", start.elapsed().as_secs(), f.ip);
                             } else if kind == crate::natt::ForwardKind::CrossTarget {
                                 let now = Instant::now();
                                 if let (Some(udp), Some(u)) = (natt.cross_target(&f, c.obfuscation.required(), |a| rendezvous_refused(&c, a, now), now), &utp) {
-                                    u.expect(udp.ip(), Duration::from_secs(180));
+                                    expect_natt(Some(u), quic.as_deref(), udp, f.user_hash);
                                     if let (Some(h), true) = (f.user_hash, f.crypt.is_some_and(|c| c & 0x01 != 0)) {
                                         u.key(udp, h);
                                     }
@@ -3148,7 +3177,7 @@ pub async fn run(
                                 let a = natt.wake(&f, |a| rendezvous_refused(&c, a, now), now);
                                 debug!("[{:>5}s] woken by the server for {}: {a:?}", start.elapsed().as_secs(), f.ip);
                                 if let (crate::natt::WakeAction::Punch(udp), Some(u)) = (a, &utp) {
-                                    u.expect(udp.ip(), Duration::from_secs(180));
+                                    expect_natt(Some(u), quic.as_deref(), udp, f.user_hash);
                                     if let (Some(h), true) = (f.user_hash, keyed) {
                                         u.key(udp, h);
                                     }
@@ -3242,7 +3271,7 @@ pub async fn run(
                         reach.kad_open = false;
                         log_reach(t, was, reach);
                         if c.reconnect {
-                            match restart_kad(&c, udp_port.as_ref(), listening, utp.is_some(), Vec::new()).await {
+                            match restart_kad(&c, udp_port.as_ref(), listening, crate::natt::served_natt_transports(utp.is_some(), quic.is_some()), Vec::new()).await {
                                 Ok(n) => {
                                     info!("[{:>5}s] Kad started again", t.as_secs());
                                     let _ = cmd.send(Command::SetKadId(Some(n.prefs.kad_id)));
@@ -3591,7 +3620,7 @@ pub async fn run(
                                     reach.kad_open = false;
                                     log_reach(t, was, reach);
                                 }
-                                Effect::StartKad => match restart_kad(&c, udp_port.as_ref(), listening, utp.is_some(), Vec::new()).await {
+                                Effect::StartKad => match restart_kad(&c, udp_port.as_ref(), listening, crate::natt::served_natt_transports(utp.is_some(), quic.is_some()), Vec::new()).await {
                                     Ok(n) => {
                                         info!("[{:>5}s] Kad started", t.as_secs());
                                         let _ = cmd.send(Command::SetKadId(Some(n.prefs.kad_id)));
@@ -3602,7 +3631,7 @@ pub async fn run(
                                 // BootstrapKad: started first if it is not running.
                                 Effect::BootstrapKad(a) => match &kad_node {
                                     Some(k) => k.handle.bootstrap(a).await,
-                                    None => match restart_kad(&c, udp_port.as_ref(), listening, utp.is_some(), vec![a]).await {
+                                    None => match restart_kad(&c, udp_port.as_ref(), listening, crate::natt::served_natt_transports(utp.is_some(), quic.is_some()), vec![a]).await {
                                         Ok(n) => {
                                             info!("[{:>5}s] Kad started, bootstrapping from {a}", t.as_secs());
                                             let _ = cmd.send(Command::SetKadId(Some(n.prefs.kad_id)));
@@ -3849,7 +3878,7 @@ pub async fn run(
                             kad_since = None;
                             next_kad_ask = None;
                             kad_searches.clear();
-                            match restart_kad(&c, udp_port.as_ref(), listening, utp.is_some(), Vec::new()).await {
+                            match restart_kad(&c, udp_port.as_ref(), listening, crate::natt::served_natt_transports(utp.is_some(), quic.is_some()), Vec::new()).await {
                                 Ok(n) => {
                                     info!("[{:>5}s] Kad started again on the new ports", t.as_secs());
                                     let _ = cmd.send(Command::SetKadId(Some(n.prefs.kad_id)));
@@ -4339,7 +4368,7 @@ pub async fn run(
                     if let Some(p) = &udp_port {
                         p.set_watched(natt.punched_ips());
                         let key = server.as_ref().filter(|s| s.info().nat_callback_active).and_then(|s| {
-                            let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), cmd: &cmd };
+                            let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), quic: quic.as_deref(), cmd: &cmd };
                             nat_callback_route(&k).map(|(to, key)| (*to.ip(), key))
                         });
                         // And the foreign servers a request of ours waits on.
@@ -4367,7 +4396,7 @@ pub async fn run(
                 // a uTP stream meanwhile.
                 if let (Some(u), Some(t)) = (&utp, direct_invite_until) {
                     if Instant::now() < t {
-                        u.open_for(Duration::from_secs(30));
+                        open_natt(Some(u), quic.as_deref(), Duration::from_secs(30));
                     } else {
                         direct_invite_until = None;
                     }
@@ -4378,7 +4407,7 @@ pub async fn run(
                 if Instant::now() >= next_key_check {
                     next_key_check = Instant::now() + Duration::from_secs(30);
                     if let (Some(s), Some((SocketAddr::V4(at), _))) = (&server, server_since) {
-                        let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), cmd: &cmd };
+                        let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), quic: quic.as_deref(), cmd: &cmd };
                         if s.info().nat_callback_active && nat_callback_route(&k).is_none() {
                             server_stats.recover_key(at, public_ip, u64::from(unix_now()), &mut server_list);
                         }
@@ -4393,7 +4422,7 @@ pub async fn run(
                         && c.udp_port != 0
                     {
                         if let Some(counter) = natt.keepalive_due(Instant::now()) {
-                            let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), cmd: &cmd };
+                            let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), quic: quic.as_deref(), cmd: &cmd };
                             send_keepalive(&k, p, counter).await;
                         }
                     }
@@ -4760,7 +4789,7 @@ pub async fn run(
                             c.obfuscation.connect_options()
                                 | match route {
                                     Some(remule_core::publish::SourceRoute::Open) | None => 0,
-                                    _ => crate::natt::served_natt_transports(utp.is_some()),
+                                    _ => crate::natt::served_natt_transports(utp.is_some(), quic.is_some()),
                                 },
                             unix_now().into(),
                         );
@@ -5049,7 +5078,7 @@ async fn restart_kad(
     c: &ClientConfig,
     port: Option<&UdpPort>,
     listening: bool,
-    utp: bool,
+    natt: u8,
     bootstrap: Vec<SocketAddrV4>,
 ) -> Result<kad::KadNode, String> {
     // `StartKad`: "Kad makes no sense without the Client-UDP socket".
@@ -5080,7 +5109,7 @@ async fn restart_kad(
                 strict_aich_publishers: c.kad_strict_aich,
                 protocol10: c.kad_protocol10,
                 connect_options: c.obfuscation.connect_options(),
-                natt_transports: crate::natt::served_natt_transports(utp),
+                natt_transports: natt,
                 test_ips: c.test_ips.clone(),
                 egress: c.egress.clone(),
                 ip_filter: c.ip_filter.clone(),
@@ -5153,6 +5182,7 @@ struct NatCallbackCtx<'a> {
     public_ip: Option<std::net::Ipv4Addr>,
     our_id: u32,
     utp: Option<&'a remule_net::utp::UtpCarrier>,
+    quic: Option<&'a remule_net::quic::QuicCarrier>,
     cmd: &'a mpsc::UnboundedSender<Command>,
 }
 
@@ -5265,6 +5295,38 @@ fn foreign_servers(
     (usable, keyless)
 }
 
+/// `ExpectNatTPeer` on both carriers: a uTP SYN or QUIC Initial taken from
+/// any port of `at`'s IP for 3 minutes; `hash`, when the rendezvous gave
+/// one, what that endpoint's QUIC proof must name.
+fn expect_natt(
+    utp: Option<&remule_net::utp::UtpCarrier>,
+    quic: Option<&remule_net::quic::QuicCarrier>,
+    at: SocketAddr,
+    hash: Option<Md4Hash>,
+) {
+    let for_ = Duration::from_secs(180);
+    if let Some(u) = utp {
+        u.expect(at.ip(), for_);
+    }
+    if let Some(q) = quic {
+        q.expect(at, hash, for_);
+    }
+}
+
+/// Take a uTP SYN or QUIC Initial from anyone for `for_`, on both carriers.
+fn open_natt(
+    utp: Option<&remule_net::utp::UtpCarrier>,
+    quic: Option<&remule_net::quic::QuicCarrier>,
+    for_: Duration,
+) {
+    if let Some(u) = utp {
+        u.open_for(for_);
+    }
+    if let Some(q) = quic {
+        q.open_for(for_);
+    }
+}
+
 /// The CAPS options we answer with: what we serve.
 fn caps_options(utp: bool, quic: bool) -> u8 {
     use ed2k_peer::natt::caps;
@@ -5306,12 +5368,11 @@ async fn send_nat_callback_request(
     target: u32,
     our_id: u32,
     utp: Option<&remule_net::utp::UtpCarrier>,
+    quic: Option<&remule_net::quic::QuicCarrier>,
 ) {
     let plain = ed2k_server::packets::nat_callback_request(target, our_id);
     let bytes = ed2k_crypto::udp::encrypt_server(&plain, key, &mut rand::thread_rng());
-    if let Some(u) = utp {
-        u.open_for(crate::natt::OPEN_AFTER_CALLBACK_REQUEST);
-    }
+    open_natt(utp, quic, crate::natt::OPEN_AFTER_CALLBACK_REQUEST);
     p.send_raw(&bytes, to).await;
 }
 
@@ -5346,7 +5407,7 @@ async fn nat_callback_forward(
         f.ip
     );
     if let Some((udp, key)) = plan.expect {
-        u.expect(udp.ip(), Duration::from_secs(180));
+        expect_natt(Some(u), k.quic, udp, f.user_hash);
         if let Some(h) = key {
             u.key(udp, h);
         }
@@ -5372,7 +5433,7 @@ async fn nat_callback_forward(
     }
     if let (Some(id), Some(route)) = (plan.reverse, nat_callback_route(k)) {
         if natt.callback.reverse(id, now) {
-            send_nat_callback_request(p, route, id, k.our_id, k.utp).await;
+            send_nat_callback_request(p, route, id, k.our_id, k.utp, k.quic).await;
         }
     }
 }

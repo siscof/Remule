@@ -85,6 +85,8 @@ struct Gate {
     open_until: Option<Instant>,
     /// Addresses with a connection, dialled or taken.
     known: HashMap<IpAddr, Instant>,
+    /// When each address's last admitted Initial came.
+    initials: HashMap<IpAddr, Instant>,
 }
 
 impl Gate {
@@ -569,12 +571,25 @@ impl QuicCarrier {
             let mut g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
             // Only an Initial may come on an announcement; anything else
             // needs a connection with that IP.
-            let ok = g.knows(from.ip(), now) || (is_initial(datagram) && g.expects(from.ip(), now));
+            let initial = is_initial(datagram);
+            let ok = g.knows(from.ip(), now) || (initial && g.expects(from.ip(), now));
             if !ok {
                 return false;
             }
+            if initial {
+                g.initials
+                    .retain(|_, t| now.saturating_duration_since(*t) < KNOWN_FOR);
+                g.initials.insert(from.ip(), now);
+            }
         }
         self.inbound.try_send((datagram.to_vec(), from)).is_ok()
+    }
+
+    /// Whether an admitted Initial came from `ip` in the last `within` (the
+    /// peer dialled us over QUIC: no dial-back owed).
+    pub fn initial_from(&self, ip: IpAddr, within: Duration) -> bool {
+        let g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        g.initials.get(&ip).is_some_and(|t| t.elapsed() < within)
     }
 
     fn know(&self, ip: IpAddr) {
@@ -801,8 +816,13 @@ mod tests {
         let short = [0x43u8, 1, 2, 3, 4, 5, 6, 7, 8, 9];
         assert!(!c.deliver(x, &initial));
         assert!(!c.deliver(x, &short));
+        assert!(!c.initial_from(x.ip(), Duration::from_secs(5)));
         c.expect(x, None, Duration::from_secs(1));
         assert!(c.deliver(x, &initial));
+        assert!(
+            c.initial_from(x.ip(), Duration::from_secs(5)),
+            "its Initial came"
+        );
         assert!(!c.deliver(x, &short), "no connection yet");
         assert!(
             !c.deliver("192.0.2.10:4672".parse().unwrap(), &short),

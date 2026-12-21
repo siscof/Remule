@@ -22,6 +22,13 @@ pub const ANSWER_EVERY: Duration = Duration::from_secs(3);
 pub const REQUEST_FOR: Duration = Duration::from_secs(30);
 /// What an ACK told is kept this long.
 pub const CACHE_FOR: Duration = Duration::from_secs(29 * 60);
+/// A QUIC dial that failed: that peer is not dialled over QUIC this long.
+pub const COOLDOWN: Duration = Duration::from_secs(30);
+/// CAPS is sent up to three times, this far apart, while a dial waits.
+pub const CAPS_EVERY: Duration = Duration::from_millis(500);
+pub const CAPS_SENDS: usize = 3;
+/// A dial waits this long for the CAPS_ACK.
+pub const CAPS_WAIT: Duration = Duration::from_millis(1500);
 /// The limiter, the ledger and the cache each hold at most this many.
 pub const MAX_ENTRIES: usize = 256;
 
@@ -41,7 +48,47 @@ pub fn scope(ip: IpAddr) -> IpAddr {
 pub enum Quic {
     Compatible,
     Incompatible,
+    /// A QUIC dial to it failed lately.
+    CoolingDown,
     Unknown,
+}
+
+/// A transport of a NAT-T dial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    Quic,
+    Utp,
+}
+
+/// `TryNatTDial` with QUIC preferred (the default): the transports to
+/// try, in order, each at most once; `None` when the peer's QUIC is
+/// unknown and CAPS was not asked yet (ask, then call again with
+/// `asked`). Only a dial with the peer's hash can use QUIC.
+/// - Compatible: QUIC, then uTP.
+/// - Incompatible, or cooling down after a failed QUIC dial: uTP, if
+///   there is a uTP carrier; else nothing.
+/// - Unknown after asking: uTP, then QUIC (each tried at most once: a
+///   peer that never answers a SYN, as eMuleQt, still gets QUIC).
+pub fn order(
+    state: Quic,
+    peer_known: bool,
+    quic: bool,
+    utp: bool,
+    asked: bool,
+) -> Option<Vec<Transport>> {
+    let u = utp.then_some(Transport::Utp);
+    if !quic || !peer_known {
+        return Some(u.into_iter().collect());
+    }
+    Some(match state {
+        Quic::Compatible => std::iter::once(Transport::Quic).chain(u).collect(),
+        Quic::Incompatible | Quic::CoolingDown => u.into_iter().collect(),
+        Quic::Unknown if !asked => return None,
+        Quic::Unknown => u
+            .into_iter()
+            .chain(std::iter::once(Transport::Quic))
+            .collect(),
+    })
 }
 
 #[derive(Debug, Default)]
@@ -51,6 +98,8 @@ pub struct QuicCaps {
     requests: HashMap<SocketAddr, (Md4Hash, Instant)>,
     /// What each peer's ACK said, by its hash.
     cache: HashMap<Md4Hash, (bool, Instant)>,
+    /// Peers whose QUIC dial failed, since when.
+    cooling: HashMap<Md4Hash, Instant>,
 }
 
 fn bounded<K: Eq + std::hash::Hash + Copy, V>(m: &mut HashMap<K, V>, at: impl Fn(&V) -> Instant) {
@@ -136,8 +185,24 @@ impl QuicCaps {
         true
     }
 
+    /// A QUIC dial to `peer` failed (it could not start, or ended before
+    /// its stream opened): not over QUIC for 30 s.
+    pub fn cool(&mut self, peer: Md4Hash, now: Instant) {
+        self.cooling
+            .retain(|_, t| now.saturating_duration_since(*t) < COOLDOWN);
+        bounded(&mut self.cooling, |t| *t);
+        self.cooling.insert(peer, now);
+    }
+
     /// What we know of `peer`'s QUIC.
     pub fn quic(&self, peer: &Md4Hash, now: Instant) -> Quic {
+        if self
+            .cooling
+            .get(peer)
+            .is_some_and(|t| now.saturating_duration_since(*t) < COOLDOWN)
+        {
+            return Quic::CoolingDown;
+        }
         match self.cache.get(peer) {
             Some((q, t)) if now.saturating_duration_since(*t) < CACHE_FOR => {
                 if *q {
@@ -215,6 +280,59 @@ mod tests {
             None,
             "one /64"
         );
+    }
+
+    /// The transport order of a NAT-T dial.
+    #[test]
+    fn the_transport_order() {
+        use Transport::{Quic as Q, Utp as U};
+        assert_eq!(
+            order(Quic::Compatible, true, true, true, false),
+            Some(vec![Q, U])
+        );
+        assert_eq!(
+            order(Quic::Compatible, true, true, false, false),
+            Some(vec![Q])
+        );
+        assert_eq!(
+            order(Quic::Incompatible, true, true, true, false),
+            Some(vec![U])
+        );
+        assert_eq!(
+            order(Quic::CoolingDown, true, true, false, false),
+            Some(vec![])
+        );
+        assert_eq!(
+            order(Quic::Unknown, true, true, true, false),
+            None,
+            "ask first"
+        );
+        assert_eq!(
+            order(Quic::Unknown, true, true, true, true),
+            Some(vec![U, Q]),
+            "uTP, then QUIC"
+        );
+        assert_eq!(
+            order(Quic::Unknown, true, true, false, true),
+            Some(vec![Q]),
+            "QUIC anyway"
+        );
+        assert_eq!(
+            order(Quic::Compatible, false, true, true, false),
+            Some(vec![U]),
+            "no hash: uTP"
+        );
+        assert_eq!(
+            order(Quic::Compatible, true, false, true, false),
+            Some(vec![U]),
+            "no QUIC carrier"
+        );
+        let t = Instant::now();
+        let mut c = QuicCaps::default();
+        let p = Md4Hash([2; 16]);
+        c.cool(p, t);
+        assert_eq!(c.quic(&p, t), Quic::CoolingDown);
+        assert_eq!(c.quic(&p, t + COOLDOWN), Quic::Unknown);
     }
 
     /// An ACK is taken only for our CAPS to that endpoint and hash, once,

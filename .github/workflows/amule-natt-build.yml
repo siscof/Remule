@@ -1,0 +1,107 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Builds aMule-org's fully static daemon (musl, packaging/linux/build.sh
+# static) at the commit remule's NAT traversal and QUIC were ported from,
+# with uTP, QUIC, NAT traversal and IPv6 on, for interop testing: the 3.2.0
+# release predates them. Uploaded as an artifact, cached by commit; then
+# remule and it move a file through a hole punch (natt-interop).
+name: NAT-T interop with aMule
+
+# Where NAT traversal lives, and the test's own files.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - ed2k-peer/**
+      - ed2k-server/**
+      - remule-core/**
+      - remule-net/**
+      - remuled/**
+      - remule-cli/**
+      - scripts/interop/natt*
+      - scripts/interop/fake_ed2k_server.py
+      - .github/workflows/amule-natt-build.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AMULE_COMMIT: afa6a5ca
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: cached build
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: dist
+          key: amule-natt-static-${{ env.AMULE_COMMIT }}-fat-v2
+      - name: check out aMule-org
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --filter=blob:none https://github.com/amule-org/amule.git amule
+          git -C amule checkout "$AMULE_COMMIT"
+          # GMP's configure tunes for the build host: the runner's mulx
+          # (BMI2) then traps (SIGILL) on CPUs without it, such as Intel
+          # Atom-class ones. A fat GMP picks its code at run time.
+          sed -i 's#cd /tmp/gmp \&\& ./configure #cd /tmp/gmp \&\& ./configure --enable-fat #' \
+            amule/packaging/linux/static/Dockerfile
+          grep -q 'gmp && ./configure --enable-fat' amule/packaging/linux/static/Dockerfile
+      - name: build the static daemon
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          cd amule
+          packaging/linux/build.sh static
+          mkdir -p ../dist && cp dist/*-static.tar.gz ../dist/
+      - name: check it speaks NAT-T
+        run: |
+          mkdir -p /tmp/a && tar xzf dist/*-static.tar.gz -C /tmp/a
+          d=$(find /tmp/a -name amuled -type f | head -1)
+          grep -c 'ed2k-ai-natt-quic-v1' "$d"
+          grep -c 'EAQC' "$d"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: amule-natt-static
+          path: dist/*-static.tar.gz
+
+  # remule and that aMule, two LowIDs, through a hole punch: on the runner
+  # itself, not in a container (the script needs network namespaces).
+  natt-interop:
+    name: natt-interop (${{ matrix.direction }}, prefer ${{ matrix.prefer }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - direction: remule-downloads
+            prefer: 0
+          - direction: amule-downloads
+            prefer: 0
+          - direction: amule-downloads
+            prefer: 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build remule
+        run: cargo build --release -p remule-cli
+      - uses: actions/download-artifact@v4
+        with:
+          name: amule-natt-static
+          path: /tmp/amule-dl
+      - name: Install aMule
+        run: |
+          sudo apt-get install -y --no-install-recommends tcpdump
+          sudo mkdir -p /opt/amule
+          sudo tar xzf /tmp/amule-dl/*-static.tar.gz -C /opt/amule --strip-components=1
+      - name: NAT traversal with aMule
+        run: |
+          sudo env REMULE="$PWD/target/release/remule" AMULE_DIR=/opt/amule KEEP=1 \
+            DIRECTION=${{ matrix.direction }} PREFER=${{ matrix.prefer }} \
+            bash scripts/interop/natt-with-amule.sh

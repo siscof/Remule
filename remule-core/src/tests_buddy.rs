@@ -192,7 +192,7 @@ fn a_buddy_we_serve() {
     let fw_ip = Ipv4Addr::new(192, 0, 2, 50);
     let fw = Hello::amule(Md4Hash([0x33; 16]), 1234, 4662, "firewalled");
     let buddy_id = UInt128::new(0xABCD_EF01_2345_6789);
-    b.expect(buddy_id, fw.user_hash, fw_ip, t0);
+    b.expect(buddy_id, fw.user_hash, fw_ip, 0, t0);
     assert!(!b.serving());
     // Someone else, or from elsewhere: not it.
     let other = Hello::amule(Md4Hash([0x44; 16]), 1, 4662, "other");
@@ -279,16 +279,16 @@ fn offers_expire_or_are_superseded() {
     let t0 = Instant::now();
     let mut b = Buddies::new(ours());
     let ip = Ipv4Addr::new(192, 0, 2, 50);
-    b.expect(UInt128::new(1), Md4Hash([1; 16]), ip, t0);
+    b.expect(UInt128::new(1), Md4Hash([1; 16]), ip, 0, t0);
     let t1 = t0 + Duration::from_secs(121);
     b.tick(t1);
     assert_eq!(
         (b.view(t1).pending, b.view(t1).stats.offers_expired),
         (0, 1)
     );
-    b.expect(UInt128::new(2), Md4Hash([2; 16]), ip, t1);
-    b.expect(UInt128::new(3), Md4Hash([3; 16]), ip, t1);
-    b.expect(UInt128::new(4), Md4Hash([4; 16]), ip, t1);
+    b.expect(UInt128::new(2), Md4Hash([2; 16]), ip, 0, t1);
+    b.expect(UInt128::new(3), Md4Hash([3; 16]), ip, 0, t1);
+    b.expect(UInt128::new(4), Md4Hash([4; 16]), ip, 0, t1);
     assert_eq!(b.view(t1).pending, 3);
     let hello = Hello::amule(Md4Hash([3; 16]), 1, 4662, "fw");
     b.accept(5, &hello, ip, t1);
@@ -312,7 +312,7 @@ fn reasks_through_a_buddy() {
     let fw_ip = Ipv4Addr::new(192, 0, 2, 50);
     let fw = Hello::amule(Md4Hash([0x33; 16]), 1234, 4662, "firewalled");
     let buddy_id = UInt128::new(0x1111_2222_3333_4444);
-    b.expect(buddy_id, fw.user_hash, fw_ip, t0);
+    b.expect(buddy_id, fw.user_hash, fw_ip, 0, t0);
     b.accept(3, &fw, fw_ip, t0);
     let asker = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 4672);
     let ping = [[9u8; 16].as_slice(), &[0, 0, 1, 0]].concat();
@@ -351,4 +351,191 @@ fn reasks_through_a_buddy() {
         }]
     );
     assert_eq!(f.view(t0).stats.own_reasks_received, 1);
+}
+
+/// A Kad buddy rendezvous request through us: passed on rebuilt when the
+/// node we serve and the asker share a NAT-T transport, or either declared
+/// none; dropped with a failure frame (reason 1) when they share none, and
+/// with reason 3 when we serve no node with that ID. A plain reask to the
+/// wrong ID gets no frame; frames go to an address at most every 3 s.
+#[test]
+fn rendezvous_requests_through_a_buddy() {
+    use ed2k_peer::natt::{self, failure, Rendezvous};
+    let t0 = Instant::now();
+    let fw_ip = Ipv4Addr::new(192, 0, 2, 50);
+    let fw = Hello::amule(Md4Hash([0x33; 16]), 1234, 4662, "firewalled");
+    let buddy_id = UInt128::new(0x1111_2222_3333_4444);
+    let serving = |transports| {
+        let mut b = Buddies::new(ours());
+        b.expect(buddy_id, fw.user_hash, fw_ip, transports, t0);
+        b.accept(3, &fw, fw_ip, t0);
+        b
+    };
+    let asker = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 4672);
+    let r = |opts| Rendezvous {
+        user_hash: Md4Hash([0x44; 16]),
+        connect_options: opts,
+        file: Md4Hash([0x55; 16]),
+        tail: Some((Ipv4Addr::new(203, 0, 113, 9), 4672, 1)),
+    };
+    // Shared uTP: passed on, rebuilt (the extension block after the tail
+    // is not copied).
+    let mut b = serving(natt::transport::UTP);
+    let mut ping = r(0x81).ping();
+    ping.extend_from_slice(&[0x01, 0x02, 0xAA, 0xBB]);
+    let a = b.relay_reask(asker, buddy_id.to_be_bytes(), &ping, t0);
+    assert_eq!(
+        sent(&a),
+        vec![PeerPacket::ReaskCallbackTcp {
+            from: asker,
+            ping: r(0x81).ping()
+        }]
+    );
+    // The served node declared none: passed on as before.
+    let mut b = serving(0);
+    assert_eq!(
+        sent(&b.relay_reask(asker, buddy_id.to_be_bytes(), &r(0x41).ping(), t0)).len(),
+        1
+    );
+    // QUIC asker, uTP node: a failure frame, keyed with the asker's hash.
+    let mut b = serving(natt::transport::UTP);
+    let a = b.relay_reask(asker, buddy_id.to_be_bytes(), &r(0x41).ping(), t0);
+    let [Action::SendUdp(d)] = &a[..] else {
+        panic!("{a:?}")
+    };
+    assert_eq!(d.to, asker);
+    assert_eq!(d.obfuscate_for, Some(Md4Hash([0x44; 16])));
+    assert_eq!(
+        natt::parse_failure(&d.payload[2..]),
+        Some((buddy_id.to_be_bytes(), failure::NO_SHARED_TRANSPORT))
+    );
+    assert!(
+        b.relay_reask(asker, buddy_id.to_be_bytes(), &r(0x41).ping(), t0)
+            .is_empty(),
+        "one per 3 s"
+    );
+    // Another ID: reason 3, for a rendezvous only.
+    let a = b.relay_reask(asker, [1; 16], &r(0x80).ping(), t0 + Duration::from_secs(3));
+    let [Action::SendUdp(d)] = &a[..] else {
+        panic!("{a:?}")
+    };
+    assert_eq!(
+        natt::parse_failure(&d.payload[2..]),
+        Some(([1; 16], failure::NO_SUCH_NODE))
+    );
+    let reask = [[9u8; 16].as_slice(), &[0, 0, 1, 0]].concat();
+    assert!(b
+        .relay_reask(asker, [1; 16], &reask, t0 + Duration::from_secs(9))
+        .is_empty());
+    // Serving none: reason 3 too.
+    let mut none = Buddies::new(ours());
+    let a = none.relay_reask(asker, [1; 16], &r(0x80).ping(), t0);
+    assert!(matches!(&a[..], [Action::SendUdp(_)]));
+}
+
+/// The served node: a rendezvous our buddy forwards is handed on as one,
+/// never as a reask (which would answer `OP_FILENOTFOUND`); a zero file
+/// hash without `0xA0` is dropped.
+#[test]
+fn our_buddy_forwards_a_rendezvous() {
+    use ed2k_peer::natt::Rendezvous;
+    use ed2k_peer::packets::reask_callback_tcp;
+    let t0 = Instant::now();
+    let asker = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 4672);
+    let mut f = Buddies::new(ours());
+    f.set_kad_id(Some(UInt128::new(5)));
+    let addr = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4662);
+    f.offer(addr, 4672, Md4Hash([0x22; 16]), 0, 7, t0);
+    let answer = Hello::amule(Md4Hash([0x22; 16]), 0x0700_A8C0, 4662, "buddy");
+    f.packet(7, wire(answer.to_hello_answer().unwrap()), t0);
+    let request = Rendezvous {
+        user_hash: Md4Hash([0x44; 16]),
+        connect_options: 0x81,
+        file: Md4Hash([0x55; 16]),
+        tail: None,
+    };
+    let (_, work) = f.packet(7, wire(reask_callback_tcp(asker, &request.ping())), t0);
+    assert_eq!(
+        work,
+        vec![ForUploader::Rendezvous {
+            from: asker,
+            request
+        }]
+    );
+    let zero = [0u8; 20];
+    let (_, work) = f.packet(7, wire(reask_callback_tcp(asker, &zero)), t0);
+    assert!(work.is_empty());
+    let s = f.view(t0).stats;
+    assert_eq!((s.own_rendezvous_received, s.own_reasks_received), (1, 0));
+}
+
+/// The request the requester builds, through a buddy that serves its
+/// target, reaches the served node as a rendezvous with our hash, file and
+/// uTP, no endpoint hint asked; a buddy serving no node with that ID
+/// answers with the very buddy ID bytes we sent.
+#[test]
+fn a_rendezvous_request_end_to_end() {
+    use crate::buddy::rendezvous_request;
+    use ed2k_peer::natt::{self, transport};
+    use ed2k_peer::udp::UdpPacket;
+    let t0 = Instant::now();
+    let buddy_addr = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 4672);
+    let buddy_id = UInt128::new(0x1111_2222_3333_4444);
+    let out = rendezvous_request(
+        buddy_addr,
+        buddy_id.to_be_bytes(),
+        Md4Hash([0x55; 16]),
+        Md4Hash([0x44; 16]),
+        0x03,
+        transport::UTP,
+        None,
+        4672,
+    );
+    assert_eq!((out.to, out.obfuscate_for), (buddy_addr, None));
+    let Ok(UdpPacket::ReaskCallbackUdp { buddy_id: id, ping }) =
+        UdpPacket::parse(&out.payload, None)
+    else {
+        panic!()
+    };
+    assert_eq!(id, buddy_id.to_be_bytes());
+    // The buddy, serving the source (which declared uTP).
+    let fw_ip = Ipv4Addr::new(192, 0, 2, 50);
+    let fw = Hello::amule(Md4Hash([0x33; 16]), 1234, 4662, "firewalled");
+    let mut b = Buddies::new(ours());
+    b.expect(buddy_id, fw.user_hash, fw_ip, transport::UTP, t0);
+    b.accept(3, &fw, fw_ip, t0);
+    let me = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 40000);
+    let a = b.relay_reask(me, id, &ping, t0);
+    let [Action::Send { packets, .. }] = &a[..] else {
+        panic!("{a:?}")
+    };
+    // The served node, whose buddy that is.
+    let mut f = Buddies::new(ours());
+    f.set_kad_id(Some(UInt128::new(5)));
+    let addr = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 4662);
+    f.offer(addr, 4672, Md4Hash([0x22; 16]), 0, 7, t0);
+    let answer = Hello::amule(Md4Hash([0x22; 16]), 0x0700_A8C0, 4662, "buddy");
+    f.packet(7, wire(answer.to_hello_answer().unwrap()), t0);
+    let (_, work) = f.packet(7, wire(packets[0].clone()), t0);
+    let [ForUploader::Rendezvous { from, request }] = &work[..] else {
+        panic!("{work:?}")
+    };
+    assert_eq!(*from, me);
+    assert_eq!(
+        (request.user_hash, request.file),
+        (Md4Hash([0x44; 16]), Md4Hash([0x55; 16]))
+    );
+    assert_eq!(request.transports(), transport::UTP);
+    assert_eq!(request.connect_options & 0x20, 0, "no endpoint hint asked");
+    assert_eq!(request.tail, Some((Ipv4Addr::UNSPECIFIED, 4672, 1)));
+    // A buddy serving no node with that ID: the same bytes come back.
+    let mut none = Buddies::new(ours());
+    let a = none.relay_reask(me, id, &ping, t0);
+    let [Action::SendUdp(d)] = &a[..] else {
+        panic!("{a:?}")
+    };
+    assert_eq!(
+        natt::parse_failure(&d.payload[2..]),
+        Some((buddy_id.to_be_bytes(), natt::failure::NO_SUCH_NODE))
+    );
 }

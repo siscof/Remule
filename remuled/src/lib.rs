@@ -53,6 +53,7 @@ pub mod http;
 pub mod instance_lock;
 pub mod ipv6;
 pub mod kad;
+pub mod kad_rendezvous;
 pub mod logfile;
 pub mod media_parse;
 pub mod media_probe;

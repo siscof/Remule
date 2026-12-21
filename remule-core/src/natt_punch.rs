@@ -84,8 +84,22 @@ impl SweepBudget {
     }
 }
 
+/// Whose sweep budget a schedule spends, if it sweeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sweep {
+    /// The server paths' (the hole punch, the NAT callback).
+    #[default]
+    Server,
+    /// The Kad buddy rendezvous's own (its requests can be forged).
+    Kad,
+    /// None: the direct path's request came from the requester's mapping
+    /// itself (`SweepsPorts`).
+    Off,
+}
+
 #[derive(Debug)]
 struct Schedule {
+    sweep: Sweep,
     started: Instant,
     /// Steady punches sent.
     steady: u32,
@@ -103,6 +117,7 @@ struct Schedule {
 pub struct PunchSet {
     schedules: HashMap<SocketAddr, Schedule>,
     budget: SweepBudget,
+    kad_budget: SweepBudget,
     /// No schedule at this address sends to another port before then.
     holds: HashMap<IpAddr, Instant>,
 }
@@ -112,6 +127,17 @@ impl PunchSet {
     /// records named at `known` ports too (stepped first, newest first,
     /// without budget). A schedule for the same endpoint restarts.
     pub fn start(&mut self, endpoint: SocketAddr, known: Vec<u16>, now: Instant) {
+        self.start_with(endpoint, known, Sweep::Server, now);
+    }
+
+    /// [`PunchSet::start`], sweeping under `sweep`'s budget, or not at all.
+    pub fn start_with(
+        &mut self,
+        endpoint: SocketAddr,
+        known: Vec<u16>,
+        sweep: Sweep,
+        now: Instant,
+    ) {
         let known: Vec<u16> = known
             .into_iter()
             .filter(|p| *p != endpoint.port())
@@ -119,6 +145,7 @@ impl PunchSet {
         self.schedules.insert(
             endpoint,
             Schedule {
+                sweep,
                 started: now,
                 steady: 0,
                 steps: None,
@@ -127,6 +154,12 @@ impl PunchSet {
                 done: false,
             },
         );
+    }
+
+    /// Keep only the schedules `keep` says (a new server session ends the
+    /// server paths' schedules, not the Kad paths').
+    pub fn retain(&mut self, keep: impl Fn(SocketAddr) -> bool) {
+        self.schedules.retain(|ep, _| keep(*ep));
     }
 
     /// Whether a schedule runs for `endpoint` (started, not stopped, and
@@ -165,9 +198,14 @@ impl PunchSet {
             if s.steps.is_none() {
                 let mut steps: VecDeque<u16> = s.known.iter().copied().collect();
                 let sweep = swept_ports(ep.port(), &s.known);
-                if self.budget.take(ep.ip(), now) {
+                let granted = match s.sweep {
+                    Sweep::Server => self.budget.take(ep.ip(), now),
+                    Sweep::Kad => self.kad_budget.take(ep.ip(), now),
+                    Sweep::Off => false,
+                };
+                if granted {
                     steps.extend(sweep);
-                } else {
+                } else if s.sweep != Sweep::Off {
                     // Refused: the given endpoint alone, once a step, as
                     // long as the sweep would have lasted.
                     steps.extend(std::iter::repeat_n(0, sweep.len()));
@@ -392,5 +430,36 @@ mod tests {
         assert_eq!(s.punched_from(ep(6000)), Some(ep(6000)));
         assert!(s.due(t0 + LIFETIME).is_empty());
         assert!(!s.runs(ep(5000), t0));
+    }
+
+    /// A schedule that does not sweep sends its steady punches and its
+    /// known ports, nothing swept; the Kad budget is apart from the
+    /// server paths'.
+    #[test]
+    fn sweeps_by_their_own_budget_or_none() {
+        let t0 = Instant::now();
+        let mut s = PunchSet::default();
+        s.start_with(ep(5000), vec![], Sweep::Off, t0);
+        let mut sent = Vec::new();
+        let mut t = t0;
+        while t < t0 + LIFETIME {
+            sent.extend(s.due(t));
+            t += Duration::from_millis(25);
+        }
+        assert!(sent.iter().all(|a| *a == ep(5000)), "{sent:?}");
+        assert_eq!(sent.len(), 6, "five steady and the last");
+        let mut s = PunchSet::default();
+        s.start(ep(6000), vec![], t0);
+        s.start_with(SocketAddr::new(ep(6000).ip(), 7000), vec![], Sweep::Kad, t0);
+        let mut ports = std::collections::HashSet::new();
+        let mut t = t0;
+        while t < t0 + LIFETIME {
+            ports.extend(s.due(t).into_iter().map(|a| a.port()));
+            t += Duration::from_millis(25);
+        }
+        assert!(
+            ports.contains(&6001) && ports.contains(&7001),
+            "both swept: separate budgets"
+        );
     }
 }

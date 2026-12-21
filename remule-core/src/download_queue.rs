@@ -91,6 +91,11 @@ pub struct Endpoint {
     /// A Kad source that takes UDP but not TCP (type 6): asked over UDP,
     /// at this port, to connect to us (`OP_DIRECTCALLBACKREQ`).
     pub direct_udp: Option<u16>,
+    /// A firewalled Kad source's UDP endpoint port (types 3, 5 and 6, at
+    /// `addr`'s IP) and the NAT-T transports its record declares
+    /// (`TAG_ENCRYPTION` `0x80` uTP, `0x40` QUIC): where a NAT-T
+    /// rendezvous punches and dials it.
+    pub natt: Option<(u16, u8)>,
     /// Dialled over uTP at `addr` (its UDP endpoint), not TCP: a peer
     /// reached by NAT traversal.
     pub utp: bool,
@@ -138,6 +143,7 @@ impl Endpoint {
             crypt: 0,
             buddy: None,
             direct_udp: None,
+            natt: None,
             utp: false,
             low_id: None,
             low_server: None,
@@ -177,6 +183,7 @@ impl Endpoint {
             crypt: s.crypt_options.unwrap_or(0) & 0x07,
             buddy: None,
             direct_udp: None,
+            natt: None,
             utp: false,
             low_id,
             low_server: low_id.and(keep_low_id),
@@ -219,6 +226,7 @@ impl Endpoint {
                     crypt: s.crypt_options & 0x07,
                     buddy: None,
                     direct_udp: None,
+                    natt: None,
                     utp: false,
                     low_id: None,
                     low_server: None,
@@ -226,6 +234,10 @@ impl Endpoint {
             }
         }
         let mut direct_udp = None;
+        let natt = (matches!(s.source_type, 3 | 5 | 6) && s.udp_port != 0).then_some((
+            s.udp_port,
+            s.crypt_options & ed2k_peer::natt::transport::MASK,
+        ));
         let buddy = match s.source_type {
             1 | 4 => None,
             // Direct callback: only with its flag set (0x08) and a UDP port.
@@ -250,6 +262,7 @@ impl Endpoint {
             crypt: s.crypt_options & 0x07,
             buddy,
             direct_udp,
+            natt,
             utp: false,
             low_id: None,
             low_server: None,
@@ -264,6 +277,7 @@ impl Endpoint {
             crypt: s.crypt_options.unwrap_or(0) & 0x07,
             buddy: None,
             direct_udp: None,
+            natt: None,
             utp: false,
             low_id: None,
             low_server: None,
@@ -440,6 +454,10 @@ pub struct QueueConfig {
     /// Others can connect to us (`!IsFirewalled`): firewalled Kad sources
     /// can be asked, through their buddy, to connect.
     pub reachable: bool,
+    /// The NAT-T transports we serve (`ServedNatTTransports`): while we
+    /// cannot be reached, a firewalled Kad source with a buddy is asked
+    /// for a Kad buddy rendezvous over one of them.
+    pub natt_transports: u8,
 }
 
 impl QueueConfig {
@@ -479,6 +497,7 @@ impl QueueConfig {
             identity: None,
             our_public_ip: None,
             reachable: false,
+            natt_transports: 0,
         }
     }
 }
@@ -583,6 +602,40 @@ pub enum Report {
     /// (`OP_LOWID_HOLEPUNCH_REQUEST`).
     HolePunchRequest {
         low_id: u32,
+    },
+    /// A firewalled Kad source with a buddy is due while we cannot be
+    /// reached: ask it for a Kad buddy rendezvous, through `buddy` (its IP
+    /// and Kad port), punching it at `udp`.
+    KadRendezvous {
+        user_hash: Md4Hash,
+        udp: SocketAddrV4,
+        crypt: u8,
+        buddy: SocketAddrV4,
+        buddy_id: [u8; 16],
+        file: Md4Hash,
+    },
+    /// A type 6 Kad source is due while we cannot be reached and both
+    /// serve `transports`: ask it directly (`OP_DIRECTCALLBACKREQ` with
+    /// those bits) to punch and take our NAT-T stream.
+    DirectNatt {
+        user_hash: Md4Hash,
+        udp: SocketAddrV4,
+        crypt: u8,
+        transports: u8,
+    },
+    /// A requester asked us directly for a NAT-T stream
+    /// (`OP_DIRECTCALLBACKREQ` with NAT-T bits we serve, while we are
+    /// firewalled): punch it; it dials.
+    DirectNattRequest {
+        from: SocketAddrV4,
+        user_hash: Md4Hash,
+        connect_options: u8,
+    },
+    /// Our Kad buddy forwarded a rendezvous request: the requester at
+    /// `from` will dial us over a NAT-T transport.
+    Rendezvous {
+        from: SocketAddrV4,
+        request: ed2k_peer::natt::Rendezvous,
     },
     /// A LowID source of our server connected to us, named by its ID: what
     /// we asked the server to reach it with is answered.
@@ -1319,6 +1372,68 @@ impl DownloadQueue {
         now: Instant,
     ) -> Vec<Action> {
         self.dial_low_id(low_id, udp, hash, crypt, false, now)
+    }
+
+    /// A firewalled Kad source reached by a NAT-T rendezvous: dialled over
+    /// uTP at `udp`, keyed with its hash when it takes obfuscation; a dial
+    /// of ours still in its handshake gives way.
+    pub fn dial_kad_source(
+        &mut self,
+        user_hash: Md4Hash,
+        udp: SocketAddr,
+        crypt: u8,
+        now: Instant,
+    ) -> Vec<Action> {
+        let Some(id) = self
+            .sources
+            .iter()
+            .filter(|(_, s)| {
+                s.endpoint.user_hash == Some(user_hash)
+                    && s.endpoint.natt.is_some()
+                    && (s.conn.is_none() || s.state == SourceState::Connecting)
+            })
+            .filter(|(_, s)| {
+                self.files
+                    .get(&s.file)
+                    .is_some_and(|e| !e.done && !e.stopped)
+            })
+            .map(|(id, _)| *id)
+            .min()
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(old) = self.sources[&id].conn {
+            self.conns.remove(&old);
+            out.push(Action::Close { conn: old });
+        }
+        let conn = self.id();
+        let s = self.sources.get_mut(&id).unwrap();
+        s.conn = Some(conn);
+        s.state = SourceState::Connecting;
+        s.last_asked = Some(now);
+        self.asked_file.insert(s.endpoint.addr, s.file);
+        self.conns.insert(
+            conn,
+            Conn {
+                source: Some(id),
+                session: None,
+            },
+        );
+        let obfuscate_for = (crypt & crypt::SUPPORTED != 0 && self.config.obfuscation.supported())
+            .then_some(user_hash);
+        self.opened_in_interval += 1;
+        out.push(Action::ConnectUtp {
+            conn,
+            addr: udp,
+            obfuscate_for,
+        });
+        out
+    }
+
+    /// We serve these NAT-T transports ([`QueueConfig::natt_transports`]).
+    pub fn set_natt_transports(&mut self, t: u8) {
+        self.config.natt_transports = t;
     }
 
     /// The hole punch's source punched from another port than the server
@@ -2882,6 +2997,24 @@ impl DownloadQueue {
                         payload: req.to_datagram(0),
                         obfuscate_for,
                     }));
+                } else if !self.config.reachable {
+                    // Neither side can be reached: the direct NAT-T path,
+                    // when its record declares a transport we serve
+                    // (`KeepsType6WhileFirewalled`).
+                    let natt = self.config.natt_transports;
+                    let ep = self.sources[&id].endpoint;
+                    if let (Some((port, bits)), Some(user_hash), IpAddr::V4(ip)) =
+                        (ep.natt, ep.user_hash, ep.addr.ip())
+                    {
+                        if bits & natt != 0 {
+                            out.push(Action::Report(Report::DirectNatt {
+                                user_hash,
+                                udp: SocketAddrV4::new(ip, port),
+                                crypt: ep.crypt,
+                                transports: bits & natt,
+                            }));
+                        }
+                    }
                 }
                 continue;
             }
@@ -2917,9 +3050,28 @@ impl DownloadQueue {
             // (`DS_WAITCALLBACKKAD`), unless we cannot be reached either.
             if let Some(route) = self.sources[&id].endpoint.buddy {
                 let reachable = self.config.reachable;
+                let natt = self.config.natt_transports;
                 let s = self.sources.get_mut(&id).unwrap();
                 s.last_asked = Some(now);
                 if !reachable {
+                    // Neither side can be reached: a NAT-T rendezvous,
+                    // when its record declares no transport or one we
+                    // serve.
+                    let ep = &s.endpoint;
+                    if let (true, Some((udp, bits)), Some(user_hash), IpAddr::V4(ip)) =
+                        (natt != 0, ep.natt, ep.user_hash, ep.addr.ip())
+                    {
+                        if bits == 0 || bits & natt != 0 {
+                            out.push(Action::Report(Report::KadRendezvous {
+                                user_hash,
+                                udp: SocketAddrV4::new(ip, udp),
+                                crypt: ep.crypt,
+                                buddy: route.kad,
+                                buddy_id: route.id.to_be_bytes(),
+                                file: s.file,
+                            }));
+                        }
+                    }
                     continue;
                 }
                 self.asks.entry(addr).or_default().request(now);
@@ -3740,6 +3892,13 @@ impl DownloadQueue {
             Some(CloseReason::Protocol(why)) => self.drop_source(id, &why, Dead::Global, now, out),
             Some(CloseReason::HandshakeTimeout) => {
                 self.drop_source(id, "no hello answer", Dead::Global, now, out)
+            }
+            // A source only a NAT-T rendezvous reaches (a LowID of its
+            // server, a firewalled Kad source): a dial that did not come up
+            // is one rendezvous lost, not a dead source; its next round asks
+            // again.
+            _ if never_connected && (s.endpoint.low_id.is_some() || s.endpoint.natt.is_some()) => {
+                s.state = SourceState::Idle;
             }
             _ if never_connected => {
                 self.drop_source(id, "could not connect", Dead::Global, now, out)

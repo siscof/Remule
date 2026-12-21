@@ -93,6 +93,8 @@ pub struct KadStart {
     pub protocol10: bool,
     /// Our connect options (`GetMyConnectOptions`).
     pub connect_options: u8,
+    /// The NAT-T transports we serve, declared in our `0x51`.
+    pub natt_transports: u8,
     /// See `Kad::test_ips`.
     pub test_ips: remule_core::obfuscation::TestIps,
     /// Where its UDP port binds (`/eMule/Address`).
@@ -177,6 +179,7 @@ fn load(a: &KadStart) -> Result<(Kad, KadPrefs), String> {
     kad.strict_aich_publishers = a.strict_aich_publishers;
     kad.set_protocol10(a.protocol10);
     kad.connect_options = a.connect_options;
+    kad.natt_transports = a.natt_transports;
     kad.test_ips = Some(a.test_ips.clone());
     for (i, name) in INDEX_FILES.iter().enumerate() {
         let Ok(b) = std::fs::read(a.dir.join(name)) else {

@@ -158,9 +158,21 @@ struct Peers {
 /// uTP over a datagram carrier: dial, accept from expected peers.
 pub struct UtpCarrier {
     socket: Arc<UtpSocket<ChannelTransport, Env>>,
+    /// The streams taken, from a task that alone awaits librqbit-utp's
+    /// accept: that future is not cancellation-safe (dropped after the
+    /// dispatcher handed it a SYN, the stream is lost and the peer never
+    /// gets its SYN-ACK), while a channel's receive is.
+    accepted: tokio::sync::Mutex<mpsc::Receiver<UtpStream>>,
+    accepter: tokio::task::JoinHandle<()>,
     inbound: mpsc::Sender<(Vec<u8>, SocketAddr)>,
     gate: Mutex<Gate>,
     peers: Mutex<Peers>,
+}
+
+impl Drop for UtpCarrier {
+    fn drop(&mut self) {
+        self.accepter.abort();
+    }
 }
 
 impl std::fmt::Debug for UtpCarrier {
@@ -213,9 +225,22 @@ impl UtpCarrier {
         };
         let socket = UtpSocket::new_with_opts(transport, Env::default(), opts)
             .map_err(std::io::Error::other)?;
+        let (acc_tx, acc_rx) = mpsc::channel(MAX_PENDING);
+        let accepter = tokio::spawn({
+            let socket = socket.clone();
+            async move {
+                while let Ok(s) = socket.accept().await {
+                    if acc_tx.send(s).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
         Ok((
             UtpCarrier {
                 socket,
+                accepted: tokio::sync::Mutex::new(acc_rx),
+                accepter,
                 inbound: in_tx,
                 gate: Mutex::default(),
                 peers: Mutex::default(),
@@ -365,8 +390,11 @@ impl UtpCarrier {
     /// The next stream an expected peer opened, and whether its SYN came
     /// obfuscated (what decides it under "require obfuscation": the stream
     /// itself runs no obfuscation handshake on uTP).
+    /// Cancellation-safe: a stream taken is never lost.
     pub async fn accept(&self) -> std::io::Result<(UtpStream, bool)> {
-        let s = self.socket.accept().await.map_err(std::io::Error::other)?;
+        let s = self.accepted.lock().await.recv().await.ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the uTP socket is gone")
+        })?;
         let obfuscated = self
             .peers()
             .syn_obfuscated

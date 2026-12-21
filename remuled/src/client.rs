@@ -366,6 +366,10 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         | Report::HolePunchRequest { .. }
         | Report::CallbackRequest { .. }
         | Report::LowIdConnected { .. }
+        | Report::Rendezvous { .. }
+        | Report::KadRendezvous { .. }
+        | Report::DirectNatt { .. }
+        | Report::DirectNattRequest { .. }
         | Report::UtpConnected { .. }
         | Report::ChatCaptcha { .. }
         | Report::ChatCaptchaResult { .. } => return,
@@ -1890,6 +1894,7 @@ pub async fn run(
                     strict_aich_publishers: c.kad_strict_aich,
                     protocol10: c.kad_protocol10,
                     connect_options: c.obfuscation.connect_options(),
+                    natt_transports: crate::natt::served_natt_transports(utp.is_some()),
                     test_ips: c.test_ips.clone(),
                     egress: c.egress.clone(),
                     ip_filter: c.ip_filter.clone(),
@@ -2204,6 +2209,51 @@ pub async fn run(
                         p.send_ed2k(&punch, ip).await;
                     }
                 }
+                // The Kad buddy rendezvous we ask for: requests through the
+                // buddy (plain: the record names the buddy, not a key), and
+                // fallback dials.
+                for due in natt.kad.due(now) {
+                    match due {
+                        // `DirectRequestOptions`: our crypt bits and the
+                        // transports both sides serve; obfuscated when the
+                        // source takes obfuscated UDP.
+                        crate::kad_rendezvous::Due::Send(t) if t.direct.is_some() => {
+                            if let Some(p) = &udp_port {
+                                let req = ed2k_peer::udp::UdpPacket::DirectCallbackReq {
+                                    tcp_port: c.tcp_port,
+                                    user_hash: c.user_hash,
+                                    connect_options: (c.obfuscation.connect_options() & 0x07) | t.direct.unwrap_or(0),
+                                };
+                                let out = UdpOut {
+                                    to: t.udp,
+                                    payload: req.to_datagram(0),
+                                    obfuscate_for: (t.crypt & 0x01 != 0 && c.obfuscation.supported()).then_some(t.user_hash),
+                                };
+                                key_ips.set_login_ip(public_ip);
+                                let ip = key_ips.for_peer(*t.udp.ip(), now);
+                                p.send_ed2k(&out, ip).await;
+                            }
+                        }
+                        crate::kad_rendezvous::Due::Send(t) => {
+                            if let Some(p) = &udp_port {
+                                let out = remule_core::buddy::rendezvous_request(
+                                    t.buddy,
+                                    t.buddy_id,
+                                    t.file,
+                                    c.user_hash,
+                                    c.obfuscation.connect_options(),
+                                    crate::natt::served_natt_transports(utp.is_some()),
+                                    public_ip,
+                                    c.udp_port,
+                                );
+                                p.send_ed2k(&out, public_ip).await;
+                            }
+                        }
+                        crate::kad_rendezvous::Due::Dial { user_hash, udp, crypt } => {
+                            let _ = cmd.send(Command::DialKadSource { user_hash, udp, crypt });
+                        }
+                    }
+                }
                 // Wakes: their `0x9F` burst; those no `0x61` answered in 5 s
                 // dialled the NAT callback way.
                 let burst = natt.burst_due(now);
@@ -2320,7 +2370,7 @@ pub async fn run(
                         if let Err(e) = std::fs::write(&tmp, &body).and_then(|()| std::fs::rename(&tmp, &file)) {
                             warn!("Failed to replace nodes.dat: {e}");
                         }
-                        match restart_kad(&c, udp_port.as_ref(), listening, Vec::new()).await {
+                        match restart_kad(&c, udp_port.as_ref(), listening, utp.is_some(), Vec::new()).await {
                             Ok(n) => {
                                 info!("[{:>5}s] Kad started from the new nodes.dat", t.as_secs());
                                 let _ = cmd.send(Command::SetKadId(Some(n.prefs.kad_id)));
@@ -2429,8 +2479,31 @@ pub async fn run(
             d = async { match &udp_port { Some(_) => ed2k_udp_rx.recv().await, None => std::future::pending().await } } => {
                 if let Some(d) = d {
                     // `OP_HOLEPUNCH`: the hole punch's, not the downloader's.
+                    // A failure frame: a NAT-T request of ours will not be
+                    // served (never for the downloader).
+                    if d.payload.first() == Some(&ed2k_peer::natt::PROTOCOL) {
+                        if let Some((ed2k_peer::natt::frame::FAILED, p)) = ed2k_peer::natt::split(&d.payload) {
+                            if let Some((id, reason)) = ed2k_peer::natt::parse_failure(p) {
+                                let taken = natt.kad.failure(SocketAddr::V4(d.from), id, reason, Instant::now());
+                                debug!("failure frame from {} (reason {reason}): {}", d.from, if taken { "taken" } else { "dropped" });
+                            }
+                        }
+                        continue;
+                    }
+                    // `OP_FILENOTFOUND` from a source we asked for a Kad
+                    // rendezvous: it does not speak it; not a dead source.
+                    if d.payload.get(1) == Some(&(ed2k_types::ed2k::client_udp::Opcode::FileNotFound as u8))
+                        && natt.kad.file_not_found(SocketAddr::V4(d.from)).is_some()
+                    {
+                        debug!("{} does not speak the Kad buddy rendezvous", d.from);
+                        continue;
+                    }
                     if d.payload.get(1) == Some(&(ed2k_types::ed2k::client_udp::Opcode::HolePunch as u8)) {
                         natt.punched(SocketAddr::V4(d.from), Instant::now());
+                        // A Kad rendezvous's source punched: dialled there.
+                        if let Some(crate::kad_rendezvous::Due::Dial { user_hash, udp, crypt }) = natt.kad.punched(SocketAddr::V4(d.from)) {
+                            let _ = cmd.send(Command::DialKadSource { user_hash, udp, crypt });
+                        }
                         // A source whose NAT moved its port: dialled there.
                         for r in natt.take_redials() {
                             if let (Some(u), true) = (&utp, r.crypt.is_none_or(|c| c & 0x01 != 0) && r.hash.0 != [0; 16]) {
@@ -2535,6 +2608,104 @@ pub async fn run(
                         let _ = cmd.send(Command::HolePunchHeld(*low_id));
                     }
                 }
+                // A firewalled Kad source to ask for a rendezvous: expected
+                // and punched before the first request leaves.
+                if let Report::KadRendezvous { user_hash, udp, crypt, buddy, buddy_id, file } = &r {
+                    let now = Instant::now();
+                    let t = crate::kad_rendezvous::Target { user_hash: *user_hash, udp: *udp, crypt: *crypt, buddy: *buddy, buddy_id: *buddy_id, file: *file, direct: None };
+                    let to = SocketAddr::V4(*udp);
+                    if utp.is_some() && !rendezvous_refused(&c, to, now) && natt.kad.start(t, now) {
+                        natt.expect_kad(to, *user_hash, *crypt, now);
+                        if let Some(u) = &utp {
+                            u.expect(to.ip(), Duration::from_secs(180));
+                            if crypt & 0x01 != 0 {
+                                u.key(to, *user_hash);
+                            }
+                        }
+                        debug!("[{:>5}s] Kad buddy rendezvous with {udp} through {buddy}", start.elapsed().as_secs());
+                    }
+                }
+                // A type 6 source to ask directly: an attempt like the buddy
+                // rendezvous's, its requests to the source itself.
+                if let Report::DirectNatt { user_hash, udp, crypt, transports } = &r {
+                    let now = Instant::now();
+                    let t = crate::kad_rendezvous::Target { user_hash: *user_hash, udp: *udp, crypt: *crypt, buddy: *udp, buddy_id: [0; 16], file: Md4Hash([0; 16]), direct: Some(*transports) };
+                    let to = SocketAddr::V4(*udp);
+                    if utp.is_some() && !rendezvous_refused(&c, to, now) && natt.kad.start(t, now) {
+                        natt.expect_kad(to, *user_hash, *crypt, now);
+                        if let Some(u) = &utp {
+                            u.expect(to.ip(), Duration::from_secs(180));
+                            if crypt & 0x01 != 0 {
+                                u.key(to, *user_hash);
+                            }
+                        }
+                        debug!("[{:>5}s] direct NAT-T request to {udp}", start.elapsed().as_secs());
+                    }
+                }
+                // A direct NAT-T request to us: the sender punched; it dials.
+                if let Report::DirectNattRequest { from, user_hash, connect_options } = &r {
+                    let now = Instant::now();
+                    let a = natt.serve_direct(SocketAddr::V4(*from), *user_hash, *connect_options, |a| rendezvous_refused(&c, a, now), now);
+                    debug!("[{:>5}s] direct NAT-T request from {from}: {a:?}", start.elapsed().as_secs());
+                    let key = (connect_options & 0x01 != 0).then_some(*user_hash);
+                    match a {
+                        crate::natt::ServedAction::Punch(udp) => {
+                            if let Some(u) = &utp {
+                                u.expect(udp.ip(), Duration::from_secs(180));
+                                if let Some(k) = key {
+                                    u.key(udp, k);
+                                }
+                            }
+                        }
+                        crate::natt::ServedAction::Fail(reason) => {
+                            if let (Some(p), true) = (&udp_port, key.is_some() || !c.obfuscation.required()) {
+                                key_ips.set_login_ip(public_ip);
+                                let ip = key_ips.for_peer(*from.ip(), now);
+                                let f = UdpOut { to: *from, payload: ed2k_peer::natt::failure_frame(c.user_hash.0, reason), obfuscate_for: key };
+                                p.send_ed2k(&f, ip).await;
+                            }
+                        }
+                        crate::natt::ServedAction::Drop(_) => {}
+                    }
+                }
+                // A Kad buddy rendezvous our buddy forwarded: the requester
+                // is punched and dials us; or told why not.
+                if let Report::Rendezvous { from, request } = &r {
+                    let now = Instant::now();
+                    let ours = crate::natt::served_natt_transports(utp.is_some());
+                    let a = natt.serve(
+                        SocketAddr::V4(*from),
+                        request.transports(),
+                        ours,
+                        request.user_hash,
+                        request.connect_options,
+                        |a| rendezvous_refused(&c, a, now),
+                        now,
+                    );
+                    debug!("[{:>5}s] Kad buddy rendezvous from {from}: {a:?}", start.elapsed().as_secs());
+                    let key = (request.connect_options & 0x01 != 0).then_some(request.user_hash);
+                    match a {
+                        crate::natt::ServedAction::Punch(udp) => {
+                            if let Some(u) = &utp {
+                                u.expect(udp.ip(), Duration::from_secs(180));
+                                if let Some(k) = key {
+                                    u.key(udp, k);
+                                }
+                            }
+                        }
+                        crate::natt::ServedAction::Fail(reason) => {
+                            if let Some(p) = &udp_port {
+                                key_ips.set_login_ip(public_ip);
+                                let ip = key_ips.for_peer(*from.ip(), now);
+                                if key.is_some() || !c.obfuscation.required() {
+                                    let f = UdpOut { to: *from, payload: ed2k_peer::natt::failure_frame(c.user_hash.0, reason), obfuscate_for: key };
+                                    p.send_ed2k(&f, ip).await;
+                                }
+                            }
+                        }
+                        crate::natt::ServedAction::Drop(_) => {}
+                    }
+                }
                 // The LowID we asked the NAT callback for connected: no more
                 // copies of the request.
                 if let Report::LowIdConnected { low_id } = &r {
@@ -2543,6 +2714,7 @@ pub async fn run(
                 // A uTP stream up: its punches and dial-back are over.
                 if let Report::UtpConnected { peer } = &r {
                     natt.connected(*peer, Instant::now());
+                    natt.kad.connected(*peer);
                 }
                 if let (Report::KadFirewallAck { ip }, Some(k)) = (&r, &kad_node) {
                     k.handle.firewall_ack(*ip).await;
@@ -2881,7 +3053,7 @@ pub async fn run(
                         reach.kad_open = false;
                         log_reach(t, was, reach);
                         if c.reconnect {
-                            match restart_kad(&c, udp_port.as_ref(), listening, Vec::new()).await {
+                            match restart_kad(&c, udp_port.as_ref(), listening, utp.is_some(), Vec::new()).await {
                                 Ok(n) => {
                                     info!("[{:>5}s] Kad started again", t.as_secs());
                                     let _ = cmd.send(Command::SetKadId(Some(n.prefs.kad_id)));
@@ -2965,9 +3137,9 @@ pub async fn run(
                         info!("[{:>5}s] Kad: buddy offer from {tcp}", start.elapsed().as_secs());
                         let _ = cmd.send(Command::BuddyOffer { tcp, kad_port, user_hash, connect_options });
                     }
-                    Some(KadEvent::BuddyRequest { buddy_id, user_hash, tcp }) => {
+                    Some(KadEvent::BuddyRequest { buddy_id, user_hash, tcp, transports }) => {
                         info!("[{:>5}s] Kad: buddy request from {tcp}, offered", start.elapsed().as_secs());
-                        let _ = cmd.send(Command::BuddyRequest { buddy_id, user_hash, tcp });
+                        let _ = cmd.send(Command::BuddyRequest { buddy_id, user_hash, tcp, transports });
                     }
                     // The UDP firewall test: ask this node over TCP.
                     Some(KadEvent::UdpFirewallCheck { tcp }) => {
@@ -3230,7 +3402,7 @@ pub async fn run(
                                     reach.kad_open = false;
                                     log_reach(t, was, reach);
                                 }
-                                Effect::StartKad => match restart_kad(&c, udp_port.as_ref(), listening, Vec::new()).await {
+                                Effect::StartKad => match restart_kad(&c, udp_port.as_ref(), listening, utp.is_some(), Vec::new()).await {
                                     Ok(n) => {
                                         info!("[{:>5}s] Kad started", t.as_secs());
                                         let _ = cmd.send(Command::SetKadId(Some(n.prefs.kad_id)));
@@ -3241,7 +3413,7 @@ pub async fn run(
                                 // BootstrapKad: started first if it is not running.
                                 Effect::BootstrapKad(a) => match &kad_node {
                                     Some(k) => k.handle.bootstrap(a).await,
-                                    None => match restart_kad(&c, udp_port.as_ref(), listening, vec![a]).await {
+                                    None => match restart_kad(&c, udp_port.as_ref(), listening, utp.is_some(), vec![a]).await {
                                         Ok(n) => {
                                             info!("[{:>5}s] Kad started, bootstrapping from {a}", t.as_secs());
                                             let _ = cmd.send(Command::SetKadId(Some(n.prefs.kad_id)));
@@ -3485,7 +3657,7 @@ pub async fn run(
                             kad_since = None;
                             next_kad_ask = None;
                             kad_searches.clear();
-                            match restart_kad(&c, udp_port.as_ref(), listening, Vec::new()).await {
+                            match restart_kad(&c, udp_port.as_ref(), listening, utp.is_some(), Vec::new()).await {
                                 Ok(n) => {
                                     info!("[{:>5}s] Kad started again on the new ports", t.as_secs());
                                     let _ = cmd.send(Command::SetKadId(Some(n.prefs.kad_id)));
@@ -4362,7 +4534,13 @@ pub async fn run(
                             running,
                             route,
                             c.tcp_port,
-                            c.obfuscation.connect_options(),
+                            // Our firewalled records (types 3, 5, 6) declare
+                            // the NAT-T transports we serve.
+                            c.obfuscation.connect_options()
+                                | match route {
+                                    Some(remule_core::publish::SourceRoute::Open) | None => 0,
+                                    _ => crate::natt::served_natt_transports(utp.is_some()),
+                                },
                             unix_now().into(),
                         );
                         // `PublishNotes`: our comments and ratings.
@@ -4650,6 +4828,7 @@ async fn restart_kad(
     c: &ClientConfig,
     port: Option<&UdpPort>,
     listening: bool,
+    utp: bool,
     bootstrap: Vec<SocketAddrV4>,
 ) -> Result<kad::KadNode, String> {
     // `StartKad`: "Kad makes no sense without the Client-UDP socket".
@@ -4680,6 +4859,7 @@ async fn restart_kad(
                 strict_aich_publishers: c.kad_strict_aich,
                 protocol10: c.kad_protocol10,
                 connect_options: c.obfuscation.connect_options(),
+                natt_transports: crate::natt::served_natt_transports(utp),
                 test_ips: c.test_ips.clone(),
                 egress: c.egress.clone(),
                 ip_filter: c.ip_filter.clone(),

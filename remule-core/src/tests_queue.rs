@@ -96,6 +96,7 @@ impl Seeder {
             crypt: crypt::SUPPORTED,
             buddy: None,
             direct_udp: None,
+            natt: None,
             utp: false,
             low_id: None,
             low_server: None,
@@ -1109,6 +1110,130 @@ fn peers_behind_one_address_have_their_own_ask_budget() {
     assert_eq!(connects, 2);
 }
 
+/// The served side of a NAT-T rendezvous only accepts: a uTP stream another
+/// client opened reaches the upload side, which serves it the whole file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_utp_stream_opened_to_us_is_served() {
+    use std::sync::Mutex;
+
+    use remule_net::utp::UtpCarrier;
+    use tokio::sync::mpsc;
+
+    use crate::downloader::{run, run_with, Command, DownloaderConfig};
+    use crate::shared::{mtime, ScanOptions, SharedFiles};
+    use crate::upload_queue::{UploadConfig, UploadQueue};
+    use crate::uploader::Uploader;
+
+    let dir = TempDir::new("q-utp-served");
+    let content = data(SIZE, 56);
+    let share_dir = dir.0.join("share");
+    std::fs::create_dir_all(&share_dir).unwrap();
+    std::fs::write(share_dir.join("served.bin"), &content).unwrap();
+    let mut shares = SharedFiles::load(&dir.0.join("config-a")).unwrap();
+    let r = shares.scan(
+        &ScanOptions {
+            dirs: vec![share_dir.clone()],
+            ..Default::default()
+        },
+        1,
+    );
+    for p in &r.to_hash {
+        let h = SharedFiles::hash(p).unwrap();
+        shares.add_hashed(p, &h, mtime(&std::fs::metadata(p).unwrap()), 1);
+    }
+    let h = hashes(&content);
+
+    // Two carriers joined in memory: the sharer at `served`, the
+    // downloader at `opener`; the sharer expects the opener, as a
+    // rendezvous makes it.
+    let served: SocketAddr = "203.0.113.2:4672".parse().unwrap();
+    let opener: SocketAddr = "198.51.100.1:4672".parse().unwrap();
+    let (a, mut out_a) = UtpCarrier::new(served.port()).unwrap();
+    let (b, mut out_b) = UtpCarrier::new(opener.port()).unwrap();
+    let (a, b) = (Arc::new(a), Arc::new(b));
+    a.expect(opener.ip(), Duration::from_secs(600));
+    {
+        let (to_b, to_a) = (b.clone(), a.clone());
+        tokio::spawn(async move {
+            while let Some((dg, _)) = out_a.recv().await {
+                to_b.deliver(served, &dg, false);
+            }
+        });
+        tokio::spawn(async move {
+            while let Some((dg, _)) = out_b.recv().await {
+                to_a.deliver(opener, &dg, false);
+            }
+        });
+    }
+
+    let a_hello = Hello::amule(Md4Hash([0xA2; 16]), 5, 4662, "served");
+    let uploader = Uploader::new(
+        a_hello.clone(),
+        None,
+        Arc::new(Mutex::new(shares)),
+        UploadQueue::new(UploadConfig::default()),
+        None,
+    );
+    let mut a_cfg = QueueConfig::new(a_hello, dir.0.join("incoming-a"));
+    a_cfg.filter_lan = false;
+    a_cfg.paranoid = false;
+    let mut a_dl = DownloaderConfig::new(Arc::new(remule_net::Bandwidth::unlimited()));
+    a_dl.tick = Duration::from_millis(50);
+    a_dl.utp = Some(a.clone());
+    let (a_cmd, a_cmd_rx) = mpsc::unbounded_channel();
+    let (a_rep, _a_reports) = mpsc::unbounded_channel();
+    let sharer = tokio::spawn(run_with(
+        DownloadQueue::new(a_cfg),
+        Some(uploader),
+        a_dl,
+        None,
+        a_cmd_rx,
+        a_rep,
+    ));
+
+    let mut cfg = config(&dir);
+    cfg.ours.id = 7;
+    let mut dl = DownloaderConfig::new(Arc::new(remule_net::Bandwidth::unlimited()));
+    dl.tick = Duration::from_millis(50);
+    dl.stop_when_done = true;
+    dl.utp = Some(b.clone());
+    let (cmd, cmd_rx) = mpsc::unbounded_channel();
+    let (rep, mut reports) = mpsc::unbounded_channel();
+    let pf = PartFile::create(&dir.temp(), "served.bin", h.ed2k, SIZE).unwrap();
+    cmd.send(Command::AddFile(Box::new(pf))).unwrap();
+    let SocketAddr::V4(at) = served else {
+        unreachable!()
+    };
+    let mut source = Endpoint::new(at);
+    source.utp = true;
+    cmd.send(Command::AddSources {
+        file: h.ed2k,
+        sources: vec![source],
+        origin: Origin::Manual,
+    })
+    .unwrap();
+    let queue = tokio::time::timeout(
+        Duration::from_secs(120),
+        run(DownloadQueue::new(cfg), dl, None, cmd_rx, rep),
+    )
+    .await
+    .expect("download timed out");
+    assert!(queue.all_done());
+    let path = dir.incoming().join("served.bin");
+    let mut done = false;
+    while let Ok(r) = reports.try_recv() {
+        done |= r
+            == Report::Completed {
+                file: h.ed2k,
+                path: path.clone(),
+            };
+    }
+    assert!(done);
+    assert_eq!(std::fs::read(path).unwrap(), content);
+    a_cmd.send(Command::Shutdown).unwrap();
+    let _ = sharer.await;
+}
+
 /// Two remule clients over TCP: one shares a file from disk, the other
 /// downloads it from the first. Uploads, the upload queue and secure
 /// ident on one side, the download queue on the other.
@@ -1630,6 +1755,15 @@ fn a_udp_only_source_is_asked_to_call_back() {
     assert!(Endpoint::from_kad(&kad(0x01)).is_none());
     let ep = Endpoint::from_kad(&kad(0x09)).unwrap();
     assert_eq!(ep.direct_udp, Some(4672));
+    assert_eq!(
+        ep.natt,
+        Some((4672, 0)),
+        "its NAT-T endpoint, no transport declared"
+    );
+    assert_eq!(
+        Endpoint::from_kad(&kad(0xC9)).unwrap().natt,
+        Some((4672, 0xC0))
+    );
 
     let (_dir, _d, h, q) = setup("q-direct-callback");
     let mut w = World::new(q);
@@ -3523,6 +3657,225 @@ fn a_moved_source_is_dialled_where_it_punched_from() {
         q.hole_punch_redial(6, moved, hash, None, now).is_empty(),
         "another LowID"
     );
+    // That dial fails: the LowID source stays for its next round.
+    let [_, Action::ConnectUtp { conn, .. }] = a[..] else {
+        panic!()
+    };
+    q.closed(conn, now);
+    assert_eq!(
+        q.source_count(&h.ed2k),
+        1,
+        "a failed punch dial keeps the source"
+    );
+}
+
+/// While we cannot be reached and serve uTP, a firewalled Kad source with a
+/// buddy is asked for a Kad buddy rendezvous (none when its record
+/// declares only transports we do not serve, nor without NAT-T of ours);
+/// the rendezvous's dial binds it by its user hash, replacing a dial still
+/// in its handshake.
+#[test]
+fn a_firewalled_kad_source_is_asked_for_a_rendezvous() {
+    use ed2k_kad::search::SourceResult;
+    use ed2k_types::UInt128;
+    let kad = |crypt| SourceResult {
+        user_hash: Md4Hash([0x66; 16]),
+        source_type: 3,
+        ip: Ipv4Addr::new(192, 0, 2, 66),
+        tcp_port: 4662,
+        udp_port: 4672,
+        buddy_ip: Ipv4Addr::new(198, 51, 100, 1),
+        buddy_port: 4672,
+        buddy_id: Some(UInt128::new(0x77)),
+        crypt_options: crypt,
+        ipv6: None,
+    };
+    let asks = |crypt, natt| {
+        let (dir, _d, h, _q) = setup("q-kad-rendezvous");
+        let mut c = config(&dir);
+        c.natt_transports = natt;
+        let mut q = DownloadQueue::new(c);
+        q.add_file(PartFile::create(&dir.temp(), "x", h.ed2k, SIZE).unwrap());
+        let now = Instant::now();
+        q.add_source(
+            h.ed2k,
+            Endpoint::from_kad(&kad(crypt)).unwrap(),
+            Origin::Kad,
+            now,
+        );
+        let reports: Vec<Report> = q
+            .tick(now)
+            .into_iter()
+            .filter_map(|a| match a {
+                Action::Report(r @ Report::KadRendezvous { .. }) => Some(r),
+                _ => None,
+            })
+            .collect();
+        (q, reports, h.ed2k, dir)
+    };
+    let (mut q, r, file, _dir) = asks(0x81, 0x80);
+    assert_eq!(
+        r,
+        vec![Report::KadRendezvous {
+            user_hash: Md4Hash([0x66; 16]),
+            udp: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 66), 4672),
+            crypt: 0x01,
+            buddy: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 4672),
+            buddy_id: UInt128::new(0x77).to_be_bytes(),
+            file,
+        }]
+    );
+    assert!(asks(0x01, 0x80).1.len() == 1, "a record that declares none");
+    assert!(asks(0x41, 0x80).1.is_empty(), "QUIC only");
+    assert!(asks(0x81, 0).1.is_empty(), "no NAT-T of ours");
+    let now = Instant::now();
+    let at: SocketAddr = "192.0.2.66:4672".parse().unwrap();
+    let a = q.dial_kad_source(Md4Hash([0x66; 16]), at, 0x01, now);
+    let [Action::ConnectUtp {
+        conn: first,
+        addr,
+        obfuscate_for: Some(k),
+    }] = a[..]
+    else {
+        panic!("{a:?}")
+    };
+    assert_eq!((addr, k), (at, Md4Hash([0x66; 16])));
+    let moved: SocketAddr = "192.0.2.66:40000".parse().unwrap();
+    let a = q.dial_kad_source(Md4Hash([0x66; 16]), moved, 0x01, now);
+    assert!(
+        matches!(a[..], [Action::Close { conn }, Action::ConnectUtp { addr, .. }] if conn == first && addr == moved),
+        "{a:?}"
+    );
+    assert!(q
+        .dial_kad_source(Md4Hash([0x67; 16]), at, 0, now)
+        .is_empty());
+    // The rendezvous dial fails: the source stays, and a later round asks
+    // for a rendezvous again.
+    let Action::ConnectUtp { conn: second, .. } = a[1] else {
+        panic!()
+    };
+    q.closed(second, now);
+    assert_eq!(
+        q.source_count(&file),
+        1,
+        "a failed rendezvous dial keeps the source"
+    );
+    let later = now + q.config().reask * 3;
+    let again = q
+        .tick(later)
+        .into_iter()
+        .filter(|a| matches!(a, Action::Report(Report::KadRendezvous { .. })))
+        .count();
+    assert_eq!(again, 1);
+}
+
+/// Type 6: a direct callback request sharing a NAT-T bit with ours is a
+/// direct NAT-T request (no TCP dial-back), others the stock one, nothing
+/// while reachable or throttled; and while we cannot be reached, a type 6
+/// source whose record declares a transport we serve is asked directly.
+#[test]
+fn the_direct_natt_path() {
+    use crate::downloader::{direct_callback_kind, DirectCallback};
+    use ed2k_kad::search::SourceResult;
+    assert_eq!(
+        direct_callback_kind(false, false, 0x81, 0x80),
+        DirectCallback::Natt
+    );
+    assert_eq!(
+        direct_callback_kind(false, false, 0x41, 0x80),
+        DirectCallback::DialBack
+    );
+    assert_eq!(
+        direct_callback_kind(false, false, 0x81, 0),
+        DirectCallback::DialBack
+    );
+    assert_eq!(
+        direct_callback_kind(true, false, 0x81, 0x80),
+        DirectCallback::Ignore
+    );
+    assert_eq!(
+        direct_callback_kind(false, true, 0x81, 0x80),
+        DirectCallback::Ignore
+    );
+    let kad = |crypt| SourceResult {
+        user_hash: Md4Hash([0x66; 16]),
+        source_type: 6,
+        ip: Ipv4Addr::new(192, 0, 2, 6),
+        tcp_port: 4662,
+        udp_port: 4672,
+        buddy_ip: Ipv4Addr::UNSPECIFIED,
+        buddy_port: 0,
+        buddy_id: None,
+        crypt_options: crypt,
+        ipv6: None,
+    };
+    let asks = |crypt| {
+        let (dir, _d, h, _q) = setup("q-direct-natt");
+        let mut c = config(&dir);
+        c.natt_transports = 0x80;
+        let mut q = DownloadQueue::new(c);
+        q.add_file(PartFile::create(&dir.temp(), "x", h.ed2k, SIZE).unwrap());
+        let now = Instant::now();
+        q.add_source(
+            h.ed2k,
+            Endpoint::from_kad(&kad(crypt)).unwrap(),
+            Origin::Kad,
+            now,
+        );
+        q.tick(now)
+            .into_iter()
+            .filter_map(|a| match a {
+                Action::Report(r @ Report::DirectNatt { .. }) => Some(r),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        asks(0x89),
+        vec![Report::DirectNatt {
+            user_hash: Md4Hash([0x66; 16]),
+            udp: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 6), 4672),
+            crypt: 0x01,
+            transports: 0x80,
+        }]
+    );
+    assert!(asks(0x09).is_empty(), "declares no NAT-T transport");
+    assert!(asks(0x49).is_empty(), "QUIC only");
+}
+
+/// An `OP_FILENOTFOUND` from a firewalled Kad source's address but another
+/// port (its NAT moved it: the client's rendezvous does not take it) does
+/// not drop the source, which we never asked over UDP.
+#[test]
+fn a_stray_file_not_found_keeps_a_natt_source() {
+    use ed2k_kad::search::SourceResult;
+    use ed2k_types::UInt128;
+    let (dir, _d, h, _q) = setup("q-stray-fnf");
+    let mut c = config(&dir);
+    c.natt_transports = 0x80;
+    let mut q = DownloadQueue::new(c);
+    q.add_file(PartFile::create(&dir.temp(), "x", h.ed2k, SIZE).unwrap());
+    let now = Instant::now();
+    let src = SourceResult {
+        user_hash: Md4Hash([0x66; 16]),
+        source_type: 3,
+        ip: Ipv4Addr::new(192, 0, 2, 66),
+        tcp_port: 4662,
+        udp_port: 4672,
+        buddy_ip: Ipv4Addr::new(198, 51, 100, 1),
+        buddy_port: 4672,
+        buddy_id: Some(UInt128::new(0x77)),
+        crypt_options: 0x81,
+        ipv6: None,
+    };
+    q.add_source(h.ed2k, Endpoint::from_kad(&src).unwrap(), Origin::Kad, now);
+    q.tick(now);
+    q.udp_packet(
+        SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 66), 40000),
+        &[0xC5, 0x92],
+        now,
+    );
+    assert_eq!(q.source_count(&h.ed2k), 1);
 }
 
 /// `LocalAdvertisedModMiscOptions`: the uTP NAT-T bit in our hello only
@@ -3530,12 +3883,20 @@ fn a_moved_source_is_dialled_where_it_punched_from() {
 #[test]
 fn our_hello_declares_utp_only_while_firewalled() {
     use crate::downloader::{mod_misc_options, MOD_MISCOPT_NAT_TRAVERSAL};
-    assert_eq!(mod_misc_options(77, true), Some(MOD_MISCOPT_NAT_TRAVERSAL));
-    assert_eq!(mod_misc_options(0x0403_0201, true), None);
-    assert_eq!(mod_misc_options(0, true), None);
-    assert_eq!(mod_misc_options(77, false), None);
+    assert_eq!(
+        mod_misc_options(77, true, true),
+        Some(MOD_MISCOPT_NAT_TRAVERSAL)
+    );
+    assert_eq!(mod_misc_options(0x0403_0201, false, true), None, "a HighID");
+    assert_eq!(mod_misc_options(0, true, true), None, "reachable over Kad");
+    assert_eq!(
+        mod_misc_options(0, false, true),
+        Some(MOD_MISCOPT_NAT_TRAVERSAL),
+        "Kad-only, firewalled"
+    );
+    assert_eq!(mod_misc_options(77, false, false), None, "no uTP");
     let mut h = ours();
-    h.mod_misc_options = mod_misc_options(77, true);
+    h.mod_misc_options = mod_misc_options(77, true, true);
     let ed2k_peer::packets::PeerPacket::Hello(back) =
         ed2k_peer::packets::PeerPacket::parse(wire(h.to_hello().unwrap()), Default::default())
             .unwrap()

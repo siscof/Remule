@@ -152,6 +152,8 @@ pub enum Event {
         buddy_id: UInt128,
         user_hash: Md4Hash,
         tcp: SocketAddrV4,
+        /// The NAT-T transports its request declared (0: none).
+        transports: u8,
     },
     /// The UDP firewall test wants this node asked, over TCP
     /// (`DoRequestFirewallCheckUDP`): connect, say hello, send
@@ -406,6 +408,9 @@ pub struct Kad {
     /// Our connect options (`GetMyConnectOptions(true, false)`): bit 0
     /// obfuscation supported, 1 requested, 2 required.
     pub connect_options: u8,
+    /// The NAT-T transports we serve (`0x80` uTP, `0x40` QUIC): declared
+    /// in the 35th byte of our `0x51`, none (34 bytes) when 0.
+    pub natt_transports: u8,
     /// Shared with the TCP listener: the nodes asked to check our port,
     /// with when their request lapses (Unix seconds), so that they may
     /// connect plain when obfuscation is required.
@@ -481,6 +486,7 @@ impl Kad {
             strict_aich_publishers: false,
             protocol10: true,
             connect_options: 0x03,
+            natt_transports: 0,
             test_ips: None,
             wire: Vec::new(),
             challenges: Vec::new(),
@@ -1165,6 +1171,8 @@ impl Kad {
                         buddy_id: search_target,
                         user_hash: UInt128::from_be_bytes(self.cfg.user_hash.0),
                         tcp_port: self.cfg.tcp_port,
+                        connect_options: (self.natt_transports != 0)
+                            .then_some((self.connect_options & 0x07) | self.natt_transports),
                     },
                     &to,
                     now,
@@ -1908,6 +1916,7 @@ impl Kad {
                 buddy_id,
                 user_hash,
                 tcp_port,
+                connect_options,
             } => {
                 self.stats.buddy.requests_received += 1;
                 if self.is_firewalled(now) || self.udp_firewalled(now) {
@@ -1932,6 +1941,7 @@ impl Kad {
                     buddy_id,
                     user_hash: Md4Hash(user_hash.to_be_bytes()),
                     tcp: SocketAddrV4::new(*from.ip(), tcp_port),
+                    transports: connect_options.unwrap_or(0) & 0xC0,
                 });
             }
             // `ProcessFindBuddyResponse`: an offer for the ID we searched.

@@ -159,6 +159,13 @@ pub enum Command {
         hash: Md4Hash,
         crypt: Option<u8>,
     },
+    /// A Kad source's rendezvous: it punched from `udp`, or did not in
+    /// time; dial it there over uTP.
+    DialKadSource {
+        user_hash: Md4Hash,
+        udp: SocketAddr,
+        crypt: u8,
+    },
     /// The server we are on and whether it runs the hole punch (none: on
     /// none).
     SetServer(Option<(SocketAddr, bool)>),
@@ -243,6 +250,8 @@ pub enum Command {
         buddy_id: ed2k_types::UInt128,
         user_hash: Md4Hash,
         tcp: SocketAddrV4,
+        /// The NAT-T transports its `0x51` declared.
+        transports: u8,
     },
     /// A callback request for a buddy came over Kad
     /// (`ed2k_kad::Event::CallbackRequest`).
@@ -679,6 +688,10 @@ pub async fn run_with(
         conn_cfg = conn_cfg.counted(o.clone(), remule_net::overhead::Link::Peer);
     }
     let own_hash = queue.config().ours.user_hash;
+    // What NAT-T we serve: uTP while its carrier runs.
+    if config.utp.is_some() {
+        queue.set_natt_transports(ed2k_peer::natt::transport::UTP);
+    }
     let mut buddies = Buddies::new(queue.config().ours.clone());
     let mut udp_checks = UdpChecks::new(queue.config().ours.clone());
     let mut chat = crate::chat::Chat::new(config.chat.clone());
@@ -909,14 +922,18 @@ pub async fn run_with(
                     // the upload side.
                     NetEvent::Packet(c, p) if buddies.owns(c) => {
                         let (mut a, work) = buddies.packet(c, p, now);
-                        if let Some(up) = uploader.as_mut() {
-                            for w in work {
-                                a.extend(match w {
-                                    ForUploader::CallBack { addr, file } => {
-                                        up.answer_callback(addr, file, now, &mut || queue.new_conn_id())
-                                    }
-                                    ForUploader::Reask { from, datagram } => up.udp_reask(from, &datagram, now),
-                                });
+                        for w in work {
+                            match (w, uploader.as_mut()) {
+                                (ForUploader::Rendezvous { from, request }, _) => {
+                                    a.push(Action::Report(Report::Rendezvous { from, request }));
+                                }
+                                (ForUploader::CallBack { addr, file }, Some(up)) => {
+                                    a.extend(up.answer_callback(addr, file, now, &mut || queue.new_conn_id()));
+                                }
+                                (ForUploader::Reask { from, datagram }, Some(up)) => {
+                                    a.extend(up.udp_reask(from, &datagram, now));
+                                }
+                                _ => {}
                             }
                         }
                         a
@@ -1213,6 +1230,9 @@ pub async fn run_with(
                         }
                         _ => Vec::new(),
                     },
+                    Some(Command::DialKadSource { user_hash, udp, crypt }) => {
+                        queue.dial_kad_source(user_hash, udp, crypt, now)
+                    }
                     Some(Command::HolePunchRedial { low_id, udp, hash, crypt }) => {
                         queue.hole_punch_redial(low_id, udp, hash, crypt, now)
                     }
@@ -1279,7 +1299,7 @@ pub async fn run_with(
                     }
                     Some(Command::SetOurId { id, public_ip }) => {
                         queue.set_our_id(id, public_ip);
-                        let misc = mod_misc_options(id, config.utp.is_some());
+                        let misc = mod_misc_options(id, queue.config().reachable, config.utp.is_some());
                         queue.set_mod_misc_options(misc);
                         if let Some(up) = uploader.as_mut() {
                             up.set_our_id(id);
@@ -1316,10 +1336,15 @@ pub async fn run_with(
                     }
                     Some(Command::SetReachable(r)) => {
                         queue.set_reachable(r);
+                        let misc = mod_misc_options(queue.config().ours.id, r, config.utp.is_some());
+                        queue.set_mod_misc_options(misc);
+                        if let Some(up) = uploader.as_mut() {
+                            up.set_mod_misc_options(misc);
+                        }
                         Vec::new()
                     }
-                    Some(Command::BuddyRequest { buddy_id, user_hash, tcp }) => {
-                        buddies.expect(buddy_id, user_hash, *tcp.ip(), now);
+                    Some(Command::BuddyRequest { buddy_id, user_hash, tcp, transports }) => {
+                        buddies.expect(buddy_id, user_hash, *tcp.ip(), transports, now);
                         Vec::new()
                     }
                     Some(Command::ServerCallback { addr, user_hash, crypt_options }) => {
@@ -1344,6 +1369,20 @@ pub async fn run_with(
                             // firewalled, one per IP every three minutes.
                             direct_callbacks.retain(|_, t| now.saturating_duration_since(*t) < DIRECT_CALLBACK_THROTTLE);
                             match (ed2k_peer::udp::UdpPacket::parse(&datagram, None), uploader.as_mut()) {
+                                // `DecideDirectCallback`: its NAT-T bits shared
+                                // with ours, a direct NAT-T request: no TCP
+                                // dial-back, which nothing would reach.
+                                (Ok(ed2k_peer::udp::UdpPacket::DirectCallbackReq { user_hash, connect_options, .. }), _)
+                                    if direct_callback_kind(
+                                        queue.config().reachable,
+                                        direct_callbacks.contains_key(from.ip()),
+                                        connect_options,
+                                        queue.config().natt_transports,
+                                    ) == DirectCallback::Natt =>
+                                {
+                                    direct_callbacks.insert(*from.ip(), now);
+                                    vec![Action::Report(Report::DirectNattRequest { from, user_hash, connect_options })]
+                                }
                                 (Ok(ed2k_peer::udp::UdpPacket::DirectCallbackReq { tcp_port, user_hash, connect_options }), Some(up))
                                     if !queue.config().reachable && !direct_callbacks.contains_key(from.ip()) =>
                                 {
@@ -1616,6 +1655,33 @@ pub fn hash_in_use(
     verdict
 }
 
+/// What an `OP_DIRECTCALLBACKREQ` gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectCallback {
+    /// Punched for its NAT-T stream; no TCP dial-back.
+    Natt,
+    /// The stock TCP dial-back.
+    DialBack,
+    /// Nothing: we can be reached, or the IP asked within 3 minutes.
+    Ignore,
+}
+
+/// `DecideDirectCallback`: only while we are firewalled and the IP has not
+/// asked in the last 3 minutes; a request whose options share a NAT-T bit
+/// with what we serve is a direct NAT-T request, any other the stock one.
+pub fn direct_callback_kind(
+    reachable: bool,
+    throttled: bool,
+    options: u8,
+    natt: u8,
+) -> DirectCallback {
+    match () {
+        _ if reachable || throttled => DirectCallback::Ignore,
+        _ if options & natt & ed2k_peer::natt::transport::MASK != 0 => DirectCallback::Natt,
+        _ => DirectCallback::DialBack,
+    }
+}
+
 /// [`Command::ServerCallback`]: whether to dial `addr`, and with which
 /// user hash and crypt options (no hash, no key: a plain dial, which is
 /// not made while obfuscation is required).
@@ -1687,11 +1753,13 @@ fn incoming_hash_in_use(
 pub const MOD_MISCOPT_NAT_TRAVERSAL: u32 = 0x02;
 
 /// `LocalAdvertisedModMiscOptions`: our hello declares the NAT-T transports
-/// we serve only while firewalled (a LowID; a HighID is reached over TCP).
-/// eMuleAI asks for a file on a uTP stream only from a peer whose hello
-/// declares uTP.
-pub fn mod_misc_options(our_id: u32, utp: bool) -> Option<u32> {
-    (utp && our_id != 0 && our_id < 0x0100_0000).then_some(MOD_MISCOPT_NAT_TRAVERSAL)
+/// we serve only while firewalled: a LowID, or not reachable at all (a
+/// Kad-only session behind a NAT has no ID); a HighID is reached over
+/// TCP. eMuleAI asks for a file on a uTP stream only from a peer whose
+/// hello declares uTP.
+pub fn mod_misc_options(our_id: u32, reachable: bool, utp: bool) -> Option<u32> {
+    let low = our_id != 0 && our_id < 0x0100_0000;
+    (utp && our_id < 0x0100_0000 && (low || !reachable)).then_some(MOD_MISCOPT_NAT_TRAVERSAL)
 }
 
 /// [`Report::Ipv6Hello`] for a hello (inbound) or a hello answer (to our

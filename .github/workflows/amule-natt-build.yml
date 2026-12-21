@@ -71,7 +71,7 @@ jobs:
   # remule and that aMule, two LowIDs, through a hole punch: on the runner
   # itself, not in a container (the script needs network namespaces).
   natt-interop:
-    name: natt-interop (${{ matrix.direction }}, prefer ${{ matrix.prefer }}${{ matrix.remule_prefer == 1 && ', remule utp first' || '' }})
+    name: natt-interop (${{ matrix.route || 'holepunch' }}, ${{ matrix.direction }}, prefer ${{ matrix.prefer }}${{ matrix.remule_prefer == 1 && ', remule utp first' || '' }})
     needs: build
     strategy:
       fail-fast: false
@@ -83,6 +83,18 @@ jobs:
           - direction: remule-downloads
             prefer: 0
             remule_prefer: 1
+          # A Lugdunum NAT callback (0xA6, 0x37): both sides dial.
+          - direction: remule-downloads
+            prefer: 0
+            route: natcb
+          - direction: amule-downloads
+            prefer: 0
+            route: natcb
+          # Both uTP first: two uTP streams, one kept.
+          - direction: amule-downloads
+            prefer: 1
+            remule_prefer: 1
+            route: natcb
           - direction: amule-downloads
             prefer: 0
           - direction: amule-downloads
@@ -107,5 +119,5 @@ jobs:
       - name: NAT traversal with aMule
         run: |
           sudo env REMULE="$PWD/target/release/remule" AMULE_DIR=/opt/amule KEEP=1 \
-            DIRECTION=${{ matrix.direction }} PREFER=${{ matrix.prefer }} REMULE_PREFER=${{ matrix.remule_prefer || 0 }} \
+            DIRECTION=${{ matrix.direction }} PREFER=${{ matrix.prefer }} REMULE_PREFER=${{ matrix.remule_prefer || 0 }} ROUTE=${{ matrix.route || 'holepunch' }} \
             bash scripts/interop/natt-with-amule.sh

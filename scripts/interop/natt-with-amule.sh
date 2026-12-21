@@ -254,10 +254,12 @@ grep -qs "^$AMULE:[0-9]* $WAY, [a-z]*, $EXPECT\$" "$WORK/remule.log" ||
 cmp -s "$DONE" "$SRC" || fail "the finished file differs"
 # What carried the stream: NAT-T frames between the clients' UDP ports,
 # plain (0xB2 0x01 ...) or obfuscated, and any other datagram.
-if [ -s "$WORK/natt.pcap" ]; then
+if command -v tcpdump >/dev/null; then
 	python3 "$HERE/natt_pcap_summary.py" "$WORK/natt.pcap" "$AMULE" "$REMULE_IP" | tee "$WORK/pcap.txt"
+	# A capture that saw nothing checks nothing.
+	[ -s "$WORK/pcap.txt" ] || fail "the capture saw no datagram between the clients"
 	# Both know their public IP (the server reports it) and the other's
 	# hash (the 0x61 vouches for it): nothing goes plain.
-	grep -q 'plain' "$WORK/pcap.txt" && fail "a NAT-T datagram went plain"
+	grep -q ', plain$' "$WORK/pcap.txt" && fail "a NAT-T datagram went plain"
 fi
 echo "PASS: $DIRECTION over $EXPECT through a hole punch, $SIZE bytes"

@@ -153,8 +153,10 @@ impl Endpoint {
     }
 
     /// [`Endpoint::from_server`], a LowID source of `keep_low_id`, the server
-    /// that sent it, kept (`ShouldKeepLowIdServerSource`: it runs the hole
-    /// punch and we can be punched to), named by its ID within 0.0.0.0/8.
+    /// that sent it, kept (`CanAddSource`: we are HighID on it, so it can
+    /// have the source call us back; `ShouldKeepLowIdServerSource`: it runs
+    /// the hole punch and we can be punched to), named by its ID within
+    /// 0.0.0.0/8.
     pub fn from_server_as(
         s: &ed2k_server::packets::Source,
         keep_low_id: Option<SocketAddr>,
@@ -418,7 +420,8 @@ pub struct QueueConfig {
     /// address set). Off, an IPv6 source is passed over.
     pub ipv6: bool,
     /// The server we are on, and whether it runs the LowID hole punch
-    /// (`0x20000`): LowID sources of that server are punched to.
+    /// (`0x20000`): LowID sources of that server are asked to call us back
+    /// while we are HighID, and punched to while we are LowID.
     pub server: Option<(SocketAddr, bool)>,
     /// Tests only: IPv6 sources outside the global unicast space (`::1`)
     /// are taken too.
@@ -579,6 +582,16 @@ pub enum Report {
     /// A LowID source of our server is due: ask the server for a punch
     /// (`OP_LOWID_HOLEPUNCH_REQUEST`).
     HolePunchRequest {
+        low_id: u32,
+    },
+    /// A LowID source of our server connected to us, named by its ID: what
+    /// we asked the server to reach it with is answered.
+    LowIdConnected {
+        low_id: u32,
+    },
+    /// A LowID source of our server is due while we are HighID: ask the
+    /// server to have it connect to us (`OP_CALLBACKREQUEST`).
+    CallbackRequest {
         low_id: u32,
     },
     /// A chat message that got through the filters (`ProcessChatMessage`).
@@ -1305,6 +1318,32 @@ impl DownloadQueue {
         crypt: Option<u8>,
         now: Instant,
     ) -> Vec<Action> {
+        self.dial_low_id(low_id, udp, hash, crypt, false, now)
+    }
+
+    /// The hole punch's source punched from another port than the server
+    /// named (its NAT moved it): dialled there, our dial to the named port
+    /// given up while still in its handshake.
+    pub fn hole_punch_redial(
+        &mut self,
+        low_id: u32,
+        udp: SocketAddr,
+        hash: Md4Hash,
+        crypt: Option<u8>,
+        now: Instant,
+    ) -> Vec<Action> {
+        self.dial_low_id(low_id, udp, hash, crypt, true, now)
+    }
+
+    fn dial_low_id(
+        &mut self,
+        low_id: u32,
+        udp: SocketAddr,
+        hash: Md4Hash,
+        crypt: Option<u8>,
+        replace: bool,
+        now: Instant,
+    ) -> Vec<Action> {
         let server = self.config.server.map(|(a, _)| a);
         let Some(id) = self
             .sources
@@ -1313,7 +1352,7 @@ impl DownloadQueue {
                 s.endpoint.low_id == Some(low_id)
                     && s.endpoint.low_server.is_some()
                     && s.endpoint.low_server == server
-                    && s.conn.is_none()
+                    && (s.conn.is_none() || (replace && s.state == SourceState::Connecting))
             })
             .filter(|(_, s)| {
                 self.files
@@ -1325,6 +1364,11 @@ impl DownloadQueue {
         else {
             return Vec::new();
         };
+        let mut out = Vec::new();
+        if let Some(old) = self.sources[&id].conn {
+            self.conns.remove(&old);
+            out.push(Action::Close { conn: old });
+        }
         let conn = self.id();
         let s = self.sources.get_mut(&id).unwrap();
         s.conn = Some(conn);
@@ -1342,11 +1386,12 @@ impl DownloadQueue {
         let supports = crypt.is_none_or(|c| c & crypt::SUPPORTED != 0);
         let obfuscate_for = (supports && self.config.obfuscation.supported()).then_some(hash);
         self.opened_in_interval += 1;
-        vec![Action::ConnectUtp {
+        out.push(Action::ConnectUtp {
             conn,
             addr: udp,
             obfuscate_for,
-        }]
+        });
+        out
     }
 
     /// The server we are on, and whether it runs the hole punch.
@@ -2840,20 +2885,31 @@ impl DownloadQueue {
                 }
                 continue;
             }
-            // A LowID source of our server: a round of the hole punch, while
-            // we are LowID too (`TrySendLowIdHolePunchRequest`).
+            // A LowID source of our server: while we are HighID, the server
+            // has it connect to us (`TryToConnect`, `OP_CALLBACKREQUEST`);
+            // while we are LowID too, a round of the hole punch
+            // (`TrySendLowIdHolePunchRequest`).
             if let Some(low_id) = self.sources[&id].endpoint.low_id {
-                let we_low = self.config.ours.id != 0 && self.config.ours.id < 0x0100_0000;
-                // Only on the server that gave the ID, while it runs the
-                // punch: a round that sends nothing does not count.
-                let on_its_server = self.config.server.is_some_and(|(srv, punch)| {
-                    punch && Some(srv) == self.sources[&id].endpoint.low_server
-                });
+                let ours = self.config.ours.id;
+                let we_low = ours != 0 && ours < 0x0100_0000;
+                // Only on the server that gave the ID.
+                let on_its_server = self
+                    .config
+                    .server
+                    .filter(|(srv, _)| Some(*srv) == self.sources[&id].endpoint.low_server);
                 let s = self.sources.get_mut(&id).unwrap();
                 s.last_asked = Some(now);
-                if we_low && on_its_server {
-                    s.punch_rounds = s.punch_rounds.saturating_add(1).min(16);
-                    out.push(Action::Report(Report::HolePunchRequest { low_id }));
+                match on_its_server {
+                    Some(_) if ours >= 0x0100_0000 => {
+                        out.push(Action::Report(Report::CallbackRequest { low_id }));
+                    }
+                    // While the server runs the punch: a round that sends
+                    // nothing does not count.
+                    Some((_, true)) if we_low => {
+                        s.punch_rounds = s.punch_rounds.saturating_add(1).min(16);
+                        out.push(Action::Report(Report::HolePunchRequest { low_id }));
+                    }
+                    _ => {}
                 }
                 continue;
             }
@@ -3230,6 +3286,11 @@ impl DownloadQueue {
             out.push(Action::Close { conn });
             return;
         };
+        // A LowID source of our server came: a request of ours to reach it
+        // is answered.
+        if self.low_id_of_hello(&self.sources[&id], hello.id) {
+            out.push(Action::Report(Report::LowIdConnected { low_id: hello.id }));
+        }
         // Our own dial to it, still in its handshake, gives way to the
         // stream that brought the hello (the peer may never answer it).
         if let Some(old) = self.sources[&id].conn {

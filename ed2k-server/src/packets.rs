@@ -63,6 +63,9 @@ pub struct LoginInfo {
     /// The IPv6 we advertise to peers, told the server as `CT_MOD_IP_V6`
     /// (`DecideServerLoginIPv6`): it then sends us IPv6 sources.
     pub ipv6: Option<Ipv6Addr>,
+    /// `SRVCAP_NATTRAVERSAL`: opt in to Lugdunum's NAT callback (an odd
+    /// LowID, forwarded callbacks), with NAT traversal and UDP on.
+    pub nat_callback: bool,
 }
 
 impl LoginInfo {
@@ -78,6 +81,7 @@ impl LoginInfo {
             offer_files_v1: false,
             udp_port: None,
             ipv6: None,
+            nat_callback: false,
         }
     }
 
@@ -96,6 +100,10 @@ impl LoginInfo {
         }
         if self.crypt_required {
             f |= server_caps::REQUIRECRYPT;
+        }
+        // `SRVCAP_HOLEPUNCH_EXTENSION` (the wake keepalive) always with it.
+        if self.nat_callback {
+            f |= server_caps::NATTRAVERSAL | server_caps::HOLEPUNCH_EXTENSION;
         }
         f
     }
@@ -324,6 +332,9 @@ pub struct IdChange {
     /// Our IP as the server sees it (ignored when LowID-shaped).
     pub reported_ip: Option<u32>,
     pub obfuscation_port: Option<u32>,
+    /// 24 bytes: Lugdunum's answer to the NAT callback opt-in, our TCP port
+    /// as the server sees it.
+    pub your_port: Option<u32>,
 }
 
 /// Everything a server can send, parsed.
@@ -366,6 +377,9 @@ pub enum ServerPacket {
     CallbackFail(Option<(u32, u8)>),
     /// `OP_LOWID_HOLEPUNCH_INFO`: the endpoint of a LowID to punch.
     HolePunchInfo(HolePunchInfo),
+    /// `OP_NAT_CALLBACKREQUESTED`: a LowID of our server asked the NAT
+    /// callback; its endpoint to punch and dial.
+    NatCallbackRequested(NatCallbackForward),
     /// `OP_LOWID_HOLEPUNCH_FAIL`: the punch to this LowID will not happen.
     HolePunchFail {
         target: u32,
@@ -509,6 +523,60 @@ impl HolePunchInfo {
     }
 }
 
+/// A forwarded NAT callback (`OP_NAT_CALLBACKREQUESTED` over TCP,
+/// `OP_NAT_CALLBACKREQUESTED_UDP` over UDP): `<IP 4><UDP port 2><requester
+/// ID 4>[<crypt 1><user hash 16>]`, the endpoint the server saw the
+/// requester's request come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NatCallbackForward {
+    pub ip: Ipv4Addr,
+    pub udp_port: u16,
+    /// A routing hint: 0 forbids a reverse callback.
+    pub requester_id: u32,
+    /// The requester's crypt options, `(CT_SERVER_FLAGS >> 9) & 7`.
+    pub crypt: Option<u8>,
+    /// The identity the requester claimed; its hello decides.
+    pub user_hash: Option<Md4Hash>,
+}
+
+impl NatCallbackForward {
+    /// `None` under 10 bytes.
+    pub fn parse(d: &[u8]) -> Option<NatCallbackForward> {
+        if d.len() < 10 {
+            return None;
+        }
+        let full = d.len() >= 27;
+        Some(NatCallbackForward {
+            ip: Ipv4Addr::new(d[0], d[1], d[2], d[3]),
+            udp_port: u16::from_le_bytes([d[4], d[5]]),
+            requester_id: u32::from_le_bytes(d[6..10].try_into().unwrap()),
+            crypt: full.then(|| d[10]),
+            user_hash: full
+                .then(|| Md4Hash(d[11..27].try_into().unwrap()))
+                .filter(|h| h.0 != [0; 16]),
+        })
+    }
+
+    /// The endpoint to punch and dial, when usable.
+    pub fn endpoint(&self) -> Option<SocketAddrV4> {
+        (!self.ip.is_unspecified() && self.udp_port != 0)
+            .then(|| SocketAddrV4::new(self.ip, self.udp_port))
+    }
+}
+
+/// `OP_NAT_CALLBACKREQUEST` for the server's UDP port: `<target ID 4>
+/// <requester ID 4>`, ours as the requester (or the requester's, for a
+/// reverse callback).
+pub fn nat_callback_request(target: u32, requester: u32) -> Vec<u8> {
+    let mut d = vec![
+        Protocol::Edonkey as u8,
+        ed2k_types::ed2k::server_udp::Opcode::NatCallbackRequest as u8,
+    ];
+    d.extend_from_slice(&target.to_le_bytes());
+    d.extend_from_slice(&requester.to_le_bytes());
+    d
+}
+
 /// `OP_LOWID_HOLEPUNCH_REQUEST`: ask for a punch to the LowID `target`,
 /// naming our UDP port.
 pub fn lowid_holepunch_request(target: u32, our_udp_port: u16) -> Packet {
@@ -615,6 +683,9 @@ pub fn parse_with(mut packet: Packet, ipv6_sentinel: bool) -> Result<ServerPacke
                 // LowID but is ours (aMule-org #2870); 0 is none.
                 c.reported_ip = (ip != 0).then_some(ip);
                 c.obfuscation_port = Some(r.u32().map_err(&e)?);
+            }
+            if p.len() >= 24 {
+                c.your_port = Some(r.u32().map_err(&e)?);
             }
             ServerPacket::IdChange(c)
         }
@@ -736,6 +807,14 @@ pub fn parse_with(mut packet: Packet, ipv6_sentinel: bool) -> Result<ServerPacke
             ServerPacket::HolePunchInfo(HolePunchInfo::parse(p).ok_or_else(|| BadPacket {
                 what: "hole punch info",
                 why: format!("{} bytes", p.len()),
+            })?)
+        }
+        Opcode::NatCallbackRequested => {
+            ServerPacket::NatCallbackRequested(NatCallbackForward::parse(p).ok_or_else(|| {
+                BadPacket {
+                    what: "NAT callback",
+                    why: format!("{} bytes", p.len()),
+                }
             })?)
         }
         Opcode::LowIdHolePunchFail if p.len() >= 5 => ServerPacket::HolePunchFail {

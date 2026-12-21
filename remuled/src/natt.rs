@@ -14,12 +14,14 @@
 //! [`remule_core::natt_punch`].
 
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
-use ed2k_server::packets::HolePunchInfo;
+use ed2k_server::packets::{HolePunchInfo, NatCallbackForward};
 use ed2k_types::Md4Hash;
 use remule_core::natt_punch::PunchSet;
+
+use crate::nat_callback::{ForwardAction, NatCallback, RENDEZVOUS_FOR};
 
 /// `kMaxPendingRequests`: requests in flight per server, one per target.
 pub const MAX_PENDING: usize = 8;
@@ -39,6 +41,121 @@ pub const EXPECTED_FOR: Duration = Duration::from_secs(30);
 pub const DIAL_BACK_AFTER: Duration = Duration::from_secs(5);
 /// The keepalive, roughly every 60 s.
 pub const KEEPALIVE_EVERY: Duration = Duration::from_secs(60);
+/// `kNatStepAnswerWindowMs`: a punch request that brought no `0x61` by
+/// then has failed, and the source's next round may take the NAT callback.
+pub const ANSWER_WINDOW: Duration = Duration::from_secs(60);
+/// A woken target waits this long for the `0x61` naming the requester, then
+/// dials it the NAT callback way.
+pub const WAKE_WAIT: Duration = Duration::from_secs(5);
+/// `NatServerHolePunch::PendingWakeSet`: at most this many wakes wait.
+pub const MAX_WAKES: usize = 16;
+/// The `0x9F` burst a wake sends, after the wake.
+pub const WAKE_BURST: [Duration; 3] = [
+    Duration::ZERO,
+    Duration::from_millis(500),
+    Duration::from_millis(1000),
+];
+
+/// A failed punch is remembered this long for the fallback.
+pub const FAILED_FOR: Duration = Duration::from_secs(10 * 60);
+
+/// `NatSourceEcho::CKeyIps`: a key IP is kept this long without use.
+pub const KEY_IP_FOR: Duration = Duration::from_secs(60 * 60);
+/// An echo goes to a punched endpoint at most this often.
+pub const ECHO_EVERY: Duration = Duration::from_secs(30);
+
+/// The key IP per peer (NAT_T_Protocol.md, Split TCP and UDP exit): the
+/// address that peer sees our UDP at, kept only when it differs from our
+/// login address, which the ed2k client UDP key is made with. At most 256,
+/// each until an hour without use, all until our login address changes.
+#[derive(Debug, Default)]
+pub struct KeyIps {
+    login: Option<Ipv4Addr>,
+    by_peer: HashMap<Ipv4Addr, (Ipv4Addr, Instant)>,
+}
+
+impl KeyIps {
+    /// Our login address: a new one forgets every key IP.
+    pub fn set_login_ip(&mut self, ip: Option<Ipv4Addr>) {
+        if ip != self.login {
+            self.login = ip;
+            self.by_peer.clear();
+        }
+    }
+
+    /// `peer` sees our UDP at `ours`; kept when it is not our login address.
+    pub fn learn(&mut self, peer: Ipv4Addr, ours: Ipv4Addr, now: Instant) {
+        if self.login.is_none() || Some(ours) == self.login {
+            self.by_peer.remove(&peer);
+            return;
+        }
+        self.by_peer
+            .retain(|_, (_, t)| now.duration_since(*t) < KEY_IP_FOR);
+        if self.by_peer.len() >= 256 && !self.by_peer.contains_key(&peer) {
+            return;
+        }
+        self.by_peer.insert(peer, (ours, now));
+    }
+
+    /// The server has no fresh view of us for this peer: none kept.
+    pub fn forget(&mut self, peer: Ipv4Addr) {
+        self.by_peer.remove(&peer);
+    }
+
+    /// The address to key datagrams to `peer` with: its key IP, else our
+    /// login address (`ClientCryptKeyIP`).
+    pub fn for_peer(&mut self, peer: Ipv4Addr, now: Instant) -> Option<Ipv4Addr> {
+        match self.by_peer.get_mut(&peer) {
+            Some((ip, t)) if now.duration_since(*t) < KEY_IP_FOR => {
+                *t = now;
+                Some(*ip)
+            }
+            _ => self.login,
+        }
+    }
+}
+
+/// `OP_NATT_SOURCE_ECHO`: `<IPv4 4 (as 0x61 writes it)><port 2 LE>`, the
+/// source we saw a punched peer's undecodable datagram come from.
+pub fn source_echo(from: SocketAddrV4) -> Vec<u8> {
+    let mut d = vec![
+        0xC5,
+        ed2k_types::ed2k::client_udp::Opcode::NattSourceEcho as u8,
+    ];
+    d.extend_from_slice(&from.ip().octets());
+    d.extend_from_slice(&from.port().to_le_bytes());
+    d
+}
+
+/// The address an echo names, from its payload after the opcode.
+pub fn parse_source_echo(payload: &[u8]) -> Option<SocketAddrV4> {
+    let d = payload.get(..6)?;
+    Some(SocketAddrV4::new(
+        Ipv4Addr::new(d[0], d[1], d[2], d[3]),
+        u16::from_le_bytes([d[4], d[5]]),
+    ))
+}
+
+/// Our key frame goes to an endpoint at most this often.
+pub const KEY_FRAME_EVERY: Duration = Duration::from_secs(10);
+
+/// When our key frame last went to each endpoint (at most 256).
+#[derive(Debug, Default)]
+pub struct KeyFrames(HashMap<SocketAddr, Instant>);
+
+impl KeyFrames {
+    /// Whether ours may go to `to` now (once per endpoint every
+    /// [`KEY_FRAME_EVERY`]); taken if so.
+    pub fn due(&mut self, to: SocketAddr, now: Instant) -> bool {
+        self.0
+            .retain(|_, t| now.duration_since(*t) < KEY_FRAME_EVERY);
+        if self.0.contains_key(&to) || self.0.len() >= 256 {
+            return false;
+        }
+        self.0.insert(to, now);
+        true
+    }
+}
 
 /// A sliding one-minute budget.
 #[derive(Debug, Default)]
@@ -64,12 +181,100 @@ impl PerMinute {
 /// What a `0x61` vouched for an endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Vouched {
-    pub hash: Md4Hash,
+    /// The peer's hash, when the rendezvous gave one (a NAT callback
+    /// forward may not).
+    pub hash: Option<Md4Hash>,
     /// The peer's crypt options, when the frame told them.
     pub crypt: Option<u8>,
     /// We dial it (our request's answer); else we wait and dial back.
     pub requester: bool,
+    /// The LowID source we dial there, when we dial a source.
+    pub low_id: Option<u32>,
+    /// Dialled again at the port its punch came from.
+    redialled: bool,
     until: Instant,
+}
+
+impl Vouched {
+    /// The hash to obfuscate punches to the peer with: when there is one
+    /// and the peer supports obfuscation (or did not say).
+    pub fn key(&self) -> Option<Md4Hash> {
+        self.hash
+            .filter(|_| self.crypt.is_none_or(|c| c & 0x01 != 0))
+    }
+}
+
+/// What our server runs, for a forwarded callback.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ServerPaths {
+    /// The LowID hole punch (`0x20000`).
+    pub punch: bool,
+    /// The wake keepalive is active (`IsWakeKeepaliveActive`).
+    pub wake: bool,
+    /// `0x100000` in its TCP or UDP flags: a requester ID 0 is a client
+    /// logged in elsewhere (the cross-server callback).
+    pub foreign: bool,
+}
+
+/// What a forwarded callback is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardKind {
+    /// A wake: burst, punch, and wait for the `0x61`.
+    Wake,
+    /// A NAT callback: punched and dialled.
+    NatCallback,
+    Drop(&'static str),
+}
+
+/// `ShouldAnswerWakeWithKeepalive` and the cross-server rule: a TCP `0x37`
+/// with a requester ID on a server that runs the hole punch and the wake
+/// keepalive is a wake; a requester ID 0 on a `0x100000` server comes from
+/// a client of another server, whose target waits to be dialled (not
+/// served yet: dropped, never dialled, which would make the requester's
+/// SYN ambiguous); anything else, a requester ID 0 on another server too,
+/// is a NAT callback, dialled at once (a UDP `0xA7` answers our own
+/// request).
+pub fn classify_forward(tcp: bool, requester_id: u32, s: ServerPaths) -> ForwardKind {
+    if requester_id == 0 && s.foreign {
+        return ForwardKind::Drop("a cross-server callback, not served yet");
+    }
+    if tcp && requester_id != 0 && s.punch && s.wake {
+        return ForwardKind::Wake;
+    }
+    ForwardKind::NatCallback
+}
+
+/// How an `OP_NATT_KEEPALIVE` goes (`ShouldObfuscateKeepalive`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepaliveRoute {
+    /// Server-way obfuscated, to the server's UDP obfuscation port.
+    Obfuscated,
+    /// Plain, to its UDP port.
+    Plain,
+    /// Not at all.
+    None,
+}
+
+/// On a wake keepalive server with its UDP key for our IP: obfuscated;
+/// else plain, but never under required obfuscation.
+pub fn keepalive_route(wake: bool, key: bool, required: bool) -> KeepaliveRoute {
+    match (wake && key, required) {
+        (true, _) => KeepaliveRoute::Obfuscated,
+        (false, true) => KeepaliveRoute::None,
+        (false, false) => KeepaliveRoute::Plain,
+    }
+}
+
+/// What a wake does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeAction {
+    /// The first: the `0x9F` burst, and the requester punched (keyed with
+    /// the forwarded hash when there is one).
+    Punch(SocketAddr),
+    /// Another for a requester whose wake still waits: the burst again,
+    /// since the `0x9F` releases the `0x61`, but no punch.
+    Burst,
+    Drop(&'static str),
 }
 
 /// What to do about a `0x61`.
@@ -92,9 +297,54 @@ pub enum InfoAction {
     Drop(&'static str),
 }
 
+/// The dial a NAT callback forward makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardDial {
+    /// The target's reverse to our request: its LowID source is dialled
+    /// (`Command::HolePunchInfo`).
+    Source {
+        low_id: u32,
+        udp: SocketAddr,
+        hash: Md4Hash,
+        crypt: Option<u8>,
+    },
+    /// A requester's forward: the upload side dials back
+    /// (`Command::HolePunchDialBack`).
+    Back {
+        udp: SocketAddr,
+        hash: Md4Hash,
+        crypt: u8,
+    },
+}
+
+/// What to do about a NAT callback forward, all of it
+/// ([`HolePunch::plan_forward`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForwardPlan {
+    /// The IP to take a uTP stream from, and the hash to key the stream's
+    /// datagrams to that endpoint with.
+    pub expect: Option<(SocketAddr, Option<Md4Hash>)>,
+    pub dial: Option<ForwardDial>,
+    /// The reverse callback to ask, naming this requester.
+    pub reverse: Option<u32>,
+    /// Why nothing is dialled, when nothing is.
+    pub dropped: Option<&'static str>,
+}
+
 /// A dial-back owed to a punched peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DialBack {
+    pub udp: SocketAddr,
+    pub hash: Md4Hash,
+    pub crypt: Option<u8>,
+}
+
+/// A source dialled again: its punch came from another port than the
+/// server named (its NAT moved it), which our dial to the named one never
+/// reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Redial {
+    pub low_id: u32,
     pub udp: SocketAddr,
     pub hash: Md4Hash,
     pub crypt: Option<u8>,
@@ -104,6 +354,11 @@ pub struct DialBack {
 #[derive(Debug, Default)]
 pub struct HolePunch {
     pending: HashMap<u32, Instant>,
+    /// Our requests still within their answer window.
+    answering: HashMap<u32, Instant>,
+    /// Targets whose punch failed (a `0x62`, or no `0x61` within the
+    /// window): their next round takes the NAT callback where it runs.
+    punch_failed: HashMap<u32, Instant>,
     requests: PerMinute,
     actions: PerMinute,
     recent: HashMap<Md4Hash, Instant>,
@@ -111,26 +366,94 @@ pub struct HolePunch {
     /// The punches to send.
     pub punches: PunchSet,
     dial_backs: HashMap<SocketAddr, (Instant, DialBack)>,
+    /// Sources to dial again where their punch came from.
+    redials: Vec<Redial>,
+    /// Wakes waiting for their `0x61`, by requester ID: until when, and the
+    /// forward to dial if none comes.
+    wakes: HashMap<u32, (Instant, NatCallbackForward)>,
+    /// When the wakes' `0x9F` are due.
+    bursts: Vec<Instant>,
+    /// When an echo last went to each punched endpoint (the moved ports of
+    /// an address counted as one).
+    echoes: HashMap<(SocketAddr, bool), Instant>,
     /// The peers whose stream came: no dial-back for them.
     connected: HashMap<SocketAddr, Instant>,
     counter: u32,
     next_keepalive: Option<Instant>,
+    /// Lugdunum's NAT callback, sharing the punches and the action budget.
+    pub callback: NatCallback,
 }
 
 impl HolePunch {
     /// A new server session: requests, schedules and the keepalive's
     /// counter start again.
     pub fn new_session(&mut self) {
+        let mut callback = std::mem::take(&mut self.callback);
+        callback.new_session();
         *self = HolePunch {
             requests: std::mem::take(&mut self.requests),
             actions: std::mem::take(&mut self.actions),
+            callback,
             ..HolePunch::default()
         };
+    }
+
+    /// A forwarded NAT callback ([`NatCallback::forward`]), under the
+    /// server action budget the hole punch spends too. A dial punches the
+    /// endpoint, keyed with the forwarded hash when there is one, and its
+    /// punch is taken as the peer's (no dial-back: both sides dial).
+    pub fn forward_callback(
+        &mut self,
+        f: &NatCallbackForward,
+        refused: impl Fn(SocketAddr) -> bool,
+        now: Instant,
+    ) -> ForwardAction {
+        self.expire(now);
+        let actions = &mut self.actions;
+        let a = self
+            .callback
+            .forward(f, refused, || actions.take(ACTIONS_PER_MINUTE, now), now);
+        if let ForwardAction::Dial {
+            udp,
+            hash,
+            crypt,
+            requester_id,
+            ours,
+            ..
+        } = a
+        {
+            self.expected.insert(
+                udp,
+                Vouched {
+                    hash,
+                    crypt,
+                    requester: true,
+                    low_id: ours.then_some(requester_id),
+                    redialled: false,
+                    // As long as its rendezvous: keep-open punches stay keyed.
+                    until: now + RENDEZVOUS_FOR,
+                },
+            );
+            self.punches.start(udp, Vec::new(), now);
+        }
+        a
     }
 
     fn expire(&mut self, now: Instant) {
         self.pending
             .retain(|_, t| now.duration_since(*t) < PENDING_FOR);
+        let lapsed: Vec<u32> = self
+            .answering
+            .iter()
+            .filter(|(_, t)| now.duration_since(**t) >= ANSWER_WINDOW)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in lapsed {
+            self.answering.remove(&id);
+            self.punch_failed.insert(id, now);
+        }
+        self.punch_failed
+            .retain(|_, t| now.duration_since(*t) < FAILED_FOR);
         self.recent
             .retain(|_, t| now.duration_since(*t) < DUPLICATE_FOR);
         self.expected.retain(|_, v| v.until > now);
@@ -151,12 +474,26 @@ impl HolePunch {
             return false;
         }
         self.pending.insert(low_id, now);
+        self.answering.insert(low_id, now);
         true
     }
 
-    /// `OP_LOWID_HOLEPUNCH_FAIL`: the request for `target` is over.
-    pub fn failed(&mut self, target: u32) -> bool {
+    /// `OP_LOWID_HOLEPUNCH_FAIL`: the request for `target` is over, and
+    /// failed.
+    pub fn failed(&mut self, target: u32, now: Instant) -> bool {
+        if self.answering.remove(&target).is_some() {
+            self.punch_failed.insert(target, now);
+        }
         self.pending.remove(&target).is_some()
+    }
+
+    /// The contact order on a server that runs both paths: the hole punch
+    /// first; after it failed for `low_id` (a `0x62`, or its 60 s answer
+    /// window passed), the next round takes the NAT callback, and the one
+    /// after tries the punch again.
+    pub fn falls_back(&mut self, low_id: u32, now: Instant) -> bool {
+        self.expire(now);
+        self.punch_failed.remove(&low_id).is_some()
     }
 
     /// `HandleLowIdHolePunchInfo`. `refused` judges the peer's address (LAN,
@@ -170,6 +507,11 @@ impl HolePunch {
         now: Instant,
     ) -> InfoAction {
         self.expire(now);
+        // Any `0x61` naming a woken requester answers its wake, even one
+        // the limits keep us from acting on.
+        if let Some(id) = i.peer_id {
+            self.wakes.remove(&id);
+        }
         let Some(udp) = i.peer_udp().map(SocketAddr::V4) else {
             return InfoAction::Drop("no IPv4 UDP endpoint");
         };
@@ -186,13 +528,16 @@ impl HolePunch {
         self.recent.insert(i.user_hash, now);
         if let Some(id) = ours {
             self.pending.remove(&id);
+            self.answering.remove(&id);
         }
         self.expected.insert(
             udp,
             Vouched {
-                hash: i.user_hash,
+                hash: Some(i.user_hash),
                 crypt: i.peer_crypt,
                 requester: ours.is_some(),
+                low_id: ours,
+                redialled: false,
                 until: now + EXPECTED_FOR,
             },
         );
@@ -208,6 +553,70 @@ impl HolePunch {
                 udp,
                 hash: i.user_hash,
                 crypt: i.peer_crypt,
+            },
+        }
+    }
+
+    /// A forward's whole decision: under required obfuscation one without
+    /// a key is refused; else [`HolePunch::forward_callback`], and the
+    /// dial it makes keyed with the forwarded hash when the requester
+    /// takes obfuscation (no hash: a plain dial).
+    pub fn plan_forward(
+        &mut self,
+        f: &NatCallbackForward,
+        required: bool,
+        refused: impl Fn(SocketAddr) -> bool,
+        now: Instant,
+    ) -> ForwardPlan {
+        let keyed = f.user_hash.is_some() && f.crypt.is_some_and(|c| c & 0x01 != 0);
+        if required && !keyed {
+            return ForwardPlan {
+                dropped: Some("no key under required obfuscation"),
+                ..ForwardPlan::default()
+            };
+        }
+        match self.forward_callback(f, refused, now) {
+            ForwardAction::Dial {
+                udp,
+                hash,
+                crypt,
+                requester_id,
+                ours,
+                reverse,
+            } => {
+                let (h, crypt) = match hash {
+                    Some(h) => (h, crypt),
+                    None => (Md4Hash([0; 16]), Some(0)),
+                };
+                let dial = if ours {
+                    ForwardDial::Source {
+                        low_id: requester_id,
+                        udp,
+                        hash: h,
+                        crypt,
+                    }
+                } else {
+                    ForwardDial::Back {
+                        udp,
+                        hash: h,
+                        crypt: crypt.unwrap_or(0),
+                    }
+                };
+                ForwardPlan {
+                    expect: Some((udp, hash.filter(|_| keyed))),
+                    dial: Some(dial),
+                    reverse,
+                    dropped: None,
+                }
+            }
+            ForwardAction::Reverse(id) => ForwardPlan {
+                reverse: Some(id),
+                dropped: Some("its rendezvous still runs"),
+                ..ForwardPlan::default()
+            },
+            ForwardAction::Drop(why) => ForwardPlan {
+                dropped: Some(why),
+                ..ForwardPlan::default()
             },
         }
     }
@@ -237,6 +646,25 @@ impl HolePunch {
         };
         self.punches.punched_from(from);
         self.punches.stop(ep);
+        // The requester whose source punched from a moved port dials that
+        // port too, once.
+        if let (true, Some(low_id), false) = (v.requester, v.low_id, v.redialled) {
+            if from != ep && !self.connected.contains_key(&ep) {
+                if let Some(e) = self.expected.get_mut(&ep) {
+                    e.redialled = true;
+                }
+                let (hash, crypt) = match v.hash {
+                    Some(h) => (h, v.crypt),
+                    None => (Md4Hash([0; 16]), Some(0)),
+                };
+                self.redials.push(Redial {
+                    low_id,
+                    udp: from,
+                    hash,
+                    crypt,
+                });
+            }
+        }
         if !v.requester && !self.connected.contains_key(&ep) {
             self.dial_backs.insert(
                 ep,
@@ -244,8 +672,8 @@ impl HolePunch {
                     now + DIAL_BACK_AFTER,
                     DialBack {
                         udp: from,
-                        hash: v.hash,
-                        crypt: v.crypt,
+                        hash: v.hash.unwrap_or(Md4Hash([0; 16])),
+                        crypt: v.hash.and(v.crypt),
                     },
                 ),
             );
@@ -256,11 +684,145 @@ impl HolePunch {
     /// The peer at `from` connected (its stream came): no dial-back, no
     /// more punches.
     pub fn connected(&mut self, from: SocketAddr, now: Instant) {
+        self.callback.connected(from);
         if let Some((ep, _)) = self.vouched(from) {
             self.dial_backs.remove(&ep);
             self.punches.stop(ep);
             self.connected.insert(ep, now);
         }
+    }
+
+    /// The addresses punched in the last 30 s, whose undecodable datagrams
+    /// may get an echo.
+    pub fn punched_ips(&self) -> std::collections::HashSet<Ipv4Addr> {
+        self.expected
+            .keys()
+            .filter_map(|ep| match ep {
+                SocketAddr::V4(a) => Some(*a.ip()),
+                SocketAddr::V6(_) => None,
+            })
+            .collect()
+    }
+
+    /// `NatSourceEcho`: a datagram from `from` no key opened. When it is
+    /// an endpoint punched in the last 30 s (or the one live punch at its
+    /// address: a moved port), the echo to send it and the vouched hash to
+    /// obfuscate it with; none without a hash, and at most one every 30 s
+    /// per endpoint, and one for all the moved ports of an address.
+    pub fn echo_due(&mut self, from: SocketAddr, now: Instant) -> Option<(Vec<u8>, Md4Hash)> {
+        self.expire(now);
+        let SocketAddr::V4(f) = from else {
+            return None;
+        };
+        let (ep, v) = self.vouched(from)?;
+        let hash = v.hash?;
+        self.echoes
+            .retain(|_, t| now.duration_since(*t) < ECHO_EVERY);
+        let slot = (ep, ep != from);
+        if self.echoes.contains_key(&slot) {
+            return None;
+        }
+        self.echoes.insert(slot, now);
+        Some((source_echo(f), hash))
+    }
+
+    /// An echo from `from`, `obfuscated` or not: the address it says we
+    /// are at, taken only obfuscated, from the exact endpoint punched in
+    /// the last 30 s (never a moved port: an echo keys the whole address,
+    /// which a neighbour behind the same carrier NAT must not do), and
+    /// only a public IPv4.
+    pub fn take_echo(
+        &mut self,
+        from: SocketAddr,
+        payload: &[u8],
+        obfuscated: bool,
+        now: Instant,
+    ) -> Option<Ipv4Addr> {
+        self.expire(now);
+        if !obfuscated || !self.expected.contains_key(&from) {
+            return None;
+        }
+        let ours = parse_source_echo(payload)?;
+        remule_core::download_queue::is_good_ip(*ours.ip(), true).then_some(*ours.ip())
+    }
+
+    /// `ShouldAnswerWakeWithKeepalive`: a `0x37` from a server that runs
+    /// the hole punch and the wake keepalive wakes us as a punch target:
+    /// a `0x9F` burst, the requester punched, no dial and no reverse; the
+    /// `0x61` that follows decides who dials. A refused endpoint, or more
+    /// than [`MAX_WAKES`] waiting, is dropped.
+    pub fn wake(
+        &mut self,
+        f: &NatCallbackForward,
+        refused: impl Fn(SocketAddr) -> bool,
+        now: Instant,
+    ) -> WakeAction {
+        self.expire(now);
+        let Some(udp) = f.endpoint().map(SocketAddr::V4) else {
+            return WakeAction::Drop("no endpoint");
+        };
+        if refused(udp) {
+            return WakeAction::Drop("refused address");
+        }
+        self.bursts.extend(WAKE_BURST.iter().map(|d| now + *d));
+        if self.wakes.contains_key(&f.requester_id) {
+            return WakeAction::Burst;
+        }
+        if self.wakes.len() >= MAX_WAKES {
+            self.bursts.truncate(self.bursts.len() - WAKE_BURST.len());
+            return WakeAction::Drop("too many wakes waiting");
+        }
+        self.wakes.insert(f.requester_id, (now + WAKE_WAIT, *f));
+        self.expected.insert(
+            udp,
+            Vouched {
+                hash: f.user_hash,
+                crypt: f.crypt,
+                requester: true,
+                low_id: None,
+                redialled: false,
+                until: now + RENDEZVOUS_FOR,
+            },
+        );
+        self.punches.start(udp, Vec::new(), now);
+        WakeAction::Punch(udp)
+    }
+
+    /// The wakes no `0x61` answered in [`WAKE_WAIT`]: their forwards, to
+    /// dial the NAT callback way (the server's wake came from a NAT
+    /// callback request, which no `0x61` follows).
+    pub fn wakes_unanswered(&mut self, now: Instant) -> Vec<NatCallbackForward> {
+        let due: Vec<u32> = self
+            .wakes
+            .iter()
+            .filter(|(_, (t, _))| *t <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut out: Vec<NatCallbackForward> = due
+            .into_iter()
+            .filter_map(|id| self.wakes.remove(&id).map(|(_, f)| f))
+            .collect();
+        out.sort_by_key(|f| f.requester_id);
+        out
+    }
+
+    /// Whether a wake's `0x9F` is due now (several due at once count as
+    /// one).
+    pub fn burst_due(&mut self, now: Instant) -> bool {
+        let before = self.bursts.len();
+        self.bursts.retain(|t| *t > now);
+        self.bursts.len() != before
+    }
+
+    /// The next keepalive's counter (a wake's `0x9F` carries one too).
+    pub fn next_counter(&mut self) -> u32 {
+        self.counter += 1;
+        self.counter
+    }
+
+    /// The redials owed ([`Redial`]).
+    pub fn take_redials(&mut self) -> Vec<Redial> {
+        std::mem::take(&mut self.redials)
     }
 
     /// The dial-backs due.
@@ -276,13 +838,23 @@ impl HolePunch {
             .collect()
     }
 
-    /// When something is next due: a punch or a dial-back.
+    /// When something is next due: a punch, a dial-back, or a NAT
+    /// callback's copy, keep-open punch or held reverse.
     pub fn next_due(&self) -> Option<Instant> {
         let d = self.dial_backs.values().map(|(t, _)| *t).min();
-        match (self.punches.next_due(), d) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let w = self.wakes.values().map(|(t, _)| *t).min();
+        let b = self.bursts.iter().min().copied();
+        [self.punches.next_due(), d, self.callback.next_due(), w, b]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// The NAT callback's keep-open punches due: not while a schedule
+    /// still punches that endpoint.
+    pub fn keep_open_due(&mut self, now: Instant) -> Vec<SocketAddr> {
+        let punches = &self.punches;
+        self.callback.keep_open_due(|ep| punches.runs(ep, now), now)
     }
 
     /// `TrySendLowIdHolePunchKeepalive`: whether the keepalive is due
@@ -294,8 +866,7 @@ impl HolePunch {
             return None;
         }
         self.next_keepalive = Some(now + KEEPALIVE_EVERY);
-        self.counter += 1;
-        Some(self.counter)
+        Some(self.next_counter())
     }
 }
 
@@ -332,8 +903,8 @@ mod tests {
             assert!(h.request(id, t));
         }
         assert!(!h.request(9, t), "eight in flight");
-        assert!(h.failed(3));
-        assert!(!h.failed(3));
+        assert!(h.failed(3, t));
+        assert!(!h.failed(3, t));
         assert!(h.request(9, t));
         assert!(h.request(10, t + PENDING_FOR), "the old ones expired");
         // Sixty a minute.
@@ -360,7 +931,7 @@ mod tests {
         h.request(5, t);
         let a = h.info(&info(1, Some(5), 4672), |_| false, t);
         assert!(matches!(a, InfoAction::Dial { low_id: 5, .. }), "{a:?}");
-        assert!(h.punches.runs(at(4672)));
+        assert!(h.punches.runs(at(4672), t));
         assert!(matches!(
             h.info(&info(1, Some(5), 4672), |_| false, t),
             InfoAction::Drop(_)
@@ -382,7 +953,7 @@ mod tests {
         // The target's punch from the peer, from a moved port: a dial-back
         // to that port 5 s on.
         assert!(h.punched(at(5003), t));
-        assert!(!h.punches.runs(at(5000)));
+        assert!(!h.punches.runs(at(5000), t));
         assert!(h.dial_backs_due(t + Duration::from_secs(4)).is_empty());
         let d = h.dial_backs_due(t + DIAL_BACK_AFTER);
         assert_eq!(d.len(), 1);
@@ -432,6 +1003,282 @@ mod tests {
             h.keepalive_due(t + KEEPALIVE_EVERY),
             Some(1),
             "a new login counts again"
+        );
+    }
+
+    /// The fallback: a punch refused (`0x62`) or unanswered for 60 s makes
+    /// the source's next round take the NAT callback, once; an answered one
+    /// does not.
+    #[test]
+    fn a_failed_punch_falls_back_to_the_nat_callback() {
+        let t = Instant::now();
+        let mut h = HolePunch::default();
+        assert!(!h.falls_back(5, t));
+        assert!(h.request(5, t));
+        assert!(h.failed(5, t));
+        assert!(h.falls_back(5, t));
+        assert!(!h.falls_back(5, t), "once");
+        assert!(h.request(6, t));
+        assert!(!h.falls_back(6, t + Duration::from_secs(59)));
+        assert!(h.falls_back(6, t + ANSWER_WINDOW));
+        assert!(h.request(7, t));
+        let mut i = info(0x77, Some(7), 4672);
+        i.peer_ip = Ipv4Addr::new(192, 0, 2, 70);
+        assert!(matches!(h.info(&i, |_| false, t), InfoAction::Dial { .. }));
+        assert!(!h.falls_back(7, t + ANSWER_WINDOW));
+    }
+
+    /// The requester's source punches from another port than the server
+    /// named: dialled there, once; a punch from the named port, or the
+    /// target's side, owes none.
+    #[test]
+    fn a_punch_from_a_moved_port_is_dialled() {
+        let t = Instant::now();
+        let mut h = HolePunch::default();
+        assert!(h.request(5, t));
+        assert!(matches!(
+            h.info(&info(0x55, Some(5), 4672), |_| false, t),
+            InfoAction::Dial { .. }
+        ));
+        let moved: SocketAddr = "192.0.2.7:40001".parse().unwrap();
+        assert!(h.punched(moved, t));
+        assert_eq!(
+            h.take_redials(),
+            vec![Redial {
+                low_id: 5,
+                udp: moved,
+                hash: Md4Hash([0x55; 16]),
+                crypt: Some(1)
+            }]
+        );
+        assert!(h.punched("192.0.2.7:40002".parse().unwrap(), t));
+        assert!(h.take_redials().is_empty(), "once");
+        let mut h = HolePunch::default();
+        assert!(h.request(5, t));
+        h.info(&info(0x55, Some(5), 4672), |_| false, t);
+        assert!(h.punched("192.0.2.7:4672".parse().unwrap(), t));
+        assert!(h.take_redials().is_empty(), "the named port");
+        let mut h = HolePunch::default();
+        h.info(&info(0x56, None, 4672), |_| false, t);
+        assert!(h.punched(moved, t));
+        assert!(h.take_redials().is_empty(), "the target dials back instead");
+    }
+
+    /// Our key frame: once per endpoint every 10 s.
+    #[test]
+    fn key_frames_are_paced() {
+        let t = Instant::now();
+        let a: SocketAddr = "192.0.2.1:4672".parse().unwrap();
+        let mut k = KeyFrames::default();
+        assert!(k.due(a, t));
+        assert!(!k.due(a, t + Duration::from_secs(9)));
+        assert!(k.due("192.0.2.2:4672".parse().unwrap(), t));
+        assert!(k.due(a, t + KEY_FRAME_EVERY));
+    }
+
+    /// Key IPs: kept only when not our login address, for an hour without
+    /// use, all forgotten when the login address changes.
+    #[test]
+    fn key_ips_follow_what_peers_see() {
+        let t = Instant::now();
+        let (login, split) = (
+            Ipv4Addr::new(203, 0, 113, 9),
+            Ipv4Addr::new(203, 0, 113, 77),
+        );
+        let peer = Ipv4Addr::new(192, 0, 2, 7);
+        let mut k = KeyIps::default();
+        k.learn(peer, split, t);
+        assert_eq!(k.for_peer(peer, t), None, "no login address yet");
+        k.set_login_ip(Some(login));
+        k.learn(peer, split, t);
+        assert_eq!(k.for_peer(peer, t), Some(split));
+        assert_eq!(k.for_peer(Ipv4Addr::new(192, 0, 2, 8), t), Some(login));
+        assert_eq!(
+            k.for_peer(peer, t + KEY_IP_FOR),
+            Some(login),
+            "an hour unused"
+        );
+        k.learn(peer, split, t);
+        k.learn(peer, login, t);
+        assert_eq!(k.for_peer(peer, t), Some(login));
+        k.learn(peer, split, t);
+        k.set_login_ip(Some(Ipv4Addr::new(203, 0, 113, 10)));
+        assert_eq!(k.for_peer(peer, t), Some(Ipv4Addr::new(203, 0, 113, 10)));
+    }
+
+    /// The source echo: sent once per 30 s to a punched endpoint with a
+    /// vouched hash (and once for its moved ports); taken only obfuscated,
+    /// from the exact punched endpoint, naming a public IPv4.
+    #[test]
+    fn the_source_echo() {
+        let t = Instant::now();
+        let mut h = HolePunch::default();
+        h.info(&info(0x55, None, 4672), |_| false, t);
+        let ep: SocketAddr = "192.0.2.7:4672".parse().unwrap();
+        let (bytes, key) = h.echo_due(ep, t).unwrap();
+        assert_eq!(bytes, [0xC5, 0xAB, 192, 0, 2, 7, 0x40, 0x12]);
+        assert_eq!(key, Md4Hash([0x55; 16]));
+        assert!(h.echo_due(ep, t).is_none(), "once per 30 s");
+        let moved: SocketAddr = "192.0.2.7:5000".parse().unwrap();
+        assert!(h.echo_due(moved, t).is_some(), "the moved ports once");
+        assert!(h.echo_due("192.0.2.7:5001".parse().unwrap(), t).is_none());
+        assert!(
+            h.echo_due("198.51.100.1:4672".parse().unwrap(), t)
+                .is_none(),
+            "not punched"
+        );
+        let echo = [203, 0, 113, 77, 0x40, 0x12];
+        assert_eq!(
+            h.take_echo(ep, &echo, true, t),
+            Some(Ipv4Addr::new(203, 0, 113, 77))
+        );
+        assert_eq!(h.take_echo(ep, &echo, false, t), None, "plain");
+        assert_eq!(h.take_echo(moved, &echo, true, t), None, "a moved port");
+        assert_eq!(
+            h.take_echo(ep, &[10, 0, 0, 1, 0x40, 0x12], true, t),
+            None,
+            "not public"
+        );
+        assert!(
+            h.echo_due(ep, t + ECHO_EVERY).is_none(),
+            "its punch window over too"
+        );
+    }
+
+    /// A wake: the `0x9F` burst at 0, 0.5 and 1 s and the requester punched;
+    /// a second one bursts again without a punch; a `0x61` naming the
+    /// requester answers it; one unanswered for 5 s is dialled the NAT
+    /// callback way; at most 16 wait.
+    #[test]
+    fn a_wake_bursts_punches_and_waits_for_its_0x61() {
+        let t = Instant::now();
+        let mut h = HolePunch::default();
+        let f = |id: u32, port: u16| NatCallbackForward {
+            ip: Ipv4Addr::new(192, 0, 2, 7),
+            udp_port: port,
+            requester_id: id,
+            crypt: Some(1),
+            user_hash: Some(Md4Hash([0x44; 16])),
+        };
+        let ep: SocketAddr = "192.0.2.7:4672".parse().unwrap();
+        assert_eq!(h.wake(&f(41, 4672), |_| false, t), WakeAction::Punch(ep));
+        assert!(h.punches.runs(ep, t));
+        assert_eq!(
+            h.vouched(ep).and_then(|(_, v)| v.key()),
+            Some(Md4Hash([0x44; 16]))
+        );
+        assert!(h.burst_due(t));
+        assert!(!h.burst_due(t + Duration::from_millis(100)));
+        assert!(h.burst_due(t + Duration::from_millis(500)));
+        assert!(h.burst_due(t + Duration::from_millis(1000)));
+        assert!(!h.burst_due(t + Duration::from_secs(2)));
+        assert_eq!(h.wake(&f(41, 4672), |_| false, t), WakeAction::Burst);
+        // The 0x61 naming the requester answers it, even a repeat.
+        let mut i = info(0x44, Some(41), 4672);
+        i.peer_id = Some(41);
+        h.info(&i, |_| false, t);
+        assert!(h.wakes_unanswered(t + WAKE_WAIT).is_empty());
+        // Unanswered: dialled the NAT callback way after 5 s.
+        assert_eq!(
+            h.wake(&f(42, 4680), |_| false, t),
+            WakeAction::Punch("192.0.2.7:4680".parse().unwrap())
+        );
+        assert!(h.wakes_unanswered(t + Duration::from_secs(4)).is_empty());
+        assert_eq!(h.wakes_unanswered(t + WAKE_WAIT), vec![f(42, 4680)]);
+        for id in 100..116 {
+            assert!(matches!(
+                h.wake(&f(id, 5000), |_| false, t),
+                WakeAction::Punch(_)
+            ));
+        }
+        assert_eq!(
+            h.wake(&f(200, 5000), |_| false, t),
+            WakeAction::Drop("too many wakes waiting")
+        );
+        assert_eq!(
+            h.wake(&f(201, 5000), |_| true, t),
+            WakeAction::Drop("refused address")
+        );
+    }
+
+    /// Which forwards wake, which are NAT callbacks, and that a requester
+    /// ID 0 on a `0x100000` server is never dialled.
+    #[test]
+    fn forwards_are_classified() {
+        let all = ServerPaths {
+            punch: true,
+            wake: true,
+            foreign: true,
+        };
+        assert_eq!(classify_forward(true, 41, all), ForwardKind::Wake);
+        assert_eq!(
+            classify_forward(false, 41, all),
+            ForwardKind::NatCallback,
+            "a UDP answer to ours"
+        );
+        assert!(matches!(
+            classify_forward(true, 0, all),
+            ForwardKind::Drop(_)
+        ));
+        assert!(matches!(
+            classify_forward(false, 0, all),
+            ForwardKind::Drop(_)
+        ));
+        let lugdunum = ServerPaths::default();
+        assert_eq!(
+            classify_forward(true, 41, lugdunum),
+            ForwardKind::NatCallback
+        );
+        assert_eq!(
+            classify_forward(true, 0, lugdunum),
+            ForwardKind::NatCallback,
+            "requester ID 0 keeps its meaning"
+        );
+        let no_punch = ServerPaths {
+            punch: false,
+            wake: true,
+            foreign: true,
+        };
+        assert_eq!(
+            classify_forward(true, 41, no_punch),
+            ForwardKind::NatCallback,
+            "eNode-go"
+        );
+        assert_eq!(
+            keepalive_route(true, true, true),
+            KeepaliveRoute::Obfuscated
+        );
+        assert_eq!(keepalive_route(true, false, false), KeepaliveRoute::Plain);
+        assert_eq!(keepalive_route(true, false, true), KeepaliveRoute::None);
+        assert_eq!(
+            keepalive_route(false, true, false),
+            KeepaliveRoute::Plain,
+            "an older server"
+        );
+        assert_eq!(keepalive_route(false, true, true), KeepaliveRoute::None);
+    }
+
+    /// A forward's entry outlasts the 30 s window: its keep-open punches
+    /// stay keyed for the rendezvous's 60 s.
+    #[test]
+    fn a_rendezvous_stays_keyed() {
+        let t = Instant::now();
+        let mut h = HolePunch::default();
+        let f = NatCallbackForward {
+            ip: Ipv4Addr::new(192, 0, 2, 9),
+            udp_port: 4672,
+            requester_id: 41,
+            crypt: Some(1),
+            user_hash: Some(Md4Hash([0x33; 16])),
+        };
+        assert!(h.plan_forward(&f, false, |_| false, t).dial.is_some());
+        let ep: SocketAddr = "192.0.2.9:4672".parse().unwrap();
+        let later = t + Duration::from_secs(45);
+        assert_eq!(h.keep_open_due(later), vec![ep]);
+        h.expire(later);
+        assert_eq!(
+            h.vouched(ep).and_then(|(_, v)| v.key()),
+            Some(Md4Hash([0x33; 16]))
         );
     }
 }
@@ -504,7 +1351,7 @@ mod e2e {
     /// daemon does.
     async fn send_punches(h: &mut HolePunch, s: &Side) {
         for to in h.punches.due(Instant::now()) {
-            let key = h.vouched(to).map(|(_, v)| v.hash);
+            let key = h.vouched(to).and_then(|(_, v)| v.hash);
             let SocketAddr::V4(to) = to else { continue };
             let punch = UdpOut {
                 to,
@@ -561,7 +1408,7 @@ mod e2e {
             }
         }
         assert!(a_got && b_got);
-        assert!(!ha.punches.runs(to_b));
+        assert!(!ha.punches.runs(to_b, Instant::now()));
         // The requester dials; the target takes the stream.
         let accept = tokio::spawn({
             let u = b.utp.clone();
@@ -579,5 +1426,90 @@ mod e2e {
             .dial_backs_due(Instant::now() + DIAL_BACK_AFTER)
             .is_empty());
         assert!(b.utp.syn_from(Ipv4Addr::LOCALHOST.into(), DIAL_BACK_AFTER));
+    }
+
+    fn forward(requester_id: u32, port: u16, hash: Option<Md4Hash>) -> NatCallbackForward {
+        NatCallbackForward {
+            ip: Ipv4Addr::new(192, 0, 2, 9),
+            udp_port: port,
+            requester_id,
+            crypt: hash.map(|_| 0x01),
+            user_hash: hash,
+        }
+    }
+
+    /// A NAT callback forward's plan: the target dials back keyed with the
+    /// hash, or plainly without one; the target's reverse to our request
+    /// dials our source by that LowID and asks no reverse; nothing under
+    /// required obfuscation without a hash; a forward while its rendezvous
+    /// runs asks the reverse only. A hashless endpoint's punch is still
+    /// taken as the peer's.
+    #[test]
+    fn a_forwards_plan() {
+        let t = Instant::now();
+        let ep: SocketAddr = "192.0.2.9:4672".parse().unwrap();
+        let h = Md4Hash([0x33; 16]);
+        let mut n = HolePunch::default();
+        let p = n.plan_forward(&forward(41, 4672, Some(h)), false, |_| false, t);
+        assert_eq!(
+            p,
+            ForwardPlan {
+                expect: Some((ep, Some(h))),
+                dial: Some(ForwardDial::Back {
+                    udp: ep,
+                    hash: h,
+                    crypt: 0x01
+                }),
+                reverse: Some(41),
+                dropped: None,
+            }
+        );
+        assert_eq!(
+            n.vouched(ep).and_then(|(_, v)| v.key()),
+            Some(h),
+            "punches keyed"
+        );
+        let later = t + Duration::from_secs(11);
+        let p = n.plan_forward(&forward(41, 4672, Some(h)), false, |_| false, later);
+        assert_eq!((p.dial, p.reverse), (None, Some(41)));
+
+        let mut n = HolePunch::default();
+        let p = n.plan_forward(&forward(42, 4672, None), false, |_| false, t);
+        assert_eq!(p.expect, Some((ep, None)));
+        assert_eq!(
+            p.dial,
+            Some(ForwardDial::Back {
+                udp: ep,
+                hash: Md4Hash([0; 16]),
+                crypt: 0
+            })
+        );
+        assert!(
+            n.punched("192.0.2.9:5000".parse().unwrap(), t),
+            "a hashless endpoint's punch"
+        );
+        assert!(!n.punches.runs(ep, t));
+
+        let mut n = HolePunch::default();
+        assert!(n
+            .plan_forward(&forward(42, 4672, None), true, |_| false, t)
+            .dial
+            .is_none());
+
+        let mut n = HolePunch::default();
+        assert!(n.callback.request(7, t));
+        let p = n.plan_forward(&forward(7, 4672, Some(h)), false, |_| false, t);
+        assert_eq!(
+            (p.dial, p.reverse),
+            (
+                Some(ForwardDial::Source {
+                    low_id: 7,
+                    udp: ep,
+                    hash: h,
+                    crypt: Some(0x01)
+                }),
+                None
+            )
+        );
     }
 }

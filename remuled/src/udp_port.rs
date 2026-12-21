@@ -33,12 +33,53 @@ use tokio::task::JoinHandle;
 #[derive(Debug, Clone)]
 pub struct Ed2kDatagram {
     pub from: SocketAddrV4,
-    /// Protocol byte first.
+    /// Protocol byte first; empty for [`Ed2kDatagram::undecoded`].
     pub payload: Vec<u8>,
     pub obfuscated: bool,
 }
 
+impl Ed2kDatagram {
+    /// A notice, not a packet: a datagram from a watched address (a peer
+    /// punched lately) that no key opened, for the source echo.
+    pub fn undecoded(from: SocketAddrV4) -> Self {
+        Ed2kDatagram {
+            from,
+            payload: Vec::new(),
+            obfuscated: false,
+        }
+    }
+
+    pub fn is_undecoded(&self) -> bool {
+        self.payload.is_empty()
+    }
+}
+
+/// The addresses whose undecodable datagrams are told
+/// ([`Ed2kDatagram::undecoded`]).
+pub type Watched = Arc<Mutex<std::collections::HashSet<Ipv4Addr>>>;
+
 type KadIn = Arc<Mutex<Option<mpsc::Sender<(SocketAddrV4, Vec<u8>)>>>>;
+
+/// The server whose obfuscated datagrams the client socket takes (its IP
+/// and UDP key): Lugdunum's `OP_NAT_CALLBACKREQUESTED_UDP` comes there.
+pub type ServerKey = Arc<Mutex<Option<(Ipv4Addr, u32)>>>;
+
+/// A server-way datagram from the server of `key` that opens to
+/// `OP_NAT_CALLBACKREQUESTED_UDP` (`ServerUdpReceiveKeys`): only then is it
+/// the server's and not a peer's.
+pub fn server_forward(
+    datagram: &[u8],
+    from: SocketAddrV4,
+    key: Option<(Ipv4Addr, u32)>,
+) -> Option<Vec<u8>> {
+    let (ip, key) = key?;
+    if *from.ip() != ip {
+        return None;
+    }
+    let p = udp::decrypt_server(datagram, key)?;
+    let op = ed2k_types::ed2k::server_udp::Opcode::NatCallbackRequestedUdp as u8;
+    (p.len() >= 2 && p[0] == Protocol::Edonkey as u8 && p[1] == op).then_some(p)
+}
 
 /// The bound port.
 pub struct UdpPort {
@@ -56,6 +97,8 @@ pub struct UdpPort {
     /// lingered).
     kad_out: Mutex<Option<JoinHandle<()>>>,
     overhead: Arc<Overhead>,
+    server_key: ServerKey,
+    watched: Watched,
     pub port: u16,
 }
 
@@ -87,8 +130,11 @@ pub enum Sorted {
     /// A NAT-T frame (`0xB2`, then its type), decrypted, and whether it
     /// came obfuscated.
     Natt(Vec<u8>, bool),
-    /// Anything else, for Kad.
+    /// Anything else, for Kad: a Kad packet by its protocol byte.
     Other,
+    /// No protocol byte and our key does not open it: for Kad, which tries
+    /// its own keys.
+    Opaque,
 }
 
 /// Sort one datagram: plain eD2k, Kad or NAT-T by its first byte, else
@@ -125,7 +171,8 @@ pub fn sort(datagram: &[u8], from: SocketAddrV4, user_hash: Md4Hash) -> Sorted {
         Some(d) if !d.kad && d.payload.first() == Some(&natt::PROTOCOL) => {
             Sorted::Natt(d.payload, true)
         }
-        _ => Sorted::Other,
+        Some(_) => Sorted::Other,
+        None => Sorted::Opaque,
     }
 }
 
@@ -164,6 +211,21 @@ pub fn utp_frame(
         _ if require => None,
         _ => Some(f),
     }
+}
+
+/// Our key frame for `to` (`OP_NATT_FRAME_KEY`: our user hash), obfuscated
+/// with its hash `key` and our IP; never plain, so none without both.
+pub fn key_frame(ours: Md4Hash, key: Md4Hash, public_ip: Ipv4Addr) -> Vec<u8> {
+    let f = natt::frame(natt::frame::KEY, &ours.0);
+    udp::encrypt_client(
+        &f,
+        &ClientKey::Ed2k {
+            receiver: key,
+            sender_ip: public_ip.into(),
+        },
+        VerifyKeys::default(),
+        &mut rand::thread_rng(),
+    )
 }
 
 /// The datagram to send for `d`: obfuscated for its user hash when asked
@@ -208,6 +270,8 @@ impl UdpPort {
         let port = socket.local_addr()?.port();
         let route = Route::for_socket(egress, SocketAddrV4::new(egress.listen_ip(), port));
         let kad_in: KadIn = Arc::default();
+        let server_key: ServerKey = Arc::default();
+        let watched: Watched = Arc::default();
         let trace = crate::kad::trace_from_env();
         let task = tokio::spawn(receive(
             (socket.clone(), route.clone()),
@@ -216,7 +280,7 @@ impl UdpPort {
             kad_in.clone(),
             trace,
             overhead.clone(),
-            (bans, utp),
+            (bans, utp, server_key.clone(), watched.clone()),
         ));
         Ok(UdpPort {
             socket,
@@ -227,8 +291,27 @@ impl UdpPort {
             task,
             kad_out: Mutex::new(None),
             overhead,
+            server_key,
+            watched,
             port,
         })
+    }
+
+    /// The addresses whose undecodable datagrams to tell (peers punched in
+    /// the last 30 s).
+    pub fn set_watched(&self, ips: std::collections::HashSet<Ipv4Addr>) {
+        *self.watched.lock().unwrap_or_else(|e| e.into_inner()) = ips;
+    }
+
+    /// The server whose NAT callback forwards to take (its IP and UDP
+    /// key), none while its callback is not active.
+    pub fn set_server_key(&self, key: Option<(Ipv4Addr, u32)>) {
+        *self.server_key.lock().unwrap_or_else(|e| e.into_inner()) = key;
+    }
+
+    /// Send bytes as they are (a server-way datagram, already obfuscated).
+    pub async fn send_raw(&self, bytes: &[u8], to: SocketAddrV4) {
+        send_to((&self.socket, self.ipv6), &self.route, bytes, to).await;
     }
 
     /// The channels a Kad node runs on ([`ed2k_kad::driver::spawn_on`]):
@@ -279,6 +362,26 @@ impl UdpPort {
         }
     }
 
+    /// Send our key frame ([`key_frame`]) to `to`.
+    pub async fn send_key_frame(
+        &self,
+        to: SocketAddr,
+        ours: Md4Hash,
+        key: Md4Hash,
+        public_ip: Ipv4Addr,
+    ) {
+        let SocketAddr::V4(to) = remule_net::unmap(to) else {
+            return;
+        };
+        send_to(
+            (&self.socket, self.ipv6),
+            &self.route,
+            &key_frame(ours, key, public_ip),
+            to,
+        )
+        .await;
+    }
+
     /// Send an eD2k client datagram.
     pub async fn send_ed2k(&self, d: &UdpOut, public_ip: Option<Ipv4Addr>) {
         let (bytes, obfuscated) = encode(d, public_ip);
@@ -314,7 +417,7 @@ async fn receive(
     kad_in: KadIn,
     trace: bool,
     overhead: Arc<Overhead>,
-    (bans, utp): (Arc<BanList>, Option<Arc<UtpCarrier>>),
+    (bans, utp, server_key, watched): (Arc<BanList>, Option<Arc<UtpCarrier>>, ServerKey, Watched),
 ) {
     let mut buf = vec![0u8; 16384];
     loop {
@@ -337,16 +440,39 @@ async fn receive(
         if bans.is_banned(*from.ip(), std::time::Instant::now()) {
             continue;
         }
+        let key = *server_key.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(payload) = server_forward(datagram, from, key) {
+            let _ = ed2k.send(Ed2kDatagram {
+                from,
+                payload,
+                obfuscated: true,
+            });
+            continue;
+        }
         match sort(datagram, from, user_hash) {
             // NAT-T: uTP to its carrier; the frames not served are
             // dropped.
-            Sorted::Natt(frame, obfuscated) => {
-                if let (Some((natt::frame::UTP, dg)), Some(c)) = (natt::split(&frame), &utp) {
+            Sorted::Natt(frame, obfuscated) => match (natt::split(&frame), &utp) {
+                (Some((natt::frame::UTP, dg)), Some(c)) => {
                     c.deliver(SocketAddr::V4(from), dg, obfuscated);
-                } else if trace {
+                }
+                // A key frame, plain (eMuleAI without a key) or not.
+                (Some((natt::frame::KEY, payload)), Some(c)) => {
+                    if let Some(h) = natt::key_frame_hash(payload) {
+                        let taken = c.key_frame(SocketAddr::V4(from), h);
+                        if trace {
+                            eprintln!(
+                                "udp <- {from} key frame {}",
+                                if taken { "taken" } else { "ignored" }
+                            );
+                        }
+                    }
+                }
+                _ if trace => {
                     eprintln!("udp <- {from} NAT-T frame {:?} dropped", frame.get(1));
                 }
-            }
+                _ => {}
+            },
             Sorted::Ed2k(d) => {
                 count(&overhead, Dir::Down, &d.payload, n);
                 if trace {
@@ -359,7 +485,17 @@ async fn receive(
                 }
                 let _ = ed2k.send(d);
             }
-            Sorted::Other => {
+            sorted @ (Sorted::Other | Sorted::Opaque) => {
+                // A punched peer's that no key opened: maybe keyed with an
+                // address of ours it does not see (the source echo).
+                if matches!(sorted, Sorted::Opaque)
+                    && watched
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(from.ip())
+                {
+                    let _ = ed2k.send(Ed2kDatagram::undecoded(from));
+                }
                 let kad = kad_in.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if let Some(tx) = kad {
                     let _ = tx.try_send((from, datagram.to_vec()));
@@ -390,6 +526,53 @@ fn count(o: &Overhead, dir: Dir, payload: &[u8], wire: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Our key frame reads, with the receiver's hash and our IP, as an
+    /// obfuscated NAT-T key frame naming our hash.
+    #[test]
+    fn our_key_frame_reads_as_one() {
+        let (ours, theirs) = (Md4Hash([0x11; 16]), Md4Hash([0x22; 16]));
+        let ip = Ipv4Addr::new(203, 0, 113, 9);
+        let bytes = key_frame(ours, theirs, ip);
+        let Sorted::Natt(f, true) = sort(&bytes, SocketAddrV4::new(ip, 4672), theirs) else {
+            panic!()
+        };
+        let (ty, payload) = natt::split(&f).unwrap();
+        assert_eq!(ty, natt::frame::KEY);
+        assert_eq!(natt::key_frame_hash(payload), Some(ours));
+    }
+
+    /// Lugdunum's UDP forward is taken only from our server's IP, opened
+    /// with its key, and only as `OP_NAT_CALLBACKREQUESTED_UDP`.
+    #[test]
+    fn the_servers_forward_is_taken_from_it_alone() {
+        let srv = Ipv4Addr::new(198, 51, 100, 50);
+        let from = SocketAddrV4::new(srv, 4665);
+        let fwd = [0xE3, 0xA7, 192, 0, 2, 9, 0x40, 0x12, 41, 0, 0, 0];
+        let wire = udp::encrypt_from_server(&fwd, 0xABCD, 0x5A, 0x0102);
+        assert_eq!(
+            server_forward(&wire, from, Some((srv, 0xABCD))).as_deref(),
+            Some(&fwd[..])
+        );
+        assert_eq!(server_forward(&wire, from, None), None);
+        assert_eq!(
+            server_forward(&wire, from, Some((srv, 0x1234))),
+            None,
+            "another key"
+        );
+        let other = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 51), 4665);
+        assert_eq!(
+            server_forward(&wire, other, Some((srv, 0xABCD))),
+            None,
+            "another IP"
+        );
+        let ping = udp::encrypt_from_server(&[0xE3, 0x97, 1, 2, 3, 4], 0xABCD, 0x5A, 0x0102);
+        assert_eq!(
+            server_forward(&ping, from, Some((srv, 0xABCD))),
+            None,
+            "another opcode"
+        );
+    }
 
     /// What one client obfuscates for another's user hash, keyed with its
     /// public IP, the other reads as the same packet from that IP; Kad

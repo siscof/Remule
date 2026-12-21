@@ -151,6 +151,14 @@ pub enum Command {
         hash: Md4Hash,
         crypt: u8,
     },
+    /// The hole punch's source `low_id` punched from `udp`, another port
+    /// than the server named: dialled there too.
+    HolePunchRedial {
+        low_id: u32,
+        udp: SocketAddr,
+        hash: Md4Hash,
+        crypt: Option<u8>,
+    },
     /// The server we are on and whether it runs the hole punch (none: on
     /// none).
     SetServer(Option<(SocketAddr, bool)>),
@@ -243,13 +251,16 @@ pub enum Command {
         file: Md4Hash,
         from: SocketAddrV4,
     },
-    /// `OP_IPV6_CALLBACKREQUESTED`: a LowID requester of our server waits
-    /// at this IPv6 for us to dial it (IPv6_Server_Sources.md). Dialled
-    /// past the checks on an IPv6 source (global, not ours, IPv6 sources
-    /// taken, the IP filter, bans).
-    Ipv6Callback {
+    /// `OP_CALLBACKREQUESTED` or `OP_IPV6_CALLBACKREQUESTED`: a requester
+    /// of our server waits at `addr` for us to dial it
+    /// (`ProcessCallbackRequested`, IPv6_Server_Sources.md). An IPv4 one
+    /// is dialled past the IP filter and bans, an IPv6 one past the checks
+    /// on an IPv6 source too (global, not ours, IPv6 sources taken). With
+    /// no user hash the dial is plain, so none is made while obfuscation is
+    /// required.
+    ServerCallback {
         addr: SocketAddr,
-        user_hash: Md4Hash,
+        user_hash: Option<Md4Hash>,
         crypt_options: u8,
     },
     /// Hang up, save the files, and return the queue.
@@ -1202,6 +1213,9 @@ pub async fn run_with(
                         }
                         _ => Vec::new(),
                     },
+                    Some(Command::HolePunchRedial { low_id, udp, hash, crypt }) => {
+                        queue.hole_punch_redial(low_id, udp, hash, crypt, now)
+                    }
                     Some(Command::SetServer(s)) => {
                         queue.set_server(s);
                         Vec::new()
@@ -1308,20 +1322,16 @@ pub async fn run_with(
                         buddies.expect(buddy_id, user_hash, *tcp.ip(), now);
                         Vec::new()
                     }
-                    Some(Command::Ipv6Callback { addr, user_hash, crypt_options }) => {
-                        let cfg = queue.config();
-                        let ok = match addr.ip() {
-                            IpAddr::V6(v6) => {
-                                cfg.ipv6
-                                    && (cfg.ipv6_any_scope || crate::download_queue::is_global_ipv6(v6))
-                                    && cfg.ours.ipv6 != Some(v6)
-                                    && addr.port() != 0
-                                    && !queue.refuses(addr.ip(), now)
-                            }
-                            IpAddr::V4(_) => false,
-                        };
-                        match uploader.as_mut() {
-                            Some(up) if ok => up.answer_direct_callback(addr, user_hash, crypt_options, now, &mut || queue.new_conn_id(), false),
+                    Some(Command::ServerCallback { addr, user_hash, crypt_options }) => {
+                        match (uploader.as_mut(), server_callback(&queue, addr, user_hash, crypt_options, now)) {
+                            (Some(up), Some((hash, crypt))) => up.answer_direct_callback(
+                                addr,
+                                hash,
+                                crypt,
+                                now,
+                                &mut || queue.new_conn_id(),
+                                false,
+                            ),
                             _ => Vec::new(),
                         }
                     }
@@ -1604,6 +1614,37 @@ pub fn hash_in_use(
         verdict = HashInUse::Refuse;
     }
     verdict
+}
+
+/// [`Command::ServerCallback`]: whether to dial `addr`, and with which
+/// user hash and crypt options (no hash, no key: a plain dial, which is
+/// not made while obfuscation is required).
+pub fn server_callback(
+    queue: &DownloadQueue,
+    addr: SocketAddr,
+    user_hash: Option<Md4Hash>,
+    crypt_options: u8,
+    now: Instant,
+) -> Option<(Md4Hash, u8)> {
+    let cfg = queue.config();
+    let family = match addr.ip() {
+        IpAddr::V6(v6) => {
+            cfg.ipv6
+                && (cfg.ipv6_any_scope || crate::download_queue::is_global_ipv6(v6))
+                && cfg.ours.ipv6 != Some(v6)
+        }
+        IpAddr::V4(v4) => !v4.is_unspecified(),
+    };
+    let crypt = if user_hash.is_some() {
+        crypt_options
+    } else {
+        0
+    };
+    let ok = family
+        && addr.port() != 0
+        && !queue.refuses(addr.ip(), now)
+        && !(cfg.obfuscation.required && crypt & 0x01 == 0);
+    ok.then(|| (user_hash.unwrap_or(Md4Hash([0; 16])), crypt))
 }
 
 /// [`hash_in_use`] for the first packet of the incoming `conn`, when it is

@@ -3382,6 +3382,149 @@ fn lowid_sources_are_reached_by_the_servers_hole_punch() {
     assert_eq!(asks(&q.tick(now)), 0);
 }
 
+/// `TryToConnect` while we are HighID: a LowID source of our server is
+/// kept, each reask asks the server to have it call us back
+/// (`OP_CALLBACKREQUEST`), none for a source of another server; it
+/// connects to us, its hello naming it by its ID, and the file comes.
+#[test]
+fn a_highid_has_lowid_sources_call_back_through_the_server() {
+    use ed2k_server::packets::Source;
+    let dir = TempDir::new("q-server-callback");
+    let d = Arc::new(data(SIZE, 37));
+    let h = Arc::new(hashes(&d));
+    let srv: SocketAddr = "198.51.100.50:4661".parse().unwrap();
+    let mut c = config(&dir);
+    c.ours.id = 0x0403_0201;
+    c.server = Some((srv, false));
+    let mut q = DownloadQueue::new(c);
+    q.add_file(PartFile::create(&dir.temp(), "cb.bin", h.ed2k, SIZE).unwrap());
+    let low = |id| {
+        let src = Source {
+            id,
+            port: 4662,
+            crypt_options: None,
+            user_hash: None,
+            ipv6: None,
+        };
+        Endpoint::from_server_as(&src, Some(srv)).unwrap()
+    };
+    let mut other = low(6);
+    other.low_server = Some("198.51.100.51:4661".parse().unwrap());
+    let mut w = World::new(q);
+    w.add_source(h.ed2k, low(5));
+    w.add_source(h.ed2k, other);
+    w.tick();
+    let asks = |w: &World, id| {
+        w.reports
+            .iter()
+            .filter(|r| **r == Report::CallbackRequest { low_id: id })
+            .count()
+    };
+    assert_eq!((asks(&w, 5), asks(&w, 6)), (1, 0));
+    assert!(w.conns.is_empty(), "nothing dialled");
+    w.tick();
+    assert_eq!(asks(&w, 5), 1, "one per round");
+    // It calls back, its hello's ID our source's.
+    let mut s = Seeder::new(
+        Ipv4Addr::new(203, 0, 113, 9),
+        4662,
+        d.clone(),
+        h.clone(),
+        PartStatus::Complete,
+    );
+    s.hello.id = 5;
+    let addr = s.endpoint().addr;
+    assert!(w.q.wants_incoming(&s.hello));
+    w.add_seeder(s.clone());
+    let conn = w.q.incoming();
+    w.conns.insert(conn, addr);
+    let a = w.q.packet(conn, wire(s.hello.to_hello().unwrap()), w.now);
+    w.run(a.into());
+    assert!(w.reports.contains(&Report::LowIdConnected { low_id: 5 }));
+    w.tick_until(20, World::completed);
+}
+
+/// `ProcessCallbackRequested`: a HighID's `OP_CALLBACKREQUESTED` is dialled
+/// with the hash and crypt options it came with, plainly without a hash,
+/// and not at all to a port 0, a banned IP, or plainly while obfuscation
+/// is required.
+#[test]
+fn a_servers_callback_request_is_dialled() {
+    use crate::downloader::server_callback;
+    let (dir, _d, _h, q) = setup("q-callback-requested");
+    let now = Instant::now();
+    let to: SocketAddr = "203.0.113.4:4662".parse().unwrap();
+    let hash = Md4Hash([0x44; 16]);
+    assert_eq!(
+        server_callback(&q, to, Some(hash), 0x03, now),
+        Some((hash, 0x03))
+    );
+    assert_eq!(
+        server_callback(&q, to, None, 0x03, now),
+        Some((Md4Hash([0; 16]), 0))
+    );
+    let zero: SocketAddr = "203.0.113.4:0".parse().unwrap();
+    assert_eq!(server_callback(&q, zero, Some(hash), 0x03, now), None);
+    let mut c = config(&dir);
+    c.obfuscation.required = true;
+    let q = DownloadQueue::new(c);
+    assert_eq!(server_callback(&q, to, None, 0x03, now), None);
+    assert_eq!(server_callback(&q, to, Some(hash), 0x00, now), None);
+    assert_eq!(
+        server_callback(&q, to, Some(hash), 0x07, now),
+        Some((hash, 0x07))
+    );
+    let c = config(&dir);
+    c.bans.ban(to.ip(), now);
+    let q = DownloadQueue::new(c);
+    assert_eq!(server_callback(&q, to, Some(hash), 0x03, now), None);
+}
+
+/// The hole punch's source punched from a port its NAT moved: our dial to
+/// the named port, still in its handshake, gives way to one to the port
+/// the punch came from.
+#[test]
+fn a_moved_source_is_dialled_where_it_punched_from() {
+    use ed2k_server::packets::Source;
+    let (dir, _d, h, _q) = setup("q-redial");
+    let srv: SocketAddr = "198.51.100.50:4661".parse().unwrap();
+    let src = Source {
+        id: 5,
+        port: 4662,
+        crypt_options: None,
+        user_hash: None,
+        ipv6: None,
+    };
+    let mut c = config(&dir);
+    c.ours.id = 77;
+    c.server = Some((srv, true));
+    let mut q = DownloadQueue::new(c);
+    q.add_file(PartFile::create(&dir.temp(), "x", h.ed2k, SIZE).unwrap());
+    let now = Instant::now();
+    q.add_source(
+        h.ed2k,
+        Endpoint::from_server_as(&src, Some(srv)).unwrap(),
+        Origin::Server,
+        now,
+    );
+    let named: SocketAddr = "192.0.2.7:4672".parse().unwrap();
+    let moved: SocketAddr = "192.0.2.7:40001".parse().unwrap();
+    let hash = Md4Hash([0x5A; 16]);
+    let a = q.hole_punch_info(5, named, hash, Some(0x01), now);
+    let [Action::ConnectUtp { conn: first, .. }] = a[..] else {
+        panic!("{a:?}")
+    };
+    let a = q.hole_punch_redial(5, moved, hash, Some(0x01), now);
+    assert!(
+        matches!(a[..], [Action::Close { conn }, Action::ConnectUtp { addr, obfuscate_for: Some(k), .. }] if conn == first && addr == moved && k == hash),
+        "{a:?}"
+    );
+    assert!(
+        q.hole_punch_redial(6, moved, hash, None, now).is_empty(),
+        "another LowID"
+    );
+}
+
 /// `LocalAdvertisedModMiscOptions`: the uTP NAT-T bit in our hello only
 /// while we are LowID with uTP; the hello carries it.
 #[test]
@@ -3525,5 +3668,150 @@ async fn a_lowid_source_dialling_back_delivers_the_file() {
         utp_up |= matches!(r, Report::UtpConnected { peer } if peer == theirs);
     }
     assert!(done && utp_up);
+    assert_eq!(std::fs::read(path).unwrap(), *d);
+}
+
+/// The NAT callback, where both sides dial (the target on the forward, the
+/// requester on the reverse): two uTP streams cross, the source is held by
+/// one of them, the other gives way, and the whole file comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn both_sides_dialling_at_once_deliver_the_file() {
+    use ed2k_server::packets::Source;
+    use remule_net::utp::UtpCarrier;
+    use tokio::sync::mpsc;
+
+    use crate::downloader::{run, Command, DownloaderConfig};
+
+    let dir = TempDir::new("q-both-dial");
+    let d = Arc::new(data(SIZE, 36));
+    let h = Arc::new(hashes(&d));
+    let ours: SocketAddr = "198.51.100.1:4672".parse().unwrap();
+    let theirs: SocketAddr = "203.0.113.2:4672".parse().unwrap();
+    let srv: SocketAddr = "198.51.100.50:4661".parse().unwrap();
+    let (mine, mut out_a) = UtpCarrier::new(ours.port()).unwrap();
+    let (seed, mut out_b) = UtpCarrier::new(theirs.port()).unwrap();
+    let (mine, seed) = (Arc::new(mine), Arc::new(seed));
+    // Both sides expect each other, as a 0x61 makes them.
+    seed.expect(ours.ip(), Duration::from_secs(600));
+    mine.expect(theirs.ip(), Duration::from_secs(600));
+    {
+        let (to_b, to_a) = (seed.clone(), mine.clone());
+        tokio::spawn(async move {
+            while let Some((dg, _)) = out_a.recv().await {
+                to_b.deliver(ours, &dg, false);
+            }
+        });
+        tokio::spawn(async move {
+            while let Some((dg, _)) = out_b.recv().await {
+                to_a.deliver(theirs, &dg, false);
+            }
+        });
+    }
+    let mut s = Seeder::new(
+        Ipv4Addr::new(203, 0, 113, 2),
+        4662,
+        d.clone(),
+        h.clone(),
+        PartStatus::Complete,
+    );
+    s.hello.user_hash = Md4Hash([0x58; 16]);
+    s.hello.id = 5;
+    let src = Source {
+        id: 5,
+        port: 4662,
+        crypt_options: None,
+        user_hash: None,
+        ipv6: None,
+    };
+    let source = Endpoint::from_server_as(&src, Some(srv)).unwrap();
+
+    let mut cfg = config(&dir);
+    cfg.ours.id = 77;
+    cfg.server = Some((srv, true));
+    let queue = DownloadQueue::new(cfg);
+    let mut dl = DownloaderConfig::new(Arc::new(remule_net::Bandwidth::unlimited()));
+    dl.tick = Duration::from_millis(50);
+    dl.stop_when_done = true;
+    dl.utp = Some(mine.clone());
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (rep_tx, mut rep_rx) = mpsc::unbounded_channel();
+    let pf = PartFile::create(&dir.temp(), "bothdial.bin", h.ed2k, SIZE).unwrap();
+    cmd_tx.send(Command::AddFile(Box::new(pf))).unwrap();
+    cmd_tx
+        .send(Command::AddSources {
+            file: h.ed2k,
+            sources: vec![source],
+            origin: Origin::Server,
+        })
+        .unwrap();
+    // The NAT callback: the target's forward and ours come together, and
+    // both sides dial at once.
+    cmd_tx
+        .send(Command::HolePunchInfo {
+            low_id: 5,
+            udp: theirs,
+            hash: s.hello.user_hash,
+            crypt: Some(0x01),
+        })
+        .unwrap();
+    // The target takes and serves our dial too: two streams come up, and
+    // whichever brings the first hello holds the source.
+    let served_ours = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let (seed, s, served) = (seed.clone(), s.clone(), served_ours.clone());
+        tokio::spawn(async move {
+            use remule_net::{establish, Bandwidth, ConnConfig, Handshake, Priority};
+            let (stream, _) = seed.accept().await.unwrap();
+            served.store(true, std::sync::atomic::Ordering::SeqCst);
+            let cfg = ConnConfig::new(Arc::new(Bandwidth::unlimited()));
+            let (mut r, mut w) = establish(stream, Handshake::Plain, cfg).await.unwrap();
+            while let Ok(Some(p)) = r.recv().await {
+                for reply in s.answer(p) {
+                    if w.send(&reply, Priority::Standard).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+    tokio::spawn(async move {
+        use remule_net::{establish, Bandwidth, ConnConfig, Handshake, Priority};
+        let stream = seed.dial(ours).await.unwrap();
+        let cfg = ConnConfig::new(Arc::new(Bandwidth::unlimited()));
+        let (mut r, mut w) = establish(stream, Handshake::Plain, cfg).await.unwrap();
+        w.send(&s.hello.to_hello().unwrap(), Priority::Standard)
+            .await
+            .unwrap();
+        while let Ok(Some(p)) = r.recv().await {
+            for reply in s.answer(p) {
+                if w.send(&reply, Priority::Standard).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    let queue = tokio::time::timeout(
+        Duration::from_secs(120),
+        run(queue, dl, None, cmd_rx, rep_tx),
+    )
+    .await
+    .expect("download timed out");
+    assert!(queue.all_done());
+    let path = dir.incoming().join("bothdial.bin");
+    let mut done = false;
+    let mut utp_up = false;
+    while let Ok(r) = rep_rx.try_recv() {
+        done |= r
+            == Report::Completed {
+                file: h.ed2k,
+                path: path.clone(),
+            };
+        utp_up |= matches!(r, Report::UtpConnected { peer } if peer == theirs);
+    }
+    assert!(done && utp_up);
+    assert!(
+        served_ours.load(std::sync::atomic::Ordering::SeqCst),
+        "our dial came up beside the target's"
+    );
     assert_eq!(std::fs::read(path).unwrap(), *d);
 }

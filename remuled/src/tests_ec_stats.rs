@@ -453,6 +453,9 @@ fn clients_and_source_origins_are_counted() {
     }
     let share = val(find(&t2, "kad_pointer_reachable_share").unwrap());
     assert_eq!(share.as_double(), 50.0);
+    // `%llu`: a plain integer, which amulecmd fills in; a counter's
+    // string it leaves as `%llu`.
+    assert_eq!(typ(val(find(&t2, "kad_pointer_reachable").unwrap())), None);
     // Diagnostics, the source requests peers sent us.
     let x = find(&t, "source_exchange").unwrap();
     assert_eq!(labels(x).len(), 10);

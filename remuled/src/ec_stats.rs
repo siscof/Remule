@@ -1266,7 +1266,9 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
     pointer.children.push(ids.node(
         "Files Reachable by Pointer Now: %llu",
         Some("kad_pointer_reachable"),
-        counter(p.kad_pointer_reachable),
+        // A plain integer, as aMule's `SetValue(uint64)` sends it: a
+        // client fills `%llu` only from that, not from a counter's string.
+        vec![value(p.kad_pointer_reachable)],
     ));
     pointer.children.push(ids.node(
         "Shared Files Reachable by Pointer Now: %.1f%%",

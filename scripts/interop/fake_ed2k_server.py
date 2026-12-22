@@ -13,8 +13,21 @@ or not): their HighID and port, and for `_OBFU` the obfuscation settings
 and user hash of their login (`OP_FOUNDSOURCES_OBFU`). Everything else is
 read and ignored.
 
+With FAKE_LOWID=1 every client gets a LowID instead (1, 2, ...) and the
+server coordinates a LowID hole punch as ed2k-server does: `OP_IDCHANGE`
+sets `SRV_TCPFLG_LOWID_HOLEPUNCH` (0x20000) and reports the client's IP; a plain keepalive `0x9F`
+(`<user hash 16>`) to UDP port + 4 records the client's UDP endpoint; a
+LowID source request is answered with LowID sources; and `0x60`
+(`<target id 4><udp port 2>`) is answered with a 30-byte `0x61` to both
+(`<ip 4><tcp 2><udp 2><hash 16><role 1><peer id 4><peer crypt 1>`, and
+with FAKE_INFO_LEN=36, the default, `<own ip 4><own udp 2>`), or
+`0x62` (`<target id 4><reason 1>`) when the target is unknown or has no
+UDP endpoint.
+
 Usage: fake_ed2k_server.py LISTEN_IP PORT
 """
+
+import os
 
 import socket
 import struct
@@ -38,6 +51,15 @@ OP_SERVERMESSAGE = 0x38
 OP_SERVERSTATUS = 0x34
 OP_IDCHANGE = 0x40
 OP_SEARCHREQUEST = 0x16
+OP_HOLEPUNCH_REQUEST = 0x60
+OP_HOLEPUNCH_INFO = 0x61
+OP_HOLEPUNCH_FAIL = 0x62
+OP_NATT_KEEPALIVE = 0x9F
+LOWID = os.environ.get("FAKE_LOWID") == "1"
+# 30 (0.9.86) or 36 (0.9.88: with the receiver's own UDP endpoint).
+INFO_LEN = int(os.environ.get("FAKE_INFO_LEN", "36"))
+NEXT_ID = [1]
+SERVER_PORT = [0]
 OP_SEARCHRESULT = 0x33
 # Old-style tags: type, a one-byte name, the value.
 TAGTYPE_STRING = 0x02
@@ -144,14 +166,67 @@ def login(conn, addr, body):
         if flags & cap:
             crypt |= bit
     with LOCK:
+        lowid = struct.pack("<I", NEXT_ID[0])
+        NEXT_ID[0] += 1
         CLIENTS[conn] = {
-            "id": socket.inet_aton(addr[0]),
+            "id": lowid if LOWID else socket.inet_aton(addr[0]),
+            "ip": socket.inet_aton(addr[0]),
+            "udp": None,
             "port": port,
             "hash": user_hash,
             "crypt": crypt,
             "offered": set(),
         }
     print(f"  login: {user_hash.hex()} port {port} flags {flags:#x}", flush=True)
+    return CLIENTS[conn]["id"]
+
+
+def hole_punch(conn, body):
+    """0x60 <target id 4><udp port 2>: a 0x61 to both, or a 0x62 back."""
+    target_id = body[1:5]
+    with LOCK:
+        me = CLIENTS.get(conn)
+        found = [(k, c) for k, c in CLIENTS.items() if c["id"] == target_id]
+    if me is None:
+        return
+    if not found or found[0][1]["udp"] is None or me["udp"] is None:
+        reason = 1 if not found else 4
+        conn.sendall(packet(OP_HOLEPUNCH_FAIL, target_id + bytes([reason])))
+        print(f"  -> 0x62 {target_id.hex()} reason {reason}", flush=True)
+        return
+    tconn, target = found[0]
+
+    def info(peer, to, role):
+        ip, udp = peer["udp"]
+        body = (socket.inet_aton(ip) + struct.pack("<HH", peer["port"], udp)
+                + peer["hash"] + bytes([role]) + peer["id"] + bytes([peer["crypt"]]))
+        if INFO_LEN >= 36:
+            # 0.9.88: the receiver's own UDP endpoint, as its 0x9F showed it.
+            own_ip, own_udp = to["udp"]
+            body += socket.inet_aton(own_ip) + struct.pack("<H", own_udp)
+        return packet(OP_HOLEPUNCH_INFO, body)
+
+    conn.sendall(info(target, me, 0))
+    tconn.sendall(info(me, target, 1))
+    print(f"  -> 0x61 {me['udp']} <-> {target['udp']}", flush=True)
+
+
+def keepalives(ip, port):
+    """0x9F on UDP port + 4: <user hash 16>, from the session's own IP."""
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.bind((ip, port + 4))
+    while True:
+        d, frm = u.recvfrom(2048)
+        if len(d) >= 18 and d[0] == OP_EDONKEYPROT and d[1] == OP_NATT_KEEPALIVE:
+            h = d[2:18]
+            with LOCK:
+                for c in CLIENTS.values():
+                    if c["hash"] == h and c["ip"] == socket.inet_aton(frm[0]):
+                        if c["udp"] != frm:
+                            print(f"  0x9F: {h.hex()} at {frm[0]}:{frm[1]}", flush=True)
+                        c["udp"] = frm
+        else:
+            print(f"  udp {len(d)} bytes from {frm}: {d[:4].hex()}", flush=True)
 
 
 def offer_files(conn, body):
@@ -213,13 +288,21 @@ def serve(conn, addr):
                 body = bytes([opcode]) + zlib.decompress(body[1:])
                 proto = OP_EDONKEYPROT
             if proto == OP_EDONKEYPROT and opcode == OP_LOGINREQUEST:
-                login(conn, addr, body)
+                given = login(conn, addr, body)
                 msg = b"remule interop test server"
                 conn.sendall(packet(OP_SERVERMESSAGE, struct.pack("<H", len(msg)) + msg))
                 conn.sendall(packet(OP_SERVERSTATUS, struct.pack("<II", 1, 0)))
                 # The client's own address as its ID: first octet in the low byte.
-                conn.sendall(packet(OP_IDCHANGE, socket.inet_aton(addr[0]) + struct.pack("<I", TCP_FLAGS)))
-                print(f"  -> HighID {addr[0]}", flush=True)
+                flags = TCP_FLAGS | (0x20000 if LOWID else 0)
+                idchange = given + struct.pack("<I", flags)
+                if LOWID:
+                    # <aux port 4><reported ip 4><obfuscation port 4>: a LowID
+                    # learns its public IP here, as from a real server.
+                    idchange += struct.pack("<I", SERVER_PORT[0]) + socket.inet_aton(addr[0]) + struct.pack("<I", 0)
+                conn.sendall(packet(OP_IDCHANGE, idchange))
+                print(f"  -> ID {given.hex()}", flush=True)
+            elif proto == OP_EDONKEYPROT and opcode == OP_HOLEPUNCH_REQUEST:
+                hole_punch(conn, body)
             elif proto == OP_EDONKEYPROT and opcode == OP_SEARCHREQUEST:
                 conn.sendall(search_result())
                 print("  -> 1 search result", flush=True)
@@ -238,11 +321,14 @@ def serve(conn, addr):
 
 def main():
     ip, port = sys.argv[1], int(sys.argv[2])
+    SERVER_PORT[0] = port
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind((ip, port))
     s.listen(4)
     print(f"listening on {ip}:{port}", flush=True)
+    if LOWID:
+        threading.Thread(target=keepalives, args=(ip, port), daemon=True).start()
     while True:
         conn, addr = s.accept()
         threading.Thread(target=serve, args=(conn, addr), daemon=True).start()

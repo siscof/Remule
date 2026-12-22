@@ -545,7 +545,7 @@ struct NattTarget {
 /// most once; an unknown peer is asked with CAPS (three times, 500 ms
 /// apart) and waited for 1.5 s first; a failed QUIC dial cools the peer
 /// down for 30 s and goes on with the next.
-async fn natt_dial(t: NattTarget) -> Option<Box<dyn PeerIo>> {
+async fn natt_dial(t: NattTarget) -> Option<(Box<dyn PeerIo>, &'static str)> {
     use crate::quic_caps::{order, Quic, Transport, CAPS_EVERY, CAPS_SENDS, CAPS_WAIT};
     let state = |d: &Option<NattDial>| match (d, t.peer) {
         (Some(d), Some(p)) => d
@@ -588,7 +588,7 @@ async fn natt_dial(t: NattTarget) -> Option<Box<dyn PeerIo>> {
                     continue;
                 }
                 match q.dial(t.addr, peer).await {
-                    Ok(s) => return Some(Box::new(s)),
+                    Ok(s) => return Some((Box::new(s), "QUIC")),
                     Err(_) => {
                         if let Some(d) = &t.dial {
                             d.caps
@@ -601,7 +601,7 @@ async fn natt_dial(t: NattTarget) -> Option<Box<dyn PeerIo>> {
             }
             Transport::Utp => {
                 if let Ok(s) = t.utp.as_ref()?.dial(t.addr).await {
-                    return Some(Box::new(s));
+                    return Some((Box::new(s), "uTP"));
                 }
             }
         }
@@ -650,10 +650,10 @@ async fn conn_task(
         let _ = s.set_nodelay(true);
         Box::new(s)
     };
-    let (stream, handshake, outgoing): (Box<dyn PeerIo>, _, _) = match how {
+    let (stream, handshake, outgoing, carrier): (Box<dyn PeerIo>, _, _, &str) = match how {
         How::Outgoing(addr, hs, egress) => {
             match tokio::time::timeout(CONNECTION_TIMEOUT, egress.connect(addr)).await {
-                Ok(Ok(s)) => (tcp(s), hs, true),
+                Ok(Ok(s)) => (tcp(s), hs, true, "TCP"),
                 _ => {
                     let _ = events.send(NetEvent::Closed(conn));
                     return;
@@ -662,15 +662,15 @@ async fn conn_task(
         }
         // Neither transport runs the obfuscation handshake.
         How::OutgoingNatt(t) => match natt_dial(t).await {
-            Some(s) => (s, Handshake::Plain, true),
+            Some((s, carrier)) => (s, Handshake::Plain, true, carrier),
             None => {
                 let _ = events.send(NetEvent::Closed(conn));
                 return;
             }
         },
-        How::Incoming(Incoming::Tcp(s), hs) => (tcp(s), hs, false),
-        How::Incoming(Incoming::Utp(s, _), hs) => (Box::new(s), hs, false),
-        How::Incoming(Incoming::Quic(s), hs) => (Box::new(s), hs, false),
+        How::Incoming(Incoming::Tcp(s), hs) => (tcp(s), hs, false, "TCP"),
+        How::Incoming(Incoming::Utp(s, _), hs) => (Box::new(s), hs, false, "uTP"),
+        How::Incoming(Incoming::Quic(s), hs) => (Box::new(s), hs, false, "QUIC"),
     };
     let established =
         tokio::time::timeout(CONNECTION_TIMEOUT, establish(stream, handshake, cfg)).await;
@@ -694,7 +694,8 @@ async fn conn_task(
         } else {
             "plain"
         };
-        eprintln!("{a} {way}, {kind}");
+        // The carrier after the kind, so "connected, plain" still matches.
+        eprintln!("{a} {way}, {kind}, {carrier}");
     }
     if outgoing {
         let _ = events.send(NetEvent::Connected(conn));

@@ -79,6 +79,8 @@ pub struct TreeData {
     pub publishing: remule_core::publish::PublishStats,
     /// How sources were reached past a failed route (aMule-org #2491).
     pub source_routes: remule_core::download_queue::RouteStats,
+    /// Our lookups of sources' buddy pointers (aMule-org #2582).
+    pub kad_pointer: remule_core::download_queue::PointerStats,
     /// The session's payload by connection, each way.
     pub traffic_up: remule_core::statistics::SessionTraffic,
     pub traffic_down: remule_core::statistics::SessionTraffic,
@@ -1258,6 +1260,52 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
             .push(ids.node(label, Some(key), counter(n)));
     }
     diagnostics.children.push(exchange);
+    // Kad Buddy Pointer (aMule-org #2582): the files our pointer reaches
+    // now, and what our lookups of other sources' pointers did.
+    let mut pointer = ids.node("Kad Buddy Pointer", Some("kad_pointer"), Vec::new());
+    pointer.children.push(ids.node(
+        "Files Reachable by Pointer Now: %llu",
+        Some("kad_pointer_reachable"),
+        counter(p.kad_pointer_reachable),
+    ));
+    pointer.children.push(ids.node(
+        "Shared Files Reachable by Pointer Now: %.1f%%",
+        Some("kad_pointer_reachable_share"),
+        vec![double(100.0 * p.kad_pointer_reachable as f64 / shared)],
+    ));
+    let k = &d.kad_pointer;
+    for (label, key, n) in [
+        (
+            "Source Pointer Lookups (Session): %s",
+            "kad_pointer_lookups",
+            k.lookups,
+        ),
+        (
+            "Lookups That Found a Buddy (Session): %s",
+            "kad_pointer_lookups_found",
+            k.found,
+        ),
+        (
+            "Lookups That Found None (Session): %s",
+            "kad_pointer_lookups_missed",
+            k.missed,
+        ),
+        (
+            "Lookups Not Started, Too Many Running (Session): %s",
+            "kad_pointer_lookups_busy",
+            k.busy,
+        ),
+        (
+            "Sources Reached Through a Pointer (Session): %s",
+            "kad_pointer_sources_reached",
+            k.reached,
+        ),
+    ] {
+        pointer
+            .children
+            .push(ids.node(label, Some(key), counter(n)));
+    }
+    diagnostics.children.push(pointer);
     root.children.push(diagnostics);
 
     // A server source that a peer's source exchange also lists, a Kad
@@ -1636,6 +1684,7 @@ impl TreeTrack {
             ipv6_stats: now.ipv6_stats,
             publishing: now.publishing,
             source_routes: now.source_routes,
+            kad_pointer: now.kad_pointer,
             traffic_up: now.traffic_up,
             traffic_down: now.traffic_down,
             clients: now.clients,
@@ -1713,6 +1762,8 @@ pub struct Moment {
     pub publishing: remule_core::publish::PublishStats,
     /// How sources were reached past a failed route.
     pub source_routes: remule_core::download_queue::RouteStats,
+    /// Our lookups of sources' buddy pointers.
+    pub kad_pointer: remule_core::download_queue::PointerStats,
     /// The session's payload by connection, each way.
     pub traffic_up: remule_core::statistics::SessionTraffic,
     pub traffic_down: remule_core::statistics::SessionTraffic,

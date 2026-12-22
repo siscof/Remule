@@ -372,6 +372,11 @@ pub struct PublishStats {
     /// those 5 or more nodes acknowledged.
     pub kad_published_now: u64,
     pub kad_published_well: u64,
+    /// Shared files our pointer reaches now (aMule-org #2582): a node took
+    /// their record with `bpv` less than 5 hours ago, whatever buddy and
+    /// type it named, while a storer holds our pointer naming the buddy
+    /// we have.
+    pub kad_pointer_reachable: u64,
 }
 
 /// `KAD_POINTER_RETRY_SECONDS`: a pointer no storer took is tried again
@@ -468,13 +473,17 @@ impl Publisher {
     /// What was published, the files offered now counted only while
     /// `connected` to a server (the offered flags outlive a disconnection).
     pub fn stats(&self, connected: bool, shared: Option<&SharedFiles>, now: u64) -> PublishStats {
-        let (mut live, mut well) = (0, 0);
+        let (mut live, mut well, mut reachable) = (0, 0, 0);
+        let pointer = self.pointer_live(self.route_now, now);
         // `KadSourceEntriesLive`: published at all now, acknowledged within
         // the time nodes keep an entry (not ahead of the clock), naming
         // the buddy we have now.
         if let (Some(_), Some(shared)) = (self.route_now, shared) {
             let buddy = route_buddy(self.route_now);
             for (f, _) in shared.files() {
+                if self.reachable_by_pointer(pointer, &f.hash, now) {
+                    reachable += 1;
+                }
                 let t = u64::from(f.kad_src_ack_time);
                 if t != 0
                     && t <= now
@@ -496,6 +505,7 @@ impl Publisher {
             },
             kad_published_now: live,
             kad_published_well: well,
+            kad_pointer_reachable: reachable,
             ..self.counts
         }
     }

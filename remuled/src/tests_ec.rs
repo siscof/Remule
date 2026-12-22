@@ -216,6 +216,7 @@ fn busy() -> Status {
         source_exchange: Default::default(),
         ipv6_stats: Default::default(),
         source_routes: Default::default(),
+        kad_pointer: Default::default(),
         traffic_up: Default::default(),
         traffic_down: Default::default(),
         upload_queue: 0,

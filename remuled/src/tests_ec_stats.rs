@@ -69,7 +69,8 @@ fn the_tree_is_amules_nodes_in_amules_order() {
             "IPv6 (Session)",
             "Source Contact Routes (Session)",
             "Publishing",
-            "Source Exchange (Session)"
+            "Source Exchange (Session)",
+            "Kad Buddy Pointer"
         ]
     );
     // Transfer's children by their sort IDs, highest first.
@@ -389,6 +390,14 @@ fn clients_and_source_origins_are_counted() {
             kad_stores_acked: 9,
             kad_published_now: 3,
             kad_published_well: 1,
+            kad_pointer_reachable: 2,
+        },
+        kad_pointer: remule_core::download_queue::PointerStats {
+            lookups: 6,
+            found: 4,
+            missed: 1,
+            busy: 3,
+            reached: 2,
         },
         ..Default::default()
     };
@@ -410,6 +419,40 @@ fn clients_and_source_origins_are_counted() {
     );
     let share = val(find(&t2, "publishing_ed2k_offered_share").unwrap());
     assert_eq!(share.as_double(), 25.0);
+    // aMule-org #2582: the Kad Buddy Pointer group, after Source Exchange.
+    let keys = |t: &Tag| -> Vec<String> {
+        nodes(t)
+            .iter()
+            .filter_map(|n| n.child(EC_TAG_STAT_NODE_KEY).map(Tag::as_str))
+            .collect()
+    };
+    let diag = keys(find(&t2, "diagnostics").unwrap());
+    let at = |k: &str| diag.iter().position(|x| x == k).unwrap();
+    assert_eq!(at("kad_pointer"), at("source_exchange") + 1, "{diag:?}");
+    assert_eq!(
+        keys(find(&t2, "kad_pointer").unwrap()),
+        [
+            "kad_pointer_reachable",
+            "kad_pointer_reachable_share",
+            "kad_pointer_lookups",
+            "kad_pointer_lookups_found",
+            "kad_pointer_lookups_missed",
+            "kad_pointer_lookups_busy",
+            "kad_pointer_sources_reached",
+        ]
+    );
+    for (key, n) in [
+        ("kad_pointer_reachable", 2),
+        ("kad_pointer_lookups", 6),
+        ("kad_pointer_lookups_found", 4),
+        ("kad_pointer_lookups_missed", 1),
+        ("kad_pointer_lookups_busy", 3),
+        ("kad_pointer_sources_reached", 2),
+    ] {
+        assert_eq!(val(find(&t2, key).unwrap()).as_int(), n, "{key}");
+    }
+    let share = val(find(&t2, "kad_pointer_reachable_share").unwrap());
+    assert_eq!(share.as_double(), 50.0);
     // Diagnostics, the source requests peers sent us.
     let x = find(&t, "source_exchange").unwrap();
     assert_eq!(labels(x).len(), 10);

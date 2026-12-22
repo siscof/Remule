@@ -169,6 +169,25 @@ const ROWS: &[Row] = &[
         Ro,
     ),
     row(GENERAL, EC_TAG_GENERAL_UPNP_AVAILABLE, Int, "", I(1), Ro),
+    // `ECNatTCapabilities::AddCapabilityTags`: always both, so a client
+    // tells a core without a transport from one predating the tags; remuled
+    // has both.
+    row(
+        GENERAL,
+        EC_TAG_GENERAL_NATT_UTP_AVAILABLE,
+        Int,
+        "",
+        I(1),
+        Ro,
+    ),
+    row(
+        GENERAL,
+        EC_TAG_GENERAL_NATT_QUIC_AVAILABLE,
+        Int,
+        "",
+        I(1),
+        Ro,
+    ),
     // Connections.
     row(
         CONN,
@@ -365,6 +384,14 @@ const ROWS: &[Row] = &[
         EC_TAG_CONN_ADVERTISE_IPV6_MODE,
         Int,
         "/eMule/AdvertiseIPv6Mode",
+        I(0),
+        Rw,
+    ),
+    row(
+        CONN,
+        EC_TAG_CONN_NATT_PREFERRED_TRANSPORT,
+        Int,
+        "/eMule/NatTPreferredTransport",
         I(0),
         Rw,
     ),
@@ -1406,6 +1433,8 @@ pub struct Switches {
     pub log_level: u8,
     /// `/eMule/AdvertiseIPv6Mode`: 0 when verified, 1 always, 2 never.
     pub advertise_ipv6: u8,
+    /// `/eMule/NatTPreferredTransport` 1: a NAT-T dial tries uTP first.
+    pub natt_utp_first: bool,
     /// `/eMule/VerboseDebugLogfile`
     pub verbose_logfile: bool,
     /// `/Obfuscation/IsClientCryptLayerSupported` and the rest.
@@ -1807,6 +1836,7 @@ impl PrefStore {
             verbose: self.log_level() == LOG_DEBUG,
             log_level: self.log_level().min(3) as u8,
             advertise_ipv6: self.int(EC_TAG_CONN_ADVERTISE_IPV6_MODE).min(2) as u8,
+            natt_utp_first: self.int(EC_TAG_CONN_NATT_PREFERRED_TRANSPORT) == 1,
             verbose_logfile: self.int(EC_TAG_CORETW_VERBOSE_LOGFILE) != 0,
             obfuscation: remule_core::obfuscation::Obfuscation {
                 supported: self.int(EC_TAG_SECURITY_OBFUSCATION_SUPPORTED) != 0,

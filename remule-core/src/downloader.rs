@@ -302,6 +302,8 @@ pub enum Command {
 pub struct NattDial {
     pub caps: Arc<std::sync::Mutex<crate::quic_caps::QuicCaps>>,
     pub caps_out: mpsc::UnboundedSender<(SocketAddr, Md4Hash)>,
+    /// `NatTPreferredTransport` 1: uTP first (read at each dial).
+    pub utp_first: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// What [`Command::File`] does.
@@ -546,7 +548,7 @@ struct NattTarget {
 /// apart) and waited for 1.5 s first; a failed QUIC dial cools the peer
 /// down for 30 s and goes on with the next.
 async fn natt_dial(t: NattTarget) -> Option<(Box<dyn PeerIo>, &'static str)> {
-    use crate::quic_caps::{order, Quic, Transport, CAPS_EVERY, CAPS_SENDS, CAPS_WAIT};
+    use crate::quic_caps::{order, Quic, CAPS_EVERY, CAPS_SENDS, CAPS_WAIT};
     let state = |d: &Option<NattDial>| match (d, t.peer) {
         (Some(d), Some(p)) => d
             .caps
@@ -561,6 +563,13 @@ async fn natt_dial(t: NattTarget) -> Option<(Box<dyn PeerIo>, &'static str)> {
         t.utp.is_some() && t.addr.is_ipv4(),
     );
     let peer_known = t.peer.is_some();
+    let utp_first = t
+        .dial
+        .as_ref()
+        .is_some_and(|d| d.utp_first.load(std::sync::atomic::Ordering::Relaxed));
+    if utp_first && utp_ok {
+        return natt_dial_utp_first(&t, quic_ok, peer_known).await;
+    }
     let plan = match order(state(&t.dial), peer_known, quic_ok, utp_ok, false) {
         Some(p) => p,
         None => {
@@ -578,6 +587,23 @@ async fn natt_dial(t: NattTarget) -> Option<(Box<dyn PeerIo>, &'static str)> {
             }
             order(state(&t.dial), peer_known, quic_ok, utp_ok, true).unwrap_or_default()
         }
+    };
+    natt_dial_in_order(&t, plan).await
+}
+
+/// The transports of `plan`, each once, as [`natt_dial`] dials them.
+async fn natt_dial_in_order(
+    t: &NattTarget,
+    plan: Vec<crate::quic_caps::Transport>,
+) -> Option<(Box<dyn PeerIo>, &'static str)> {
+    use crate::quic_caps::{Quic, Transport};
+    let state = |d: &Option<NattDial>| match (d, t.peer) {
+        (Some(d), Some(p)) => d
+            .caps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .quic(&p, Instant::now()),
+        _ => Quic::Unknown,
     };
     for tr in plan {
         match tr {
@@ -607,6 +633,73 @@ async fn natt_dial(t: NattTarget) -> Option<(Box<dyn PeerIo>, &'static str)> {
         }
     }
     None
+}
+
+/// `TryNatTDial` with uTP first: the SYN goes out while CAPS asks (three
+/// times, 500 ms apart, when the peer's QUIC is unknown); an answer that
+/// names QUIC but not uTP drops the SYN for QUIC, one dial at a time. A
+/// uTP stream that connects keeps the dial; one that fails goes on over
+/// QUIC, unless the peer said it serves none or is cooling down. A peer
+/// already known to lack uTP but serve QUIC is dialled QUIC first.
+async fn natt_dial_utp_first(
+    t: &NattTarget,
+    quic_ok: bool,
+    peer_known: bool,
+) -> Option<(Box<dyn PeerIo>, &'static str)> {
+    use crate::quic_caps::{abandon_utp, order_utp_first, Quic, Transport, CAPS_EVERY, CAPS_SENDS};
+    let known = || match (&t.dial, t.peer) {
+        (Some(d), Some(p)) => {
+            let c = d.caps.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            (c.quic(&p, now), c.utp(&p, now))
+        }
+        _ => (Quic::Unknown, None),
+    };
+    let (state, utp) = known();
+    let plan = order_utp_first(state, utp == Some(false), peer_known, quic_ok, true);
+    if plan.first() != Some(&Transport::Utp) {
+        return natt_dial_in_order(t, plan).await;
+    }
+    let utp_carrier = t.utp.as_ref()?;
+    // CAPS while the SYN is out, and the answer watched.
+    let watch = async {
+        let (Some(d), Some(peer), true) = (&t.dial, t.peer, quic_ok && state == Quic::Unknown)
+        else {
+            return std::future::pending::<()>().await;
+        };
+        let mut sent = 0;
+        loop {
+            if sent < CAPS_SENDS {
+                let _ = d.caps_out.send((t.addr, peer));
+                sent += 1;
+            }
+            tokio::time::sleep(if sent < CAPS_SENDS {
+                CAPS_EVERY
+            } else {
+                Duration::from_millis(50)
+            })
+            .await;
+            let (q, u) = known();
+            if abandon_utp(q, u) {
+                return;
+            }
+        }
+    };
+    // The SYN's dial lives in this block alone: dropped (and with it its
+    // resends) before any QUIC dial, so one dial at a time is in flight.
+    let won = {
+        let dial = utp_carrier.dial(t.addr);
+        tokio::select! {
+            r = dial => r.ok(),
+            _ = watch => None,
+        }
+    };
+    if let Some(s) = won {
+        return Some((Box::new(s), "uTP"));
+    }
+    let (state, _) = known();
+    let rest = order_utp_first(state, false, peer_known, quic_ok, false);
+    natt_dial_in_order(t, rest).await
 }
 
 /// A connection taken: over TCP, or a uTP stream from an expected peer.

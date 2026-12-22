@@ -71,7 +71,7 @@ jobs:
   # remule and that aMule, two LowIDs, through a hole punch: on the runner
   # itself, not in a container (the script needs network namespaces).
   natt-interop:
-    name: natt-interop (${{ matrix.direction }}, prefer ${{ matrix.prefer }})
+    name: natt-interop (${{ matrix.direction }}, prefer ${{ matrix.prefer }}${{ matrix.remule_prefer == 1 && ', remule utp first' || '' }})
     needs: build
     strategy:
       fail-fast: false
@@ -79,6 +79,10 @@ jobs:
         include:
           - direction: remule-downloads
             prefer: 0
+          # remule preferring uTP (--natt-utp-first).
+          - direction: remule-downloads
+            prefer: 0
+            remule_prefer: 1
           - direction: amule-downloads
             prefer: 0
           - direction: amule-downloads
@@ -103,5 +107,5 @@ jobs:
       - name: NAT traversal with aMule
         run: |
           sudo env REMULE="$PWD/target/release/remule" AMULE_DIR=/opt/amule KEEP=1 \
-            DIRECTION=${{ matrix.direction }} PREFER=${{ matrix.prefer }} \
+            DIRECTION=${{ matrix.direction }} PREFER=${{ matrix.prefer }} REMULE_PREFER=${{ matrix.remule_prefer || 0 }} \
             bash scripts/interop/natt-with-amule.sh

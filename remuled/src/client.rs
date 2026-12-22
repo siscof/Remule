@@ -198,6 +198,9 @@ pub struct ClientConfig {
     pub verbose_logfile: bool,
     /// `/eMule/AdvertiseIPv6Mode`: 0 when verified, 1 always, 2 never.
     pub advertise_ipv6: u8,
+    /// `/eMule/NatTPreferredTransport` 1: a NAT-T dial tries uTP first
+    /// (else QUIC first).
+    pub natt_utp_first: bool,
     /// The debug categories enabled (`/Debug/Cat_<name>`).
     pub debug_categories: Vec<String>,
     /// The commands run on aMule's user events (`/UserEvents/...`).
@@ -1830,9 +1833,12 @@ pub async fn run(
     dc.egress = c.egress.clone();
     dc.utp = utp.clone();
     dc.quic = quic.clone();
+    // `GetNatTPreferredTransport`, read at each dial.
+    let natt_utp_first = Arc::new(std::sync::atomic::AtomicBool::new(c.natt_utp_first));
     dc.natt_dial = quic.as_ref().map(|_| remule_core::downloader::NattDial {
         caps: quic_caps.clone(),
         caps_out: caps_tx.clone(),
+        utp_first: natt_utp_first.clone(),
     });
     dc.chat = c.chat.clone();
     // `CryptoPaddingLenght`: at most this much random padding in an
@@ -4126,6 +4132,8 @@ pub async fn run(
                             let _ = cmd.send(Command::SetIdentity(s.sec_ident.then(|| c.identity.clone())));
                         }
                         c.smart_id.on = s.smart_id_check;
+                        c.natt_utp_first = s.natt_utp_first;
+                        natt_utp_first.store(s.natt_utp_first, std::sync::atomic::Ordering::Relaxed);
                         if s.obfuscation != c.obfuscation {
                             c.obfuscation = s.obfuscation;
                             server_stats.set_udp_crypt(s.obfuscation.supported());

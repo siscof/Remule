@@ -18,8 +18,9 @@
 #   server for the hole punch (the requester) and dials.
 # DIRECTION=amule-downloads: remule shares, aMule is the requester.
 # PREFER=0|1: aMule's NatTPreferredTransport (0 QUIC first, 1 uTP first).
+# REMULE_PREFER=0|1: remule's (--natt-utp-first).
 # EXPECT=QUIC|uTP: the transport remule must report the stream on (by
-#   default QUIC, or uTP when aMule requests with PREFER=1).
+#   default the requester's preference: QUIC, or uTP with 1).
 #
 # Usage: scripts/interop/natt-with-amule.sh
 # Environment:
@@ -43,10 +44,14 @@ SIZE=${SIZE:-12000000}
 TIMEOUT=${TIMEOUT:-180}
 DIRECTION=${DIRECTION:-remule-downloads}
 PREFER=${PREFER:-0}
+REMULE_PREFER=${REMULE_PREFER:-0}
 if [ -z "${EXPECT:-}" ]; then
 	EXPECT=QUIC
 	[ "$DIRECTION" = amule-downloads ] && [ "$PREFER" = 1 ] && EXPECT=uTP
+	[ "$DIRECTION" = remule-downloads ] && [ "$REMULE_PREFER" = 1 ] && EXPECT=uTP
 fi
+REMULE_FLAGS=()
+[ "$REMULE_PREFER" = 1 ] && REMULE_FLAGS+=(--natt-utp-first)
 [ -n "${AMULE_DIR:-}" ] && PATH="$AMULE_DIR:$PATH"
 HERE=$(dirname "$(realpath "$0")")
 SERVER=10.77.0.1
@@ -211,7 +216,7 @@ if [ "$DIRECTION" = remule-downloads ]; then
 	echo "aMule offered the file"
 	REMULE_TRACE=1 RUST_LOG=${RUST_LOG:-debug} in_remule "$REMULE" download "$LINK" --server "$SERVER:$SERVER_PORT" \
 		--temp "$WORK/remule-temp" --incoming "$WORK/remule-incoming" --config "$WORK/remule-config" \
-		--port "$REMULE_PORT" --udp-port 4673 --allow-lan --duration "$TIMEOUT" --status-every 15 \
+		--port "$REMULE_PORT" --udp-port 4673 --allow-lan "${REMULE_FLAGS[@]}" --duration "$TIMEOUT" --status-every 15 \
 		>"$WORK/remule.log" 2>&1
 	echo "remule exited with $? after $(($(date +%s) - start))s"
 	DONE="$WORK/remule-incoming/$NAME"
@@ -220,7 +225,7 @@ else
 	REMULE_TRACE=1 RUST_LOG=${RUST_LOG:-debug} in_remule "$REMULE" download --server "$SERVER:$SERVER_PORT" \
 		--share "$WORK/remule-share" \
 		--temp "$WORK/remule-temp" --incoming "$WORK/remule-incoming" --config "$WORK/remule-config" \
-		--port "$REMULE_PORT" --udp-port 4673 --allow-lan --duration "$TIMEOUT" --status-every 15 \
+		--port "$REMULE_PORT" --udp-port 4673 --allow-lan "${REMULE_FLAGS[@]}" --duration "$TIMEOUT" --status-every 15 \
 		>"$WORK/remule.log" 2>&1 &
 	RPID=$!
 	PIDS+=("$RPID")

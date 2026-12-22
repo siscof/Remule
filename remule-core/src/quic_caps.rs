@@ -91,13 +91,43 @@ pub fn order(
     })
 }
 
+/// `TryNatTDial` with uTP preferred (`NatTPreferredTransport` 1): uTP,
+/// then QUIC, each at most once; QUIC only for a dial with the peer's
+/// hash, and not when the peer said it serves none or is cooling down.
+/// A peer whose ACK names QUIC but not uTP gets QUIC first
+/// (`NextTransport`: one known to lack the preferred transport and not
+/// the other). `utp_lacking` is what its ACK said of uTP.
+pub fn order_utp_first(
+    state: Quic,
+    utp_lacking: bool,
+    peer_known: bool,
+    quic: bool,
+    utp: bool,
+) -> Vec<Transport> {
+    let q = (quic && peer_known && !matches!(state, Quic::Incompatible | Quic::CoolingDown))
+        .then_some(Transport::Quic);
+    let u = utp.then_some(Transport::Utp);
+    if state == Quic::Compatible && utp_lacking {
+        q.into_iter().chain(u).collect()
+    } else {
+        u.into_iter().chain(q).collect()
+    }
+}
+
+/// The dial waits on a uTP SYN while CAPS asks: an answer that names
+/// QUIC but not uTP (a peer that never answers a SYN, such as eMuleQt)
+/// ends the uTP dial for QUIC.
+pub fn abandon_utp(state: Quic, utp: Option<bool>) -> bool {
+    state == Quic::Compatible && utp == Some(false)
+}
+
 #[derive(Debug, Default)]
 pub struct QuicCaps {
     answered: HashMap<IpAddr, Instant>,
     /// Our CAPS by peer endpoint: the peer hash we sent it to, when.
     requests: HashMap<SocketAddr, (Md4Hash, Instant)>,
-    /// What each peer's ACK said, by its hash.
-    cache: HashMap<Md4Hash, (bool, Instant)>,
+    /// What each peer's ACK said (its options), by its hash.
+    cache: HashMap<Md4Hash, (u8, Instant)>,
     /// Peers whose QUIC dial failed, since when.
     cooling: HashMap<Md4Hash, Instant>,
 }
@@ -180,8 +210,7 @@ impl QuicCaps {
         }
         self.requests.remove(&from);
         bounded(&mut self.cache, |(_, t)| *t);
-        self.cache
-            .insert(ack.sender, (ack.options & caps::QUIC != 0, now));
+        self.cache.insert(ack.sender, (ack.options, now));
         true
     }
 
@@ -194,6 +223,16 @@ impl QuicCaps {
         self.cooling.insert(peer, now);
     }
 
+    /// Whether `peer`'s ACK said it serves uTP; `None` with no ACK.
+    pub fn utp(&self, peer: &Md4Hash, now: Instant) -> Option<bool> {
+        match self.cache.get(peer) {
+            Some((o, t)) if now.saturating_duration_since(*t) < CACHE_FOR => {
+                Some(o & caps::UTP != 0)
+            }
+            _ => None,
+        }
+    }
+
     /// What we know of `peer`'s QUIC.
     pub fn quic(&self, peer: &Md4Hash, now: Instant) -> Quic {
         if self
@@ -204,8 +243,8 @@ impl QuicCaps {
             return Quic::CoolingDown;
         }
         match self.cache.get(peer) {
-            Some((q, t)) if now.saturating_duration_since(*t) < CACHE_FOR => {
-                if *q {
+            Some((o, t)) if now.saturating_duration_since(*t) < CACHE_FOR => {
+                if o & caps::QUIC != 0 {
                     Quic::Compatible
                 } else {
                     Quic::Incompatible
@@ -370,5 +409,58 @@ mod tests {
         assert_eq!(c.quic(&peer, t), Quic::Incompatible);
         c.request(a, peer, ours, 0x80, t);
         assert!(!c.take_ack(a, &ack, t + REQUEST_FOR), "expired");
+    }
+
+    /// uTP first: uTP then QUIC; QUIC first for a peer whose ACK names
+    /// QUIC alone; no QUIC without the hash, nor for a peer that serves
+    /// none or is cooling down; the SYN is dropped for such a QUIC peer.
+    #[test]
+    fn utp_first_order() {
+        use Transport::{Quic as Q, Utp as U};
+        assert_eq!(
+            order_utp_first(Quic::Unknown, false, true, true, true),
+            vec![U, Q]
+        );
+        assert_eq!(
+            order_utp_first(Quic::Compatible, false, true, true, true),
+            vec![U, Q]
+        );
+        assert_eq!(
+            order_utp_first(Quic::Compatible, true, true, true, true),
+            vec![Q, U]
+        );
+        assert_eq!(
+            order_utp_first(Quic::Incompatible, false, true, true, true),
+            vec![U]
+        );
+        assert_eq!(
+            order_utp_first(Quic::CoolingDown, false, true, true, true),
+            vec![U]
+        );
+        assert_eq!(
+            order_utp_first(Quic::Unknown, false, false, true, true),
+            vec![U],
+            "no hash"
+        );
+        assert_eq!(
+            order_utp_first(Quic::Unknown, false, true, true, false),
+            vec![Q],
+            "no uTP carrier"
+        );
+        assert!(abandon_utp(Quic::Compatible, Some(false)));
+        assert!(!abandon_utp(Quic::Compatible, Some(true)));
+        assert!(!abandon_utp(Quic::Compatible, None));
+        assert!(!abandon_utp(Quic::Incompatible, Some(false)));
+        let t = Instant::now();
+        let (ours, peer) = (Md4Hash([1; 16]), Md4Hash([2; 16]));
+        let a: SocketAddr = "192.0.2.1:4672".parse().unwrap();
+        let mut c = QuicCaps::default();
+        assert_eq!(c.utp(&peer, t), None);
+        c.request(a, peer, ours, caps::UTP | caps::QUIC, t);
+        assert!(c.take_ack(a, &frame(2).ack(peer, caps::QUIC), t));
+        assert_eq!(
+            (c.quic(&peer, t), c.utp(&peer, t)),
+            (Quic::Compatible, Some(false))
+        );
     }
 }

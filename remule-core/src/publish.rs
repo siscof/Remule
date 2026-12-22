@@ -301,6 +301,12 @@ pub struct Publisher {
     /// The pointer publish running, by Kad search ID.
     pointer_store: Option<u32>,
     pointer_started_at: u64,
+    /// The due source publishes whose records lead nowhere (never
+    /// published, expired, or without `bpv`), counted at most every
+    /// [`UNREACHED_RECOUNT`] seconds: while there are any, the files our
+    /// pointer reaches wait (`m_kadUnreachedDue`, aMule-org #2582).
+    unreached_due: u64,
+    unreached_counted: Option<u64>,
     /// Offered to the server on this connection (`GetPublishedED2K`).
     offered: HashSet<Md4Hash>,
     /// Of those, the ones offered as incomplete (a download's parts): when
@@ -372,12 +378,23 @@ pub struct PublishStats {
 /// this soon.
 pub const POINTER_RETRY: u64 = 600;
 
-/// Our buddy pointer's schedule (`SKadPointerState`): the buddy it names
-/// and when it is due again.
+/// `CountKadUnreachedDue`: how often the due files that lead nowhere are
+/// counted again.
+pub const UNREACHED_RECOUNT: u64 = 60;
+
+/// Our buddy pointer's schedule (`SKadPointerState`): the buddy it names,
+/// when it is due again, and when the last publish of it that a storer
+/// took started (0: none), kept across a republish for the same buddy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PointerState {
     pub buddy: Option<std::net::SocketAddrV4>,
     pub next_due: u64,
+    pub acknowledged: u64,
+}
+
+/// `IsKadAckLive`: a store taken at `t` (0: none) still held at `now`.
+fn ack_live(t: u64, now: u64) -> bool {
+    t != 0 && t <= now && now - t < SOURCE_REPUBLISH
 }
 
 /// A source publish running: its file, when it started, and the buddy
@@ -483,6 +500,20 @@ impl Publisher {
         }
     }
 
+    /// `IsKadPointerLive`: a storer holds our pointer, and it names the
+    /// buddy `route` goes through.
+    fn pointer_live(&self, route: Option<SourceRoute>, now: u64) -> bool {
+        route_buddy(route).is_some_and(|b| self.pointer.buddy == Some(b))
+            && ack_live(self.pointer.acknowledged, now)
+    }
+
+    /// `KadSourceReachableByPointer`: with our pointer `live`, a node took
+    /// the file's record with `bpv` less than 5 hours ago, whatever buddy
+    /// and type it named: a downloader that reads it finds us.
+    fn reachable_by_pointer(&self, live: bool, file: &Md4Hash, now: u64) -> bool {
+        live && self.ack_marked.get(file).is_some_and(|&t| ack_live(t, now))
+    }
+
     /// The pointer publish started as search `id`.
     pub fn kad_pointer_started(&mut self, id: u32) {
         self.pointer_store = Some(id);
@@ -523,11 +554,14 @@ impl Publisher {
         shared: &mut SharedFiles,
     ) -> bool {
         if self.pointer_store == Some(id) {
-            // `KadPointerFinished`: none took it, again soon.
+            // `KadPointerFinished`: none took it, again soon. Taken, it
+            // holds from when the publish started, as a source entry does.
             self.pointer_store = None;
             if acked == 0 {
                 let soon = self.pointer_started_at + POINTER_RETRY;
                 self.pointer.next_due = self.pointer.next_due.min(soon);
+            } else {
+                self.pointer.acknowledged = self.pointer_started_at;
             }
             return true;
         }
@@ -829,10 +863,13 @@ impl Publisher {
     /// `NextKadSourcePublish` (aMule-org #2632), as [`Self::pick_keyword`]
     /// for the files to publish as sources; `time` tells a file's next
     /// publish time, 0 when never published.
+    /// A due file that `defer` names is passed over, put off a minute in
+    /// the due order (`DefersKadSourcePublish`, aMule-org #2582).
     fn pick_source(
         &mut self,
         files: &HashSet<Md4Hash>,
         time: &dyn Fn(&Self, &Md4Hash) -> u64,
+        defer: &dyn Fn(&Self, &Md4Hash) -> bool,
         now: u64,
     ) -> Option<Md4Hash> {
         let checks = files.len().min(CHECKS_PER_TICK);
@@ -848,7 +885,7 @@ impl Publisher {
         if self.source_due.first_publish_turn() {
             for _ in 0..checks {
                 let h = self.next_source(files)?;
-                if time(self, &h) == 0 && !self.source_waits.contains_key(&h) {
+                if time(self, &h) == 0 && !self.source_waits.contains_key(&h) && !defer(self, &h) {
                     return Some(h);
                 }
             }
@@ -867,7 +904,9 @@ impl Publisher {
                 continue;
             }
             self.source_waits.remove(&h);
-            if due {
+            if due && defer(self, &h) {
+                self.source_due.add(now + UNREACHED_RECOUNT, h);
+            } else if due {
                 return Some(h);
             }
         }
@@ -881,6 +920,10 @@ impl Publisher {
                     self.source_waits.insert(h, now);
                     continue;
                 }
+                if defer(self, &h) {
+                    self.source_due.add(now + UNREACHED_RECOUNT, h);
+                    continue;
+                }
                 return Some(h);
             }
         }
@@ -889,6 +932,9 @@ impl Publisher {
             if time(self, &h) <= now && !self.source_waits.contains_key(&h) {
                 if waits(self, &h, None) {
                     self.source_waits.insert(h, now);
+                    continue;
+                }
+                if defer(self, &h) {
                     continue;
                 }
                 return Some(h);
@@ -1094,9 +1140,17 @@ impl Publisher {
                 if self.buddy_pointer
                     && (self.pointer.buddy != Some(at) || now >= self.pointer.next_due)
                 {
+                    // `KadPointerStarted`: a republish for the same buddy
+                    // keeps the last acknowledgement, still held.
+                    let acknowledged = if self.pointer.buddy == Some(at) {
+                        self.pointer.acknowledged
+                    } else {
+                        0
+                    };
                     self.pointer = PointerState {
                         buddy: Some(at),
                         next_due: now + SOURCE_REPUBLISH,
+                        acknowledged,
                     };
                     self.pointer_started_at = now;
                     out.push(KadPublish::Pointer {
@@ -1105,8 +1159,30 @@ impl Publisher {
                     src_starts -= 1;
                 }
             }
+            // `CountKadUnreachedDue`: once a buddy is back and a storer
+            // took our pointer, the due files whose records lead nowhere
+            // go first; those the pointer reaches wait until none is left.
+            let live = self.pointer_live(Some(route), now);
+            if self
+                .unreached_counted
+                .is_none_or(|c| now.saturating_sub(c) >= UNREACHED_RECOUNT)
+            {
+                self.unreached_counted = Some(now);
+                self.unreached_due = if live {
+                    set.iter()
+                        .filter(|h| {
+                            time(self, h) <= now && !self.reachable_by_pointer(live, h, now)
+                        })
+                        .count() as u64
+                } else {
+                    0
+                };
+            }
+            let unreached = self.unreached_due;
+            let defer =
+                |p: &Self, h: &Md4Hash| unreached != 0 && p.reachable_by_pointer(live, h, now);
             for _ in 0..src_starts {
-                let Some(hash) = self.pick_source(&set, &time, now) else {
+                let Some(hash) = self.pick_source(&set, &time, &defer, now) else {
                     break;
                 };
                 let first = time(self, &hash) == 0;

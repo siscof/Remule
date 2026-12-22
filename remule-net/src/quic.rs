@@ -29,7 +29,7 @@
 
 use std::collections::HashMap;
 use std::io::IoSliceMut;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -70,6 +70,25 @@ fn scope(ip: IpAddr) -> IpAddr {
             let s = v6.segments();
             IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
         }
+    }
+}
+
+/// quinn runs on a `[::]` local address, so it names an IPv4 peer by its
+/// `::ffff:` mapped form; the carrier's callers name it plainly.
+fn to_quinn(a: SocketAddr) -> SocketAddr {
+    match a {
+        SocketAddr::V4(v4) => SocketAddr::from((v4.ip().to_ipv6_mapped(), v4.port())),
+        v6 => v6,
+    }
+}
+
+fn from_quinn(a: SocketAddr) -> SocketAddr {
+    match a {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::from((v4, v6.port())),
+            None => a,
+        },
+        v4 => v4,
     }
 }
 
@@ -126,7 +145,9 @@ impl AsyncUdpSocket for FrameSocket {
 
     fn try_send(&self, t: &Transmit) -> std::io::Result<()> {
         // One datagram per transmit (max_transmit_segments is 1).
-        let _ = self.outbound.send((t.contents.to_vec(), t.destination));
+        let _ = self
+            .outbound
+            .send((t.contents.to_vec(), from_quinn(t.destination)));
         Ok(())
     }
 
@@ -142,7 +163,7 @@ impl AsyncUdpSocket for FrameSocket {
                 let n = d.len().min(bufs[0].len());
                 bufs[0][..n].copy_from_slice(&d[..n]);
                 meta[0] = RecvMeta {
-                    addr: from,
+                    addr: to_quinn(from),
                     len: n,
                     stride: n,
                     ecn: None,
@@ -323,7 +344,7 @@ impl Drop for Slot {
 
 impl QuicStream {
     pub fn remote_addr(&self) -> SocketAddr {
-        self.conn.remote_address()
+        from_quinn(self.conn.remote_address())
     }
 
     /// The user hash the peer's EAQN1 proof named.
@@ -501,7 +522,7 @@ impl QuicCarrier {
         let (out_tx, out_rx) = mpsc::unbounded_channel();
         let (in_tx, in_rx) = mpsc::channel(INBOUND_QUEUE);
         let socket = Arc::new(FrameSocket {
-            local: SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
+            local: SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)),
             inbound: Mutex::new(in_rx),
             outbound: out_tx,
         });
@@ -606,7 +627,7 @@ impl QuicCarrier {
         self.know(at.ip());
         let connecting = self
             .endpoint
-            .connect_with(self.client.clone(), at, "amule")
+            .connect_with(self.client.clone(), to_quinn(at), "amule")
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         let conn = tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting)
             .await
@@ -644,7 +665,7 @@ async fn accept_loop(
             }
             continue;
         }
-        let from = incoming.remote_address();
+        let from = from_quinn(incoming.remote_address());
         let s = scope(from.ip());
         let now = Instant::now();
         {
@@ -979,5 +1000,29 @@ mod tests {
         }
         assert_eq!(ca.endpoint.open_connections(), 0);
         held.abort();
+    }
+
+    /// One carrier serves both families: a stream between two IPv6
+    /// endpoints, the peer named plainly (IPv4 peers keep their plain form
+    /// too, as the other tests show).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stream_over_ipv6() {
+        let (a, b): (SocketAddr, SocketAddr) = (
+            "[2001:db8::1]:4672".parse().unwrap(),
+            "[2001:db8::2]:4672".parse().unwrap(),
+        );
+        let (ca, cb, _) = pair(a, b, 0);
+        cb.expect(a, Some(Md4Hash([0xA1; 16])), Duration::from_secs(60));
+        let acc = tokio::spawn({
+            let cb = cb.clone();
+            async move { cb.accept().await.unwrap() }
+        });
+        let mut s = ca.dial(b, Md4Hash([0xB2; 16])).await.unwrap();
+        let mut r = acc.await.unwrap();
+        assert_eq!((s.remote_addr(), r.remote_addr()), (b, a));
+        s.write_all(b"v6").await.unwrap();
+        let mut g = [0u8; 2];
+        r.read_exact(&mut g).await.unwrap();
+        assert_eq!(&g, b"v6");
     }
 }

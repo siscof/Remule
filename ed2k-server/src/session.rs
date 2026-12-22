@@ -70,6 +70,9 @@ pub struct ServerInfo {
     pub natt_token: Option<[u8; 16]>,
     /// `ST_NATT_PROOF` = 1: the keepalive is to carry the proof.
     pub natt_proof: bool,
+    /// `ST_NATT_IPV6` of the last ident (0 when absent): `0x01` the proof
+    /// `0x9F` is taken over IPv6 too.
+    pub natt_ipv6: u8,
     /// `IsNatCallbackActive`: we opted in and one `OP_IDCHANGE` came in the
     /// 24-byte form with `SRV_TCPFLG_NATTRAVERSAL` (the flag alone proves
     /// nothing: another server family uses it).
@@ -396,9 +399,12 @@ impl Session {
                 }
                 // Read from every ident: a later one carries the verdict,
                 // and the offer's absence withdraws it.
+                self.info.natt_ipv6 = 0;
                 for t in &tags {
                     use ed2k_types::tags::ServerTag;
-                    if t.name.is_id(ServerTag::NattToken as u8) {
+                    if t.name.is_id(ServerTag::NattIpv6 as u8) {
+                        self.info.natt_ipv6 = t.as_int().unwrap_or(0) as u8;
+                    } else if t.name.is_id(ServerTag::NattToken as u8) {
                         self.info.natt_token = match &t.value {
                             ed2k_codec::TagValue::Hash(h) => Some(h.0),
                             _ => None,

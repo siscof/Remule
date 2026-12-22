@@ -95,7 +95,13 @@ pub enum Sweep {
     /// None: the direct path's request came from the requester's mapping
     /// itself (`SweepsPorts`).
     Off,
+    /// An IPv6 endpoint's burst: five punches 100 ms apart and nothing
+    /// more (IPv6 has no port remapping to sweep).
+    Burst,
 }
+
+/// At most this many IPv6 bursts run; a new one drops the oldest.
+pub const MAX_BURSTS: usize = 8;
 
 #[derive(Debug)]
 struct Schedule {
@@ -156,6 +162,24 @@ impl PunchSet {
         );
     }
 
+    /// An IPv6 endpoint's burst ([`Sweep::Burst`]): a second one for the
+    /// endpoint replaces it, and at most [`MAX_BURSTS`] run.
+    pub fn start_burst(&mut self, endpoint: SocketAddr, now: Instant) {
+        self.schedules.remove(&endpoint);
+        let bursts: Vec<(SocketAddr, Instant)> = self
+            .schedules
+            .iter()
+            .filter(|(_, s)| s.sweep == Sweep::Burst)
+            .map(|(e, s)| (*e, s.started))
+            .collect();
+        if bursts.len() >= MAX_BURSTS {
+            if let Some((oldest, _)) = bursts.iter().min_by_key(|(_, t)| *t) {
+                self.schedules.remove(oldest);
+            }
+        }
+        self.start_with(endpoint, Vec::new(), Sweep::Burst, now);
+    }
+
     /// Keep only the schedules `keep` says (a new server session ends the
     /// server paths' schedules, not the Kad paths').
     pub fn retain(&mut self, keep: impl Fn(SocketAddr) -> bool) {
@@ -192,6 +216,10 @@ impl PunchSet {
                 s.steady += 1;
                 out.push(ep);
             }
+            if s.sweep == Sweep::Burst {
+                s.done = s.steady >= 5;
+                continue;
+            }
             if now < s.next_step {
                 continue;
             }
@@ -201,7 +229,7 @@ impl PunchSet {
                 let granted = match s.sweep {
                     Sweep::Server => self.budget.take(ep.ip(), now),
                     Sweep::Kad => self.kad_budget.take(ep.ip(), now),
-                    Sweep::Off => false,
+                    Sweep::Off | Sweep::Burst => false,
                 };
                 if granted {
                     steps.extend(sweep);
@@ -461,5 +489,31 @@ mod tests {
             ports.contains(&6001) && ports.contains(&7001),
             "both swept: separate budgets"
         );
+    }
+
+    /// An IPv6 burst: five punches 100 ms apart, nothing swept, nothing
+    /// after; at most eight run.
+    #[test]
+    fn an_ipv6_burst() {
+        let t0 = Instant::now();
+        let v6 = |n: u16| -> SocketAddr { format!("[2001:db8::1]:{n}").parse().unwrap() };
+        let mut s = PunchSet::default();
+        s.start_burst(v6(4672), t0);
+        let mut sent = Vec::new();
+        let mut t = t0;
+        while t < t0 + LIFETIME {
+            sent.extend(s.due(t));
+            t += Duration::from_millis(25);
+        }
+        assert_eq!(sent, vec![v6(4672); 5]);
+        let mut s = PunchSet::default();
+        for i in 0..10 {
+            s.start_burst(v6(5000 + i), t0 + Duration::from_millis(i.into()));
+        }
+        assert!(
+            !s.runs(v6(5000), t0) && !s.runs(v6(5001), t0),
+            "the oldest dropped"
+        );
+        assert!(s.runs(v6(5009), t0 + Duration::from_millis(9)));
     }
 }

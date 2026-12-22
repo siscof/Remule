@@ -21,6 +21,7 @@ pub mod quic;
 pub mod socks_udp;
 pub mod throttle;
 pub mod udp;
+pub mod udp6;
 pub mod utp;
 
 pub use codec::{CodecError, PacketCodec};

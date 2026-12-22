@@ -396,17 +396,21 @@ pub enum WakeAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InfoAction {
     /// Ours: dial `low_id`'s source at `udp`, punching it meanwhile.
+    /// `udp6`: its IPv6 endpoint beside, expected and burst-punched, not
+    /// dialled (an IPv6-only pair's `udp` is IPv6, dialled over QUIC).
     Dial {
         low_id: u32,
         udp: SocketAddr,
         hash: Md4Hash,
         crypt: Option<u8>,
+        udp6: Option<SocketAddr>,
     },
-    /// Theirs: punch `udp` and wait for its dial.
+    /// Theirs: punch `udp` (and `udp6`) and wait for its dial.
     Punch {
         udp: SocketAddr,
         hash: Md4Hash,
         crypt: Option<u8>,
+        udp6: Option<SocketAddr>,
     },
     /// Dropped: a repeat, no usable endpoint, or over the action budget.
     Drop(&'static str),
@@ -488,6 +492,9 @@ pub struct HolePunch {
     served_addresses: HashMap<std::net::IpAddr, Instant>,
     served_minute: PerMinute,
     direct_minute: PerMinute,
+    /// The IPv6 proof `0x9F` owed, and when the last IPv4 one went.
+    v6_keepalive_pending: bool,
+    last_v4_keepalive: Option<Instant>,
     /// Wakes waiting for their `0x61`, by requester ID: until when, and the
     /// forward to dial if none comes.
     wakes: HashMap<u32, (Instant, NatCallbackForward)>,
@@ -506,6 +513,9 @@ pub struct HolePunch {
     pub kad: crate::kad_rendezvous::KadRendezvous,
     /// Our cross-server callback requests, to servers other than ours.
     pub cross: crate::cross_server::CrossServer,
+    /// We can do IPv6 NAT-T (a pinned IPv6 source, QUIC): a `0x61`'s IPv6
+    /// endpoint is taken.
+    pub v6: bool,
 }
 
 impl HolePunch {
@@ -531,6 +541,7 @@ impl HolePunch {
             direct_minute: std::mem::take(&mut self.direct_minute),
             kad: std::mem::take(&mut self.kad),
             cross: std::mem::take(&mut self.cross),
+            v6: self.v6,
             ..HolePunch::default()
         };
     }
@@ -651,12 +662,21 @@ impl HolePunch {
         if let Some(id) = i.peer_id {
             self.wakes.remove(&id);
         }
-        let Some(udp) = i.peer_udp().map(SocketAddr::V4) else {
-            return InfoAction::Drop("no IPv4 UDP endpoint");
+        // The peer's IPv6 endpoint (54 bytes), when we can do IPv6 NAT-T and
+        // it is allowed; its IPv4 one, else that alone (an IPv6-only pair).
+        let v6 = i
+            .peer_udp6
+            .map(SocketAddr::V6)
+            .filter(|a| self.v6 && !refused(*a));
+        let v4 = i.peer_udp().map(SocketAddr::V4);
+        // A refused IPv4 drops the frame as before: the IPv6 endpoint is
+        // dialled only for a pair with no IPv4 at all.
+        let (udp, udp6) = match (v4, v6) {
+            (Some(a), _) if refused(a) => return InfoAction::Drop("refused address"),
+            (Some(a), v6) => (a, v6),
+            (None, Some(a)) => (a, None),
+            (None, None) => return InfoAction::Drop("no usable UDP endpoint"),
         };
-        if refused(udp) {
-            return InfoAction::Drop("refused address");
-        }
         if self.recent.contains_key(&i.user_hash) {
             return InfoAction::Drop("a repeat within 10 s");
         }
@@ -682,18 +702,40 @@ impl HolePunch {
                 until: now + EXPECTED_FOR,
             },
         );
-        self.punches.start(udp, Vec::new(), now);
+        if udp.is_ipv6() {
+            self.punches.start_burst(udp, now);
+        } else {
+            self.punches.start(udp, Vec::new(), now);
+        }
+        if let Some(a) = udp6 {
+            self.expected.insert(
+                a,
+                Vouched {
+                    hash: Some(i.user_hash),
+                    crypt: i.peer_crypt,
+                    requester: true,
+                    dial_back: false,
+                    kad: false,
+                    low_id: None,
+                    redialled: false,
+                    until: now + EXPECTED_FOR,
+                },
+            );
+            self.punches.start_burst(a, now);
+        }
         match ours {
             Some(low_id) => InfoAction::Dial {
                 low_id,
                 udp,
                 hash: i.user_hash,
                 crypt: i.peer_crypt,
+                udp6,
             },
             None => InfoAction::Punch {
                 udp,
                 hash: i.user_hash,
                 crypt: i.peer_crypt,
+                udp6,
             },
         }
     }
@@ -767,6 +809,10 @@ impl HolePunch {
     pub fn vouched(&self, from: SocketAddr) -> Option<(SocketAddr, Vouched)> {
         if let Some(v) = self.expected.get(&from) {
             return Some((from, *v));
+        }
+        // IPv6 has no port remapping: its exact endpoint only.
+        if from.is_ipv6() {
+            return None;
         }
         let mut at = self.expected.iter().filter(|(ep, _)| ep.ip() == from.ip());
         match (at.next(), at.next()) {
@@ -955,6 +1001,36 @@ impl HolePunch {
         let before = self.bursts.len();
         self.bursts.retain(|t| *t > now);
         self.bursts.len() != before
+    }
+
+    /// The regular IPv4 keepalive went (with a proof): the IPv6 one is owed
+    /// when `v6` (the server takes it, we have a source).
+    pub fn v4_keepalive_sent(&mut self, v6: bool, now: Instant) {
+        self.last_v4_keepalive = Some(now);
+        self.v6_keepalive_pending |= v6;
+    }
+
+    /// `ShouldSendPendingIPv6Keepalive`: the IPv6 proof `0x9F` goes only 3 s
+    /// after the last IPv4 one and with no wake `0x9F` due within that gap
+    /// (the server takes one monotonic counter for both families, and the
+    /// two crossing on their routes would turn the IPv4 one into a replay);
+    /// its counter is taken now, as it goes.
+    pub fn v6_keepalive_due(&mut self, now: Instant) -> Option<u32> {
+        let gap = Duration::from_secs(3);
+        if !self.v6_keepalive_pending
+            || self.last_v4_keepalive.is_some_and(|t| now < t + gap)
+            || self.bursts.iter().any(|t| *t < now + gap)
+        {
+            return None;
+        }
+        self.v6_keepalive_pending = false;
+        Some(self.next_counter())
+    }
+
+    /// The server withdrew the IPv6 keepalive (or we lost our IPv6
+    /// source): what was owed is not sent.
+    pub fn v6_keepalive_cancel(&mut self) {
+        self.v6_keepalive_pending = false;
     }
 
     /// The next keepalive's counter (a wake's `0x9F` carries one too).
@@ -1187,6 +1263,10 @@ impl HolePunch {
     pub fn next_due(&self) -> Option<Instant> {
         let d = self.dial_backs.values().map(|(t, _)| *t).min();
         let w = self.wakes.values().map(|(t, _)| *t).min();
+        let v6 = self
+            .last_v4_keepalive
+            .filter(|_| self.v6_keepalive_pending)
+            .map(|t| t + Duration::from_secs(3));
         let b = self.bursts.iter().min().copied();
         [
             self.punches.next_due(),
@@ -1195,6 +1275,7 @@ impl HolePunch {
             w,
             b,
             self.kad.next_due(),
+            v6,
         ]
         .into_iter()
         .flatten()
@@ -1812,6 +1893,121 @@ mod tests {
             None
         );
     }
+
+    /// The IPv6 keepalive: owed after an IPv4 one, sent 3 s later, never
+    /// within 3 s of a wake's burst, its counter taken as it goes.
+    #[test]
+    fn the_ipv6_keepalive_waits_its_gap() {
+        let t = Instant::now();
+        let mut h = HolePunch::default();
+        assert_eq!(
+            h.v6_keepalive_due(t + Duration::from_secs(10)),
+            None,
+            "none owed"
+        );
+        let c4 = h.keepalive_due(t).unwrap();
+        h.v4_keepalive_sent(true, t);
+        assert_eq!(h.v6_keepalive_due(t + Duration::from_secs(2)), None);
+        assert_eq!(h.v6_keepalive_due(t + Duration::from_secs(3)), Some(c4 + 1));
+        assert_eq!(h.v6_keepalive_due(t + Duration::from_secs(4)), None, "once");
+        h.v4_keepalive_sent(false, t);
+        assert_eq!(
+            h.v6_keepalive_due(t + Duration::from_secs(9)),
+            None,
+            "not owed without a source"
+        );
+        // A wake's 0x9F counts for the gap as the regular one does.
+        h.v4_keepalive_sent(true, t);
+        h.v4_keepalive_sent(false, t + Duration::from_secs(2));
+        assert_eq!(
+            h.v6_keepalive_due(t + Duration::from_secs(4)),
+            None,
+            "3 s after any IPv4 0x9F"
+        );
+        assert!(h.v6_keepalive_due(t + Duration::from_secs(5)).is_some());
+        h.v4_keepalive_sent(true, t);
+        h.v6_keepalive_cancel();
+        assert_eq!(
+            h.v6_keepalive_due(t + Duration::from_secs(9)),
+            None,
+            "withdrawn"
+        );
+        h.v4_keepalive_sent(true, t);
+        h.bursts.push(t + Duration::from_secs(4));
+        assert_eq!(
+            h.v6_keepalive_due(t + Duration::from_secs(3)),
+            None,
+            "a burst due within the gap"
+        );
+        h.new_session();
+        assert_eq!(
+            h.v6_keepalive_due(t + Duration::from_secs(30)),
+            None,
+            "a login clears it"
+        );
+    }
+
+    /// A 54-byte `0x61`: the IPv6 endpoint expected and burst-punched
+    /// beside the IPv4 one, not dialled; an IPv6-only pair's requester
+    /// dials the IPv6 one; IPv6 punches only from the exact endpoint; none
+    /// of it without IPv6 NAT-T of ours.
+    #[test]
+    fn a_0x61_with_an_ipv6_endpoint() {
+        let t = Instant::now();
+        let v6: std::net::SocketAddrV6 = "[2001:db8::7]:4672".parse().unwrap();
+        let mut i = info(0x55, Some(5), 4672);
+        i.peer_udp6 = Some(v6);
+        let mut h = HolePunch {
+            v6: true,
+            ..Default::default()
+        };
+        assert!(h.request(5, t));
+        let a = h.info(&i, |_| false, t);
+        assert!(
+            matches!(a, InfoAction::Dial { udp, udp6: Some(u6), .. } if udp.is_ipv4() && u6 == SocketAddr::V6(v6)),
+            "{a:?}"
+        );
+        let mut sent = Vec::new();
+        let mut at = t;
+        while at < t + Duration::from_secs(1) {
+            sent.extend(h.punches.due(at).into_iter().filter(|a| a.is_ipv6()));
+            at += Duration::from_millis(25);
+        }
+        assert_eq!(sent.len(), 5, "a burst of five");
+        assert!(
+            h.vouched("[2001:db8::7]:4673".parse().unwrap()).is_none(),
+            "exact endpoint only"
+        );
+        assert!(h.punched(SocketAddr::V6(v6), t));
+        // IPv6 only: no IPv4 endpoint.
+        let mut only = info(0x66, Some(6), 0);
+        only.peer_ip = Ipv4Addr::UNSPECIFIED;
+        only.peer_udp6 = Some(v6);
+        assert!(h.request(6, t));
+        let a = h.info(&only, |_| false, t);
+        assert!(
+            matches!(a, InfoAction::Dial { udp, udp6: None, .. } if udp == SocketAddr::V6(v6)),
+            "{a:?}"
+        );
+        // Without IPv6 NAT-T of ours, or an IPv6 refused: the IPv4 alone.
+        let mut h = HolePunch::default();
+        assert!(matches!(h.info(&only, |_| false, t), InfoAction::Drop(_)));
+        let mut h = HolePunch {
+            v6: true,
+            ..Default::default()
+        };
+        let a = h.info(&i, |a| a.is_ipv6(), t);
+        assert!(matches!(a, InfoAction::Punch { udp6: None, .. }), "{a:?}");
+        let mut h = HolePunch {
+            v6: true,
+            ..Default::default()
+        };
+        let a = h.info(&i, |a| a.is_ipv4(), t);
+        assert!(
+            matches!(a, InfoAction::Drop(_)),
+            "a refused IPv4 drops it, IPv6 or not: {a:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2285,5 +2481,206 @@ mod e2e {
             );
             assert_eq!(ca.quic(&b.hash, t), Quic::Compatible);
         }
+    }
+
+    /// QUIC between two dual-stack client UDP ports over IPv6 (loopback):
+    /// the frames leave from the pinned IPv6 source, obfuscated with the
+    /// 35-byte IPv6 key, and the stream comes up; a punch over IPv6 reaches
+    /// the client's IPv6 channel.
+    #[tokio::test]
+    async fn quic_over_ipv6_between_two_ports() {
+        use remule_net::quic::QuicCarrier;
+        let egress = remule_net::Egress {
+            dual_stack: true,
+            ..Default::default()
+        };
+        egress.ipv6_source.set(Some(std::net::Ipv6Addr::LOCALHOST));
+        let sides = [Md4Hash([0xA1; 16]), Md4Hash([0xB2; 16])];
+        let mut ports = Vec::new();
+        let mut carriers = Vec::new();
+        let mut v6 = Vec::new();
+        for h in sides {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let Ok(port) =
+                UdpPort::bind(&egress, 0, h, tx, Arc::default(), Arc::default(), None).await
+            else {
+                return;
+            };
+            if port.natt_source_v6().is_none() {
+                return; // no dual-stack socket here
+            }
+            let port = Arc::new(port);
+            let (q, mut out) = QuicCarrier::new(port.port, h).unwrap();
+            let q = Arc::new(q);
+            port.set_quic(Some(q.clone()));
+            let (vtx, vrx) = mpsc::unbounded_channel();
+            port.set_v6_in(Some(vtx));
+            v6.push(vrx);
+            let p = port.clone();
+            let peer_of = sides[(ports.len() + 1) % 2];
+            tokio::spawn(async move {
+                while let Some((dg, to)) = out.recv().await {
+                    p.send_quic(&dg, to, Some(peer_of), None, true).await;
+                }
+            });
+            ports.push(port);
+            carriers.push(q);
+        }
+        let at = |i: usize| SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, ports[i].port));
+        carriers[1].expect(at(0), Some(sides[0]), Duration::from_secs(60));
+        let accept = tokio::spawn({
+            let q = carriers[1].clone();
+            async move { q.accept().await.unwrap() }
+        });
+        let mut s = carriers[0].dial(at(1), sides[1]).await.unwrap();
+        let mut r = accept.await.unwrap();
+        assert_eq!(r.remote_addr(), at(0));
+        s.write_all(b"v6 quic").await.unwrap();
+        let mut got = [0u8; 7];
+        r.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"v6 quic");
+        // A punch over IPv6, obfuscated, to the client.
+        let SocketAddr::V6(to) = at(1) else {
+            unreachable!()
+        };
+        assert!(
+            ports[0]
+                .send_v6(&[0xC5, 0xA1], to, Some(sides[1]), true)
+                .await
+        );
+        let (from, plain, obfuscated) = tokio::time::timeout(Duration::from_secs(2), v6[1].recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (SocketAddr::V6(from), plain.as_slice(), obfuscated),
+            (at(0), &[0xC5u8, 0xA1][..], true)
+        );
+        assert!(
+            !ports[0].send_v6(&[0xC5, 0xA1], to, None, true).await,
+            "never plain under require"
+        );
+    }
+
+    /// An IPv6-only hole punch between two dual-stack client UDP ports
+    /// (loopback): each side takes the 0x61 naming the other's IPv6
+    /// endpoint, bursts its punches from the pinned source, takes the
+    /// other's punch, and the requester dials over QUIC.
+    #[tokio::test]
+    async fn an_ipv6_hole_punch_between_two_ports() {
+        use remule_net::quic::QuicCarrier;
+        let egress = remule_net::Egress {
+            dual_stack: true,
+            ..Default::default()
+        };
+        egress.ipv6_source.set(Some(std::net::Ipv6Addr::LOCALHOST));
+        let hashes = [Md4Hash([0xA1; 16]), Md4Hash([0xB2; 16])];
+        let mut ports = Vec::new();
+        let mut carriers = Vec::new();
+        let mut v6 = Vec::new();
+        for (n, h) in hashes.into_iter().enumerate() {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let Ok(port) =
+                UdpPort::bind(&egress, 0, h, tx, Arc::default(), Arc::default(), None).await
+            else {
+                return;
+            };
+            if port.natt_source_v6().is_none() {
+                return;
+            }
+            let port = Arc::new(port);
+            let (q, mut out) = QuicCarrier::new(port.port, h).unwrap();
+            let q = Arc::new(q);
+            port.set_quic(Some(q.clone()));
+            let (vtx, vrx) = mpsc::unbounded_channel();
+            port.set_v6_in(Some(vtx));
+            v6.push(vrx);
+            let p = port.clone();
+            let peer = hashes[1 - n];
+            tokio::spawn(async move {
+                while let Some((dg, to)) = out.recv().await {
+                    p.send_quic(&dg, to, Some(peer), None, true).await;
+                }
+            });
+            ports.push(port);
+            carriers.push(q);
+        }
+        let at6 = |i: usize| {
+            std::net::SocketAddrV6::new(std::net::Ipv6Addr::LOCALHOST, ports[i].port, 0, 0)
+        };
+        let t = Instant::now();
+        let mut hs = [
+            HolePunch {
+                v6: true,
+                ..Default::default()
+            },
+            HolePunch {
+                v6: true,
+                ..Default::default()
+            },
+        ];
+        assert!(hs[0].request(5, t));
+        for (i, me) in [(0usize, 1usize), (1, 0)] {
+            let info = HolePunchInfo {
+                peer_ip: Ipv4Addr::UNSPECIFIED,
+                tcp_port: 0,
+                udp_port: 0,
+                user_hash: hashes[me],
+                role: 0,
+                peer_id: Some(if i == 0 { 5 } else { 9 }),
+                peer_crypt: Some(0x01),
+                own_udp: None,
+                peer_udp6: Some(at6(me)),
+            };
+            let a = hs[i].info(&info, |_| false, t);
+            assert!(
+                matches!(a, InfoAction::Dial { .. } | InfoAction::Punch { .. }),
+                "{a:?}"
+            );
+            carriers[i].expect(
+                SocketAddr::V6(at6(me)),
+                Some(hashes[me]),
+                Duration::from_secs(60),
+            );
+        }
+        // The bursts, from the pinned source, keyed; each takes the other's.
+        let (mut got0, mut got1) = (false, false);
+        let until = Instant::now() + Duration::from_secs(3);
+        while !(got0 && got1) && Instant::now() < until {
+            for i in 0..2 {
+                for to in hs[i].punches.due(Instant::now()) {
+                    let SocketAddr::V6(to6) = to else {
+                        panic!("an IPv4 punch")
+                    };
+                    let key = hs[i].vouched(to).and_then(|(_, v)| v.key());
+                    assert!(ports[i].send_v6(&[0xC5, 0xA1], to6, key, true).await);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            while let Ok((from, plain, ob)) = v6[0].try_recv() {
+                got0 |= plain == [0xC5, 0xA1]
+                    && ob
+                    && hs[0].punched(SocketAddr::V6(from), Instant::now());
+            }
+            while let Ok((from, plain, ob)) = v6[1].try_recv() {
+                got1 |= plain == [0xC5, 0xA1]
+                    && ob
+                    && hs[1].punched(SocketAddr::V6(from), Instant::now());
+            }
+        }
+        assert!(got0 && got1, "both bursts arrived");
+        let accept = tokio::spawn({
+            let q = carriers[1].clone();
+            async move { q.accept().await.unwrap() }
+        });
+        let mut s = carriers[0]
+            .dial(SocketAddr::V6(at6(1)), hashes[1])
+            .await
+            .unwrap();
+        let mut r = accept.await.unwrap();
+        s.write_all(b"punched v6").await.unwrap();
+        let mut g = [0u8; 10];
+        r.read_exact(&mut g).await.unwrap();
+        assert_eq!(&g, b"punched v6");
     }
 }

@@ -1703,6 +1703,8 @@ pub async fn run(
     };
     // What the EAQC capability exchange knows.
     let quic_caps: Arc<std::sync::Mutex<remule_core::quic_caps::QuicCaps>> = Arc::default();
+    // NAT-T control datagrams from IPv6 peers (punches, CAPS).
+    let (v6_tx, mut v6_rx) = mpsc::unbounded_channel::<(std::net::SocketAddrV6, Vec<u8>, bool)>();
     // The CAPS a NAT-T dial asks for, to send.
     let (caps_tx, mut caps_rx) = mpsc::unbounded_channel::<(SocketAddr, Md4Hash)>();
     // The client UDP port, Kad's too (`CClientUDPSocket`): reasks come and
@@ -1724,6 +1726,7 @@ pub async fn run(
         {
             Ok(p) => {
                 p.set_quic(quic.clone());
+                p.set_v6_in(Some(v6_tx.clone()));
                 Some(p)
             }
             Err(e) => {
@@ -2198,22 +2201,54 @@ pub async fn run(
                 }
             }
             // uTP's datagrams, framed and keyed for their peer.
+            // An IPv6 peer's NAT-T control datagram: its punch, or CAPS.
+            d = v6_rx.recv() => {
+                if let (Some((from6, plain, _obfuscated)), Some(p)) = (d, &udp_port) {
+                    let now = Instant::now();
+                    let from = SocketAddr::V6(from6);
+                    if plain == [0xC5, ed2k_types::ed2k::client_udp::Opcode::HolePunch as u8] {
+                        natt.punched(from, now);
+                    } else if let Some((ty @ (ed2k_peer::natt::frame::CAPS | ed2k_peer::natt::frame::CAPS_ACK), body)) = ed2k_peer::natt::split(&plain) {
+                        let announced = natt.vouched(from).is_some();
+                        let refused = rendezvous_refused(&c, from, now);
+                        let ours = caps_options(utp.is_some(), quic.is_some());
+                        let outcome = crate::natt::caps_frame(
+                            &mut quic_caps.lock().unwrap_or_else(|e| e.into_inner()),
+                            ty, body, from, c.user_hash, ours, announced, refused, now,
+                        );
+                        if let crate::natt::CapsOutcome::Reply(ack) = outcome {
+                            let key = (ack.expected.0 != [0; 16]).then_some(ack.expected);
+                            let f = ed2k_peer::natt::frame(ed2k_peer::natt::frame::CAPS_ACK, &ack.encode());
+                            p.send_v6(&f, from6, key, c.obfuscation.required()).await;
+                        }
+                    }
+                }
+            }
             // A CAPS a NAT-T dial waits on: obfuscated with the dialled peer's
             // hash, never plain under "require obfuscation".
             d = caps_rx.recv() => {
-                if let (Some((to @ SocketAddr::V4(to4), peer)), Some(p)) = (d, &udp_port) {
+                if let (Some((to, peer)), Some(p)) = (d, &udp_port) {
                     let now = Instant::now();
                     let opts = caps_options(utp.is_some(), quic.is_some());
                     let req = quic_caps.lock().unwrap_or_else(|e| e.into_inner()).request(to, peer, c.user_hash, opts, now);
-                    key_ips.set_login_ip(public_ip);
-                    let ip = key_ips.for_peer(*to4.ip(), now);
-                    if ip.is_some() || !c.obfuscation.required() {
-                        let out = UdpOut {
-                            to: to4,
-                            payload: ed2k_peer::natt::frame(ed2k_peer::natt::frame::CAPS, &req.encode()),
-                            obfuscate_for: (c.obfuscation.supported() && ip.is_some()).then_some(peer),
-                        };
-                        p.send_ed2k(&out, ip).await;
+                    let f = ed2k_peer::natt::frame(ed2k_peer::natt::frame::CAPS, &req.encode());
+                    match to {
+                        SocketAddr::V4(to4) => {
+                            key_ips.set_login_ip(public_ip);
+                            let ip = key_ips.for_peer(*to4.ip(), now);
+                            if ip.is_some() || !c.obfuscation.required() {
+                                let out = UdpOut {
+                                    to: to4,
+                                    payload: f,
+                                    obfuscate_for: (c.obfuscation.supported() && ip.is_some()).then_some(peer),
+                                };
+                                p.send_ed2k(&out, ip).await;
+                            }
+                        }
+                        SocketAddr::V6(to6) => {
+                            let key = c.obfuscation.supported().then_some(peer);
+                            p.send_v6(&f, to6, key, c.obfuscation.required()).await;
+                        }
                     }
                 }
             }
@@ -2273,6 +2308,12 @@ pub async fn run(
                         // supports it; plain otherwise, never under
                         // "require obfuscation".
                         let key = natt.vouched(to).and_then(|(_, v)| v.key());
+                        // An IPv6 endpoint's burst: from our pinned source.
+                        if let SocketAddr::V6(to6) = to {
+                            let punch = [0xC5, ed2k_types::ed2k::client_udp::Opcode::HolePunch as u8];
+                            p.send_v6(&punch, to6, key, c.obfuscation.required()).await;
+                            continue;
+                        }
                         if (key.is_none() || public_ip.is_none()) && c.obfuscation.required() {
                             continue;
                         }
@@ -2332,6 +2373,22 @@ pub async fn run(
                         }
                     }
                 }
+                // The IPv6 proof `0x9F`, its gap after the IPv4 one passed.
+                if let (Some(s), Some(p)) = (&server, &udp_port) {
+                    let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), quic: quic.as_deref(), cmd: &cmd };
+                    match ipv6_keepalive_to(&k, p) {
+                        // Withdrawn (the bit, the address, our source): what
+                        // was owed is not sent.
+                        None => natt.v6_keepalive_cancel(),
+                        Some(to) => if let Some(n) = natt.v6_keepalive_due(now) {
+                            let info = s.info();
+                            if let Some(token) = info.natt_token.as_ref() {
+                                let payload = ed2k_server::packets::natt_keepalive(c.user_hash, Some((token, n)));
+                                p.send_v6(&payload, to, None, c.obfuscation.required()).await;
+                            }
+                        }
+                    }
+                }
                 // Wakes: their `0x9F` burst; those no `0x61` answered in 5 s
                 // dialled the NAT callback way.
                 let burst = natt.burst_due(now);
@@ -2341,6 +2398,7 @@ pub async fn run(
                     if burst {
                         let n = natt.next_counter();
                         send_keepalive(&k, p, n).await;
+                        natt.v4_keepalive_sent(false, Instant::now());
                     }
                     for f in unanswered {
                         nat_callback_forward(&k, p, &mut natt, &f, start).await;
@@ -2364,6 +2422,11 @@ pub async fn run(
                 if let Some(p) = &udp_port {
                     for to in keep_open {
                         let key = natt.vouched(to).and_then(|(_, v)| v.key());
+                        if let SocketAddr::V6(to6) = to {
+                            let punch = [0xC5, ed2k_types::ed2k::client_udp::Opcode::HolePunch as u8];
+                            p.send_v6(&punch, to6, key, c.obfuscation.required()).await;
+                            continue;
+                        }
                         if (key.is_none() || public_ip.is_none()) && c.obfuscation.required() {
                             continue;
                         }
@@ -2755,6 +2818,7 @@ pub async fn run(
                                 if wake_keepalive_active(&k) {
                                     let n = natt.next_counter();
                                     send_keepalive(&k, p, n).await;
+                        natt.v4_keepalive_sent(false, Instant::now());
                                 }
                             }
                             sent
@@ -3119,15 +3183,6 @@ pub async fn run(
                     // open a uTP stream for 3 minutes.
                     Some(ServerEvent::HolePunchInfo(i)) => {
                         let now = Instant::now();
-                        let filter_lan = !c.allow_lan;
-                        let refused = |a: SocketAddr| match a.ip() {
-                            std::net::IpAddr::V4(v4) => {
-                                !remule_core::download_queue::is_good_ip(v4, filter_lan)
-                                    || c.ip_filter.as_ref().is_some_and(|f| f.blocks_client(v4))
-                                    || c.bans.is_banned(v4, now)
-                            }
-                            std::net::IpAddr::V6(_) => true,
-                        };
                         // `ExpectNatTPeer`: the address the server saw our UDP
                         // at keys datagrams to this peer (none: no fresh view).
                         key_ips.set_login_ip(public_ip);
@@ -3135,20 +3190,25 @@ pub async fn run(
                             Some(own) => key_ips.learn(i.peer_ip, *own.ip(), now),
                             None => key_ips.forget(i.peer_ip),
                         }
-                        let a = natt.info(&i, refused, now);
+                        // An IPv6 endpoint is taken only where we can pin and
+                        // key IPv6 NAT-T and serve QUIC.
+                        natt.v6 = quic.is_some() && udp_port.as_ref().is_some_and(|p| p.natt_source_v6().is_some());
+                        let a = natt.info(&i, |a| rendezvous_refused(&c, a, now), now);
                         debug!("[{:>5}s] hole punch from the server for {}: {a:?}", start.elapsed().as_secs(), i.peer_ip);
-                        let (udp, hash, crypt) = match a {
-                            crate::natt::InfoAction::Dial { low_id, udp, hash, crypt } => {
+                        let (udp, hash, crypt, udp6) = match a {
+                            crate::natt::InfoAction::Dial { low_id, udp, hash, crypt, udp6 } => {
                                 let _ = cmd.send(Command::HolePunchInfo { low_id, udp, hash, crypt });
-                                (udp, hash, crypt)
+                                (udp, hash, crypt, udp6)
                             }
-                            crate::natt::InfoAction::Punch { udp, hash, crypt } => (udp, hash, crypt),
+                            crate::natt::InfoAction::Punch { udp, hash, crypt, udp6 } => (udp, hash, crypt, udp6),
                             crate::natt::InfoAction::Drop(_) => continue,
                         };
                         if let Some(u) = &utp {
-                            expect_natt(Some(u), quic.as_deref(), udp, Some(hash));
-                            if crypt.is_none_or(|c| c & 0x01 != 0) {
-                                u.key(udp, hash);
+                            for at in std::iter::once(udp).chain(udp6) {
+                                expect_natt(Some(u), quic.as_deref(), at, Some(hash));
+                                if crypt.is_none_or(|c| c & 0x01 != 0) {
+                                    u.key(at, hash);
+                                }
                             }
                         }
                     }
@@ -3808,6 +3868,7 @@ pub async fn run(
                                 match UdpPort::bind(&c.egress, udp, c.user_hash, ed2k_udp_tx.clone(), c.overhead.clone(), c.bans.clone(), utp.clone()).await {
                                     Ok(p) => {
                                         p.set_quic(quic.clone());
+                p.set_v6_in(Some(v6_tx.clone()));
                                         Ok(Some(p))
                                     }
                                     Err(e) => Err(format!(
@@ -4424,6 +4485,10 @@ pub async fn run(
                         if let Some(counter) = natt.keepalive_due(Instant::now()) {
                             let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), quic: quic.as_deref(), cmd: &cmd };
                             send_keepalive(&k, p, counter).await;
+                            // `ShouldSendIPv6Keepalive`: one more proof over
+                            // IPv6, for the server's IPv6 slot.
+                            let v6 = ipv6_keepalive_to(&k, p).is_some();
+                            natt.v4_keepalive_sent(v6, Instant::now());
                         }
                     }
                 }
@@ -5230,7 +5295,12 @@ fn rendezvous_refused(c: &ClientConfig, a: SocketAddr, now: Instant) -> bool {
                 || c.ip_filter.as_ref().is_some_and(|f| f.blocks_client(v4))
                 || c.bans.is_banned(v4, now)
         }
-        std::net::IpAddr::V6(_) => true,
+        // A global unicast IPv6, not filtered nor banned.
+        std::net::IpAddr::V6(v6) => {
+            !remule_core::download_queue::is_global_ipv6(v6)
+                || c.ip_filter.as_ref().is_some_and(|f| f.blocks_client(v6))
+                || c.bans.is_banned(v6, now)
+        }
     }
 }
 
@@ -5331,6 +5401,28 @@ fn open_natt(
 fn caps_options(utp: bool, quic: bool) -> u8 {
     use ed2k_peer::natt::caps;
     (if utp { caps::UTP } else { 0 }) | (if quic { caps::QUIC } else { 0 })
+}
+
+/// Where the IPv6 proof `0x9F` goes: `[ST_IPV6]` at the server's TCP port
+/// + 4, while the server takes it (`ST_NATT_IPV6` bit 0x01), names a global
+///   IPv6 the server IP filter allows, asks for proofs, and we have a
+///   pinned IPv6 source; plain, so never under "require obfuscation" (the
+///   obfuscated variant, bit 0x02, is not ported).
+fn ipv6_keepalive_to(
+    k: &NatCallbackCtx<'_>,
+    p: &crate::udp_port::UdpPort,
+) -> Option<std::net::SocketAddrV6> {
+    let info = k.server.info();
+    let v6 = info.server_ipv6?;
+    let port = k.server_addr?.port();
+    let ok = info.natt_ipv6 & 0x01 != 0
+        && info.natt_proof
+        && info.natt_token.is_some()
+        && remule_core::download_queue::is_global_ipv6(v6)
+        && !k.c.ip_filter.as_ref().is_some_and(|f| f.blocks_server(v6))
+        && !k.c.obfuscation.required()
+        && p.natt_source_v6().is_some();
+    ok.then(|| std::net::SocketAddrV6::new(v6, port.wrapping_add(4), 0, 0))
 }
 
 /// What our server runs, for [`crate::natt::classify_forward`].

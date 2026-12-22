@@ -291,6 +291,9 @@ pub struct Publisher {
     /// When each file's last acknowledged publish carrying `bpv` started
     /// (`m_kadSrcAckMarked`, aMule-org #2582): not saved either.
     ack_marked: HashMap<Md4Hash, u64>,
+    /// The buddy each file's last source publish named (`m_lastBuddyIP`),
+    /// none on another route: not saved, so none after a restart.
+    published_buddy: HashMap<Md4Hash, Option<std::net::SocketAddrV4>>,
     /// `/eMule/KadBuddyPointer` (on by default): our buddy pointer, and
     /// the marker on our buddy records.
     pub buddy_pointer: bool,
@@ -1067,9 +1070,20 @@ impl Publisher {
                 .map(|(f, _)| (f.hash, u64::from(f.kad_last_publish_src)))
                 .chain(partial.iter().map(|&(h, _, met)| (h, met)))
                 .collect();
+            // `CanPublishSource`: a file last published naming another
+            // buddy, or one when we now have none (or the other way), is
+            // due at once: its records lead to a route we no longer have.
+            let buddy_now = route_buddy(Some(route));
+            let route_changed =
+                |p: &Self, h: &Md4Hash| p.published_buddy.get(h).copied().flatten() != buddy_now;
             let time = |p: &Self, h: &Md4Hash| {
                 let t = times.get(h).copied().unwrap_or(0);
-                t.max(p.partial_next_source.get(h).copied().unwrap_or(0))
+                let t = t.max(p.partial_next_source.get(h).copied().unwrap_or(0));
+                if t > now && route_changed(p, h) {
+                    1
+                } else {
+                    t
+                }
             };
             let mut src_starts = src_starts;
             // `IsKadPointerDue`: through a buddy, at once when it is not
@@ -1106,6 +1120,9 @@ impl Publisher {
                     .map(|&t| t + SOURCE_REPUBLISH)
                     .filter(|&until| route == SourceRoute::PointerOnly && now < until);
                 if let Some(until) = marked_until {
+                    // Its record's route is the one we have: not due
+                    // again before it expires.
+                    self.published_buddy.insert(hash, buddy_now);
                     match shared.get_mut(&hash) {
                         Some(f) => {
                             f.kad_last_publish_src = f.kad_last_publish_src.max(until as u32);
@@ -1118,9 +1135,10 @@ impl Publisher {
                     self.source_due.add(until, hash);
                     continue;
                 }
+                let changed = route_changed(self, &hash);
                 let due = match shared.get_mut(&hash) {
                     // `PublishSrc` / `CanPublishSource`.
-                    Some(f) if u64::from(f.kad_last_publish_src) <= now => {
+                    Some(f) if u64::from(f.kad_last_publish_src) <= now || changed => {
                         f.kad_last_publish_src = (now + SOURCE_REPUBLISH) as u32;
                         Some(f.size)
                     }
@@ -1133,7 +1151,7 @@ impl Publisher {
                             .find(|(h, ..)| *h == hash)
                             .and_then(|&(_, size, met)| {
                                 let next = self.partial_next_source.entry(hash).or_insert(0);
-                                (*next <= now && met <= now).then(|| {
+                                (*next <= now && met <= now || changed).then(|| {
                                     *next = now + SOURCE_REPUBLISH;
                                     size
                                 })
@@ -1141,6 +1159,7 @@ impl Publisher {
                     }
                 };
                 if let Some(size) = due {
+                    self.published_buddy.insert(hash, buddy_now);
                     self.source_due.add(now + SOURCE_REPUBLISH, hash);
                     self.source_due.started(first);
                     {

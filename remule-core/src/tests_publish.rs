@@ -1021,3 +1021,52 @@ fn without_a_buddy_sources_go_out_with_the_pointer_route_alone() {
         "{out:?}"
     );
 }
+
+/// The sources published in the ticks every 2 seconds from `from` for
+/// `secs` seconds on `route`.
+fn sources_over(
+    p: &mut Publisher,
+    s: &mut SharedFiles,
+    route: SourceRoute,
+    from: u64,
+    secs: u64,
+) -> Vec<Md4Hash> {
+    let mut out = Vec::new();
+    for dt in (0..secs).step_by(2) {
+        for x in p.kad_publish(s, (0, 0), Some(route), 4662, 3, from + dt) {
+            if let KadPublish::Source { hash, .. } = x {
+                out.push(hash);
+            }
+        }
+    }
+    out
+}
+
+/// `CanPublishSource`: a file whose records name a buddy we no longer
+/// have, or a route we no longer take, is published again at once, not
+/// 5 hours later; on the same route it waits.
+#[test]
+fn a_changed_buddy_republishes_the_sources_at_once() {
+    use ed2k_types::UInt128;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    let dir = TempDir::new("publish-route-change");
+    let mut s = shares(&dir, &[("alpha.txt", 10), ("beta.txt", 20)]);
+    let mut p = Publisher::new();
+    p.buddy_pointer = false;
+    let buddy = |port| SourceRoute::Buddy {
+        at: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), port),
+        id: UInt128::new(5),
+    };
+    let t0 = 1_000_000;
+    let mut first = sources_over(&mut p, &mut s, buddy(4672), t0, 20);
+    first.sort();
+    assert_eq!(first.len(), 2, "{first:?}");
+    assert!(sources_over(&mut p, &mut s, buddy(4672), t0 + 100, 20).is_empty());
+    let mut again = sources_over(&mut p, &mut s, buddy(4673), t0 + 200, 20);
+    again.sort();
+    assert_eq!(again, first, "another buddy");
+    let mut open = sources_over(&mut p, &mut s, SourceRoute::Open, t0 + 300, 20);
+    open.sort();
+    assert_eq!(open, first, "no buddy needed now");
+    assert!(sources_over(&mut p, &mut s, SourceRoute::Open, t0 + 400, 20).is_empty());
+}

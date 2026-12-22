@@ -2437,6 +2437,9 @@ fn a_marked_source_asks_the_buddy_its_pointer_names() {
         sent[1].0 - looked <= 2,
         "the pointer's buddy at once: {sent:?}"
     );
+    // aMule-org #2582: one lookup, which found a buddy.
+    let p = w.q.stats().pointer;
+    assert_eq!((p.lookups, p.found, p.missed, p.busy), (1, 1, 0, 0));
 }
 
 /// A type 7 record with only the pointer route (aMule-org #2582): a
@@ -2510,6 +2513,14 @@ fn a_type_7_with_the_pointer_route_is_reached_through_its_pointer() {
     }
     let b = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 8), 4672);
     assert_eq!(sent, [(b, UInt128::new(8))]);
+    // It calls back: reached through a pointer (aMule-org #2582). Not a
+    // seeder of the world's: what we send it goes nowhere.
+    let conn = w.q.incoming();
+    let hello = Hello::amule(Md4Hash([1; 16]), 0x0100_0000, 4662, "pointer");
+    let now = w.now;
+    let a = w.q.packet(conn, wire(hello.to_hello().unwrap()), now);
+    w.run(a.into());
+    assert_eq!(w.q.stats().pointer.reached, 1);
     let now = w.now;
     assert!(w
         .q
@@ -2533,6 +2544,9 @@ fn a_type_7_with_the_pointer_route_is_reached_through_its_pointer() {
     }
     assert!(dropped(&w));
     assert_eq!(looks(&w, 2), 4);
+    let p = w.q.stats().pointer;
+    let started = (looks(&w, 1) + looks(&w, 2)) as u64;
+    assert_eq!((p.lookups, p.missed, p.busy, p.reached), (started, 4, 0, 1));
     assert!(w.dials.is_empty(), "never dialled: {:?}", w.dials);
 }
 

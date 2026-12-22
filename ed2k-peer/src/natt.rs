@@ -4,7 +4,7 @@
 //! `0xB2` (`OP_UDPRESERVEDPROT2`), a type byte, then its payload. It is
 //! obfuscated as any client datagram is, with the receiver's user hash.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV6};
 
 use ed2k_types::Md4Hash;
 
@@ -86,6 +86,41 @@ pub struct Rendezvous {
     /// UDP port it is seen from, and the transport it names (1 uTP, 2
     /// QUIC).
     pub tail: Option<(Ipv4Addr, u16, u8)>,
+    /// eMuleQt's extension block after the tail (ModderMule/emule-qt#265):
+    /// its `0x01` (`kExtRequesterUdp6`) element, the requester's IPv6 UDP
+    /// endpoint, when global with a nonzero port. The only element kept.
+    pub requester_udp6: Option<SocketAddrV6>,
+}
+
+/// `kExtRequesterUdp6`: the extension element naming the requester's IPv6
+/// UDP endpoint, `<IPv6 16><port 2>`.
+pub const EXT_REQUESTER_UDP6: u8 = 0x01;
+
+/// A global unicast IPv6 (2000::/3) with no scope and a nonzero port.
+fn usable_udp6(a: Ipv6Addr, port: u16) -> bool {
+    a.segments()[0] & 0xE000 == 0x2000 && port != 0
+}
+
+/// The extension block: the first valid `0x01` element; an element that
+/// runs past the end, or a lone byte at the end, voids the whole block.
+fn ext_requester_udp6(mut d: &[u8]) -> Option<SocketAddrV6> {
+    let mut found = None;
+    while !d.is_empty() {
+        if d.len() < 2 {
+            return None;
+        }
+        let (ty, len) = (d[0], d[1] as usize);
+        let value = d.get(2..2 + len)?;
+        if found.is_none() && ty == EXT_REQUESTER_UDP6 && len == 18 {
+            let a = Ipv6Addr::from(<[u8; 16]>::try_from(&value[..16]).unwrap());
+            let port = u16::from_le_bytes([value[16], value[17]]);
+            if usable_udp6(a, port) {
+                found = Some(SocketAddrV6::new(a, port, 0, 0));
+            }
+        }
+        d = &d[2 + len..];
+    }
+    found
 }
 
 impl Rendezvous {
@@ -103,11 +138,13 @@ impl Rendezvous {
                 d[39],
             )
         });
+        let requester_udp6 = tail.and_then(|_| ext_requester_udp6(&d[40..]));
         Some(Rendezvous {
             user_hash: Md4Hash(d[..16].try_into().unwrap()),
             connect_options: d[16],
             file: Md4Hash(d[17..33].try_into().unwrap()),
             tail,
+            requester_udp6,
         })
     }
 
@@ -122,6 +159,13 @@ impl Rendezvous {
             v.extend_from_slice(&ip.octets());
             v.extend_from_slice(&port.to_le_bytes());
             v.push(t);
+            // The extension block follows the tail: its one element we carry.
+            if let Some(a) = self.requester_udp6 {
+                v.push(EXT_REQUESTER_UDP6);
+                v.push(18);
+                v.extend_from_slice(&a.ip().octets());
+                v.extend_from_slice(&a.port().to_le_bytes());
+            }
         }
         v
     }
@@ -239,6 +283,29 @@ pub fn check_proof(p: &[u8], ours: Md4Hash, expected: Option<Md4Hash>) -> Option
     expected.is_none_or(|e| e == sender).then_some(sender)
 }
 
+/// The IPv6 handoff (`0xB2 0x11`, eMuleQt's `sendHandoff`) a served node
+/// sends the requester whose rendezvous named its IPv6 endpoint: version
+/// 1, flags (caps `0x04`, answer `0x02`, HasIPv6 `0x01` with our IPv6),
+/// our client ID (LE), our hash, connect options (the transports masked to
+/// QUIC), our TCP port (LE), and our IPv6.
+pub fn handoff_frame(
+    client_id: u32,
+    ours: Md4Hash,
+    options: u8,
+    tcp_port: u16,
+    ipv6: Option<Ipv6Addr>,
+) -> Vec<u8> {
+    let mut p = vec![1, 0x04 | 0x02 | if ipv6.is_some() { 0x01 } else { 0 }];
+    p.extend_from_slice(&client_id.to_le_bytes());
+    p.extend_from_slice(&ours.0);
+    p.push(options & transport::QUIC);
+    p.extend_from_slice(&tcp_port.to_le_bytes());
+    if let Some(a) = ipv6 {
+        p.extend_from_slice(&a.octets());
+    }
+    frame(frame::IPV6_HANDOFF, &p)
+}
+
 /// The most a uTP or QUIC frame carries: with the envelope and the 8-byte
 /// obfuscation header the datagram fits the IPv6 minimum link, 1232 bytes.
 pub const MAX_PAYLOAD: usize = 1222;
@@ -284,6 +351,63 @@ mod tests {
         assert_eq!(key_frame_hash(&key), Some(Md4Hash([7; 16])));
         assert_eq!(key_frame_hash(&[0; 16]), None);
         assert_eq!(key_frame_hash(&[7; 15]), None);
+    }
+
+    /// The extension block: the first valid `0x01` kept, others dropped, a
+    /// malformed block voided; carried by the rebuilt request; the handoff.
+    #[test]
+    fn the_extension_block_and_the_handoff() {
+        let v6: SocketAddrV6 = "[2001:db8::5]:4672".parse().unwrap();
+        let base = Rendezvous {
+            user_hash: Md4Hash([1; 16]),
+            connect_options: 0x41,
+            file: Md4Hash([2; 16]),
+            tail: Some((Ipv4Addr::UNSPECIFIED, 0, 2)),
+            requester_udp6: Some(v6),
+        };
+        let ping = base.ping();
+        assert_eq!(Rendezvous::parse(&ping), Some(base));
+        let el = |ty: u8, a: &str, port: u16| {
+            let mut e = vec![ty, 18];
+            e.extend_from_slice(&a.parse::<Ipv6Addr>().unwrap().octets());
+            e.extend_from_slice(&port.to_le_bytes());
+            e
+        };
+        let tail_only = Rendezvous {
+            requester_udp6: None,
+            ..base
+        }
+        .ping();
+        let with = |ext: Vec<u8>| {
+            Rendezvous::parse(&[tail_only.clone(), ext].concat())
+                .unwrap()
+                .requester_udp6
+        };
+        assert_eq!(
+            with([vec![0x07, 1, 9], el(1, "2001:db8::5", 4672)].concat()),
+            Some(v6),
+            "another element first"
+        );
+        assert_eq!(with(el(1, "fe80::1", 4672)), None, "not global");
+        assert_eq!(with(el(1, "2001:db8::5", 0)), None, "port 0");
+        assert_eq!(
+            with([el(1, "2001:db8::5", 4672), vec![0x09]].concat()),
+            None,
+            "a lone byte voids it"
+        );
+        assert_eq!(
+            with([el(1, "2001:db8::5", 4672), vec![0x09, 5, 1]].concat()),
+            None,
+            "past the end voids it"
+        );
+        let f = handoff_frame(7, Md4Hash([3; 16]), 0xC1, 4662, Some(*v6.ip()));
+        assert_eq!(&f[..4], &[0xB2, 0x11, 1, 0x07]);
+        assert_eq!(f.len(), 2 + 41);
+        assert_eq!(f[2 + 22], 0x40, "QUIC only");
+        assert_eq!(
+            handoff_frame(7, Md4Hash([3; 16]), 0x40, 4662, None)[3],
+            0x06
+        );
     }
 
     #[test]
@@ -362,6 +486,7 @@ mod tests {
             connect_options: 0x81,
             file: Md4Hash([2; 16]),
             tail: Some((Ipv4Addr::new(203, 0, 113, 9), 4672, 1)),
+            requester_udp6: None,
         };
         let ping = r.ping();
         assert_eq!(ping.len(), 16 + 1 + 16 + 1 + 16 + 7);

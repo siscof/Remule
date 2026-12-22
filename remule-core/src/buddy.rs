@@ -64,6 +64,8 @@ pub fn rendezvous_request(
                 1
             },
         )),
+        // We send no IPv6 handoff request of our own.
+        requester_udp6: None,
     };
     let relayed = ed2k_peer::udp::UdpPacket::ReaskCallbackUdp {
         buddy_id,

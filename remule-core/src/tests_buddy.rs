@@ -377,6 +377,7 @@ fn rendezvous_requests_through_a_buddy() {
         connect_options: opts,
         file: Md4Hash([0x55; 16]),
         tail: Some((Ipv4Addr::new(203, 0, 113, 9), 4672, 1)),
+        requester_udp6: None,
     };
     // Shared uTP: passed on, rebuilt (the extension block after the tail
     // is not copied).
@@ -389,6 +390,20 @@ fn rendezvous_requests_through_a_buddy() {
         vec![PeerPacket::ReaskCallbackTcp {
             from: asker,
             ping: r(0x81).ping()
+        }]
+    );
+    // A requester's IPv6 element is carried in the rebuilt request.
+    let mut b = serving(natt::transport::UTP);
+    let v6 = Rendezvous {
+        requester_udp6: Some("[2001:db8::5]:4672".parse().unwrap()),
+        ..r(0x81)
+    };
+    let a = b.relay_reask(asker, buddy_id.to_be_bytes(), &v6.ping(), t0);
+    assert_eq!(
+        sent(&a),
+        vec![PeerPacket::ReaskCallbackTcp {
+            from: asker,
+            ping: v6.ping()
         }]
     );
     // The served node declared none: passed on as before.
@@ -453,6 +468,7 @@ fn our_buddy_forwards_a_rendezvous() {
         connect_options: 0x81,
         file: Md4Hash([0x55; 16]),
         tail: None,
+        requester_udp6: None,
     };
     let (_, work) = f.packet(7, wire(reask_callback_tcp(asker, &request.ping())), t0);
     assert_eq!(

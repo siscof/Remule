@@ -2208,6 +2208,8 @@ pub async fn run(
                     let from = SocketAddr::V6(from6);
                     if plain == [0xC5, ed2k_types::ed2k::client_udp::Opcode::HolePunch as u8] {
                         natt.punched(from, now);
+                        // Its punch: the handoff's own stop.
+                        natt.handoffs.stop(from);
                     } else if let Some((ty @ (ed2k_peer::natt::frame::CAPS | ed2k_peer::natt::frame::CAPS_ACK), body)) = ed2k_peer::natt::split(&plain) {
                         let announced = natt.vouched(from).is_some();
                         let refused = rendezvous_refused(&c, from, now);
@@ -2387,6 +2389,14 @@ pub async fn run(
                                 p.send_v6(&payload, to, None, c.obfuscation.required()).await;
                             }
                         }
+                    }
+                }
+                // The IPv6 handoffs owed.
+                if let Some(p) = &udp_port {
+                    for (to, key) in natt.handoffs.due(now) {
+                        let served = crate::natt::served_natt_transports(utp.is_some(), quic.is_some());
+                        let f = ed2k_peer::natt::handoff_frame(our_id, c.user_hash, served, c.tcp_port, p.natt_source_v6());
+                        p.send_v6(&f, to, key, c.obfuscation.required()).await;
                     }
                 }
                 // Wakes: their `0x9F` burst; those no `0x61` answered in 5 s
@@ -2924,6 +2934,21 @@ pub async fn run(
                                     u.key(udp, k);
                                 }
                             }
+                            // The requester's IPv6 endpoint: punched, expected,
+                            // and handed ours (`0x11`) from our IPv6, never dialled.
+                            if let (Some(_), Some(p)) = (request.requester_udp6, &udp_port) {
+                                let own_v6 = p.natt_source_v6().is_some();
+                                match natt.serve_handoff(request, |a| rendezvous_refused(&c, a, now), own_v6, ours, c.obfuscation.required(), now) {
+                                    Err(why) => debug!("no IPv6 handoff: {why}"),
+                                    Ok((v6, key)) => {
+                                        let at = SocketAddr::V6(v6);
+                                        expect_natt(utp.as_deref(), quic.as_deref(), at, Some(request.user_hash));
+                                        if let (Some(u), Some(k)) = (&utp, key) {
+                                            u.key(at, k);
+                                        }
+                                    }
+                                }
+                            }
                         }
                         crate::natt::ServedAction::Fail(reason) => {
                             if let Some(p) = &udp_port {
@@ -2988,6 +3013,7 @@ pub async fn run(
                 if let Report::UtpConnected { peer } = &r {
                     natt.connected(*peer, Instant::now());
                     natt.kad.connected(*peer);
+                    natt.handoffs.stop(*peer);
                 }
                 if let (Report::KadFirewallAck { ip }, Some(k)) = (&r, &kad_node) {
                     k.handle.firewall_ack(*ip).await;

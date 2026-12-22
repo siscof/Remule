@@ -137,6 +137,103 @@ pub const OPEN_AFTER_CALLBACK_REQUEST: Duration = Duration::from_secs(30);
 /// type 6 record of ours invites direct NAT-T dials so long after it went.
 pub const DIRECT_INVITE_FOR: Duration = Duration::from_secs(5 * 3600);
 
+/// The IPv6 handoff (`0x11`) repeats this often...
+pub const HANDOFF_EVERY: Duration = Duration::from_secs(2);
+/// ...for at most this long (the punch window).
+pub const HANDOFF_FOR: Duration = Duration::from_secs(30);
+/// At most this many endpoints are owed handoffs; the oldest goes.
+pub const MAX_HANDOFFS: usize = 8;
+
+/// `IPv6HandoffRefusalOf`: why a served node does not hand a requester our
+/// IPv6 endpoint, when it does not: no port, not a global unscoped IPv6,
+/// the peer refused (IP filter, bans), no IPv6 of our own, QUIC not shared
+/// (the frame arms QUIC alone: uTP runs on IPv4), or nothing to key it
+/// with while we require obfuscation.
+pub fn handoff_refusal(
+    at: std::net::SocketAddrV6,
+    refused: bool,
+    own_v6: bool,
+    shared: u8,
+    required: bool,
+    keyed: bool,
+) -> Option<&'static str> {
+    match () {
+        _ if at.port() == 0 => Some("the UDP port is 0"),
+        _ if !remule_core::download_queue::is_global_ipv6(*at.ip()) => Some("not a global IPv6"),
+        _ if refused => Some("the peer is filtered or banned"),
+        _ if !own_v6 => Some("no IPv6 of our own to name"),
+        _ if shared & ed2k_peer::natt::transport::QUIC == 0 => Some("QUIC is not shared"),
+        _ if required && !keyed => Some("nothing to key it with, which we require"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Handoff {
+    key: Option<Md4Hash>,
+    next: Instant,
+    until: Instant,
+}
+
+/// The IPv6 handoffs owed: the first with the punch, then one every 2 s
+/// until the requester's stream comes, its punch arrives, or the punch
+/// window ends; a new one for the endpoint or another in its /64 replaces
+/// it.
+#[derive(Debug, Default)]
+pub struct Handoffs(HashMap<std::net::SocketAddrV6, Handoff>);
+
+fn slash64(a: &std::net::Ipv6Addr) -> [u16; 4] {
+    let s = a.segments();
+    [s[0], s[1], s[2], s[3]]
+}
+
+impl Handoffs {
+    pub fn start(&mut self, at: std::net::SocketAddrV6, key: Option<Md4Hash>, now: Instant) {
+        self.0.retain(|e, _| slash64(e.ip()) != slash64(at.ip()));
+        if self.0.len() >= MAX_HANDOFFS {
+            if let Some(oldest) = self.0.iter().min_by_key(|(_, h)| h.until).map(|(e, _)| *e) {
+                self.0.remove(&oldest);
+            }
+        }
+        self.0.insert(
+            at,
+            Handoff {
+                key,
+                next: now,
+                until: now + HANDOFF_FOR,
+            },
+        );
+    }
+
+    /// Its punch came, or its stream: no more.
+    pub fn stop(&mut self, from: SocketAddr) {
+        if let SocketAddr::V6(a) = from {
+            self.0
+                .remove(&std::net::SocketAddrV6::new(*a.ip(), a.port(), 0, 0));
+        }
+    }
+
+    /// The handoffs to send now, each with its key.
+    pub fn due(&mut self, now: Instant) -> Vec<(std::net::SocketAddrV6, Option<Md4Hash>)> {
+        self.0.retain(|_, h| h.until > now);
+        let mut out: Vec<_> = self
+            .0
+            .iter_mut()
+            .filter(|(_, h)| h.next <= now)
+            .map(|(e, h)| {
+                h.next = now + HANDOFF_EVERY;
+                (*e, h.key)
+            })
+            .collect();
+        out.sort_by_key(|(e, _)| *e);
+        out
+    }
+
+    pub fn next_due(&self) -> Option<Instant> {
+        self.0.values().map(|h| h.next.min(h.until)).min()
+    }
+}
+
 /// A failed punch is remembered this long for the fallback.
 pub const FAILED_FOR: Duration = Duration::from_secs(10 * 60);
 
@@ -513,6 +610,8 @@ pub struct HolePunch {
     pub kad: crate::kad_rendezvous::KadRendezvous,
     /// Our cross-server callback requests, to servers other than ours.
     pub cross: crate::cross_server::CrossServer,
+    /// The IPv6 handoffs we owe Kad rendezvous requesters.
+    pub handoffs: Handoffs,
     /// We can do IPv6 NAT-T (a pinned IPv6 source, QUIC): a `0x61`'s IPv6
     /// endpoint is taken.
     pub v6: bool,
@@ -541,6 +640,7 @@ impl HolePunch {
             direct_minute: std::mem::take(&mut self.direct_minute),
             kad: std::mem::take(&mut self.kad),
             cross: std::mem::take(&mut self.cross),
+            handoffs: std::mem::take(&mut self.handoffs),
             v6: self.v6,
             ..HolePunch::default()
         };
@@ -1218,6 +1318,60 @@ impl HolePunch {
         self.punches.start(udp, Vec::new(), now);
     }
 
+    /// A forwarded rendezvous the served side took, its IPv6 handoff
+    /// decided: when the request names the requester's IPv6 endpoint and
+    /// [`handoff_refusal`] lets it through (`refused` judges it, `own_v6`
+    /// we have a pinned IPv6, `ours` the transports we serve), the endpoint
+    /// is expected, burst-punched and owed handoffs; its endpoint and the
+    /// key to obfuscate with (the requester's hash when it takes it).
+    pub fn serve_handoff(
+        &mut self,
+        request: &ed2k_peer::natt::Rendezvous,
+        refused: impl Fn(SocketAddr) -> bool,
+        own_v6: bool,
+        ours: u8,
+        required: bool,
+        now: Instant,
+    ) -> Result<(std::net::SocketAddrV6, Option<Md4Hash>), &'static str> {
+        let v6 = request.requester_udp6.ok_or("no IPv6 endpoint named")?;
+        let key = (request.connect_options & 0x01 != 0).then_some(request.user_hash);
+        if let Some(why) = handoff_refusal(
+            v6,
+            refused(SocketAddr::V6(v6)),
+            own_v6,
+            request.transports() & ours,
+            required,
+            key.is_some(),
+        ) {
+            return Err(why);
+        }
+        self.serve_v6(v6, request.user_hash, request.connect_options, now);
+        self.handoffs.start(v6, key, now);
+        Ok((v6, key))
+    }
+
+    /// The served side of a Kad rendezvous's IPv6 handoff: the requester's
+    /// IPv6 endpoint is expected and burst-punched (as the IPv4 one is
+    /// punched), never dialled.
+    pub fn serve_v6(&mut self, at: std::net::SocketAddrV6, hash: Md4Hash, crypt: u8, now: Instant) {
+        self.expire(now);
+        let at = SocketAddr::V6(at);
+        self.expected.insert(
+            at,
+            Vouched {
+                hash: Some(hash),
+                crypt: Some(crypt),
+                requester: false,
+                dial_back: false,
+                kad: true,
+                low_id: None,
+                redialled: false,
+                until: now + EXPECTED_FOR,
+            },
+        );
+        self.punches.start_burst(at, now);
+    }
+
     /// The requester's side of a Kad rendezvous: the source at `udp` is
     /// expected, keyed with its hash when it takes obfuscation, and punched
     /// on the Kad paths' own sweep budget, before the first request leaves.
@@ -1276,6 +1430,7 @@ impl HolePunch {
             b,
             self.kad.next_due(),
             v6,
+            self.handoffs.next_due(),
         ]
         .into_iter()
         .flatten()
@@ -2006,6 +2161,133 @@ mod tests {
         assert!(
             matches!(a, InfoAction::Drop(_)),
             "a refused IPv4 drops it, IPv6 or not: {a:?}"
+        );
+    }
+
+    /// The handoff's refusals, and its schedule: at once, every 2 s, for
+    /// 30 s; stopped by the requester's punch; replaced within a /64; at
+    /// most eight.
+    #[test]
+    fn the_ipv6_handoff() {
+        use ed2k_peer::natt::transport::{QUIC, UTP};
+        let at: std::net::SocketAddrV6 = "[2a00:1450::5]:4672".parse().unwrap();
+        assert_eq!(handoff_refusal(at, false, true, QUIC, false, false), None);
+        assert!(handoff_refusal(
+            std::net::SocketAddrV6::new(*at.ip(), 0, 0, 0),
+            false,
+            true,
+            QUIC,
+            false,
+            false
+        )
+        .is_some());
+        assert!(handoff_refusal(
+            "[fe80::5]:4672".parse().unwrap(),
+            false,
+            true,
+            QUIC,
+            false,
+            false
+        )
+        .is_some());
+        assert!(handoff_refusal(at, true, true, QUIC, false, false).is_some());
+        assert!(handoff_refusal(at, false, false, QUIC, false, false).is_some());
+        assert!(
+            handoff_refusal(at, false, true, UTP, false, false).is_some(),
+            "uTP alone"
+        );
+        assert!(
+            handoff_refusal(at, false, true, QUIC, true, false).is_some(),
+            "required, no key"
+        );
+        assert_eq!(handoff_refusal(at, false, true, QUIC, true, true), None);
+        let t = Instant::now();
+        let mut h = Handoffs::default();
+        let k = Some(Md4Hash([1; 16]));
+        h.start(at, k, t);
+        assert_eq!(h.due(t), vec![(at, k)]);
+        assert!(h.due(t + Duration::from_secs(1)).is_empty());
+        assert_eq!(h.due(t + HANDOFF_EVERY).len(), 1);
+        assert!(h.due(t + HANDOFF_FOR).is_empty(), "the window ended");
+        h.start(at, k, t);
+        let same64: std::net::SocketAddrV6 = "[2a00:1450::9]:4000".parse().unwrap();
+        h.start(same64, None, t);
+        assert_eq!(h.due(t), vec![(same64, None)], "replaced within its /64");
+        h.stop(SocketAddr::V6(same64));
+        assert!(h.due(t + HANDOFF_EVERY).is_empty(), "its punch came");
+        for i in 0..10u16 {
+            h.start(
+                std::net::SocketAddrV6::new(
+                    std::net::Ipv6Addr::new(0x2a00, 0x1450, i, 0, 0, 0, 0, 1),
+                    4672,
+                    0,
+                    0,
+                ),
+                None,
+                t + Duration::from_millis(i.into()),
+            );
+        }
+        assert_eq!(h.due(t + Duration::from_millis(20)).len(), MAX_HANDOFFS);
+    }
+
+    /// From a forwarded request's bytes: the requester's IPv6 element
+    /// read, the endpoint vouched with its key, five IPv6 punches, the
+    /// handoff owed, its frame; a uTP-only requester gets none.
+    #[test]
+    fn a_handoff_from_a_forwarded_request() {
+        use ed2k_peer::natt::{handoff_frame, transport, Rendezvous};
+        let v6: std::net::SocketAddrV6 = "[2a00:1450::5]:4672".parse().unwrap();
+        let sent = Rendezvous {
+            user_hash: Md4Hash([0x44; 16]),
+            connect_options: 0x41,
+            file: Md4Hash([0x55; 16]),
+            tail: Some((Ipv4Addr::UNSPECIFIED, 0, 2)),
+            requester_udp6: Some(v6),
+        };
+        let request = Rendezvous::parse(&sent.ping()).unwrap();
+        let t = Instant::now();
+        let mut h = HolePunch::default();
+        let served = served_natt_transports(true, true);
+        assert_eq!(
+            h.serve_handoff(&request, |_| false, true, served, false, t),
+            Ok((v6, Some(Md4Hash([0x44; 16]))))
+        );
+        assert_eq!(
+            h.vouched(SocketAddr::V6(v6)).and_then(|(_, v)| v.key()),
+            Some(Md4Hash([0x44; 16]))
+        );
+        let mut punches = Vec::new();
+        let mut at = t;
+        while at < t + Duration::from_secs(1) {
+            punches.extend(h.punches.due(at));
+            at += Duration::from_millis(25);
+        }
+        assert_eq!(punches, vec![SocketAddr::V6(v6); 5]);
+        assert_eq!(h.handoffs.due(t), vec![(v6, Some(Md4Hash([0x44; 16])))]);
+        let f = handoff_frame(
+            7,
+            Md4Hash([0x11; 16]),
+            served,
+            4662,
+            Some("2a00:1450::9".parse().unwrap()),
+        );
+        assert_eq!(
+            (&f[..4], f[2 + 22]),
+            (&[0xB2u8, 0x11, 1, 0x07][..], transport::QUIC)
+        );
+        let utp_only = Rendezvous {
+            connect_options: 0x81,
+            tail: Some((Ipv4Addr::UNSPECIFIED, 0, 1)),
+            ..request
+        };
+        let mut h = HolePunch::default();
+        assert!(h
+            .serve_handoff(&utp_only, |_| false, true, served, false, t)
+            .is_err());
+        assert!(
+            h.serve_handoff(&request, |_| false, false, served, false, t)
+                .is_err(),
+            "no IPv6 of ours"
         );
     }
 }

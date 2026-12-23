@@ -361,7 +361,31 @@ fn clients_and_source_origins_are_counted() {
     let t = tree(&d, 0);
     // aMule-org #2501: beside Found Sources, not among its children.
     assert_eq!(val(find(&t, "sources_gained_origin").unwrap()).as_int(), 2);
-    // aMule-org #2500: Diagnostics, the source requests peers sent us.
+    // aMule-org #2500: Diagnostics, what we published.
+    let d2 = TreeData {
+        shared_count: 4,
+        publishing: remule_core::publish::PublishStats {
+            offered_now: 1,
+            offer_lists: 2,
+            files_offered: 5,
+            kad_lookups: 7,
+        },
+        ..Default::default()
+    };
+    let t2 = tree(&d2, 0);
+    let p = find(&t2, "publishing").unwrap();
+    assert_eq!(labels(p), ["Kad Sources", "eD2k Server"]);
+    assert_eq!(
+        val(find(&t2, "publishing_kad_lookups").unwrap()).as_int(),
+        7
+    );
+    assert_eq!(
+        val(find(&t2, "publishing_ed2k_files_offered").unwrap()).as_int(),
+        5
+    );
+    let share = val(find(&t2, "publishing_ed2k_offered_share").unwrap());
+    assert_eq!(share.as_double(), 25.0);
+    // Diagnostics, the source requests peers sent us.
     let x = find(&t, "source_exchange").unwrap();
     assert_eq!(labels(x).len(), 10);
     assert_eq!(labels(x)[0], "Requests Received: %s");

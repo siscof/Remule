@@ -73,6 +73,8 @@ pub struct TreeData {
     pub sources_gained_origin: u64,
     /// The source requests peers sent us (aMule-org #2500).
     pub source_exchange: remule_core::download_queue::SxStats,
+    /// What we published (aMule-org #2500).
+    pub publishing: remule_core::publish::PublishStats,
     /// Every client's software and version.
     pub clients: Vec<ClientSoft>,
     /// Sources sending us data.
@@ -1068,6 +1070,39 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
     // `Diagnostics` (aMule-org #2500): the source requests peers sent us
     // and what they got.
     let mut diagnostics = ids.node("Diagnostics", Some("diagnostics"), Vec::new());
+    // Publishing: the eD2k server's offers, and the Kad source lookups.
+    let mut publishing = ids.node("Publishing", Some("publishing"), Vec::new());
+    let mut kad = ids.node("Kad Sources", Some("publishing_kad"), Vec::new());
+    let mut ed2k = ids.node("eD2k Server", Some("publishing_ed2k"), Vec::new());
+    let p = &d.publishing;
+    kad.children.push(ids.node(
+        "Lookups Started (Session): %s",
+        Some("publishing_kad_lookups"),
+        counter(p.kad_lookups),
+    ));
+    ed2k.children.push(ids.node(
+        "Files Offered to the Connected Server: %s",
+        Some("publishing_ed2k_offered"),
+        counter(p.offered_now),
+    ));
+    let shared = d.shared_count.max(1) as f64;
+    ed2k.children.push(ids.node(
+        "Shared Files Offered: %.1f%%",
+        Some("publishing_ed2k_offered_share"),
+        vec![double(100.0 * p.offered_now as f64 / shared)],
+    ));
+    ed2k.children.push(ids.node(
+        "Offer Lists Sent (Session): %s",
+        Some("publishing_ed2k_offer_lists"),
+        counter(p.offer_lists),
+    ));
+    ed2k.children.push(ids.node(
+        "Files Offered (Session): %s",
+        Some("publishing_ed2k_files_offered"),
+        counter(p.files_offered),
+    ));
+    publishing.children = vec![kad, ed2k];
+    diagnostics.children.push(publishing);
     let mut exchange = ids.node(
         "Source Exchange (Session)",
         Some("source_exchange"),
@@ -1224,6 +1259,7 @@ impl TreeTrack {
             source_origins: now.source_origins,
             sources_gained_origin: now.sources_gained_origin,
             source_exchange: now.source_exchange,
+            publishing: now.publishing,
             clients: now.clients,
             active_downloads: now.active_downloads,
             clients_filtered: now.clients_filtered,
@@ -1293,6 +1329,8 @@ pub struct Moment {
     pub sources_gained_origin: u64,
     /// The source requests peers sent us.
     pub source_exchange: remule_core::download_queue::SxStats,
+    /// What we published.
+    pub publishing: remule_core::publish::PublishStats,
     /// Every client: its software and version (`AddKnownClient`, or
     /// `AddUnknownClient` for `SO_UNKNOWN`).
     pub clients: Vec<ClientSoft>,

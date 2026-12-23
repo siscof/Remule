@@ -4453,6 +4453,7 @@ pub async fn run(
                             source_origins: view.source_origins.clone(),
                             sources_gained_origin: view.sources_gained_origin,
                             source_exchange: view.source_exchange,
+                            publishing: publisher.stats(server.is_some()),
                             clients: {
                                 // Each peer once (an upload slot or a place in
                                 // the queue and a source are one client).
@@ -4997,6 +4998,7 @@ pub async fn run(
                                 k.handle.store_keyword(target, files).await
                             }
                             KadPublish::Source { hash, size, tags } => {
+                                publisher.kad_lookup_started();
                                 // A download's time kept in its met, as aMule
                                 // keeps `m_lastPublishTimeKadSrc`.
                                 let partial = {

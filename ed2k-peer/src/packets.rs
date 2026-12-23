@@ -85,7 +85,11 @@ impl FileRequestExt {
             return Ok(None);
         }
         let parts = PartStatus::read(r)?;
-        let complete_sources = if version > 1 && parts != PartStatus::Complete {
+        // Version 2: the complete sources follow the parts, also after a
+        // count of 0, as eMule reads them (aMule-org #3019: they were
+        // taken for what follows); a packet that ends after the 0 is let
+        // be, as before.
+        let complete_sources = if version > 1 && (parts != PartStatus::Complete || !r.is_eof()) {
             Some(r.u16()?)
         } else {
             None

@@ -371,7 +371,20 @@ fn file_name_request_and_extended_info() {
     assert_eq!(e0, None);
     // Advertised but missing: aMule drops the client.
     assert!(PeerPacket::parse(request_file_name(HASH, None), ctx(true, 1)).is_err());
-    // Count 0 is not followed by a source count.
+    // Count 0, then the source count, as eMule sends it (aMule-org #3019).
+    let p = edonkey(Standard::RequestFilename, cat(&[&HASH.0, &[0, 0], &[4, 0]]));
+    let PeerPacket::RequestFileName { ext, .. } = PeerPacket::parse(p, ctx(true, 2)).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        ext,
+        Some(FileRequestExt {
+            parts: PartStatus::Complete,
+            complete_sources: Some(4)
+        })
+    );
+    // Count 0 and nothing after it: still taken.
     let p = edonkey(Standard::RequestFilename, cat(&[&HASH.0, &[0, 0]]));
     let PeerPacket::RequestFileName { ext, .. } = PeerPacket::parse(p, ctx(true, 2)).unwrap()
     else {

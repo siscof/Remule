@@ -949,6 +949,38 @@ pub fn assign_tab_forms(
     forms.retain(|id, _| tabs.iter().any(|x| x.id == *id));
 }
 
+/// The log record header's length (`LogRecordHeaderLength`): the time to
+/// the millisecond, its UTC offset and the severity, padded.
+const LOG_HEADER_LEN: usize = 36;
+
+/// `FormatStatusBarLogLine` (aMule-org #2479): the status bar's log line
+/// with a compact `2026-10-18 17:42:31` time and no severity, its first
+/// line only; a line without a record header as it is.
+pub fn status_log_line(line: &str) -> String {
+    let line = line.lines().next().unwrap_or("");
+    let b = line.as_bytes();
+    const PATTERN: &[u8] = b"0000-00-00T00:00:00.000+00:00 ";
+    let header = b.len() >= LOG_HEADER_LEN
+        && PATTERN.iter().zip(b).all(|(&p, &c)| match p {
+            b'0' => c.is_ascii_digit(),
+            b'+' => c == b'+' || c == b'-',
+            p => c == p,
+        })
+        && matches!(
+            &line[PATTERN.len()..LOG_HEADER_LEN],
+            "TRACE " | "DEBUG " | "INFO  " | "WARN  " | "ERROR "
+        );
+    if !header {
+        return line.to_owned();
+    }
+    format!(
+        "{} {} {}",
+        &line[..10],
+        &line[11..19],
+        &line[LOG_HEADER_LEN..]
+    )
+}
+
 /// The seconds the first lists have been awaited, once the splash is due:
 /// after a second, so a fast link never sees it.
 pub fn splash_wait(awaited: Option<std::time::Instant>, now: std::time::Instant) -> Option<u64> {
@@ -2224,7 +2256,9 @@ impl App {
                         .back()
                         .map_or(self.last_log.as_str(), String::as_str);
                     if !line.is_empty() {
-                        ui.add(egui::Label::new(line).truncate());
+                        // The full line in the tooltip (aMule-org #2479).
+                        ui.add(egui::Label::new(status_log_line(line)).truncate())
+                            .on_hover_text(line);
                     }
                 });
             });
@@ -3151,7 +3185,22 @@ mod search_form_tests {
 
 #[cfg(test)]
 mod search_running_tests {
-    use super::{splash_wait, still_running};
+    use super::{splash_wait, status_log_line, still_running};
+
+    /// aMule-org #2479: the status bar's time is short, its severity gone.
+    #[test]
+    fn status_bar_log_lines_are_compact() {
+        assert_eq!(
+            status_log_line("2026-10-18T17:42:31.123+02:00 WARN  Disk is full\nmore"),
+            "2026-10-18 17:42:31 Disk is full"
+        );
+        assert_eq!(status_log_line("no header here"), "no header here");
+        assert_eq!(
+            status_log_line("2026-10-18T17:42:31.123+02:00 LOUD  x"),
+            "2026-10-18T17:42:31.123+02:00 LOUD  x",
+            "not a severity"
+        );
+    }
 
     /// aMule-org #2846: the splash only after a second's wait.
     #[test]

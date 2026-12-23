@@ -17,7 +17,10 @@ use remule_ec::codes::*;
 use remule_ec::{Client, ConnectOptions, Packet, Tag};
 
 use crate::config;
-use crate::ec_search::{download_status, Kind, Lifecycle, Networks, SearchList, SWEEP_EVERY};
+use crate::ec_search::{
+    download_status, Kind, Lifecycle, Networks, SearchList, Searches, PAGE_INTERVAL,
+    SERVER_ANSWER_TIMEOUT, SWEEP_EVERY,
+};
 use crate::test_ports::free_port;
 use ed2k_formats::server_met::ServerInfo;
 use ed2k_types::ed2k::server_udp::{flags, Opcode};
@@ -225,7 +228,7 @@ fn a_group_holds_the_aich_evidence_of_every_row() {
     ));
     let b = result(1, "film other.avi", 1000, 1, 0);
     let server = Ipv4Addr::new(1, 2, 3, 4);
-    list.server_results_from(server, vec![b, a]);
+    list.server_page(server, vec![b, a], false, Instant::now());
     let p = &list.results()[0];
     assert_eq!(p.children.len(), 2);
     assert_eq!(p.aich.ed2k, Ed2kRoot::Set { root, from: server });
@@ -2600,4 +2603,269 @@ fn a_stopped_search_by_id_is_finished_whatever_it_kept() {
     kad.stop();
     assert_eq!(kad.lifecycle_by_id(), Lifecycle::Finished);
     assert_eq!(kad.bar_status_by_id(t0), 0xfffe);
+}
+
+/// A server's results come in pages, the last byte of each saying whether
+/// it has more (aMule-org #3060): the next is asked for 2 s after each
+/// answer, up to two after the first. A local search runs until its last
+/// page; one asked for and not answered ends it 12 s later, and so does
+/// the connection being gone when one is due.
+#[test]
+fn a_local_search_asks_for_two_more_pages() {
+    let t0 = Instant::now();
+    let any = Ipv4Addr::new(10, 0, 0, 1);
+    let mut list = SearchList::default();
+    local(&mut list, t0);
+    list.server_page(any, vec![result(1, "a.iso", 10, 1, 0)], true, t0);
+    assert_eq!(list.lifecycle(), Lifecycle::Running);
+    assert!(!list.page_due(t0 + PAGE_INTERVAL / 2, true));
+    let t1 = t0 + PAGE_INTERVAL;
+    assert!(list.page_due(t1, true));
+    assert!(!list.page_due(t1, true), "one request at a time");
+    list.server_page(any, vec![result(2, "b.iso", 10, 1, 0)], true, t1);
+    let t2 = t1 + PAGE_INTERVAL;
+    assert!(list.page_due(t2, true));
+    // The second page asked for says there are more: no third.
+    list.server_page(any, vec![result(3, "c.iso", 10, 1, 0)], true, t2);
+    assert_eq!(list.lifecycle(), Lifecycle::Finished);
+    assert!(!list.page_due(t2 + PAGE_INTERVAL, true));
+    assert_eq!(list.results().len(), 3);
+
+    // No more: over at once, as before.
+    let mut list = SearchList::default();
+    local(&mut list, t0);
+    list.server_page(any, Vec::new(), false, t0);
+    assert_eq!(list.lifecycle(), Lifecycle::Finished);
+
+    // A page asked for and never answered.
+    let mut list = SearchList::default();
+    local(&mut list, t0);
+    list.server_page(any, Vec::new(), true, t0);
+    assert!(list.page_due(t1, true));
+    assert!(!list.page_due(t1 + SERVER_ANSWER_TIMEOUT / 2, true));
+    assert_eq!(list.lifecycle(), Lifecycle::Running);
+    assert!(!list.page_due(t1 + SERVER_ANSWER_TIMEOUT, true));
+    assert_eq!(list.lifecycle(), Lifecycle::Finished);
+
+    // Disconnected when the request is due.
+    let mut list = SearchList::default();
+    local(&mut list, t0);
+    list.server_page(any, Vec::new(), true, t0);
+    assert!(!list.page_due(t1, false));
+    assert_eq!(list.lifecycle(), Lifecycle::Finished);
+
+    // Stopped: no request.
+    let mut list = SearchList::default();
+    local(&mut list, t0);
+    list.server_page(any, Vec::new(), true, t0);
+    list.stop();
+    assert!(!list.page_due(t1, true));
+}
+
+/// A global search asks the other servers right after the first page; it
+/// ends with its sweep, which waits for the connected server's pages.
+#[test]
+fn a_global_search_s_sweep_waits_for_the_pages() {
+    let t0 = Instant::now();
+    let here = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 4242);
+    let a = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 4661);
+    let servers = [server_info(here, 0), server_info(a, 0)];
+    let mut list = SearchList::default();
+    let plan = list
+        .plan(Kind::Global, &SearchParams::new("film"), ED2K)
+        .unwrap();
+    list.begin(&plan, None, t0);
+    list.server_page(*here.ip(), Vec::new(), true, t0);
+    assert!(list.sweep(t0, &servers, Some(here)).is_none());
+    let t = t0 + SWEEP_EVERY;
+    let ask = list.sweep(t, &servers, Some(here)).unwrap();
+    assert_eq!(ask.server.ip, Some(*a.ip()));
+    // No server left, but a page is due: it goes on.
+    let t = t + SWEEP_EVERY;
+    assert!(list.sweep(t, &servers, Some(here)).is_none());
+    assert_eq!(list.lifecycle(), Lifecycle::Running);
+    assert!(list.page_due(t0 + PAGE_INTERVAL, true));
+    list.server_page(*here.ip(), Vec::new(), false, t0 + PAGE_INTERVAL);
+    assert_eq!(list.lifecycle(), Lifecycle::Running);
+    assert!(list
+        .sweep(t0 + PAGE_INTERVAL + SWEEP_EVERY, &servers, Some(here))
+        .is_none());
+    assert_eq!(list.lifecycle(), Lifecycle::Finished);
+}
+
+/// The server answers in order: a page asked for by a search that has
+/// since stopped comes before the next search's first answer, and is
+/// dropped. A new login forgets the request.
+#[test]
+fn a_page_of_an_earlier_search_is_dropped() {
+    let t0 = Instant::now();
+    let any = Ipv4Addr::new(10, 0, 0, 1);
+    let mut s = Searches::default();
+    local(&mut s.legacy, t0);
+    s.server_page(any, vec![result(1, "old.iso", 10, 1, 0)], Some(true), t0);
+    let t1 = t0 + PAGE_INTERVAL;
+    assert!(s.page_request(t1, true));
+    s.legacy.stop();
+    s.legacy.remove_results();
+    // A new search, its request sent while the page is on its way.
+    local(&mut s.legacy, t1);
+    s.search_request_sent(t1);
+    s.server_page(any, vec![result(2, "old2.iso", 10, 1, 0)], Some(false), t1);
+    assert!(s.legacy.results().is_empty());
+    assert_eq!(s.legacy.lifecycle(), Lifecycle::Running);
+    s.server_page(any, vec![result(3, "new.iso", 10, 1, 0)], Some(false), t1);
+    assert_eq!(s.legacy.results().len(), 1);
+    assert_eq!(s.legacy.lifecycle(), Lifecycle::Finished);
+
+    // Logged in again since the request: nothing is dropped.
+    let mut s = Searches::default();
+    local(&mut s.legacy, t0);
+    s.server_page(any, Vec::new(), Some(true), t0);
+    assert!(s.page_request(t1, true));
+    s.server_connected();
+    local(&mut s.legacy, t1);
+    s.search_request_sent(t1);
+    s.server_page(any, vec![result(3, "new.iso", 10, 1, 0)], Some(false), t1);
+    assert_eq!(s.legacy.results().len(), 1);
+}
+
+/// A scripted server with more results than it sends at once: each answer
+/// is one result and says there are more. The `OP_QUERY_MORE_RESULT`s it
+/// gets are told on `asked`.
+async fn paging_server(listener: tokio::net::TcpListener, asked: std::sync::mpsc::Sender<Instant>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Ok((mut s, _)) = listener.accept().await else {
+        return;
+    };
+    let mut page = 0u8;
+    loop {
+        let mut head = [0u8; 5];
+        if s.read_exact(&mut head).await.is_err() {
+            return;
+        }
+        let len = u32::from_le_bytes(head[1..5].try_into().unwrap()) as usize;
+        let mut body = vec![0u8; len];
+        if len == 0 || s.read_exact(&mut body).await.is_err() {
+            return;
+        }
+        let reply = match body[0] {
+            0x01 => {
+                let mut p = vec![0xE3, 5, 0, 0, 0, 0x40];
+                p.extend_from_slice(&[127, 0, 0, 1]);
+                p
+            }
+            // OP_SEARCHREQUEST, OP_QUERY_MORE_RESULT
+            0x16 | 0x21 => {
+                if body[0] == 0x21 {
+                    let _ = asked.send(Instant::now());
+                }
+                page += 1;
+                let mut w = ed2k_codec::Writer::new();
+                w.u32(1);
+                result_bytes(&mut w, page, &format!("ubuntu-{page}.iso"), 6_000_000, 10);
+                // More to come.
+                w.u8(1);
+                let payload = w.into_bytes();
+                let mut p = vec![0xE3];
+                p.extend_from_slice(&((payload.len() + 1) as u32).to_le_bytes());
+                p.push(0x33);
+                p.extend_from_slice(&payload);
+                p
+            }
+            _ => continue,
+        };
+        if s.write_all(&reply).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// A daemon asks a server with more pages for two more, 2 s apart, and
+/// its local search ends with the three pages' results.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_daemon_fetches_two_more_pages_of_results() {
+    let d = TempDir::new("pages");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_port = listener.local_addr().unwrap().port();
+    let (tx, asked) = std::sync::mpsc::channel();
+    tokio::spawn(paging_server(listener, tx));
+    let (port, ec_port) = (free_port(), free_port());
+    std::fs::write(
+        d.0.join("amule.conf"),
+        format!(
+            "[eMule]\nPort={port}\nConnectToKad=0\nConnectToED2K=1\n\
+             [ExternalConnect]\nAcceptExternalConnections=1\nECPort={ec_port}\n\
+             ECPassword={SECRET}\n"
+        ),
+    )
+    .unwrap();
+    let met = ServerMet {
+        version: 0x0E,
+        servers: vec![ServerRecord {
+            ip: Ipv4Addr::LOCALHOST,
+            port: server_port,
+            tags: Vec::new(),
+        }],
+        legacy_counts: false,
+    };
+    std::fs::write(d.0.join("server.met"), met.write()).unwrap();
+    let loaded = config::load(&d.0).unwrap();
+    let daemon = tokio::spawn(crate::client::run(
+        loaded.client,
+        Vec::new(),
+        Vec::new(),
+        std::future::pending(),
+    ));
+    let mut tries = 0;
+    while tokio::net::TcpStream::connect(("127.0.0.1", ec_port))
+        .await
+        .is_err()
+    {
+        tries += 1;
+        assert!(tries < 100, "the daemon never listened for EC");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut c = Client::connect(&ConnectOptions::new("127.0.0.1", ec_port, SECRET)).unwrap();
+        let mut ask = |p: Packet| c.request(&p).unwrap();
+        for _ in 0..100 {
+            let r = ask(Packet::new(EC_OP_GET_CONNSTATE).with_detail(EC_DETAIL_CMD));
+            if r.tags[0].as_int() & 1 == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let started = Instant::now();
+        let r = ask(Packet::new(EC_OP_SEARCH_START).with(
+            Tag::int(EC_TAG_SEARCH_TYPE, EC_SEARCH_LOCAL.into())
+                .with(Tag::string(EC_TAG_SEARCH_NAME, "ubuntu"))
+                .with(Tag::string(EC_TAG_SEARCH_FILE_TYPE, "")),
+        ));
+        assert_eq!(r.opcode, EC_OP_STRINGS);
+        let mut done = None;
+        for _ in 0..150 {
+            let p = ask(Packet::new(EC_OP_SEARCH_PROGRESS));
+            if p.tag(EC_TAG_SEARCH_LIFECYCLE_STATE).map(Tag::as_int)
+                == Some(Lifecycle::Finished as u64)
+            {
+                done = Some(p);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let p = done.expect("the search never ended");
+        assert_eq!(p.tag(EC_TAG_SEARCH_RESULT_COUNT).unwrap().as_int(), 3);
+        let at: Vec<Instant> = asked.try_iter().collect();
+        assert_eq!(at.len(), 2, "two more pages");
+        assert!(at[0] - started >= PAGE_INTERVAL, "{:?}", at[0] - started);
+        assert!(at[1] - at[0] >= PAGE_INTERVAL, "{:?}", at[1] - at[0]);
+        assert_eq!(ask(Packet::new(EC_OP_SHUTDOWN)).opcode, EC_OP_NOOP);
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), daemon)
+        .await
+        .expect("the daemon did not stop")
+        .unwrap()
+        .unwrap();
 }

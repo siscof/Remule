@@ -49,6 +49,14 @@ use crate::ec::Control;
 pub const SERVER_ANSWER_TIMEOUT: Duration = Duration::from_secs(12);
 /// The global search timer: one more server asked this often.
 pub const SWEEP_EVERY: Duration = Duration::from_millis(750);
+/// `MAX_EXTRA_PAGES` (aMule-org #3060): the pages asked for after the
+/// first. A Lugdunum server answers two at once and holds back the next
+/// ones for up to 15 s.
+pub const MAX_EXTRA_PAGES: u8 = 2;
+/// `PAGE_INTERVAL_MS`: the pause between an answer and the next page
+/// request. Lugdunum answers one within a second with an empty page,
+/// which says there are no more.
+pub const PAGE_INTERVAL: Duration = Duration::from_secs(2);
 /// `SEARCHKEYWORD_LIFETIME`: what the Kad progress ramp is measured against.
 pub const KEYWORD_LIFETIME: Duration = Duration::from_secs(45);
 /// `SEARCH_MAX_MIN_BITRATE_KBPS`, `SEARCH_MAX_MIN_DURATION_SECONDS`.
@@ -410,6 +418,42 @@ pub struct SearchList {
     asked: HashSet<Ipv4Addr>,
     /// The key ranking the Kad AICH witnesses of its results.
     aich_key: crate::aich_evidence::Key,
+    /// The request for the next page of the connected server's results
+    /// (`m_pageRequest`, aMule-org #3060), and the page requests sent for
+    /// this search (`m_pagesAsked`).
+    page: Page,
+    pages_asked: u8,
+}
+
+/// `PageRequest`: a page request due at a time, or sent and waited for
+/// until one.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    #[default]
+    None,
+    Due(Instant),
+    Sent(Instant),
+}
+
+/// What the connected server's answers to page requests need across
+/// searches: it answers in order, so a page asked for by an earlier search
+/// comes before the new search's first answer.
+#[derive(Debug, Default)]
+pub struct PageGuard {
+    /// `m_pageAskedAt`: when the last page request went out, until an
+    /// answer comes; kept when its search stops.
+    asked_at: Option<Instant>,
+    /// `m_skipAnswer`: the next answer is a page of an earlier search.
+    skip_answer: bool,
+}
+
+impl PageGuard {
+    /// A search request went to the server.
+    fn search_sent(&mut self, now: Instant) {
+        self.skip_answer = self
+            .asked_at
+            .is_some_and(|t| now.saturating_duration_since(t) < SERVER_ANSWER_TIMEOUT);
+    }
 }
 
 /// The UDP sweep of a global search.
@@ -575,6 +619,8 @@ impl SearchList {
             self.ed2k_running = plan.server.is_some();
             self.ed2k_finished = !self.ed2k_running;
             self.answer_due = self.ed2k_running.then(|| now + SERVER_ANSWER_TIMEOUT);
+            self.page = Page::None;
+            self.pages_asked = 0;
             // StartNewSearch: m_askedServers.clear().
             self.asked.clear();
             self.sweep = match (&plan.server, plan.kind) {
@@ -639,21 +685,71 @@ impl SearchList {
         parent.update_parent();
     }
 
-    /// The server's `OP_SEARCHRESULT`, then `LocalSearchEnd`: a local
-    /// search ends, a global one goes on to the other servers.
+    /// The server's `OP_SEARCHRESULT`, its last page, then
+    /// `LocalSearchEnd`: a local search ends, a global one goes on to the
+    /// other servers.
     pub fn server_results(&mut self, results: Vec<SearchResult>) {
-        self.server_results_from(Ipv4Addr::UNSPECIFIED, results);
+        self.server_page(Ipv4Addr::UNSPECIFIED, results, false, Instant::now());
     }
 
-    /// [`SearchList::server_results`] from the server at `from`, which
-    /// reported the roots the results carry.
-    pub fn server_results_from(&mut self, from: Ipv4Addr, results: Vec<SearchResult>) {
+    /// A page of the server's results, from the server at `from`, which
+    /// reported the roots the results carry; `more` when its last byte
+    /// says it has more (`ServerAnswered`, aMule-org #3060). The next page
+    /// is asked for [`PAGE_INTERVAL`] later, up to [`MAX_EXTRA_PAGES`]; a
+    /// local search ends once no page is to come. An answer that is
+    /// neither the first nor one a page request waits for is kept, and
+    /// asks for nothing more.
+    pub fn server_page(
+        &mut self,
+        from: Ipv4Addr,
+        results: Vec<SearchResult>,
+        more: bool,
+        now: Instant,
+    ) {
         if !self.ed2k_running {
             return;
         }
         self.add_server_results(from, results);
-        if self.answer_due.take().is_some() {
+        let first = self.answer_due.is_some();
+        if !first && !matches!(self.page, Page::Sent(_)) {
+            return;
+        }
+        self.page = Page::None;
+        if more && self.pages_asked < MAX_EXTRA_PAGES {
+            self.page = Page::Due(now + PAGE_INTERVAL);
+        }
+        if first {
+            self.answer_due = None;
             self.local_end();
+        } else if self.page == Page::None {
+            self.pages_end();
+        }
+    }
+
+    /// `OnPageTimer`: true when the page request that is due should go to
+    /// the server now; one that cannot (not `connected` any more) or got
+    /// no answer in time ends the pages.
+    pub fn page_due(&mut self, now: Instant, connected: bool) -> bool {
+        match self.page {
+            Page::Due(t) if now >= t && connected => {
+                self.pages_asked += 1;
+                self.page = Page::Sent(now + SERVER_ANSWER_TIMEOUT);
+                true
+            }
+            Page::Due(t) | Page::Sent(t) if now >= t => {
+                self.page = Page::None;
+                self.pages_end();
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// `PagesEnd`: no more pages will come. A local search ends; a global
+    /// one ends with its sweep, which waits for the pages.
+    fn pages_end(&mut self) {
+        if self.ed2k_running && self.kind == Kind::Local {
+            self.finish_ed2k();
         }
     }
 
@@ -668,13 +764,15 @@ impl SearchList {
         true
     }
 
-    /// `LocalSearchEnd`.
+    /// `LocalSearchEnd`: a local search waits for its pages.
     fn local_end(&mut self) {
         if self.sweep.is_some() {
             // The timer starts: its first tick 750 ms after it is next looked at.
             self.answer_due = None;
-        } else {
+        } else if self.page == Page::None {
             self.finish_ed2k();
+        } else {
+            self.answer_due = None;
         }
     }
 
@@ -728,6 +826,11 @@ impl SearchList {
                 self.asked.insert(ip);
                 return Some(GlobalAsk { server, packet });
             }
+        }
+        // The connected server still has results for us: the timer
+        // ticks again.
+        if self.page != Page::None {
+            return None;
         }
         // FinalizeGlobalSearch.
         self.finish_ed2k();
@@ -847,6 +950,8 @@ impl SearchList {
     /// `FinalizeLocalSearch` / `FinalizeGlobalSearch`.
     fn finish_ed2k(&mut self) {
         self.answer_due = None;
+        // `StopPages`.
+        self.page = Page::None;
         self.sweep = None;
         self.ed2k_running = false;
         self.ed2k_finished = true;
@@ -1143,6 +1248,7 @@ async fn start(
     req: &Packet,
     list: &mut SearchList,
     others: &mut [ByIdSearch],
+    pages: &mut PageGuard,
     net: &Net<'_>,
 ) -> Packet {
     let empty = Tag::empty(EC_TAG_SEARCH_TYPE);
@@ -1163,7 +1269,7 @@ async fn start(
         }
     }
     list.remove_results();
-    match launch(list, kind, &params, net).await {
+    match launch(list, kind, &params, pages, net).await {
         Ok(_) => reply(
             EC_OP_STRINGS,
             "Search in progress. Refetch results in a moment!",
@@ -1189,6 +1295,7 @@ async fn launch(
     list: &mut SearchList,
     kind: Kind,
     params: &SearchParams,
+    pages: &mut PageGuard,
     net: &Net<'_>,
 ) -> Result<Plan, String> {
     let networks = Networks {
@@ -1218,6 +1325,7 @@ async fn launch(
         if let Err(e) = s.send(ed2k_server::packets::search_request(payload)).await {
             warn!("search request to the server: {e}");
         }
+        pages.search_sent(Instant::now());
     }
     Ok(plan)
 }
@@ -1331,6 +1439,8 @@ pub struct Searches {
     current: u32,
     /// Changed since last saved (`m_storedSearchesDirty`).
     dirty: bool,
+    /// The connected server's page answers (aMule-org #3060).
+    pages: PageGuard,
 }
 
 fn unix_now() -> u64 {
@@ -1473,6 +1583,12 @@ impl Searches {
     #[cfg(test)]
     pub(crate) fn next_search_id(&self) -> u32 {
         self.next_id.wrapping_add(1).max(1)
+    }
+
+    /// A search request went to the server, as [`launch`] tells it.
+    #[cfg(test)]
+    pub(crate) fn search_request_sent(&mut self, now: Instant) {
+        self.pages.search_sent(now);
     }
 
     /// Whether the search by this ID still waits for the server.
@@ -1626,10 +1742,45 @@ impl Searches {
 
     /// [`Searches::server_results`] from the server at `from`.
     pub fn server_results_from(&mut self, from: Ipv4Addr, results: Vec<SearchResult>) {
+        self.server_page(from, results, None, Instant::now());
+    }
+
+    /// `ProcessSearchAnswer`: a page of the server's results, `more` as
+    /// its last byte tells, for the search whose eD2k part waits for it;
+    /// dropped when it is a page an earlier search asked for.
+    pub fn server_page(
+        &mut self,
+        from: Ipv4Addr,
+        results: Vec<SearchResult>,
+        more: Option<bool>,
+        now: Instant,
+    ) {
+        self.pages.asked_at = None;
+        if std::mem::take(&mut self.pages.skip_answer) {
+            debug!("Dropped more search results of an earlier search");
+            return;
+        }
         self.dirty = true;
         if let Some(l) = self.all_mut().find(|l| l.ed2k_running()) {
-            l.server_results_from(from, results);
+            l.server_page(from, results, more == Some(true), now);
         }
+    }
+
+    /// The page timer: true when `OP_QUERY_MORE_RESULT` is to go to the
+    /// connected server now (aMule-org #3060).
+    pub fn page_request(&mut self, now: Instant, connected: bool) -> bool {
+        let due = self.all_mut().any(|l| l.page_due(now, connected));
+        if due {
+            debug!("Asking the server for more search results");
+            self.pages.asked_at = Some(now);
+        }
+        due
+    }
+
+    /// `ServerConnected`: a server logged us in; no answer to a request of
+    /// an earlier connection can come now.
+    pub fn server_connected(&mut self) {
+        self.pages = PageGuard::default();
     }
 
     /// Results from a server asked over UDP, for the search that asked it.
@@ -1872,7 +2023,7 @@ impl Searches {
                 l.stop_ed2k();
             }
         }
-        if let Err(e) = launch(&mut list, kind, &params, net).await {
+        if let Err(e) = launch(&mut list, kind, &params, &mut self.pages, net).await {
             return (echo_ref(reply(EC_OP_FAILED, &e)), None);
         }
         self.next_id = self.next_id.wrapping_add(1).max(1);
@@ -2116,7 +2267,16 @@ pub async fn serve(
         return (p, Vec::new(), started);
     }
     let p = match req.opcode {
-        EC_OP_SEARCH_START => start(req, &mut searches.legacy, &mut searches.by_id, &net).await,
+        EC_OP_SEARCH_START => {
+            start(
+                req,
+                &mut searches.legacy,
+                &mut searches.by_id,
+                &mut searches.pages,
+                &net,
+            )
+            .await
+        }
         EC_OP_SEARCH_STOP => {
             if let (Some(k), Some(handle)) = (searches.legacy.stop(), net.kad) {
                 handle.stop_search(k).await;

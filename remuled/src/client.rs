@@ -2320,6 +2320,9 @@ pub async fn run(
                                 natt.cross_v6.forget_server(a);
                             }
                         }
+                        // No page of an earlier connection's search can
+                        // come now (aMule-org #3060).
+                        searches.server_connected();
                         // Each login renews our IPv6 pinholes at once
                         // (aMule-org #2722).
                         if let Some(u) = &upnp {
@@ -2849,6 +2852,15 @@ pub async fn run(
                 if let Some(ask) = searches.sweep(Instant::now(), server_list.entries(), connected) {
                     if let Some(u) = &server_udp {
                         u.send(&ask.packet, &ask.server, server_crypt_ip(&c, public_ip)).await;
+                    }
+                }
+                // The next page of the connected server's results
+                // (`OP_QUERY_MORE_RESULT`, aMule-org #3060).
+                if searches.page_request(Instant::now(), connected.is_some()) {
+                    if let Some(s) = &server {
+                        if let Err(e) = s.send(ed2k_server::packets::query_more_results()).await {
+                            warn!("asking the server for more search results: {e}");
+                        }
                     }
                 }
             }
@@ -3542,7 +3554,7 @@ pub async fn run(
             }
             ev = async { match &mut server { Some(s) => s.next_event().await, None => std::future::pending().await } } => {
                 match ev {
-                    Some(ServerEvent::SearchResults { results, .. }) => searches.server_results_from(match server_since { Some((SocketAddr::V4(a), _)) => *a.ip(), _ => std::net::Ipv4Addr::UNSPECIFIED }, results),
+                    Some(ServerEvent::SearchResults { results, more }) => searches.server_page(match server_since { Some((SocketAddr::V4(a), _)) => *a.ip(), _ => std::net::Ipv4Addr::UNSPECIFIED }, results, more, Instant::now()),
                     Some(ServerEvent::Message(m)) => {
                         crate::applog::global().server_message(&m);
                         // `[emDynIP: ...]`: the server's own host name.

@@ -1035,9 +1035,33 @@ pub mod connection_route {
     pub const ANSWERED_KAD_CALLBACK: u8 = 10;
     pub const ANSWERED_DIRECT_CALLBACK: u8 = 11;
     pub const ANSWERED_NATT_CALLBACK: u8 = 12;
+    /// A rendezvous we asked the peer's Kad buddy for, whichever side
+    /// dialled; the peer's, which our buddy forwarded.
+    pub const KAD_BUDDY_RENDEZVOUS: u8 = 13;
+    pub const ANSWERED_KAD_BUDDY_RENDEZVOUS: u8 = 14;
     pub const ROUTE_MASK: u8 = 0x0f;
+    /// The transport, bits 4-5: TCP (0), uTP, QUIC.
     pub const UTP: u8 = 1 << 4;
+    pub const QUIC: u8 = 2 << 4;
+    pub const TRANSPORT_MASK: u8 = 0x30;
     pub const IPV6: u8 = 1 << 6;
+
+    /// `IsNatTraversalConnection` (aMule-org #2957): a rendezvous (a
+    /// foreign-server NAT callback, a server hole punch, a NAT callback
+    /// either way, a Kad buddy rendezvous either way), or a direct UDP
+    /// callback over uTP or QUIC.
+    pub fn is_nat_traversal(packed: u8) -> bool {
+        match packed & ROUTE_MASK {
+            FOREIGN_SERVER_CALLBACK
+            | SERVER_HOLE_PUNCH
+            | NATT_CALLBACK
+            | ANSWERED_NATT_CALLBACK
+            | KAD_BUDDY_RENDEZVOUS
+            | ANSWERED_KAD_BUDDY_RENDEZVOUS => true,
+            DIRECT_UDP_CALLBACK | ANSWERED_DIRECT_CALLBACK => packed & TRANSPORT_MASK != 0,
+            _ => false,
+        }
+    }
 
     /// The connection that answers a contact asked on `contact`
     /// ([`super::contact_route`]).
@@ -1392,6 +1416,10 @@ pub struct QueueStats {
     /// How sources were reached when a contact route failed, and what
     /// copies merged in brought (aMule-org #2491).
     pub routes: RouteStats,
+    /// The payload received, by connection ([`crate::statistics::SessionTraffic`]).
+    pub traffic_down: crate::statistics::SessionTraffic,
+    /// And sent: the uploader's, filled in by the downloader (zero here).
+    pub traffic_up: crate::statistics::SessionTraffic,
 }
 
 /// The statistics' Source Contact Routes (Session) node (aMule-org #2491).
@@ -1496,6 +1524,8 @@ pub struct DownloadQueue {
     active_since: Option<Instant>,
     rng: u64,
     received: u64,
+    /// [`QueueStats::traffic`].
+    traffic: crate::statistics::SessionTraffic,
     /// The file each peer was last asked for (`m_reqfile`): its sources of
     /// other files are "asked for another file" (A4AF).
     asked_file: HashMap<SocketAddr, Md4Hash>,
@@ -1590,6 +1620,7 @@ impl DownloadQueue {
             active_since: None,
             rng: seed,
             received: 0,
+            traffic: Default::default(),
             asked_file: HashMap::new(),
         }
     }
@@ -2942,6 +2973,8 @@ impl DownloadQueue {
             gained_origin: self.gained_origin,
             sx: self.sx,
             routes: self.routes,
+            traffic_down: self.traffic,
+            traffic_up: Default::default(),
         }
     }
 
@@ -4774,6 +4807,13 @@ impl DownloadQueue {
                         (r.start / ed2k_types::ed2k::PARTSIZE).min(u16::MAX.into()) as u16;
                     s.received += r.end - r.start;
                     self.received += r.end - r.start;
+                    let low_ids = self.config.ours.id < 0x0100_0000 && s.endpoint.low_id.is_some();
+                    self.traffic.add(
+                        s.connection,
+                        low_ids,
+                        s.endpoint.addr.is_ipv6(),
+                        r.end - r.start,
+                    );
                 }
                 Event::SourcesRequested => {
                     e.last_sources_asked = Some(now);

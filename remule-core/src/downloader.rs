@@ -1329,7 +1329,9 @@ pub async fn run_with(
                         .flat_map(|ep| queue.add_source(file, ep, origin, now))
                         .collect(),
                     Some(Command::Progress(reply)) => {
-                        let _ = reply.send((queue.progress(), queue.stats()));
+                        let mut stats = queue.stats();
+                        stats.traffic_up = uploader.as_ref().map_or_else(Default::default, |u| u.traffic());
+                        let _ = reply.send((queue.progress(), stats));
                         Vec::new()
                     }
                     Some(Command::Browse { id, addr, user, obfuscate }) => match uploader.as_mut() {

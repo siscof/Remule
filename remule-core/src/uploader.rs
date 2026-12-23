@@ -157,6 +157,8 @@ pub struct Uploader {
     idle_timeout: Duration,
     /// Bytes sent, and over the last rate window.
     sent_total: u64,
+    /// [`Uploader::traffic`].
+    traffic: crate::statistics::SessionTraffic,
     window: (Instant, u64),
     rate: u64,
     /// The banned peers, shared with the rest of the client.
@@ -273,6 +275,7 @@ impl Uploader {
             callbacks: HashMap::new(),
             idle_timeout: CONNECTION_TIMEOUT,
             sent_total: 0,
+            traffic: Default::default(),
             window: (Instant::now(), 0),
             rate: 0,
             bans: Arc::default(),
@@ -691,6 +694,11 @@ impl Uploader {
     /// Bytes uploaded since start.
     pub fn sent_total(&self) -> u64 {
         self.sent_total
+    }
+
+    /// The payload sent, by connection.
+    pub fn traffic(&self) -> crate::statistics::SessionTraffic {
+        self.traffic
     }
 
     /// Whether `conn` is one of ours.
@@ -1145,6 +1153,10 @@ impl Uploader {
                         send.extend(p.session.block_packets(b, &data, self.rate as u32, &name));
                         self.sent_total += n;
                         self.window.1 += n;
+                        let low_ids = self.ours.id < 0x0100_0000
+                            && p.session.peer().is_some_and(|h| h.id < 0x0100_0000);
+                        let ipv6 = remule_net::unmap(SocketAddr::new(p.ip, 0)).is_ipv6();
+                        self.traffic.add(p.connection, low_ids, ipv6, n);
                         // Credits by the hello's hash (none without one).
                         if let Some(c) = self.credits.as_mut() {
                             let who = p.session.peer().map_or(p.user_hash, |h| h.user_hash);

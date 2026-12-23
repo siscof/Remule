@@ -20,6 +20,35 @@ use std::time::{Duration, Instant};
 
 pub use ed2k_formats::statistics_dat::Totals;
 
+/// The session's payload by how its connection came about
+/// (`AddSessionTrafficUpload` / `AddSessionTrafficDownload`), one each way:
+/// between two LowIDs, over a connection NAT traversal made
+/// (aMule-org #2957: a HighID that wakes our LowID through a cross-server
+/// callback counts here, not as LowID to LowID), and over IPv6.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionTraffic {
+    pub low_id_to_low_id: u64,
+    pub nat_traversal: u64,
+    pub ipv6: u64,
+}
+
+impl SessionTraffic {
+    /// `bytes` of payload over a connection whose route is `connection`
+    /// ([`crate::download_queue::connection_route`]), `low_ids` when both
+    /// sides have a LowID, `ipv6` when it runs over IPv6.
+    pub fn add(&mut self, connection: u8, low_ids: bool, ipv6: bool, bytes: u64) {
+        if low_ids {
+            self.low_id_to_low_id += bytes;
+        }
+        if crate::download_queue::connection_route::is_nat_traversal(connection) {
+            self.nat_traversal += bytes;
+        }
+        if ipv6 || connection & crate::download_queue::connection_route::IPV6 != 0 {
+            self.ipv6 += bytes;
+        }
+    }
+}
+
 /// How often the totals are saved when they changed (`OnCoreTimer`).
 pub const SAVE_EVERY: Duration = Duration::from_secs(60);
 
@@ -219,6 +248,32 @@ mod tests {
         assert_eq!(
             s.ratios(),
             (Some("1 : 1.00".to_owned()), Some("1 : 5.00".to_owned()))
+        );
+    }
+
+    /// Each counter by its own rule: NAT traversal by the connection
+    /// route (a direct UDP callback only over uTP or QUIC), IPv6 by the
+    /// address or the route's bit.
+    #[test]
+    fn session_traffic_by_connection() {
+        use crate::download_queue::connection_route as r;
+        let nat: Vec<u8> = (0..=14).filter(|&x| r::is_nat_traversal(x)).collect();
+        assert_eq!(nat, [6, 7, 8, 12, 13, 14]);
+        assert!(r::is_nat_traversal(r::DIRECT_UDP_CALLBACK | r::UTP));
+        assert!(r::is_nat_traversal(r::ANSWERED_DIRECT_CALLBACK | r::QUIC));
+        assert!(!r::is_nat_traversal(r::SERVER_CALLBACK | r::UTP | r::IPV6));
+        let mut t = SessionTraffic::default();
+        t.add(r::SERVER_CALLBACK, true, false, 10);
+        t.add(r::ANSWERED_NATT_CALLBACK, false, false, 100);
+        t.add(r::DIAL | r::IPV6, false, false, 1000);
+        t.add(r::INBOUND, false, true, 10000);
+        assert_eq!(
+            t,
+            SessionTraffic {
+                low_id_to_low_id: 10,
+                nat_traversal: 100,
+                ipv6: 11000
+            }
         );
     }
 }

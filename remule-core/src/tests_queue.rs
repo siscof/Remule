@@ -5310,4 +5310,14 @@ fn under_require_a_cross_server_source_waits_for_its_answer() {
         matches!(&d[..], [Action::ConnectUtp { obfuscate_for: Some(k), .. }] if *k == Md4Hash([0x55; 16])),
         "{d:?}"
     );
+    // Named by its route (aMule-org #2975).
+    use crate::download_queue::connection_route as cr;
+    let dialled = q
+        .source_peers()
+        .into_iter()
+        .find(|p| p.state == SourceState::Connecting);
+    assert_eq!(
+        dialled.map(|p| p.connection_route),
+        Some(cr::FOREIGN_SERVER_CALLBACK | cr::UTP)
+    );
 }

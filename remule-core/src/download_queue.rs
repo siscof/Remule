@@ -1838,7 +1838,16 @@ impl DownloadQueue {
         now: Instant,
     ) -> Vec<Action> {
         let server = self.config.server.map(|(a, _)| a);
-        self.dial_low_id(server, low_id, udp, hash, crypt, false, now)
+        self.dial_low_id(
+            server,
+            low_id,
+            udp,
+            hash,
+            crypt,
+            false,
+            connection_route::SERVER_HOLE_PUNCH,
+            now,
+        )
     }
 
     /// A cross-server callback's answer: the LowID source `low_id` of
@@ -1852,7 +1861,17 @@ impl DownloadQueue {
         crypt: Option<u8>,
         now: Instant,
     ) -> Vec<Action> {
-        self.dial_low_id(Some(server), low_id, udp, hash, crypt, false, now)
+        // Its stream is the cross-server callback's (aMule-org #2975).
+        self.dial_low_id(
+            Some(server),
+            low_id,
+            udp,
+            hash,
+            crypt,
+            false,
+            connection_route::FOREIGN_SERVER_CALLBACK,
+            now,
+        )
     }
 
     /// A firewalled Kad source reached by a NAT-T rendezvous: dialled over
@@ -1983,7 +2002,16 @@ impl DownloadQueue {
         now: Instant,
     ) -> Vec<Action> {
         let server = self.config.server.map(|(a, _)| a);
-        self.dial_low_id(server, low_id, udp, hash, crypt, true, now)
+        self.dial_low_id(
+            server,
+            low_id,
+            udp,
+            hash,
+            crypt,
+            true,
+            connection_route::SERVER_HOLE_PUNCH,
+            now,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1995,6 +2023,7 @@ impl DownloadQueue {
         hash: Md4Hash,
         crypt: Option<u8>,
         replace: bool,
+        route: u8,
         now: Instant,
     ) -> Vec<Action> {
         let Some(id) = self
@@ -2034,8 +2063,9 @@ impl DownloadQueue {
         s.state = SourceState::Connecting;
         s.last_asked = Some(now);
         s.punch_rounds = 0;
-        // The redial a server hole punch asked for.
-        s.connection = connection_route::SERVER_HOLE_PUNCH
+        // The redial a server hole punch, or a cross-server callback,
+        // asked for.
+        s.connection = route
             | connection_route::UTP
             | if udp.is_ipv6() {
                 connection_route::IPV6

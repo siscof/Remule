@@ -370,6 +370,7 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         | Report::KadFirewallAck { .. }
         | Report::UdpCheckEnded { .. }
         | Report::BuddySlotsFull(_)
+        | Report::PublicIpAgreed(_)
         | Report::UdpCheckRequested { .. }
         | Report::ChatMessage { .. }
         | Report::Ipv6Hello { .. }
@@ -3110,6 +3111,15 @@ pub async fn run(
                         lock_chats(&chats).add_captcha_result(*user, *status, unix_now());
                     }
                     _ => {}
+                }
+                // `SetPublicIP` from the peers' answers, while nothing else
+                // gave one.
+                if let Report::PublicIpAgreed(ip) = &r {
+                    if public_ip.is_none() {
+                        info!("[{:>5}s] two /16 networks of peers confirm our IP {ip}", start.elapsed().as_secs());
+                        public_ip = Some(*ip);
+                        server_stats.public_ip_changed(*ip, u64::from(unix_now()), &mut server_list);
+                    }
                 }
                 if let Report::PeerServer(a) = &r {
                     if c.add_servers_from_client

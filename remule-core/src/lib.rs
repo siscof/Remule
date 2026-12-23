@@ -45,6 +45,7 @@ pub mod mojibake;
 pub mod natt_punch;
 pub mod obfuscation;
 pub mod part_file;
+pub mod public_ip;
 pub mod publish;
 pub mod quic_caps;
 pub mod share_exclude;

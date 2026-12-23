@@ -217,6 +217,9 @@ impl Seeder {
                     data,
                 })]
             }
+            PeerPacket::PublicIpReq => {
+                vec![packets::public_ip_answer(Ipv4Addr::new(203, 0, 113, 200))]
+            }
             _ => Vec::new(),
         }
     }
@@ -2031,6 +2034,55 @@ fn an_unanswered_buddy_callback_is_retried_within_the_round() {
     assert!(at[1] - at[0] >= 65 && at[1] - at[0] <= 67, "{at:?}");
     assert!(at[2] - at[1] <= 2, "another buddy at once: {at:?}");
     assert!(at[3] - at[2] >= 65 && at[3] - at[2] <= 67, "{at:?}");
+}
+
+/// With no public IP while on a server, each IPv4 source is asked which
+/// IP it sees us at (`OP_PUBLICIP_REQ`); the answers of two /16s agreeing
+/// make it ours (aMule-org #2573), and then nobody is asked.
+#[test]
+fn two_sources_in_two_slash_16s_tell_us_our_ip() {
+    let dir = TempDir::new("q-public-ip");
+    let d = Arc::new(data(SIZE, 21));
+    let h = Arc::new(hashes(&d));
+    let mut c = config(&dir);
+    c.server = Some(("198.51.100.50:4661".parse().unwrap(), false));
+    let mut q = DownloadQueue::new(c);
+    assert!(q.add_file(PartFile::create(&dir.temp(), "ip.bin", h.ed2k, SIZE).unwrap()));
+    let mut w = World::new(q);
+    let us = Ipv4Addr::new(203, 0, 113, 200);
+    let agreed = |w: &World| {
+        w.reports
+            .iter()
+            .filter(|r| **r == Report::PublicIpAgreed(us))
+            .count()
+    };
+    // They queue us: no download ends the connections.
+    let mut one = Seeder::new(
+        Ipv4Addr::new(203, 0, 113, 9),
+        4662,
+        d.clone(),
+        h.clone(),
+        PartStatus::Complete,
+    );
+    one.queue_first = true;
+    w.add_seeder(one.clone());
+    w.add_source(h.ed2k, one.endpoint());
+    for _ in 0..5 {
+        w.tick();
+    }
+    assert_eq!(agreed(&w), 0, "one /16 is not enough");
+    let mut two = Seeder::new(
+        Ipv4Addr::new(8, 8, 4, 4),
+        4662,
+        d.clone(),
+        h.clone(),
+        PartStatus::Complete,
+    );
+    two.queue_first = true;
+    w.add_seeder(two.clone());
+    w.add_source(h.ed2k, two.endpoint());
+    w.tick_until(20, |w| agreed(w) == 1);
+    assert_eq!(w.q.config().our_public_ip, Some(us));
 }
 
 /// A Kad source that takes UDP but not TCP (type 6, direct callback flag

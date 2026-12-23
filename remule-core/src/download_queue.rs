@@ -851,6 +851,9 @@ pub enum Report {
     Chat(String),
     /// Any other line aMule writes to its log (a peer browsing our shares).
     Log(String),
+    /// Two /16s of peers agree on our public IP, which we knew none of
+    /// (aMule-org #2573): it is ours from now on (`SetPublicIP`).
+    PublicIpAgreed(Ipv4Addr),
     /// Every buddy slot we serve is taken or offered (`true`), or one is
     /// free again: Kad makes buddy offers only while one is
     /// ([`crate::buddy`], aMule-org #2457).
@@ -1155,6 +1158,10 @@ pub struct QueueStats {
 #[derive(Debug)]
 pub struct DownloadQueue {
     config: QueueConfig,
+    /// Peers' answers to `OP_PUBLICIP_REQ`, while we know no public IP,
+    /// and the connections we asked (aMule-org #2573).
+    public_ip_votes: crate::public_ip::PublicIpVotes,
+    ip_asked: std::collections::HashSet<ConnId>,
     /// `CServerCallbackRequests` (aMule-org #2617): the sources we asked
     /// our server to have call us (`OP_CALLBACKREQUEST`), and when; each
     /// kept until it connects or [`SERVER_CALLBACK_WAIT`] passes.
@@ -1264,6 +1271,8 @@ impl DownloadQueue {
         let seed = u64::from_le_bytes(config.ours.user_hash.0[..8].try_into().unwrap()) | 1;
         DownloadQueue {
             config,
+            public_ip_votes: Default::default(),
+            ip_asked: Default::default(),
             server_callbacks: Vec::new(),
             asks: HashMap::new(),
             aich_waiting: Vec::new(),
@@ -1741,6 +1750,9 @@ impl DownloadQueue {
     }
 
     pub fn set_our_id(&mut self, id: u32, public_ip: Option<Ipv4Addr>) {
+        if (id, public_ip) != (self.config.ours.id, self.config.our_public_ip) {
+            self.public_ip_votes.reset();
+        }
         self.config.ours.id = id;
         self.config.our_public_ip = public_ip;
     }
@@ -3529,6 +3541,22 @@ impl DownloadQueue {
             return out;
         };
         match PeerPacket::parse(packet, session.parse_context()) {
+            // `ProcessPublicIPAnswer`: only an answer we asked for, while
+            // we still know no IP; two /16s must agree.
+            Ok(PeerPacket::PublicIpAnswer(ip)) => {
+                let asked = self.ip_asked.remove(&conn);
+                let answerer = self
+                    .source_of(conn)
+                    .map(|id| self.sources[&id].endpoint.addr.ip());
+                if let (true, None, Some(ip), Some(IpAddr::V4(from))) =
+                    (asked, self.config.our_public_ip, ip, answerer)
+                {
+                    if let Some(agreed) = self.public_ip_votes.add(from, ip, self.config.ours.id) {
+                        self.config.our_public_ip = Some(agreed);
+                        out.push(Action::Report(Report::PublicIpAgreed(agreed)));
+                    }
+                }
+            }
             Ok(PeerPacket::PublicIpReq) => {
                 if let Some(id) = self.source_of(conn) {
                     let ip = self.sources[&id].endpoint.addr.ip();
@@ -3987,6 +4015,19 @@ impl DownloadQueue {
                     s.endpoint.user_hash.get_or_insert(h.user_hash);
                     s.hello = Some(h.clone());
                     start_ident = self.config.identity.is_some();
+                    // No public IP from our ID, the server or Kad: an IPv4
+                    // peer is asked which it sees (`SendPublicIPRequest`,
+                    // while on a server).
+                    if self.config.our_public_ip.is_none()
+                        && self.config.server.is_some()
+                        && s.endpoint.addr.is_ipv4()
+                        && self.ip_asked.insert(conn)
+                    {
+                        out.push(Action::Send {
+                            conn,
+                            packets: vec![ed2k_peer::packets::public_ip_req()],
+                        });
+                    }
                     out.push(Action::Report(Report::PeerMet {
                         user: h.user_hash,
                         meta: crate::credits::MetaUpdate::from_hello(
@@ -4253,6 +4294,7 @@ impl DownloadQueue {
         let Some(c) = self.conns.remove(&conn) else {
             return;
         };
+        self.ip_asked.remove(&conn);
         // An AICH recovery still asked of it: another source is asked
         // (aMule-org #3019: the part was never recovered).
         if let (Some(part), Some(id)) =

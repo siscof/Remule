@@ -933,6 +933,9 @@ struct Source {
     /// the next goes with the buddy ID in the other layout
     /// (`NextBuddyIdUsesAmuleLayout`).
     callback_unanswered: bool,
+    /// Kad callbacks sent in this round: each layout of the buddy, then of
+    /// the fallback, one after the other (aMule-org #2553).
+    callback_round: u8,
     callback_other_layout: bool,
     /// Another buddy address a later Kad result gave (aMule-org #2462):
     /// tried once callbacks through the one kept went unanswered in both
@@ -971,6 +974,11 @@ struct Source {
     /// before then (`m_A4AF_list[file].timestamp`, `PURGESOURCESWAPSTOP`).
     swap_suspended_until: Option<Instant>,
 }
+
+/// A Kad callback request to the same buddy IP within a round goes this
+/// long after the last: eMule's Kad flood protection drops a second one
+/// within a minute (aMule-org #2553).
+const CALLBACK_RETRY_SAME_IP: Duration = Duration::from_secs(65);
 
 /// `PURGESOURCESWAPSTOP`: how long a peer swapped away from a file is not
 /// swapped back to it.
@@ -2757,6 +2765,7 @@ impl DownloadQueue {
                 crypt_udp: false,
                 callback_unanswered: false,
                 callback_other_layout: false,
+                callback_round: 0,
                 fallback_buddy: None,
                 punch_rounds: 0,
                 retry_at: None,
@@ -3336,7 +3345,13 @@ impl DownloadQueue {
                     }
                     continue;
                 }
-                self.asks.entry(addr).or_default().request(now);
+                let s = self.sources.get_mut(&id).unwrap();
+                // At its reask a new round starts, counted as one request
+                // to its uploader; a retry within one comes by `retry_at`.
+                if s.retry_at.take().is_none() {
+                    s.callback_round = 0;
+                    self.asks.entry(addr).or_default().request(now);
+                }
                 let s = self.sources.get_mut(&id).unwrap();
                 if s.callback_unanswered {
                     s.callback_other_layout = !s.callback_other_layout;
@@ -3359,6 +3374,24 @@ impl DownloadQueue {
                     file: ed2k_types::UInt128::from_be_bytes(s.file.0),
                     tcp_port: self.config.ours.port,
                 };
+                // `KadBuddyCallbackRetry` (aMule-org #2553): unanswered,
+                // the next of the round is asked soon, not at the next
+                // reask: the other layout, then the fallback's. eMule takes
+                // one callback request from an IP a minute, so one to the
+                // same buddy waits 65 s; another buddy is asked at once.
+                s.callback_round += 1;
+                let tries = if s.fallback_buddy.is_some() { 4 } else { 2 };
+                if s.callback_round < tries {
+                    let next_same_ip = !s.callback_other_layout || s.fallback_buddy.is_none();
+                    let next_same_ip = next_same_ip
+                        || s.fallback_buddy
+                            .is_some_and(|f| f.kad.ip() == route.kad.ip());
+                    s.retry_at = Some(if next_same_ip {
+                        now + CALLBACK_RETRY_SAME_IP
+                    } else {
+                        now
+                    });
+                }
                 // Unobfuscated: the buddy's Kad version is not known.
                 out.push(Action::SendUdp(UdpOut {
                     to: route.kad,
@@ -3730,6 +3763,10 @@ impl DownloadQueue {
         s.state = SourceState::Connected;
         s.last_asked = Some(now);
         s.callback_unanswered = false;
+        s.callback_round = 0;
+        if s.endpoint.buddy.is_some() {
+            s.retry_at = None;
+        }
         s.endpoint.user_hash.get_or_insert(hello.user_hash);
         note_udp(s, &hello, &self.config.obfuscation);
         let e = self.files.get_mut(&s.file).unwrap();

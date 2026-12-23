@@ -1963,6 +1963,67 @@ fn a_firewalled_source_is_asked_through_its_buddy() {
     w.tick_until(20, World::completed);
 }
 
+/// An unanswered Kad callback is followed within the round, not at the
+/// next reask: the other layout to the same buddy 65 s on (eMule drops a
+/// second request from an IP within a minute), then the fallback buddy at
+/// once, then its other layout; then nothing until the reask
+/// (aMule-org #2553).
+#[test]
+fn an_unanswered_buddy_callback_is_retried_within_the_round() {
+    use crate::download_queue::BuddyRoute;
+    use ed2k_kad::packets::KadPacket;
+    use ed2k_kad::search::buddy_id_other_layout;
+    use ed2k_types::UInt128;
+    let dir = TempDir::new("q-buddy-retry");
+    let d = Arc::new(data(SIZE, 21));
+    let h = Arc::new(hashes(&d));
+    let mut c = config(&dir);
+    c.reask = Duration::from_secs(30 * 60);
+    c.reachable = true;
+    let mut q = DownloadQueue::new(c);
+    assert!(q.add_file(PartFile::create(&dir.temp(), "f.bin", h.ed2k, SIZE).unwrap()));
+    let mut w = World::new(q);
+    let s = seeder_at(1, &d, &h, PartStatus::Complete);
+    let a = BuddyRoute {
+        kad: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4672),
+        id: UInt128::new(0x0102),
+    };
+    let b = BuddyRoute {
+        kad: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 8), 4672),
+        id: UInt128::new(0x0304),
+    };
+    let mut ep = s.endpoint();
+    ep.buddy = Some(a);
+    w.add_source(h.ed2k, ep);
+    ep.buddy = Some(b);
+    w.add_source(h.ed2k, ep);
+    let start = w.now;
+    let mut sent = Vec::new();
+    for _ in 0..400 {
+        w.tick();
+        for u in w.udp.drain(..) {
+            if let Ok(KadPacket::CallbackReq { buddy_id, .. }) = KadPacket::parse(&u.payload) {
+                sent.push(((w.now - start).as_secs(), u.to, buddy_id));
+            }
+        }
+    }
+    let at: Vec<u64> = sent.iter().map(|s| s.0).collect();
+    let to: Vec<(SocketAddrV4, UInt128)> = sent.iter().map(|s| (s.1, s.2)).collect();
+    assert_eq!(
+        to,
+        [
+            (a.kad, a.id),
+            (a.kad, buddy_id_other_layout(a.id)),
+            (b.kad, b.id),
+            (b.kad, buddy_id_other_layout(b.id)),
+        ],
+        "{sent:?}"
+    );
+    assert!(at[1] - at[0] >= 65 && at[1] - at[0] <= 67, "{at:?}");
+    assert!(at[2] - at[1] <= 2, "another buddy at once: {at:?}");
+    assert!(at[3] - at[2] >= 65 && at[3] - at[2] <= 67, "{at:?}");
+}
+
 /// A Kad source that takes UDP but not TCP (type 6, direct callback flag
 /// set): not connected to; asked over UDP to connect to us
 /// (`OP_DIRECTCALLBACKREQ`: our TCP port, user hash, connect options),

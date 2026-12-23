@@ -782,6 +782,7 @@ fn ec_status(i: EcInputs<'_>) -> Status {
             .map(|(sf, n)| (sf, n as u64))
             .collect(),
         sources_gained_origin: q.gained_origin,
+        source_exchange: q.sx,
         // Set by the caller, with the clients (`ClientsView::into_status`).
         upload_queue: 0,
         banned: i.c.bans.count(i.now) as u32,
@@ -4451,6 +4452,7 @@ pub async fn run(
                             found_sources: view.sources.into(),
                             source_origins: view.source_origins.clone(),
                             sources_gained_origin: view.sources_gained_origin,
+                            source_exchange: view.source_exchange,
                             clients: {
                                 // Each peer once (an upload slot or a place in
                                 // the queue and a source are one client).

@@ -1320,19 +1320,18 @@ impl Uploader {
                             .peer()
                             .and_then(|h| h.mod_misc_options)
                             .unwrap_or(0);
-                        // An SX1 request from a peer without SX1.
-                        if version > 0 || m1.source_exchange1_version > 0 {
-                            out.push(Action::Report(Report::SourcesWanted {
-                                conn,
-                                user: p.user_hash,
-                                file: hash,
-                                version,
-                                peer_sx2: m2.source_exchange2,
-                                peer_sx1: m1.source_exchange1_version,
-                                peer_mod_misc,
-                                up_parts: p.up_parts.clone(),
-                            }));
-                        }
+                        // The download side refuses an SX1 request from a
+                        // peer without SX1, and counts it (aMule-org #2500).
+                        out.push(Action::Report(Report::SourcesWanted {
+                            conn,
+                            user: p.user_hash,
+                            file: hash,
+                            version,
+                            peer_sx2: m2.source_exchange2,
+                            peer_sx1: m1.source_exchange1_version,
+                            peer_mod_misc,
+                            up_parts: p.up_parts.clone(),
+                        }));
                     }
                 }
             }

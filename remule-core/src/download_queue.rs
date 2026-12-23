@@ -1256,6 +1256,33 @@ pub struct QueueStats {
     /// Sources this session that turned up on a channel beyond the one
     /// they were first seen on (aMule-org #2501, `AdoptSourceOrigins`).
     pub gained_origin: u64,
+    /// The source requests peers sent us this session.
+    pub sx: SxStats,
+}
+
+/// The source requests peers sent us, and what they got (aMule-org #2500,
+/// the statistics' Source Exchange node).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SxStats {
+    /// Received, whatever they got.
+    pub requests: u64,
+    /// Answered with sources.
+    pub answered: u64,
+    /// Not answered: asked again too soon.
+    pub too_soon: u64,
+    /// Not answered: no source worth passing on.
+    pub no_sources: u64,
+    /// Not answered: a file we do not download.
+    pub unknown_file: u64,
+    /// Not answered: an SX1 request from a peer without SX1.
+    pub unsupported: u64,
+    /// The sources sent, in all.
+    pub sources_sent: u64,
+    /// The answers in the extended format (ExtSX), and their sources.
+    pub extended_answers: u64,
+    pub extended_sources: u64,
+    /// LowID sources sent with a buddy route.
+    pub low_id_buddy_sources: u64,
 }
 
 /// The queue.
@@ -1268,6 +1295,8 @@ pub struct DownloadQueue {
     ip_asked: std::collections::HashSet<ConnId>,
     /// [`QueueStats::gained_origin`].
     gained_origin: u64,
+    /// [`QueueStats::sx`].
+    sx: SxStats,
     /// When each peer last had its source request answered or refused as
     /// too soon (`GetLastSrcReqTime`).
     src_requests: HashMap<Md4Hash, Instant>,
@@ -1386,6 +1415,7 @@ impl DownloadQueue {
             public_ip_votes: Default::default(),
             ip_asked: Default::default(),
             gained_origin: 0,
+            sx: SxStats::default(),
             crypt_reasks: Vec::new(),
             src_requests: HashMap::new(),
             server_callbacks: Vec::new(),
@@ -2754,6 +2784,7 @@ impl DownloadQueue {
             sources: self.sources.len(),
             by_origin,
             gained_origin: self.gained_origin,
+            sx: self.sx,
         }
     }
 
@@ -3201,7 +3232,16 @@ impl DownloadQueue {
         else {
             return None;
         };
-        let e = self.files.get(file).filter(|e| !e.done && !e.stopped)?;
+        self.sx.requests += 1;
+        // An SX1 request from a peer without SX1.
+        if *version == 0 && *peer_sx1 == 0 {
+            self.sx.unsupported += 1;
+            return None;
+        }
+        let Some(e) = self.files.get(file).filter(|e| !e.done && !e.stopped) else {
+            self.sx.unknown_file += 1;
+            return None;
+        };
         let n = ed2k_peer::part_status::part_count(e.file.size()) as usize;
         if up_parts
             .as_ref()
@@ -3223,6 +3263,7 @@ impl DownloadQueue {
             .get(user)
             .is_some_and(|t| now.saturating_duration_since(*t) + CONNECTION_LATENCY <= interval)
         {
+            self.sx.too_soon += 1;
             return None;
         }
         self.src_requests.insert(*user, now);
@@ -3254,12 +3295,18 @@ impl DownloadQueue {
                 };
                 if r.should_offer(skips, natt) {
                     answer.add(&r);
+                    if r.is_low_id() && (r.buddy_port != 0 || r.buddy_id.is_some()) {
+                        self.sx.low_id_buddy_sources += 1;
+                    }
                 }
                 if answer.is_full() {
                     break;
                 }
             }
-            return answer.finish();
+            let sent = answer.len() as u64;
+            let p = answer.finish();
+            self.count_answer(p.is_some(), sent, true);
+            return p;
         }
         let mut answer = AnswerBuilder::new(*file, *peer_sx2, *peer_sx1, *version);
         for s in self.sources.values().filter(|s| s.file == *file) {
@@ -3284,7 +3331,24 @@ impl DownloadQueue {
                 break;
             }
         }
-        answer.finish()
+        let sent = answer.len() as u64;
+        let p = answer.finish();
+        self.count_answer(p.is_some(), sent, false);
+        p
+    }
+
+    /// An answer built: sent with `sent` sources, or none to send.
+    fn count_answer(&mut self, answered: bool, sent: u64, extended: bool) {
+        if !answered {
+            self.sx.no_sources += 1;
+            return;
+        }
+        self.sx.answered += 1;
+        self.sx.sources_sent += sent;
+        if extended {
+            self.sx.extended_answers += 1;
+            self.sx.extended_sources += sent;
+        }
     }
 
     /// A source worth passing on (`CreateSrcInfoPacket`): it sends to us

@@ -56,7 +56,8 @@ fn the_tree_is_amules_nodes_in_amules_order() {
             "Kad receiver keys",
             "Servers",
             "Shared Files",
-            "Kad Buddies"
+            "Kad Buddies",
+            "Diagnostics"
         ]
     );
     // Transfer's children by their sort IDs, highest first.
@@ -360,6 +361,14 @@ fn clients_and_source_origins_are_counted() {
     let t = tree(&d, 0);
     // aMule-org #2501: beside Found Sources, not among its children.
     assert_eq!(val(find(&t, "sources_gained_origin").unwrap()).as_int(), 2);
+    // aMule-org #2500: Diagnostics, the source requests peers sent us.
+    let x = find(&t, "source_exchange").unwrap();
+    assert_eq!(labels(x).len(), 10);
+    assert_eq!(labels(x)[0], "Requests Received: %s");
+    assert_eq!(
+        val(find(&t, "source_exchange_too_soon").unwrap()).as_int(),
+        0
+    );
     let clients = find(&t, "clients").unwrap();
     assert_eq!(
         labels(clients),

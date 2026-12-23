@@ -71,6 +71,8 @@ pub struct TreeData {
     /// Sources that turned up on another channel this session
     /// (aMule-org #2501).
     pub sources_gained_origin: u64,
+    /// The source requests peers sent us (aMule-org #2500).
+    pub source_exchange: remule_core::download_queue::SxStats,
     /// Every client's software and version.
     pub clients: Vec<ClientSoft>,
     /// Sources sending us data.
@@ -1063,6 +1065,74 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
         downloads.children.insert(at, gained);
     }
 
+    // `Diagnostics` (aMule-org #2500): the source requests peers sent us
+    // and what they got.
+    let mut diagnostics = ids.node("Diagnostics", Some("diagnostics"), Vec::new());
+    let mut exchange = ids.node(
+        "Source Exchange (Session)",
+        Some("source_exchange"),
+        Vec::new(),
+    );
+    let x = &d.source_exchange;
+    for (label, key, n) in [
+        (
+            "Requests Received: %s",
+            "source_exchange_requests",
+            x.requests,
+        ),
+        (
+            "Requests Answered: %s",
+            "source_exchange_answered",
+            x.answered,
+        ),
+        (
+            "Not Answered, Asked Too Soon: %s",
+            "source_exchange_too_soon",
+            x.too_soon,
+        ),
+        (
+            "Not Answered, No Sources to Give: %s",
+            "source_exchange_no_sources",
+            x.no_sources,
+        ),
+        (
+            "Not Answered, Unknown File: %s",
+            "source_exchange_unknown_file",
+            x.unknown_file,
+        ),
+        (
+            "Not Answered, Unsupported Version: %s",
+            "source_exchange_unsupported",
+            x.unsupported,
+        ),
+        (
+            "Sources Sent: %s",
+            "source_exchange_sources_sent",
+            x.sources_sent,
+        ),
+        (
+            "Extended Answers Sent: %s",
+            "source_exchange_extended_answers",
+            x.extended_answers,
+        ),
+        (
+            "Extended Sources Sent: %s",
+            "source_exchange_extended_sources",
+            x.extended_sources,
+        ),
+        (
+            "LowID Sources Sent With a Buddy Route: %s",
+            "source_exchange_lowid_routed_sources",
+            x.low_id_buddy_sources,
+        ),
+    ] {
+        exchange
+            .children
+            .push(ids.node(label, Some(key), counter(n)));
+    }
+    diagnostics.children.push(exchange);
+    root.children.push(diagnostics);
+
     ids.number_new(&mut root);
     root.tag(cap.wrapping_sub(1)).expect("the root is visible")
 }
@@ -1153,6 +1223,7 @@ impl TreeTrack {
             found_sources: now.found_sources,
             source_origins: now.source_origins,
             sources_gained_origin: now.sources_gained_origin,
+            source_exchange: now.source_exchange,
             clients: now.clients,
             active_downloads: now.active_downloads,
             clients_filtered: now.clients_filtered,
@@ -1220,6 +1291,8 @@ pub struct Moment {
     pub source_origins: Vec<(u8, u64)>,
     /// Sources that turned up on another channel this session.
     pub sources_gained_origin: u64,
+    /// The source requests peers sent us.
+    pub source_exchange: remule_core::download_queue::SxStats,
     /// Every client: its software and version (`AddKnownClient`, or
     /// `AddUnknownClient` for `SO_UNKNOWN`).
     pub clients: Vec<ClientSoft>,

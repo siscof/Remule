@@ -5043,6 +5043,36 @@ fn a_source_request_is_answered_from_our_sources() {
     assert_eq!(records[0].port, at.port());
     // A peer that does not skip unknown tags gets no user hash.
     assert_eq!(records[0].user_hash, None);
+
+    // An SX1 request from a peer without SX1.
+    let old = Report::SourcesWanted {
+        conn: 99,
+        user: Md4Hash([6; 16]),
+        file: h.ed2k,
+        version: 0,
+        peer_sx2: false,
+        peer_sx1: 0,
+        peer_mod_misc: 0,
+        up_parts: None,
+    };
+    assert!(w.q.answer_sources(&old, now).is_none());
+    // aMule-org #2500: what every request got, counted.
+    use crate::download_queue::SxStats;
+    assert_eq!(
+        w.q.stats().sx,
+        SxStats {
+            requests: 8,
+            answered: 4,
+            too_soon: 1,
+            no_sources: 1,
+            unknown_file: 1,
+            unsupported: 1,
+            sources_sent: 4,
+            extended_answers: 1,
+            extended_sources: 1,
+            low_id_buddy_sources: 0,
+        }
+    );
 }
 
 /// aMule-org #2497: a source found again on another channel merges into

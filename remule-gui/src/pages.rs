@@ -2033,6 +2033,9 @@ impl App {
             ui.label("No comments yet.");
             return;
         }
+        if let Some(text) = crate::details::rating_breakdown(&f.comments) {
+            ui.label(format!("Ratings: {text}"));
+        }
         egui::ScrollArea::vertical()
             .id_salt("comments")
             .auto_shrink([false, false])
@@ -6962,7 +6965,6 @@ mod result_colour_tests {
 #[cfg(test)]
 mod result_filter_tests {
     use super::{cancelled, named_program, reported_fake, result_passes};
-
     /// aMule-org #3006: cancelled, not queued again.
     #[test]
     fn only_cancelled_files_hidden_as_cancelled() {

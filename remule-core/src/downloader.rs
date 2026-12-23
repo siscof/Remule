@@ -575,11 +575,9 @@ async fn natt_dial(t: NattTarget) -> Option<(Box<dyn PeerIo>, &'static str)> {
             .quic(&p, Instant::now()),
         _ => Quic::Unknown,
     };
-    // uTP rides IPv4 only: an IPv6 dial is QUIC's.
-    let (quic_ok, utp_ok) = (
-        t.quic.is_some() && t.dial.is_some(),
-        t.utp.is_some() && t.addr.is_ipv4(),
-    );
+    // An IPv6 dial follows an IPv4 one's order, uTP included (aMule-org
+    // #2963).
+    let (quic_ok, utp_ok) = (t.quic.is_some() && t.dial.is_some(), t.utp.is_some());
     let peer_known = t.peer.is_some();
     let utp_first = t
         .dial

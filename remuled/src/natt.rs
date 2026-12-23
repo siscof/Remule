@@ -162,7 +162,10 @@ pub fn handoff_refusal(
         _ if !remule_core::download_queue::is_global_ipv6(*at.ip()) => Some("not a global IPv6"),
         _ if refused => Some("the peer is filtered or banned"),
         _ if !own_v6 => Some("no IPv6 of our own to name"),
-        _ if shared & ed2k_peer::natt::transport::QUIC == 0 => Some("QUIC is not shared"),
+        // Either transport will do over IPv6 (aMule-org #2963).
+        _ if shared & (ed2k_peer::natt::transport::QUIC | ed2k_peer::natt::transport::UTP) == 0 => {
+            Some("no transport is shared")
+        }
         _ if required && !keyed => Some("nothing to key it with, which we require"),
         _ => None,
     }
@@ -2192,10 +2195,12 @@ mod tests {
         .is_some());
         assert!(handoff_refusal(at, true, true, QUIC, false, false).is_some());
         assert!(handoff_refusal(at, false, false, QUIC, false, false).is_some());
-        assert!(
-            handoff_refusal(at, false, true, UTP, false, false).is_some(),
+        assert_eq!(
+            handoff_refusal(at, false, true, UTP, false, false),
+            None,
             "uTP alone"
         );
+        assert!(handoff_refusal(at, false, true, 0, false, false).is_some());
         assert!(
             handoff_refusal(at, false, true, QUIC, true, false).is_some(),
             "required, no key"
@@ -2232,7 +2237,8 @@ mod tests {
 
     /// From a forwarded request's bytes: the requester's IPv6 element
     /// read, the endpoint vouched with its key, five IPv6 punches, the
-    /// handoff owed, its frame; a uTP-only requester gets none.
+    /// handoff owed, its frame naming both transports; a uTP-only requester
+    /// gets one too (aMule-org #2963), one sharing neither none.
     #[test]
     fn a_handoff_from_a_forwarded_request() {
         use ed2k_peer::natt::{handoff_frame, transport, Rendezvous};
@@ -2273,7 +2279,10 @@ mod tests {
         );
         assert_eq!(
             (&f[..4], f[2 + 22]),
-            (&[0xB2u8, 0x11, 1, 0x07][..], transport::QUIC)
+            (
+                &[0xB2u8, 0x11, 1, 0x07][..],
+                transport::QUIC | transport::UTP
+            )
         );
         let utp_only = Rendezvous {
             connect_options: 0x81,
@@ -2283,6 +2292,11 @@ mod tests {
         let mut h = HolePunch::default();
         assert!(h
             .serve_handoff(&utp_only, |_| false, true, served, false, t)
+            .is_ok());
+        let mut h = HolePunch::default();
+        let quic_only = served_natt_transports(false, true);
+        assert!(h
+            .serve_handoff(&utp_only, |_| false, true, quic_only, false, t)
             .is_err());
         assert!(
             h.serve_handoff(&request, |_| false, false, served, false, t)

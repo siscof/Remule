@@ -850,3 +850,83 @@ fn an_0xad_brings_the_fields_for_a_kad_callback() {
     let (_, work) = f.packet(7, plain(), t3 + Duration::from_secs(1));
     assert_eq!(work, dialled(None));
 }
+
+/// Requiring obfuscation, a callback without the requester's hash is not
+/// dialled plain: through a buddy that does not relay the fields it waits
+/// 3 s for an `0xAD`, through one that does (bit 12) it is dropped
+/// (aMule-org #2952).
+#[test]
+fn requiring_obfuscation_a_callback_waits_for_its_fields() {
+    use ed2k_peer::hello::{CryptSettings, MiscOptions2};
+    use ed2k_peer::natt::KadCallbackCrypt;
+    use ed2k_peer::packets::reask_callback_tcp;
+    use ed2k_types::kad::CallbackRequester;
+    let t0 = Instant::now();
+    let mut o = ours();
+    o.misc2 = Some(MiscOptions2::amule(
+        0,
+        CryptSettings {
+            supported: true,
+            requested: true,
+            required: true,
+        },
+    ));
+    let file = Md4Hash([7; 16]);
+    let requester = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 4711);
+    let fields = CallbackRequester::new(0x07, Md4Hash([0x5A; 16])).unwrap();
+    let our_buddy_id = UInt128::new(u128::MAX) ^ UInt128::new(5);
+    let linked = |relays: bool| {
+        let mut f = Buddies::new(o.clone());
+        f.set_kad_id(Some(UInt128::new(5)));
+        let buddy = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4662);
+        f.offer(buddy, 4672, Md4Hash([0x22; 16]), 0, 7, t0);
+        let mut answer = Hello::amule(Md4Hash([0x22; 16]), 0x0700_A8C0, 4662, "buddy");
+        answer.mod_misc_options =
+            relays.then_some(crate::downloader::MOD_MISCOPT_KADCALLBACK_CRYPT);
+        f.packet(7, wire(answer.to_hello_answer().unwrap()), t0);
+        f
+    };
+    let plain = || {
+        wire(callback(&BuddyCallback {
+            buddy_id: our_buddy_id,
+            file,
+            ip: *requester.ip(),
+            tcp_port: requester.port(),
+            requester: None,
+            tail: Vec::new(),
+        }))
+    };
+    let ad = || {
+        let f = KadCallbackCrypt {
+            requester: fields,
+            file,
+            tcp_port: requester.port(),
+        };
+        wire(reask_callback_tcp(
+            SocketAddrV4::new(*requester.ip(), 4672),
+            &f.ping(),
+        ))
+    };
+
+    let mut f = linked(false);
+    assert!(f.packet(7, plain(), t0).1.is_empty(), "held");
+    let (_, work) = f.packet(7, ad(), t0 + Duration::from_secs(2));
+    assert_eq!(
+        work,
+        vec![ForUploader::CallBack {
+            addr: requester,
+            file,
+            requester: Some(fields),
+        }]
+    );
+    // No `0xAD` within 3 s: let go, and counted.
+    let t1 = t0 + Duration::from_secs(30);
+    assert!(f.packet(7, plain(), t1).1.is_empty());
+    f.tick(t1 + Duration::from_secs(4));
+    assert_eq!(f.view(t1).stats.own_callbacks_without_fields, 1);
+    assert!(f.packet(7, ad(), t1 + Duration::from_secs(5)).1.is_empty());
+
+    let mut f = linked(true);
+    assert!(f.packet(7, plain(), t0).1.is_empty());
+    assert_eq!(f.view(t0).stats.own_callbacks_without_fields, 1);
+}

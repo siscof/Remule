@@ -127,6 +127,9 @@ struct Link {
     last_incoming_ping: Option<Instant>,
     /// The NAT-T transports a node we serve declared in its `0x51`.
     transports: u8,
+    /// Our buddy relays a callback's crypt fields (bit 12 of its hello's
+    /// `CT_MOD_MISCOPTIONS`, aMule-org #2952).
+    relays_crypt: bool,
 }
 
 impl Link {
@@ -143,6 +146,7 @@ impl Link {
             next_ping: now + PING_INTERVAL,
             last_incoming_ping: None,
             transports: 0,
+            relays_crypt: false,
         }
     }
 
@@ -228,6 +232,9 @@ pub struct BuddyStats {
     /// `OP_REASKCALLBACKTCP` passed on, and their bytes.
     pub reasks: u64,
     pub reask_bytes: u64,
+    /// Callbacks not dialled: we require obfuscation and the requester's
+    /// hash never came (aMule-org #2952).
+    pub own_callbacks_without_fields: u64,
     /// `OP_REASKCALLBACKUDP` not passed on: no buddy, another, too short.
     pub reasks_no_buddy: u64,
     /// Rendezvous requests our buddy forwarded to us.
@@ -334,7 +341,14 @@ pub struct Buddies {
     /// Callbacks we dialled with no fields: an `0xAD` soon after dials
     /// again.
     plain_callbacks: Vec<(SocketAddrV4, Md4Hash, Instant)>,
+    /// Callbacks with no fields while we require obfuscation, held for an
+    /// `0xAD` for [`CALLBACK_CRYPT_WAIT`].
+    held_callbacks: Vec<(SocketAddrV4, Md4Hash, Instant)>,
 }
+
+/// How long a callback with no fields waits for an `0xAD` while we
+/// require obfuscation (aMule-org #2952).
+pub const CALLBACK_CRYPT_WAIT: Duration = Duration::from_secs(3);
 
 /// How long an `0xAD`'s fields wait for their callback, and a plain
 /// callback for its `0xAD` (aMule-org #2952).
@@ -361,10 +375,33 @@ fn take_fresh<T>(
     addr: SocketAddrV4,
     now: Instant,
 ) -> Option<T> {
-    let i = v.iter().position(|(a, _, t)| {
-        *a == addr && now.saturating_duration_since(*t) <= CALLBACK_CRYPT_FRESH
-    })?;
+    take_within(v, addr, now, CALLBACK_CRYPT_FRESH)
+}
+
+/// The entry for `addr` noted within `window`, taken out.
+fn take_within<T>(
+    v: &mut Vec<(SocketAddrV4, T, Instant)>,
+    addr: SocketAddrV4,
+    now: Instant,
+    window: Duration,
+) -> Option<T> {
+    let i = v
+        .iter()
+        .position(|(a, _, t)| *a == addr && now.saturating_duration_since(*t) <= window)?;
     Some(v.remove(i).1)
+}
+
+/// Holds a callback for its address (at most [`CALLBACK_CRYPT_MAX`]); the
+/// held ones go at their [`CALLBACK_CRYPT_WAIT`] in [`Buddies::tick`].
+fn note_held(
+    v: &mut Vec<(SocketAddrV4, Md4Hash, Instant)>,
+    entry: (SocketAddrV4, Md4Hash, Instant),
+) {
+    v.retain(|(a, ..)| *a != entry.0);
+    if v.len() >= CALLBACK_CRYPT_MAX {
+        v.remove(0);
+    }
+    v.push(entry);
 }
 
 impl Buddies {
@@ -384,6 +421,7 @@ impl Buddies {
             relay_minutes: Default::default(),
             crypt_fields: Vec::new(),
             plain_callbacks: Vec::new(),
+            held_callbacks: Vec::new(),
         }
     }
 
@@ -695,6 +733,9 @@ impl Buddies {
             match parsed {
                 Ok(PeerPacket::HelloAnswer(h)) if !l.up => {
                     l.up = true;
+                    l.relays_crypt = h
+                        .mod_misc_options
+                        .is_some_and(|m| m & crate::downloader::MOD_MISCOPT_KADCALLBACK_CRYPT != 0);
                     l.user_hash = h.user_hash;
                     l.udp_port = h.udp_port;
                     l.since = now;
@@ -719,14 +760,32 @@ impl Buddies {
                         let requester = c
                             .requester
                             .or_else(|| take_fresh(&mut self.crypt_fields, addr, now));
-                        if requester.is_none() {
-                            note_fresh(&mut self.plain_callbacks, (addr, c.file, now));
+                        let required = self.ours.misc2.is_some_and(|m| m.requires_crypt);
+                        match (requester, required, l.relays_crypt) {
+                            // Requiring obfuscation, no dial without the
+                            // hash: a buddy that relays the fields got none
+                            // from the requester; through another, an
+                            // `0xAD` may yet bring them.
+                            (None, true, true) => {
+                                self.stats.own_callbacks_without_fields += 1;
+                            }
+                            (None, true, false) => {
+                                note_held(&mut self.held_callbacks, (addr, c.file, now));
+                            }
+                            (None, false, _) => {
+                                note_fresh(&mut self.plain_callbacks, (addr, c.file, now));
+                                callbacks.push(ForUploader::CallBack {
+                                    addr,
+                                    file: c.file,
+                                    requester: None,
+                                });
+                            }
+                            (Some(_), ..) => callbacks.push(ForUploader::CallBack {
+                                addr,
+                                file: c.file,
+                                requester,
+                            }),
                         }
-                        callbacks.push(ForUploader::CallBack {
-                            addr,
-                            file: c.file,
-                            requester,
-                        });
                     }
                 }
                 // A rendezvous request or a callback's crypt fields
@@ -743,13 +802,23 @@ impl Buddies {
                         // The requester's address as its callback names
                         // it: the IP the buddy saw, its TCP port.
                         let addr = SocketAddrV4::new(*from.ip(), f.tcp_port);
-                        match take_fresh(&mut self.plain_callbacks, addr, now) {
-                            Some(file) => callbacks.push(ForUploader::CallBackAgain {
+                        let held =
+                            take_within(&mut self.held_callbacks, addr, now, CALLBACK_CRYPT_WAIT);
+                        if let Some(file) = held {
+                            callbacks.push(ForUploader::CallBack {
+                                addr,
+                                file,
+                                requester: Some(f.requester),
+                            });
+                        } else if let Some(file) = take_fresh(&mut self.plain_callbacks, addr, now)
+                        {
+                            callbacks.push(ForUploader::CallBackAgain {
                                 addr,
                                 file,
                                 requester: f.requester,
-                            }),
-                            None => note_fresh(&mut self.crypt_fields, (addr, f.requester, now)),
+                            });
+                        } else {
+                            note_fresh(&mut self.crypt_fields, (addr, f.requester, now));
                         }
                     }
                 }
@@ -1010,6 +1079,11 @@ impl Buddies {
     pub fn tick(&mut self, now: Instant) -> Vec<Action> {
         let mut out = Vec::new();
         self.expire(now);
+        // No `0xAD` came for them: not dialled (aMule-org #2952).
+        let before = self.held_callbacks.len();
+        self.held_callbacks
+            .retain(|(.., t)| now.saturating_duration_since(*t) <= CALLBACK_CRYPT_WAIT);
+        self.stats.own_callbacks_without_fields += (before - self.held_callbacks.len()) as u64;
         let mut dead = Vec::new();
         if let Some(l) = self.own.as_mut() {
             if !l.up && now.saturating_duration_since(l.since) >= REQUEST_TIMEOUT {

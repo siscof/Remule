@@ -1626,6 +1626,7 @@ pub(crate) fn buddy_status() -> ec::BuddyStatus {
                 own_timed_out: 51,
                 own_ended_ms: 52_000,
                 own_callbacks_received: 53,
+                own_callbacks_without_fields: 0,
                 own_reasks_received: 54,
             },
             pending: 2,

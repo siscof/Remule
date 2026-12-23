@@ -505,6 +505,18 @@ pub fn bars_shown() -> bool {
     SHOW_BARS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The progress strip's height at the top of a download's bar.
+const STRIP_HEIGHT: f32 = 3.0;
+
+/// How far the second stroke of the bold percentage is drawn.
+const BOLD_OFFSET: f32 = 0.5;
+
+/// Where a download's percentage is centred (aMule-org #2480): in the bar
+/// below the progress strip, so it does not cover the strip.
+fn percent_anchor(rect: Rect) -> egui::Pos2 {
+    Rect::from_min_max(egui::pos2(rect.min.x, rect.min.y + STRIP_HEIGHT), rect.max).center()
+}
+
 pub fn download_cell(ui: &mut Ui, f: &PartFile) {
     if !bars_shown() {
         return;
@@ -537,7 +549,7 @@ pub fn download_cell(ui: &mut Ui, f: &PartFile) {
     if assembling {
         let w = rect.width() * f.progress();
         p.rect_filled(
-            Rect::from_min_size(rect.min, egui::vec2(w, 3.0)),
+            Rect::from_min_size(rect.min, egui::vec2(w, STRIP_HEIGHT)),
             0.0,
             STRIP,
         );
@@ -556,7 +568,7 @@ pub fn download_cell(ui: &mut Ui, f: &PartFile) {
     }
     let text = format!("{percent:.1}%");
     let font = egui::TextStyle::Small.resolve(ui.style());
-    let c = rect.center();
+    let c = percent_anchor(rect);
     if show_percent && f.hashed_parts == 0 {
         for d in [[-1.0, 0.0], [1.0, 0.0], [0.0, -1.0], [0.0, 1.0]] {
             p.text(
@@ -569,17 +581,22 @@ pub fn download_cell(ui: &mut Ui, f: &PartFile) {
         }
     }
     if show_percent {
-        p.text(
-            c,
-            egui::Align2::CENTER_CENTER,
-            &text,
-            font,
-            if f.hashed_parts == 0 {
-                Color32::WHITE
-            } else {
-                Color32::BLACK
-            },
-        );
+        let colour = if f.hashed_parts == 0 {
+            Color32::WHITE
+        } else {
+            Color32::BLACK
+        };
+        // Bold at every size (aMule-org #2480): drawn twice, half a
+        // point apart.
+        for dx in [0.0, BOLD_OFFSET] {
+            p.text(
+                c + egui::vec2(dx, 0.0),
+                egui::Align2::CENTER_CENTER,
+                &text,
+                font.clone(),
+                colour,
+            );
+        }
     }
     resp.on_hover_text(format!(
         "{} of {} ({:.1}%)",
@@ -592,6 +609,15 @@ pub fn download_cell(ui: &mut Ui, f: &PartFile) {
 #[cfg(test)]
 mod legend_tests {
     use super::*;
+
+    /// aMule-org #2480: the percentage sits below the strip, centred.
+    #[test]
+    fn the_percentage_sits_below_the_strip() {
+        let r = Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(100.0, 17.0));
+        let c = percent_anchor(r);
+        assert_eq!(c.x, 60.0);
+        assert_eq!(c.y, 20.0 + STRIP_HEIGHT + (17.0 - STRIP_HEIGHT) / 2.0);
+    }
 
     /// Each legend names every colour its bar draws.
     #[test]

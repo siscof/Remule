@@ -1773,6 +1773,65 @@ fn a_friend_with_a_known_key_must_prove_its_hash_to_browse() {
     }
 }
 
+/// Text for a friend we have the key of waits for its signature
+/// (aMule-org #3032): with one to come nothing goes out yet; a peer that
+/// is no friend gets it at once.
+#[test]
+fn text_for_a_friend_with_a_known_key_waits_for_its_signature() {
+    use crate::download_queue::Action;
+    use crate::friends::{Friend, Friends};
+    use ed2k_types::ed2k::client_tcp::Standard;
+    use rand::SeedableRng;
+
+    let messages = |a: &[Action]| -> usize {
+        a.iter()
+            .map(|a| match a {
+                Action::Send { packets, .. } => packets
+                    .iter()
+                    .filter(|p| p.opcode == u8::from(Standard::Message))
+                    .count(),
+                _ => 0,
+            })
+            .sum()
+    };
+    let friend = Md4Hash([0x11; 16]);
+    let ck =
+        ed2k_formats::cryptkey_dat::CryptKey::generate(&mut rand::rngs::StdRng::seed_from_u64(3))
+            .unwrap();
+    let identity = std::sync::Arc::new(ed2k_peer::secident::Identity {
+        key: ck.private_key().unwrap(),
+        public: ck.public_key().unwrap(),
+    });
+    for is_friend in [true, false] {
+        let dir = TempDir::new("upload-chat-proof");
+        let mut credits = Credits::load(&dir.0.join("config"), 1).unwrap();
+        assert!(credits.set_public_key(&friend, &[7; 76], 1));
+        let (mut up, _, _, now) = callback_setup_as(&dir, Some(identity.clone()), Some(credits));
+        let friends = Friends::default();
+        if is_friend {
+            friends.set(vec![Friend {
+                user_hash: Some(friend),
+                ip: Ipv4Addr::UNSPECIFIED,
+                port: 0,
+                slot: false,
+            }]);
+        }
+        up.set_friends(friends);
+        up.accept(
+            1,
+            downloader_hello(),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)),
+            now,
+        );
+        let a = up.chat(friend, None, false, "hi", now, &mut || 2).unwrap();
+        assert_eq!(
+            messages(&a),
+            usize::from(!is_friend),
+            "a friend waits for its signature: {a:?}"
+        );
+    }
+}
+
 /// `RequestSharedFileList`: we browse a peer (here another uploader of
 /// ours): our hello, then `OP_ASKSHAREDFILES` once it answers, then its
 /// list as a report and the connection closed; a refusal, or a

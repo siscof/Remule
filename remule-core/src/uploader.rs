@@ -469,6 +469,19 @@ impl Uploader {
         slot && self.hash_proof(p) == HashProof::Given
     }
 
+    /// aMule-org #3032: text for a friend whose key we have waits for its
+    /// signature; another client can use its user hash.
+    fn chat_waits(&self, p: &Peer) -> bool {
+        let Some(hello) = p.session.peer() else {
+            return false;
+        };
+        let friend = match p.ip {
+            IpAddr::V4(v4) => self.friends.is_friend(hello.user_hash, v4, hello.port),
+            IpAddr::V6(_) => false,
+        };
+        friend && self.hash_proof(p) != HashProof::Given
+    }
+
     /// `MaySeeSharesOnceProven`: a request for our shares from a friend
     /// whose signature is on its way waits for it.
     fn browse_waits(&self, conn: ConnId, packet: &Packet) -> bool {
@@ -1121,6 +1134,28 @@ impl Uploader {
                         IdentResult::Failed => IdentState::Failed,
                     };
                     p.ident_due = false;
+                    // Our text for it: sent once it proved who it is, else
+                    // not at all (aMule-org #3032).
+                    let text = std::mem::take(&mut p.chat_out);
+                    if !text.is_empty() {
+                        let user = p.user_hash;
+                        if p.ident == IdentState::Identified {
+                            let unicode = p
+                                .session
+                                .peer()
+                                .and_then(|h| h.misc1)
+                                .is_some_and(|m| m.unicode);
+                            send.extend(
+                                text.iter().map(|t| crate::chat::message_packet(t, unicode)),
+                            );
+                        } else {
+                            out.push(Action::Report(Report::Log(format!(
+                                "{} message(s) to {user} not sent: it did not prove who it is",
+                                text.len()
+                            ))));
+                        }
+                    }
+                    let p = self.peers.get_mut(&conn).unwrap();
                     let waiting = std::mem::take(&mut p.browse_waiting);
                     let mut log = Vec::new();
                     for pk in waiting {
@@ -1165,11 +1200,15 @@ impl Uploader {
                     // A browse of ours: now ask, its folders when it shares
                     // them by folder (`m_fSharedDirectories`), else every
                     // file at once.
+                    let chat_waits = self.peers.get(&conn).is_some_and(|p| self.chat_waits(p));
                     if let Some(p) = self.peers.get_mut(&conn) {
-                        // Chat messages of ours waiting for it.
+                        // Chat messages of ours waiting for it; for a
+                        // friend we have the key of, until it signs.
                         let unicode = h.misc1.is_some_and(|m| m.unicode);
-                        for text in p.chat_out.drain(..) {
-                            send.push(crate::chat::message_packet(&text, unicode));
+                        if !chat_waits {
+                            for text in p.chat_out.drain(..) {
+                                send.push(crate::chat::message_packet(&text, unicode));
+                            }
                         }
                         if let Some(b) = p.browse.as_mut().filter(|b| !b.asked) {
                             b.asked = true;
@@ -1380,10 +1419,12 @@ impl Uploader {
     ) -> Option<Vec<Action>> {
         let known = self
             .peers
-            .iter_mut()
-            .find(|(_, p)| p.user_hash == user && !user.is_bad_user_hash());
-        if let Some((&conn, p)) = known {
-            return Some(match p.session.peer() {
+            .iter()
+            .find(|(_, p)| p.user_hash == user && !user.is_bad_user_hash())
+            .map(|(&c, p)| (c, self.chat_waits(p)));
+        if let Some((conn, waits)) = known {
+            let p = self.peers.get_mut(&conn).unwrap();
+            return Some(match p.session.peer().filter(|_| !waits) {
                 Some(h) => vec![Action::Send {
                     conn,
                     packets: vec![crate::chat::message_packet(
@@ -1391,7 +1432,8 @@ impl Uploader {
                         h.misc1.is_some_and(|m| m.unicode),
                     )],
                 }],
-                // Connecting: sent with the rest once it answers.
+                // Connecting: sent with the rest once it answers (a friend
+                // we have the key of: once it signs).
                 None => {
                     p.chat_out.push(text.to_owned());
                     Vec::new()

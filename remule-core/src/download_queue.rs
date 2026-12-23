@@ -985,6 +985,11 @@ struct Source {
 /// long after the last: eMule's Kad flood protection drops a second one
 /// within a minute (aMule-org #2553).
 const CALLBACK_RETRY_SAME_IP: Duration = Duration::from_secs(65);
+/// How long an `OP_FILENOTFOUND` from a source we sent our crypt fields
+/// (`0xAD`) answers that, not a reask (`KadCallbackCrypt::SentReasks`,
+/// aMule-org #2952); and the most such sends kept.
+const CALLBACK_CRYPT_ANSWER: Duration = Duration::from_secs(30);
+const CALLBACK_CRYPT_SENT_MAX: usize = 64;
 
 /// `PURGESOURCESWAPSTOP`: how long a peer swapped away from a file is not
 /// swapped back to it.
@@ -1165,6 +1170,9 @@ pub struct DownloadQueue {
     /// and the connections we asked (aMule-org #2573).
     public_ip_votes: crate::public_ip::PublicIpVotes,
     ip_asked: std::collections::HashSet<ConnId>,
+    /// The sources' IPv4s we sent our crypt fields to through their buddy
+    /// (`0xAD`), and when (aMule-org #2952).
+    crypt_reasks: Vec<(IpAddr, Instant)>,
     /// `CServerCallbackRequests` (aMule-org #2617): the sources we asked
     /// our server to have call us (`OP_CALLBACKREQUEST`), and when; each
     /// kept until it connects or [`SERVER_CALLBACK_WAIT`] passes.
@@ -1276,6 +1284,7 @@ impl DownloadQueue {
             config,
             public_ip_votes: Default::default(),
             ip_asked: Default::default(),
+            crypt_reasks: Vec::new(),
             server_callbacks: Vec::new(),
             asks: HashMap::new(),
             aich_waiting: Vec::new(),
@@ -3012,7 +3021,16 @@ impl DownloadQueue {
         let s = &self.sources[&id];
         let version = s.udp.map(|(_, v)| v);
         let (file, addr) = (s.file, s.endpoint.addr);
+        // From a source our crypt fields (`0xAD`) went to: a target without
+        // the extension answers them `OP_FILENOTFOUND`, which keeps the
+        // source (aMule-org #2952).
+        let fields_answer = self.crypt_reasks.iter().position(|(i, t)| {
+            *i == ip && now.saturating_duration_since(*t) <= CALLBACK_CRYPT_ANSWER
+        });
         match UdpPacket::parse(datagram, version) {
+            Ok(UdpPacket::FileNotFound) if fields_answer.is_some() => {
+                self.crypt_reasks.remove(fields_answer.unwrap());
+            }
             // `UDPReaskACK`
             Ok(UdpPacket::ReaskAck { rank, .. }) => {
                 let s = self.sources.get_mut(&id).unwrap();
@@ -3045,6 +3063,19 @@ impl DownloadQueue {
             _ => {}
         }
         out
+    }
+
+    /// For tests: the sources at `addr` wait for a UDP answer from `port`.
+    #[cfg(test)]
+    pub(crate) fn test_udp_pending(&mut self, addr: SocketAddr, port: u16) {
+        for s in self
+            .sources
+            .values_mut()
+            .filter(|s| s.endpoint.addr == addr)
+        {
+            s.udp_pending = true;
+            s.udp = Some((port, 4));
+        }
     }
 
     /// For tests: the sources at `addr` last asked at `t`, and that many
@@ -3423,6 +3454,45 @@ impl DownloadQueue {
                     } else {
                         now
                     });
+                }
+                // When we or the source require obfuscation, our crypt
+                // fields go first in a reask, which every buddy forwards,
+                // for one that rebuilds the `0x52` without them
+                // (`OP_KADCALLBACK_CRYPT`, aMule-org #2952).
+                let required =
+                    self.config.obfuscation.required() || s.endpoint.crypt & crypt::REQUIRED != 0;
+                let fields = ed2k_types::kad::CallbackRequester::new(
+                    self.config.obfuscation.connect_options(),
+                    self.config.ours.user_hash,
+                );
+                if let (true, Some(requester), Some(tcp_port)) = (
+                    required,
+                    fields,
+                    std::num::NonZeroU16::new(self.config.ours.port),
+                ) {
+                    let f = ed2k_peer::natt::KadCallbackCrypt {
+                        requester,
+                        file: s.file,
+                        tcp_port: tcp_port.get(),
+                    };
+                    let reask = UdpPacket::ReaskCallbackUdp {
+                        buddy_id: buddy_id.to_be_bytes(),
+                        ping: f.ping(),
+                    };
+                    out.push(Action::SendUdp(UdpOut {
+                        to: route.kad,
+                        payload: reask.to_datagram(0),
+                        obfuscate_for: None,
+                    }));
+                    let ip = s.endpoint.addr.ip();
+                    let sent = &mut self.crypt_reasks;
+                    sent.retain(|(i, t)| {
+                        *i != ip && now.saturating_duration_since(*t) <= CALLBACK_CRYPT_ANSWER
+                    });
+                    if sent.len() >= CALLBACK_CRYPT_SENT_MAX {
+                        sent.remove(0);
+                    }
+                    sent.push((ip, now));
                 }
                 // Unobfuscated: the buddy's Kad version is not known.
                 out.push(Action::SendUdp(UdpOut {

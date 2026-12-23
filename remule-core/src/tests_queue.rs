@@ -1975,6 +1975,81 @@ fn a_firewalled_source_is_asked_through_its_buddy() {
     w.tick_until(20, World::completed);
 }
 
+/// A firewalled Kad source that requires obfuscation: our crypt fields go
+/// to its buddy first, in a reask with a zero file hash and `0xAD`, then
+/// the `0x52`. An `OP_FILENOTFOUND` from the source within 30 s answers
+/// the fields and keeps it; a later one drops it (aMule-org #2952).
+#[test]
+fn our_crypt_fields_go_to_a_buddy_before_the_callback() {
+    use crate::download_queue::{crypt, BuddyRoute};
+    use ed2k_kad::packets::KadPacket;
+    use ed2k_peer::natt::KadCallbackCrypt;
+    use ed2k_peer::udp::UdpPacket;
+    use ed2k_types::UInt128;
+    let (_dir, d, h, mut q) = setup("q-buddy-crypt-fields");
+    q.set_reachable(true);
+    let mut w = World::new(q);
+    let s = seeder_at(1, &d, &h, PartStatus::Complete);
+    let route = BuddyRoute {
+        kad: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4672),
+        id: UInt128::new(0x0102),
+    };
+    let mut ep = s.endpoint();
+    ep.buddy = Some(route);
+    ep.crypt = crypt::SUPPORTED | crypt::REQUESTED | crypt::REQUIRED;
+    w.add_source(h.ed2k, ep);
+    w.tick_until(10, |w| w.udp.len() >= 2);
+    assert!(w.udp.iter().all(|u| u.to == route.kad));
+    let Ok(UdpPacket::ReaskCallbackUdp { buddy_id, ping }) =
+        UdpPacket::parse(&w.udp[0].payload, None)
+    else {
+        panic!("{:?}", w.udp[0])
+    };
+    assert_eq!(buddy_id, route.id.to_be_bytes());
+    let f = KadCallbackCrypt::parse(&ping).expect("our fields");
+    assert_eq!(f.requester.user_hash, w.q.config().ours.user_hash);
+    assert_eq!((f.file, f.tcp_port), (h.ed2k, 4662));
+    assert!(matches!(
+        KadPacket::parse(&w.udp[1].payload),
+        Ok(KadPacket::CallbackReq { .. })
+    ));
+    // A target without the extension answers the fields: kept.
+    let std::net::IpAddr::V4(ip) = ep.addr.ip() else {
+        panic!()
+    };
+    let from = SocketAddrV4::new(ip, 4672);
+    w.q.test_udp_pending(ep.addr, 4672);
+    let fnf = UdpPacket::FileNotFound.to_datagram(4);
+    assert!(w.q.udp_packet(from, &fnf, w.now).is_empty());
+    assert_eq!(w.q.source_count(&h.ed2k), 1);
+    // A second is a reask's answer: dropped.
+    w.q.udp_packet(from, &fnf, w.now);
+    assert_eq!(w.q.source_count(&h.ed2k), 0);
+}
+
+/// Neither side requires obfuscation: no fields go first.
+#[test]
+fn no_crypt_fields_when_neither_side_requires_obfuscation() {
+    use crate::download_queue::BuddyRoute;
+    use ed2k_kad::packets::KadPacket;
+    use ed2k_types::UInt128;
+    let (_dir, d, h, mut q) = setup("q-buddy-no-crypt-fields");
+    q.set_reachable(true);
+    let mut w = World::new(q);
+    let s = seeder_at(1, &d, &h, PartStatus::Complete);
+    let mut ep = s.endpoint();
+    ep.buddy = Some(BuddyRoute {
+        kad: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4672),
+        id: UInt128::new(0x0102),
+    });
+    w.add_source(h.ed2k, ep);
+    w.tick_until(10, |w| !w.udp.is_empty());
+    assert!(matches!(
+        KadPacket::parse(&w.udp[0].payload),
+        Ok(KadPacket::CallbackReq { .. })
+    ));
+}
+
 /// An unanswered Kad callback is followed within the round, not at the
 /// next reask: the other layout to the same buddy 65 s on (eMule drops a
 /// second request from an IP within a minute), then the fallback buddy at

@@ -372,9 +372,10 @@ pub fn check_proof(p: &[u8], ours: Md4Hash, expected: Option<Md4Hash>) -> Option
 /// The IPv6 handoff (`0xB2 0x11`, eMuleQt's `sendHandoff`) a served node
 /// sends the requester whose rendezvous named its IPv6 endpoint: version
 /// 1, flags (caps `0x04`, answer `0x02`, HasIPv6 `0x01` with our IPv6),
-/// our client ID (LE), our hash, connect options (the transports masked to
-/// QUIC and uTP, both served over IPv6 since aMule-org #2963), our TCP port
-/// (LE), and our IPv6.
+/// our client ID (LE), our hash, connect options (our crypt bits, as
+/// eMuleQt writes them, aMule-org #2962, and the transports we run over
+/// IPv6: QUIC and uTP since aMule-org #2963), our TCP port (LE), and our
+/// IPv6.
 pub fn handoff_frame(
     client_id: u32,
     ours: Md4Hash,
@@ -385,7 +386,7 @@ pub fn handoff_frame(
     let mut p = vec![1, 0x04 | 0x02 | if ipv6.is_some() { 0x01 } else { 0 }];
     p.extend_from_slice(&client_id.to_le_bytes());
     p.extend_from_slice(&ours.0);
-    p.push(options & (transport::QUIC | transport::UTP));
+    p.push(options & (0x07 | transport::QUIC | transport::UTP));
     p.extend_from_slice(&tcp_port.to_le_bytes());
     if let Some(a) = ipv6 {
         p.extend_from_slice(&a.octets());
@@ -509,7 +510,12 @@ mod tests {
         let f = handoff_frame(7, Md4Hash([3; 16]), 0xC1, 4662, Some(*v6.ip()));
         assert_eq!(&f[..4], &[0xB2, 0x11, 1, 0x07]);
         assert_eq!(f.len(), 2 + 41);
-        assert_eq!(f[2 + 22], 0xC0, "QUIC and uTP, not the obfuscation bits");
+        assert_eq!(f[2 + 22], 0xC1, "QUIC, uTP and the crypt bits");
+        assert_eq!(
+            handoff_frame(7, Md4Hash([3; 16]), 0x3F, 4662, None)[2 + 22],
+            0x07,
+            "no other bit"
+        );
         assert_eq!(
             handoff_frame(7, Md4Hash([3; 16]), 0x40, 4662, None)[3],
             0x06

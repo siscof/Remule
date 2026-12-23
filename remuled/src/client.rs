@@ -2439,7 +2439,10 @@ pub async fn run(
                 if let Some(p) = &udp_port {
                     for (to, key) in natt.handoffs.due(now) {
                         let served = crate::natt::served_natt_transports(utp.is_some(), quic.is_some());
-                        let f = ed2k_peer::natt::handoff_frame(our_id, c.user_hash, served, c.tcp_port, p.natt_source_v6());
+                        // Our crypt bits too, read as the target's crypt
+                        // options by the requester (aMule-org #2962).
+                        let options = served | (c.obfuscation.connect_options() & 0x07);
+                        let f = ed2k_peer::natt::handoff_frame(our_id, c.user_hash, options, c.tcp_port, p.natt_source_v6());
                         p.send_v6(&f, to, key, c.obfuscation.required()).await;
                     }
                 }

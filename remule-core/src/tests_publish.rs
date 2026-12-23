@@ -752,3 +752,44 @@ fn the_most_overdue_source_goes_first() {
     let none = src(p.kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, t + 4));
     assert!(none.is_empty(), "{none:?}");
 }
+
+/// `KadSourcePublishWaits` (aMule-org #2524): a due file whose last
+/// storing nodes have no source store left this minute waits, at most five
+/// minutes, while a file due after it goes first.
+#[test]
+fn a_source_whose_seeds_are_busy_waits() {
+    let dir = TempDir::new("publish-seeds-busy");
+    let names: Vec<(String, u64)> = (0..6).map(|i| (format!("f{i}.txt"), 10 + i)).collect();
+    let refs: Vec<(&str, u64)> = names.iter().map(|(n, l)| (n.as_str(), *l)).collect();
+    let mut s = shares(&dir, &refs);
+    let t = 1_000_000u64;
+    let set: HashSet<Md4Hash> = s.files().iter().map(|(f, _)| f.hash).collect();
+    let order = crate::publish::publish_order(&set);
+    let (most, less) = (order[5], order[4]);
+    for h in &order {
+        let due = if *h == most {
+            t - 5000
+        } else if *h == less {
+            t - 10
+        } else {
+            t + 3600
+        };
+        s.get_mut(h).unwrap().kad_last_publish_src = due as u32;
+    }
+    let mut p = Publisher::new();
+    p.update_keywords(&s);
+    p.seeds_busy.insert(most);
+    let mut src = |p: &mut Publisher, now: u64| -> Vec<Md4Hash> {
+        p.kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 1, now)
+            .into_iter()
+            .filter_map(|x| match x {
+                KadPublish::Source { hash, .. } => Some(hash),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(src(&mut p, t), [less], "the busy one waits");
+    assert!(src(&mut p, t + 2).is_empty());
+    let over = t + crate::publish::MAX_SOURCE_DEFERRAL;
+    assert_eq!(src(&mut p, over), [most], "five minutes at most");
+}

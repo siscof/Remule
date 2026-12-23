@@ -351,9 +351,16 @@ fn unreachable_peers_wait_for_their_turn() {
     );
     q.set_connected(&low.user_hash, false);
     q.set_connected(&Md4Hash([3; 16]), false);
-    // The LowID is first but cannot be reached: the HighID is called back.
+    // The LowID is first but cannot be reached: it is asked to connect
+    // (aMule-org #2368), and the HighID is called back.
     let actions = q.process(0, t + Duration::from_secs(3));
-    assert_eq!(actions, [QueueAction::CallBack(Md4Hash([3; 16]))]);
+    assert_eq!(
+        actions,
+        [
+            QueueAction::AskToConnect(low.user_hash),
+            QueueAction::CallBack(Md4Hash([3; 16]))
+        ]
+    );
     // When the LowID connects again it gets its turn, one over the count.
     assert_eq!(
         q.request(
@@ -367,6 +374,56 @@ fn unreachable_peers_wait_for_their_turn() {
         Answer::Slot
     );
     assert_eq!(q.slot_count(), 3);
+}
+
+/// A LowID whose turn came while it is away is asked to connect once
+/// between two of its requests, and no more than two are on their way at
+/// once (aMule-org #2368).
+#[test]
+fn an_away_lowid_is_asked_to_connect_once_per_request() {
+    let mut q = two_slots();
+    let t = Instant::now();
+    ask(&mut q, asker(1), t);
+    let lows: Vec<Asker> = (2..=4)
+        .map(|n| {
+            let mut a = asker(n);
+            a.low_id = true;
+            a
+        })
+        .collect();
+    for (i, low) in lows.iter().enumerate() {
+        q.request(
+            low.clone(),
+            FILE,
+            priority::NORMAL,
+            false,
+            0,
+            t + Duration::from_secs(i as u64),
+        );
+        q.set_connected(&low.user_hash, false);
+    }
+    let asked = |a: &[QueueAction]| {
+        a.iter()
+            .filter_map(|x| match x {
+                QueueAction::AskToConnect(h) => Some(*h),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let at = |s| t + Duration::from_secs(s);
+    let first = asked(&q.process(0, at(5)));
+    assert_eq!(first, [lows[0].user_hash, lows[1].user_hash], "two at once");
+    assert_eq!(
+        asked(&q.process(0, at(7))),
+        [],
+        "the two still on their way"
+    );
+    // Their 30 s over: the third, not the first two again.
+    assert_eq!(asked(&q.process(0, at(40))), [lows[2].user_hash]);
+    assert_eq!(asked(&q.process(0, at(80))), []);
+    // A UDP reask of the first: asked again at its next turn.
+    q.udp_reask(lows[0].ip, 4672, FILE, at(81));
+    assert_eq!(asked(&q.process(0, at(82))), [lows[0].user_hash]);
 }
 
 #[test]
@@ -695,6 +752,15 @@ impl Downloader {
 /// Our uploader with two slots, both taken, sharing one file; and a
 /// downloader for it.
 fn callback_setup(dir: &TempDir) -> (crate::uploader::Uploader, Downloader, Vec<u8>, Instant) {
+    callback_setup_as(dir, None, None)
+}
+
+/// [`callback_setup`] with our key and `clients.met`.
+fn callback_setup_as(
+    dir: &TempDir,
+    identity: Option<std::sync::Arc<ed2k_peer::secident::Identity>>,
+    credits: Option<Credits>,
+) -> (crate::uploader::Uploader, Downloader, Vec<u8>, Instant) {
     use std::sync::{Arc, Mutex};
 
     use ed2k_peer::hello::{CryptSettings, MiscOptions2};
@@ -729,7 +795,13 @@ fn callback_setup(dir: &TempDir) -> (crate::uploader::Uploader, Downloader, Vec<
     );
     let mut ours = Hello::amule(Md4Hash([0x22; 16]), 0x0200_000A, 4662, "sharer");
     ours.misc2 = Some(MiscOptions2::amule(0, CryptSettings::default()));
-    let up = crate::uploader::Uploader::new(ours, None, Arc::new(Mutex::new(shares)), queue, None);
+    let up = crate::uploader::Uploader::new(
+        ours,
+        identity,
+        Arc::new(Mutex::new(shares)),
+        queue,
+        credits,
+    );
     let pf = crate::PartFile::create(&dir.temp(), "book.txt", h.ed2k, size).unwrap();
     let d = Downloader {
         pf,
@@ -1543,6 +1615,14 @@ fn shared_folders_get_amules_public_names() {
     .collect();
     let sub = format!("share{SEP}sub");
     assert_eq!(names, ["share", sub.as_str(), "music", "music_2", "top"]);
+    // aMule-org #3020: a root with no public name is left out (`/`); a
+    // drive keeps its letter.
+    let roots: Vec<String> = public_dir_names(&[PathBuf::from(root)])
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    let expected: &[&str] = if cfg!(windows) { &["C:"] } else { &[] };
+    assert_eq!(roots, expected);
 }
 
 /// `AddServersFromClient`: the server a peer downloading from us says it
@@ -1626,6 +1706,71 @@ fn friends_browse_our_shares_when_see_share_says_friends() {
         u8::from(Standard::AskSharedFilesAnswer),
         "a friend, by hash"
     );
+}
+
+/// A friend we have the key of must prove its hash before it sees our
+/// shares (aMule-org #3020): without a signature to come it is denied, with
+/// one asked for its request waits.
+#[test]
+fn a_friend_with_a_known_key_must_prove_its_hash_to_browse() {
+    use crate::download_queue::Action;
+    use crate::friends::{Friend, Friends};
+    use crate::uploader::SEE_SHARES_FRIENDS;
+    use ed2k_codec::Packet;
+    use ed2k_types::ed2k::client_tcp::Standard;
+    use ed2k_types::Protocol;
+    use rand::SeedableRng;
+
+    let ask = || Packet::new(Protocol::Edonkey, Standard::AskSharedFiles, Vec::new());
+    let answers = |a: &[Action]| -> Vec<u8> {
+        a.iter()
+            .flat_map(|a| match a {
+                Action::Send { packets, .. } => packets.iter().map(|p| p.opcode).collect(),
+                _ => Vec::new(),
+            })
+            .collect()
+    };
+    let friend = Md4Hash([0x11; 16]);
+    let ck =
+        ed2k_formats::cryptkey_dat::CryptKey::generate(&mut rand::rngs::StdRng::seed_from_u64(3))
+            .unwrap();
+    let identity = std::sync::Arc::new(ed2k_peer::secident::Identity {
+        key: ck.private_key().unwrap(),
+        public: ck.public_key().unwrap(),
+    });
+    for with_identity in [false, true] {
+        let dir = TempDir::new("upload-browse-proof");
+        let mut credits = Credits::load(&dir.0.join("config"), 1).unwrap();
+        assert!(credits.set_public_key(&friend, &[7; 76], 1));
+        let (mut up, _, _, now) =
+            callback_setup_as(&dir, with_identity.then(|| identity.clone()), Some(credits));
+        let friends = Friends::default();
+        friends.set(vec![Friend {
+            user_hash: Some(friend),
+            ip: Ipv4Addr::UNSPECIFIED,
+            port: 0,
+            slot: false,
+        }]);
+        up.set_friends(friends);
+        up.set_see_shares(SEE_SHARES_FRIENDS);
+        up.accept(
+            1,
+            downloader_hello(),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)),
+            now,
+        );
+        let a = up.packet(1, ask(), now);
+        let sent = answers(&a);
+        assert!(
+            !sent.contains(&u8::from(Standard::AskSharedFilesAnswer)),
+            "{a:?}"
+        );
+        assert_eq!(
+            sent.contains(&u8::from(Standard::AskSharedDeniedAns)),
+            !with_identity,
+            "denied without a signature to come, held with one"
+        );
+    }
 }
 
 /// `RequestSharedFileList`: we browse a peer (here another uploader of

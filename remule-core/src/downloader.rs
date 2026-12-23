@@ -259,6 +259,8 @@ pub enum Command {
     /// Whether others can connect to us now (a HighID, Kad's firewall
     /// check, or told so).
     SetReachable(bool),
+    /// See [`crate::download_queue::QueueConfig::kad_udp_open`].
+    SetKadUdpOpen(bool),
     /// Kad's UDP firewall test wants the node at `tcp` asked
     /// ([`crate::udp_check`]).
     UdpFirewallCheck {
@@ -292,6 +294,8 @@ pub enum Command {
         user_hash: Option<Md4Hash>,
         crypt_options: u8,
     },
+    /// `OP_CALLBACK_FAIL`: see [`DownloadQueue::server_callback_failed`].
+    ServerCallbackFailed,
     /// Hang up, save the files, and return the queue.
     Shutdown,
 }
@@ -492,6 +496,8 @@ struct ConnHandle {
     sent: Arc<std::sync::atomic::AtomicU64>,
     /// The connection came up obfuscated.
     obfuscated: Arc<std::sync::atomic::AtomicBool>,
+    /// A TCP connection the peer opened to us.
+    incoming_tcp: bool,
 }
 
 /// The file data a part packet carries: its payload less the hash and the
@@ -820,7 +826,7 @@ async fn conn_task(
                 );
             }
             if writer.send(&p, send_priority(&p)).await.is_err() {
-                break;
+                return true;
             }
             let data = part_data_len(&p);
             if data > 0 {
@@ -828,6 +834,7 @@ async fn conn_task(
             }
         }
         let _ = writer.shutdown().await;
+        false
     };
     let read = async {
         loop {
@@ -860,11 +867,27 @@ async fn conn_task(
             }
         }
     };
-    tokio::select! {
-        _ = write => {}
-        _ = read => {}
-    }
+    read_to_the_end(write, read, CONNECTION_TIMEOUT).await;
     let _ = events.send(NetEvent::Closed(conn));
+}
+
+/// A connection's writing and reading, until either ends. A failed send
+/// (`write` gives `true`: the peer closed it, say) leaves what the peer
+/// sent before to be read, for up to `grace`, nothing more being sent
+/// (aMule-org #3018); a close of ours (`false`) ends it there.
+pub(crate) async fn read_to_the_end(
+    write: impl std::future::Future<Output = bool>,
+    read: impl std::future::Future<Output = ()>,
+    grace: Duration,
+) {
+    tokio::pin!(read);
+    let failed = tokio::select! {
+        f = write => f,
+        _ = &mut read => return,
+    };
+    if failed {
+        let _ = tokio::time::timeout(grace, read).await;
+    }
 }
 
 /// Run `queue` until [`Command::Shutdown`], the command channel closing,
@@ -939,6 +962,7 @@ pub async fn run_with(
         let (tx, rx) = mpsc::unbounded_channel();
         let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let obfuscated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let incoming_tcp = matches!(how, How::Incoming(Incoming::Tcp(_), _));
         let task = tokio::spawn(conn_task(
             conn,
             how,
@@ -955,6 +979,7 @@ pub async fn run_with(
                 task,
                 sent,
                 obfuscated,
+                incoming_tcp,
             },
         );
     };
@@ -1019,10 +1044,24 @@ pub async fn run_with(
                         _ => queue.connected(c, now),
                     },
                     // `OP_KAD_FWTCPCHECK_ACK`: a Kad node we asked to check our
-                    // firewall got through. Kad's business, on any connection.
+                    // firewall got through. Kad's business, counted only over a
+                    // plain TCP connection the checker opened to us (aMule-org
+                    // #2634): eMule sends it over one we opened too, which
+                    // proves nothing of our port.
                     NetEvent::Packet(c, p) if is_kad_firewall_ack(&p) => {
-                        if let Some(SocketAddr::V4(a)) = peer_addrs.get(&c) {
-                            let _ = reports.send(Report::KadFirewallAck { ip: *a.ip() });
+                        // Plain TCP: not a uTP or QUIC stream; obfuscated
+                        // or not.
+                        let theirs = conns.get(&c).is_some_and(|h| h.incoming_tcp);
+                        match peer_addrs.get(&c) {
+                            Some(SocketAddr::V4(a)) if theirs => {
+                                let _ = reports.send(Report::KadFirewallAck { ip: *a.ip() });
+                            }
+                            Some(a) => {
+                                let _ = reports.send(Report::Log(format!(
+                                    "Kad: firewall check ack from {a} ignored: not over a connection it opened"
+                                )));
+                            }
+                            None => {}
                         }
                         Vec::new()
                     }
@@ -1470,6 +1509,9 @@ pub async fn run_with(
                     }
                     Some(Command::SetServer(s)) => {
                         queue.set_server(s);
+                        if let Some(up) = uploader.as_mut() {
+                            up.set_server(s.map(|(a, _)| a));
+                        }
                         Vec::new()
                     }
                     Some(Command::SetForeignServers { usable, keyless }) => {
@@ -1480,6 +1522,7 @@ pub async fn run_with(
                         queue.hole_punch_held(id);
                         Vec::new()
                     }
+                    Some(Command::ServerCallbackFailed) => queue.server_callback_failed(now),
                     Some(Command::HolePunchInfo { low_id, udp, hash, crypt }) => {
                         queue.hole_punch_info(low_id, udp, hash, crypt, now)
                     }
@@ -1569,6 +1612,10 @@ pub async fn run_with(
                     Some(Command::UdpFirewallCheck { tcp, request }) => {
                         let conn = queue.new_conn_id();
                         udp_checks.start(tcp, request, conn, now)
+                    }
+                    Some(Command::SetKadUdpOpen(open)) => {
+                        queue.set_kad_udp_open(open);
+                        Vec::new()
                     }
                     Some(Command::SetReachable(r)) => {
                         queue.set_reachable(r);

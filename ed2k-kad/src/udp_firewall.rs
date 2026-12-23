@@ -141,6 +141,13 @@ pub struct UdpFirewallTester {
     /// The external port answered on, when it was not the internal one
     /// (`m_useExternKadPort`).
     pub use_external_port: bool,
+    /// After a firewalled verdict this session, an open answer needs a
+    /// second tester in the same round (aMule-org #2514).
+    open_needs_confirmation: bool,
+    /// The tester whose open answer waits for that, and whether one of its
+    /// packets came to our internal port.
+    unconfirmed_open_ip: u32,
+    unconfirmed_open_intern: bool,
 }
 
 impl UdpFirewallTester {
@@ -203,8 +210,20 @@ impl UdpFirewallTester {
         }
     }
 
-    /// `Connected`: Kad is up; the first round starts (a node lookup for
-    /// test contacts: true when one should start now).
+    /// Whether the round waits for its node lookup to start: none could
+    /// with no verified contact to ask (aMule-org #2983).
+    pub fn wants_search(&self) -> bool {
+        !self.node_search_started && self.is_running()
+    }
+
+    /// The lookup [`recheck`](Self::recheck) asked for could not start:
+    /// the next Kad packet tries again.
+    pub fn search_not_started(&mut self) {
+        self.node_search_started = false;
+    }
+
+    /// `Connected`: a Kad packet came and the round's node lookup for test
+    /// contacts started; the round starts (true) unless it had already.
     pub fn connected(&mut self, now: u64) -> bool {
         if !self.node_search_started && self.is_running() {
             self.node_search_started = true;
@@ -230,6 +249,10 @@ impl UdpFirewallTester {
         self.running = 0;
         self.finished = 0;
         self.test_start = Some(now);
+        // A timed-out round presents as firewalled too, and keeps the buddy.
+        self.open_needs_confirmation = self.firewalled || self.timed_out;
+        self.unconfirmed_open_ip = 0;
+        self.unconfirmed_open_intern = false;
         self.timed_out = false;
         self.last_state = self.firewalled;
         self.verified = self.verified && !set_unverified;
@@ -297,6 +320,11 @@ impl UdpFirewallTester {
             return false;
         };
         if u.answered {
+            // A test's second packet: an open internal port is still
+            // preferred once a second tester agrees.
+            if from_ip == self.unconfirmed_open_ip && incoming_port == internal_port {
+                self.unconfirmed_open_intern = true;
+            }
             return false;
         }
         u.answered = true;
@@ -309,7 +337,15 @@ impl UdpFirewallTester {
         }
         self.finished += 1;
         let was = (self.firewalled, self.verified);
-        if succeeded {
+        // One answer can be wrong (a NAT still holding a mapping for that
+        // tester): a change from firewalled to open needs a second one.
+        let unconfirmed = succeeded && self.open_needs_confirmation;
+        if unconfirmed {
+            self.open_needs_confirmation = false;
+            self.unconfirmed_open_ip = from_ip;
+            self.unconfirmed_open_intern = incoming_port == internal_port;
+        }
+        if succeeded && !unconfirmed {
             // One open answer is enough: no more tests this round.
             self.last_succeeded = now;
             self.test_start = None;
@@ -320,7 +356,8 @@ impl UdpFirewallTester {
             self.finished = CLIENTS_TO_ASK;
             self.running = 0;
             self.possible.clear();
-            self.use_external_port = incoming_port != internal_port;
+            self.use_external_port =
+                incoming_port != internal_port && !self.unconfirmed_open_intern;
         } else if self.finished >= CLIENTS_TO_ASK {
             self.test_start = None;
             self.firewalled = true;
@@ -405,6 +442,60 @@ mod tests {
         assert!(!t.is_running());
         // The other's late answer changes nothing.
         assert!(!t.result(false, false, b.ip, 0, 4672, 121));
+    }
+
+    /// After a firewalled verdict, an open answer waits for a second tester
+    /// in the same round (aMule-org #2514); without one the round ends
+    /// firewalled. An open internal port of the first is kept.
+    #[test]
+    fn a_change_to_open_needs_a_second_tester() {
+        // A round that ended firewalled.
+        let firewalled = || {
+            let mut t = UdpFirewallTester::default();
+            t.connected(100);
+            for n in 1..=2 {
+                t.add_possible(contact(n, 8));
+            }
+            for _ in 0..2 {
+                let c = t.next_client(true, |_| false, |_| false).unwrap();
+                t.result(false, false, c.ip, 0, 4672, 110);
+            }
+            assert!(t.is_firewalled(false, true, 110));
+            assert!(t.recheck(false, 4000));
+            for n in 3..=4 {
+                t.add_possible(contact(n, 8));
+            }
+            let a = t.next_client(true, |_| false, |_| false).unwrap();
+            let b = t.next_client(true, |_| false, |_| false).unwrap();
+            (t, a, b)
+        };
+        // Open from both, the first on our external port, then its second
+        // packet on the internal one: open, the internal port used.
+        let (mut t, a, b) = firewalled();
+        assert!(!t.result(true, false, a.ip, 5000, 4672, 4010));
+        assert!(t.is_running(), "one open answer is not enough");
+        assert!(t.peek().0);
+        assert!(!t.result(true, false, a.ip, 4672, 4672, 4011));
+        assert!(t.result(true, false, b.ip, 5000, 4672, 4020));
+        assert_eq!(t.peek(), (false, true));
+        assert!(!t.use_external_port);
+        // Open, then firewalled: the round ends firewalled.
+        let (mut t, a, b) = firewalled();
+        assert!(!t.result(true, false, a.ip, 4672, 4672, 4010));
+        t.result(false, false, b.ip, 0, 4672, 4020);
+        assert!(!t.is_running());
+        assert_eq!(t.peek(), (true, true));
+        // After an open round, one answer is enough again.
+        let mut t = UdpFirewallTester::default();
+        t.connected(100);
+        t.add_possible(contact(1, 8));
+        let c = t.next_client(true, |_| false, |_| false).unwrap();
+        assert!(t.result(true, false, c.ip, 4672, 4672, 110));
+        t.recheck(false, 4000);
+        t.add_possible(contact(2, 8));
+        let c = t.next_client(true, |_| false, |_| false).unwrap();
+        t.result(true, false, c.ip, 4672, 4672, 4010);
+        assert!(!t.is_running());
     }
 
     #[test]

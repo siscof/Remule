@@ -233,18 +233,33 @@ impl Egress {
 
     /// A TCP listener on `port` of our address.
     pub async fn listen(&self, port: u16) -> io::Result<TcpListener> {
-        let s = TcpSocket::new_v4()?;
-        // As `TcpListener::bind` does.
-        #[cfg(unix)]
-        s.set_reuseaddr(true)?;
-        self.bind_device(&s);
-        s.bind(SocketAddr::V4(SocketAddrV4::new(self.listen_ip(), port)))?;
+        let at = SocketAddr::V4(SocketAddrV4::new(self.listen_ip(), port));
+        let s = bind_waiting(|| {
+            let s = TcpSocket::new_v4()?;
+            // As `TcpListener::bind` does, for TIME_WAIT.
+            #[cfg(unix)]
+            s.set_reuseaddr(true)?;
+            exclusive_address_use(&s)?;
+            self.bind_device(&s);
+            s.bind(at)?;
+            Ok(s)
+        })
+        .await?;
         s.listen(1024)
     }
 
     /// A UDP socket on `port` of our address.
     pub async fn udp(&self, port: u16) -> io::Result<UdpSocket> {
-        let s = UdpSocket::bind((self.listen_ip(), port)).await?;
+        let at = SocketAddr::V4(SocketAddrV4::new(self.listen_ip(), port));
+        let s = bind_waiting(|| {
+            let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
+            exclusive_address_use(&s)?;
+            s.set_nonblocking(true)?;
+            s.bind(&at.into())?;
+            Ok(s)
+        })
+        .await?;
+        let s = UdpSocket::from_std(s.into())?;
         self.bind_device(&s);
         Ok(s)
     }
@@ -304,6 +319,7 @@ impl Egress {
         if ty == socket2::Type::STREAM {
             s.set_reuse_address(true)?;
         }
+        exclusive_address_use(&s)?;
         s.set_nonblocking(true)?;
         if let Some(name) = &self.interface {
             if let Err(e) = bind_to_interface_v6(&s, name) {
@@ -315,9 +331,74 @@ impl Egress {
                 }
             }
         }
-        s.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
-        Ok(s)
+        let at = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into();
+        // A socket on the port that is closing: wait it out a moment.
+        let deadline = std::time::Instant::now() + BIND_WAIT;
+        loop {
+            match s.bind(&at) {
+                Err(e)
+                    if e.kind() == io::ErrorKind::AddrInUse
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                r => return r.map(|()| s),
+            }
+        }
     }
+}
+
+/// How long a bind waits for a socket on its port that is closing
+/// (aMule-org #2799: a socket recreated on its own port, a listener put back
+/// after a failed port change).
+const BIND_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// `make` (a fresh socket, bound) again while the port is in use, for up
+/// to [`BIND_WAIT`].
+async fn bind_waiting<S>(mut make: impl FnMut() -> io::Result<S>) -> io::Result<S> {
+    let deadline = tokio::time::Instant::now() + BIND_WAIT;
+    loop {
+        match make() {
+            Err(e)
+                if e.kind() == io::ErrorKind::AddrInUse
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            r => return r,
+        }
+    }
+}
+
+/// `SO_EXCLUSIVEADDRUSE` on Windows (aMule-org #2799): Winsock lets a later
+/// socket with `SO_REUSEADDR`, of any program, bind a port we hold and take
+/// its traffic. Elsewhere nothing to do: no `SO_REUSEADDR` on UDP, and a TCP
+/// listener's is for TIME_WAIT only.
+#[cfg(windows)]
+pub fn exclusive_address_use<S: AsSocket>(socket: &S) -> io::Result<()> {
+    use windows_sys::Win32::Networking::WinSock::{
+        setsockopt, SOCKET, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+    };
+    let on: i32 = 1;
+    // SAFETY: a valid socket; the option value is a 4-byte integer.
+    let r = unsafe {
+        setsockopt(
+            socket.as_raw_socket() as SOCKET,
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            (&on as *const i32).cast(),
+            std::mem::size_of::<i32>() as i32,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn exclusive_address_use<S: AsSocket>(_socket: &S) -> io::Result<()> {
+    Ok(())
 }
 
 /// An address a dual-stack socket gave, IPv4 for an IPv4-mapped one
@@ -549,6 +630,34 @@ fn bind_to_interface<S: AsSocket>(_: &S, _: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Our ports are ours (aMule-org #2799): on Windows another socket
+    /// with `SO_REUSEADDR` cannot bind them; a port whose socket closes
+    /// while we wait is taken.
+    #[tokio::test]
+    async fn our_ports_are_kept_and_a_closing_one_waited_for() {
+        let e = Egress::default();
+        let u = e.udp(0).await.unwrap();
+        let port = u.local_addr().unwrap().port();
+        let l = e.listen(0).await.unwrap();
+        let tport = l.local_addr().unwrap().port();
+        if cfg!(windows) {
+            for (ty, p) in [(socket2::Type::DGRAM, port), (socket2::Type::STREAM, tport)] {
+                let other = socket2::Socket::new(socket2::Domain::IPV4, ty, None).unwrap();
+                other.set_reuse_address(true).unwrap();
+                let at: SocketAddr = (Ipv4Addr::UNSPECIFIED, p).into();
+                assert!(other.bind(&at.into()).is_err(), "{ty:?} taken over");
+            }
+        }
+        // Freed 50 ms into the wait: bound.
+        let freeing = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            drop(u);
+        });
+        let again = e.udp(port).await;
+        freeing.await.unwrap();
+        assert!(again.is_ok(), "{again:?}");
+    }
 
     #[test]
     fn the_address_is_read_as_amule_reads_it() {

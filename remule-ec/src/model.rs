@@ -1307,6 +1307,9 @@ pub struct SecurityPrefs {
     pub filter_system: bool,
     /// Secure user identification.
     pub secure_ident: bool,
+    /// `KadNodeProtection`: nodes that keep changing their Kad ID refused,
+    /// then banned from Kad.
+    pub kad_node_protection: bool,
     /// Protocol obfuscation: supported, asked for, required.
     pub obfuscation_supported: bool,
     pub obfuscation_requested: bool,
@@ -1331,6 +1334,7 @@ impl SecurityPrefs {
             paranoid: flag(EC_TAG_IPFILTER_PARANOID),
             filter_system: flag(EC_TAG_IPFILTER_SYSTEM),
             secure_ident: flag(EC_TAG_SECURITY_USE_SECIDENT),
+            kad_node_protection: flag(EC_TAG_SECURITY_KAD_NODE_PROTECTION),
             obfuscation_supported: flag(EC_TAG_SECURITY_OBFUSCATION_SUPPORTED),
             obfuscation_requested: flag(EC_TAG_SECURITY_OBFUSCATION_REQUESTED),
             obfuscation_required: flag(EC_TAG_SECURITY_OBFUSCATION_REQUIRED),
@@ -1351,6 +1355,10 @@ impl SecurityPrefs {
             .with(Tag::int(EC_TAG_IPFILTER_LEVEL, self.filter_level.into()))
             .with(flag(EC_TAG_IPFILTER_FILTER_LAN, self.filter_lan))
             .with(flag(EC_TAG_SECURITY_USE_SECIDENT, self.secure_ident))
+            .with(flag(
+                EC_TAG_SECURITY_KAD_NODE_PROTECTION,
+                self.kad_node_protection,
+            ))
             .with(flag(
                 EC_TAG_SECURITY_OBFUSCATION_SUPPORTED,
                 self.obfuscation_supported,

@@ -36,6 +36,9 @@ use crate::secident::{IdentConfig, IdentResult, Need, SecureIdent};
 /// The most a peer may ask for in one block (`AddReqBlock`).
 pub const MAX_BLOCK: u64 = 3 * EMBLOCKSIZE as u64;
 
+/// The most block requests that wait for one peer (aMule-org #3019).
+pub const MAX_PENDING_BLOCKS: usize = 256;
+
 /// A shared file as the session needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharedInfo {
@@ -704,6 +707,10 @@ impl UploadSession {
                 self.set_file(hash);
                 let mut new = Vec::new();
                 for r in ranges {
+                    // At most so many wait for one peer (aMule-org #3019).
+                    if self.pending.len() >= MAX_PENDING_BLOCKS {
+                        break;
+                    }
                     if r.end - r.start > MAX_BLOCK
                         || !f.has_range(&r)
                         || self.pending.contains(&r)

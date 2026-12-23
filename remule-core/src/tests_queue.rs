@@ -54,6 +54,10 @@ struct Seeder {
     requests_left: Option<Arc<Mutex<usize>>>,
     /// Its rating and comment, sent with the file name (`OP_FILEDESC`).
     comment: Option<(u8, String)>,
+    /// Answer an AICH recovery request too short to hold its data.
+    aich_short: bool,
+    /// Leave a source request unanswered, as a peer that knows no other.
+    silent_sources: bool,
 }
 
 impl Seeder {
@@ -85,6 +89,8 @@ impl Seeder {
             stall: false,
             requests_left: None,
             comment: None,
+            aich_short: false,
+            silent_sources: false,
         }
     }
 
@@ -134,6 +140,7 @@ impl Seeder {
                         MultiRequest::AichFileHash => {
                             answers.push(MultiAnswer::AichFileHash(self.hashes.aich_root.unwrap()))
                         }
+                        MultiRequest::Sources2 { .. } if self.silent_sources => {}
                         MultiRequest::Sources2 { version, .. } => {
                             let mut b = AnswerBuilder::new(hash, true, 3, version);
                             self.exchange.iter().for_each(|s| b.add(s));
@@ -195,6 +202,11 @@ impl Seeder {
                     packets::sending_part(hash, r.start, &piece)
                 })
                 .collect(),
+            PeerPacket::AichRequest { hash, .. } if self.aich_short => {
+                let mut cut = hash.0.to_vec();
+                cut.extend([0; 12]);
+                vec![Packet::new(ed2k_types::Protocol::Emule, 0x9Cu8, cut)]
+            }
             PeerPacket::AichRequest { hash, part, root } => {
                 let mut tree = AichTree::from_blocks(SIZE, &self.hashes.aich_blocks).unwrap();
                 let data = tree.part_recovery_data(u64::from(part) * PARTSIZE).unwrap();
@@ -906,6 +918,46 @@ fn a_corrupt_part_is_recovered_through_aich() {
     assert!(w.reports.contains(&Report::PartVerified {
         file: h.ed2k,
         part: 0
+    }));
+}
+
+/// aMule-org #3019: a source whose AICH answer is too short for its data
+/// does not hold the recovery up: another source is asked, and the part
+/// is recovered from it.
+#[test]
+fn a_short_aich_answer_has_another_source_asked() {
+    let (_dir, d, h, mut q) = setup("q-aich-short");
+    q.set_tuning(&crate::downloader::Tuning {
+        aich_trust_every_hash: true,
+        ..tuning()
+    });
+    let mut w = World::new(q);
+    // Part 0 only from the first, which spoils it and cannot recover it;
+    // the second has only the last part, and stays connected, never
+    // sending it, but has the hash tree.
+    let mut first = seeder_at(1, &d, &h, parts(3, &[0, 1]));
+    first.corrupt.lock().unwrap().insert(5);
+    first.aich_short = true;
+    let mut other = seeder_at(2, &d, &h, parts(3, &[2]));
+    other.stall = true;
+    for s in [first, other] {
+        let ep = s.endpoint();
+        w.add_seeder(s);
+        w.add_source(h.ed2k, ep);
+    }
+    w.tick_until(30, |w| {
+        w.reports
+            .iter()
+            .any(|r| matches!(r, Report::AichRecovered { .. }))
+    });
+    assert!(w.reports.contains(&Report::PartCorrupt {
+        file: h.ed2k,
+        part: 0
+    }));
+    assert!(w.reports.contains(&Report::AichRecovered {
+        file: h.ed2k,
+        part: 0,
+        bytes: PARTSIZE - u64::from(EMBLOCKSIZE)
     }));
 }
 
@@ -1639,6 +1691,184 @@ fn a_queued_source_is_reasked_over_udp_first() {
         Report::SourceDropped { why, .. } if why.contains("not found"))));
 }
 
+/// A source asked for sources that never answers is reasked over UDP, not
+/// asked for sources again over TCP each time: the 40 minutes count from the
+/// request (aMule-org #3026).
+#[test]
+fn a_source_that_never_answers_a_source_request_is_reasked_over_udp() {
+    let dir = TempDir::new("q-udp-silent");
+    let d = Arc::new(data(SIZE, 21));
+    let h = Arc::new(hashes(&d));
+    let mut c = config(&dir);
+    c.reask = Duration::from_secs(60);
+    c.ours.udp_port = 4672;
+    let mut q = DownloadQueue::new(c);
+    let pf = PartFile::create(&dir.temp(), "test file.bin", h.ed2k, SIZE).unwrap();
+    assert!(q.add_file(pf));
+    let mut w = World::new(q);
+    let mut s = seeder_at(1, &d, &h, parts(3, &[0, 1]));
+    s.queue_first = true;
+    s.silent_sources = true;
+    s.hello.udp_port = 4672;
+    let ep = s.endpoint();
+    let udp_addr = SocketAddrV4::new(v4ip(ep.addr), 4672);
+    w.add_seeder(s.clone());
+    w.add_source(h.ed2k, ep);
+    w.tick();
+    let (&conn, _) = w.conns.iter().next().unwrap();
+    w.conns.remove(&conn);
+    let a = w.q.closed(conn, w.now);
+    w.run(a.into());
+    let asked = w.now;
+    while w.udp.is_empty() {
+        w.tick();
+        assert!(w.conns.is_empty(), "asked over TCP again");
+        assert!(w.now <= asked + Duration::from_secs(45), "no UDP reask");
+    }
+    assert_eq!(w.udp[0].to, udp_addr);
+}
+
+/// A reask's answer from another port counts when only one source has the
+/// IP (aMule-org #2874); `OP_QUEUEFULL` from an uploader that ranked us is no
+/// answer, and the TCP ask follows (aMule-org #2832).
+#[test]
+fn reask_answers_from_another_port_and_a_queue_full_while_ranked() {
+    let dir = TempDir::new("q-udp-answers");
+    let d = Arc::new(data(SIZE, 21));
+    let h = Arc::new(hashes(&d));
+    let mut c = config(&dir);
+    c.reask = Duration::from_secs(60);
+    c.ours.udp_port = 4672;
+    let mut q = DownloadQueue::new(c);
+    let pf = PartFile::create(&dir.temp(), "test file.bin", h.ed2k, SIZE).unwrap();
+    assert!(q.add_file(pf));
+    let mut w = World::new(q);
+    let mut s = seeder_at(1, &d, &h, PartStatus::Complete);
+    s.queue_first = true;
+    s.hello.udp_port = 4672;
+    let ep = s.endpoint();
+    let moved = SocketAddrV4::new(v4ip(ep.addr), 5555);
+    w.add_seeder(s.clone());
+    w.add_source(h.ed2k, ep);
+    w.tick();
+    let (&conn, _) = w.conns.iter().next().unwrap();
+    w.conns.remove(&conn);
+    let a = w.q.closed(conn, w.now);
+    w.run(a.into());
+    assert!(!w.q.source_peers()[0].remote_queue_full, "ranked");
+    while w.udp.is_empty() {
+        w.tick();
+    }
+    // The answer from another port: taken.
+    let ack = UdpPacket::ReaskAck {
+        parts: Some(PartStatus::Complete),
+        rank: 2,
+    };
+    let a = w.q.udp_packet(moved, &ack.to_datagram(4), w.now);
+    w.run(a.into());
+    assert_eq!(w.q.source_peers()[0].remote_rank, Some(2));
+    let acked = w.now;
+    // The next reask answered "queue full" though it ranked us: the TCP
+    // ask still comes at 60 s.
+    while w.udp.len() < 2 {
+        w.tick();
+    }
+    let a =
+        w.q.udp_packet(moved, &UdpPacket::QueueFull.to_datagram(4), w.now);
+    w.run(a.into());
+    assert!(!w.q.source_peers()[0].remote_queue_full);
+    while w.conns.is_empty() {
+        w.tick();
+        assert!(w.now <= acked + Duration::from_secs(62), "no TCP ask");
+    }
+}
+
+/// A hello that names no IPv4 buddy drops the route a Kad record gave;
+/// one that names it moves it to the address named (aMule-org #2856).
+#[test]
+fn a_hello_without_a_buddy_drops_the_buddy_route() {
+    use crate::download_queue::BuddyRoute;
+    use ed2k_types::UInt128;
+    for named in [
+        None,
+        Some(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 9), 4673)),
+    ] {
+        let dir = TempDir::new("q-buddy-hello");
+        let d = Arc::new(data(SIZE, 21));
+        let h = Arc::new(hashes(&d));
+        let mut q = DownloadQueue::new(config(&dir));
+        let pf = PartFile::create(&dir.temp(), "test file.bin", h.ed2k, SIZE).unwrap();
+        assert!(q.add_file(pf));
+        let mut w = World::new(q);
+        let mut s = seeder_at(1, &d, &h, PartStatus::Complete);
+        s.queue_first = true;
+        s.hello.buddy = named.map(|a| (u32::from_le_bytes(a.ip().octets()), a.port()));
+        let mut ep = s.endpoint();
+        ep.buddy = Some(BuddyRoute {
+            kad: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4672),
+            id: UInt128::new(0xABCD),
+        });
+        w.add_seeder(s.clone());
+        w.add_source(h.ed2k, ep);
+        let conn = w.q.incoming();
+        w.conns.insert(conn, ep.addr);
+        let a = w.q.packet(conn, wire(s.hello.to_hello().unwrap()), w.now);
+        w.run(a.into());
+        let route = w.q.source_endpoints(&h.ed2k)[0].buddy;
+        assert_eq!(route.map(|r| r.kad), named, "{named:?}");
+    }
+}
+
+/// A Kad result for a source already known from elsewhere is not added
+/// again, but the copy kept takes its buddy route (aMule-org #2462); one it
+/// has already is kept, the other address kept beside it: tried once
+/// callbacks through the first went unanswered in both layouts.
+#[test]
+fn a_known_source_takes_the_buddy_of_its_kad_copy() {
+    use crate::download_queue::BuddyRoute;
+    use ed2k_types::UInt128;
+    let dir = TempDir::new("q-buddy-dup");
+    let d = Arc::new(data(SIZE, 21));
+    let h = Arc::new(hashes(&d));
+    let mut q = DownloadQueue::new(config(&dir));
+    let pf = PartFile::create(&dir.temp(), "test file.bin", h.ed2k, SIZE).unwrap();
+    assert!(q.add_file(pf));
+    let mut w = World::new(q);
+    let s = seeder_at(1, &d, &h, PartStatus::Complete);
+    let ep = s.endpoint();
+    assert!(ep.user_hash.is_some() && ep.buddy.is_none());
+    w.add_source(h.ed2k, ep);
+    let route = |n| BuddyRoute {
+        kad: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, n), 4672),
+        id: UInt128::new(0xABCD),
+    };
+    let mut kad = ep;
+    kad.buddy = Some(route(7));
+    w.add_source(h.ed2k, kad);
+    let kept = w.q.source_endpoints(&h.ed2k);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].buddy, Some(route(7)));
+    kad.buddy = Some(route(8));
+    w.add_source(h.ed2k, kad);
+    assert_eq!(w.q.source_endpoints(&h.ed2k)[0].buddy, Some(route(7)));
+    w.q.set_reachable(true);
+    let asked = |w: &World| -> Vec<SocketAddrV4> {
+        w.udp
+            .iter()
+            .filter(|u| {
+                matches!(
+                    ed2k_kad::packets::KadPacket::parse(&u.payload),
+                    Ok(ed2k_kad::packets::KadPacket::CallbackReq { .. })
+                )
+            })
+            .map(|u| u.to)
+            .collect()
+    };
+    w.tick_until(40, |w| asked(w).len() >= 3);
+    let to = asked(&w);
+    assert_eq!(&to[..3], [route(7).kad, route(7).kad, route(8).kad]);
+}
+
 /// No UDP reask without a UDP port of ours, or as a LowID (others cannot
 /// answer what they cannot reach).
 #[test]
@@ -1830,70 +2060,83 @@ fn a_udp_only_source_gets_the_request() {
 /// unobfuscated, even as a LowID; its answer comes straight from it.
 #[test]
 fn a_firewalled_source_is_reasked_through_its_buddy() {
-    use crate::download_queue::BuddyRoute;
-    use ed2k_types::UInt128;
-    let dir = TempDir::new("q-buddy-reask");
-    let d = Arc::new(data(SIZE, 21));
-    let h = Arc::new(hashes(&d));
-    let mut c = config(&dir);
-    c.reask = Duration::from_secs(60);
-    c.ours.udp_port = 4672;
-    c.ours.id = 5000; // a LowID
-    let mut q = DownloadQueue::new(c);
-    let pf = PartFile::create(&dir.temp(), "test file.bin", h.ed2k, SIZE).unwrap();
-    assert!(q.add_file(pf));
-    let mut w = World::new(q);
-    let mut s = seeder_at(1, &d, &h, PartStatus::Complete);
-    s.queue_first = true;
-    s.hello.udp_port = 4672;
-    let route = BuddyRoute {
-        kad: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4672),
-        id: UInt128::new(0xABCD),
-    };
-    let mut ep = s.endpoint();
-    ep.buddy = Some(route);
-    w.add_seeder(s.clone());
-    // As if it had called back and queued us: it connects to us.
-    w.add_source(h.ed2k, ep);
-    let conn = w.q.incoming();
-    let addr = ep.addr;
-    w.conns.insert(conn, addr);
-    let a = w.q.packet(conn, wire(s.hello.to_hello().unwrap()), w.now);
-    w.run(a.into());
-    w.conns.remove(&conn);
-    let a = w.q.closed(conn, w.now);
-    w.run(a.into());
-    assert_eq!(w.q.sources_of(&h.ed2k)[0].2, SourceState::OnQueue);
-    let udp_before = w.udp.len();
-    for _ in 0..45 {
-        w.tick();
+    for open in [false, true] {
+        use crate::download_queue::BuddyRoute;
+        use ed2k_types::UInt128;
+        let dir = TempDir::new("q-buddy-reask");
+        let d = Arc::new(data(SIZE, 21));
+        let h = Arc::new(hashes(&d));
+        let mut c = config(&dir);
+        c.reask = Duration::from_secs(60);
+        c.ours.udp_port = 4672;
+        c.ours.id = 5000; // a LowID
+                          // A LowID's answer gets in only with Kad's UDP open (aMule-org #2849).
+        c.kad_udp_open = open;
+        let mut q = DownloadQueue::new(c);
+        let pf = PartFile::create(&dir.temp(), "test file.bin", h.ed2k, SIZE).unwrap();
+        assert!(q.add_file(pf));
+        let mut w = World::new(q);
+        let mut s = seeder_at(1, &d, &h, PartStatus::Complete);
+        s.queue_first = true;
+        s.hello.udp_port = 4672;
+        let route = BuddyRoute {
+            kad: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4672),
+            id: UInt128::new(0xABCD),
+        };
+        // A firewalled peer names its buddy in its hello.
+        s.hello.buddy = Some((
+            u32::from_le_bytes(route.kad.ip().octets()),
+            route.kad.port(),
+        ));
+        let mut ep = s.endpoint();
+        ep.buddy = Some(route);
+        w.add_seeder(s.clone());
+        // As if it had called back and queued us: it connects to us.
+        w.add_source(h.ed2k, ep);
+        let conn = w.q.incoming();
+        let addr = ep.addr;
+        w.conns.insert(conn, addr);
+        let a = w.q.packet(conn, wire(s.hello.to_hello().unwrap()), w.now);
+        w.run(a.into());
+        w.conns.remove(&conn);
+        let a = w.q.closed(conn, w.now);
+        w.run(a.into());
+        assert_eq!(w.q.sources_of(&h.ed2k)[0].2, SourceState::OnQueue);
+        let udp_before = w.udp.len();
+        for _ in 0..45 {
+            w.tick();
+        }
+        let relayed: Vec<_> = w.udp[udp_before..]
+            .iter()
+            .filter(|u| u.to == route.kad && u.payload.get(1) == Some(&0x94))
+            .collect();
+        if !open {
+            assert!(relayed.is_empty(), "{relayed:?}");
+            continue;
+        }
+        assert_eq!(relayed.len(), 1, "{:?}", &w.udp[udp_before..]);
+        assert_eq!(relayed[0].obfuscate_for, None);
+        let UdpPacket::ReaskCallbackUdp { buddy_id, ping } =
+            UdpPacket::parse(&relayed[0].payload, None).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(buddy_id, route.id.to_be_bytes());
+        assert_eq!(&ping[..16], &h.ed2k.0);
+        // Its answer, from its own address and UDP port.
+        let from = SocketAddrV4::new(v4ip(ep.addr), 4672);
+        let ack = UdpPacket::ReaskAck {
+            parts: Some(PartStatus::Complete),
+            rank: 4,
+        };
+        let a = w.q.udp_packet(from, &ack.to_datagram(4), w.now);
+        w.run(a.into());
+        assert!(w.reports.contains(&Report::Queued {
+            file: h.ed2k,
+            addr: ep.addr,
+            rank: Some(4)
+        }));
     }
-    let relayed: Vec<_> = w.udp[udp_before..]
-        .iter()
-        .filter(|u| u.to == route.kad && u.payload.get(1) == Some(&0x94))
-        .collect();
-    assert_eq!(relayed.len(), 1, "{:?}", &w.udp[udp_before..]);
-    assert_eq!(relayed[0].obfuscate_for, None);
-    let UdpPacket::ReaskCallbackUdp { buddy_id, ping } =
-        UdpPacket::parse(&relayed[0].payload, None).unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(buddy_id, route.id.to_be_bytes());
-    assert_eq!(&ping[..16], &h.ed2k.0);
-    // Its answer, from its own address and UDP port.
-    let from = SocketAddrV4::new(v4ip(ep.addr), 4672);
-    let ack = UdpPacket::ReaskAck {
-        parts: Some(PartStatus::Complete),
-        rank: 4,
-    };
-    let a = w.q.udp_packet(from, &ack.to_datagram(4), w.now);
-    w.run(a.into());
-    assert!(w.reports.contains(&Report::Queued {
-        file: h.ed2k,
-        addr: ep.addr,
-        rank: Some(4)
-    }));
 }
 
 /// What each source calls the file (`SetClientFilename`, from its file
@@ -3578,6 +3821,55 @@ fn a_highid_has_lowid_sources_call_back_through_the_server() {
     w.tick_until(20, World::completed);
 }
 
+/// `OP_CALLBACK_FAIL` names no request: with one callback out, the source
+/// it was for is given up at once; with two, each waits for its time; one
+/// whose 40 s passed is no longer out (aMule-org #2617).
+#[test]
+fn a_refused_server_callback_gives_up_its_source() {
+    use ed2k_server::packets::Source;
+    let dir = TempDir::new("q-callback-fail");
+    let d = Arc::new(data(SIZE, 37));
+    let h = Arc::new(hashes(&d));
+    let srv: SocketAddr = "198.51.100.50:4661".parse().unwrap();
+    let low = |id| {
+        let src = Source {
+            id,
+            port: 4662,
+            crypt_options: None,
+            user_hash: None,
+            ipv6: None,
+        };
+        Endpoint::from_server_as(&src, Some(srv)).unwrap()
+    };
+    let world = |ids: &[u32]| {
+        let mut c = config(&dir);
+        c.ours.id = 0x0403_0201;
+        c.server = Some((srv, false));
+        let mut q = DownloadQueue::new(c);
+        let _ = std::fs::remove_file(dir.temp().join("cb.bin.part"));
+        q.add_file(PartFile::create(&dir.temp(), "cb.bin", h.ed2k, SIZE).unwrap());
+        let mut w = World::new(q);
+        for &id in ids {
+            w.add_source(h.ed2k, low(id));
+        }
+        w.tick();
+        w
+    };
+    let mut w = world(&[5]);
+    assert_eq!(w.q.source_endpoints(&h.ed2k).len(), 1);
+    let now = w.now;
+    w.q.server_callback_failed(now);
+    assert!(w.q.source_endpoints(&h.ed2k).is_empty(), "given up");
+    let mut w = world(&[5, 7]);
+    let now = w.now;
+    w.q.server_callback_failed(now);
+    assert_eq!(w.q.source_endpoints(&h.ed2k).len(), 2, "whose is it?");
+    let mut w = world(&[5]);
+    let later = w.now + crate::download_queue::SERVER_CALLBACK_WAIT;
+    w.q.server_callback_failed(later);
+    assert_eq!(w.q.source_endpoints(&h.ed2k).len(), 1, "no longer out");
+}
+
 /// `ProcessCallbackRequested`: a HighID's `OP_CALLBACKREQUESTED` is dialled
 /// with the hash and crypt options it came with, plainly without a hash,
 /// and not at all to a port 0, a banned IP, or plainly while obfuscation
@@ -4323,4 +4615,42 @@ async fn both_sides_dialling_at_once_deliver_the_file() {
         "our dial came up beside the target's"
     );
     assert_eq!(std::fs::read(path).unwrap(), *d);
+}
+
+/// A send that fails leaves what the peer sent before it to be read
+/// (aMule-org #3018); a close of ours ends the reading at once; a peer that
+/// sends nothing more is given up after the grace.
+#[tokio::test]
+async fn a_failed_send_leaves_the_rest_to_read() {
+    use crate::downloader::read_to_the_end;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let got = AtomicUsize::new(0);
+    let read = async {
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            got.fetch_add(1, Ordering::Relaxed);
+        }
+    };
+    read_to_the_end(async { true }, read, Duration::from_secs(30)).await;
+    assert_eq!(got.load(Ordering::Relaxed), 20, "the rest read");
+
+    let got = AtomicUsize::new(0);
+    let read = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            got.fetch_add(1, Ordering::Relaxed);
+        }
+    };
+    read_to_the_end(async { false }, read, Duration::from_secs(30)).await;
+    assert_eq!(got.load(Ordering::Relaxed), 0, "our close ends it");
+
+    let t = Instant::now();
+    read_to_the_end(
+        async { true },
+        std::future::pending(),
+        Duration::from_millis(50),
+    )
+    .await;
+    assert!(t.elapsed() >= Duration::from_millis(50));
 }

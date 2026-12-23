@@ -308,6 +308,10 @@ pub fn public_dir_names(dirs: &[PathBuf]) -> Vec<(String, PathBuf)> {
             // A root folder (`C:` on Windows).
             None => rest,
         };
+        // `/` has no public name: left out of the list (aMule-org #3020).
+        if name.is_empty() {
+            continue;
+        }
         let taken = |n: &str| out.iter().any(|(t, _)| t == n);
         let unique = if !taken(&name) {
             Some(name)

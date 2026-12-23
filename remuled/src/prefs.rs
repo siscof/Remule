@@ -998,6 +998,14 @@ const ROWS: &[Row] = &[
     ),
     row(
         SECURITY,
+        EC_TAG_SECURITY_KAD_NODE_PROTECTION,
+        Flag,
+        "/eMule/KadNodeProtection",
+        I(1),
+        Rw,
+    ),
+    row(
+        SECURITY,
         EC_TAG_SECURITY_USE_SECIDENT,
         Flag,
         "/ExternalConnect/UseSecIdent",
@@ -1409,6 +1417,8 @@ pub struct Switches {
     pub auto_rescan: bool,
     /// `/eMule/KadStrictAichPublishers`
     pub kad_strict_aich: bool,
+    /// `/eMule/KadNodeProtection`
+    pub kad_node_protection: bool,
     /// `/eMule/KadProtocol10`
     pub kad_protocol10: bool,
     /// `/eMule/SmartIdCheck`
@@ -1821,6 +1831,7 @@ impl PrefStore {
             share_hidden: self.int(EC_TAG_DIRECTORIES_SHARE_HIDDEN) != 0,
             auto_rescan: self.int(EC_TAG_DIRECTORIES_AUTO_RESCAN) != 0,
             kad_strict_aich: self.int(EC_TAG_KADEMLIA_STRICT_AICH_PUBLISHERS) != 0,
+            kad_node_protection: self.int(EC_TAG_SECURITY_KAD_NODE_PROTECTION) != 0,
             kad_protocol10: self.int(EC_TAG_KADEMLIA_PROTOCOL10) != 0,
             smart_id_check: self.int(EC_TAG_SERVERS_SMART_ID_CHECK) != 0,
             safe_connect: self.int(EC_TAG_SERVERS_SAFE_SERVER_CONNECT) != 0,

@@ -427,6 +427,25 @@ fn block_requests_are_checked() {
     assert_eq!(pk.len(), 1);
     assert!(up.pending_blocks().is_empty());
     assert!(req(&mut up, vec![0..1000]).events.is_empty());
+    // aMule-org #1801: only the newest 64 sent are kept; once 64 more went,
+    // the first is a new request again.
+    for i in 1..=crate::upload::MAX_DONE_BLOCKS as u64 {
+        let r = i * 10_000..i * 10_000 + 100;
+        let _ = up.block_packets(
+            r.clone(),
+            &data[r.start as usize..r.end as usize],
+            0,
+            "a.txt",
+        );
+    }
+    assert_eq!(
+        req(&mut up, vec![0..1000]).events,
+        [Event::BlocksRequested {
+            hash: h.ed2k,
+            blocks: vec![0..1000]
+        }]
+    );
+    let _ = up.block_packets(0..1000, &data[..1000], 0, "a.txt");
     // aMule-org #3019: at most 256 wait for one peer.
     let mut asked = 0;
     for i in 0..100u64 {

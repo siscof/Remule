@@ -902,7 +902,8 @@ struct Source {
     queued_parts: Option<PartStatus>,
     complete: bool,
     aich_root: Option<AichHash>,
-    last_source_answer: Option<Instant>,
+    /// When it was last asked for sources (aMule-org #3026: not answered).
+    last_sources_asked_peer: Option<Instant>,
     /// Its client UDP port and UDP version, from its hello.
     udp: Option<(u16, u8)>,
     /// `m_metaSessionCounted`: its visit counted in its history.
@@ -2689,7 +2690,7 @@ impl DownloadQueue {
                 queued_parts: None,
                 complete: false,
                 aich_root: None,
-                last_source_answer: None,
+                last_sources_asked_peer: None,
                 udp: None,
                 meta_counted: false,
                 crypt_udp: false,
@@ -3854,9 +3855,11 @@ impl DownloadQueue {
                     s.received += r.end - r.start;
                     self.received += r.end - r.start;
                 }
-                Event::SourcesRequested => e.last_sources_asked = Some(now),
+                Event::SourcesRequested => {
+                    e.last_sources_asked = Some(now);
+                    s.last_sources_asked_peer = Some(now);
+                }
                 Event::Sources(list) => {
-                    s.last_source_answer = Some(now);
                     for x in list.iter() {
                         if x.is_low_id() && keyless.contains(&SocketAddr::V4(x.server)) {
                             wanted_keys.push(SocketAddr::V4(x.server));
@@ -4334,8 +4337,8 @@ fn wants_sources(
         valid_sources: sources as u32,
         max_sources_soft: (config.max_sources_per_file as u32).min(MAX_SOURCES_FILE_SOFT),
         peer_complete: s.complete,
-        since_peer_answer: s
-            .last_source_answer
+        since_peer_asked: s
+            .last_sources_asked_peer
             .map(|t| now.saturating_duration_since(t)),
         since_file_answer: e
             .last_sources_asked

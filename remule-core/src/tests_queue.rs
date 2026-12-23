@@ -56,6 +56,8 @@ struct Seeder {
     comment: Option<(u8, String)>,
     /// Answer an AICH recovery request too short to hold its data.
     aich_short: bool,
+    /// Leave a source request unanswered, as a peer that knows no other.
+    silent_sources: bool,
 }
 
 impl Seeder {
@@ -88,6 +90,7 @@ impl Seeder {
             requests_left: None,
             comment: None,
             aich_short: false,
+            silent_sources: false,
         }
     }
 
@@ -137,6 +140,7 @@ impl Seeder {
                         MultiRequest::AichFileHash => {
                             answers.push(MultiAnswer::AichFileHash(self.hashes.aich_root.unwrap()))
                         }
+                        MultiRequest::Sources2 { .. } if self.silent_sources => {}
                         MultiRequest::Sources2 { version, .. } => {
                             let mut b = AnswerBuilder::new(hash, true, 3, version);
                             self.exchange.iter().for_each(|s| b.add(s));
@@ -1685,6 +1689,43 @@ fn a_queued_source_is_reasked_over_udp_first() {
     assert!(w.q.sources_of(&h.ed2k).is_empty());
     assert!(w.reports.iter().any(|r| matches!(r,
         Report::SourceDropped { why, .. } if why.contains("not found"))));
+}
+
+/// A source asked for sources that never answers is reasked over UDP, not
+/// asked for sources again over TCP each time: the 40 minutes count from the
+/// request (aMule-org #3026).
+#[test]
+fn a_source_that_never_answers_a_source_request_is_reasked_over_udp() {
+    let dir = TempDir::new("q-udp-silent");
+    let d = Arc::new(data(SIZE, 21));
+    let h = Arc::new(hashes(&d));
+    let mut c = config(&dir);
+    c.reask = Duration::from_secs(60);
+    c.ours.udp_port = 4672;
+    let mut q = DownloadQueue::new(c);
+    let pf = PartFile::create(&dir.temp(), "test file.bin", h.ed2k, SIZE).unwrap();
+    assert!(q.add_file(pf));
+    let mut w = World::new(q);
+    let mut s = seeder_at(1, &d, &h, parts(3, &[0, 1]));
+    s.queue_first = true;
+    s.silent_sources = true;
+    s.hello.udp_port = 4672;
+    let ep = s.endpoint();
+    let udp_addr = SocketAddrV4::new(v4ip(ep.addr), 4672);
+    w.add_seeder(s.clone());
+    w.add_source(h.ed2k, ep);
+    w.tick();
+    let (&conn, _) = w.conns.iter().next().unwrap();
+    w.conns.remove(&conn);
+    let a = w.q.closed(conn, w.now);
+    w.run(a.into());
+    let asked = w.now;
+    while w.udp.is_empty() {
+        w.tick();
+        assert!(w.conns.is_empty(), "asked over TCP again");
+        assert!(w.now <= asked + Duration::from_secs(45), "no UDP reask");
+    }
+    assert_eq!(w.udp[0].to, udp_addr);
 }
 
 /// No UDP reask without a UDP port of ours, or as a LowID (others cannot

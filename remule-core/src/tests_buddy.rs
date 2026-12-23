@@ -314,6 +314,41 @@ fn offers_expire_and_one_ip_has_one() {
     assert_eq!(b.view(t1).served_now, 2);
 }
 
+/// What one served buddy is passed on is held to 64 KiB a minute, and a
+/// reask larger than its format can carry is dropped (aMule-org #2457).
+#[test]
+fn relays_to_a_served_buddy_are_capped() {
+    use crate::buddy::{MAX_REASK_RELAY_SIZE, RELAY_BYTES_PER_MINUTE};
+    let t0 = Instant::now();
+    let mut b = Buddies::new(ours());
+    let ip = Ipv4Addr::new(192, 0, 2, 50);
+    let fw = Hello::amule(Md4Hash([0x33; 16]), 1234, 4662, "firewalled");
+    let id = UInt128::new(0xABCD);
+    b.expect(id, fw.user_hash, ip, 0, t0);
+    b.accept(3, &fw, ip, t0);
+    let asker = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 4672);
+    let ping = vec![1u8; 8000];
+    let one = 8000 + 6 + 6;
+    let fit = (RELAY_BYTES_PER_MINUTE / one) as usize;
+    for i in 0..fit {
+        assert_eq!(
+            b.relay_reask(asker, id.to_be_bytes(), &ping, t0).len(),
+            1,
+            "{i}"
+        );
+    }
+    assert!(b.relay_reask(asker, id.to_be_bytes(), &ping, t0).is_empty());
+    assert_eq!(b.view(t0).stats.relays_capped, 1);
+    // A new minute.
+    let t1 = t0 + Duration::from_secs(60);
+    assert_eq!(b.relay_reask(asker, id.to_be_bytes(), &ping, t1).len(), 1);
+    let big = vec![1u8; MAX_REASK_RELAY_SIZE - 16 + 1];
+    assert!(b.relay_reask(asker, id.to_be_bytes(), &big, t1).is_empty());
+    assert_eq!(b.view(t1).stats.reasks_malformed, 1);
+    let most = vec![1u8; MAX_REASK_RELAY_SIZE - 16];
+    assert_eq!(b.relay_reask(asker, id.to_be_bytes(), &most, t1).len(), 1);
+}
+
 /// `EffectiveServedBuddyLimit`: the setting in its range, at most a tenth
 /// of the connection limit, at least one.
 #[test]

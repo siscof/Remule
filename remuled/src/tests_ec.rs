@@ -1614,6 +1614,7 @@ pub(crate) fn buddy_status() -> ec::BuddyStatus {
                 reasks_mismatched: 44,
                 reasks_malformed: 45,
                 peak_relay_bytes_per_minute: 46,
+                relays_capped: 0,
                 own_connect_attempts: 47,
                 own_connect_failures: 48,
                 own_connected: 49,

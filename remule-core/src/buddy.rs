@@ -46,6 +46,13 @@ pub fn effective_served_limit(setting: usize, max_connections: usize) -> usize {
 /// One callback request a minute from a sender for each buddy we serve
 /// (aMule-org #2457).
 pub const CALLBACK_ASK_EVERY: Duration = Duration::from_secs(60);
+/// `ServedBuddyRelayBytesPerMinute`: what one served buddy is passed on in
+/// a minute; a busy node needs a few KB (aMule-org #2457).
+pub const RELAY_BYTES_PER_MINUTE: u64 = 64 * 1024;
+/// `MaxReaskRelaySize`: the largest `OP_REASKCALLBACKUDP` after its
+/// opcode: buddy ID, file hash, part count, a bit for each of 65,535 parts
+/// and the complete sources.
+pub const MAX_REASK_RELAY_SIZE: usize = 8228;
 /// `PingInterval`
 pub const PING_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// `IncomingPingInterval`: pings answered at most this often.
@@ -212,8 +219,11 @@ pub struct BuddyStats {
     pub rendezvous_no_shared_transport: u64,
     pub reasks_mismatched: u64,
     pub reasks_malformed: u64,
-    /// The most bytes passed on to the buddy we serve within a minute.
+    /// The most bytes passed on to a buddy we serve within a minute.
     pub peak_relay_bytes_per_minute: u64,
+    /// Callbacks and reasks not passed on: that buddy had its
+    /// [`RELAY_BYTES_PER_MINUTE`] (aMule-org #2457).
+    pub relays_capped: u64,
     /// Connections to a buddy that offered, and of those that failed.
     pub own_connect_attempts: u64,
     pub own_connect_failures: u64,
@@ -293,9 +303,9 @@ pub struct Buddies {
     /// When a failure frame last went to each address.
     failures_sent: std::collections::HashMap<Ipv4Addr, Instant>,
     stats: BuddyStats,
-    /// Bytes passed on to the served buddy in the minute that started
+    /// Bytes passed on to each served buddy in the minute that started
     /// then.
-    relay_minute: Option<(Instant, u64)>,
+    relay_minutes: std::collections::HashMap<ConnId, (Instant, u64)>,
 }
 
 impl Buddies {
@@ -311,7 +321,7 @@ impl Buddies {
             expected: Vec::new(),
             failures_sent: Default::default(),
             stats: BuddyStats::default(),
-            relay_minute: None,
+            relay_minutes: Default::default(),
         }
     }
 
@@ -351,21 +361,23 @@ impl Buddies {
         self.stats.offers_expired += (before - self.expected.len()) as u64;
     }
 
-    /// Bytes passed on to the buddy we serve: its minute's total, and the
-    /// highest so far.
-    fn relayed(&mut self, bytes: u64, now: Instant) {
-        let total = match &mut self.relay_minute {
-            Some((start, n)) if now.saturating_duration_since(*start) < Duration::from_secs(60) => {
-                *n += bytes;
-                *n
-            }
-            m => {
-                *m = Some((now, bytes));
-                bytes
-            }
-        };
+    /// Bytes to pass on to the buddy we serve on `conn`: added to its
+    /// minute's total (and the highest so far) unless they would take it
+    /// past [`RELAY_BYTES_PER_MINUTE`], when they are not passed on
+    /// (aMule-org #2457).
+    fn relayed(&mut self, conn: ConnId, bytes: u64, now: Instant) -> bool {
+        let m = self.relay_minutes.entry(conn).or_insert((now, 0));
+        if now.saturating_duration_since(m.0) >= Duration::from_secs(60) {
+            *m = (now, 0);
+        }
+        if m.1 + bytes > RELAY_BYTES_PER_MINUTE {
+            self.stats.relays_capped += 1;
+            return false;
+        }
+        m.1 += bytes;
         let peak = &mut self.stats.peak_relay_bytes_per_minute;
-        *peak = (*peak).max(total);
+        *peak = (*peak).max(m.1);
+        true
     }
 
     /// Our hello changed (a new ID from the server).
@@ -679,9 +691,11 @@ impl Buddies {
                 });
                 let conn = l.conn;
                 let bytes = packet_size(&p);
+                if !self.relayed(conn, bytes, now) {
+                    return Vec::new();
+                }
                 self.stats.callbacks += 1;
                 self.stats.callback_bytes += bytes;
-                self.relayed(bytes, now);
                 vec![Action::Send {
                     conn,
                     packets: vec![p],
@@ -714,6 +728,11 @@ impl Buddies {
         now: Instant,
     ) -> Vec<Action> {
         use ed2k_peer::natt::{failure, Rendezvous};
+        // Larger than the format can carry: not passed on.
+        if 16 + ping.len() > MAX_REASK_RELAY_SIZE {
+            self.stats.reasks_malformed += 1;
+            return Vec::new();
+        }
         let rendezvous = Rendezvous::parse(ping);
         let target = UInt128::from_be_bytes(buddy_id);
         let link = self
@@ -744,9 +763,11 @@ impl Buddies {
                 };
                 let p = ed2k_peer::packets::reask_callback_tcp(from, &ping);
                 let bytes = packet_size(&p);
+                if !self.relayed(conn, bytes, now) {
+                    return Vec::new();
+                }
                 self.stats.reasks += 1;
                 self.stats.reask_bytes += bytes;
-                self.relayed(bytes, now);
                 vec![Action::Send {
                     conn,
                     packets: vec![p],
@@ -830,6 +851,8 @@ impl Buddies {
         }
         if let Some(i) = self.served_at(conn) {
             let (l, _) = self.served.remove(i);
+            self.relay_minutes.remove(&conn);
+            self.callback_asks.retain(|(_, c), _| *c != conn);
             self.stats.served_ended += 1;
             self.stats.served_ended_ms += lasted(&l);
             if why == Why::Silent {

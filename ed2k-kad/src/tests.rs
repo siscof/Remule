@@ -1805,8 +1805,8 @@ fn a_udp_firewall_round() {
         net.nodes[1].routing.get_mut(ids[j]).unwrap().kind = 2;
     }
     // Our external port, as two nodes saw it.
-    net.nodes[0].extern_port.vote(4672, 1);
-    net.nodes[0].extern_port.vote(4672, 2);
+    net.nodes[0].extern_port.answer(4672, 1, 0);
+    net.nodes[0].extern_port.answer(4672, 2, 0);
     assert!(!net.nodes[0].extern_port.finding(false));
     // The first packet: connected; the lookup goes to node 1.
     let out = net.nodes[0].handle(net.addrs[1], &KadPacket::Ping.to_datagram(), net.now);
@@ -2414,4 +2414,62 @@ fn a_sources_ip6_tag_is_read_and_written() {
         TagValue::String("2A00".into()),
     );
     assert_eq!(source_result(id, &base(3, Some(short))).unwrap().ipv6, None);
+}
+
+/// aMule-org #2749: while Kad uses an outside UDP port, a ping a minute
+/// keeps the NAT's mapping; a pong with another port measures it again,
+/// a ping every 15 s, and two agreeing answers move it.
+#[test]
+fn an_outside_port_is_kept_and_followed() {
+    let mut rng = StdRng::seed_from_u64(92);
+    let ids: Vec<UInt128> = (0..2).map(|_| UInt128::new(rng.gen())).collect();
+    let mut net = Net::new(&ids, &mut rng);
+    let t = net.now + 3600;
+    let a = net.addrs[1];
+    let mut v = true;
+    net.nodes[0].routing.add(
+        ids[1],
+        u32::from(*a.ip()),
+        a.port(),
+        4662,
+        8,
+        UdpKey::default(),
+        &mut v,
+        false,
+        false,
+        t,
+    );
+    net.nodes[0].routing.get_mut(ids[1]).unwrap().kind = 2;
+    let pings = |net: &Net, out: &crate::node::Output| {
+        out.send
+            .iter()
+            .filter(|d| d.to == net.addrs[1])
+            .filter(|d| {
+                matches!(
+                    read_as(&net.nodes[1], net.addrs[0], &d.bytes),
+                    KadPacket::Ping
+                )
+            })
+            .count()
+    };
+    net.nodes[0].extern_port.answer(30000, 1, t);
+    net.nodes[0].extern_port.answer(30000, 2, t);
+    // Not behind an outside port: no keepalive.
+    net.nodes[0].udp_firewall.set_done(false);
+    let out = net.nodes[0].tick(t);
+    assert_eq!(pings(&net, &out), 0);
+    net.nodes[0].udp_firewall.set_done(true);
+    assert!(net.nodes[0].uses_outside_port());
+    let out = net.nodes[0].tick(t + crate::node::EXTERN_KEEPALIVE);
+    assert_eq!(pings(&net, &out), 1, "a ping a minute");
+    let out = net.nodes[0].tick(t + crate::node::EXTERN_KEEPALIVE + 30);
+    assert_eq!(pings(&net, &out), 0, "not more");
+    // Its pong names another port: measured again, the old port kept.
+    let pong = KadPacket::Pong { port: 31000 }.to_datagram();
+    let at = t + crate::node::EXTERN_KEEPALIVE + 31;
+    net.nodes[0].handle(net.addrs[1], &pong, at);
+    assert!(net.nodes[0].extern_port.finding(false));
+    assert_eq!(net.nodes[0].extern_port.get(), Some(30000));
+    let out = net.nodes[0].tick(at + 15);
+    assert_eq!(pings(&net, &out), 1, "measuring: every 15 s");
 }

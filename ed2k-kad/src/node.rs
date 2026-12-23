@@ -37,7 +37,7 @@ use crate::packets::{ContactRecord, Hello, KadPacket, SearchAnswer, SizedTag};
 use crate::routing::{RoutingTable, CONTACT_FILE_LIMIT};
 use crate::search::{keyword_target, Action, Found, Search, SearchKind, SEARCH_TOLERANCE};
 use crate::tracking::{Admission, InTracker};
-use crate::udp_firewall::{ExternalPort, UdpFirewallTester};
+use crate::udp_firewall::{ExternalPort, PortAnswer, UdpFirewallTester};
 use ed2k_codec::{Tag, TagName, TagValue};
 use ed2k_types::kad::{
     FindType, KADEMLIAMAXNOTECOMMENTLEN, KADEMLIAMAXNOTENAMELEN, KADEMLIAMAXSOURCEEXTRABYTES,
@@ -67,6 +67,9 @@ pub const DISCONNECT_DELAY: u64 = 20 * 60;
 pub const BUDDY_SEARCH_RETRY: u64 = 10 * 60;
 /// `CLIENTBANTIME`: how long a flooder is ignored.
 pub const BAN_TIME: u64 = 2 * 3600;
+/// How often a ping keeps our NAT's mapping of an outside UDP port, in
+/// seconds (aMule-org #2749): a NAT may drop a quiet one after 2 minutes.
+pub const EXTERN_KEEPALIVE: u64 = 60;
 /// Answers per `KADEMLIA2_SEARCH_RES`.
 pub const RESULTS_PER_PACKET: usize = 50;
 
@@ -457,6 +460,9 @@ pub struct Kad {
     pub udp_firewall: UdpFirewallTester,
     pub extern_port: ExternalPort,
     next_extern_lookup: u64,
+    /// The next ping that keeps our NAT's mapping of an outside port
+    /// (aMule-org #2749).
+    next_extern_keepalive: u64,
 }
 
 /// How long a legacy challenge waits for its answer.
@@ -523,6 +529,7 @@ impl Kad {
             udp_firewall: UdpFirewallTester::default(),
             extern_port: ExternalPort::default(),
             next_extern_lookup: now,
+            next_extern_keepalive: now + EXTERN_KEEPALIVE,
         }
     }
 
@@ -679,6 +686,28 @@ impl Kad {
     }
 
     /// `QueryNextClient`: hand the next test contact to the application.
+    /// Whether Kad uses an outside UDP port: its UDP check is done, and
+    /// we are reached on another port than the configured one.
+    pub fn uses_outside_port(&self) -> bool {
+        !self.udp_firewall.is_running() && self.udp_firewall.use_external_port
+    }
+
+    /// A `KADEMLIA2_PING` to a random contact, whose pong names the port
+    /// it saw us at.
+    fn ping_a_contact(&mut self, now: u64, out: &mut Output) {
+        let picked = self
+            .routing
+            .contacts()
+            .filter(|c| c.version >= 6 && c.kind <= 3)
+            .map(|c| (c.addr(), c.version, c.id, c.udp_key))
+            .collect::<Vec<_>>();
+        if !picked.is_empty() {
+            let (to, version, id, key) = picked[self.rng.gen_range(0..picked.len())];
+            let d = self.packet(&KadPacket::Ping, to, version, Some(id), key, now);
+            out.send.push(d);
+        }
+    }
+
     fn udp_query_next(&mut self, out: &mut Output) {
         let ours = self.cfg.kad_id;
         let public = self.routing.public_ip;
@@ -1521,20 +1550,20 @@ impl Kad {
         }
         // While the UDP test waits for our external port, a node is pinged
         // every 15 seconds; its pong says the port it saw.
+        // So does a new measurement after a pong saw the port move.
+        let outside = self.uses_outside_port();
         if self.next_extern_lookup <= now {
             self.next_extern_lookup = now + 15;
-            if self.udp_firewall.is_running() && self.extern_port.finding(false) {
-                let picked = self
-                    .routing
-                    .contacts()
-                    .filter(|c| c.version >= 6 && c.kind <= 3)
-                    .map(|c| (c.addr(), c.version, c.id, c.udp_key))
-                    .collect::<Vec<_>>();
-                if !picked.is_empty() {
-                    let (to, version, id, key) = picked[self.rng.gen_range(0..picked.len())];
-                    let d = self.packet(&KadPacket::Ping, to, version, Some(id), key, now);
-                    out.send.push(d);
-                }
+            if (self.udp_firewall.is_running() || outside) && self.extern_port.finding(false) {
+                self.ping_a_contact(now, &mut out);
+            }
+        }
+        // While we use an outside port, a ping a minute keeps the NAT's
+        // mapping, and its pong checks the port (aMule-org #2749).
+        if self.next_extern_keepalive <= now {
+            self.next_extern_keepalive = now + EXTERN_KEEPALIVE;
+            if outside && !self.extern_port.finding(false) {
+                self.ping_a_contact(now, &mut out);
             }
         }
         let firewalled = self.is_firewalled(now);
@@ -2124,12 +2153,18 @@ impl Kad {
             }
             KadPacket::Pong { port } => {
                 if self.was_requested(ip, Opcode::Ping, now) {
-                    // `SetExternKadPort` while it is looked for.
-                    if self.extern_port.finding(false) {
-                        self.extern_port.vote(port, ip);
+                    // `CExternKadPort::Answer`: measured while it is looked
+                    // for, else checked (aMule-org #2749).
+                    let measuring = self.extern_port.finding(false);
+                    // A moved port is measured again, the next pings
+                    // every 15 s.
+                    if self.extern_port.answer(port, ip, now) == PortAnswer::Moved {
+                        self.next_extern_lookup = now + 15;
+                    }
+                    if measuring {
                         self.udp_query_next(out);
                     }
-                    self.external_port = self.extern_port.get().or(Some(port));
+                    self.external_port = self.extern_port.fresh(now).or(Some(port));
                 }
             }
             // `Process2FirewallUDP`: the answer to our UDP firewall test.

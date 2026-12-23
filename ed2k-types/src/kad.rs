@@ -63,8 +63,9 @@ pub const KADEMLIAREPUBLISHTIMEK: Duration = hours(24);
 pub const KADEMLIADISCONNECTDELAY: Duration = secs(20 * 60);
 /// `KADEMLIAMAXINDEX`: keyword indexes in total.
 pub const KADEMLIAMAXINDEX: u32 = 50_000;
-/// `KADEMLIAMAXENTRIES`: keyword entries in total.
-pub const KADEMLIAMAXENTRIES: u32 = 60_000;
+/// `KADEMLIAMAXENTRIES`: keyword entries in total, ~1.7 KB of RAM each
+/// (60,000 until aMule-org #1870: one popular keyword can take 50,000).
+pub const KADEMLIAMAXENTRIES: u32 = 100_000;
 /// `KADEMLIAMAXSOURCEPERFILE`: sources per file in the index.
 pub const KADEMLIAMAXSOURCEPERFILE: u32 = 1_000;
 /// `KADEMLIAMAXNOTESPERFILE`: notes per entry in the index.

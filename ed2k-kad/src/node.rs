@@ -2537,6 +2537,7 @@ impl Kad {
             return None;
         }
         let mut load = 0;
+        let mut refused_full = false;
         for (file, tags) in files {
             let mut e = KeyEntry::new(Entry {
                 ip,
@@ -2567,9 +2568,13 @@ impl Kad {
             load = l;
             if stored {
                 self.stats.publishes_stored += 1;
+            } else {
+                refused_full |= l == 100 && self.index.keyword_index_full();
             }
         }
-        Some(load)
+        // A refresh after the refused entry must not hide that this node
+        // is full (aMule-org #1870).
+        Some(if refused_full { 100 } else { load })
     }
 
     /// `Process2PublishSourceRequest`: answered only when stored.

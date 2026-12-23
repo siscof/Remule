@@ -1089,3 +1089,57 @@ fn a_keyword_entry_is_kept_within_its_size_limits() {
         "only the entry with a name that fits"
     );
 }
+
+/// aMule-org #1870: 100,000 keyword entries in all; a full index still
+/// takes the refresh of an entry it has, refuses every other with load
+/// 100, and a publish packet with one refused says 100 even when a
+/// refresh came after it.
+#[test]
+fn a_full_keyword_index_takes_refreshes_only() {
+    assert_eq!(ed2k_types::kad::KADEMLIAMAXENTRIES, 100_000);
+    let mut x = Index::new(UInt128::new(1));
+    let (key, file) = (UInt128::new(10), UInt128::new(20));
+    let who = ip(1, 1, 1, 1);
+    assert!(
+        x.add_keyword(key, file, key_entry("a.iso", 100, who, vec![]), NOW)
+            .0
+    );
+    x.set_keyword_total(ed2k_types::kad::KADEMLIAMAXENTRIES);
+    assert!(x.keyword_index_full());
+    let add = |x: &mut Index, key, file, size| {
+        x.add_keyword(key, file, key_entry("a.iso", size, who, vec![]), NOW + 1)
+    };
+    assert!(add(&mut x, key, file, 100).0, "a refresh");
+    assert_eq!(add(&mut x, key, file, 200), (false, 100), "another size");
+    assert_eq!(add(&mut x, key, UInt128::new(21), 100), (false, 100));
+    assert_eq!(add(&mut x, UInt128::new(11), file, 100), (false, 100));
+
+    let mut rng = StdRng::seed_from_u64(7);
+    let ids: Vec<UInt128> = (0..1).map(|_| UInt128::new(rng.gen())).collect();
+    let mut net = Net::new(&ids, &mut rng);
+    let now = net.now;
+    let node = &mut net.nodes[0];
+    node.routing.filter_lan = false;
+    let from = (u32::from(Ipv4Addr::new(192, 168, 1, 8)), 4672);
+    let key = keyword_target("remule");
+    let tags = || {
+        vec![
+            SizedTag::new(s(tag::FILENAME, "remule.tar.gz")),
+            SizedTag::new(i(tag::FILESIZE, 1000)),
+        ]
+    };
+    let kept = UInt128::from_be_bytes([1; 16]);
+    let load = node.publish_keys(key, vec![(kept, tags())], from.0, from.1, now);
+    assert!(load.is_some_and(|l| l < 100));
+    node.index
+        .set_keyword_total(ed2k_types::kad::KADEMLIAMAXENTRIES);
+    let new = UInt128::from_be_bytes([2; 16]);
+    let files = vec![(new, tags()), (kept, tags())];
+    assert_eq!(
+        node.publish_keys(key, files, from.0, from.1, now + 1),
+        Some(100),
+        "the refused one is not hidden by the refresh after it"
+    );
+    let load = node.publish_keys(key, vec![(kept, tags())], from.0, from.1, now + 2);
+    assert!(load.is_some_and(|l| l < 100), "a refresh alone");
+}

@@ -544,6 +544,12 @@ impl Index {
 
     /// How many AICH hashes each stored publication of `source` under
     /// `key` carries.
+    /// Counts the index as holding `n` keyword entries.
+    #[cfg(test)]
+    pub(crate) fn set_keyword_total(&mut self, n: u32) {
+        self.total_keywords = n;
+    }
+
     #[cfg(test)]
     pub(crate) fn aich_counts(&self, key: UInt128, source: UInt128) -> Vec<u16> {
         self.keywords
@@ -559,6 +565,12 @@ impl Index {
 
     // ------------------------------------------------------------ adding
 
+    /// `IsKeywordIndexFull`: no room for another keyword entry, though
+    /// one already kept is still refreshed (aMule-org #1870).
+    pub fn keyword_index_full(&self) -> bool {
+        self.total_keywords >= KADEMLIAMAXENTRIES
+    }
+
     /// `AddKeyword`: whether it was stored, and the load to report (0..=100).
     pub fn add_keyword(
         &mut self,
@@ -573,9 +585,6 @@ impl Index {
             e.release(&mut s.tracking);
             (false, load)
         };
-        if self.total_keywords > KADEMLIAMAXENTRIES {
-            return reject(self, e, 100);
-        }
         if e.entry.size == 0
             || e.entry.common_name().is_empty()
             || e.entry.tag_count() == 0
@@ -584,7 +593,12 @@ impl Index {
             return reject(self, e, 0);
         }
         let max = KADEMLIAMAXINDEX as usize;
+        // A full index still takes the refresh of an entry it has.
+        let full = self.keyword_index_full();
         let Some(by_source) = self.keywords.get_mut(&key) else {
+            if full {
+                return reject(self, e, 100);
+            }
             e.merge(None, &mut self.tracking, now);
             self.keywords
                 .insert(key, BTreeMap::from([(source, VecDeque::from([e]))]));
@@ -602,10 +616,11 @@ impl Index {
                     return reject(self, e, 100);
                 }
                 // An entry of the same size is replaced (and merged).
-                let mut old = list
-                    .iter()
-                    .position(|x| x.entry.size == e.entry.size)
-                    .and_then(|i| list.remove(i));
+                let same = list.iter().position(|x| x.entry.size == e.entry.size);
+                if same.is_none() && full {
+                    return reject(self, e, 100);
+                }
+                let mut old = same.and_then(|i| list.remove(i));
                 e.merge(old.as_mut(), &mut self.tracking, now);
                 match old {
                     Some(mut o) => o.release(&mut self.tracking),
@@ -614,6 +629,7 @@ impl Index {
                 list.push_front(e);
                 (true, load)
             }
+            Some(_) | None if full => reject(self, e, 100),
             Some(list) => {
                 self.total_keywords += 1;
                 e.merge(None, &mut self.tracking, now);

@@ -95,6 +95,7 @@ enum Command {
     /// Whether the lookup may be widened again; None when it is gone.
     RequestMore(u32, oneshot::Sender<Option<bool>>),
     ServingBuddy(bool),
+    BuddyIps(Vec<(Ipv4Addr, Md4Hash)>),
     BuddyFailed(Ipv4Addr),
     FilterLan(bool),
     StrictAichPublishers(bool),
@@ -319,6 +320,12 @@ impl KadHandle {
     /// We serve a buddy (or no longer): Kad offers no more while we do.
     pub async fn set_serving_buddy(&self, serving: bool) {
         let _ = self.cmd.send(Command::ServingBuddy(serving)).await;
+    }
+
+    /// The addresses we serve as a buddy or have offered to, and the node
+    /// at each: no other node there is offered.
+    pub async fn set_buddy_ips(&self, ips: Vec<(Ipv4Addr, Md4Hash)>) {
+        let _ = self.cmd.send(Command::BuddyIps(ips)).await;
     }
 
     /// See [`Kad::buddy_failed`].
@@ -563,6 +570,7 @@ async fn run(
                         socket.send(vec![d]).await;
                     }
                     Command::ServingBuddy(serving) => kad.serving_buddy = serving,
+                    Command::BuddyIps(ips) => kad.buddy_ips = ips,
                     Command::BuddyFailed(ip) => kad.buddy_failed(ip, t),
                     Command::FilterLan(on) => kad.routing.filter_lan = on,
                     Command::StrictAichPublishers(on) => kad.strict_aich_publishers = on,

@@ -279,6 +279,8 @@ pub struct BuddyStats {
     pub requests_refused_firewalled: u64,
     /// Refused: we already serve a buddy.
     pub requests_refused_full: u64,
+    /// Refused: we serve, or have offered to, another node at that address.
+    pub requests_refused_same_ip: u64,
     /// Dropped by the flood protection.
     pub requests_rate_limited: u64,
     /// `KADEMLIA_CALLBACK_REQ` dropped by the flood protection.
@@ -435,6 +437,9 @@ pub struct Kad {
     /// We are some firewalled node's buddy (`GetBuddyStatus() ==
     /// Connected`): no more offers. The application keeps it.
     pub serving_buddy: bool,
+    /// The addresses we serve as a buddy or have offered to, and the node
+    /// at each (`EIncomingBuddy::SameIP`). The application keeps it.
+    pub buddy_ips: Vec<(Ipv4Addr, Md4Hash)>,
     /// `m_nextFindBuddy`, and the flag it sets (`SetFindBuddy`).
     next_find_buddy: u64,
     find_buddy: bool,
@@ -505,6 +510,7 @@ impl Kad {
             wire: Vec::new(),
             challenges: Vec::new(),
             serving_buddy: false,
+            buddy_ips: Vec::new(),
             // The first buddy search waits five minutes, so that a
             // firewalled answer is not a false one.
             next_find_buddy: now + 5 * 60,
@@ -2045,6 +2051,16 @@ impl Kad {
                 }
                 if self.serving_buddy {
                     self.stats.buddy.requests_refused_full += 1;
+                    return;
+                }
+                // The same node may ask again when our offer was lost.
+                let hash = Md4Hash(user_hash.to_be_bytes());
+                if self
+                    .buddy_ips
+                    .iter()
+                    .any(|(i, h)| *i == *from.ip() && *h != hash)
+                {
+                    self.stats.buddy.requests_refused_same_ip += 1;
                     return;
                 }
                 let res = KadPacket::FindBuddyRes {

@@ -1518,6 +1518,24 @@ fn a_firewalled_node_finds_a_buddy() {
     assert_eq!(b6.requests_refused_full, b6.requests_received);
     // An open node does not need a buddy.
     assert_eq!(net.nodes[1].stats.buddy.needed_secs, 0);
+
+    // A node 5 serves, or offered to, holds its address: another node
+    // there is refused, the same one asking again is offered
+    // (`EIncomingBuddy::SameIP`, aMule-org #2457).
+    let at = net.addrs[9];
+    net.nodes[5].buddy_ips = vec![(*at.ip(), Md4Hash([0x44; 16]))];
+    let req = |hash: u8| KadPacket::FindBuddyReq {
+        buddy_id: UInt128::new(5),
+        user_hash: UInt128::from_be_bytes([hash; 16]),
+        tcp_port: 7,
+        connect_options: None,
+    };
+    let out = net.nodes[5].handle(at, &req(0x55).to_datagram(), net.now);
+    assert!(out.send.is_empty() && out.events.is_empty());
+    assert_eq!(net.nodes[5].stats.buddy.requests_refused_same_ip, 1);
+    let out = net.nodes[5].handle(at, &req(0x44).to_datagram(), net.now);
+    assert_eq!(out.send.len(), 1);
+    assert_eq!(net.nodes[5].stats.buddy.requests_offered, 2);
 }
 
 /// `KADEMLIA_CALLBACK_REQ` with the requester's fields (aMule-org #2952):

@@ -133,10 +133,12 @@ pub fn add_kad_buddy(a: &mut ed2k_kad::node::BuddyStats, b: &ed2k_kad::node::Bud
     a.requests_offered += b.requests_offered;
     a.requests_refused_firewalled += b.requests_refused_firewalled;
     a.requests_refused_full += b.requests_refused_full;
+    a.requests_refused_same_ip += b.requests_refused_same_ip;
     a.requests_rate_limited += b.requests_rate_limited;
     a.callbacks_rate_limited += b.callbacks_rate_limited;
     a.callback_requests_peak = a.callback_requests_peak.max(b.callback_requests_peak);
     a.searches += b.searches;
+    a.searches_held += b.searches_held;
     a.requests_sent += b.requests_sent;
     a.offers_received += b.offers_received;
     a.needed_secs += b.needed_secs;
@@ -1137,6 +1139,10 @@ pub fn kad_buddy_tag(b: &BuddyStatus) -> Tag {
             k.requests_refused_full,
         ),
         (EC_TAG_KAD_BUDDY_SERVING_REFUSED_CONFLICT, 0),
+        (
+            EC_TAG_KAD_BUDDY_SERVING_REFUSED_SAME_IP,
+            k.requests_refused_same_ip,
+        ),
         (
             EC_TAG_KAD_BUDDY_SERVING_RATE_LIMITED,
             k.requests_rate_limited,

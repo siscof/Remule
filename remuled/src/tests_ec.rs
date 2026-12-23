@@ -508,7 +508,7 @@ async fn requests_are_answered_as_process_request2_does() {
         false,
     )
     .await;
-    assert_eq!(r.tag(EC_TAG_KAD_BUDDY).unwrap().children.len(), 44);
+    assert_eq!(r.tag(EC_TAG_KAD_BUDDY).unwrap().children.len(), 45);
     // The contact distribution, only when asked for: empty before the
     // routing table is told, then as encoded.
     assert!(r.tag(EC_TAG_STATS_KAD_DISTRIBUTION).is_none());
@@ -1582,6 +1582,7 @@ pub(crate) fn buddy_status() -> ec::BuddyStatus {
             requests_offered: 12,
             requests_refused_firewalled: 13,
             requests_refused_full: 14,
+            requests_refused_same_ip: 58,
             requests_rate_limited: 15,
             callbacks_rate_limited: 16,
             callback_requests_peak: 17,
@@ -1638,7 +1639,7 @@ pub(crate) fn buddy_status() -> ec::BuddyStatus {
 #[test]
 fn the_kad_buddy_tag_carries_the_counters() {
     let t = ec::kad_buddy_tag(&buddy_status());
-    assert_eq!(t.children.len(), 44);
+    assert_eq!(t.children.len(), 45);
     for (name, want) in [
         (EC_TAG_KAD_BUDDY_PENDING, 2),
         (EC_TAG_KAD_BUDDY_SERVING_REQUESTS, 11),
@@ -1646,6 +1647,7 @@ fn the_kad_buddy_tag_carries_the_counters() {
         (EC_TAG_KAD_BUDDY_SERVING_REFUSED_FIREWALLED, 13),
         (EC_TAG_KAD_BUDDY_SERVING_REFUSED_FULL, 14),
         (EC_TAG_KAD_BUDDY_SERVING_REFUSED_CONFLICT, 0),
+        (EC_TAG_KAD_BUDDY_SERVING_REFUSED_SAME_IP, 58),
         (EC_TAG_KAD_BUDDY_SERVING_RATE_LIMITED, 15),
         (EC_TAG_KAD_BUDDY_SERVING_OFFERS_EXPIRED, 31),
         (EC_TAG_KAD_BUDDY_SERVING_OFFERS_SUPERSEDED, 32),

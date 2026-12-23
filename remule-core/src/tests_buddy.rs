@@ -720,3 +720,34 @@ fn a_rendezvous_request_end_to_end() {
         Some((buddy_id.to_be_bytes(), natt::failure::NO_SUCH_NODE))
     );
 }
+
+/// Kad is told the addresses we serve or have offered to, and the node at
+/// each, whenever they change: it offers no other node there
+/// (`EIncomingBuddy::SameIP`, aMule-org #2457).
+#[test]
+fn kad_is_told_the_addresses_buddies_hold() {
+    let t0 = Instant::now();
+    let mut b = Buddies::new(ours());
+    let taken = |a: &[Action]| {
+        reports(a)
+            .into_iter()
+            .filter_map(|r| match r {
+                Report::BuddyIpsTaken(ips) => Some(ips),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (ip, hash) = (Ipv4Addr::new(192, 0, 2, 7), Md4Hash([7; 16]));
+    let a = b.expect(UInt128::new(7), hash, ip, 0, t0);
+    assert_eq!(taken(&a), [vec![(ip, hash)]]);
+    // The same node again: nothing new to tell.
+    let a = b.expect(UInt128::new(7), hash, ip, 0, t0);
+    assert!(taken(&a).is_empty());
+    // Served now: still that address and node.
+    let a = b.accept(1, &Hello::amule(hash, 1, 4662, "fw"), ip, t0);
+    assert!(taken(&a).is_empty());
+    assert_eq!(b.view(t0).served_now, 1);
+    // The link ends: free.
+    let a = b.closed(1, t0);
+    assert_eq!(taken(&a), [Vec::new()]);
+}

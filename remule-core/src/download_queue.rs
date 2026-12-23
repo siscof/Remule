@@ -858,6 +858,9 @@ pub enum Report {
     /// free again: Kad makes buddy offers only while one is
     /// ([`crate::buddy`], aMule-org #2457).
     BuddySlotsFull(bool),
+    /// The addresses we serve as a buddy or have offered to, and the node
+    /// at each: Kad offers no other node there (aMule-org #2457).
+    BuddyIpsTaken(Vec<(Ipv4Addr, Md4Hash)>),
     /// A Kad buddy link is up ([`crate::buddy`]): ours (we are firewalled),
     /// or one we serve.
     BuddyLinked {

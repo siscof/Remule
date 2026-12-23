@@ -702,6 +702,9 @@ pub const EC_TAG_KAD_BUDDY_SERVING_CALLBACK_REQUESTS_PEAK: u16 = 0x222B;
 pub const EC_TAG_KAD_BUDDY_SERVING_OFFERS_DUPLICATE: u16 = 0x222C;
 /// Callbacks, and reasks, not passed on: that buddy had its relay budget
 /// for the minute (aMule-org #2457).
+/// Buddy requests refused: we serve, or offered to, another node at
+/// that address (aMule-org #2457).
+pub const EC_TAG_KAD_BUDDY_SERVING_REFUSED_SAME_IP: u16 = 0x222E;
 pub const EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_OVER_BUDGET: u16 = 0x2240;
 pub const EC_TAG_KAD_BUDDY_SERVING_REASKS_OVER_BUDGET: u16 = 0x2241;
 pub const EC_TAG_KAD_BUDDY_OWN_SEARCHES: u16 = 0x2230;

@@ -303,6 +303,8 @@ pub struct Buddies {
     max_served: usize,
     /// What Kad was last told: no more offers.
     reported_full: bool,
+    /// What Kad was last told: the addresses served or offered to.
+    reported_ips: Vec<(Ipv4Addr, Md4Hash)>,
     /// When each sender last had a callback request passed on to each
     /// served buddy: one a minute.
     callback_asks: std::collections::HashMap<(Ipv4Addr, ConnId), Instant>,
@@ -324,6 +326,7 @@ impl Buddies {
             served: Vec::new(),
             max_served: DEFAULT_MAX_SERVED,
             reported_full: false,
+            reported_ips: Vec::new(),
             callback_asks: Default::default(),
             expected: Vec::new(),
             failures_sent: Default::default(),
@@ -437,12 +440,31 @@ impl Buddies {
 
     /// [`Report::BuddySlotsFull`] when whether Kad may offer changed.
     fn full_changed(&mut self) -> Vec<Action> {
+        let mut out = Vec::new();
         let full = self.serving();
-        if full == self.reported_full {
-            return Vec::new();
+        if full != self.reported_full {
+            self.reported_full = full;
+            out.push(Action::Report(Report::BuddySlotsFull(full)));
         }
-        self.reported_full = full;
-        vec![Action::Report(Report::BuddySlotsFull(full))]
+        let ips = self.taken_ips();
+        if ips != self.reported_ips {
+            self.reported_ips = ips.clone();
+            out.push(Action::Report(Report::BuddyIpsTaken(ips)));
+        }
+        out
+    }
+
+    /// The addresses we serve or have offered to, and the node at each:
+    /// Kad offers no other node there (aMule-org #2457).
+    fn taken_ips(&self) -> Vec<(Ipv4Addr, Md4Hash)> {
+        let mut ips: Vec<_> = self
+            .served
+            .iter()
+            .map(|(l, _)| (*l.addr.ip(), l.user_hash))
+            .chain(self.expected.iter().map(|e| (e.ip, e.user_hash)))
+            .collect();
+        ips.sort_unstable_by_key(|(ip, h)| (u32::from(*ip), h.0));
+        ips
     }
 
     fn served_at(&self, conn: ConnId) -> Option<usize> {

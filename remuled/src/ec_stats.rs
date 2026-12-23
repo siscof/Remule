@@ -849,7 +849,7 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
         k.requests_offered,
         // Refused firewalled, full or in conflict (remule refuses no node
         // for being known already).
-        k.requests_refused_firewalled + k.requests_refused_full,
+        k.requests_refused_firewalled + k.requests_refused_full + k.requests_refused_same_ip,
         k.requests_rate_limited,
         // Expired, superseded or duplicate (none are duplicates here).
         l.offers_expired + l.offers_superseded,

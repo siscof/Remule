@@ -269,6 +269,12 @@ pub const BUDDY_COUNTERS: &[(&str, &str, u16, BuddyUnit)] = {
         ),
         (
             "Serving requests",
+            "Refused, same address",
+            EC_TAG_KAD_BUDDY_SERVING_REFUSED_SAME_IP,
+            Count,
+        ),
+        (
+            "Serving requests",
             "Rate limited",
             EC_TAG_KAD_BUDDY_SERVING_RATE_LIMITED,
             Count,
@@ -4283,7 +4289,7 @@ mod tests {
         let mut names: Vec<u16> = BUDDY_COUNTERS.iter().map(|c| c.2).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 43);
+        assert_eq!(names.len(), 44);
     }
 
     /// The buddy's line, as `UpdateKadInfo` words it.

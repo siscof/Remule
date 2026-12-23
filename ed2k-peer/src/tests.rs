@@ -914,3 +914,26 @@ fn a_hellos_view_of_our_ipv6_is_read_in_its_hash_form_only() {
     assert_eq!(back.your_ip, None);
     assert_eq!(back.other_tags.len(), 1);
 }
+
+/// `OP_PUBLICIP_REQ` and `OP_PUBLICIP_ANSWER` (the IP's octets in order);
+/// an answer not four bytes long gives no IP.
+#[test]
+fn public_ip_request_and_answer() {
+    use crate::packets::{public_ip_answer, public_ip_req};
+    let round = |p: Packet| {
+        PeerPacket::parse(
+            Packet::parse_tcp(&p.to_tcp_bytes().unwrap()).unwrap(),
+            ParseContext::default(),
+        )
+    };
+    assert_eq!(round(public_ip_req()).unwrap(), PeerPacket::PublicIpReq);
+    let a = public_ip_answer(std::net::Ipv4Addr::new(203, 0, 113, 9));
+    assert_eq!(a.payload, [203, 0, 113, 9]);
+    assert_eq!(
+        round(a.clone()).unwrap(),
+        PeerPacket::PublicIpAnswer(Some(std::net::Ipv4Addr::new(203, 0, 113, 9)))
+    );
+    let mut short = a;
+    short.payload.pop();
+    assert_eq!(round(short).unwrap(), PeerPacket::PublicIpAnswer(None));
+}

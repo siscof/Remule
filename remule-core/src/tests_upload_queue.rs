@@ -1058,6 +1058,35 @@ fn a_lowid_waiter_we_download_from_is_called_back_through_its_buddy() {
     );
 }
 
+/// `OP_PUBLICIP_REQ` is answered with the IP we see the peer at.
+#[test]
+fn a_public_ip_request_is_answered_with_the_peer_s_ip() {
+    use crate::download_queue::Action;
+    use ed2k_peer::PeerPacket;
+
+    let dir = TempDir::new("upload-public-ip");
+    let (mut up, _, _, now) = callback_setup(&dir);
+    up.accept(
+        1,
+        downloader_hello(),
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)),
+        now,
+    );
+    let a = up.packet(1, ed2k_peer::packets::public_ip_req(), now);
+    let [Action::Send {
+        conn: 1,
+        ref packets,
+    }] = a[..]
+    else {
+        panic!("{a:?}")
+    };
+    let p = ed2k_codec::Packet::parse_tcp(&packets[0].to_tcp_bytes().unwrap()).unwrap();
+    assert_eq!(
+        PeerPacket::parse(p, Default::default()).unwrap(),
+        PeerPacket::PublicIpAnswer(Some(Ipv4Addr::new(10, 0, 0, 9)))
+    );
+}
+
 #[test]
 fn a_waiting_peer_is_called_back_when_a_slot_frees() {
     use crate::download_queue::{Action, Report};

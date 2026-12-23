@@ -187,6 +187,22 @@ const BUDDY_ASK_EVERY: Duration = Duration::from_secs(65);
 /// A peer takes one `OP_DIRECTCALLBACKREQ` from an IP every this often.
 const DIRECT_CALLBACK_THROTTLE: Duration = Duration::from_secs(3 * 60);
 
+/// `OP_PUBLICIP_REQ`: the IP we see the peer at, if it has an IPv4 form;
+/// none is sent otherwise (zero names nobody).
+pub fn public_ip_answer(conn: ConnId, ip: IpAddr) -> Vec<Action> {
+    let v4 = match ip {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+    };
+    match v4.filter(|v| !v.is_unspecified()) {
+        Some(v4) => vec![Action::Send {
+            conn,
+            packets: vec![packets::public_ip_answer(v4)],
+        }],
+        None => Vec::new(),
+    }
+}
+
 /// [`Report::PeerHello`] for a peer at `ip` that said `hello`.
 fn peer_hello(hello: &Hello, ip: IpAddr) -> Option<Action> {
     Some(Action::Report(Report::PeerHello {
@@ -930,6 +946,9 @@ impl Uploader {
             Ok(x) => x,
             Err(_) => return self.drop_peer(conn, true),
         };
+        if let PeerPacket::PublicIpReq = parsed {
+            return public_ip_answer(conn, p.ip);
+        }
         let shares = self.shares.clone();
         let output = {
             let s = shares.lock().unwrap_or_else(|e| e.into_inner());

@@ -3529,6 +3529,12 @@ impl DownloadQueue {
             return out;
         };
         match PeerPacket::parse(packet, session.parse_context()) {
+            Ok(PeerPacket::PublicIpReq) => {
+                if let Some(id) = self.source_of(conn) {
+                    let ip = self.sources[&id].endpoint.addr.ip();
+                    out.extend(crate::uploader::public_ip_answer(conn, ip));
+                }
+            }
             Ok(p) => self.with_session(conn, now, &mut out, |s, v, now| s.handle(p, v, now)),
             Err(e) => {
                 self.close_conn(conn, now, &mut out);

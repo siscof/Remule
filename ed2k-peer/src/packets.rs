@@ -289,6 +289,11 @@ pub enum PeerPacket {
         from: std::net::SocketAddrV4,
         ping: Vec<u8>,
     },
+    /// `OP_PUBLICIP_REQ`: the peer asks which IP it connects from.
+    PublicIpReq,
+    /// `OP_PUBLICIP_ANSWER`: the IP the peer sees us at; `None` when the
+    /// answer is not four bytes (`ProcessPublicIPAnswer` takes nothing).
+    PublicIpAnswer(Option<std::net::Ipv4Addr>),
     /// Anything else, for the caller to handle or ignore.
     Other(Packet),
 }
@@ -371,6 +376,16 @@ pub fn parse_fw_check_udp_req(p: &Packet) -> Option<(u16, u16, u32)> {
 /// `OP_BUDDYPING`
 pub fn buddy_ping() -> Packet {
     emule(Extended::BuddyPing, Vec::new())
+}
+
+/// `OP_PUBLICIP_REQ`
+pub fn public_ip_req() -> Packet {
+    emule(Extended::PublicIpReq, Vec::new())
+}
+
+/// `OP_PUBLICIP_ANSWER`: the IP we see the peer at, its octets in order.
+pub fn public_ip_answer(ip: std::net::Ipv4Addr) -> Packet {
+    emule(Extended::PublicIpAnswer, ip.octets().to_vec())
 }
 
 /// `OP_BUDDYPONG`
@@ -1169,6 +1184,10 @@ impl PeerPacket {
                 }
             }
             Extended::BuddyPing => PeerPacket::BuddyPing,
+            Extended::PublicIpReq => PeerPacket::PublicIpReq,
+            Extended::PublicIpAnswer => PeerPacket::PublicIpAnswer(
+                <[u8; 4]>::try_from(p).ok().map(std::net::Ipv4Addr::from),
+            ),
             Extended::BuddyPong => PeerPacket::BuddyPong,
             Extended::Callback => {
                 if p.len() < 38 {

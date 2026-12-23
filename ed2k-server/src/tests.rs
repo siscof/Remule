@@ -337,6 +337,21 @@ fn other_server_packets() {
             your_port: None,
         })
     );
+    // 16 bytes, as Lugdunum servers and eNode-go send: our IP without an
+    // obfuscation port (aMule-org #2573).
+    let mut sixteen = Writer::new();
+    sixteen.u32(7).u32(0x0501).u32(4661).u32(0x0403_0201);
+    assert_eq!(
+        id(sixteen.into_bytes()),
+        ServerPacket::IdChange(IdChange {
+            id: 7,
+            tcp_flags: 0x0501,
+            aux_port: Some(4661),
+            reported_ip: Some(0x0403_0201),
+            obfuscation_port: None,
+            your_port: None,
+        })
+    );
     // An address ending in .0 (10.0.132.0) reads as a LowID but is ours.
     let mut dot_zero = Writer::new();
     dot_zero

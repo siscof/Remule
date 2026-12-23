@@ -2251,8 +2251,8 @@ pub async fn run(
                     let from = SocketAddr::V6(from6);
                     if plain == [0xC5, ed2k_types::ed2k::client_udp::Opcode::HolePunch as u8] {
                         natt.punched(from, now);
-                        // Its punch: the handoff's own stop.
-                        natt.handoffs.stop(from);
+                        // Its first punch brings a handoff at once.
+                        natt.handoffs.punched(from, now);
                     } else if let Some((ed2k_peer::natt::frame::IPV6_HANDOFF, body)) = ed2k_peer::natt::split(&plain) {
                         // A source's IPv6 handoff, for our Kad rendezvous
                         // that named our IPv6 (aMule-org #2934): dialled
@@ -2791,6 +2791,17 @@ pub async fn run(
                             if !rendezvous_refused(&c, to, now) {
                                 if let Some(at) = natt.kad.hint(SocketAddr::V4(d.from), &h, now) {
                                     let crypt = h.options & 0x07;
+                                    // Its block's IPv6 endpoint, punched from
+                                    // our side too (aMule-org #2989).
+                                    let v6 = d.payload.get(2 + 56..)
+                                        .and_then(|b| ed2k_peer::natt::udp6_of(b, ed2k_peer::natt::EXT_SERVED_UDP6))
+                                        .filter(|a| udp_port.as_ref().is_some_and(|p| p.natt_source_v6().is_some()) && !rendezvous_refused(&c, SocketAddr::V6(*a), now));
+                                    if let Some(a) = v6 {
+                                        natt.expect_kad_v6(a, h.target, crypt, now);
+                                        if let Some(u) = &utp {
+                                            expect_natt(Some(u), quic.as_deref(), SocketAddr::V6(a), Some(h.target));
+                                        }
+                                    }
                                     natt.expect_kad(SocketAddr::V4(at), h.target, crypt, now);
                                     if let Some(u) = &utp {
                                         expect_natt(Some(u), quic.as_deref(), SocketAddr::V4(at), Some(h.target));

@@ -94,10 +94,10 @@ pub fn rendezvous_request(
         )),
         requester_udp6: udp6,
     };
-    let relayed = ed2k_peer::udp::UdpPacket::ReaskCallbackUdp {
-        buddy_id,
-        ping: request.ping(),
-    };
+    // We read the served node's block after a hint (aMule-org #2989).
+    let mut ping = request.ping();
+    ping.extend_from_slice(&[ed2k_peer::natt::EXT_READS_HINT_BLOCK, 0]);
+    let relayed = ed2k_peer::udp::UdpPacket::ReaskCallbackUdp { buddy_id, ping };
     crate::download_queue::UdpOut {
         to: buddy,
         payload: relayed.to_datagram(0),

@@ -176,6 +176,8 @@ struct Handoff {
     key: Option<Md4Hash>,
     next: Instant,
     until: Instant,
+    /// The requester's first punch brought one at once.
+    punch_answered: bool,
 }
 
 /// The IPv6 handoffs owed: the first with the punch, then one every 2 s
@@ -204,11 +206,31 @@ impl Handoffs {
                 key,
                 next: now,
                 until: now + HANDOFF_FOR,
+                punch_answered: false,
             },
         );
     }
 
-    /// Its punch came, or its stream: no more.
+    /// The requester's punch (aMule-org #2989): its first brings a handoff
+    /// at once, its firewall open now; a later one ends them.
+    pub fn punched(&mut self, from: SocketAddr, now: Instant) {
+        let SocketAddr::V6(a) = from else {
+            return;
+        };
+        let at = std::net::SocketAddrV6::new(*a.ip(), a.port(), 0, 0);
+        match self.0.get_mut(&at) {
+            Some(h) if !h.punch_answered => {
+                h.punch_answered = true;
+                h.next = now;
+            }
+            Some(_) => {
+                self.0.remove(&at);
+            }
+            None => {}
+        }
+    }
+
+    /// Its stream came: no more.
     pub fn stop(&mut self, from: SocketAddr) {
         if let SocketAddr::V6(a) = from {
             self.0
@@ -1453,6 +1475,34 @@ impl HolePunch {
             .start_with(udp, Vec::new(), remule_core::natt_punch::Sweep::Kad, now);
     }
 
+    /// The served node's IPv6 endpoint a hint's block named (aMule-org
+    /// #2989): expected and burst-punched, so its next handoff gets
+    /// through our firewall; never dialled from here.
+    pub fn expect_kad_v6(
+        &mut self,
+        at: std::net::SocketAddrV6,
+        hash: Md4Hash,
+        crypt: u8,
+        now: Instant,
+    ) {
+        self.expire(now);
+        let at = SocketAddr::V6(at);
+        self.expected.insert(
+            at,
+            Vouched {
+                hash: Some(hash),
+                crypt: Some(crypt),
+                requester: true,
+                dial_back: false,
+                kad: true,
+                low_id: None,
+                redialled: false,
+                until: now + crate::kad_rendezvous::ATTEMPT_FOR,
+            },
+        );
+        self.punches.start_burst(at, now);
+    }
+
     /// The redials owed ([`Redial`]).
     pub fn take_redials(&mut self) -> Vec<Redial> {
         std::mem::take(&mut self.redials)
@@ -2299,7 +2349,19 @@ mod tests {
         h.start(same64, None, t);
         assert_eq!(h.due(t), vec![(same64, None)], "replaced within its /64");
         h.stop(SocketAddr::V6(same64));
-        assert!(h.due(t + HANDOFF_EVERY).is_empty(), "its punch came");
+        assert!(h.due(t + HANDOFF_EVERY).is_empty(), "its stream came");
+        // Its first punch brings one at once, a later one ends them
+        // (aMule-org #2989).
+        h.start(same64, None, t);
+        assert_eq!(h.due(t).len(), 1);
+        let p = t + Duration::from_millis(500);
+        h.punched(SocketAddr::V6(same64), p);
+        assert_eq!(h.due(p), vec![(same64, None)], "at once");
+        h.punched(SocketAddr::V6(same64), p);
+        assert!(
+            h.due(p + HANDOFF_EVERY).is_empty(),
+            "the second punch ends them"
+        );
         for i in 0..10u16 {
             h.start(
                 std::net::SocketAddrV6::new(

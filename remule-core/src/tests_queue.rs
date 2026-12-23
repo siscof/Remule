@@ -1819,6 +1819,39 @@ fn a_hello_without_a_buddy_drops_the_buddy_route() {
     }
 }
 
+/// A Kad result for a source already known from elsewhere is not added
+/// again, but the copy kept takes its buddy route (aMule-org #2462); one it
+/// has already is kept.
+#[test]
+fn a_known_source_takes_the_buddy_of_its_kad_copy() {
+    use crate::download_queue::BuddyRoute;
+    use ed2k_types::UInt128;
+    let dir = TempDir::new("q-buddy-dup");
+    let d = Arc::new(data(SIZE, 21));
+    let h = Arc::new(hashes(&d));
+    let mut q = DownloadQueue::new(config(&dir));
+    let pf = PartFile::create(&dir.temp(), "test file.bin", h.ed2k, SIZE).unwrap();
+    assert!(q.add_file(pf));
+    let mut w = World::new(q);
+    let s = seeder_at(1, &d, &h, PartStatus::Complete);
+    let ep = s.endpoint();
+    assert!(ep.user_hash.is_some() && ep.buddy.is_none());
+    w.add_source(h.ed2k, ep);
+    let route = |n| BuddyRoute {
+        kad: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, n), 4672),
+        id: UInt128::new(0xABCD),
+    };
+    let mut kad = ep;
+    kad.buddy = Some(route(7));
+    w.add_source(h.ed2k, kad);
+    let kept = w.q.source_endpoints(&h.ed2k);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].buddy, Some(route(7)));
+    kad.buddy = Some(route(8));
+    w.add_source(h.ed2k, kad);
+    assert_eq!(w.q.source_endpoints(&h.ed2k)[0].buddy, Some(route(7)));
+}
+
 /// No UDP reask without a UDP port of ours, or as a LowID (others cannot
 /// answer what they cannot reach).
 #[test]

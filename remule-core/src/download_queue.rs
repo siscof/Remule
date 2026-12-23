@@ -2672,6 +2672,19 @@ impl DownloadQueue {
                 s.endpoint.user_hash = ep.user_hash;
             }
             s.endpoint.crypt |= ep.crypt;
+            // A Kad result is the only source of a buddy route: the copy
+            // kept takes what it lacks from it (aMule-org #2462), so a
+            // source known from a server or source exchange keeps its
+            // queue place through its buddy.
+            if s.endpoint.buddy.is_none() {
+                s.endpoint.buddy = ep.buddy;
+            }
+            if s.endpoint.direct_udp.is_none() {
+                s.endpoint.direct_udp = ep.direct_udp;
+            }
+            if s.endpoint.natt.is_none() {
+                s.endpoint.natt = ep.natt;
+            }
             return false;
         }
         // `IsDeadSource`: known to be dead or useless, for every download

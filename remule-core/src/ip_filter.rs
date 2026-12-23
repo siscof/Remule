@@ -164,6 +164,12 @@ mod tests {
         assert!(f.blocks_server(a("2001:db8::7")));
         assert!(f.blocks_client(a("::ffff:10.0.0.9")));
         assert!(f.blocks_client(Ipv4Addr::new(10, 0, 0, 9)));
+        // A 6to4 or Teredo address by the IPv4 host it carries (Teredo's
+        // inverted): 10.0.0.9 blocked, 10.0.1.9 not.
+        assert!(f.blocks_client(a("2002:a00:9::1")));
+        assert!(!f.blocks_client(a("2002:a00:109::1")));
+        assert!(f.blocks_client(a("2001:0:4136:e378:8000:63bf:f5ff:fff6")));
+        assert!(!f.blocks_client(a("2001:0:4136:e378:8000:63bf:f5ff:fef6")));
     }
 
     fn filter(clients: bool, servers: bool) -> AddressFilter {

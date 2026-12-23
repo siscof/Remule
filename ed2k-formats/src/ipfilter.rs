@@ -524,13 +524,16 @@ impl IpFilter {
     }
 
     /// `IsFiltered(CNetworkAddress)`: an IPv4-mapped IPv6 address is checked
-    /// as IPv4.
+    /// as IPv4; a 6to4 or Teredo one by the IPv4 host it carries too.
     pub fn is_filtered(&self, ip: IpAddr, access_level: u32) -> bool {
         match ip {
             IpAddr::V4(v4) => self.is_filtered_v4(v4, access_level),
             IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
                 Some(v4) => self.is_filtered_v4(v4, access_level),
-                None => self.is_filtered_v6(v6, access_level),
+                None => {
+                    tunnelled_ipv4(v6).is_some_and(|v4| self.is_filtered_v4(v4, access_level))
+                        || self.is_filtered_v6(v6, access_level)
+                }
             },
         }
     }
@@ -550,6 +553,19 @@ impl IpFilter {
             .take(access_level.min(256) as usize)
             .sum();
         v4 + v6 as usize
+    }
+}
+
+/// `TunnelledIPv4NetworkOrder`: the IPv4 host a 6to4 (`2002::/16`) or
+/// Teredo (`2001::/32`, the client's address inverted, RFC 4380 4) address
+/// carries. A peer reaching us through such a relay is that host, so the
+/// IPv4 filter must see it.
+pub fn tunnelled_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let o = ip.octets();
+    match o {
+        [0x20, 0x02, a, b, c, d, ..] => Some(Ipv4Addr::new(a, b, c, d)),
+        [0x20, 0x01, 0, 0, ..] => Some(Ipv4Addr::new(!o[12], !o[13], !o[14], !o[15])),
+        _ => None,
     }
 }
 

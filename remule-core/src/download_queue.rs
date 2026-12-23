@@ -1933,6 +1933,27 @@ impl DownloadQueue {
         self.config.foreign_keyless = keyless;
     }
 
+    /// `AwaitsCryptFromCrossServerAnswer` (aMule-org #2732): a LowID source
+    /// from another server's UDP source answer, with no crypt options and
+    /// no user hash yet, that the cross-server callback can reach, now or
+    /// once that server's UDP key exists. Its server's `0xA7` brings both,
+    /// and the server answers only when both sides' crypt settings fit, so
+    /// "require obfuscation" keeps it until then; nothing dials it plain.
+    fn awaits_cross_server_crypt(&self, ep: &Endpoint) -> bool {
+        let ours = self.config.ours.id;
+        let firewalled = (ours != 0 && ours < 0x0100_0000) || !self.config.reachable;
+        ep.user_hash.is_none()
+            && ep.crypt == 0
+            && ep.low_id.is_some_and(|id| id & 1 == 1)
+            && ep.low_server.is_some_and(|srv| {
+                self.config.server.map(|(s, _)| s) != Some(srv)
+                    && firewalled
+                    && self.config.natt_transports != 0
+                    && (self.config.foreign_servers.contains(&srv)
+                        || self.config.foreign_keyless.contains(&srv))
+            })
+    }
+
     /// Whether a LowID source of `server` is kept: we are firewalled with
     /// NAT-T, and the server is ours with a LowID path, or a usable foreign
     /// one.
@@ -1995,6 +2016,13 @@ impl DownloadQueue {
         else {
             return Vec::new();
         };
+        let supports = crypt.is_none_or(|c| c & crypt::SUPPORTED != 0);
+        let obfuscate_for =
+            (supports && self.config.obfuscation.supported() && hash.0 != [0; 16]).then_some(hash);
+        // Never plain under "require obfuscation" (aMule-org #2732).
+        if obfuscate_for.is_none() && self.config.obfuscation.required() {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         if let Some(old) = self.sources[&id].conn {
             self.conns.remove(&old);
@@ -2022,8 +2050,6 @@ impl DownloadQueue {
                 session: None,
             },
         );
-        let supports = crypt.is_none_or(|c| c & crypt::SUPPORTED != 0);
-        let obfuscate_for = (supports && self.config.obfuscation.supported()).then_some(hash);
         self.opened_in_interval += 1;
         out.push(Action::ConnectUtp {
             conn,
@@ -3096,6 +3122,7 @@ impl DownloadQueue {
             .config
             .obfuscation
             .refuses_source(ep.crypt, ep.user_hash.is_some())
+            && !self.awaits_cross_server_crypt(&ep)
         {
             return refused("encryption settings do not match", out);
         }

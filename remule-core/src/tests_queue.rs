@@ -5246,3 +5246,68 @@ fn a_server_id_that_is_a_known_ip_is_that_highid() {
     q.add_source(h.ed2k, ep, Origin::Server, now);
     assert_eq!(q.source_endpoints(&h.ed2k).len(), 2);
 }
+
+/// aMule-org #2732: under "require obfuscation", a LowID source of another
+/// server with no crypt options and no user hash (its UDP source answer) is
+/// kept while the cross-server callback can reach it, now or once the key
+/// comes, and asked for there; its server's answer is dialled obfuscated,
+/// never plain. Another such source, of a server the callback cannot
+/// reach, is still refused.
+#[test]
+fn under_require_a_cross_server_source_waits_for_its_answer() {
+    let (dir, _d, h, _q) = setup("q-require-cross");
+    let a: SocketAddr = "198.51.100.10:4661".parse().unwrap();
+    let b: SocketAddr = "198.51.100.11:4661".parse().unwrap();
+    let far: SocketAddr = "198.51.100.12:4661".parse().unwrap();
+    let sx = |server: SocketAddr, id| ExchangedSource {
+        id,
+        port: 4662,
+        server: match server {
+            SocketAddr::V4(s) => s,
+            _ => unreachable!(),
+        },
+        user_hash: None,
+        crypt_options: None,
+    };
+    let mut c = config(&dir);
+    c.natt_transports = 0x80;
+    c.ours.id = 77;
+    c.obfuscation = crate::obfuscation::Obfuscation {
+        required: true,
+        ..Default::default()
+    };
+    c.foreign_servers = [a].into_iter().collect();
+    c.foreign_keyless = [b].into_iter().collect();
+    let mut q = DownloadQueue::new(c);
+    q.add_file(PartFile::create(&dir.temp(), "x", h.ed2k, SIZE).unwrap());
+    let now = Instant::now();
+    for (server, id) in [(a, 5), (b, 7), (far, 9)] {
+        let ep = Endpoint::from_exchange_as(&sx(server, id), |_| true).unwrap();
+        assert_eq!(ep.crypt, 0);
+        q.add_source(h.ed2k, ep, Origin::SourceExchange, now);
+    }
+    assert_eq!(
+        q.source_count(&h.ed2k),
+        2,
+        "a's and b's kept, far's refused"
+    );
+    let asked: Vec<SocketAddr> = q
+        .tick(now)
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::Report(Report::CrossServerRequest { server, .. }) => Some(server),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked, vec![a], "b waits for its key");
+    let udp: SocketAddr = "192.0.2.9:4672".parse().unwrap();
+    // An answer that would need a plain dial: none.
+    assert!(q
+        .cross_server_dial(a, 5, udp, Md4Hash([0x55; 16]), Some(0), now)
+        .is_empty());
+    let d = q.cross_server_dial(a, 5, udp, Md4Hash([0x55; 16]), Some(0x03), now);
+    assert!(
+        matches!(&d[..], [Action::ConnectUtp { obfuscate_for: Some(k), .. }] if *k == Md4Hash([0x55; 16])),
+        "{d:?}"
+    );
+}

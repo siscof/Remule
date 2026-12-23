@@ -499,6 +499,31 @@ fn an_address_over_its_cap_gets_only_spare_slots_up_to_ten() {
     assert_eq!(q.slot_count(), 11);
 }
 
+/// Addresses of one IPv6 /64 count as one for the queue and slot caps
+/// (aMule-org #2043): a host cannot rotate inside its own prefix.
+#[test]
+fn one_ipv6_slash_64_is_one_address_for_the_caps() {
+    let mut q = UploadQueue::new(UploadConfig::default());
+    let t = Instant::now();
+    let v6 = |n: u8| Asker {
+        ip: format!("2a01:db8:5:6::{n}").parse().unwrap(),
+        ..asker(100 + n)
+    };
+    // Others wait, so nobody is let straight in.
+    ask(&mut q, asker(1), t);
+    ask(&mut q, asker(2), t);
+    for n in 1..=4u8 {
+        let a = ask(&mut q, v6(n), t);
+        assert_eq!(a == Answer::Refused, n == 4, "{n}: {a:?}");
+    }
+    let mut other = v6(9);
+    other.ip = "2a01:db8:5:7::9".parse().unwrap();
+    assert!(
+        matches!(ask(&mut q, other, t), Answer::Queued(_)),
+        "another /64"
+    );
+}
+
 #[test]
 fn a_slot_ends_with_its_connection() {
     let mut q = two_slots();

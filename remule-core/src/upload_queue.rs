@@ -15,6 +15,7 @@
 //! ([`UploadSession::accept`](ed2k_peer::upload::UploadSession::accept),
 //! [`UploadSession::end_slot`](ed2k_peer::upload::UploadSession::end_slot)).
 
+use ed2k_types::ip::rate_limit_scope;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
@@ -565,8 +566,14 @@ impl UploadQueue {
             .map(|s| s.file)
     }
 
+    /// Slots held from `ip`'s scope: the address, or its IPv6 /64
+    /// (`UploadSlotsInScope`, aMule-org #2043).
     fn slots_at(&self, ip: &IpAddr) -> usize {
-        self.slots.iter().filter(|s| &s.asker.ip == ip).count()
+        let scope = rate_limit_scope(*ip);
+        self.slots
+            .iter()
+            .filter(|s| rate_limit_scope(s.asker.ip) == scope)
+            .count()
     }
 
     fn take_slot(&mut self, i: usize, now: Instant) -> Md4Hash {
@@ -628,10 +635,12 @@ impl UploadQueue {
             self.sort(now);
             return Answer::Queued(self.rank_of(&hash).unwrap_or(1));
         }
+        // `IsWithinUploadScopeLimit`: an IPv6 /64 is one address.
+        let scope = rate_limit_scope(asker.ip);
         let same_address = self
             .waiting
             .iter()
-            .filter(|w| w.asker.ip == asker.ip)
+            .filter(|w| rate_limit_scope(w.asker.ip) == scope)
             .count();
         if same_address >= MAX_WAITING_PER_ADDRESS || self.waiting.len() >= self.config.queue_size {
             return Answer::Refused;

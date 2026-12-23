@@ -459,6 +459,46 @@ fn limits_on_addresses_and_queue_size() {
     assert_eq!(q.waiting_count(), 0);
 }
 
+/// One address holds two slots while others can use them, and spare ones
+/// up to ten when nobody else can (aMule-org #2043, #2092).
+#[test]
+fn an_address_over_its_cap_gets_only_spare_slots_up_to_ten() {
+    let mut q = UploadQueue::new(UploadConfig::default());
+    let t = Instant::now();
+    let at = |s: u64| t + Duration::from_secs(s);
+    let x = |n: u8| Asker {
+        ip: IpAddr::V4(Ipv4Addr::new(10, 9, 9, 9)),
+        ..asker(100 + n)
+    };
+    let given = |a: &[QueueAction]| {
+        a.iter()
+            .filter_map(|a| match a {
+                QueueAction::GiveSlot(h) => Some(h.0[0] % 100),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ask(&mut q, x(1), at(0)), Answer::Slot);
+    assert_eq!(ask(&mut q, x(2), at(2)), Answer::Slot);
+    // Asked within a second of the last slot: it waits, the only one.
+    assert!(matches!(ask(&mut q, x(3), at(2)), Answer::Queued(_)));
+    assert_eq!(given(&q.process(0, at(4))), [3], "a spare slot");
+    // Another address waits too: it goes first.
+    assert!(matches!(ask(&mut q, x(4), at(4)), Answer::Queued(_)));
+    let a2 = ask(&mut q, asker(2), at(4));
+    assert!(matches!(a2, Answer::Queued(_)), "{a2:?}");
+    assert_eq!(given(&q.process(0, at(6))), [2], "the other address first");
+    assert_eq!(given(&q.process(0, at(8))), [4], "then the spare one");
+    let mut s = 8;
+    for n in 5..=11u8 {
+        assert!(matches!(ask(&mut q, x(n), at(s)), Answer::Queued(_)));
+        s += 2;
+        let want: &[u8] = if n <= 10 { &[n] } else { &[] };
+        assert_eq!(given(&q.process(0, at(s))), want, "{n}: ten at most");
+    }
+    assert_eq!(q.slot_count(), 11);
+}
+
 #[test]
 fn a_slot_ends_with_its_connection() {
     let mut q = two_slots();

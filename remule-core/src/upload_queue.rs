@@ -208,6 +208,9 @@ pub struct SessionStats {
 const MAX_WAITING_PER_ADDRESS: usize = 3;
 /// Slots one address takes while others can use them (`MaxUploadSlotsPerScope`).
 const MAX_SLOTS_PER_ADDRESS: usize = 2;
+/// Slots one address takes when nobody else can use them
+/// (`HardMaxUploadSlotsPerScope`, aMule-org #2043, #2092).
+const HARD_MAX_SLOTS_PER_ADDRESS: usize = 10;
 /// One new slot a second at most.
 const START_INTERVAL: Duration = Duration::from_secs(1);
 /// `SLOT_SCALING_MIN_UPLOAD`: the least limit, KiB/s, at which the slots
@@ -652,7 +655,7 @@ impl UploadQueue {
         if self.waiting.len() == 1
             && !started_recently
             && self.slots.len() < max
-            && self.slots_at(&ip) < 10
+            && self.slots_at(&ip) < HARD_MAX_SLOTS_PER_ADDRESS
         {
             self.take_slot(0, now);
             return Answer::Slot;
@@ -770,16 +773,28 @@ impl UploadQueue {
         self.allow_kicking = false;
         self.sort(now);
         let mut pick = None;
+        // The first one its address's cap holds back that could take a
+        // spare slot now: it gets the slot when nobody else can.
+        let mut over_cap = None;
         for i in 0..self.waiting.len() {
             let w = &self.waiting[i];
             if banned(&w.asker.ip) {
                 continue;
             }
+            let waits_for_connect = w.asker.low_id && !w.connected;
             // A friend slot is the user's own grant: no cap per address.
-            if !w.asker.friend_slot && self.slots_at(&w.asker.ip) >= MAX_SLOTS_PER_ADDRESS {
+            let held = if w.asker.friend_slot {
+                0
+            } else {
+                self.slots_at(&w.asker.ip)
+            };
+            if held >= MAX_SLOTS_PER_ADDRESS {
+                if !waits_for_connect && over_cap.is_none() && held < HARD_MAX_SLOTS_PER_ADDRESS {
+                    over_cap = Some(i);
+                }
                 continue;
             }
-            if w.asker.low_id && !w.connected {
+            if waits_for_connect {
                 // Its turn: it gets the slot when it next connects, and is
                 // asked to connect now, once between two of its requests.
                 self.connect_asks
@@ -796,7 +811,10 @@ impl UploadQueue {
             pick = Some(i);
             break;
         }
-        if let Some(i) = pick {
+        // A soft cap: with nobody else able to take the free slot, a
+        // capped address gets it, up to the hard cap. Once others wait,
+        // kicking resumes and rotation brings it back under.
+        if let Some(i) = pick.or(over_cap) {
             let connected = self.waiting[i].connected;
             let hash = self.take_slot(i, now);
             out.push(if connected {

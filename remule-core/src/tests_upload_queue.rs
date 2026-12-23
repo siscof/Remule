@@ -151,6 +151,45 @@ fn a_single_full_second_does_not_hold_the_extra_slots_back() {
     assert!(*counts.last().unwrap() > 10, "{counts:?}");
 }
 
+/// Once the line fills, the extra slots close one per 5 seconds, so the
+/// rate can settle, not all within a second (aMule-org #2924).
+#[test]
+fn extra_slots_drain_one_per_five_seconds() {
+    let mut q = UploadQueue::new(UploadConfig {
+        max_upload_kbps: 100,
+        extra_slots: true,
+        slot_bytes: 50 * 1024,
+        ..Default::default()
+    });
+    let t = Instant::now();
+    for n in 1..=30 {
+        ask(&mut q, asker(n), t);
+    }
+    // Quiet: up to the cap of 15.
+    let mut s = 1u64;
+    while q.slot_count() < 15 {
+        q.process(0, t + Duration::from_secs(s));
+        s += 1;
+        assert!(s < 60, "the extra slots never opened");
+    }
+    // Now every slot sends 20 KiB a second: the line is full and each one
+    // is past its data share within three seconds.
+    let mut kicks = Vec::new();
+    for k in 0..20u64 {
+        let now = t + Duration::from_secs(s + k);
+        let held: Vec<Md4Hash> = q.slots().iter().map(|v| v.user_hash).collect();
+        for n in held {
+            if let Some(QueueAction::TakeSlot(_)) = q.sent(&n, 20 * 1024, now) {
+                kicks.push(k);
+            }
+        }
+        q.process(0, now);
+    }
+    let in_first_ten = kicks.iter().filter(|k| **k < 10).count();
+    assert!(in_first_ten <= 3, "kicked at {kicks:?}");
+    assert!(!kicks.is_empty(), "no extra slot ever closed");
+}
+
 /// A banned peer first in line keeps its place but gets no slot: the next
 /// one does (aMule-org #2554).
 #[test]

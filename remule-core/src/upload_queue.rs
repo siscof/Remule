@@ -233,6 +233,11 @@ pub struct UploadQueue {
     last_seconds: std::collections::VecDeque<u64>,
     /// Since when the upload is below the limit (`m_underfillSince`).
     underfill_since: Option<Instant>,
+    /// The extra slots granted, kept while peers come and go so those that
+    /// leave are replaced (`m_extraSlots`, aMule-org #2924).
+    extra_target: usize,
+    /// When a slot was last ended for its time or data (`m_lastKickTick`).
+    last_kick: Option<Instant>,
 }
 
 /// `UpdateAutoUpPriority`: a file on automatic priority is high with at
@@ -352,28 +357,35 @@ impl UploadQueue {
         if !self.config.extra_slots || !self.underfilled() {
             return false;
         }
+        self.slots.len() < self.extra_slot_cap(rate)
+    }
+
+    /// `GetExtraSlotCap`: the base slots and half again (at least one
+    /// more), at most 250.
+    fn extra_slot_cap(&self, rate: u64) -> usize {
         let base = self.max_slots(rate);
-        let cap = (base + (base / 2).max(1)).min(MAX_UP_CLIENTS_ALLOWED as usize);
-        self.slots.len() < cap
+        (base + (base / 2).max(1)).min(MAX_UP_CLIENTS_ALLOWED as usize)
     }
 
     /// `GetUploadSlotCeiling`: the slots that may be held now. The base
     /// count ([`UploadQueue::max_slots`]); with `ExtraUploadSlots`, while
-    /// the upload is below the limit, the slots held, and one more once it
-    /// has been for 5 seconds and the last slot opened 2 seconds ago.
+    /// the upload is below the limit, the base and the extra slots granted
+    /// (or the slots held, if more), and one more once it has been for 5
+    /// seconds and the last slot opened 2 seconds ago; never past the cap.
     pub fn slot_ceiling(&self, rate: u64, now: Instant) -> usize {
         let base = self.max_slots(rate);
         if !self.config.extra_slots || !self.underfilled() {
             return base;
         }
-        let ceiling = base.max(self.slots.len());
+        let cap = self.extra_slot_cap(rate);
+        let ceiling = (base + self.extra_target).max(self.slots.len()).min(cap);
         let paced = self
             .last_start
             .is_none_or(|t| now.saturating_duration_since(t) >= UNDERFILL_PACING);
         let long_enough = self
             .underfill_since
             .is_some_and(|t| now.saturating_duration_since(t) >= UNDERFILL_FOR);
-        if paced && long_enough && self.underfill_has_room(rate) {
+        if paced && long_enough && self.underfill_has_room(rate) && ceiling < cap {
             ceiling + 1
         } else {
             ceiling
@@ -549,6 +561,13 @@ impl UploadQueue {
             sent: 0,
         });
         self.last_start = Some(now);
+        // An extra slot opened: the target never lowers here, so it holds
+        // when several peers leave at once. The base does not follow the
+        // rate where extra slots apply (a limit is set).
+        let base = self.max_slots(0);
+        if self.config.extra_slots && self.slots.len() > base {
+            self.extra_target = self.extra_target.max(self.slots.len() - base);
+        }
         hash
     }
 
@@ -692,9 +711,17 @@ impl UploadQueue {
             .retain(|w| now.saturating_duration_since(w.last_request) <= purge);
         let mut out = Vec::new();
         // `UpdateUnderfillState`: counted only while every base slot is
-        // held (aMule-org #2914), so free base slots are filled first.
+        // held (aMule-org #2914), so free base slots are filled first. The
+        // extra slots granted are forgotten below the base, and cut to
+        // those held once the line is full.
         self.roll_second(now);
-        if !self.underfilled() || self.slots.len() < self.max_slots(rate) {
+        let base = self.max_slots(rate);
+        if self.slots.len() < base || !self.config.extra_slots {
+            self.extra_target = 0;
+        } else if !self.underfilled() {
+            self.extra_target = self.extra_target.min(self.slots.len() - base);
+        }
+        if !self.underfilled() || self.slots.len() < base {
             self.underfill_since = None;
         } else if self.underfill_since.is_none() {
             self.underfill_since = Some(now);
@@ -707,8 +734,18 @@ impl UploadQueue {
             return out;
         }
         if self.slots.len() >= self.slot_ceiling(rate, now) {
-            // A slot may still open: nobody is kicked meanwhile.
-            self.allow_kicking = !self.underfill_has_room(rate);
+            // A slot may still open: nobody is kicked meanwhile. With the
+            // line full, the extra slots close one per 5 seconds, so the
+            // rate can settle (aMule-org #2924); past the cap, as fast as
+            // ever.
+            let draining = self.config.extra_slots
+                && !self.underfilled()
+                && self.slots.len() > base
+                && self.slots.len() <= self.extra_slot_cap(rate)
+                && self
+                    .last_kick
+                    .is_some_and(|t| now.saturating_duration_since(t) < UNDERFILL_FOR);
+            self.allow_kicking = !self.underfill_has_room(rate) && !draining;
             return out;
         }
         self.allow_kicking = false;
@@ -765,6 +802,11 @@ impl UploadQueue {
             return None;
         }
         self.allow_kicking = false;
+        self.last_kick = Some(now);
+        // An extra slot closing with the line full: one fewer to keep.
+        if self.config.extra_slots && self.slots.len() > self.max_slots(0) && !self.underfilled() {
+            self.extra_target = self.extra_target.saturating_sub(1);
+        }
         let s = self.slots.remove(i);
         self.count_ended(&s, now);
         let connected = self.connected.get(hash).copied().unwrap_or(false);

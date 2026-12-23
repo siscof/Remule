@@ -3343,6 +3343,12 @@ pub async fn run(
                             crate::natt::InfoAction::Punch { udp, hash, crypt, udp6 } => (udp, hash, crypt, udp6),
                             crate::natt::InfoAction::Drop(_) => continue,
                         };
+                        // A stream either endpoint opens is the hole punch
+                        // (aMule-org #2975).
+                        for at in std::iter::once(udp).chain(udp6) {
+                            let route = remule_core::download_queue::connection_route::SERVER_HOLE_PUNCH;
+                            let _ = cmd.send(Command::NattRoute { peer: at.ip(), route });
+                        }
                         if let Some(u) = &utp {
                             for at in std::iter::once(udp).chain(udp6) {
                                 expect_natt(Some(u), quic.as_deref(), at, Some(hash));

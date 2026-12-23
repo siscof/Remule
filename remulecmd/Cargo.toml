@@ -12,6 +12,9 @@ path = "src/main.rs"
 [dependencies]
 ed2k-formats = { path = "../ed2k-formats" }
 remule-ec = { path = "../remule-ec" }
+# Line editing, history and command completion on a terminal (amulecmd's
+# readline); no history file, as amulecmd keeps none.
+rustyline = { version = "19", default-features = false }
 
 [dev-dependencies]
 remule-ec = { path = "../remule-ec", features = ["fake-daemon"] }

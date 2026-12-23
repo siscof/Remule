@@ -186,6 +186,50 @@ impl Command {
         }
     }
 
+    /// `CCommandTree::GetSubCommandsFor`: the node whose subcommands may
+    /// follow `command`'s words, each matched ignoring case; a leading
+    /// `help` (once, when `may_restart`) is passed over, so its topic
+    /// completes as a command does.
+    fn sub_commands_for(&self, command: &str, may_restart: bool) -> Option<&Command> {
+        if command.is_empty() {
+            return Some(self);
+        }
+        let (word, rest) = match command.split_once(' ') {
+            Some((w, r)) => (w, r),
+            None => (command, ""),
+        };
+        let word = word.to_lowercase();
+        if may_restart && word == "help" {
+            return self.sub_commands_for(rest, false);
+        }
+        self.children
+            .iter()
+            .find(|c| c.name.to_lowercase() == word)?
+            .sub_commands_for(rest.trim_start(), may_restart)
+    }
+
+    /// `command_completion`: for `line` with the cursor at byte `pos`, where
+    /// the word being typed starts, and the commands that may come there
+    /// and start with it, ignoring case, in the tree's order.
+    pub fn complete(&self, line: &str, pos: usize) -> (usize, Vec<String>) {
+        let before = &line[..pos];
+        let (prefix, word, start) = match before.rfind(' ') {
+            Some(i) => (&before[..i], &before[i + 1..], i + 1),
+            None => ("", before, 0),
+        };
+        let Some(node) = self.sub_commands_for(prefix, true) else {
+            return (start, Vec::new());
+        };
+        let word = word.to_lowercase();
+        let names = node
+            .children
+            .iter()
+            .filter(|c| c.name.to_lowercase().starts_with(&word))
+            .map(|c| c.name.clone())
+            .collect();
+        (start, names)
+    }
+
     fn full_name(path: &[&str]) -> String {
         path.join(" ")
     }
@@ -726,6 +770,31 @@ mod tests {
     fn find(line: &str) -> (i32, String, String) {
         let f = command_set().find(line);
         (f.id, f.args, f.path)
+    }
+
+    /// `command_completion`: Tab completes the word under the cursor among
+    /// the commands that may come there, ignoring case; a `help` before it
+    /// completes its topic as the command itself.
+    #[test]
+    fn tab_completes_the_command_word() {
+        let c = command_set();
+        let names = |line: &str| c.complete(line, line.len());
+        let (start, got) = names("sh");
+        assert_eq!(start, 0);
+        assert_eq!(got, ["Show", "Shutdown"]);
+        assert_eq!(names("SHOW d"), (5, vec!["DL".to_string()]));
+        let (start, got) = names("show ");
+        assert_eq!(start, 5);
+        assert!(got.contains(&"Servers".to_string()) && got.contains(&"UL".to_string()));
+        assert_eq!(
+            names("help show s"),
+            (10, vec!["Servers".to_string(), "Shared".to_string()])
+        );
+        // Past a word that is no command, or a command with none after it.
+        assert_eq!(names("nosuch x"), (7, Vec::new()));
+        assert_eq!(names("show dl x"), (8, Vec::new()));
+        // The cursor, not the line's end, decides.
+        assert_eq!(c.complete("sh dl", 2).1, ["Show", "Shutdown"]);
     }
 
     #[test]

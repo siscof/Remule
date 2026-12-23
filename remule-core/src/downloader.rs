@@ -820,7 +820,7 @@ async fn conn_task(
                 );
             }
             if writer.send(&p, send_priority(&p)).await.is_err() {
-                break;
+                return true;
             }
             let data = part_data_len(&p);
             if data > 0 {
@@ -828,6 +828,7 @@ async fn conn_task(
             }
         }
         let _ = writer.shutdown().await;
+        false
     };
     let read = async {
         loop {
@@ -860,11 +861,27 @@ async fn conn_task(
             }
         }
     };
-    tokio::select! {
-        _ = write => {}
-        _ = read => {}
-    }
+    read_to_the_end(write, read, CONNECTION_TIMEOUT).await;
     let _ = events.send(NetEvent::Closed(conn));
+}
+
+/// A connection's writing and reading, until either ends. A failed send
+/// (`write` gives `true`: the peer closed it, say) leaves what the peer
+/// sent before to be read, for up to `grace`, nothing more being sent
+/// (aMule-org #3018); a close of ours (`false`) ends it there.
+pub(crate) async fn read_to_the_end(
+    write: impl std::future::Future<Output = bool>,
+    read: impl std::future::Future<Output = ()>,
+    grace: Duration,
+) {
+    tokio::pin!(read);
+    let failed = tokio::select! {
+        f = write => f,
+        _ = &mut read => return,
+    };
+    if failed {
+        let _ = tokio::time::timeout(grace, read).await;
+    }
 }
 
 /// Run `queue` until [`Command::Shutdown`], the command channel closing,

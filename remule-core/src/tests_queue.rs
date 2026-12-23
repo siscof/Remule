@@ -4413,3 +4413,41 @@ async fn both_sides_dialling_at_once_deliver_the_file() {
     );
     assert_eq!(std::fs::read(path).unwrap(), *d);
 }
+
+/// A send that fails leaves what the peer sent before it to be read
+/// (aMule-org #3018); a close of ours ends the reading at once; a peer that
+/// sends nothing more is given up after the grace.
+#[tokio::test]
+async fn a_failed_send_leaves_the_rest_to_read() {
+    use crate::downloader::read_to_the_end;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let got = AtomicUsize::new(0);
+    let read = async {
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            got.fetch_add(1, Ordering::Relaxed);
+        }
+    };
+    read_to_the_end(async { true }, read, Duration::from_secs(30)).await;
+    assert_eq!(got.load(Ordering::Relaxed), 20, "the rest read");
+
+    let got = AtomicUsize::new(0);
+    let read = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            got.fetch_add(1, Ordering::Relaxed);
+        }
+    };
+    read_to_the_end(async { false }, read, Duration::from_secs(30)).await;
+    assert_eq!(got.load(Ordering::Relaxed), 0, "our close ends it");
+
+    let t = Instant::now();
+    read_to_the_end(
+        async { true },
+        std::future::pending(),
+        Duration::from_millis(50),
+    )
+    .await;
+    assert!(t.elapsed() >= Duration::from_millis(50));
+}

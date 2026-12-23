@@ -5848,6 +5848,17 @@ async fn nat_callback_forward(
         if let Some(h) = key {
             u.key(udp, h);
         }
+        // How a stream it opens to us came about (aMule-org #2975): the
+        // NAT callback we asked for, or one we answer.
+        use remule_core::download_queue::connection_route as cr;
+        let route = match plan.dial {
+            Some(ForwardDial::Source { .. }) => cr::NATT_CALLBACK,
+            _ => cr::ANSWERED_NATT_CALLBACK,
+        };
+        let _ = k.cmd.send(Command::NattRoute {
+            peer: udp.ip(),
+            route,
+        });
     }
     match plan.dial {
         Some(ForwardDial::Source {

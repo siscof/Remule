@@ -3,6 +3,7 @@
 //! them with, as aMule previews a download or opens a shared file. Only
 //! when the daemon is here and the file is there to open.
 
+use ed2k_formats::user_events::Platform;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
@@ -115,7 +116,7 @@ pub fn open_url_in(browser: &str, url: &str) -> Result<(), String> {
 /// The custom browser's command line for `url`; None when none is set.
 pub fn browser_command(browser: &str, url: &str) -> Option<Vec<String>> {
     let url = url.replace('|', "%7C");
-    let mut args = ed2k_formats::user_events::split(browser);
+    let mut args = ed2k_formats::user_events::split_for(browser, Platform::NATIVE);
     if args.is_empty() {
         return None;
     }
@@ -181,7 +182,7 @@ pub fn player_command(player: &str, path: &Path) -> Option<Vec<String>> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut args = ed2k_formats::user_events::split(player);
+    let mut args = ed2k_formats::user_events::split_for(player, Platform::NATIVE);
     if args.is_empty() {
         return None;
     }
@@ -591,7 +592,7 @@ mod tests {
             ["firefox", "--new-tab", "https://a.org/x%7Cy"]
         );
         assert_eq!(
-            browser_command("'my browser' --url=%s --private", "https://a.org").unwrap(),
+            browser_command("\"my browser\" --url=%s --private", "https://a.org").unwrap(),
             ["my browser", "--url=https://a.org", "--private"]
         );
         assert_eq!(browser_command("", "https://a.org"), None);
@@ -606,7 +607,7 @@ mod tests {
             ["vlc", "--play-and-exit", "/tmp/My Files/001.part"]
         );
         assert_eq!(
-            player_command("'my player' --title=%PARTNAME %PARTFILE", p).unwrap(),
+            player_command("\"my player\" --title=%PARTNAME %PARTFILE", p).unwrap(),
             ["my player", "--title=001.part", "/tmp/My Files/001.part"]
         );
         assert_eq!(

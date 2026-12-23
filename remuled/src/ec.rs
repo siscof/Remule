@@ -482,6 +482,9 @@ pub struct SourceSide {
     /// Every channel it was seen on, one bit per `ESourceFrom`
     /// (aMule-org #2497).
     pub from_mask: u16,
+    /// How it is being contacted, or was last (`GetContactRoute`,
+    /// `remule_core::download_queue::contact_route`, aMule-org #2495).
+    pub contact_route: u8,
     /// The download it is asked for, by ECID (`GetRequestFile`).
     pub request_file: u32,
     /// What it calls that file (`GetClientFilename`).
@@ -518,8 +521,11 @@ pub mod ds {
     pub const ONQUEUE: u8 = 1;
     pub const CONNECTED: u8 = 2;
     pub const CONNECTING: u8 = 3;
+    pub const WAITCALLBACK: u8 = 4;
+    pub const WAITCALLBACKKAD: u8 = 5;
     pub const REQHASHSET: u8 = 6;
     pub const NONEEDEDPARTS: u8 = 7;
+    pub const LOWTOLOWIP: u8 = 10;
     pub const NONE: u8 = 13;
 }
 
@@ -573,6 +579,10 @@ pub fn client_tag(u: &Client, detail: u8) -> Tag {
     add(int(
         EC_TAG_CLIENT_FROM_MASK,
         src.map_or(0, |s| s.from_mask).into(),
+    ));
+    add(int(
+        EC_TAG_CLIENT_CONTACT_ROUTE,
+        src.map_or(0, |s| s.contact_route).into(),
     ));
     let (sip, sport) = u.server.map_or((0, 0), |s| (ip(*s.ip()), s.port()));
     add(int(EC_TAG_CLIENT_SERVER_IP, sip));

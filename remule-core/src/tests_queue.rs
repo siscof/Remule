@@ -2099,14 +2099,25 @@ fn an_unanswered_buddy_callback_is_retried_within_the_round() {
     w.add_source(h.ed2k, ep);
     let start = w.now;
     let mut sent = Vec::new();
+    let mut routes = Vec::new();
     for _ in 0..400 {
         w.tick();
         for u in w.udp.drain(..) {
             if let Ok(KadPacket::CallbackReq { buddy_id, .. }) = KadPacket::parse(&u.payload) {
                 sent.push(((w.now - start).as_secs(), u.to, buddy_id));
+                // The route each went on, as the source list names it
+                // (aMule-org #2495): no hello proved it, and the last two
+                // are on the fallback.
+                let p = &w.q.source_peers()[0];
+                routes.push(p.contact_route);
+                assert!(p.awaiting_callback(w.now));
+                assert!(!p.awaiting_callback(w.now + Duration::from_secs(41)));
             }
         }
     }
+    use crate::download_queue::contact_route as cr;
+    let kad = cr::KAD_BUDDY | cr::UNPROVEN;
+    assert_eq!(routes, [kad, kad, kad | cr::FALLBACK, kad | cr::FALLBACK]);
     let at: Vec<u64> = sent.iter().map(|s| s.0).collect();
     let to: Vec<(SocketAddrV4, UInt128)> = sent.iter().map(|s| (s.1, s.2)).collect();
     assert_eq!(

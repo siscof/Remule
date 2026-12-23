@@ -227,6 +227,15 @@ pub fn client(c: &Peer) -> Details {
         ("Country", c.country.clone()),
         ("Upload", c.upload_state_text().to_owned()),
         ("Download", c.download_state_at(now())),
+        // The route of the last contact, kept past its end (aMule-org
+        // #2495).
+        (
+            "Contact route",
+            c.contact_route
+                .and_then(updates::contact_route_text)
+                .unwrap_or_default()
+                .to_owned(),
+        ),
         ("File asked for", c.upload_file.clone()),
         ("Their file name", c.remote_filename.clone()),
         ("Queue place", c.waiting_position.to_string()),

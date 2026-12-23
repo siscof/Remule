@@ -2028,6 +2028,7 @@ fn a_sources_channels_are_told() {
         source: Some(ec::SourceSide {
             from: ec::sf::LOCAL_SERVER,
             from_mask: (1 << ec::sf::LOCAL_SERVER) | (1 << ec::sf::KADEMLIA),
+            contact_route: 0x14,
             ..Default::default()
         }),
         ..Default::default()
@@ -2038,4 +2039,6 @@ fn a_sources_channels_are_told() {
         u64::from(ec::sf::LOCAL_SERVER)
     );
     assert_eq!(t.child_int(EC_TAG_CLIENT_FROM_MASK), 0b1010);
+    // Its contact route, packed (aMule-org #2495).
+    assert_eq!(t.child_int(EC_TAG_CLIENT_CONTACT_ROUTE), 0x14);
 }

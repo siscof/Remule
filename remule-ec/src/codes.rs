@@ -373,6 +373,13 @@ pub const EC_TAG_CLIENT_MOD_CAPABILITIES: u16 = 0x0633;
 /// `ESourceFrom` (aMule-org #2497); a daemon that does not tell it sends
 /// none.
 pub const EC_TAG_CLIENT_FROM_MASK: u16 = 0x0635;
+/// How a download source is being contacted, one packed byte (aMule-org
+/// #2495): the route in bits 0-3 (0 none, 1 dial, 2 direct UDP callback,
+/// 3 server callback, 4 Kad buddy, 5 the source's own server, 6 server
+/// hole punch, 7 a NAT-T callback); bit 4 a route no hello proved, bit 5
+/// a fallback route, bit 6 a dial to the peer's IPv6. A daemon that does
+/// not tell it sends none.
+pub const EC_TAG_CLIENT_CONTACT_ROUTE: u16 = 0x0634;
 /// Unix time a source waiting for its next ask is asked, 0 for none
 /// (aMule-org #2551); a daemon that does not tell it sends none.
 pub const EC_TAG_CLIENT_NEXT_ASK_AT: u16 = 0x0636;

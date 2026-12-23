@@ -197,6 +197,10 @@ pub struct Peer {
     /// Every channel it was seen on, one bit per `ESourceFrom`
     /// (aMule-org #2497); `None` from a daemon that does not tell it.
     pub source_origins: Option<u16>,
+    /// How it is being contacted, packed as
+    /// [`EC_TAG_CLIENT_CONTACT_ROUTE`] says (aMule-org #2495); `None`
+    /// from a daemon that does not tell it.
+    pub contact_route: Option<u8>,
     /// The server it is on, when told.
     pub server_ip: [u8; 4],
     pub server_port: u16,
@@ -271,6 +275,37 @@ pub fn source_from_text(from: u8) -> &'static str {
         8 => "Search result",
         _ => "",
     }
+}
+
+/// `ContactRouteToText` (aMule-org #2495): the route of a packed
+/// [`EC_TAG_CLIENT_CONTACT_ROUTE`] byte as a noun phrase; `None` for no
+/// route, and for one this build does not know.
+pub fn contact_route_text(packed: u8) -> Option<&'static str> {
+    Some(match packed & 0x0f {
+        1 => "a direct connection",
+        2 => "a direct callback",
+        3 => "our server",
+        4 => "the Kad buddy",
+        5 => "the source's own server",
+        6 => "a server hole punch",
+        7 => "a NAT-T callback",
+        _ => return None,
+    })
+}
+
+/// `ContactRouteStatus` (aMule-org #2495): what the source list says
+/// while a contact is in flight, with whether its route is one kept for
+/// when the others failed, or one no hello has proved. A fallback is
+/// unproven as well, so the two are never said together.
+pub fn contact_route_status(packed: u8) -> Option<String> {
+    let name = contact_route_text(packed)?;
+    Some(if packed & 0x20 != 0 {
+        format!("Connecting via {name}, on a fallback route")
+    } else if packed & 0x10 != 0 {
+        format!("Connecting via {name}, on an unproven route")
+    } else {
+        format!("Connecting via {name}")
+    })
 }
 
 /// `OriginsToText` (aMule-org #2497): every channel in `mask` joined in
@@ -395,6 +430,13 @@ impl Peer {
     /// source waiting for its next ask "Waiting to ask (hh:mm:ss)", as
     /// aMule-org shows it (#2551), the state's name otherwise.
     pub fn download_state_at(&self, now: u64) -> String {
+        // While a contact is in flight its route says more than the
+        // state, which has one word for every callback (aMule-org #2495).
+        if matches!(self.download_state, 3 | 4 | 5 | 10) {
+            if let Some(route) = self.contact_route.and_then(contact_route_status) {
+                return route;
+            }
+        }
         if self.download_state == 13 && self.next_ask_at > now {
             let s = self.next_ask_at - now;
             return format!(
@@ -652,6 +694,9 @@ fn peer_of(t: &Tag) -> Peer {
         user_id: t.child_int(EC_TAG_CLIENT_USER_ID) as u32,
         source_from: t.child_int(EC_TAG_CLIENT_FROM) as u8,
         source_origins: t.child(EC_TAG_CLIENT_FROM_MASK).map(|m| m.as_int() as u16),
+        contact_route: t
+            .child(EC_TAG_CLIENT_CONTACT_ROUTE)
+            .map(|m| m.as_int() as u8),
         server_ip: (t.child_int(EC_TAG_CLIENT_SERVER_IP) as u32).to_le_bytes(),
         server_port: t.child_int(EC_TAG_CLIENT_SERVER_PORT) as u16,
         server_name: t.child_str(EC_TAG_CLIENT_SERVER_NAME),
@@ -824,6 +869,38 @@ mod tests {
         let p = peer_of(&t);
         assert_eq!((p.source_from, p.source_origins), (1, Some(0b11010)));
         assert_eq!(peer_of(&Tag::int(EC_TAG_CLIENT, 7)).source_origins, None);
+    }
+
+    /// aMule-org #2495: a source being contacted is named by its route and
+    /// its condition; with no route, an unknown one or an older daemon,
+    /// by its state.
+    #[test]
+    fn a_source_being_contacted_names_its_route() {
+        let t = Tag::int(EC_TAG_CLIENT, 7)
+            .with(Tag::int(EC_TAG_CLIENT_DOWNLOAD_STATE, 5))
+            .with(Tag::int(EC_TAG_CLIENT_CONTACT_ROUTE, 0x34));
+        let p = peer_of(&t);
+        assert_eq!(p.contact_route, Some(0x34));
+        assert_eq!(
+            p.download_state_at(0),
+            "Connecting via the Kad buddy, on a fallback route"
+        );
+        let at = |state, route| {
+            Peer {
+                download_state: state,
+                contact_route: route,
+                ..Default::default()
+            }
+            .download_state_at(0)
+        };
+        assert_eq!(
+            at(4, Some(0x13)),
+            "Connecting via our server, on an unproven route"
+        );
+        assert_eq!(at(3, Some(0x41)), "Connecting via a direct connection");
+        assert_eq!(at(4, Some(0x0e)), "Connecting via server", "unknown route");
+        assert_eq!(at(4, None), "Connecting via server", "an older daemon");
+        assert_eq!(at(1, Some(0x01)), "On Queue", "not in flight");
     }
 
     /// The rank and its move as `ColumnUserQueueRankRemote` writes them.

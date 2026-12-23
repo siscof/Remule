@@ -985,6 +985,29 @@ pub enum Report {
     },
 }
 
+/// How a source is contacted (`EContactRouteReport`, aMule-org #2495),
+/// packed in one byte as `EC_TAG_CLIENT_CONTACT_ROUTE` carries it: the
+/// route in bits 0-3, then its flags.
+pub mod contact_route {
+    pub const NONE: u8 = 0;
+    pub const DIAL: u8 = 1;
+    pub const DIRECT_UDP_CALLBACK: u8 = 2;
+    pub const SERVER_CALLBACK: u8 = 3;
+    pub const KAD_BUDDY: u8 = 4;
+    /// A callback through the source's own server, not ours.
+    pub const FOREIGN_SERVER_CALLBACK: u8 = 5;
+    pub const SERVER_HOLE_PUNCH: u8 = 6;
+    /// A NAT-T rendezvous, while both ends are firewalled.
+    pub const NATT: u8 = 7;
+    pub const ROUTE_MASK: u8 = 0x0f;
+    /// The route comes from a record no hello has proved.
+    pub const UNPROVEN: u8 = 1 << 4;
+    /// The route is the one kept for when the others failed.
+    pub const FALLBACK: u8 = 1 << 5;
+    /// A dial to the peer's IPv6.
+    pub const IPV6: u8 = 1 << 6;
+}
+
 /// Where a source stands (`EDownloadState`, simplified).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceState {
@@ -997,6 +1020,27 @@ pub enum SourceState {
     OnQueue,
     /// It has nothing we need (`DS_NONEEDEDPARTS`).
     NoNeededParts,
+}
+
+impl Source {
+    /// A contact goes out on `route` ([`contact_route`]), with the flags
+    /// it takes from what is known of the source (aMule-org #2495).
+    fn set_route(&mut self, route: u8, now: Instant) {
+        let mut r = route;
+        // Only a dial goes to an address a hello proves; the others come
+        // from a source record.
+        if route != contact_route::DIAL && self.hello.is_none() {
+            r |= contact_route::UNPROVEN;
+        }
+        if route == contact_route::KAD_BUDDY && self.on_fallback {
+            r |= contact_route::FALLBACK;
+        }
+        if route == contact_route::DIAL && self.endpoint.addr.is_ipv6() {
+            r |= contact_route::IPV6;
+        }
+        self.route = r;
+        self.route_at = Some(now);
+    }
 }
 
 #[derive(Debug)]
@@ -1044,6 +1088,12 @@ struct Source {
     /// A callback through its route went unanswered since it was last
     /// reached ([`RouteStats::reached_after_failure`]).
     route_failed: bool,
+    /// The route of the contact in flight, or of the last one tried
+    /// ([`contact_route`]), and when it went out (aMule-org #2495).
+    route: u8,
+    route_at: Option<Instant>,
+    /// The buddy in use is the one that was the fallback.
+    on_fallback: bool,
     /// Hole punch rounds asked for a LowID source without a connection
     /// (`SourceRetryPolicy::LowToLowRoundDelay`).
     punch_rounds: u32,
@@ -1232,6 +1282,27 @@ pub struct SourcePeer {
     /// When it is asked next, while it waits for that (`GetNextAskTime`,
     /// aMule-org #2551): due, and its uploader's budget allowing.
     pub next_ask: Option<Instant>,
+    /// The route of its contact in flight, or of the last one tried
+    /// ([`contact_route`], aMule-org #2495).
+    pub contact_route: u8,
+    /// When that contact went out.
+    pub contact_at: Option<Instant>,
+}
+
+impl SourcePeer {
+    /// A callback asked of it is still awaited at `now`: within the 40 s
+    /// a callback is waited for, with no connection yet (aMule-org #2495).
+    pub fn awaiting_callback(&self, now: Instant) -> bool {
+        self.conn.is_none()
+            && self.state == SourceState::Idle
+            && !matches!(
+                self.contact_route & contact_route::ROUTE_MASK,
+                contact_route::NONE | contact_route::DIAL
+            )
+            && self.contact_at.is_some_and(|t| {
+                now.saturating_duration_since(t) < ed2k_types::ed2k::CONNECTION_TIMEOUT
+            })
+    }
 }
 
 /// `GetNextRequestedPart`: the part of the first pending block that is not
@@ -2743,6 +2814,8 @@ impl DownloadQueue {
                     .then(|| self.next_ask(s))
                     .flatten();
                 SourcePeer {
+                    contact_route: s.route,
+                    contact_at: s.route_at,
                     next_ask,
                     addr,
                     user_hash: s
@@ -2992,6 +3065,9 @@ impl DownloadQueue {
                 callback_round: 0,
                 fallback_buddy: None,
                 route_failed: false,
+                route: contact_route::NONE,
+                route_at: None,
+                on_fallback: false,
                 punch_rounds: 0,
                 retry_at: None,
                 file_name: None,
@@ -3704,6 +3780,8 @@ impl DownloadQueue {
                         payload: req.to_datagram(0),
                         obfuscate_for,
                     }));
+                    let s = self.sources.get_mut(&id).unwrap();
+                    s.set_route(contact_route::DIRECT_UDP_CALLBACK, now);
                 } else if !self.config.reachable {
                     // Neither side can be reached: the direct NAT-T path,
                     // when its record declares a transport we serve
@@ -3720,6 +3798,8 @@ impl DownloadQueue {
                                 crypt: ep.crypt,
                                 transports: bits & natt,
                             }));
+                            let s = self.sources.get_mut(&id).unwrap();
+                            s.set_route(contact_route::NATT, now);
                         }
                     }
                 }
@@ -3755,11 +3835,13 @@ impl DownloadQueue {
                         user_hash: s.endpoint.user_hash,
                         crypt: s.endpoint.crypt,
                     }));
+                    s.set_route(contact_route::FOREIGN_SERVER_CALLBACK, now);
                     continue;
                 }
                 match on_its_server {
                     Some(_) if ours >= 0x0100_0000 => {
                         out.push(Action::Report(Report::CallbackRequest { low_id }));
+                        s.set_route(contact_route::SERVER_CALLBACK, now);
                         self.server_callbacks.push((id, now));
                     }
                     // While the server runs the punch: a round that sends
@@ -3767,6 +3849,7 @@ impl DownloadQueue {
                     Some((_, true)) if we_low => {
                         s.punch_rounds = s.punch_rounds.saturating_add(1).min(16);
                         out.push(Action::Report(Report::HolePunchRequest { low_id }));
+                        s.set_route(contact_route::SERVER_HOLE_PUNCH, now);
                     }
                     _ => {}
                 }
@@ -3796,6 +3879,7 @@ impl DownloadQueue {
                                 buddy_id: route.id.to_be_bytes(),
                                 file: s.file,
                             }));
+                            s.set_route(contact_route::NATT, now);
                         }
                     }
                     continue;
@@ -3815,11 +3899,13 @@ impl DownloadQueue {
                     if !s.callback_other_layout {
                         if let Some(f) = s.fallback_buddy.take() {
                             s.fallback_buddy = s.endpoint.buddy.replace(f);
+                            s.on_fallback = !s.on_fallback;
                             self.routes.next_route += 1;
                         }
                     }
                 }
                 s.callback_unanswered = true;
+                s.set_route(contact_route::KAD_BUDDY, now);
                 let route = s.endpoint.buddy.unwrap_or(route);
                 let buddy_id = if s.callback_other_layout {
                     ed2k_kad::search::buddy_id_other_layout(route.id)
@@ -3910,6 +3996,7 @@ impl DownloadQueue {
             s.state = SourceState::Connecting;
             s.last_asked = Some(now);
             s.udp_pending = false;
+            s.set_route(contact_route::DIAL, now);
             let ep = s.endpoint;
             let obfuscate_for = ep
                 .user_hash

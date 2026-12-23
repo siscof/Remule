@@ -1584,6 +1584,7 @@ pub(crate) fn buddy_status() -> ec::BuddyStatus {
     ec::BuddyStatus {
         kad: KadBuddy {
             requests_received: 11,
+            refreshes_sent: 0,
             requests_offered: 12,
             requests_refused_firewalled: 13,
             requests_refused_full: 14,

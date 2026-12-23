@@ -1285,6 +1285,7 @@ impl Buddies {
                     conn: l.conn,
                     packets: vec![buddy_ping()],
                 });
+                out.push(Action::Report(Report::OwnBuddyPinged));
             }
         }
         for (l, _) in &self.served {

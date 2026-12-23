@@ -391,6 +391,7 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         | Report::DirectNatt { .. }
         | Report::DirectNattRequest { .. }
         | Report::UtpConnected { .. }
+        | Report::OwnBuddyPinged
         | Report::ChatCaptcha { .. }
         | Report::ChatCaptchaResult { .. } => return,
         Report::Queued {
@@ -3045,6 +3046,11 @@ pub async fn run(
                     let key = (request.connect_options & 0x01 != 0).then_some(request.user_hash);
                     match a {
                         crate::natt::ServedAction::Punch(udp) => {
+                            // A rendezvous we act on: our refresh, so the
+                            // buddy's next hint has our current port.
+                            if let (Some(k), Some(b)) = (&kad_node, own_buddy) {
+                                k.handle.refresh_buddy(b).await;
+                            }
                             // Its stream is the rendezvous our buddy
                             // forwarded (aMule-org #2975).
                             let route = remule_core::download_queue::connection_route::ANSWERED_KAD_BUDDY_RENDEZVOUS;
@@ -3247,6 +3253,13 @@ pub async fn run(
                 // The buddy links: ours stops the buddy search, one we serve
                 // stops Kad's offers.
                 match (&r, &kad_node) {
+                    // Our refresh to our buddy with each ping (aMule-org
+                    // #2457), keyed as its offer was; Kad keeps the 45 s gap.
+                    (Report::OwnBuddyPinged, Some(k)) => {
+                        if let Some(b) = own_buddy {
+                            k.handle.refresh_buddy(b).await;
+                        }
+                    }
                     (Report::BuddyLinked { serving: false, addr, kad_port }, _) => {
                         if let std::net::IpAddr::V4(ip) = addr.ip() {
                             own_buddy = Some(SocketAddrV4::new(ip, *kad_port));

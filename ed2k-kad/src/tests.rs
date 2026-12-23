@@ -1478,6 +1478,26 @@ fn a_firewalled_node_finds_a_buddy() {
     assert!(!events
         .iter()
         .any(|(i, e)| *i == 6 && matches!(e, Event::BuddyRequest { .. })));
+    // Our refresh to the buddy that offered (aMule-org #2457): keyed with
+    // its offer's key, never within 45 s of our last 0x51.
+    let later = net.now + crate::node::BUDDY_REFRESH_GAP;
+    assert!(
+        net.nodes[0].refresh_buddy(net.addrs[5], later).is_none(),
+        "an unkeyed offer: none"
+    );
+    net.nodes[0].note_offer_key_for_test(net.addrs[5], crate::contact::UdpKey::new(0x1234, 1));
+    assert!(
+        net.nodes[0].refresh_buddy(net.addrs[5], net.now).is_none(),
+        "within 45 s of the search's 0x51"
+    );
+    let d = net.nodes[0]
+        .refresh_buddy(net.addrs[5], later)
+        .expect("a refresh");
+    assert_eq!(d.to, net.addrs[5]);
+    assert_eq!(net.nodes[0].stats.buddy.refreshes_sent, 1);
+    assert!(net.nodes[0]
+        .refresh_buddy(net.addrs[5], later + 1)
+        .is_none());
 
     // An offer nobody asked for, or for someone else: ignored.
     let stray = KadPacket::FindBuddyRes {

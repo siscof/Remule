@@ -949,6 +949,9 @@ pub enum Report {
     /// The addresses we serve as a buddy or have offered to, and the node
     /// at each: Kad offers no other node there (aMule-org #2457).
     BuddyIpsTaken(Vec<(Ipv4Addr, Md4Hash, bool)>),
+    /// We pinged our own buddy (every 10 min): a served node's refresh is
+    /// due with it (aMule-org #2457).
+    OwnBuddyPinged,
     /// A Kad buddy link is up ([`crate::buddy`]): ours (we are firewalled),
     /// or one we serve.
     BuddyLinked {

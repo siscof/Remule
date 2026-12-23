@@ -79,7 +79,8 @@ pub fn rendezvous_request(
 ) -> crate::download_queue::UdpOut {
     let request = ed2k_peer::natt::Rendezvous {
         user_hash: ours,
-        connect_options: (connect_options & 0x07) | served,
+        // An endpoint hint asked of the buddy (aMule-org #2663).
+        connect_options: (connect_options & 0x07) | served | ed2k_peer::natt::ASKS_ENDPOINT_HINT,
         file,
         // The tail names QUIC (2) when we serve it, else uTP (1).
         tail: Some((

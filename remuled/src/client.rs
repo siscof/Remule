@@ -2780,6 +2780,29 @@ pub async fn run(
                         debug!("{} does not speak the Kad buddy rendezvous", d.from);
                         continue;
                     }
+                    // Our Kad buddy rendezvous's endpoint hint, from the
+                    // buddy we asked (aMule-org #2663): the endpoint punched
+                    // now and dialled first, unless refused.
+                    if d.payload.get(1) == Some(&(ed2k_types::ed2k::client_udp::Opcode::NattEndpointHint as u8)) {
+                        let now = Instant::now();
+                        if let Some(h) = d.payload.get(2..).and_then(ed2k_peer::natt::EndpointHint::parse) {
+                            let to = SocketAddr::V4(h.udp);
+                            if !rendezvous_refused(&c, to, now) {
+                                if let Some(at) = natt.kad.hint(SocketAddr::V4(d.from), &h, now) {
+                                    let crypt = h.options & 0x07;
+                                    natt.expect_kad(SocketAddr::V4(at), h.target, crypt, now);
+                                    if let Some(u) = &utp {
+                                        expect_natt(Some(u), quic.as_deref(), SocketAddr::V4(at), Some(h.target));
+                                        if crypt & 0x01 != 0 {
+                                            u.key(SocketAddr::V4(at), h.target);
+                                        }
+                                    }
+                                    debug!("endpoint hint from {}: {} is at {at}", d.from, h.target);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if d.payload.get(1) == Some(&(ed2k_types::ed2k::client_udp::Opcode::HolePunch as u8)) {
                         natt.punched(SocketAddr::V4(d.from), Instant::now());
                         // A Kad rendezvous's source punched: dialled there.

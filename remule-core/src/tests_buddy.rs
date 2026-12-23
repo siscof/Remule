@@ -714,7 +714,11 @@ fn a_rendezvous_request_end_to_end() {
         (Md4Hash([0x44; 16]), Md4Hash([0x55; 16]))
     );
     assert_eq!(request.transports(), transport::UTP);
-    assert_eq!(request.connect_options & 0x20, 0, "no endpoint hint asked");
+    assert_eq!(
+        request.connect_options & 0x20,
+        0x20,
+        "an endpoint hint asked"
+    );
     assert_eq!(request.tail, Some((Ipv4Addr::UNSPECIFIED, 4672, 1)));
     let quic = rendezvous_request(
         buddy_addr,

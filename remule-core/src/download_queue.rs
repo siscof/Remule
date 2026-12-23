@@ -873,6 +873,9 @@ pub enum Report {
         addr: SocketAddr,
         serving: bool,
         why: String,
+        /// Our own, and it never came up: the node offering it is not
+        /// asked again for an hour (aMule-org #2238).
+        failed: bool,
     },
 }
 

@@ -731,6 +731,7 @@ impl Buddies {
                 addr: l.addr.into(),
                 serving: false,
                 why: why.text().to_owned(),
+                failed: !l.up,
             })];
         }
         if self.served.as_ref().is_some_and(|(l, _)| l.conn == conn) {
@@ -744,6 +745,7 @@ impl Buddies {
                 addr: l.addr.into(),
                 serving: true,
                 why: why.text().to_owned(),
+                failed: false,
             })];
         }
         Vec::new()

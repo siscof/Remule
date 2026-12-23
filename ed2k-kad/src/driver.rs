@@ -95,6 +95,7 @@ enum Command {
     /// Whether the lookup may be widened again; None when it is gone.
     RequestMore(u32, oneshot::Sender<Option<bool>>),
     ServingBuddy(bool),
+    BuddyFailed(Ipv4Addr),
     FilterLan(bool),
     StrictAichPublishers(bool),
     NodeProtection(bool),
@@ -318,6 +319,11 @@ impl KadHandle {
     /// We serve a buddy (or no longer): Kad offers no more while we do.
     pub async fn set_serving_buddy(&self, serving: bool) {
         let _ = self.cmd.send(Command::ServingBuddy(serving)).await;
+    }
+
+    /// See [`Kad::buddy_failed`].
+    pub async fn buddy_failed(&self, ip: Ipv4Addr) {
+        let _ = self.cmd.send(Command::BuddyFailed(ip)).await;
     }
 
     /// `FilterLanIPs` changed: contacts on LAN addresses are kept out of
@@ -557,6 +563,7 @@ async fn run(
                         socket.send(vec![d]).await;
                     }
                     Command::ServingBuddy(serving) => kad.serving_buddy = serving,
+                    Command::BuddyFailed(ip) => kad.buddy_failed(ip, t),
                     Command::FilterLan(on) => kad.routing.filter_lan = on,
                     Command::StrictAichPublishers(on) => kad.strict_aich_publishers = on,
                     Command::NodeProtection(on) => kad.routing.safe_kad.set_enabled(on),

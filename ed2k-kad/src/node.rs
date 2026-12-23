@@ -1297,6 +1297,15 @@ impl Kad {
             .collect()
     }
 
+    /// `RecordFailedBuddyIP` (aMule-org #2238): our buddy connection to
+    /// `ip` failed; the buddy hunt passes over it for an hour.
+    pub fn buddy_failed(&mut self, ip: Ipv4Addr, now: u64) {
+        let mut b = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
+        b.failed_buddies.retain(|_, t| *t > now);
+        b.failed_buddies
+            .insert(u32::from(ip), now + crate::send_budget::FAILED_BUDDY_FOR);
+    }
+
     /// `KeepPublishSeeds`: a source or keyword publish that ran its course
     /// leaves the nodes that took it for the next one.
     fn keep_publish_seeds(&mut self, s: &Search, now: u64) {

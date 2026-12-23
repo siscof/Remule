@@ -88,7 +88,15 @@ pub struct Budgets {
     pub source_stores: PerIp,
     /// The time the node last told (seconds): searches count with it.
     pub now: u64,
+    /// Nodes whose buddy connection failed, until when: not asked to be
+    /// our buddy again meanwhile (aMule-org #2238). A node that answers
+    /// over UDP but refuses the TCP connection is otherwise asked on every
+    /// hunt, the nearest nodes being the same each time.
+    pub failed_buddies: HashMap<u32, u64>,
 }
+
+/// How long a node whose buddy connection failed is passed over.
+pub const FAILED_BUDDY_FOR: u64 = 3600;
 
 impl Default for Budgets {
     fn default() -> Self {
@@ -97,6 +105,7 @@ impl Default for Budgets {
             keyword_stores: PerIp::new(KEYWORD_STORES),
             source_stores: PerIp::new(SOURCE_STORES),
             now: 0,
+            failed_buddies: HashMap::new(),
         }
     }
 }

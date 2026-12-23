@@ -635,6 +635,13 @@ impl Search {
             if self.answers > FINDBUDDY_TOTAL {
                 return None;
             }
+            // `IsFailedBuddyIP`: its buddy connection failed lately.
+            if let Some(b) = &self.budgets {
+                let b = b.lock().unwrap_or_else(|e| e.into_inner());
+                if b.failed_buddies.get(&from.ip).is_some_and(|&t| b.now < t) {
+                    return None;
+                }
+            }
             self.answers += 1;
             self.requests += 1;
             return Some(Action::FindBuddy { to: from.clone() });
@@ -1052,6 +1059,44 @@ mod more_tests {
             true,
             0,
         )
+    }
+
+    /// The buddy hunt passes over a node whose buddy connection failed in
+    /// the last hour (aMule-org #2238).
+    #[test]
+    fn the_buddy_hunt_skips_a_node_whose_connection_failed() {
+        let budgets = crate::send_budget::Shared::default();
+        let mut s = Search::new(1, SearchKind::FindBuddy, UInt128::new(0), 100);
+        s.budgets = Some(budgets.clone());
+        {
+            let mut b = budgets.lock().unwrap();
+            b.now = 100;
+            b.failed_buddies.insert(contact(1).ip, 100 + 3600);
+        }
+        for n in 1..=2 {
+            let c = contact(n);
+            let d = c.id ^ s.target;
+            s.tried.insert(d, c.clone());
+            s.responded.insert(d, false);
+            s.possible.insert(d, c);
+        }
+        let asked: Vec<UInt128> = s
+            .jump_start(100)
+            .into_iter()
+            .filter_map(|a| match a {
+                Action::FindBuddy { to } => Some(to.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked, [contact(2).id]);
+        // An hour on, asked again.
+        budgets.lock().unwrap().now = 100 + 3600;
+        let c = contact(1);
+        let d = c.id ^ s.target;
+        s.possible.insert(d, c);
+        assert!(
+            matches!(&s.jump_start(3700)[..], [Action::FindBuddy { to }] if to.id == contact(1).id)
+        );
     }
 
     /// A seeded publish asks all its seeds at once; once enough took it, it

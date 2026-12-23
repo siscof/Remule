@@ -3125,7 +3125,12 @@ pub async fn run(
                             own_buddy = Some(SocketAddrV4::new(ip, *kad_port));
                         }
                     }
-                    (Report::BuddyLost { serving: false, .. }, _) => own_buddy = None,
+                    (Report::BuddyLost { serving: false, failed, addr, .. }, k) => {
+                        own_buddy = None;
+                        if let (true, Some(k), std::net::IpAddr::V4(ip)) = (*failed, k, addr.ip()) {
+                            k.handle.buddy_failed(ip).await;
+                        }
+                    }
                     (Report::BuddyLinked { serving: true, .. }, Some(k)) => k.handle.set_serving_buddy(true).await,
                     (Report::BuddyLost { serving: true, .. }, Some(k)) => k.handle.set_serving_buddy(false).await,
                     _ => {}

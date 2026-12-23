@@ -292,6 +292,8 @@ pub enum Command {
         user_hash: Option<Md4Hash>,
         crypt_options: u8,
     },
+    /// `OP_CALLBACK_FAIL`: see [`DownloadQueue::server_callback_failed`].
+    ServerCallbackFailed,
     /// Hang up, save the files, and return the queue.
     Shutdown,
 }
@@ -1516,6 +1518,7 @@ pub async fn run_with(
                         queue.hole_punch_held(id);
                         Vec::new()
                     }
+                    Some(Command::ServerCallbackFailed) => queue.server_callback_failed(now),
                     Some(Command::HolePunchInfo { low_id, udp, hash, crypt }) => {
                         queue.hole_punch_info(low_id, udp, hash, crypt, now)
                     }

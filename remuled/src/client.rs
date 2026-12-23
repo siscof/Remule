@@ -3213,6 +3213,7 @@ pub async fn run(
                     }
                     Some(ServerEvent::CallbackFail) => {
                         debug!("[{:>5}s] server: a callback we asked for was refused", start.elapsed().as_secs());
+                        let _ = cmd.send(Command::ServerCallbackFailed);
                     }
                     // `HandleLowIdHolePunchInfo`: dial our source, or punch
                     // and wait for its dial; either way the peer's IP may

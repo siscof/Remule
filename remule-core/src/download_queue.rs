@@ -396,6 +396,10 @@ pub const DEFAULT_WRITE_BUFFER_LIMIT: u64 = 128 << 20;
 /// `WriteToBuffer`'s early flush waits for this much of a file's data.
 const EARLY_FLUSH_MIN: u64 = 10240;
 
+/// The 40 s a server callback is waited for (`CONNECTION_TIMEOUT`,
+/// `CServerCallbackRequests`).
+pub const SERVER_CALLBACK_WAIT: Duration = Duration::from_secs(40);
+
 /// Settings.
 #[derive(Debug, Clone)]
 pub struct QueueConfig {
@@ -1122,6 +1126,10 @@ pub struct QueueStats {
 #[derive(Debug)]
 pub struct DownloadQueue {
     config: QueueConfig,
+    /// `CServerCallbackRequests` (aMule-org #2617): the sources we asked
+    /// our server to have call us (`OP_CALLBACKREQUEST`), and when; each
+    /// kept until it connects or [`SERVER_CALLBACK_WAIT`] passes.
+    server_callbacks: Vec<(u64, Instant)>,
     /// Our copy of each uploader's aggressiveness score for us, by its
     /// address and port, as one client (`CheckForAggressive`, aMule-org
     /// #2551): peers behind one router are separate clients.
@@ -1230,6 +1238,7 @@ impl DownloadQueue {
         let seed = u64::from_le_bytes(config.ours.user_hash.0[..8].try_into().unwrap()) | 1;
         DownloadQueue {
             config,
+            server_callbacks: Vec::new(),
             asks: HashMap::new(),
             aich_waiting: Vec::new(),
             aich_failed: HashMap::new(),
@@ -2745,6 +2754,33 @@ impl DownloadQueue {
         true
     }
 
+    /// `OP_CALLBACK_FAIL`: our server could not pass a callback request on
+    /// (the source left it, say). The answer names no request: with one
+    /// out, the refusal is its, and that source is given up at once rather
+    /// than waited for; with more, each waits for its time as before
+    /// (aMule-org #2617).
+    pub fn server_callback_failed(&mut self, now: Instant) -> Vec<Action> {
+        let mut out = Vec::new();
+        self.server_callbacks.retain(|(id, at)| {
+            now.saturating_duration_since(*at) < SERVER_CALLBACK_WAIT
+                && self
+                    .sources
+                    .get(id)
+                    .is_some_and(|s| s.state == SourceState::Idle && s.conn.is_none())
+        });
+        if let [(id, _)] = self.server_callbacks[..] {
+            self.server_callbacks.clear();
+            self.drop_source(
+                id,
+                "Its server refused the callback",
+                Dead::No,
+                now,
+                &mut out,
+            );
+        }
+        out
+    }
+
     /// `CClientList::FilterQueues`, as far as the downloads go: the
     /// sources the IP filter now blocks are dropped and hung up on.
     pub fn filter_clients(&mut self, now: Instant, out: &mut Vec<Action>) {
@@ -3232,6 +3268,7 @@ impl DownloadQueue {
                 match on_its_server {
                     Some(_) if ours >= 0x0100_0000 => {
                         out.push(Action::Report(Report::CallbackRequest { low_id }));
+                        self.server_callbacks.push((id, now));
                     }
                     // While the server runs the punch: a round that sends
                     // nothing does not count.

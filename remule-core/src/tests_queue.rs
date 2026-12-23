@@ -3796,6 +3796,55 @@ fn a_highid_has_lowid_sources_call_back_through_the_server() {
     w.tick_until(20, World::completed);
 }
 
+/// `OP_CALLBACK_FAIL` names no request: with one callback out, the source
+/// it was for is given up at once; with two, each waits for its time; one
+/// whose 40 s passed is no longer out (aMule-org #2617).
+#[test]
+fn a_refused_server_callback_gives_up_its_source() {
+    use ed2k_server::packets::Source;
+    let dir = TempDir::new("q-callback-fail");
+    let d = Arc::new(data(SIZE, 37));
+    let h = Arc::new(hashes(&d));
+    let srv: SocketAddr = "198.51.100.50:4661".parse().unwrap();
+    let low = |id| {
+        let src = Source {
+            id,
+            port: 4662,
+            crypt_options: None,
+            user_hash: None,
+            ipv6: None,
+        };
+        Endpoint::from_server_as(&src, Some(srv)).unwrap()
+    };
+    let world = |ids: &[u32]| {
+        let mut c = config(&dir);
+        c.ours.id = 0x0403_0201;
+        c.server = Some((srv, false));
+        let mut q = DownloadQueue::new(c);
+        let _ = std::fs::remove_file(dir.temp().join("cb.bin.part"));
+        q.add_file(PartFile::create(&dir.temp(), "cb.bin", h.ed2k, SIZE).unwrap());
+        let mut w = World::new(q);
+        for &id in ids {
+            w.add_source(h.ed2k, low(id));
+        }
+        w.tick();
+        w
+    };
+    let mut w = world(&[5]);
+    assert_eq!(w.q.source_endpoints(&h.ed2k).len(), 1);
+    let now = w.now;
+    w.q.server_callback_failed(now);
+    assert!(w.q.source_endpoints(&h.ed2k).is_empty(), "given up");
+    let mut w = world(&[5, 7]);
+    let now = w.now;
+    w.q.server_callback_failed(now);
+    assert_eq!(w.q.source_endpoints(&h.ed2k).len(), 2, "whose is it?");
+    let mut w = world(&[5]);
+    let later = w.now + crate::download_queue::SERVER_CALLBACK_WAIT;
+    w.q.server_callback_failed(later);
+    assert_eq!(w.q.source_endpoints(&h.ed2k).len(), 1, "no longer out");
+}
+
 /// `ProcessCallbackRequested`: a HighID's `OP_CALLBACKREQUESTED` is dialled
 /// with the hash and crypt options it came with, plainly without a hash,
 /// and not at all to a port 0, a banned IP, or plainly while obfuscation

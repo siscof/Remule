@@ -227,6 +227,9 @@ pub struct PartFile {
     status: Status,
     /// The met differs from what is on disk.
     dirty: bool,
+    /// The met on disk is in another client's layout (imported), to be
+    /// written in aMule's at the next save, changed or not.
+    met_rewrite: bool,
     /// Sources that have each part (`m_SrcpartFrequency`).
     frequency: Vec<u16>,
     sources: u32,
@@ -432,6 +435,7 @@ impl PartFile {
             awaiting_hash_set: false,
             status: Status::Empty,
             dirty: false,
+            met_rewrite: false,
             frequency: vec![0; parts],
             sources: 0,
             complete_sources: 0,
@@ -515,6 +519,7 @@ impl PartFile {
                 pf.apply_rehash(&result);
             }
         }
+        pf.met_rewrite = imported;
         if from_backup || pf.dirty {
             pf.save()?;
         }
@@ -1522,6 +1527,24 @@ impl PartFile {
         self.save_met()
     }
 
+    /// The save at shutdown (`~CPartFile`, aMule-org #2923): what is
+    /// buffered written, but the met only when it changed since it was
+    /// saved, when it is in another client's layout, or when the `.part`
+    /// is no longer at the date it records, so a long queue on slow storage
+    /// is not rewritten whole. The active time gained since the last save
+    /// alone is no change, as in aMule. True when the met was written.
+    pub fn save_if_changed(&mut self) -> io::Result<bool> {
+        if !self.space_refused() {
+            self.write_buffers()?;
+        }
+        let moved = fs::metadata(&self.part_path).is_ok_and(|m| mtime(&m) != self.info.date);
+        if !(self.dirty || self.met_rewrite || moved) {
+            return Ok(false);
+        }
+        self.save_met()?;
+        Ok(true)
+    }
+
     /// `CheckFreeDiskSpace`: whether what is buffered does not fit, in
     /// which case it stays buffered and the file is to be paused
     /// ([`FileEvent::OutOfSpace`], `PauseForSpace`).
@@ -1571,6 +1594,7 @@ impl PartFile {
         }
         fs::rename(&tmp, &self.met_path)?;
         self.dirty = false;
+        self.met_rewrite = false;
         Ok(())
     }
 

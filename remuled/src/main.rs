@@ -34,6 +34,10 @@ struct Args {
     /// and turns External Connections on
     #[arg(short = 'e', long = "ec-config")]
     ec_config: bool,
+    /// Read a new EC password from stdin, save it, turn External
+    /// Connections on, and exit
+    #[arg(long = "set-ec-pass-stdin")]
+    set_ec_pass_stdin: bool,
     /// Fork to background (Unix)
     #[arg(short = 'f', long = "full-daemon")]
     full_daemon: bool,
@@ -179,6 +183,38 @@ async fn run(args: Args) -> std::process::ExitCode {
         .filter(|d| d.is_dir())
         .map(|d| remuled::instance_lock::acquire(d, "remuled"));
     let running = matches!(taken, Some(remuled::instance_lock::Taken::Held { .. }));
+    // `--set-ec-pass-stdin`: a one-shot, before the log is opened, so the
+    // last run's log is kept (aMule-org #2547); not while a daemon runs,
+    // which would write its old verifier back on exit.
+    if args.set_ec_pass_stdin {
+        let Some(d) = dir.as_deref().filter(|_| !running) else {
+            eprintln!(
+                "{}",
+                if running {
+                    "ERROR: there is an instance of remuled already running"
+                } else {
+                    "no config directory: give --config-dir"
+                }
+            );
+            return std::process::ExitCode::from(2);
+        };
+        if let Err(e) = std::fs::create_dir_all(d) {
+            eprintln!("{}: {e}", d.display());
+            return std::process::ExitCode::FAILURE;
+        }
+        return match remuled::cmdline::set_ec_pass(d, || {
+            remuled::cmdline::ask_password_as("New EC password: ")
+        }) {
+            Ok(()) => {
+                println!("Password set and external connections enabled.");
+                std::process::ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     // `--reset-config`, before anything reads the settings.
     let reset = (args.reset_config && !running)
         .then(|| dir.as_deref().map(remuled::cmdline::reset_config))

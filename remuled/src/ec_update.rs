@@ -184,9 +184,21 @@ pub struct UpdateState {
     /// The results a partial-search client was last told of
     /// (`m_lastSentSearchResultIds`).
     search_sent: std::collections::HashSet<u32>,
+    /// The client takes its first update in pages and has not had the
+    /// last one yet (`m_pagingFirstUpdate`).
+    paging: bool,
 }
 
+/// New files per reply while a client loads the library
+/// (`FIRST_UPDATE_PAGE`): one reply for a big library is one big tag tree.
+pub const FIRST_UPDATE_PAGE: usize = 1000;
+
 impl UpdateState {
+    /// The client asked for its first update in pages.
+    pub fn start_paging(&mut self) {
+        self.paging = true;
+    }
+
     /// `Get_EC_Response_Search_Results_Union`'s value maps: of each result
     /// in `reply` (every search's, each with its search's ID first), only
     /// the fields changed since this connection's last poll. To a client
@@ -272,6 +284,13 @@ impl UpdateState {
     /// With the partial-update protocol (`partial`), a file with nothing new
     /// is left out instead, and each file of the last update that is gone
     /// is named with `EC_TAG_FILE_REMOVED`.
+    ///
+    /// While the first update goes in pages (aMule-org #2927), each reply
+    /// holds at most [`FIRST_UPDATE_PAGE`] files the client does not have
+    /// yet, downloads first; one with more to come says so with
+    /// `EC_TAG_UPDATE_MORE` and leaves out the clients, servers and friends,
+    /// which name the files by ID. A file held back is not in `last_sent`,
+    /// so it is new again on the next page.
     pub fn reply(&mut self, downloads: &[Download], data: &UpdateData, partial: bool) -> Packet {
         enum Obj<'a> {
             Download(&'a Download),
@@ -296,8 +315,34 @@ impl UpdateState {
             }
         }
 
+        // Files the client already has are never held back: they would
+        // look removed.
+        let sent: std::collections::HashSet<u32> = self.last_sent.iter().copied().collect();
+        let paging = self.paging && partial;
+        let is_new = |id: &u32| !sent.contains(id);
+        let new_downloads = files
+            .iter()
+            .filter(|(id, o)| matches!(o, Obj::Download(_)) && is_new(id))
+            .count();
+        let mut download_room = FIRST_UPDATE_PAGE;
+        let mut shared_room = FIRST_UPDATE_PAGE.saturating_sub(new_downloads);
+        let mut more = false;
+        let mut current = Vec::with_capacity(files.len());
+
         let mut p = Packet::new(EC_OP_SHARED_FILES);
         for (id, obj) in &files {
+            if paging && is_new(id) {
+                let room = match obj {
+                    Obj::Download(_) => &mut download_room,
+                    Obj::Shared(_) => &mut shared_room,
+                };
+                if *room == 0 {
+                    more = true;
+                    continue;
+                }
+                *room -= 1;
+            }
+            current.push(*id);
             let map = self.maps.entry(*id).or_default();
             let t = match obj {
                 Obj::Download(d) => {
@@ -332,12 +377,17 @@ impl UpdateState {
             p = p.with(t);
         }
         if partial {
-            let current: Vec<u32> = files.iter().map(|(id, _)| *id).collect();
-            for gone in self.last_sent.iter().filter(|id| !current.contains(id)) {
+            let alive: std::collections::HashSet<u32> = files.iter().map(|(id, _)| *id).collect();
+            for gone in self.last_sent.iter().filter(|id| !alive.contains(id)) {
                 p = p.with(Tag::int(EC_TAG_FILE_REMOVED, (*gone).into()));
             }
             self.last_sent = current;
         }
+        if more {
+            // Clients wait for the last page: they name their files by ID.
+            return p.with(Tag::empty(EC_TAG_UPDATE_MORE));
+        }
+        self.paging = false;
         let mut clients = Tag::empty(EC_TAG_CLIENT);
         let current: std::collections::HashSet<u32> = data.clients.iter().map(|c| c.ecid).collect();
         for gone in self.last_clients.difference(&current) {

@@ -158,6 +158,11 @@ pub const EC_TAG_CAN_SEARCH_ALL: u16 = 0x0029;
 pub const EC_TAG_CAN_SEARCH_METADATA: u16 = 0x0035;
 /// The server takes `EC_OP_CLIENT_BAN` and `EC_OP_CLIENT_UNBAN`.
 pub const EC_TAG_CAN_CLIENT_BAN: u16 = 0x0039;
+/// With `EC_TAG_CAN_PARTIAL_UPDATE`: the client takes its first
+/// `EC_OP_GET_UPDATE` in pages. Not echoed.
+pub const EC_TAG_CAN_PAGED_UPDATE: u16 = 0x003A;
+/// An update reply that is not the last page: ask again at once.
+pub const EC_TAG_UPDATE_MORE: u16 = 0x003B;
 pub const EC_TAG_CAN_AEAD: u16 = 0x001B;
 pub const EC_TAG_AEAD_CIPHER: u16 = 0x001C;
 pub const EC_TAG_AEAD_CLIENT_NONCE: u16 = 0x001D;

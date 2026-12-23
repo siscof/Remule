@@ -31,6 +31,7 @@ mod links;
 mod local;
 mod pages;
 mod prefs;
+mod sensitive_share;
 mod table;
 mod tray;
 mod worker;

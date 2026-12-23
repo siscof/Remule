@@ -752,6 +752,15 @@ pub struct App {
     /// `CSearchListCtrl::SetFilter`).
     pub results_invert: bool,
     pub results_hide_known: bool,
+    /// Hide the results reported as fake (aMule-org #2997); kept across
+    /// searches.
+    pub results_hide_fake: bool,
+    /// Only the results with a complete source (aMule-org #2993).
+    pub results_complete_only: bool,
+    /// Hide the programs, by any of their names (aMule-org #2993).
+    pub results_hide_programs: bool,
+    /// Hide the results whose download was cancelled (aMule-org #3006).
+    pub results_hide_cancelled: bool,
     /// The results queued from the list since the filter was last set:
     /// still shown while known files are hidden, as aMule keeps them.
     pub queued_here: std::collections::HashSet<remule_ec::model::Hash>,
@@ -773,6 +782,11 @@ pub struct App {
     /// Whether a downloads list has come since logging in: the first
     /// tells no completions (they were complete before).
     pub downloads_seen: bool,
+    /// Since when a connection's first update (the downloads and shared
+    /// files) is awaited (aMule-org #2846: the daemon builds it before it
+    /// sends a byte, which with a big share can take minutes); `None` once
+    /// it is in.
+    pub lists_awaited: Option<std::time::Instant>,
     /// The details window open, if any.
     pub details: Option<crate::details::Details>,
     /// Which downloads the list shows, by state.
@@ -799,6 +813,10 @@ pub struct App {
     pub about: bool,
     /// Shared files to delete from disk, once confirmed.
     pub confirm_delete: Option<Vec<remule_ec::model::SharedFile>>,
+    /// A program about to be opened, while it waits for a yes.
+    pub confirm_open: Option<std::path::PathBuf>,
+    /// Whether that question's "No" is still to take the focus.
+    pub confirm_open_focus: bool,
     /// Anything else asked before it is done (servers or friends removed
     /// with the Delete key).
     pub confirm: Option<crate::pages::Confirm>,
@@ -843,6 +861,8 @@ pub struct App {
     /// The preferences dialog: open, and the settings being edited (none
     /// until read).
     pub prefs_open: bool,
+    /// The shared folders' question, while it waits for an answer.
+    pub prefs_share_question: Option<String>,
     /// The category being edited, in its dialog.
     pub category_edit: Option<remule_ec::model::Category>,
     /// A shared file's comment and rating being edited: its hash and name,
@@ -895,6 +915,8 @@ pub struct App {
 
     pub search_results: Vec<SearchResult>,
     pub search_progress: SearchProgress,
+    /// The search a new one replaced, while the new one's ID is not known.
+    pub search_replaced: Option<u32>,
     pub search_table: TableState,
     pub search: SearchForm,
     /// `GetSearchForm`: the form each search tab was started from, by its
@@ -925,6 +947,74 @@ pub fn assign_tab_forms(
         }
     }
     forms.retain(|id, _| tabs.iter().any(|x| x.id == *id));
+}
+
+/// The most characters a connection field of the status bar shows.
+const STATUS_FIELD_CHARS: usize = 40;
+
+/// A connection field of the status bar, a long one cut with an ellipsis
+/// (aMule-org #2482: a long server name squeezed the log out).
+pub fn status_field(text: &str) -> String {
+    if text.chars().count() <= STATUS_FIELD_CHARS {
+        return text.to_owned();
+    }
+    let mut short: String = text.chars().take(STATUS_FIELD_CHARS - 1).collect();
+    short.push('…');
+    short
+}
+
+/// The log record header's length (`LogRecordHeaderLength`): the time to
+/// the millisecond, its UTC offset and the severity, padded.
+const LOG_HEADER_LEN: usize = 36;
+
+/// `FormatStatusBarLogLine` (aMule-org #2479): the status bar's log line
+/// with a compact `2026-10-18 17:42:31` time and no severity, its first
+/// line only; a line without a record header as it is.
+pub fn status_log_line(line: &str) -> String {
+    let line = line.lines().next().unwrap_or("");
+    let b = line.as_bytes();
+    const PATTERN: &[u8] = b"0000-00-00T00:00:00.000+00:00 ";
+    let header = b.len() >= LOG_HEADER_LEN
+        && PATTERN.iter().zip(b).all(|(&p, &c)| match p {
+            b'0' => c.is_ascii_digit(),
+            b'+' => c == b'+' || c == b'-',
+            p => c == p,
+        })
+        && matches!(
+            &line[PATTERN.len()..LOG_HEADER_LEN],
+            "TRACE " | "DEBUG " | "INFO  " | "WARN  " | "ERROR "
+        );
+    if !header {
+        return line.to_owned();
+    }
+    format!(
+        "{} {} {}",
+        &line[..10],
+        &line[11..19],
+        &line[LOG_HEADER_LEN..]
+    )
+}
+
+/// The seconds the first lists have been awaited, once the splash is due:
+/// after a second, so a fast link never sees it.
+pub fn splash_wait(awaited: Option<std::time::Instant>, now: std::time::Instant) -> Option<u64> {
+    let waited = now.saturating_duration_since(awaited?);
+    (waited >= std::time::Duration::from_secs(1)).then_some(waited.as_secs())
+}
+
+/// Whether the search started is still running after progress `p`: a
+/// finished one ends it, but not the progress of the search it replaced,
+/// which a poll already under way can still bring (aMule-org #2807:
+/// Search came back while the new search ran). Progress of another search
+/// tells the new one is known.
+pub fn still_running(running: bool, p: &SearchProgress, replaced: &mut Option<u32>) -> bool {
+    if p.id.is_some() && p.id == *replaced {
+        return running;
+    }
+    if p.id.is_some() {
+        *replaced = None;
+    }
+    running && !p.finished
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1056,6 +1146,10 @@ impl App {
             results_filter: String::new(),
             results_invert: false,
             results_hide_known: false,
+            results_hide_fake: false,
+            results_complete_only: false,
+            results_hide_programs: false,
+            results_hide_cancelled: false,
             queued_here: Default::default(),
             keys_free: true,
             search_category: 0,
@@ -1065,6 +1159,7 @@ impl App {
             reconnect: None,
             pending_links: args.links.clone(),
             downloads_seen: false,
+            lists_awaited: None,
             details: None,
             downloads_state,
             confirm_cancel: None,
@@ -1078,6 +1173,8 @@ impl App {
             tray: Default::default(),
             about: false,
             confirm_delete: None,
+            confirm_open: None,
+            confirm_open_focus: true,
             confirm: None,
             confirm_clear_history: false,
             events_open: false,
@@ -1105,6 +1202,7 @@ impl App {
             browse_states: Default::default(),
             results_expanded: Default::default(),
             prefs_open: false,
+            prefs_share_question: None,
             category_edit: None,
             comment_edit: None,
             rename_edit: None,
@@ -1138,6 +1236,7 @@ impl App {
             new_friend_hash: String::new(),
             search_results: Vec::new(),
             search_progress: SearchProgress::default(),
+            search_replaced: None,
             search_table: TableState::sorted_by(2, true),
             tab_forms: Default::default(),
             pending_forms: Vec::new(),
@@ -1268,6 +1367,7 @@ impl App {
             match u {
                 Update::Connected(info) => {
                     self.downloads_seen = false;
+                    self.lists_awaited = Some(std::time::Instant::now());
                     self.chat.reset();
                     self.chat_enabled = info.echoed(remule_ec::codes::EC_TAG_CAN_CHAT_SESSIONS);
                     // Another daemon, or the same one restarted: its own clock.
@@ -1305,6 +1405,8 @@ impl App {
                     self.conn = Conn::Disconnected { error: Some(e) };
                 }
                 Update::Lost(e) => {
+                    // The reconnect is told of instead.
+                    self.lists_awaited = None;
                     self.conn = Conn::Disconnected {
                         error: Some(format!("Connection lost: {e}")),
                     };
@@ -1416,6 +1518,7 @@ impl App {
                         }
                     }
                     self.downloads_seen = true;
+                    self.lists_awaited = None;
                     self.downloads = d;
                 }
                 Update::Shared(s) => {
@@ -1505,7 +1608,8 @@ impl App {
                     if let (Some(id), Some(b)) = (p.id, p.browse) {
                         self.browse_states.insert(id, b);
                     }
-                    self.search.running = !p.finished && self.search.running;
+                    self.search.running =
+                        still_running(self.search.running, &p, &mut self.search_replaced);
                     self.search_table
                         .retain(|id| r.iter().any(|x| u64::from(x.ecid) == id));
                     self.search_results = r;
@@ -1830,6 +1934,7 @@ impl App {
         if self.confirm.take().is_some()
             || self.confirm_cancel.take().is_some()
             || self.confirm_delete.take().is_some()
+            || self.confirm_open.take().is_some()
         {
             return true;
         }
@@ -2011,6 +2116,35 @@ impl App {
         }
     }
 
+    /// The startup splash (`OnSplashTimer`): once the first lists have
+    /// been awaited a second, how long the daemon has been preparing them.
+    fn loading_splash(&mut self, ctx: &egui::Context) {
+        let Some(waited) = splash_wait(self.lists_awaited, std::time::Instant::now()) else {
+            return;
+        };
+        let mut quit = false;
+        egui::Window::new("Loading")
+            .collapsible(false)
+            .resizable(false)
+            .title_bar(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("The core is preparing the file list ({waited} s)…"));
+                });
+                ui.add_space(6.0);
+                quit = ui
+                    .button("Cancel")
+                    .on_hover_text("Quit remule-gui")
+                    .clicked();
+            });
+        if quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+    }
+
     fn status_bar(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             let Some(s) = &self.stats else {
@@ -2027,14 +2161,28 @@ impl App {
                     Color32::from_rgb(60, 170, 80)
                 };
                 // Right-to-left layout: the label first puts the dot before it.
-                let r = ui.label(label);
+                // A long server name ends in an ellipsis, so the log keeps
+                // its room; the tooltip has it whole (aMule-org #2482).
+                let short = status_field(label);
+                let r = ui.label(short.as_str());
                 // How long it has been up, when the daemon tells it.
+                let mut hover = if short == label {
+                    String::new()
+                } else {
+                    label.to_owned()
+                };
                 if let Some(t) = since.filter(|t| on && *t > 0) {
-                    r.on_hover_text(format!(
+                    if !hover.is_empty() {
+                        hover.push('\n');
+                    }
+                    hover += &format!(
                         "Connected since {} UTC ({})",
                         crate::fmt::date(t),
                         crate::details::ago(t, now)
-                    ));
+                    );
+                }
+                if !hover.is_empty() {
+                    r.on_hover_text(hover);
                 }
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
@@ -2080,10 +2228,10 @@ impl App {
                 ui.menu_button(
                     format!(
                         "Up: {}{}{}  Down: {}{}{}",
-                        crate::fmt::speed(s.ul_speed),
+                        crate::fmt::rate(s.ul_speed),
                         overhead_suffix(overhead, s.ul_overhead),
                         limit_suffix(s.ul_limit),
-                        crate::fmt::speed(s.dl_speed),
+                        crate::fmt::rate(s.dl_speed),
                         overhead_suffix(overhead, s.dl_overhead),
                         limit_suffix(s.dl_limit)
                     ),
@@ -2136,7 +2284,9 @@ impl App {
                         .back()
                         .map_or(self.last_log.as_str(), String::as_str);
                     if !line.is_empty() {
-                        ui.add(egui::Label::new(line).truncate());
+                        // The full line in the tooltip (aMule-org #2479).
+                        ui.add(egui::Label::new(status_log_line(line)).truncate())
+                            .on_hover_text(line);
                     }
                 });
             });
@@ -2547,6 +2697,8 @@ impl eframe::App for App {
         self.kad_buddy_window(ctx);
         self.about_window(ctx);
         self.delete_dialog(ctx);
+        self.loading_splash(ctx);
+        self.open_program_dialog(ctx);
         self.confirm_dialog(ctx);
         self.clear_history_dialog(ctx);
         self.events_window(ctx);
@@ -2639,19 +2791,10 @@ fn window_title(unread: usize, rates_at: u8, rates: Option<String>, version: boo
 }
 
 /// The rates (bytes a second) as aMule's title shows them: KiB/s, MiB/s
-/// from 1 MiB/s, no unit for nothing.
+/// from 1 MiB/s, a unit at nothing too (aMule-org #2478).
 fn title_rates(up: u64, down: u64) -> String {
-    let one = |b: u64| {
-        let k = b as f64 / 1024.0;
-        if k >= 1024.0 {
-            format!("{:.1} MiB/s", k / 1024.0)
-        } else if k > 0.0 {
-            format!("{k:.1} KiB/s")
-        } else {
-            "0.0".to_owned()
-        }
-    };
-    format!("Up: {} | Down: {}", one(up), one(down))
+    use crate::fmt::rate;
+    format!("Up: {} | Down: {}", rate(up), rate(down))
 }
 
 #[cfg(test)]
@@ -3012,7 +3155,7 @@ mod title_tests {
         );
         let r = super::title_rates(2048, 3 * 1024 * 1024);
         assert_eq!(r, "Up: 2.0 KiB/s | Down: 3.0 MiB/s");
-        assert_eq!(super::title_rates(0, 0), "Up: 0.0 | Down: 0.0");
+        assert_eq!(super::title_rates(0, 0), "Up: 0.0 KiB/s | Down: 0.0 KiB/s");
         assert_eq!(
             super::window_title(0, 1, Some(r.clone()), false),
             format!("remule -- {r}")
@@ -3056,5 +3199,75 @@ mod search_form_tests {
         super::assign_tab_forms(&mut pending, &mut forms, &[tab(8, "film")]);
         assert!(!forms.contains_key(&7), "gone");
         assert_eq!(forms[&8].extension, "avi");
+    }
+}
+
+#[cfg(test)]
+mod search_running_tests {
+    use super::{splash_wait, status_field, status_log_line, still_running};
+
+    /// aMule-org #2482: a long server name cut, a short status whole.
+    #[test]
+    fn long_connection_fields_are_cut() {
+        assert_eq!(status_field("eD2k: high ID Srv"), "eD2k: high ID Srv");
+        let long = format!("eD2k: high ID {}", "x".repeat(60));
+        let short = status_field(&long);
+        assert_eq!(short.chars().count(), 40);
+        assert!(short.ends_with('…') && long.starts_with(short.trim_end_matches('…')));
+    }
+
+    /// aMule-org #2479: the status bar's time is short, its severity gone.
+    #[test]
+    fn status_bar_log_lines_are_compact() {
+        assert_eq!(
+            status_log_line("2026-10-18T17:42:31.123+02:00 WARN  Disk is full\nmore"),
+            "2026-10-18 17:42:31 Disk is full"
+        );
+        assert_eq!(status_log_line("no header here"), "no header here");
+        assert_eq!(
+            status_log_line("2026-10-18T17:42:31.123+02:00 LOUD  x"),
+            "2026-10-18T17:42:31.123+02:00 LOUD  x",
+            "not a severity"
+        );
+    }
+
+    /// aMule-org #2846: the splash only after a second's wait.
+    #[test]
+    fn the_splash_waits_a_second() {
+        let t = std::time::Instant::now();
+        let at = |s| t + std::time::Duration::from_millis(s);
+        assert_eq!(splash_wait(None, at(5000)), None);
+        assert_eq!(splash_wait(Some(t), at(900)), None);
+        assert_eq!(splash_wait(Some(t), at(1000)), Some(1));
+        assert_eq!(splash_wait(Some(t), at(62_500)), Some(62));
+    }
+    use remule_ec::model::SearchProgress;
+
+    /// aMule-org #2807: the old search's late "finished" leaves the new one
+    /// running; the new one's own "finished" ends it.
+    #[test]
+    fn a_late_finish_of_the_replaced_search_does_not_end_the_new_one() {
+        let progress = |id, finished| SearchProgress {
+            id,
+            finished,
+            ..Default::default()
+        };
+        let mut replaced = Some(5);
+        assert!(still_running(true, &progress(Some(5), true), &mut replaced));
+        assert!(still_running(
+            true,
+            &progress(Some(6), false),
+            &mut replaced
+        ));
+        assert_eq!(replaced, None, "the new search is known");
+        assert!(!still_running(
+            true,
+            &progress(Some(6), true),
+            &mut replaced
+        ));
+        // A daemon without search IDs: as before.
+        let mut none = None;
+        assert!(!still_running(true, &progress(None, true), &mut none));
+        assert!(!still_running(false, &progress(None, false), &mut none));
     }
 }

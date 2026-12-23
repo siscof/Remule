@@ -206,6 +206,10 @@ const UNDERFILL_FOR: Duration = Duration::from_secs(5);
 const UNDERFILL_PACING: Duration = Duration::from_secs(2);
 /// `kUnderfillSlotPercent`: below this share of the limit, underfilled.
 const UNDERFILL_PERCENT: u64 = 95;
+/// The seconds the underfill rate is averaged over
+/// (`s_underfillUploadRate`, a 5-second `CPreciseRateCounter`,
+/// aMule-org #2914).
+const UNDERFILL_WINDOW: usize = 5;
 
 /// The queue.
 #[derive(Debug, Default)]
@@ -224,11 +228,16 @@ pub struct UploadQueue {
     transferred_up: HashMap<Md4Hash, u64>,
     /// The bytes sent in the second under way, since its start.
     second: Option<(Instant, u64)>,
-    /// The upload rate over the last whole second, bytes/s
-    /// (`GetDisplayUploadRate`).
-    rate_1s: u64,
+    /// The bytes sent in each of the last whole seconds, oldest first, at
+    /// most [`UNDERFILL_WINDOW`] of them (`s_underfillUploadRate`).
+    last_seconds: std::collections::VecDeque<u64>,
     /// Since when the upload is below the limit (`m_underfillSince`).
     underfill_since: Option<Instant>,
+    /// The extra slots granted, kept while peers come and go so those that
+    /// leave are replaced (`m_extraSlots`, aMule-org #2924).
+    extra_target: usize,
+    /// When a slot was last ended for its time or data (`m_lastKickTick`).
+    last_kick: Option<Instant>,
 }
 
 /// `UpdateAutoUpPriority`: a file on automatic priority is high with at
@@ -298,32 +307,46 @@ impl UploadQueue {
         n.min(MAX_UP_CLIENTS_ALLOWED) as usize
     }
 
-    /// The rate over the last whole second, the second under way rolled
-    /// over first when it is done.
+    /// The second under way rolled over once it is done: its bytes kept,
+    /// and a second each for those that passed with nothing sent.
     fn roll_second(&mut self, now: Instant) {
         let Some((start, bytes)) = self.second else {
             self.second = Some((now, 0));
             return;
         };
-        let elapsed = now.saturating_duration_since(start);
-        if elapsed >= Duration::from_secs(2) {
-            self.rate_1s = 0;
-            self.second = Some((now, 0));
-        } else if elapsed >= Duration::from_secs(1) {
-            self.rate_1s = bytes;
-            self.second = Some((now, 0));
+        let elapsed = now.saturating_duration_since(start).as_secs();
+        if elapsed == 0 {
+            return;
+        }
+        self.last_seconds.push_back(bytes);
+        for _ in 1..elapsed.min(UNDERFILL_WINDOW as u64) {
+            self.last_seconds.push_back(0);
+        }
+        while self.last_seconds.len() > UNDERFILL_WINDOW {
+            self.last_seconds.pop_front();
+        }
+        self.second = Some((now, 0));
+    }
+
+    /// `GetUnderfillUploadRate`: the bytes a second over the last five
+    /// whole seconds (fewer at the start), which a single burst cannot
+    /// lift above the limit's 95% as the last second alone could.
+    fn underfill_rate(&self) -> u64 {
+        match self.last_seconds.len() {
+            0 => 0,
+            n => self.last_seconds.iter().sum::<u64>() / n as u64,
         }
     }
 
     /// `IsUploadRateUnderfilled`: a limit of at least
-    /// [`SLOT_SCALING_MIN_UPLOAD`] (none never is), and the last second's
-    /// upload below 95% of it.
+    /// [`SLOT_SCALING_MIN_UPLOAD`] (none never is), and the upload of the
+    /// last five seconds below 95% of it.
     fn underfilled(&self) -> bool {
         let cap = self.config.max_upload_kbps;
         if cap < SLOT_SCALING_MIN_UPLOAD {
             return false;
         }
-        self.rate_1s * 100 < u64::from(cap) * 1024 * UNDERFILL_PERCENT
+        self.underfill_rate() * 100 < u64::from(cap) * 1024 * UNDERFILL_PERCENT
     }
 
     /// `UnderfillHasRoom`: extra slots on, underfilled, and fewer slots
@@ -334,28 +357,35 @@ impl UploadQueue {
         if !self.config.extra_slots || !self.underfilled() {
             return false;
         }
+        self.slots.len() < self.extra_slot_cap(rate)
+    }
+
+    /// `GetExtraSlotCap`: the base slots and half again (at least one
+    /// more), at most 250.
+    fn extra_slot_cap(&self, rate: u64) -> usize {
         let base = self.max_slots(rate);
-        let cap = (base + (base / 2).max(1)).min(MAX_UP_CLIENTS_ALLOWED as usize);
-        self.slots.len() < cap
+        (base + (base / 2).max(1)).min(MAX_UP_CLIENTS_ALLOWED as usize)
     }
 
     /// `GetUploadSlotCeiling`: the slots that may be held now. The base
     /// count ([`UploadQueue::max_slots`]); with `ExtraUploadSlots`, while
-    /// the upload is below the limit, the slots held, and one more once it
-    /// has been for 5 seconds and the last slot opened 2 seconds ago.
+    /// the upload is below the limit, the base and the extra slots granted
+    /// (or the slots held, if more), and one more once it has been for 5
+    /// seconds and the last slot opened 2 seconds ago; never past the cap.
     pub fn slot_ceiling(&self, rate: u64, now: Instant) -> usize {
         let base = self.max_slots(rate);
         if !self.config.extra_slots || !self.underfilled() {
             return base;
         }
-        let ceiling = base.max(self.slots.len());
+        let cap = self.extra_slot_cap(rate);
+        let ceiling = (base + self.extra_target).max(self.slots.len()).min(cap);
         let paced = self
             .last_start
             .is_none_or(|t| now.saturating_duration_since(t) >= UNDERFILL_PACING);
         let long_enough = self
             .underfill_since
             .is_some_and(|t| now.saturating_duration_since(t) >= UNDERFILL_FOR);
-        if paced && long_enough && self.underfill_has_room(rate) {
+        if paced && long_enough && self.underfill_has_room(rate) && ceiling < cap {
             ceiling + 1
         } else {
             ceiling
@@ -531,6 +561,13 @@ impl UploadQueue {
             sent: 0,
         });
         self.last_start = Some(now);
+        // An extra slot opened: the target never lowers here, so it holds
+        // when several peers leave at once. The base does not follow the
+        // rate where extra slots apply (a limit is set).
+        let base = self.max_slots(0);
+        if self.config.extra_slots && self.slots.len() > base {
+            self.extra_target = self.extra_target.max(self.slots.len() - base);
+        }
         hash
     }
 
@@ -673,9 +710,18 @@ impl UploadQueue {
         self.waiting
             .retain(|w| now.saturating_duration_since(w.last_request) <= purge);
         let mut out = Vec::new();
-        // `UpdateUnderfillState`
+        // `UpdateUnderfillState`: counted only while every base slot is
+        // held (aMule-org #2914), so free base slots are filled first. The
+        // extra slots granted are forgotten below the base, and cut to
+        // those held once the line is full.
         self.roll_second(now);
-        if !self.underfilled() {
+        let base = self.max_slots(rate);
+        if self.slots.len() < base || !self.config.extra_slots {
+            self.extra_target = 0;
+        } else if !self.underfilled() {
+            self.extra_target = self.extra_target.min(self.slots.len() - base);
+        }
+        if !self.underfilled() || self.slots.len() < base {
             self.underfill_since = None;
         } else if self.underfill_since.is_none() {
             self.underfill_since = Some(now);
@@ -688,8 +734,18 @@ impl UploadQueue {
             return out;
         }
         if self.slots.len() >= self.slot_ceiling(rate, now) {
-            // A slot may still open: nobody is kicked meanwhile.
-            self.allow_kicking = !self.underfill_has_room(rate);
+            // A slot may still open: nobody is kicked meanwhile. With the
+            // line full, the extra slots close one per 5 seconds, so the
+            // rate can settle (aMule-org #2924); past the cap, as fast as
+            // ever.
+            let draining = self.config.extra_slots
+                && !self.underfilled()
+                && self.slots.len() > base
+                && self.slots.len() <= self.extra_slot_cap(rate)
+                && self
+                    .last_kick
+                    .is_some_and(|t| now.saturating_duration_since(t) < UNDERFILL_FOR);
+            self.allow_kicking = !self.underfill_has_room(rate) && !draining;
             return out;
         }
         self.allow_kicking = false;
@@ -746,6 +802,11 @@ impl UploadQueue {
             return None;
         }
         self.allow_kicking = false;
+        self.last_kick = Some(now);
+        // An extra slot closing with the line full: one fewer to keep.
+        if self.config.extra_slots && self.slots.len() > self.max_slots(0) && !self.underfilled() {
+            self.extra_target = self.extra_target.saturating_sub(1);
+        }
         let s = self.slots.remove(i);
         self.count_ended(&s, now);
         let connected = self.connected.get(hash).copied().unwrap_or(false);

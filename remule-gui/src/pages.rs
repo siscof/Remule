@@ -1324,9 +1324,7 @@ impl App {
                 .job(move |c| c.set_download_category(&t, cat).map(|()| String::new()));
         }
         if let Some(p) = preview {
-            if let Err(e) = crate::local::open_with_player(&self.settings.video_player, &p) {
-                self.notify(false, e);
-            }
+            self.open_local(p);
         }
         if let Some(url) = stats_page {
             if let Err(e) = crate::local::open_url_in(&self.settings.browser, &url) {
@@ -2034,6 +2032,9 @@ impl App {
         if f.comments.is_empty() {
             ui.label("No comments yet.");
             return;
+        }
+        if let Some(text) = crate::details::rating_breakdown(&f.comments) {
+            ui.label(format!("Ratings: {text}"));
         }
         egui::ScrollArea::vertical()
             .id_salt("comments")
@@ -3003,6 +3004,59 @@ impl App {
         }
     }
 
+    /// A file on this machine opened, a program only once the user says so
+    /// (aMule-org #2992).
+    pub fn open_local(&mut self, p: std::path::PathBuf) {
+        if crate::local::is_program(&p) {
+            self.confirm_open = Some(p);
+            self.confirm_open_focus = true;
+        } else if let Err(e) = crate::local::open_with_player(&self.settings.video_player, &p) {
+            self.notify(false, e);
+        }
+    }
+
+    /// Asked before opening a program: it may run code on this machine.
+    pub fn open_program_dialog(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.confirm_open.clone() else {
+            return;
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut close = false;
+        let mut open = false;
+        egui::Window::new("Open executable file?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "The file '{name}' is a program. Opening it may execute code on this \
+                     computer. Do you want to open it?"
+                ));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    // "No" first and focused: the default.
+                    let no = ui.button("No");
+                    if self.confirm_open_focus {
+                        no.request_focus();
+                        self.confirm_open_focus = false;
+                    }
+                    close = no.clicked();
+                    open = ui.button("Yes").clicked();
+                });
+            });
+        if open {
+            if let Err(e) = crate::local::open_with_player(&self.settings.video_player, &path) {
+                self.notify(false, e);
+            }
+        }
+        if open || close {
+            self.confirm_open = None;
+        }
+    }
+
     /// Asked before deleting shared files from disk: it cannot be undone.
     pub fn delete_dialog(&mut self, ctx: &egui::Context) {
         let Some(files) = &self.confirm_delete else {
@@ -3411,9 +3465,7 @@ impl App {
             self.comment_edit = comment;
         }
         if let Some(p) = open_local {
-            if let Err(e) = crate::local::open_with_player(&self.settings.video_player, &p) {
-                self.notify(false, e);
-            }
+            self.open_local(p);
         }
         if let Some(url) = stats_page {
             if let Err(e) = crate::local::open_url_in(&self.settings.browser, &url) {
@@ -4516,6 +4568,9 @@ impl App {
         self.search_results.clear();
         self.queued_here.clear();
         self.search.running = true;
+        // Until this one is known, a late "finished" of the search it
+        // replaces is not this one's (aMule-org #2807).
+        self.search_replaced = self.search_progress.id;
         self.search_tab = 0;
         self.more_exhausted.remove(&0);
         let params = SearchParams {
@@ -4758,6 +4813,9 @@ impl App {
                     self.search_results.clear();
                     self.queued_here.clear();
                     self.search.running = true;
+                    // Until this one is known, a late "finished" of the search it
+                    // replaces is not this one's (aMule-org #2807).
+                    self.search_replaced = self.search_progress.id;
                     self.search_tab = 0;
                     self.more_exhausted.remove(&0);
                     // Kept for the tab it becomes (at most a few waiting).
@@ -4867,11 +4925,47 @@ impl App {
             let known = ui
                 .checkbox(&mut self.results_hide_known, "Hide known files")
                 .on_hover_text("Hide the files already downloaded, downloading or cancelled");
-            if invert.changed() || known.changed() {
+            let fake = ui
+                .checkbox(&mut self.results_hide_fake, "Hide files reported as fake")
+                .on_hover_text(
+                    "Hide the files rated \"Invalid / Corrupt / Fake\", by us or in a Kad note",
+                );
+            // `Result filters` (aMule-org #2993): a Kad search does not
+            // tell complete sources.
+            let complete = ui
+                .add_enabled(
+                    self.search.kind != model::SearchKind::Kad,
+                    egui::Checkbox::new(&mut self.results_complete_only, "Only complete"),
+                )
+                .on_hover_text("Only the files with a complete source");
+            let cancelled = ui
+                .checkbox(&mut self.results_hide_cancelled, "Hide cancelled")
+                .on_hover_text("Hide the files whose download was cancelled");
+            let programs = ui
+                .checkbox(&mut self.results_hide_programs, "Hide programs")
+                .on_hover_text("Hide programs, also when only another name is one");
+            if invert.changed()
+                || known.changed()
+                || fake.changed()
+                || complete.changed()
+                || programs.changed()
+                || cancelled.changed()
+            {
                 self.queued_here.clear();
             }
         });
         ui.separator();
+        // A row a filter hides is not selected: Download takes only what
+        // can be seen (aMule-org #2993).
+        if !self.search_table.selected.is_empty() {
+            let shown: std::collections::BTreeSet<u64> = self
+                .search_results
+                .iter()
+                .filter(|r| self.result_shown(r))
+                .map(|r| u64::from(r.ecid))
+                .collect();
+            self.search_table.selected.retain(|id| shown.contains(id));
+        }
 
         fn sr_id(r: &SearchResult) -> u64 {
             u64::from(r.ecid)
@@ -5250,7 +5344,14 @@ impl App {
             self.results_invert,
             self.results_hide_known && !self.queued_here.contains(&r.hash),
             r,
-        )
+        ) && !(self.results_hide_fake
+            && !self.queued_here.contains(&r.hash)
+            && reported_fake(r, &self.search_results))
+            && !(self.results_complete_only
+                && self.search.kind != model::SearchKind::Kad
+                && root_of(r, &self.search_results).complete_sources == 0)
+            && !(self.results_hide_programs && named_program(r, &self.search_results))
+            && !(self.results_hide_cancelled && !self.queued_here.contains(&r.hash) && cancelled(r))
     }
 
     fn download(&mut self, hashes: Vec<model::Hash>) {
@@ -6024,6 +6125,39 @@ pub fn result_link(r: &SearchResult) -> String {
 fn result_passes(filter: &str, invert: bool, hide_known: bool, r: &SearchResult) -> bool {
     let matched = filter.trim().is_empty() || table::matches(filter, &r.name) != invert;
     matched && (!hide_known || r.status == 0)
+}
+
+/// aMule's `SearchRatingFilter::HidesGroup`: the file (judged by its parent
+/// result, so a group is hidden whole) is rated 1, "Invalid / Corrupt /
+/// Fake", or a Kad note on it is.
+fn reported_fake(r: &SearchResult, results: &[SearchResult]) -> bool {
+    let root = root_of(r, results);
+    root.rating == 1 || root.comments.iter().any(|c| c.rating == 1)
+}
+
+/// aMule-org #3006's "Hide canceled files": only a download cancelled
+/// (`CANCELED`), not one queued again after it (`QUEUEDCANCELED`).
+fn cancelled(r: &SearchResult) -> bool {
+    r.status == 3
+}
+
+/// The result a name is another name of, or the result itself.
+fn root_of<'a>(r: &'a SearchResult, results: &'a [SearchResult]) -> &'a SearchResult {
+    r.parent
+        .and_then(|p| results.iter().find(|x| x.ecid == p))
+        .unwrap_or(r)
+}
+
+/// aMule-org #2993's "Hide programs": the file, or any other name of it,
+/// has a program's suffix.
+fn named_program(r: &SearchResult, results: &[SearchResult]) -> bool {
+    use ed2k_types::tags::FileType;
+    let root = root_of(r, results);
+    let program = |x: &SearchResult| FileType::of_name(&x.name) == Some(FileType::Program);
+    program(root)
+        || results
+            .iter()
+            .any(|x| x.parent == Some(root.ecid) && program(x))
 }
 
 /// A search result's colour, as aMule's search list has it: green for a
@@ -6830,8 +6964,66 @@ mod result_colour_tests {
 
 #[cfg(test)]
 mod result_filter_tests {
-    use super::result_passes;
-    use remule_ec::model::SearchResult;
+    use super::{cancelled, named_program, reported_fake, result_passes};
+    /// aMule-org #3006: cancelled, not queued again.
+    #[test]
+    fn only_cancelled_files_hidden_as_cancelled() {
+        let r = |status| SearchResult {
+            status,
+            ..Default::default()
+        };
+        assert!(cancelled(&r(3)));
+        assert!(!cancelled(&r(4)), "queued again");
+        assert!(!cancelled(&r(0)) && !cancelled(&r(1)) && !cancelled(&r(2)));
+    }
+
+    /// aMule-org #2993: a program hidden by any of its names.
+    #[test]
+    fn programs_hidden_by_any_name() {
+        let r = |ecid, name: &str, parent| SearchResult {
+            ecid,
+            name: name.into(),
+            parent,
+            ..Default::default()
+        };
+        let results = vec![
+            r(1, "movie.mp4", None),
+            r(2, "movie.mp4.exe", Some(1)),
+            r(3, "song.mp3", None),
+        ];
+        assert!(named_program(&results[0], &results), "another name is one");
+        assert!(named_program(&results[1], &results));
+        assert!(!named_program(&results[2], &results));
+    }
+    use remule_ec::model::{FileComment, SearchResult};
+
+    /// A file rated fake, by us or in a Kad note, is hidden with its
+    /// other names; a poor rating that is not "fake" is not.
+    #[test]
+    fn results_reported_as_fake_hidden_as_a_group() {
+        let r = |ecid, rating, parent| SearchResult {
+            ecid,
+            rating,
+            parent,
+            ..Default::default()
+        };
+        let noted = SearchResult {
+            ecid: 3,
+            comments: vec![FileComment {
+                rating: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let results = vec![r(1, 1, None), r(2, 0, Some(1)), noted, r(4, 2, None)];
+        assert!(reported_fake(&results[0], &results));
+        assert!(reported_fake(&results[1], &results), "the parent decides");
+        assert!(
+            reported_fake(&results[2], &results),
+            "a Kad note rated fake"
+        );
+        assert!(!reported_fake(&results[3], &results), "poor, not fake");
+    }
 
     /// The filter, its inverse, and known files hidden.
     #[test]

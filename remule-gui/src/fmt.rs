@@ -36,6 +36,17 @@ pub fn speed(bytes_per_sec: u64) -> String {
     format!("{:.1} kB/s", bytes_per_sec as f64 / 1024.0)
 }
 
+/// A rate as aMule's status bar, title and tray show it (aMule-org #2478):
+/// always with its unit, `0.0 KiB/s` too, and in MiB/s from 1 MiB/s.
+pub fn rate(bytes_per_sec: u64) -> String {
+    let k = bytes_per_sec as f64 / 1024.0;
+    if k >= 1024.0 {
+        format!("{:.1} MiB/s", k / 1024.0)
+    } else {
+        format!("{k:.1} KiB/s")
+    }
+}
+
 pub fn duration(secs: u64) -> String {
     let (d, h, m, s) = (secs / 86_400, secs / 3600 % 24, secs / 60 % 60, secs % 60);
     if d > 0 {
@@ -100,6 +111,15 @@ pub fn parse_mb(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// aMule-org #2478: a unit always, MiB/s from 1 MiB/s.
+    #[test]
+    fn rates_carry_their_unit() {
+        assert_eq!(rate(0), "0.0 KiB/s");
+        assert_eq!(rate(1536), "1.5 KiB/s");
+        assert_eq!(rate(1024 * 1024 - 1), "1024.0 KiB/s");
+        assert_eq!(rate(3 * 1024 * 1024), "3.0 MiB/s");
+    }
 
     /// Kinds as aMule names them, Any for the rest.
     #[test]

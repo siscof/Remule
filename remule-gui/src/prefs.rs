@@ -1474,6 +1474,41 @@ impl App {
         if !open {
             self.prefs_open = false;
         }
+        // aMule-org #3007: a system or private folder newly shared, with its
+        // subfolders or alone, asks first.
+        let mut confirmed = false;
+        if let Some(q) = self.prefs_share_question.clone() {
+            egui::Window::new("Confirm shared folders")
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(q);
+                    ui.horizontal(|ui| {
+                        if ui.button("Yes").clicked() {
+                            self.prefs_share_question = None;
+                            apply = true;
+                            confirmed = true;
+                        }
+                        if ui.button("No").clicked() {
+                            self.prefs_share_question = None;
+                        }
+                    });
+                });
+        }
+        if apply && !confirmed {
+            if let Some(p) = self.prefs_edit.as_ref().filter(|p| p.shared_config) {
+                let (recursive, alone) = crate::sensitive_share::to_confirm(
+                    &p.shared,
+                    &p.shared_read,
+                    &crate::sensitive_share::home(),
+                    cfg!(windows),
+                );
+                if let Some(q) = crate::sensitive_share::question(&recursive, &alone) {
+                    self.prefs_share_question = Some(q);
+                    apply = false;
+                }
+            }
+        }
         if apply {
             if let Some(mut p) = self.prefs_edit.clone() {
                 // Only the pages changed since they were read: an unchanged

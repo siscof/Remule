@@ -160,11 +160,31 @@ pub fn ec_config(dir: &Path, password: &str) -> Result<(), String> {
     .map_err(|_| "Could not save AcceptExternalConnections to amule.conf.".to_owned())
 }
 
+/// `SetECPassFromStdin` (`--set-ec-pass-stdin`): a new EC password,
+/// read with `read`, saved as its verifier with External Connections on;
+/// what to say when it cannot be. A one-shot: the daemon does not run, and
+/// the log is not opened, so the last run's is kept (aMule-org #2547).
+pub fn set_ec_pass(
+    dir: &Path,
+    read: impl FnOnce() -> std::io::Result<String>,
+) -> Result<(), String> {
+    let password = read().map_err(|e| format!("Could not read the EC password: {e}"))?;
+    if password.is_empty() {
+        return Err("The EC password must not be empty.".into());
+    }
+    ec_config(dir, &password)
+}
+
 /// `getpass("Enter password for mule connection: ")`: read from the
 /// terminal without echo where it can be turned off.
 pub fn ask_password() -> std::io::Result<String> {
+    ask_password_as("Enter password for mule connection: ")
+}
+
+/// [`ask_password`], asked with `prompt`.
+pub fn ask_password_as(prompt: &str) -> std::io::Result<String> {
     use std::io::Write;
-    print!("Enter password for mule connection: ");
+    print!("{prompt}");
     std::io::stdout().flush()?;
     let _quiet = NoEcho::new();
     let mut line = String::new();
@@ -317,6 +337,36 @@ mod tests {
         let conf = ed2k_formats::amule_conf::ConfFile::parse(&saved);
         let v = Verifier::decode(conf.get(keys::EC_PASSWORD_VERIFIER).unwrap()).unwrap();
         assert!(v.matches(&password_digest("hunter2")));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// `--set-ec-pass-stdin` (aMule-org #2547): the password saved, an
+    /// empty or unreadable one refused, and the log left as it was.
+    #[test]
+    fn set_ec_pass_saves_and_keeps_the_log() {
+        let d = temp("setecpass");
+        std::fs::write(d.join("logfile"), "last run\n").unwrap();
+        let e = set_ec_pass(&d, || Ok(String::new())).unwrap_err();
+        assert_eq!(e, "The EC password must not be empty.");
+        let e = set_ec_pass(&d, || {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "stdin is closed",
+            ))
+        })
+        .unwrap_err();
+        assert!(e.starts_with("Could not read the EC password"), "{e}");
+        set_ec_pass(&d, || Ok("hunter2".into())).unwrap();
+        let saved = std::fs::read_to_string(d.join("amule.conf")).unwrap();
+        assert!(saved.contains("AcceptExternalConnections=1"), "{saved}");
+        let conf = ed2k_formats::amule_conf::ConfFile::parse(&saved);
+        let v = Verifier::decode(conf.get(keys::EC_PASSWORD_VERIFIER).unwrap()).unwrap();
+        assert!(v.matches(&password_digest("hunter2")));
+        assert_eq!(
+            std::fs::read_to_string(d.join("logfile")).unwrap(),
+            "last run\n"
+        );
+        assert!(!d.join("logfile.bak").exists());
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

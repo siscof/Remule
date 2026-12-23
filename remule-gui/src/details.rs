@@ -405,18 +405,31 @@ pub fn server(s: &Server) -> Details {
 /// `CCommentDialogLst`): who wrote each, the rating, the name they have
 /// it under and what they said.
 pub fn result_comments(r: &model::SearchResult) -> Details {
-    let rows = r
-        .comments
-        .iter()
-        .map(|c| {
+    let rows = rating_breakdown(&r.comments)
+        .map(|t| ("Ratings", t))
+        .into_iter()
+        .chain(r.comments.iter().map(|c| {
             let mut v = format!("{}: {} — {}", c.user, c.rating_text(), c.comment);
             if !c.file_name.is_empty() && c.file_name != r.name {
                 v += &format!(" (as {})", c.file_name);
             }
             ("Comment", v)
-        })
+        }))
         .collect();
     (format!("Comments: {}", r.name), rows)
+}
+
+/// aMule-org #2990: how many gave the file each rating, best first; the
+/// comments without one not counted, a rating nobody gave not listed.
+pub fn rating_breakdown(comments: &[model::FileComment]) -> Option<String> {
+    let parts: Vec<String> = (1..=5u8)
+        .rev()
+        .filter_map(|r| {
+            let n = comments.iter().filter(|c| c.rating == r).count();
+            (n > 0).then(|| format!("{}: {n}", model::rate_string(r)))
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// A friend (`FriendListCtrl`'s Show Details): who it is and where, its
@@ -538,10 +551,27 @@ mod tests {
         };
         let (title, rows) = result_comments(&r);
         assert_eq!(title, "Comments: a.iso");
+        assert_eq!(rows[0], ("Ratings", "Excellent: 1".to_owned()));
         assert!(
-            rows[0].1.starts_with("bob: ") && rows[0].1.ends_with("fine (as b.iso)"),
+            rows[1].1.starts_with("bob: ") && rows[1].1.ends_with("fine (as b.iso)"),
             "{rows:?}"
         );
+    }
+
+    /// aMule-org #2990: the votes by rating, unrated ones left out.
+    #[test]
+    fn ratings_are_counted_by_rating() {
+        let c = |rating| model::FileComment {
+            rating,
+            ..Default::default()
+        };
+        assert_eq!(
+            rating_breakdown(&[c(5), c(1), c(5), c(0), c(3)]).unwrap(),
+            "Excellent: 2 · Fair: 1 · Invalid / Corrupt / Fake: 1"
+        );
+        assert_eq!(rating_breakdown(&[c(4)]).unwrap(), "Good: 1");
+        assert_eq!(rating_breakdown(&[c(0)]), None);
+        assert_eq!(rating_breakdown(&[]), None);
     }
 
     /// A friend's details, with its client's when there is one.

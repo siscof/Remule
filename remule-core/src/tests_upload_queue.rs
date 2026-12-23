@@ -82,10 +82,11 @@ fn slot_counts_follow_a_changed_allocation() {
     assert_eq!(q.max_slots(0), 100);
 }
 
-/// `ExtraUploadSlots` (aMule-org #2902): at 100 KiB/s, 10 KiB/s each, 10
-/// slots; while the last second's upload stays below 95% of the limit for
-/// 5 seconds, one more opens every 2 seconds, up to half again (15). Off,
-/// or with the line full, the slots stay at 10.
+/// `ExtraUploadSlots` (aMule-org #2902, #2914): at 100 KiB/s, 10 KiB/s
+/// each, 10 slots; once all 10 are held and the last five seconds' upload
+/// stays below 95% of the limit for 5 seconds, one more opens every 2
+/// seconds, up to half again (15). Off, or with the line full, the slots
+/// stay at 10.
 #[test]
 fn extra_slots_open_while_the_upload_is_below_the_limit() {
     let run = |extra: bool, fill: bool| {
@@ -111,14 +112,82 @@ fn extra_slots_open_while_the_upload_is_below_the_limit() {
         counts
     };
     let extra = run(true, false);
-    // The base slots one a second, then the extra ones two seconds apart.
+    // The base slots one a second (all 10 held at the ninth second), then
+    // 5 seconds underfilled, then the extra ones two seconds apart.
     assert_eq!(extra[8], 10, "{extra:?}");
-    assert_eq!(extra[10], 11, "{extra:?}");
-    assert_eq!(extra[11], 11, "{extra:?}");
-    assert_eq!(extra[12], 12, "{extra:?}");
+    assert_eq!(extra[13], 10, "{extra:?}");
+    assert_eq!(extra[14], 11, "{extra:?}");
+    assert_eq!(extra[15], 11, "{extra:?}");
+    assert_eq!(extra[16], 12, "{extra:?}");
     assert_eq!(*extra.last().unwrap(), 15, "{extra:?}");
     assert_eq!(*run(false, false).iter().max().unwrap(), 10);
     assert_eq!(*run(true, true).iter().max().unwrap(), 10);
+}
+
+/// One second at the limit among quiet ones leaves the upload underfilled,
+/// read over five seconds (aMule-org #2914): the extra slots still open,
+/// where the last second alone would have started the wait again.
+#[test]
+fn a_single_full_second_does_not_hold_the_extra_slots_back() {
+    let mut q = UploadQueue::new(UploadConfig {
+        max_upload_kbps: 100,
+        extra_slots: true,
+        ..Default::default()
+    });
+    let t = Instant::now();
+    for n in 1..=30 {
+        ask(&mut q, asker(n), t);
+    }
+    let mut counts = Vec::new();
+    for s in 1..=30u64 {
+        let now = t + Duration::from_secs(s);
+        if s % 4 == 0 {
+            // A burst: the whole limit in one second, now and then.
+            q.sent(&Md4Hash([1; 16]), 100 * 1024, now);
+        }
+        q.process(0, now);
+        counts.push(q.slot_count());
+    }
+    assert!(*counts.last().unwrap() > 10, "{counts:?}");
+}
+
+/// Once the line fills, the extra slots close one per 5 seconds, so the
+/// rate can settle, not all within a second (aMule-org #2924).
+#[test]
+fn extra_slots_drain_one_per_five_seconds() {
+    let mut q = UploadQueue::new(UploadConfig {
+        max_upload_kbps: 100,
+        extra_slots: true,
+        slot_bytes: 50 * 1024,
+        ..Default::default()
+    });
+    let t = Instant::now();
+    for n in 1..=30 {
+        ask(&mut q, asker(n), t);
+    }
+    // Quiet: up to the cap of 15.
+    let mut s = 1u64;
+    while q.slot_count() < 15 {
+        q.process(0, t + Duration::from_secs(s));
+        s += 1;
+        assert!(s < 60, "the extra slots never opened");
+    }
+    // Now every slot sends 20 KiB a second: the line is full and each one
+    // is past its data share within three seconds.
+    let mut kicks = Vec::new();
+    for k in 0..20u64 {
+        let now = t + Duration::from_secs(s + k);
+        let held: Vec<Md4Hash> = q.slots().iter().map(|v| v.user_hash).collect();
+        for n in held {
+            if let Some(QueueAction::TakeSlot(_)) = q.sent(&n, 20 * 1024, now) {
+                kicks.push(k);
+            }
+        }
+        q.process(0, now);
+    }
+    let in_first_ten = kicks.iter().filter(|k| **k < 10).count();
+    assert!(in_first_ten <= 3, "kicked at {kicks:?}");
+    assert!(!kicks.is_empty(), "no extra slot ever closed");
 }
 
 /// A banned peer first in line keeps its place but gets no slot: the next

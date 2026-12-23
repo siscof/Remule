@@ -1083,3 +1083,32 @@ fn the_kad_source_time_is_kept_in_the_met() {
     let again = PartFile::open(&met).unwrap();
     assert_eq!(again.kad_next_source_publish(), 1_234_567);
 }
+
+/// At shutdown a download's met is written only when it changed, or when
+/// the `.part` is no longer at the date it records (aMule-org #2923): a
+/// long queue is not rewritten whole.
+#[test]
+fn an_unchanged_met_is_not_written_again_at_shutdown() {
+    let dir = TempDir::new("shutdown-save");
+    let (mut pf, _, _) = new_multi(&dir);
+    pf.save().unwrap();
+    assert!(!pf.save_if_changed().unwrap(), "nothing changed");
+    // The active time alone is no change, as in aMule.
+    pf.add_dl_active(30);
+    assert!(!pf.save_if_changed().unwrap());
+    pf.set_category(2);
+    assert!(pf.save_if_changed().unwrap(), "a changed category");
+    assert!(!pf.save_if_changed().unwrap());
+    // The .part touched behind the met's back.
+    let later =
+        fs::metadata(pf.part_path()).unwrap().modified().unwrap() + Duration::from_secs(100);
+    fs::File::options()
+        .write(true)
+        .open(pf.part_path())
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    assert!(pf.save_if_changed().unwrap(), "the .part's date moved");
+    assert_eq!(read_met(pf.met_path()).1.date, part_mtime(pf.part_path()));
+    assert!(!pf.save_if_changed().unwrap());
+}

@@ -2572,6 +2572,9 @@ async fn connection(
                 let down = sh.shutting_down.load(Ordering::SeqCst);
                 let view = status.borrow_and_update().clone();
                 cv.partial = conn.partial_update();
+                if conn.take_paged_update() {
+                    cv.update.start_paging();
+                }
                 cv.chat_hash = conn.chat_peer_hash();
                 cv.search.multi = conn.multi_search();
                 cv.search.union = conn.progress_union();

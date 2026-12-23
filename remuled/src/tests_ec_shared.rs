@@ -521,6 +521,23 @@ async fn an_ec_client_lists_prioritises_and_reloads_shared_files() {
         let l = list(&mut c);
         assert_eq!(l.tags[0].child_str(EC_TAG_KNOWNFILE_COMMENT), "nice file");
         assert_eq!(l.tags[0].child_int(EC_TAG_KNOWNFILE_RATING), 4);
+        // A rating past 5 refused, the saved one kept (aMule-org #2998); an
+        // unknown file is no error.
+        let rate = |h: [u8; 16], r: u64| {
+            Packet::new(EC_OP_SHARED_FILE_SET_COMMENT)
+                .with(Tag::hash(EC_TAG_KNOWNFILE, h))
+                .with(Tag::string(EC_TAG_KNOWNFILE_COMMENT, "changed"))
+                .with(Tag::int(EC_TAG_KNOWNFILE_RATING, r))
+        };
+        let r = c.request(&rate(hash, 6)).unwrap();
+        assert_eq!(
+            (r.opcode, r.message().unwrap().as_str()),
+            (EC_OP_FAILED, "Rating must be between 0 and 5.")
+        );
+        let l = list(&mut c);
+        assert_eq!(l.tags[0].child_str(EC_TAG_KNOWNFILE_COMMENT), "nice file");
+        assert_eq!(l.tags[0].child_int(EC_TAG_KNOWNFILE_RATING), 4);
+        assert_eq!(c.request(&rate([9; 16], 6)).unwrap().opcode, EC_OP_NOOP);
 
         // Renamed in its folder; never out of it.
         let rename = |hash: [u8; 16], name: &str| {
@@ -666,7 +683,7 @@ fn a_changed_comment_is_published_anew() {
         f.kad_last_publish_notes
     };
     let mut st = SharedState::default();
-    let set = |st: &mut SharedState, comment: &str, rating: u8| {
+    let set = |st: &mut SharedState, comment: &str, rating: u64| {
         let (tx, _rx) = tokio::sync::oneshot::channel();
         st.handle(
             ec_shared::SharedRequest::SetComment {

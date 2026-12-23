@@ -3392,9 +3392,10 @@ impl DownloadQueue {
         for conn in ids {
             self.close_conn(conn, now, &mut out);
         }
+        // Each met only if it changed (aMule-org #2923).
         for e in self.files.values_mut() {
             if !e.done {
-                let _ = e.file.save();
+                let _ = e.file.save_if_changed();
             }
         }
         out

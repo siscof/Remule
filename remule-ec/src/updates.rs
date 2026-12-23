@@ -194,6 +194,9 @@ pub struct Peer {
     pub user_id: u32,
     /// Where we learnt of it as a source (`ESourceFrom`).
     pub source_from: u8,
+    /// Every channel it was seen on, one bit per `ESourceFrom`
+    /// (aMule-org #2497); `None` from a daemon that does not tell it.
+    pub source_origins: Option<u16>,
     /// The server it is on, when told.
     pub server_ip: [u8; 4],
     pub server_port: u16,
@@ -267,6 +270,21 @@ pub fn source_from_text(from: u8) -> &'static str {
         7 => "Source seeds",
         8 => "Search result",
         _ => "",
+    }
+}
+
+/// `OriginsToText` (aMule-org #2497): every channel in `mask` joined in
+/// `ESourceFrom` order, "Local server + Kad"; `primary` alone while the
+/// mask names none (or the daemon sent none).
+pub fn origins_text(mask: Option<u16>, primary: u8) -> String {
+    let joined: Vec<&str> = (1..=8u8)
+        .filter(|&f| mask.unwrap_or(0) & (1 << f) != 0)
+        .map(source_from_text)
+        .collect();
+    if joined.is_empty() {
+        source_from_text(primary).to_owned()
+    } else {
+        joined.join(" + ")
     }
 }
 
@@ -633,6 +651,7 @@ fn peer_of(t: &Tag) -> Peer {
         connected: t.child_int(EC_TAG_CLIENT_CONNECTED) != 0,
         user_id: t.child_int(EC_TAG_CLIENT_USER_ID) as u32,
         source_from: t.child_int(EC_TAG_CLIENT_FROM) as u8,
+        source_origins: t.child(EC_TAG_CLIENT_FROM_MASK).map(|m| m.as_int() as u16),
         server_ip: (t.child_int(EC_TAG_CLIENT_SERVER_IP) as u32).to_le_bytes(),
         server_port: t.child_int(EC_TAG_CLIENT_SERVER_PORT) as u16,
         server_name: t.child_str(EC_TAG_CLIENT_SERVER_NAME),
@@ -790,6 +809,22 @@ mod tests {
     }
 
     use super::*;
+
+    /// aMule-org #2497: the channels a source was seen on, joined in
+    /// `ESourceFrom` order; its own origin while the daemon tells none.
+    #[test]
+    fn a_source_names_every_channel_it_was_seen_on() {
+        assert_eq!(origins_text(Some(0b1010), 3), "Local server + Kad");
+        assert_eq!(origins_text(Some(1 << 4), 4), "Source exchange");
+        assert_eq!(origins_text(None, 3), "Kad", "an older daemon");
+        assert_eq!(origins_text(Some(0), 6), "Link");
+        let t = Tag::int(EC_TAG_CLIENT, 7)
+            .with(Tag::int(EC_TAG_CLIENT_FROM, 1))
+            .with(Tag::int(EC_TAG_CLIENT_FROM_MASK, 0b11010));
+        let p = peer_of(&t);
+        assert_eq!((p.source_from, p.source_origins), (1, Some(0b11010)));
+        assert_eq!(peer_of(&Tag::int(EC_TAG_CLIENT, 7)).source_origins, None);
+    }
 
     /// The rank and its move as `ColumnUserQueueRankRemote` writes them.
     #[test]

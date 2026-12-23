@@ -53,6 +53,7 @@ fn peer(last: u8, hash: Option<Md4Hash>) -> SourcePeer {
         user_hash: hash,
         hello: hash.map(|h| Hello::amule(h, 0x0A00_0001, 4662, "source")),
         origin: Origin::Kad,
+        origins: Origin::Kad.bit(),
         file: FILE_A,
         a4af: vec![FILE_B],
         state: SourceState::OnQueue,

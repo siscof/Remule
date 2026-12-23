@@ -2015,3 +2015,24 @@ fn a_waiting_sources_next_ask_is_told() {
         .child(EC_TAG_CLIENT_NEXT_ASK_AT)
         .is_none());
 }
+
+/// aMule-org #2497: a source's channels go with it, one bit per
+/// `ESourceFrom`.
+#[test]
+fn a_sources_channels_are_told() {
+    let c = ec::Client {
+        ecid: 4,
+        source: Some(ec::SourceSide {
+            from: ec::sf::LOCAL_SERVER,
+            from_mask: (1 << ec::sf::LOCAL_SERVER) | (1 << ec::sf::KADEMLIA),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let t = ec::client_tag(&c, EC_DETAIL_FULL);
+    assert_eq!(
+        t.child_int(EC_TAG_CLIENT_FROM),
+        u64::from(ec::sf::LOCAL_SERVER)
+    );
+    assert_eq!(t.child_int(EC_TAG_CLIENT_FROM_MASK), 0b1010);
+}

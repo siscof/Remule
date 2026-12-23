@@ -369,6 +369,10 @@ pub const EC_TAG_CLIENT_LAST_SEEN: u16 = 0x062F;
 pub const EC_TAG_CLIENT_FIRST_SEEN: u16 = 0x0630;
 pub const EC_TAG_CLIENT_SESSIONS: u16 = 0x0631;
 pub const EC_TAG_CLIENT_MOD_CAPABILITIES: u16 = 0x0633;
+/// Every channel a download source was seen on, one bit per
+/// `ESourceFrom` (aMule-org #2497); a daemon that does not tell it sends
+/// none.
+pub const EC_TAG_CLIENT_FROM_MASK: u16 = 0x0635;
 /// Unix time a source waiting for its next ask is asked, 0 for none
 /// (aMule-org #2551); a daemon that does not tell it sends none.
 pub const EC_TAG_CLIENT_NEXT_ASK_AT: u16 = 0x0636;

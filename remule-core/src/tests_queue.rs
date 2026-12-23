@@ -5044,3 +5044,28 @@ fn a_source_request_is_answered_from_our_sources() {
     // A peer that does not skip unknown tags gets no user hash.
     assert_eq!(records[0].user_hash, None);
 }
+
+/// aMule-org #2497: a source found again on another channel merges into
+/// the first copy, which keeps its own origin, and remembers every
+/// channel it was seen on.
+#[test]
+fn a_source_remembers_every_channel_it_was_seen_on() {
+    let dir = TempDir::new("q-origins");
+    let d = Arc::new(data(SIZE, 22));
+    let h = Arc::new(hashes(&d));
+    let mut q = DownloadQueue::new(config(&dir));
+    let pf = PartFile::create(&dir.temp(), "test file.bin", h.ed2k, SIZE).unwrap();
+    assert!(q.add_file(pf));
+    let now = Instant::now();
+    let ep = seeder_at(1, &d, &h, PartStatus::Complete).endpoint();
+    q.add_source(h.ed2k, ep, Origin::Server, now);
+    let peer = |q: &DownloadQueue| q.source_peers().into_iter().next().unwrap();
+    assert_eq!(peer(&q).origins, Origin::Server.bit());
+    q.add_source(h.ed2k, ep, Origin::Kad, now);
+    q.add_source(h.ed2k, ep, Origin::Kad, now);
+    let p = peer(&q);
+    assert_eq!(q.source_peers().len(), 1);
+    assert_eq!(p.origin, Origin::Server, "the first channel");
+    assert_eq!(p.origins, Origin::Server.bit() | Origin::Kad.bit());
+    assert_eq!(p.origins, 0b1010, "bits 1 (local server) and 3 (Kad)");
+}

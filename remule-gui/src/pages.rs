@@ -1881,12 +1881,17 @@ impl App {
             Col {
                 title: "Origin",
                 width: Column::initial(100.0),
+                // Every channel it was seen on (aMule-org #2497).
                 cmp: |(a, ..), (b, ..)| {
-                    remule_ec::updates::source_from_text(a.source_from)
-                        .cmp(remule_ec::updates::source_from_text(b.source_from))
+                    remule_ec::updates::origins_text(a.source_origins, a.source_from).cmp(
+                        &remule_ec::updates::origins_text(b.source_origins, b.source_from),
+                    )
                 },
                 show: |ui, (c, ..)| {
-                    ui.label(remule_ec::updates::source_from_text(c.source_from));
+                    ui.label(remule_ec::updates::origins_text(
+                        c.source_origins,
+                        c.source_from,
+                    ));
                 },
             },
             // `ColumnUserSharedFiles`: whether it lets us view its files.
@@ -2296,11 +2301,15 @@ impl App {
                 title: "Origin",
                 width: Column::initial(100.0),
                 cmp: |(a, _), (b, _)| {
-                    remule_ec::updates::source_from_text(a.source_from)
-                        .cmp(remule_ec::updates::source_from_text(b.source_from))
+                    remule_ec::updates::origins_text(a.source_origins, a.source_from).cmp(
+                        &remule_ec::updates::origins_text(b.source_origins, b.source_from),
+                    )
                 },
                 show: |ui, (c, _)| {
-                    ui.label(remule_ec::updates::source_from_text(c.source_from));
+                    ui.label(remule_ec::updates::origins_text(
+                        c.source_origins,
+                        c.source_from,
+                    ));
                 },
             },
         ];
@@ -3716,11 +3725,15 @@ impl App {
                 title: "Origin",
                 width: Column::initial(100.0),
                 cmp: |(a, _), (b, _)| {
-                    remule_ec::updates::source_from_text(a.source_from)
-                        .cmp(remule_ec::updates::source_from_text(b.source_from))
+                    remule_ec::updates::origins_text(a.source_origins, a.source_from).cmp(
+                        &remule_ec::updates::origins_text(b.source_origins, b.source_from),
+                    )
                 },
                 show: |ui, (c, _)| {
-                    ui.label(remule_ec::updates::source_from_text(c.source_from));
+                    ui.label(remule_ec::updates::origins_text(
+                        c.source_origins,
+                        c.source_from,
+                    ));
                 },
             },
             Col {

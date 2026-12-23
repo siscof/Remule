@@ -283,7 +283,7 @@ pub fn client(c: &Peer) -> Details {
         ),
         (
             "Found by",
-            updates::source_from_text(c.source_from).to_owned(),
+            updates::origins_text(c.source_origins, c.source_from),
         ),
         // `ColumnUserSharedFiles`, the friend slot, and what it says it
         // can do beyond eMule (`GetModCapabilitiesText`).

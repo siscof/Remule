@@ -66,6 +66,11 @@ impl Origin {
             Origin::SourceSeeds => 7,
         }
     }
+
+    /// `SourceFromBit`: its bit in a set of channels (aMule-org #2497).
+    pub fn bit(self) -> u16 {
+        1 << self.source_from()
+    }
 }
 
 /// Obfuscation flags as servers, Kad and source exchange give them
@@ -998,6 +1003,10 @@ struct Source {
     file: Md4Hash,
     endpoint: Endpoint,
     origin: Origin,
+    /// Every channel it was seen on, one [`Origin::bit`] each: a copy
+    /// from another channel merges into this one, which keeps its own
+    /// `origin` (aMule-org #2497).
+    origins: u16,
     state: SourceState,
     conn: Option<ConnId>,
     last_asked: Option<Instant>,
@@ -1184,6 +1193,8 @@ pub struct SourcePeer {
     /// Its hello, once one was heard.
     pub hello: Option<Hello>,
     pub origin: Origin,
+    /// Every channel it was seen on ([`Origin::bit`]s).
+    pub origins: u16,
     /// The file it is asked for.
     pub file: Md4Hash,
     /// The other files it is a source of.
@@ -2678,6 +2689,7 @@ impl DownloadQueue {
                         .or_else(|| s.hello.as_ref().map(|h| h.user_hash)),
                     hello: s.hello.as_deref().cloned(),
                     origin: s.origin,
+                    origins: s.origins,
                     file: s.file,
                     a4af: a4af
                         .iter()
@@ -2832,6 +2844,8 @@ impl DownloadQueue {
             if s.endpoint.user_hash.is_none() {
                 s.endpoint.user_hash = ep.user_hash;
             }
+            // `AdoptSourceOrigins`: the copy kept was seen here too.
+            s.origins |= origin.bit();
             s.endpoint.crypt |= ep.crypt;
             // A Kad result is the only source of a buddy route: the copy
             // kept takes what it lacks from it (aMule-org #2462), so a
@@ -2871,6 +2885,7 @@ impl DownloadQueue {
                 file,
                 endpoint: ep,
                 origin,
+                origins: origin.bit(),
                 state: SourceState::Idle,
                 conn: None,
                 last_asked: None,

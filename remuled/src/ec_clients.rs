@@ -256,6 +256,7 @@ impl ClientIds {
                 down_speed: p.transferred_down.saturating_sub(before),
                 state: download_state(&p),
                 from: source_from(p.origin),
+                from_mask: p.origins,
                 request_file: (files.download)(&p.file),
                 remote_filename: p.file_name.clone().unwrap_or_default(),
                 old_remote_rank: p.old_remote_rank.unwrap_or(0),

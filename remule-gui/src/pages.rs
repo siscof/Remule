@@ -4935,6 +4935,9 @@ impl App {
                     egui::Checkbox::new(&mut self.results_complete_only, "Only complete"),
                 )
                 .on_hover_text("Only the files with a complete source");
+            let cancelled = ui
+                .checkbox(&mut self.results_hide_cancelled, "Hide cancelled")
+                .on_hover_text("Hide the files whose download was cancelled");
             let programs = ui
                 .checkbox(&mut self.results_hide_programs, "Hide programs")
                 .on_hover_text("Hide programs, also when only another name is one");
@@ -4943,6 +4946,7 @@ impl App {
                 || fake.changed()
                 || complete.changed()
                 || programs.changed()
+                || cancelled.changed()
             {
                 self.queued_here.clear();
             }
@@ -5344,6 +5348,7 @@ impl App {
                 && self.search.kind != model::SearchKind::Kad
                 && root_of(r, &self.search_results).complete_sources == 0)
             && !(self.results_hide_programs && named_program(r, &self.search_results))
+            && !(self.results_hide_cancelled && !self.queued_here.contains(&r.hash) && cancelled(r))
     }
 
     fn download(&mut self, hashes: Vec<model::Hash>) {
@@ -6125,6 +6130,12 @@ fn result_passes(filter: &str, invert: bool, hide_known: bool, r: &SearchResult)
 fn reported_fake(r: &SearchResult, results: &[SearchResult]) -> bool {
     let root = root_of(r, results);
     root.rating == 1 || root.comments.iter().any(|c| c.rating == 1)
+}
+
+/// aMule-org #3006's "Hide canceled files": only a download cancelled
+/// (`CANCELED`), not one queued again after it (`QUEUEDCANCELED`).
+fn cancelled(r: &SearchResult) -> bool {
+    r.status == 3
 }
 
 /// The result a name is another name of, or the result itself.
@@ -6950,7 +6961,19 @@ mod result_colour_tests {
 
 #[cfg(test)]
 mod result_filter_tests {
-    use super::{named_program, reported_fake, result_passes};
+    use super::{cancelled, named_program, reported_fake, result_passes};
+
+    /// aMule-org #3006: cancelled, not queued again.
+    #[test]
+    fn only_cancelled_files_hidden_as_cancelled() {
+        let r = |status| SearchResult {
+            status,
+            ..Default::default()
+        };
+        assert!(cancelled(&r(3)));
+        assert!(!cancelled(&r(4)), "queued again");
+        assert!(!cancelled(&r(0)) && !cancelled(&r(1)) && !cancelled(&r(2)));
+    }
 
     /// aMule-org #2993: a program hidden by any of its names.
     #[test]

@@ -759,6 +759,8 @@ pub struct App {
     pub results_complete_only: bool,
     /// Hide the programs, by any of their names (aMule-org #2993).
     pub results_hide_programs: bool,
+    /// Hide the results whose download was cancelled (aMule-org #3006).
+    pub results_hide_cancelled: bool,
     /// The results queued from the list since the filter was last set:
     /// still shown while known files are hidden, as aMule keeps them.
     pub queued_here: std::collections::HashSet<remule_ec::model::Hash>,
@@ -1101,6 +1103,7 @@ impl App {
             results_hide_fake: false,
             results_complete_only: false,
             results_hide_programs: false,
+            results_hide_cancelled: false,
             queued_here: Default::default(),
             keys_free: true,
             search_category: 0,

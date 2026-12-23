@@ -2546,12 +2546,8 @@ impl Kad {
                 lifetime: now + KADEMLIAREPUBLISHTIMEK.as_secs(),
                 ..Default::default()
             });
-            for SizedTag { tag: t, .. } in tags {
-                if t.name.is(tag::FILENAME) {
-                    if e.entry.common_name().is_empty() {
-                        e.entry.set_name(t.as_str().unwrap_or_default());
-                    }
-                } else if t.name.is(tag::FILESIZE) {
+            for SizedTag { tag: t, bytes } in tags {
+                if t.name.is(tag::FILESIZE) {
                     if e.entry.size == 0 {
                         e.entry.size = size_of(&t);
                     }
@@ -2564,7 +2560,7 @@ impl Kad {
                         }
                     }
                 } else {
-                    e.entry.add_tag(t);
+                    e.add_published_tag(t, bytes);
                 }
             }
             let (stored, l) = self.index.add_keyword(key, file, e, now);

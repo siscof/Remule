@@ -1783,6 +1783,42 @@ fn reask_answers_from_another_port_and_a_queue_full_while_ranked() {
     }
 }
 
+/// A hello that names no IPv4 buddy drops the route a Kad record gave;
+/// one that names it moves it to the address named (aMule-org #2856).
+#[test]
+fn a_hello_without_a_buddy_drops_the_buddy_route() {
+    use crate::download_queue::BuddyRoute;
+    use ed2k_types::UInt128;
+    for named in [
+        None,
+        Some(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 9), 4673)),
+    ] {
+        let dir = TempDir::new("q-buddy-hello");
+        let d = Arc::new(data(SIZE, 21));
+        let h = Arc::new(hashes(&d));
+        let mut q = DownloadQueue::new(config(&dir));
+        let pf = PartFile::create(&dir.temp(), "test file.bin", h.ed2k, SIZE).unwrap();
+        assert!(q.add_file(pf));
+        let mut w = World::new(q);
+        let mut s = seeder_at(1, &d, &h, PartStatus::Complete);
+        s.queue_first = true;
+        s.hello.buddy = named.map(|a| (u32::from_le_bytes(a.ip().octets()), a.port()));
+        let mut ep = s.endpoint();
+        ep.buddy = Some(BuddyRoute {
+            kad: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4672),
+            id: UInt128::new(0xABCD),
+        });
+        w.add_seeder(s.clone());
+        w.add_source(h.ed2k, ep);
+        let conn = w.q.incoming();
+        w.conns.insert(conn, ep.addr);
+        let a = w.q.packet(conn, wire(s.hello.to_hello().unwrap()), w.now);
+        w.run(a.into());
+        let route = w.q.source_endpoints(&h.ed2k)[0].buddy;
+        assert_eq!(route.map(|r| r.kad), named, "{named:?}");
+    }
+}
+
 /// No UDP reask without a UDP port of ours, or as a LowID (others cannot
 /// answer what they cannot reach).
 #[test]
@@ -1994,6 +2030,11 @@ fn a_firewalled_source_is_reasked_through_its_buddy() {
         kad: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4672),
         id: UInt128::new(0xABCD),
     };
+    // A firewalled peer names its buddy in its hello.
+    s.hello.buddy = Some((
+        u32::from_le_bytes(route.kad.ip().octets()),
+        route.kad.port(),
+    ));
     let mut ep = s.endpoint();
     ep.buddy = Some(route);
     w.add_seeder(s.clone());

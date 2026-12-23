@@ -2352,6 +2352,19 @@ impl DownloadQueue {
         v
     }
 
+    /// For tests: each source's endpoint, by address.
+    #[cfg(test)]
+    pub(crate) fn source_endpoints(&self, file: &Md4Hash) -> Vec<Endpoint> {
+        let mut v: Vec<_> = self
+            .sources
+            .values()
+            .filter(|s| &s.file == file)
+            .map(|s| s.endpoint)
+            .collect();
+        v.sort_by_key(|e| e.addr);
+        v
+    }
+
     /// Where each file stands.
     pub fn progress(&self) -> Vec<FileProgress> {
         let mut v: Vec<FileProgress> = self
@@ -3812,6 +3825,19 @@ impl DownloadQueue {
                     // for an eMule client).
                     if h.misc1.is_some() {
                         s.remote_queue_full = true;
+                    }
+                    // A firewalled peer names its IPv4 Kad buddy in every
+                    // hello (`CT_EMULE_BUDDYIP`): one that names none has no
+                    // buddy we can reach now, and the route a Kad record
+                    // gave goes; a later record gives one back (aMule-org
+                    // #2856).
+                    match h.buddy {
+                        Some((ip, port)) if ip != 0 && port != 0 => {
+                            if let Some(r) = &mut s.endpoint.buddy {
+                                r.kad = SocketAddrV4::new(Ipv4Addr::from(ip.to_le_bytes()), port);
+                            }
+                        }
+                        _ => s.endpoint.buddy = None,
                     }
                     s.endpoint.user_hash.get_or_insert(h.user_hash);
                     s.hello = Some(h.clone());

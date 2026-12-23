@@ -360,6 +360,11 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
             debug!("Dropped source {}:{} of '{}': {why}", addr.ip(), addr.port(), name(file));
             return;
         }
+        // On the Kademlia Buddy debug log (aMule-org #2443).
+        Report::BuddyRelayForDeparted { addr, what, left_secs } => {
+            debug!("Kad buddy: {what} dropped for {addr}, a buddy we served that left {left_secs} s ago");
+            return;
+        }
         Report::VerifyDue(_)
         | Report::PeerMet { .. }
         | Report::PeerServer(_)

@@ -975,6 +975,13 @@ pub enum Report {
         known: bool,
     },
     /// A Kad buddy link ended.
+    /// A callback request or reask came for a buddy we served that left
+    /// `left_secs` ago (aMule-org #2443).
+    BuddyRelayForDeparted {
+        addr: SocketAddrV4,
+        what: &'static str,
+        left_secs: u64,
+    },
     BuddyLost {
         addr: SocketAddr,
         serving: bool,

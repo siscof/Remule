@@ -776,6 +776,11 @@ pub struct App {
     /// Whether a downloads list has come since logging in: the first
     /// tells no completions (they were complete before).
     pub downloads_seen: bool,
+    /// Since when a connection's first update (the downloads and shared
+    /// files) is awaited (aMule-org #2846: the daemon builds it before it
+    /// sends a byte, which with a big share can take minutes); `None` once
+    /// it is in.
+    pub lists_awaited: Option<std::time::Instant>,
     /// The details window open, if any.
     pub details: Option<crate::details::Details>,
     /// Which downloads the list shows, by state.
@@ -938,6 +943,13 @@ pub fn assign_tab_forms(
     forms.retain(|id, _| tabs.iter().any(|x| x.id == *id));
 }
 
+/// The seconds the first lists have been awaited, once the splash is due:
+/// after a second, so a fast link never sees it.
+pub fn splash_wait(awaited: Option<std::time::Instant>, now: std::time::Instant) -> Option<u64> {
+    let waited = now.saturating_duration_since(awaited?);
+    (waited >= std::time::Duration::from_secs(1)).then_some(waited.as_secs())
+}
+
 /// Whether the search started is still running after progress `p`: a
 /// finished one ends it, but not the progress of the search it replaced,
 /// which a poll already under way can still bring (aMule-org #2807:
@@ -1092,6 +1104,7 @@ impl App {
             reconnect: None,
             pending_links: args.links.clone(),
             downloads_seen: false,
+            lists_awaited: None,
             details: None,
             downloads_state,
             confirm_cancel: None,
@@ -1299,6 +1312,7 @@ impl App {
             match u {
                 Update::Connected(info) => {
                     self.downloads_seen = false;
+                    self.lists_awaited = Some(std::time::Instant::now());
                     self.chat.reset();
                     self.chat_enabled = info.echoed(remule_ec::codes::EC_TAG_CAN_CHAT_SESSIONS);
                     // Another daemon, or the same one restarted: its own clock.
@@ -1336,6 +1350,8 @@ impl App {
                     self.conn = Conn::Disconnected { error: Some(e) };
                 }
                 Update::Lost(e) => {
+                    // The reconnect is told of instead.
+                    self.lists_awaited = None;
                     self.conn = Conn::Disconnected {
                         error: Some(format!("Connection lost: {e}")),
                     };
@@ -1447,6 +1463,7 @@ impl App {
                         }
                     }
                     self.downloads_seen = true;
+                    self.lists_awaited = None;
                     self.downloads = d;
                 }
                 Update::Shared(s) => {
@@ -2044,6 +2061,35 @@ impl App {
         }
     }
 
+    /// The startup splash (`OnSplashTimer`): once the first lists have
+    /// been awaited a second, how long the daemon has been preparing them.
+    fn loading_splash(&mut self, ctx: &egui::Context) {
+        let Some(waited) = splash_wait(self.lists_awaited, std::time::Instant::now()) else {
+            return;
+        };
+        let mut quit = false;
+        egui::Window::new("Loading")
+            .collapsible(false)
+            .resizable(false)
+            .title_bar(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("The core is preparing the file list ({waited} s)…"));
+                });
+                ui.add_space(6.0);
+                quit = ui
+                    .button("Cancel")
+                    .on_hover_text("Quit remule-gui")
+                    .clicked();
+            });
+        if quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+    }
+
     fn status_bar(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             let Some(s) = &self.stats else {
@@ -2580,6 +2626,7 @@ impl eframe::App for App {
         self.kad_buddy_window(ctx);
         self.about_window(ctx);
         self.delete_dialog(ctx);
+        self.loading_splash(ctx);
         self.open_program_dialog(ctx);
         self.confirm_dialog(ctx);
         self.clear_history_dialog(ctx);
@@ -3095,7 +3142,18 @@ mod search_form_tests {
 
 #[cfg(test)]
 mod search_running_tests {
-    use super::still_running;
+    use super::{splash_wait, still_running};
+
+    /// aMule-org #2846: the splash only after a second's wait.
+    #[test]
+    fn the_splash_waits_a_second() {
+        let t = std::time::Instant::now();
+        let at = |s| t + std::time::Duration::from_millis(s);
+        assert_eq!(splash_wait(None, at(5000)), None);
+        assert_eq!(splash_wait(Some(t), at(900)), None);
+        assert_eq!(splash_wait(Some(t), at(1000)), Some(1));
+        assert_eq!(splash_wait(Some(t), at(62_500)), Some(62));
+    }
     use remule_ec::model::SearchProgress;
 
     /// aMule-org #2807: the old search's late "finished" leaves the new one

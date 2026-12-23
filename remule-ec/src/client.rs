@@ -101,6 +101,32 @@ pub struct Client {
     rx_sealed_seen: bool,
     tx_large_count: bool,
     info: ServerInfo,
+    /// The read timeout between replies.
+    io_timeout: Duration,
+    /// The whole lists already asked for on this connection, by opcode.
+    listed: Vec<u8>,
+}
+
+/// How long the first whole list on a connection may take to start
+/// (`EC_FIRST_UPDATE_TIMEOUT_MS`, aMule-org #2842): the daemon builds it
+/// before it sends a byte, which on a small box with a big share can take
+/// minutes. Bytes that arrive count as a sign of life, as every read waits
+/// afresh.
+pub const FIRST_LIST_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// Whether `op` asks for a whole list (downloads, shared files, the
+/// update) for the first time on a connection that `listed` those it did;
+/// it is not the first from then on.
+fn first_list(listed: &mut Vec<u8>, op: u8) -> bool {
+    let whole = matches!(
+        op,
+        EC_OP_GET_SHARED_FILES | EC_OP_GET_DLOAD_QUEUE | EC_OP_GET_UPDATE
+    );
+    if !whole || listed.contains(&op) {
+        return false;
+    }
+    listed.push(op);
+    true
 }
 
 /// A refusal's machine-readable reason (`EC_AUTH_FAIL_REASON`).
@@ -175,6 +201,8 @@ impl Client {
             rx_sealed_seen: false,
             tx_large_count: false,
             info: ServerInfo::default(),
+            io_timeout: opts.io_timeout,
+            listed: Vec::new(),
         };
         c.login(opts, is_local(addr.ip()))?;
         Ok(c)
@@ -328,7 +356,14 @@ impl Client {
     /// Send one request and read its reply.
     pub fn request(&mut self, p: &Packet) -> Result<Packet, Error> {
         self.send(p)?;
-        self.recv()
+        if !first_list(&mut self.listed, p.opcode) {
+            return self.recv();
+        }
+        self.stream
+            .set_read_timeout(Some(FIRST_LIST_TIMEOUT.max(self.io_timeout)))?;
+        let reply = self.recv();
+        self.stream.set_read_timeout(Some(self.io_timeout))?;
+        reply
     }
 
     fn send(&mut self, p: &Packet) -> Result<(), Error> {
@@ -417,6 +452,17 @@ fn read_exact(s: &mut TcpStream, buf: &mut [u8]) -> Result<(), Error> {
 mod tests {
     use super::*;
     use crate::fake;
+
+    /// aMule-org #2842: only the first whole list of each kind waits long.
+    #[test]
+    fn the_first_whole_list_waits_longer() {
+        let mut listed = Vec::new();
+        assert!(first_list(&mut listed, EC_OP_GET_SHARED_FILES));
+        assert!(!first_list(&mut listed, EC_OP_GET_SHARED_FILES));
+        assert!(first_list(&mut listed, EC_OP_GET_DLOAD_QUEUE));
+        assert!(first_list(&mut listed, EC_OP_GET_UPDATE));
+        assert!(!first_list(&mut listed, EC_OP_STAT_REQ), "not a list");
+    }
     use crate::model::{PartFileCmd, SearchKind, SearchParams};
     use std::net::TcpListener;
     use std::thread;

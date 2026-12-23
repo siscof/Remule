@@ -1274,7 +1274,9 @@ impl PeerPacket {
                 }
             }
             Extended::AichAnswer => {
-                if p.len() <= 16 {
+                // Too short for recovery data: a failed answer, so another
+                // source is asked (aMule-org #3019).
+                if p.len() < 38 {
                     PeerPacket::AichAnswer(None)
                 } else {
                     let mut r = Reader::new(p);

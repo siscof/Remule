@@ -1128,6 +1128,9 @@ pub struct DownloadQueue {
     /// AICH recovery requests no source may take yet (each would be an
     /// early request): retried every minute, with when last tried.
     aich_waiting: Vec<(Md4Hash, u16, AichHash, Instant)>,
+    /// The sources whose AICH recovery of a part failed, by file and part:
+    /// another is asked first (`ClientAICHRequestFailed`).
+    aich_failed: HashMap<(Md4Hash, u16), Vec<SocketAddr>>,
     files: HashMap<Md4Hash, FileEntry>,
     sources: HashMap<u64, Source>,
     conns: HashMap<ConnId, Conn>,
@@ -1228,6 +1231,7 @@ impl DownloadQueue {
             config,
             asks: HashMap::new(),
             aich_waiting: Vec::new(),
+            aich_failed: HashMap::new(),
             files: HashMap::new(),
             sources: HashMap::new(),
             conns: HashMap::new(),
@@ -2976,7 +2980,8 @@ impl DownloadQueue {
                 .retain(|(.., t)| now.saturating_duration_since(*t) < AICH_RETRY);
             let mut sent = Vec::new();
             for (f, p, r) in retry {
-                self.ask_aich(f, p, r, now, &mut sent);
+                // A minute on, a source that failed may be asked again.
+                self.ask_aich(f, p, r, true, now, &mut sent);
             }
             out_early.extend(sent);
         }
@@ -3756,6 +3761,7 @@ impl DownloadQueue {
         let mut told_name = None;
         let mut nothing_needed = false;
         let mut aich_answered = false;
+        let mut aich_failed = Vec::new();
         let mut starved = None;
         let mut exchanged = Vec::new();
         let mut wanted_keys: Vec<SocketAddr> = Vec::new();
@@ -3879,12 +3885,12 @@ impl DownloadQueue {
                             part: r.part,
                             bytes,
                         })),
-                        _ => e.file.aich_recovery_failed(r.part),
+                        _ => aich_failed.push(r.part),
                     }
                 }
                 Event::AichRecoveryFailed { part } => {
                     aich_answered = true;
-                    e.file.aich_recovery_failed(part);
+                    aich_failed.push(part);
                 }
                 Event::Identified(r) => out.push(Action::Report(Report::Identified {
                     addr,
@@ -3948,6 +3954,9 @@ impl DownloadQueue {
             if let Some(e) = self.files.get_mut(&file) {
                 let _ = e.file.flush();
             }
+        }
+        for part in aich_failed {
+            self.aich_source_failed(file, part, addr, now, out);
         }
         self.file_events(file, now, out);
         if nothing_needed || aich_answered {
@@ -4039,6 +4048,15 @@ impl DownloadQueue {
         let Some(c) = self.conns.remove(&conn) else {
             return;
         };
+        // An AICH recovery still asked of it: another source is asked
+        // (aMule-org #3019: the part was never recovered).
+        if let (Some(part), Some(id)) =
+            (c.session.as_ref().and_then(|s| s.aich_pending()), c.source)
+        {
+            if let Some((file, addr)) = self.sources.get(&id).map(|s| (s.file, s.endpoint.addr)) {
+                self.aich_source_failed(file, part, addr, now, out);
+            }
+        }
         let Some(id) = c.source else {
             return;
         };
@@ -4096,7 +4114,9 @@ impl DownloadQueue {
                     out.push(Action::Report(Report::PartCorrupt { file, part }))
                 }
                 FileEvent::AichRecoveryWanted { part, root } => {
-                    self.ask_aich(file, part, root, now, out)
+                    // A new round: no source failed it yet.
+                    self.aich_failed.remove(&(file, part));
+                    self.ask_aich(file, part, root, true, now, out)
                 }
                 FileEvent::ReadyToComplete => self.complete_file(file, now, out),
                 FileEvent::CorruptSender(verdict) => {
@@ -4147,13 +4167,37 @@ impl DownloadQueue {
         }
     }
 
+    /// `ClientAICHRequestFailed`: the source at `addr` could not recover
+    /// `part` (no data, data too short or not matching, or it went): another
+    /// source that reported the trusted root is asked now, one that failed
+    /// already only when no other is left (aMule-org #3019).
+    fn aich_source_failed(
+        &mut self,
+        file: Md4Hash,
+        part: u16,
+        addr: SocketAddr,
+        now: Instant,
+        out: &mut Vec<Action>,
+    ) {
+        let Some(root) = self.files.get(&file).and_then(|e| e.file.aich_root()) else {
+            if let Some(e) = self.files.get_mut(&file) {
+                e.file.aich_recovery_failed(part);
+            }
+            return;
+        };
+        self.aich_failed.entry((file, part)).or_default().push(addr);
+        self.ask_aich(file, part, root, false, now, out);
+    }
+
     /// `RequestAICHRecovery`: ask a connected source that reported the
-    /// trusted root, else give up for now.
+    /// trusted root, one whose recovery of the part did not fail first,
+    /// else give up for now.
     fn ask_aich(
         &mut self,
         file: Md4Hash,
         part: u16,
         root: AichHash,
+        retry_failed: bool,
         now: Instant,
         out: &mut Vec<Action>,
     ) {
@@ -4172,9 +4216,13 @@ impl DownloadQueue {
             .collect();
         // An AICH request counts as an upload request to its uploader
         // (aMule-org #2551): only one whose budget allows it.
+        let failed = self.aich_failed.get(&(file, part));
+        let tried = |a: &SocketAddr| failed.is_some_and(|f| f.contains(a));
+        let allowed = |a: &SocketAddr| self.asks.get(a).is_none_or(|x| ask_allowed(x, now));
         let pick = able
             .iter()
-            .find(|(_, a)| self.asks.get(a).is_none_or(|x| ask_allowed(x, now)))
+            .find(|(_, a)| !tried(a) && allowed(a))
+            .or_else(|| able.iter().find(|(_, a)| retry_failed && allowed(a)))
             .copied();
         let request = pick.and_then(|(conn, addr)| {
             let session = self.conns.get_mut(&conn)?.session.as_mut()?;

@@ -368,8 +368,15 @@ fn aich_recovery_packets() {
     );
     let bad = Packet::new(Protocol::Emule, 0x9Bu8, vec![0; 37]);
     assert!(PeerPacket::parse(bad, ParseContext::default()).is_err());
-    let cut = Packet::new(Protocol::Emule, 0x9Cu8, vec![0; 20]);
-    assert!(PeerPacket::parse(cut, ParseContext::default()).is_err());
+    // Too short for recovery data: a failed answer, another source asked
+    // (aMule-org #3019), not a closed connection.
+    for len in [20, 37] {
+        let cut = Packet::new(Protocol::Emule, 0x9Cu8, vec![0; len]);
+        assert_eq!(
+            PeerPacket::parse(cut, ParseContext::default()).unwrap(),
+            PeerPacket::AichAnswer(None)
+        );
+    }
 }
 
 // ---- secure ident between two clients ----

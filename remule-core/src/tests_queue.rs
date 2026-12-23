@@ -54,6 +54,8 @@ struct Seeder {
     requests_left: Option<Arc<Mutex<usize>>>,
     /// Its rating and comment, sent with the file name (`OP_FILEDESC`).
     comment: Option<(u8, String)>,
+    /// Answer an AICH recovery request too short to hold its data.
+    aich_short: bool,
 }
 
 impl Seeder {
@@ -85,6 +87,7 @@ impl Seeder {
             stall: false,
             requests_left: None,
             comment: None,
+            aich_short: false,
         }
     }
 
@@ -195,6 +198,11 @@ impl Seeder {
                     packets::sending_part(hash, r.start, &piece)
                 })
                 .collect(),
+            PeerPacket::AichRequest { hash, .. } if self.aich_short => {
+                let mut cut = hash.0.to_vec();
+                cut.extend([0; 12]);
+                vec![Packet::new(ed2k_types::Protocol::Emule, 0x9Cu8, cut)]
+            }
             PeerPacket::AichRequest { hash, part, root } => {
                 let mut tree = AichTree::from_blocks(SIZE, &self.hashes.aich_blocks).unwrap();
                 let data = tree.part_recovery_data(u64::from(part) * PARTSIZE).unwrap();
@@ -906,6 +914,46 @@ fn a_corrupt_part_is_recovered_through_aich() {
     assert!(w.reports.contains(&Report::PartVerified {
         file: h.ed2k,
         part: 0
+    }));
+}
+
+/// aMule-org #3019: a source whose AICH answer is too short for its data
+/// does not hold the recovery up: another source is asked, and the part
+/// is recovered from it.
+#[test]
+fn a_short_aich_answer_has_another_source_asked() {
+    let (_dir, d, h, mut q) = setup("q-aich-short");
+    q.set_tuning(&crate::downloader::Tuning {
+        aich_trust_every_hash: true,
+        ..tuning()
+    });
+    let mut w = World::new(q);
+    // Part 0 only from the first, which spoils it and cannot recover it;
+    // the second has only the last part, and stays connected, never
+    // sending it, but has the hash tree.
+    let mut first = seeder_at(1, &d, &h, parts(3, &[0, 1]));
+    first.corrupt.lock().unwrap().insert(5);
+    first.aich_short = true;
+    let mut other = seeder_at(2, &d, &h, parts(3, &[2]));
+    other.stall = true;
+    for s in [first, other] {
+        let ep = s.endpoint();
+        w.add_seeder(s);
+        w.add_source(h.ed2k, ep);
+    }
+    w.tick_until(30, |w| {
+        w.reports
+            .iter()
+            .any(|r| matches!(r, Report::AichRecovered { .. }))
+    });
+    assert!(w.reports.contains(&Report::PartCorrupt {
+        file: h.ed2k,
+        part: 0
+    }));
+    assert!(w.reports.contains(&Report::AichRecovered {
+        file: h.ed2k,
+        part: 0,
+        bytes: PARTSIZE - u64::from(EMBLOCKSIZE)
     }));
 }
 

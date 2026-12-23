@@ -811,6 +811,8 @@ pub struct App {
     pub tray: crate::tray::TrayState,
     /// The About window is open.
     pub about: bool,
+    /// The license text is shown (aMule-org #3037).
+    pub licenses: bool,
     /// Shared files to delete from disk, once confirmed.
     pub confirm_delete: Option<Vec<remule_ec::model::SharedFile>>,
     /// A program about to be opened, while it waits for a yes.
@@ -1172,6 +1174,7 @@ impl App {
             quit_confirmed: false,
             tray: Default::default(),
             about: false,
+            licenses: false,
             confirm_delete: None,
             confirm_open: None,
             confirm_open_focus: true,
@@ -2696,6 +2699,7 @@ impl eframe::App for App {
         self.path_mappings_window(ctx);
         self.kad_buddy_window(ctx);
         self.about_window(ctx);
+        self.licenses_window(ctx);
         self.delete_dialog(ctx);
         self.loading_splash(ctx);
         self.open_program_dialog(ctx);

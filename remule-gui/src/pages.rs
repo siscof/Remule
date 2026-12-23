@@ -149,6 +149,10 @@ pub fn category_tab_text(name: &str, files: &[&PartFile], infos: bool) -> String
 /// The categories aMule supports, besides the default one.
 pub const MAX_CATEGORIES: usize = 99;
 
+/// `LICENSE.md`, built in so that the text is there in every package and
+/// matches the source (aMule-org #3037).
+pub const LICENSE_TEXT: &str = include_str!("../../LICENSE.md");
+
 fn category_label(c: &model::Category) -> String {
     if c.index == 0 {
         "All (none)".to_owned()
@@ -2636,7 +2640,16 @@ impl App {
                     "'All-Platform' p2p client based on eMule. Part of aMule is based on                      Kademlia: Peer-to-peer routing based on the XOR metric,                      Copyright (c) 2002-2011 Petar Maymounkov.",
                 );
                 ui.label("Released under the GNU General Public License, version 2 or later.");
-                ui.hyperlink_to("aMule's website", "https://amule-org.github.io");
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Licenses")
+                        .on_hover_text("The full license text")
+                        .clicked()
+                    {
+                        self.licenses = true;
+                    }
+                    ui.hyperlink_to("aMule's website", "https://amule-org.github.io");
+                });
                 ui.separator();
                 ui.horizontal(|ui| {
                     check = ui
@@ -2667,6 +2680,31 @@ impl App {
         }
         if !open {
             self.about = false;
+        }
+    }
+
+    /// `CLicensesDialog` (aMule-org #3037): the license text, as written
+    /// (its Markdown marks kept), from the top, not to be edited.
+    pub fn licenses_window(&mut self, ctx: &egui::Context) {
+        if !self.licenses {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Licenses")
+            .open(&mut open)
+            .default_size([640.0, 480.0])
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let mut text = LICENSE_TEXT;
+                    ui.add(
+                        egui::TextEdit::multiline(&mut text)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+            });
+        if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.licenses = false;
         }
     }
 
@@ -7268,6 +7306,16 @@ fn search_tab_hover(t: &model::SearchTab) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// aMule-org #3037: the Licenses window shows `LICENSE.md` in full,
+    /// the GPL with it.
+    #[test]
+    fn the_license_text_is_built_in_whole() {
+        let file = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../LICENSE.md"));
+        assert_eq!(LICENSE_TEXT, file.unwrap());
+        assert!(LICENSE_TEXT.starts_with("# remule License"));
+        assert!(LICENSE_TEXT.contains("GNU GENERAL PUBLIC LICENSE"));
+    }
 
     /// The shared files' line and its hover, summed.
     #[test]

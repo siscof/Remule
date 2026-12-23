@@ -644,6 +644,11 @@ pub struct HolePunch {
     /// We can do IPv6 NAT-T (a pinned IPv6 source, QUIC): a `0x61`'s IPv6
     /// endpoint is taken.
     pub v6: bool,
+    /// "Require obfuscation" is on, and whether we have a key IP toward
+    /// IPv4 peers (our public IP): an IPv4 punch schedule starts only when
+    /// its punches can go keyed (`IPv4PunchRefusalOf`, aMule-org #2943).
+    pub require: bool,
+    pub v4_key_ip: bool,
 }
 
 /// The IPv6 dial of a dual-stack `0x61` waits this long on the IPv4 one.
@@ -744,7 +749,7 @@ impl HolePunch {
                     until: now + RENDEZVOUS_FOR,
                 },
             );
-            self.punches.start(udp, Vec::new(), now);
+            self.start_v4_punches(udp, now);
         }
         a
     }
@@ -865,7 +870,7 @@ impl HolePunch {
         if udp.is_ipv6() {
             self.punches.start_burst(udp, now);
         } else {
-            self.punches.start(udp, Vec::new(), now);
+            self.start_v4_punches(udp, now);
         }
         if let Some(a) = udp6 {
             self.expected.insert(
@@ -984,6 +989,21 @@ impl HolePunch {
 
     /// What a `0x61` vouched for the endpoint (exact), or the only one at
     /// its address (the peer's NAT may move its port).
+    /// Start the punches to an IPv4 endpoint, unless under "require
+    /// obfuscation" they could not be keyed (no hash that takes
+    /// obfuscation vouched for it, or no key IP): then none, rather than a
+    /// schedule each punch of which is dropped as it goes. Whether it
+    /// started.
+    fn start_v4_punches(&mut self, udp: SocketAddr, now: Instant) -> bool {
+        let keyed = self.v4_key_ip && self.vouched(udp).and_then(|(_, v)| v.key()).is_some();
+        if self.require && udp.is_ipv4() && !keyed {
+            tracing::debug!("No punches to {udp}: they could not go obfuscated");
+            return false;
+        }
+        self.punches.start(udp, Vec::new(), now);
+        true
+    }
+
     pub fn vouched(&self, from: SocketAddr) -> Option<(SocketAddr, Vouched)> {
         if let Some(v) = self.expected.get(&from) {
             return Some((from, *v));
@@ -1154,7 +1174,7 @@ impl HolePunch {
                 until: now + RENDEZVOUS_FOR,
             },
         );
-        self.punches.start(udp, Vec::new(), now);
+        self.start_v4_punches(udp, now);
         WakeAction::Punch(udp)
     }
 
@@ -1374,7 +1394,7 @@ impl HolePunch {
                 until: now + RENDEZVOUS_FOR,
             },
         );
-        self.punches.start(udp, Vec::new(), now);
+        self.start_v4_punches(udp, now);
         Some(udp)
     }
 
@@ -1396,7 +1416,7 @@ impl HolePunch {
                 until: now + EXPECTED_FOR,
             },
         );
-        self.punches.start(udp, Vec::new(), now);
+        self.start_v4_punches(udp, now);
     }
 
     /// A forwarded rendezvous the served side took, its IPv6 handoff
@@ -1664,6 +1684,35 @@ mod tests {
         assert!(h.dial_backs_due(t + DIAL_BACK_AFTER).is_empty());
         // A punch from nowhere vouched is not taken.
         assert!(!h.punched(SocketAddr::from(([198, 51, 100, 1], 4672)), t));
+    }
+
+    /// aMule-org #2943: under "require obfuscation" an IPv4 punch schedule
+    /// starts only when its punches can go keyed: a peer that takes
+    /// obfuscation, and a key IP of ours.
+    #[test]
+    fn under_require_no_ipv4_punches_that_could_not_be_keyed() {
+        let t = Instant::now();
+        let mut h = HolePunch {
+            require: true,
+            v4_key_ip: true,
+            ..Default::default()
+        };
+        let mut plain = info(1, None, 4001);
+        plain.peer_crypt = Some(0);
+        h.info(&plain, |_| false, t);
+        assert!(
+            !h.punches.runs(at(4001), t),
+            "the peer takes no obfuscation"
+        );
+        h.info(&info(2, None, 4002), |_| false, t);
+        assert!(h.punches.runs(at(4002), t));
+        h.v4_key_ip = false;
+        h.info(&info(3, None, 4003), |_| false, t);
+        assert!(!h.punches.runs(at(4003), t), "no key IP");
+        // Without "require", plain punches as before.
+        let mut h = HolePunch::default();
+        h.info(&plain, |_| false, t);
+        assert!(h.punches.runs(at(4001), t));
     }
 
     #[test]

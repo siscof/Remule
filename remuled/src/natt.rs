@@ -605,6 +605,10 @@ pub struct HolePunch {
     echoes: HashMap<(SocketAddr, bool), Instant>,
     /// The peers whose stream came: no dial-back for them.
     connected: HashMap<SocketAddr, Instant>,
+    /// `IPv6FallbackDialSchedule` (aMule-org #2946): the IPv6 endpoint of
+    /// a `0x61` we dial, dialled [`V6_FALLBACK_AFTER`] after its IPv4 one
+    /// unless a stream came from that IPv4 by then.
+    v6_fallbacks: Vec<V6Fallback>,
     counter: u32,
     next_keepalive: Option<Instant>,
     /// Lugdunum's NAT callback, sharing the punches and the action budget.
@@ -620,7 +624,38 @@ pub struct HolePunch {
     pub v6: bool,
 }
 
+/// The IPv6 dial of a dual-stack `0x61` waits this long on the IPv4 one.
+pub const V6_FALLBACK_AFTER: Duration = Duration::from_secs(2);
+/// At most this many wait at once.
+pub const MAX_V6_FALLBACKS: usize = 32;
+
+/// An IPv6 dial that waits on an IPv4 one ([`HolePunch::v6_fallbacks_due`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct V6Fallback {
+    pub low_id: u32,
+    pub udp4: SocketAddr,
+    pub udp6: SocketAddr,
+    pub hash: Md4Hash,
+    pub crypt: Option<u8>,
+    pub due: Instant,
+}
+
 impl HolePunch {
+    /// The IPv6 dials due: their IPv4 dial brought no stream in
+    /// [`V6_FALLBACK_AFTER`].
+    pub fn v6_fallbacks_due(&mut self, now: Instant) -> Vec<V6Fallback> {
+        let (due, wait) = std::mem::take(&mut self.v6_fallbacks)
+            .into_iter()
+            .partition(|f| now >= f.due);
+        self.v6_fallbacks = wait;
+        due
+    }
+
+    /// When the next one is due.
+    pub fn next_v6_fallback(&self) -> Option<Instant> {
+        self.v6_fallbacks.iter().map(|f| f.due).min()
+    }
+
     /// A new server session: requests, schedules and the keepalive's
     /// counter start again.
     pub fn new_session(&mut self) {
@@ -827,13 +862,31 @@ impl HolePunch {
             self.punches.start_burst(a, now);
         }
         match ours {
-            Some(low_id) => InfoAction::Dial {
-                low_id,
-                udp,
-                hash: i.user_hash,
-                crypt: i.peer_crypt,
-                udp6,
-            },
+            Some(low_id) => {
+                // A dual-stack `0x61`: its IPv6 endpoint dialled 2 s after
+                // the IPv4 one, unless that brings a stream (a newer one
+                // for the hash replaces it).
+                if let (true, Some(udp6)) = (udp.is_ipv4(), udp6) {
+                    self.v6_fallbacks.retain(|f| f.hash != i.user_hash);
+                    if self.v6_fallbacks.len() < MAX_V6_FALLBACKS {
+                        self.v6_fallbacks.push(V6Fallback {
+                            low_id,
+                            udp4: udp,
+                            udp6,
+                            hash: i.user_hash,
+                            crypt: i.peer_crypt,
+                            due: now + V6_FALLBACK_AFTER,
+                        });
+                    }
+                }
+                InfoAction::Dial {
+                    low_id,
+                    udp,
+                    hash: i.user_hash,
+                    crypt: i.peer_crypt,
+                    udp6,
+                }
+            }
             None => InfoAction::Punch {
                 udp,
                 hash: i.user_hash,
@@ -975,6 +1028,9 @@ impl HolePunch {
     /// more punches.
     pub fn connected(&mut self, from: SocketAddr, now: Instant) {
         self.callback.connected(from);
+        // The IPv4 dial brought its stream (or the IPv6 one came first).
+        self.v6_fallbacks
+            .retain(|f| f.udp4.ip() != from.ip() && f.udp6.ip() != from.ip());
         if let Some((ep, _)) = self.vouched(from) {
             self.dial_backs.remove(&ep);
             self.punches.stop(ep);
@@ -1434,6 +1490,7 @@ impl HolePunch {
             self.kad.next_due(),
             v6,
             self.handoffs.next_due(),
+            self.next_v6_fallback(),
         ]
         .into_iter()
         .flatten()
@@ -2132,6 +2189,29 @@ mod tests {
             at += Duration::from_millis(25);
         }
         assert_eq!(sent.len(), 5, "a burst of five");
+        // Its IPv6 endpoint dialled 2 s on, unless a stream came from the
+        // IPv4 one (aMule-org #2946).
+        assert_eq!(h.next_v6_fallback(), Some(t + V6_FALLBACK_AFTER));
+        assert!(h.v6_fallbacks_due(t + Duration::from_secs(1)).is_empty());
+        let d = h.v6_fallbacks_due(t + V6_FALLBACK_AFTER);
+        assert_eq!(
+            (d.len(), d[0].low_id, d[0].udp6),
+            (1, 5, SocketAddr::V6(v6))
+        );
+        assert!(h.v6_fallbacks_due(t + V6_FALLBACK_AFTER).is_empty(), "once");
+        let mut h2 = HolePunch {
+            v6: true,
+            ..Default::default()
+        };
+        assert!(h2.request(5, t));
+        let InfoAction::Dial { udp: udp4, .. } = h2.info(&i, |_| false, t) else {
+            panic!()
+        };
+        h2.connected(udp4, t + Duration::from_secs(1));
+        assert!(
+            h2.v6_fallbacks_due(t + V6_FALLBACK_AFTER).is_empty(),
+            "the IPv4 stream came"
+        );
         assert!(
             h.vouched("[2001:db8::7]:4673".parse().unwrap()).is_none(),
             "exact endpoint only"

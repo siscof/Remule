@@ -2546,6 +2546,12 @@ pub async fn run(
                     }
                     let _ = cmd.send(Command::HolePunchDialBack { udp: d.udp, hash: d.hash, crypt: d.crypt.unwrap_or(0) });
                 }
+                // A dual-stack `0x61`'s IPv6 endpoint, its IPv4 dial
+                // silent for 2 s (aMule-org #2946): dialled in its place.
+                for f in natt.v6_fallbacks_due(now) {
+                    debug!("[{:>5}s] no stream from {} in 2 s: dialling {} over IPv6", start.elapsed().as_secs(), f.udp4, f.udp6);
+                    let _ = cmd.send(Command::HolePunchRedial { low_id: f.low_id, udp: f.udp6, hash: f.hash, crypt: f.crypt });
+                }
             }
             // A server list fetched: merged, and the list saved.
             f = met_rx.recv() => match f {
@@ -3331,8 +3337,9 @@ pub async fn run(
                             None => key_ips.forget(i.peer_ip),
                         }
                         // An IPv6 endpoint is taken only where we can pin and
-                        // key IPv6 NAT-T and serve QUIC.
-                        natt.v6 = quic.is_some() && udp_port.as_ref().is_some_and(|p| p.natt_source_v6().is_some());
+                        // key IPv6 NAT-T and run a transport over it (uTP
+                        // too since aMule-org #2963).
+                        natt.v6 = (quic.is_some() || utp.is_some()) && udp_port.as_ref().is_some_and(|p| p.natt_source_v6().is_some());
                         let a = natt.info(&i, |a| rendezvous_refused(&c, a, now), now);
                         debug!("[{:>5}s] hole punch from the server for {}: {a:?}", start.elapsed().as_secs(), i.peer_ip);
                         let (udp, hash, crypt, udp6) = match a {

@@ -706,6 +706,14 @@ impl Uploader {
         self.peers.contains_key(&conn)
     }
 
+    /// The connection route of the peer on `conn`: a stream a rendezvous
+    /// brought, not one that came unasked.
+    pub fn set_connection(&mut self, conn: ConnId, route: u8) {
+        if let Some(p) = self.peers.get_mut(&conn) {
+            p.connection = route;
+        }
+    }
+
     /// A NAT-T dial of ours came up over QUIC: its connection route says
     /// so, not uTP.
     pub fn over_quic(&mut self, conn: ConnId) {

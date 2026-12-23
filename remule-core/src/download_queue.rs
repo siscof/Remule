@@ -1524,8 +1524,10 @@ pub struct DownloadQueue {
     active_since: Option<Instant>,
     rng: u64,
     received: u64,
-    /// [`QueueStats::traffic`].
+    /// [`QueueStats::traffic_down`].
     traffic: crate::statistics::SessionTraffic,
+    /// [`DownloadQueue::set_incoming_route`].
+    incoming_routes: HashMap<ConnId, u8>,
     /// The file each peer was last asked for (`m_reqfile`): its sources of
     /// other files are "asked for another file" (A4AF).
     asked_file: HashMap<SocketAddr, Md4Hash>,
@@ -1621,6 +1623,7 @@ impl DownloadQueue {
             rng: seed,
             received: 0,
             traffic: Default::default(),
+            incoming_routes: HashMap::new(),
             asked_file: HashMap::new(),
         }
     }
@@ -4183,6 +4186,17 @@ impl DownloadQueue {
     // ------------------------------------------------------ network in ---
 
     /// An outgoing connection is up: say hello.
+    /// The route an incoming stream came by, for the source or peer its
+    /// hello turns out to be (a rendezvous; else it came unasked).
+    pub fn set_incoming_route(&mut self, conn: ConnId, route: u8) {
+        self.incoming_routes.insert(conn, route);
+    }
+
+    /// And taken, for the uploader.
+    pub fn take_incoming_route(&mut self, conn: ConnId) -> Option<u8> {
+        self.incoming_routes.remove(&conn)
+    }
+
     /// A NAT-T dial of ours came up over QUIC: its connection route says
     /// so, not uTP.
     pub fn over_quic(&mut self, conn: ConnId) {
@@ -4301,6 +4315,7 @@ impl DownloadQueue {
 
     /// `conn` is gone: it closed, or could not be opened.
     pub fn closed(&mut self, conn: ConnId, now: Instant) -> Vec<Action> {
+        self.incoming_routes.remove(&conn);
         let mut out = Vec::new();
         let Some(c) = self.conns.get(&conn) else {
             return out;
@@ -4545,10 +4560,11 @@ impl DownloadQueue {
         let asked = s.route_at.is_some_and(|t| {
             now.saturating_duration_since(t) < ed2k_types::ed2k::CONNECTION_TIMEOUT
         });
+        let rendezvous = self.incoming_routes.remove(&conn);
         s.connection = if asked {
             connection_route::answering(s.route)
         } else {
-            connection_route::INBOUND
+            rendezvous.unwrap_or(connection_route::INBOUND)
         };
         if std::mem::take(&mut s.route_failed) {
             self.routes.reached_after_failure += 1;

@@ -640,9 +640,19 @@ fn a_queued_source_calls_back_with_a_slot() {
     w.seeders.insert(addr, s.clone());
     let mut hello = s.hello.clone();
     hello.misc2 = s.hello.misc2;
+    // A route set for another stream names only that one.
+    let other = w.q.incoming();
+    w.q.set_incoming_route(other, cr::KAD_BUDDY_RENDEZVOUS | cr::UTP);
     let a = w.q.packet(conn, wire(hello.to_hello().unwrap()), w.now);
     // It came unasked (aMule-org #2561).
     assert_eq!(w.q.source_peers()[0].connection_route, cr::INBOUND);
+    // The other came by a rendezvous (aMule-org #2975): taken once.
+    assert_eq!(
+        w.q.take_incoming_route(other),
+        Some(cr::KAD_BUDDY_RENDEZVOUS | cr::UTP)
+    );
+    assert_eq!(w.q.take_incoming_route(other), None);
+    w.q.forget(other);
     w.run(a.into());
     let a = w.q.packet(conn, wire(packets::accept_upload_req()), w.now);
     w.run(a.into());

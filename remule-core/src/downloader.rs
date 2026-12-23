@@ -173,6 +173,14 @@ pub enum Command {
         hash: Md4Hash,
         crypt: Option<u8>,
     },
+    /// A rendezvous with the peer at `peer` runs (`route`, a
+    /// [`crate::download_queue::connection_route`]): a uTP or QUIC stream
+    /// it opens to us within [`NATT_ROUTE_FOR`] is named by it, not as
+    /// incoming (aMule-org #2975).
+    NattRoute {
+        peer: IpAddr,
+        route: u8,
+    },
     /// A Kad source's rendezvous: it punched from `udp`, or did not in
     /// time; dial it there over uTP.
     DialKadSource {
@@ -554,6 +562,10 @@ enum How {
     Incoming(Incoming, Handshake),
 }
 
+/// How long a rendezvous names the streams its peer opens to us
+/// (`RendezvousOutcomes` keeps a record 60 s).
+pub const NATT_ROUTE_FOR: Duration = Duration::from_secs(60);
+
 /// A NAT-T dial's target and what it may use.
 struct NattTarget {
     addr: SocketAddr,
@@ -933,6 +945,8 @@ pub async fn run_with(
 ) -> (DownloadQueue, Option<Uploader>) {
     // Where each connection goes (or came from).
     let mut peer_addrs: HashMap<ConnId, SocketAddr> = HashMap::new();
+    // The latest rendezvous with each peer ([`Command::NattRoute`]).
+    let mut natt_routes: HashMap<IpAddr, (u8, Instant)> = HashMap::new();
     // Our uTP dials not yet up, to report when they are.
     let mut utp_conns: std::collections::HashSet<ConnId> = Default::default();
     let (net_tx, mut net_rx) = mpsc::unbounded_channel();
@@ -1258,11 +1272,16 @@ pub async fn run_with(
                             // source of ours calling back, or someone to serve.
                             match PeerPacket::parse(p.clone(), Default::default()) {
                                 Ok(PeerPacket::Hello(h)) if !queue.wants_incoming(&h) => {
+                                    let route = queue.take_incoming_route(c);
                                     queue.forget(c);
                                     let ip = peer_addrs
                                         .get(&c)
                                         .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |a| a.ip());
-                                    up.accept(c, h, ip, now)
+                                    let a = up.accept(c, h, ip, now);
+                                    if let Some(route) = route {
+                                        up.set_connection(c, route);
+                                    }
+                                    a
                                 }
                                 _ => queue.packet(c, p, now),
                             }
@@ -1305,6 +1324,15 @@ pub async fn run_with(
                     };
                     if let (Incoming::Utp(..) | Incoming::Quic(..), Some(peer)) = (&stream, stream.peer()) {
                         let _ = reports.send(Report::UtpConnected { peer });
+                        use crate::download_queue::connection_route as r;
+                        let now = Instant::now();
+                        natt_routes.retain(|_, (_, at)| now.saturating_duration_since(*at) < NATT_ROUTE_FOR);
+                        let peer = remule_net::unmap(peer);
+                        if let Some(&(route, _)) = natt_routes.get(&peer.ip()) {
+                            let transport = if matches!(stream, Incoming::Quic(..)) { r::QUIC } else { r::UTP };
+                            let family = if peer.is_ipv6() { r::IPV6 } else { 0 };
+                            queue.set_incoming_route(conn, route | transport | family);
+                        }
                     }
                     let hs = match &stream {
                         // A uTP stream runs no obfuscation handshake: its
@@ -1544,6 +1572,10 @@ pub async fn run_with(
                     }
                     Some(Command::CrossServerDial { server, low_id, udp, hash, crypt }) => {
                         queue.cross_server_dial(server, low_id, udp, hash, crypt, now)
+                    }
+                    Some(Command::NattRoute { peer, route }) => {
+                        natt_routes.insert(remule_net::unmap(SocketAddr::new(peer, 0)).ip(), (route, now));
+                        Vec::new()
                     }
                     Some(Command::DialKadSource { user_hash, udp, crypt }) => {
                         queue.dial_kad_source(user_hash, udp, crypt, now)

@@ -2268,6 +2268,9 @@ pub async fn run(
                             }
                             Some(h) => {
                                 if let Some(crate::kad_rendezvous::Due::Dial { user_hash, udp, crypt }) = natt.kad.handoff(from6, &h.user_hash, now) {
+                                    // A stream it opens is our rendezvous too.
+                                    let route = remule_core::download_queue::connection_route::KAD_BUDDY_RENDEZVOUS;
+                                    let _ = cmd.send(Command::NattRoute { peer: udp.ip(), route });
                                     let _ = cmd.send(Command::DialKadSource { user_hash, udp, crypt });
                                 }
                             }
@@ -2938,6 +2941,8 @@ pub async fn run(
                     let t = crate::kad_rendezvous::Target { user_hash: *user_hash, udp: *udp, crypt: *crypt, buddy: *buddy, buddy_id: *buddy_id, file: *file, direct: None };
                     let to = SocketAddr::V4(*udp);
                     if utp.is_some() && !rendezvous_refused(&c, to, now) && natt.kad.start(t, now) {
+                        let route = remule_core::download_queue::connection_route::KAD_BUDDY_RENDEZVOUS;
+                        let _ = cmd.send(Command::NattRoute { peer: to.ip(), route });
                         natt.expect_kad(to, *user_hash, *crypt, now);
                         if let Some(u) = &utp {
                             expect_natt(Some(u), quic.as_deref(), to, Some(*user_hash));
@@ -2955,6 +2960,8 @@ pub async fn run(
                     let t = crate::kad_rendezvous::Target { user_hash: *user_hash, udp: *udp, crypt: *crypt, buddy: *udp, buddy_id: [0; 16], file: Md4Hash([0; 16]), direct: Some(*transports) };
                     let to = SocketAddr::V4(*udp);
                     if utp.is_some() && !rendezvous_refused(&c, to, now) && natt.kad.start(t, now) {
+                        let route = remule_core::download_queue::connection_route::DIRECT_UDP_CALLBACK;
+                        let _ = cmd.send(Command::NattRoute { peer: to.ip(), route });
                         natt.expect_kad(to, *user_hash, *crypt, now);
                         if let Some(u) = &utp {
                             expect_natt(Some(u), quic.as_deref(), to, Some(*user_hash));
@@ -3009,6 +3016,10 @@ pub async fn run(
                     let key = (request.connect_options & 0x01 != 0).then_some(request.user_hash);
                     match a {
                         crate::natt::ServedAction::Punch(udp) => {
+                            // Its stream is the rendezvous our buddy
+                            // forwarded (aMule-org #2975).
+                            let route = remule_core::download_queue::connection_route::ANSWERED_KAD_BUDDY_RENDEZVOUS;
+                            let _ = cmd.send(Command::NattRoute { peer: udp.ip(), route });
                             if let Some(u) = &utp {
                                 expect_natt(Some(u), quic.as_deref(), udp, Some(request.user_hash));
                                 if let Some(k) = key {
@@ -3022,6 +3033,8 @@ pub async fn run(
                                 match natt.serve_handoff(request, |a| rendezvous_refused(&c, a, now), own_v6, ours, c.obfuscation.required(), now) {
                                     Err(why) => debug!("no IPv6 handoff: {why}"),
                                     Ok((v6, key)) => {
+                                        let route = remule_core::download_queue::connection_route::ANSWERED_KAD_BUDDY_RENDEZVOUS;
+                                        let _ = cmd.send(Command::NattRoute { peer: std::net::IpAddr::V6(*v6.ip()), route });
                                         let at = SocketAddr::V6(v6);
                                         expect_natt(utp.as_deref(), quic.as_deref(), at, Some(request.user_hash));
                                         if let (Some(u), Some(k)) = (&utp, key) {

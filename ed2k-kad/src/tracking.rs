@@ -42,7 +42,10 @@ pub fn allowed_per_minute(opcode: u8) -> u32 {
         Ok(Opcode::Ping) => 2,
         _ => match V1::try_from(opcode) {
             Ok(V1::FirewalledReq) | Ok(V1::FindBuddyReq) => 2,
-            Ok(V1::CallbackReq) => 1,
+            // A flood ceiling only, one per buddy we may serve: one a
+            // minute from a sender for each buddy is held by the relay
+            // (aMule-org #2457).
+            Ok(V1::CallbackReq) => 16,
             _ => 0,
         },
     }

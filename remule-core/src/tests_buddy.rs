@@ -234,18 +234,23 @@ fn a_buddy_we_serve() {
     assert!(matches!(sent(&a)[..], [PeerPacket::BuddyPong]));
 
     let asker = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 4711);
-    for id in [buddy_id, other_layout(buddy_id)] {
-        let a = b.relay(id, Md4Hash([5; 16]), asker, t0);
+    let second = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 10), 4711);
+    for (id, from) in [(buddy_id, asker), (other_layout(buddy_id), second)] {
+        let a = b.relay(id, Md4Hash([5; 16]), from, t0);
         assert_eq!(
             sent(&a),
             vec![PeerPacket::Callback(BuddyCallback {
                 buddy_id,
                 file: Md4Hash([5; 16]),
-                ip: *asker.ip(),
+                ip: *from.ip(),
                 tcp_port: 4711,
             })]
         );
     }
+    // One a minute from a sender for this buddy (aMule-org #2457).
+    let again = t0 + Duration::from_secs(59);
+    assert!(b.relay(buddy_id, Md4Hash([6; 16]), asker, again).is_empty());
+    assert_eq!(b.view(again).stats.callbacks_throttled, 1);
     assert!(b
         .relay(UInt128::new(1), Md4Hash([5; 16]), asker, t0)
         .is_empty());

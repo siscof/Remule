@@ -1547,11 +1547,16 @@ fn callback_requests_reach_the_application() {
         }]
     );
     // The most from one IP in a minute (`callbackRequestsPerClient`).
-    // The second within the minute is over the flood limit (one a
-    // minute), counted either way.
-    let out = net.nodes[0].handle(net.addrs[1], &req.to_datagram(), 1010);
+    // Sixteen at once pass (one for each buddy we may serve,
+    // aMule-org #2457); the seventeenth is over the flood limit, counted
+    // either way.
+    for i in 0..15 {
+        let out = net.nodes[0].handle(net.addrs[1], &req.to_datagram(), 1000);
+        assert_eq!(out.events.len(), 1, "{i}");
+    }
+    let out = net.nodes[0].handle(net.addrs[1], &req.to_datagram(), 1000);
     assert!(out.events.is_empty());
-    assert_eq!(net.nodes[0].stats.buddy.callback_requests_peak, 2);
+    assert_eq!(net.nodes[0].stats.buddy.callback_requests_peak, 17);
     assert_eq!(net.nodes[0].stats.buddy.callbacks_rate_limited, 1);
     // Buddy requests: two a minute; the third is not handled.
     let find = KadPacket::FindBuddyReq {
@@ -1567,8 +1572,8 @@ fn callback_requests_reach_the_application() {
     assert_eq!((b.requests_received, b.requests_rate_limited), (2, 1));
     net.nodes[0].handle(net.addrs[1], &req.to_datagram(), 1070);
     assert_eq!(
-        net.nodes[0].stats.buddy.callback_requests_peak, 2,
-        "a new minute"
+        net.nodes[0].stats.buddy.callback_requests_peak, 17,
+        "a new minute keeps the peak"
     );
 }
 

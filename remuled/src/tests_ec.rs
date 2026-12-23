@@ -1604,6 +1604,7 @@ pub(crate) fn buddy_status() -> ec::BuddyStatus {
                 callback_bytes: 38,
                 callbacks_no_buddy: 39,
                 callbacks_mismatched: 40,
+                callbacks_throttled: 0,
                 reasks: 41,
                 reask_bytes: 42,
                 reasks_no_buddy: 43,

@@ -43,6 +43,9 @@ pub fn effective_served_limit(setting: usize, max_connections: usize) -> usize {
         .max(1)
 }
 
+/// One callback request a minute from a sender for each buddy we serve
+/// (aMule-org #2457).
+pub const CALLBACK_ASK_EVERY: Duration = Duration::from_secs(60);
 /// `PingInterval`
 pub const PING_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// `IncomingPingInterval`: pings answered at most this often.
@@ -193,6 +196,9 @@ pub struct BuddyStats {
     /// Callback requests not passed on: we serve no buddy, or another.
     pub callbacks_no_buddy: u64,
     pub callbacks_mismatched: u64,
+    /// Callback requests dropped: the sender asked for that buddy within
+    /// the minute (aMule-org #2457).
+    pub callbacks_throttled: u64,
     /// `OP_REASKCALLBACKTCP` passed on, and their bytes.
     pub reasks: u64,
     pub reask_bytes: u64,
@@ -280,6 +286,9 @@ pub struct Buddies {
     max_served: usize,
     /// What Kad was last told: no more offers.
     reported_full: bool,
+    /// When each sender last had a callback request passed on to each
+    /// served buddy: one a minute.
+    callback_asks: std::collections::HashMap<(Ipv4Addr, ConnId), Instant>,
     expected: Vec<Expected>,
     /// When a failure frame last went to each address.
     failures_sent: std::collections::HashMap<Ipv4Addr, Instant>,
@@ -298,6 +307,7 @@ impl Buddies {
             served: Vec::new(),
             max_served: DEFAULT_MAX_SERVED,
             reported_full: false,
+            callback_asks: Default::default(),
             expected: Vec::new(),
             failures_sent: Default::default(),
             stats: BuddyStats::default(),
@@ -647,7 +657,20 @@ impl Buddies {
             .find(|(l, id)| l.up && same_buddy_id(buddy_id, *id));
         let any_up = self.served.iter().any(|(l, _)| l.up);
         match target {
+            Some((l, _))
+                if self
+                    .callback_asks
+                    .get(&(*from.ip(), l.conn))
+                    .is_some_and(|t| now.saturating_duration_since(*t) < CALLBACK_ASK_EVERY) =>
+            {
+                self.stats.callbacks_throttled += 1;
+                Vec::new()
+            }
             Some((l, id)) => {
+                let key = (*from.ip(), l.conn);
+                self.callback_asks
+                    .retain(|_, t| now.saturating_duration_since(*t) < CALLBACK_ASK_EVERY);
+                self.callback_asks.insert(key, now);
                 let p = callback(&BuddyCallback {
                     buddy_id: *id,
                     file,

@@ -494,6 +494,10 @@ pub struct QueueConfig {
     /// Others can connect to us (`!IsFirewalled`): firewalled Kad sources
     /// can be asked, through their buddy, to connect.
     pub reachable: bool,
+    /// Kad found our UDP port open (`!IsFirewalledKadUDP`): while we are a
+    /// LowID, a source's answer to a reask through its buddy gets in only
+    /// then (aMule-org #2849).
+    pub kad_udp_open: bool,
     /// Listed servers that take a NAT callback request from a client of
     /// another server (`SRV_UDPFLG_FOREIGN_NAT_CALLBACK`) and gave us their
     /// UDP key for our IP: their LowID sources are kept while we are
@@ -545,6 +549,7 @@ impl QueueConfig {
             identity: None,
             our_public_ip: None,
             reachable: false,
+            kad_udp_open: false,
             natt_transports: 0,
             foreign_servers: Default::default(),
             foreign_keyless: Default::default(),
@@ -1322,6 +1327,11 @@ impl DownloadQueue {
     /// address for a HighID, and the public address the server saw, for the
     /// connections made from now on. 0 and `None` when logged out.
     /// Whether others can connect to us now.
+    /// See [`QueueConfig::kad_udp_open`].
+    pub fn set_kad_udp_open(&mut self, open: bool) {
+        self.config.kad_udp_open = open;
+    }
+
     pub fn set_reachable(&mut self, reachable: bool) {
         self.config.reachable = reachable;
     }
@@ -2834,7 +2844,8 @@ impl DownloadQueue {
     ///
     /// A firewalled source (one reached through its Kad buddy) is asked
     /// through the buddy instead (`OP_REASKCALLBACKUDP`), unobfuscated;
-    /// it answers us directly, whether we are firewalled or not.
+    /// it answers us directly: as a LowID, only while Kad found our UDP
+    /// open, or the answer does not get in (aMule-org #2849).
     fn udp_reasks(&mut self, now: Instant, out: &mut Vec<Action>) {
         if self.config.ours.udp_port == 0 {
             return;
@@ -2849,7 +2860,7 @@ impl DownloadQueue {
                     && s.conn.is_none()
                     && !s.udp_pending
                     && s.udp.is_some()
-                    && (high_id || s.endpoint.buddy.is_some())
+                    && (high_id || (s.endpoint.buddy.is_some() && self.config.kad_udp_open))
                     && s.last_asked
                         .is_some_and(|t| now.saturating_duration_since(t) > early)
             })

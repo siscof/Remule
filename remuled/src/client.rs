@@ -3482,6 +3482,7 @@ pub async fn run(
                     Some(KadEvent::UdpFirewalled(f)) => {
                         info!("[{:>5}s] Kad: UDP {}", start.elapsed().as_secs(),
                             if f { "firewalled" } else { "open: others reach our UDP port" });
+                        let _ = cmd.send(Command::SetKadUdpOpen(!f));
                     }
                     Some(KadEvent::CallbackRequest { buddy_id, file, from }) => {
                         debug!("[{:>5}s] Kad: callback request from {from}", start.elapsed().as_secs());

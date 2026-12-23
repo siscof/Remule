@@ -259,6 +259,8 @@ pub enum Command {
     /// Whether others can connect to us now (a HighID, Kad's firewall
     /// check, or told so).
     SetReachable(bool),
+    /// See [`crate::download_queue::QueueConfig::kad_udp_open`].
+    SetKadUdpOpen(bool),
     /// Kad's UDP firewall test wants the node at `tcp` asked
     /// ([`crate::udp_check`]).
     UdpFirewallCheck {
@@ -1611,6 +1613,10 @@ pub async fn run_with(
                     Some(Command::UdpFirewallCheck { tcp, request }) => {
                         let conn = queue.new_conn_id();
                         udp_checks.start(tcp, request, conn, now)
+                    }
+                    Some(Command::SetKadUdpOpen(open)) => {
+                        queue.set_kad_udp_open(open);
+                        Vec::new()
                     }
                     Some(Command::SetReachable(r)) => {
                         queue.set_reachable(r);

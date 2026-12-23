@@ -653,6 +653,17 @@ fn multipacket_as_amule_sends_it() {
             requests: vec![MultiRequest::FileName(None), MultiRequest::Sources]
         }
     );
+    // aMule-org #3019: a request asked twice in one packet ends it.
+    let twice = multi_packet(
+        HASH,
+        None,
+        &[
+            MultiRequest::FileStatus,
+            MultiRequest::Sources,
+            MultiRequest::FileStatus,
+        ],
+    );
+    assert!(PeerPacket::parse(twice, ctx(true, 0)).is_err());
 }
 
 #[test]

@@ -963,8 +963,18 @@ fn parse_multi_packet(p: &[u8], ext: bool, ctx: ParseContext) -> Result<PeerPack
         None
     };
     let mut requests = Vec::new();
+    let mut seen = Vec::new();
     while !r.is_eof() {
         let op = r.u8().map_err(&io)?;
+        // Each request answered once: a repeat ends the connection
+        // (aMule-org #3019), or one packet would ask for many answers.
+        if seen.contains(&op) {
+            return Err(BadPacket::new(
+                "multipacket",
+                format!("request {op:#04x} repeated"),
+            ));
+        }
+        seen.push(op);
         let req = if op == u8::from(Standard::RequestFilename) {
             MultiRequest::FileName(
                 FileRequestExt::read(&mut r, ctx.extended_requests_version).map_err(&io)?,

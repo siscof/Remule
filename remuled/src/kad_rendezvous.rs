@@ -15,6 +15,11 @@
 //! does not speak the rendezvous: ended, and never asked again this
 //! session, the source kept.
 //!
+//! A request that named our IPv6 source (`0x01`) may bring the source's
+//! IPv6 handoff (`0x11`) while the attempt runs: its first one is dialled
+//! where it came from, and the stream from there ends the attempt
+//! (aMule-org #2934).
+//!
 //! The direct NAT-T path (Kad type 6) runs as an attempt too
 //! ([`Target::direct`]): its requests (`OP_DIRECTCALLBACKREQ`) go to the
 //! source itself, 2 s apart, its endpoint is dialled after 1 s without a
@@ -80,6 +85,10 @@ struct Attempt {
     next_send: Instant,
     punched: bool,
     dialled: HashSet<SocketAddr>,
+    /// A request named our IPv6 source.
+    asked_v6: bool,
+    /// The IPv6 endpoint its handoff brought, dialled.
+    handoff: Option<SocketAddr>,
 }
 
 /// The attempts in flight, and the sources resting.
@@ -129,9 +138,42 @@ impl KadRendezvous {
                 next_send: now,
                 punched: false,
                 dialled: HashSet::new(),
+                asked_v6: false,
+                handoff: None,
             },
         );
         true
+    }
+
+    /// A request for `user_hash` went out naming our IPv6 source.
+    pub fn asked_v6(&mut self, user_hash: &Md4Hash) {
+        if let Some(a) = self.attempts.get_mut(user_hash) {
+            a.asked_v6 = true;
+        }
+    }
+
+    /// An IPv6 handoff from `from` naming `sender` (the caller checked the
+    /// frame, the filters and the transports): dialled when an attempt for
+    /// that hash runs, asked with our IPv6, and took no handoff yet.
+    pub fn handoff(
+        &mut self,
+        from: std::net::SocketAddrV6,
+        sender: &Md4Hash,
+        now: Instant,
+    ) -> Option<Due> {
+        self.expire(now);
+        let a = self.attempts.get_mut(sender)?;
+        if !a.asked_v6 || a.handoff.is_some() {
+            return None;
+        }
+        let at = SocketAddr::V6(from);
+        a.handoff = Some(at);
+        a.dialled.insert(at);
+        Some(Due::Dial {
+            user_hash: *sender,
+            udp: at,
+            crypt: a.target.crypt,
+        })
     }
 
     /// Whether an attempt runs toward this endpoint's address.
@@ -210,7 +252,7 @@ impl KadRendezvous {
         let exact: Vec<Md4Hash> = self
             .attempts
             .iter()
-            .filter(|(_, a)| SocketAddr::V4(a.target.udp) == peer)
+            .filter(|(_, a)| SocketAddr::V4(a.target.udp) == peer || a.handoff == Some(peer))
             .map(|(h, _)| *h)
             .collect();
         let at: Vec<Md4Hash> = self
@@ -470,5 +512,37 @@ mod tests {
             k.endpoint_of(&Md4Hash([2; 16])).is_none(),
             "the only one left at the address"
         );
+    }
+
+    /// aMule-org #2934: a handoff is dialled only for an attempt that
+    /// named our IPv6, once, and the stream from there ends the attempt.
+    #[test]
+    fn an_ipv6_handoff_is_dialled_once() {
+        let t = Instant::now();
+        let mut k = KadRendezvous::default();
+        let from: std::net::SocketAddrV6 = "[2001:db8::7]:4672".parse().unwrap();
+        assert!(k.start(target(7), t));
+        assert_eq!(
+            k.handoff(from, &Md4Hash([7; 16]), t),
+            None,
+            "not asked with our IPv6"
+        );
+        k.asked_v6(&Md4Hash([7; 16]));
+        assert_eq!(k.handoff(from, &Md4Hash([8; 16]), t), None, "another hash");
+        assert_eq!(
+            k.handoff(from, &Md4Hash([7; 16]), t),
+            Some(Due::Dial {
+                user_hash: Md4Hash([7; 16]),
+                udp: SocketAddr::V6(from),
+                crypt: 0x01
+            })
+        );
+        assert_eq!(
+            k.handoff(from, &Md4Hash([7; 16]), t),
+            None,
+            "the first only"
+        );
+        k.connected(SocketAddr::V6(from));
+        assert_eq!(k.endpoint_of(&Md4Hash([7; 16])), None, "done");
     }
 }

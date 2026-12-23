@@ -394,6 +394,58 @@ pub fn handoff_frame(
     frame(frame::IPV6_HANDOFF, &p)
 }
 
+/// An IPv6 handoff read ([`handoff_frame`]'s layout): the served node's
+/// client ID, hash, connect options (its crypt bits, and with
+/// [`Handoff::caps`] the NAT-T transports it runs over IPv6), TCP port,
+/// and its IPv6 when it named one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Handoff {
+    /// The caps flag (`0x04`): the options name its IPv6 transports.
+    pub caps: bool,
+    pub client_id: u32,
+    pub user_hash: Md4Hash,
+    pub options: u8,
+    pub tcp_port: u16,
+    pub ipv6: Option<Ipv6Addr>,
+}
+
+impl Handoff {
+    /// A `0x11` frame's payload, read strictly (aMule-org #2934): version
+    /// 1, the exact size its HasIPv6 flag gives, a nonzero hash; the caps
+    /// and answer flags are optional, as eMuleQt sends them.
+    pub fn parse(p: &[u8]) -> Option<Handoff> {
+        let [1, flags, rest @ ..] = p else {
+            return None;
+        };
+        let has_ipv6 = flags & 0x01 != 0;
+        if rest.len() != 23 + if has_ipv6 { 16 } else { 0 } {
+            return None;
+        }
+        let user_hash = Md4Hash(rest[4..20].try_into().unwrap());
+        if user_hash.0 == [0; 16] {
+            return None;
+        }
+        Some(Handoff {
+            caps: flags & 0x04 != 0,
+            client_id: u32::from_le_bytes(rest[..4].try_into().unwrap()),
+            user_hash,
+            options: rest[20],
+            tcp_port: u16::from_le_bytes([rest[21], rest[22]]),
+            ipv6: has_ipv6.then(|| Ipv6Addr::from(<[u8; 16]>::try_from(&rest[23..39]).unwrap())),
+        })
+    }
+
+    /// The NAT-T transports it names (all, without the caps flag: it names
+    /// none then, and the dial decides as before).
+    pub fn transports(&self) -> u8 {
+        if self.caps {
+            self.options & transport::MASK
+        } else {
+            transport::MASK
+        }
+    }
+}
+
 /// The most a uTP or QUIC frame carries: with the envelope and the 8-byte
 /// obfuscation header the datagram fits the IPv6 minimum link, 1232 bytes.
 pub const MAX_PAYLOAD: usize = 1222;
@@ -508,6 +560,37 @@ mod tests {
         assert_eq!(unknown_elements(&at_most).len(), 256);
         assert_eq!(unknown_elements(&tail_only), Vec::<u8>::new());
         let f = handoff_frame(7, Md4Hash([3; 16]), 0xC1, 4662, Some(*v6.ip()));
+        // Read back, strictly.
+        let h = Handoff::parse(&f[2..]).unwrap();
+        assert_eq!(
+            h,
+            Handoff {
+                caps: true,
+                client_id: 7,
+                user_hash: Md4Hash([3; 16]),
+                options: 0xC1,
+                tcp_port: 4662,
+                ipv6: Some(*v6.ip())
+            }
+        );
+        assert_eq!(h.transports(), 0xC0);
+        let bare = handoff_frame(7, Md4Hash([3; 16]), 0x40, 4662, None);
+        assert_eq!(Handoff::parse(&bare[2..]).unwrap().ipv6, None);
+        assert_eq!(Handoff::parse(&f[2..f.len() - 1]), None, "short");
+        assert_eq!(Handoff::parse(&[&f[2..], &[0][..]].concat()), None, "long");
+        assert_eq!(
+            Handoff::parse(&bare[2..bare.len()]).map(|h| h.client_id),
+            Some(7)
+        );
+        let mut v2 = f[2..].to_vec();
+        v2[0] = 2;
+        assert_eq!(Handoff::parse(&v2), None, "version");
+        let zero = handoff_frame(7, Md4Hash([0; 16]), 0x40, 4662, None);
+        assert_eq!(Handoff::parse(&zero[2..]), None, "no hash");
+        // eMuleQt up to 0.8.9: no caps flag, no transport list.
+        let mut old = bare[2..].to_vec();
+        old[1] = 0x02;
+        assert_eq!(Handoff::parse(&old).unwrap().transports(), transport::MASK);
         assert_eq!(&f[..4], &[0xB2, 0x11, 1, 0x07]);
         assert_eq!(f.len(), 2 + 41);
         assert_eq!(f[2 + 22], 0xC1, "QUIC, uTP and the crypt bits");

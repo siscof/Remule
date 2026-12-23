@@ -677,6 +677,7 @@ fn a_rendezvous_request_end_to_end() {
         transport::UTP,
         None,
         4672,
+        None,
     );
     assert_eq!((out.to, out.obfuscate_for), (buddy_addr, None));
     let Ok(UdpPacket::ReaskCallbackUdp { buddy_id: id, ping }) =
@@ -724,6 +725,7 @@ fn a_rendezvous_request_end_to_end() {
         0xC0,
         None,
         4672,
+        Some("[2001:db8::9]:4672".parse().unwrap()),
     );
     let Ok(UdpPacket::ReaskCallbackUdp { ping: qp, .. }) = UdpPacket::parse(&quic.payload, None)
     else {
@@ -737,6 +739,13 @@ fn a_rendezvous_request_end_to_end() {
             .2,
         2,
         "QUIC served: named in the tail"
+    );
+    assert_eq!(
+        ed2k_peer::natt::Rendezvous::parse(&qp)
+            .unwrap()
+            .requester_udp6,
+        Some("[2001:db8::9]:4672".parse().unwrap()),
+        "our IPv6 source named (aMule-org #2934)"
     );
     // A buddy serving no node with that ID: the same bytes come back.
     let mut none = Buddies::new(ours());

@@ -2252,6 +2252,26 @@ pub async fn run(
                         natt.punched(from, now);
                         // Its punch: the handoff's own stop.
                         natt.handoffs.stop(from);
+                    } else if let Some((ed2k_peer::natt::frame::IPV6_HANDOFF, body)) = ed2k_peer::natt::split(&plain) {
+                        // A source's IPv6 handoff, for our Kad rendezvous
+                        // that named our IPv6 (aMule-org #2934): dialled
+                        // from where it came, over a transport it names
+                        // (aMule-org #2962), unless filtered or banned.
+                        let ours = crate::natt::served_natt_transports(utp.is_some(), quic.is_some());
+                        match ed2k_peer::natt::Handoff::parse(body) {
+                            None => debug!("An IPv6 handoff from {from} that does not read"),
+                            Some(_) if rendezvous_refused(&c, from, now) => {
+                                debug!("No NAT-T dial to {from}: the address is filtered or banned");
+                            }
+                            Some(h) if h.transports() & ours == 0 => {
+                                debug!("No NAT-T dial to {from}: the peer names no NAT-T transport we run over IPv6");
+                            }
+                            Some(h) => {
+                                if let Some(crate::kad_rendezvous::Due::Dial { user_hash, udp, crypt }) = natt.kad.handoff(from6, &h.user_hash, now) {
+                                    let _ = cmd.send(Command::DialKadSource { user_hash, udp, crypt });
+                                }
+                            }
+                        }
                     } else if let Some((ty @ (ed2k_peer::natt::frame::CAPS | ed2k_peer::natt::frame::CAPS_ACK), body)) = ed2k_peer::natt::split(&plain) {
                         let announced = natt.vouched(from).is_some();
                         let refused = rendezvous_refused(&c, from, now);
@@ -2403,15 +2423,27 @@ pub async fn run(
                         }
                         crate::kad_rendezvous::Due::Send(t) => {
                             if let Some(p) = &udp_port {
+                                let served = crate::natt::served_natt_transports(utp.is_some(), quic.is_some());
+                                // Our IPv6 NAT-T source, for the source's
+                                // handoff (aMule-org #2934): only when we run
+                                // a transport over it (none through a proxy).
+                                let udp6 = p
+                                    .natt_source_v6()
+                                    .filter(|_| served != 0)
+                                    .map(|ip| std::net::SocketAddrV6::new(ip, c.udp_port, 0, 0));
+                                if udp6.is_some() {
+                                    natt.kad.asked_v6(&t.user_hash);
+                                }
                                 let out = remule_core::buddy::rendezvous_request(
                                     t.buddy,
                                     t.buddy_id,
                                     t.file,
                                     c.user_hash,
                                     c.obfuscation.connect_options(),
-                                    crate::natt::served_natt_transports(utp.is_some(), quic.is_some()),
+                                    served,
                                     public_ip,
                                     c.udp_port,
+                                    udp6,
                                 );
                                 p.send_ed2k(&out, public_ip).await;
                             }

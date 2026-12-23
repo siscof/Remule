@@ -63,7 +63,8 @@ pub const INCOMING_PING_INTERVAL: Duration = Duration::from_secs(3 * 60);
 /// names the buddy, not a key), naming our hash, our connect options with
 /// the NAT-T transports we serve (no endpoint hint asked), and a tail
 /// with our public IPv4 (zeros while unknown), our UDP port and the
-/// transport we prefer.
+/// transport we prefer; `udp6`, our IPv6 NAT-T source and port, asks the
+/// source for an IPv6 handoff (the `0x01` element, aMule-org #2934).
 #[allow(clippy::too_many_arguments)]
 pub fn rendezvous_request(
     buddy: SocketAddrV4,
@@ -74,6 +75,7 @@ pub fn rendezvous_request(
     served: u8,
     public_ip: Option<Ipv4Addr>,
     udp_port: u16,
+    udp6: Option<std::net::SocketAddrV6>,
 ) -> crate::download_queue::UdpOut {
     let request = ed2k_peer::natt::Rendezvous {
         user_hash: ours,
@@ -89,8 +91,7 @@ pub fn rendezvous_request(
                 1
             },
         )),
-        // We send no IPv6 handoff request of our own.
-        requester_udp6: None,
+        requester_udp6: udp6,
     };
     let relayed = ed2k_peer::udp::UdpPacket::ReaskCallbackUdp {
         buddy_id,

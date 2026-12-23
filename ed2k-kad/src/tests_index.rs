@@ -923,3 +923,67 @@ fn source_stores_keep_to_a_nodes_flood_limit() {
         net.nodes[0].budget_skips()
     );
 }
+
+/// A source publish that ran its course leaves the nodes near the file
+/// that took it (aMule-org #2524); the next publish asks them all at once.
+#[test]
+fn a_source_publish_starts_from_the_nodes_of_the_last_one() {
+    use crate::node::source_publish_tags;
+    use ed2k_types::Md4Hash;
+
+    let mut rng = StdRng::seed_from_u64(12);
+    let file_hash = Md4Hash([0x24; 16]);
+    let file = UInt128::from_be_bytes(file_hash.0);
+    let mut ids: Vec<UInt128> = (0..40).map(|_| UInt128::new(rng.gen())).collect();
+    for (i, id) in ids.iter_mut().enumerate().skip(28) {
+        *id = file ^ UInt128::new(1000 + i as u128);
+    }
+    let mut net = Net::new(&ids, &mut rng);
+    for a in 0..net.nodes.len() {
+        for (b, &id) in ids.iter().enumerate() {
+            if a == b || (b < 28 && rng.gen_range(0..4) != 0) {
+                continue;
+            }
+            let addr = net.addrs[b];
+            let mut v = true;
+            net.nodes[a].routing.add(
+                id,
+                u32::from(*addr.ip()),
+                addr.port(),
+                4662,
+                8,
+                Default::default(),
+                &mut v,
+                false,
+                false,
+                1000,
+            );
+        }
+    }
+    net.run(200);
+    let tags = || source_publish_tags(1, 4662, 1);
+    let now = net.now;
+    let (_, out) = net.nodes[5]
+        .store_source(file_hash, 1, tags(), now)
+        .unwrap();
+    assert_eq!(
+        out.len(),
+        crate::search::ALPHA_QUERY,
+        "unseeded: the first five"
+    );
+    net.post(5, out);
+    net.deliver();
+    while net.nodes[5].searches().next().is_some() {
+        net.run(1);
+    }
+    let seeds = net.nodes[5].publish_seeds[&file].seeds.clone();
+    assert!(seeds.len() >= 8, "{seeds:?}");
+    assert!(seeds.iter().all(|s| ids[28..].contains(&s.id)));
+    assert!(net.nodes[5].publish_seeds_changed);
+    let now = net.now;
+    let (_, out) = net.nodes[5]
+        .store_source(file_hash, 1, tags(), now)
+        .unwrap();
+    assert!(seeds.len() > crate::search::ALPHA_QUERY);
+    assert_eq!(out.len(), seeds.len(), "seeded: every seed at once");
+}

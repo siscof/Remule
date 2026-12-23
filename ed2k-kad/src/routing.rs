@@ -201,6 +201,14 @@ impl RoutingTable {
         self.ip_filter.as_ref().is_some_and(|f| (f.0)(ip))
     }
 
+    /// The address checks of [`Self::add`]: a good IP and port, not
+    /// filtered, and no old node on port 53.
+    pub fn usable_address(&self, ip: u32, udp_port: u16, version: u8) -> bool {
+        is_good_ip_port(ip, udp_port, self.filter_lan)
+            && !self.filtered(ip)
+            && !(udp_port == 53 && version <= 5)
+    }
+
     /// `CheckGlobalIPLimits`
     pub fn within_global_limits(&self, ip: u32) -> bool {
         if self.ips.get(&ip).copied().unwrap_or(0) >= MAX_CONTACTS_IP {
@@ -248,10 +256,7 @@ impl RoutingTable {
         from_hello: bool,
         now: u64,
     ) -> bool {
-        if !is_good_ip_port(ip, udp_port, self.filter_lan)
-            || self.filtered(ip)
-            || (udp_port == 53 && version <= 5)
-        {
+        if !self.usable_address(ip, udp_port, version) {
             return false;
         }
         self.add_unfiltered(

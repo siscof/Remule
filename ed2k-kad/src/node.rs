@@ -369,6 +369,12 @@ pub struct Kad {
     searches: BTreeMap<u32, Search>,
     /// The lookups that ended lately, for the lookup reports.
     recent_lookups: crate::lookups::Recent,
+    /// The nodes that took each target's last source or keyword publish
+    /// (`kadseeds.dat`, aMule-org #2524, #2550); `saved` on the node's
+    /// clock, Unix seconds.
+    pub publish_seeds: crate::publish_seeds::Seeds,
+    /// [`Self::publish_seeds`] changed since it was last written.
+    pub publish_seeds_changed: bool,
     /// The time of the last tick, seconds: when a lookup stopped ended.
     last_now: u64,
     /// What we send each node, kept under its flood limits.
@@ -462,6 +468,8 @@ impl Kad {
             routing,
             searches: BTreeMap::new(),
             recent_lookups: Default::default(),
+            publish_seeds: Default::default(),
+            publish_seeds_changed: false,
             last_now: 0,
             budgets: Default::default(),
             by_target: HashMap::new(),
@@ -1238,6 +1246,12 @@ impl Kad {
         let mut s = Search::new(id, kind, target, now);
         s.budgets = Some(self.budgets.clone());
         self.set_budget_clock(now);
+        if matches!(
+            s.kind,
+            SearchKind::StoreSource { .. } | SearchKind::StoreKeyword { .. }
+        ) {
+            s.add_seeds(&self.routing, self.usable_seeds(target, now));
+        }
         let actions = s.go(&self.routing);
         self.searches.insert(id, s);
         self.by_target.insert(target, id);
@@ -1246,6 +1260,48 @@ impl Kad {
             .map(|a| self.action(a, target, now))
             .collect();
         Some((id, out))
+    }
+
+    /// `IsUsableSeed`: the seeds of `target`'s last publish, still current,
+    /// that pass the checks every contact does (checked now, so a filter
+    /// loaded since keeps them out).
+    fn usable_seeds(&self, target: UInt128, now: u64) -> Vec<Contact> {
+        let now32 = now as u32;
+        let Some(e) = self.publish_seeds.get(&target) else {
+            return Vec::new();
+        };
+        if !e.is_current(now32) {
+            return Vec::new();
+        }
+        e.seeds
+            .iter()
+            .filter(|s| s.version > 1 && self.routing.usable_address(s.ip, s.udp_port, s.version))
+            .map(|s| s.contact(now))
+            .collect()
+    }
+
+    /// `KeepPublishSeeds`: a source or keyword publish that ran its course
+    /// leaves the nodes that took it for the next one.
+    fn keep_publish_seeds(&mut self, s: &Search, now: u64) {
+        if !matches!(
+            s.kind,
+            SearchKind::StoreSource { .. } | SearchKind::StoreKeyword { .. }
+        ) {
+            return;
+        }
+        let seeds = s.publish_seeds();
+        if seeds.is_empty() {
+            self.publish_seeds_changed |= self.publish_seeds.remove(&s.target).is_some();
+            return;
+        }
+        self.publish_seeds.insert(
+            s.target,
+            crate::publish_seeds::Entry {
+                saved: now as u32,
+                seeds,
+            },
+        );
+        self.publish_seeds_changed = true;
     }
 
     /// `FindNode`: a routing lookup.
@@ -1464,6 +1520,7 @@ impl Kad {
                     let s = self.searches.remove(&id).expect("present");
                     self.by_target.remove(&s.target);
                     self.recent_lookups.ended(&s, now);
+                    self.keep_publish_seeds(&s, now);
                     // Lookups and publishes report how they went; for a
                     // publish, answers are the nodes that took it.
                     if !matches!(

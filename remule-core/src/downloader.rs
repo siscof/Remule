@@ -1049,10 +1049,9 @@ pub async fn run_with(
                     // #2634): eMule sends it over one we opened too, which
                     // proves nothing of our port.
                     NetEvent::Packet(c, p) if is_kad_firewall_ack(&p) => {
-                        let theirs = conns.get(&c).is_some_and(|h| {
-                            h.incoming_tcp
-                                && !h.obfuscated.load(std::sync::atomic::Ordering::Relaxed)
-                        });
+                        // Plain TCP: not a uTP or QUIC stream; obfuscated
+                        // or not.
+                        let theirs = conns.get(&c).is_some_and(|h| h.incoming_tcp);
                         match peer_addrs.get(&c) {
                             Some(SocketAddr::V4(a)) if theirs => {
                                 let _ = reports.send(Report::KadFirewallAck { ip: *a.ip() });

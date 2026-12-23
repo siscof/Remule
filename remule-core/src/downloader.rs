@@ -1842,8 +1842,15 @@ pub async fn run_with(
                     peer,
                 } => {
                     // No obfuscation handshake on uTP or QUIC: the datagrams
-                    // are obfuscated with the peer's hash instead.
-                    if config.utp.is_none() && config.quic.is_none() {
+                    // are obfuscated with the peer's hash instead. No uTP
+                    // while a proxy is set: its frames would leave beside it,
+                    // and the transport order must not count on it
+                    // (`CanStartNatTUtpDial`, aMule-org #2937).
+                    let utp = config
+                        .utp
+                        .clone()
+                        .filter(|_| config.egress.proxy.get().is_none());
+                    if utp.is_none() && config.quic.is_none() {
                         // No carrier: the dial fails at once.
                         let _ = net_tx.send(NetEvent::Closed(conn));
                     } else {
@@ -1855,7 +1862,7 @@ pub async fn run_with(
                         let t = NattTarget {
                             addr,
                             peer,
-                            utp: config.utp.clone(),
+                            utp,
                             quic: config.quic.clone(),
                             dial: config.natt_dial.clone(),
                         };

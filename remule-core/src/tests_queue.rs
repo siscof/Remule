@@ -4934,3 +4934,66 @@ fn extended_source_exchange_records_become_sources() {
     };
     assert!(Endpoint::from_ext_record(&bare, true, none).is_none());
 }
+
+/// A peer's source request for a file we download is answered with the
+/// sources that have us queued and a part it lacks; not again within 40
+/// minutes for a rare file; not for a file we do not download
+/// (`AnswerSourceRequest`, `CPartFile::CreateSrcInfoPacket`).
+#[test]
+fn a_source_request_is_answered_from_our_sources() {
+    use ed2k_peer::sources::parse_answer;
+    use ed2k_peer::PeerPacket;
+    let (_dir, d, h, q) = setup("q-answer-sources");
+    let mut w = World::new(q);
+    let mut s = seeder_at(1, &d, &h, PartStatus::Complete);
+    s.queue_first = true;
+    let ep = s.endpoint();
+    w.add_seeder(s);
+    w.add_source(h.ed2k, ep);
+    w.tick_until(10, |w| {
+        w.reports.iter().any(|r| matches!(r, Report::Queued { .. }))
+    });
+    let want = |user: u8, parts: Option<PartStatus>, file| Report::SourcesWanted {
+        conn: 99,
+        user: Md4Hash([user; 16]),
+        file,
+        version: 4,
+        peer_sx2: true,
+        peer_sx1: 3,
+        up_parts: parts,
+    };
+    let now = w.now;
+    let p =
+        w.q.answer_sources(&want(1, None, h.ed2k), now)
+            .expect("an answer");
+    let Ok(PeerPacket::AnswerSources2 {
+        version,
+        hash,
+        body,
+    }) = PeerPacket::parse(p, Default::default())
+    else {
+        panic!()
+    };
+    assert_eq!((version, hash), (4, h.ed2k));
+    let got = parse_answer(&body, true, version).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        SocketAddr::from((got[0].ip().unwrap(), got[0].port)),
+        ep.addr
+    );
+    assert_eq!(got[0].user_hash, ep.user_hash);
+    // The same peer again: too soon; after 40 minutes, a rare file's.
+    assert!(w.q.answer_sources(&want(1, None, h.ed2k), now).is_none());
+    let later = now + Duration::from_secs(41 * 60);
+    assert!(w.q.answer_sources(&want(1, None, h.ed2k), later).is_some());
+    // A peer that has every part needs none of them.
+    assert!(w
+        .q
+        .answer_sources(&want(2, Some(PartStatus::Complete), h.ed2k), now)
+        .is_none());
+    // Not a file we download.
+    assert!(w
+        .q
+        .answer_sources(&want(3, None, Md4Hash([9; 16])), now)
+        .is_none());
+}

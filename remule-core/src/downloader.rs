@@ -1791,6 +1791,20 @@ pub async fn run_with(
                 }
             }
         };
+        // A source request the upload side took: answered from ours.
+        let actions = actions.into_iter().filter_map(|a| match a {
+            Action::Report(r @ Report::SourcesWanted { .. }) => {
+                let Report::SourcesWanted { conn, .. } = r else {
+                    unreachable!()
+                };
+                let now = Instant::now();
+                queue.answer_sources(&r, now).map(|p| Action::Send {
+                    conn,
+                    packets: vec![p],
+                })
+            }
+            a => Some(a),
+        });
         for a in actions {
             match a {
                 Action::Connect {

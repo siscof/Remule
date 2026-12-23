@@ -925,6 +925,18 @@ pub enum Report {
     /// free again: Kad makes buddy offers only while one is
     /// ([`crate::buddy`], aMule-org #2457).
     BuddySlotsFull(bool),
+    /// A peer we upload to asked for other sources of `file` (SX1 when
+    /// `version` is 0): [`DownloadQueue::answer_sources`] answers it.
+    SourcesWanted {
+        conn: ConnId,
+        user: Md4Hash,
+        file: Md4Hash,
+        version: u8,
+        peer_sx2: bool,
+        peer_sx1: u8,
+        /// The parts it has of the file, when it said.
+        up_parts: Option<PartStatus>,
+    },
     /// The addresses we serve as a buddy or have offered to, and the node
     /// at each: Kad offers no other node there (aMule-org #2457).
     BuddyIpsTaken(Vec<(Ipv4Addr, Md4Hash)>),
@@ -1237,6 +1249,9 @@ pub struct DownloadQueue {
     /// and the connections we asked (aMule-org #2573).
     public_ip_votes: crate::public_ip::PublicIpVotes,
     ip_asked: std::collections::HashSet<ConnId>,
+    /// When each peer last had its source request answered or refused as
+    /// too soon (`GetLastSrcReqTime`).
+    src_requests: HashMap<Md4Hash, Instant>,
     /// The sources' IPv4s we sent our crypt fields to through their buddy
     /// (`0xAD`), and when (aMule-org #2952).
     crypt_reasks: Vec<(IpAddr, Instant)>,
@@ -1352,6 +1367,7 @@ impl DownloadQueue {
             public_ip_votes: Default::default(),
             ip_asked: Default::default(),
             crypt_reasks: Vec::new(),
+            src_requests: HashMap::new(),
             server_callbacks: Vec::new(),
             asks: HashMap::new(),
             aich_waiting: Vec::new(),
@@ -3130,6 +3146,90 @@ impl DownloadQueue {
             _ => {}
         }
         out
+    }
+
+    /// `AnswerSourceRequest` and `CPartFile::CreateSrcInfoPacket`: the
+    /// answer to a peer's source request for a file we download, at most
+    /// once in 40 minutes for a rare file (and 160 otherwise) for each
+    /// peer. The sources passed on are HighIDs whose hello we had, that
+    /// send to us or have us queued with room, and have a part the peer
+    /// lacks; only one with parts we know of. None: nothing to send.
+    pub fn answer_sources(&mut self, want: &Report, now: Instant) -> Option<Packet> {
+        use ed2k_peer::sources::AnswerBuilder;
+        use ed2k_types::ed2k::{
+            CONNECTION_LATENCY, MINCOMMONPENALTY, RARE_FILE, SOURCECLIENTREASKS,
+        };
+        let Report::SourcesWanted {
+            user,
+            file,
+            version,
+            peer_sx2,
+            peer_sx1,
+            up_parts,
+            ..
+        } = want
+        else {
+            return None;
+        };
+        let e = self.files.get(file).filter(|e| !e.done && !e.stopped)?;
+        let n = ed2k_peer::part_status::part_count(e.file.size()) as usize;
+        if up_parts
+            .as_ref()
+            .is_some_and(|p| p.wire_count() != 0 && p.wire_count() != n)
+        {
+            return None;
+        }
+        let count = self.sources.values().filter(|s| s.file == *file).count();
+        let interval = if count <= RARE_FILE as usize {
+            SOURCECLIENTREASKS
+        } else {
+            SOURCECLIENTREASKS * MINCOMMONPENALTY
+        };
+        let horizon = SOURCECLIENTREASKS * MINCOMMONPENALTY;
+        self.src_requests
+            .retain(|_, t| now.saturating_duration_since(*t) <= horizon);
+        if self
+            .src_requests
+            .get(user)
+            .is_some_and(|t| now.saturating_duration_since(*t) + CONNECTION_LATENCY <= interval)
+        {
+            return None;
+        }
+        self.src_requests.insert(*user, now);
+        let mut answer = AnswerBuilder::new(*file, *peer_sx2, *peer_sx1, *version);
+        for s in self.sources.values().filter(|s| s.file == *file) {
+            let valid = s.state == SourceState::Connected
+                || (s.state == SourceState::OnQueue && !s.remote_queue_full);
+            let ep = &s.endpoint;
+            let (SocketAddr::V4(addr), None, None, Some(hash)) =
+                (ep.addr, ep.low_id, ep.buddy, ep.user_hash)
+            else {
+                continue;
+            };
+            let Some(parts) = s
+                .parts
+                .as_ref()
+                .filter(|p| p.wire_count() == 0 || p.wire_count() == n)
+            else {
+                continue;
+            };
+            let needed =
+                (0..n).any(|i| parts.has(i) && !up_parts.as_ref().is_some_and(|u| u.has(i)));
+            if !valid || !needed {
+                continue;
+            }
+            answer.add(&ExchangedSource {
+                id: u32::from_le_bytes(addr.ip().octets()),
+                port: addr.port(),
+                server: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
+                user_hash: Some(hash),
+                crypt_options: Some(ep.crypt),
+            });
+            if answer.is_full() {
+                break;
+            }
+        }
+        answer.finish()
     }
 
     /// For tests: the sources at `addr` wait for a UDP answer from `port`.

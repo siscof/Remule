@@ -1306,7 +1306,29 @@ impl Uploader {
                         out.extend(log.into_iter().map(|l| Action::Report(Report::Log(l))));
                     }
                 }
-                Event::SourcesRequested { .. } => {}
+                // `AnswerSourceRequest`: the sources are the download
+                // side's.
+                Event::SourcesRequested { hash, version, .. } => {
+                    if let Some(p) = self.peers.get(&conn) {
+                        let (m1, m2) = p
+                            .session
+                            .peer()
+                            .map(|h| (h.misc1.unwrap_or_default(), h.misc2.unwrap_or_default()))
+                            .unwrap_or_default();
+                        // An SX1 request from a peer without SX1.
+                        if version > 0 || m1.source_exchange1_version > 0 {
+                            out.push(Action::Report(Report::SourcesWanted {
+                                conn,
+                                user: p.user_hash,
+                                file: hash,
+                                version,
+                                peer_sx2: m2.source_exchange2,
+                                peer_sx1: m1.source_exchange1_version,
+                                up_parts: p.up_parts.clone(),
+                            }));
+                        }
+                    }
+                }
             }
         }
         if !send.is_empty() {

@@ -371,6 +371,7 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         | Report::UdpCheckEnded { .. }
         | Report::BuddySlotsFull(_)
         | Report::BuddyIpsTaken(_)
+        | Report::SourcesWanted { .. }
         | Report::PublicIpAgreed(_)
         | Report::UdpCheckRequested { .. }
         | Report::ChatMessage { .. }

@@ -101,8 +101,15 @@ PIDS=()
 NS=()
 cleanup() {
 	for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
-	sleep 1
+	# Whatever still runs from the work directory (an amuled, a remule),
+	# however it was started; the directory goes only once they are gone.
+	pkill -TERM -f -- "$WORK" 2>/dev/null || true
+	for _ in 1 2 3 4 5; do
+		pgrep -f -- "$WORK" >/dev/null || break
+		sleep 1
+	done
 	for p in "${PIDS[@]}" "${NS[@]}"; do kill -9 "$p" 2>/dev/null || true; done
+	pkill -KILL -f -- "$WORK" 2>/dev/null || true
 	if [ "${KEEP:-0}" = "1" ]; then echo "kept $WORK"; else rm -rf "$WORK"; fi
 }
 trap cleanup EXIT
@@ -138,6 +145,10 @@ for host in "$AMULE" "$REMULE_IP"; do
 done
 in_amule() { nsenter -t "${NS[0]}" -n "$@"; }
 in_remule() { nsenter -t "${NS[1]}" -n "$@"; }
+# For a command started with `&`: the subshell becomes it, so $! is the
+# program itself and the cleanup's kill reaches it.
+bg_amule() { exec nsenter -t "${NS[0]}" -n "$@"; }
+bg_remule() { exec nsenter -t "${NS[1]}" -n "$@"; }
 # The bridge forwards once its ports leave the learning state.
 for _ in $(seq 1 30); do
 	in_remule ping -c1 -W1 "$AMULE" >/dev/null 2>&1 && break
@@ -219,7 +230,7 @@ ip, port, path = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 open(path, "wb").write(struct.pack("<BI", 0x0E, 1) + socket.inet_aton(ip) + struct.pack("<HI", port, 0))
 PY
 : >"$CFG/addresses.dat"
-in_amule amuled --config-dir="$CFG" >"$WORK/amuled.log" 2>&1 &
+bg_amule amuled --config-dir="$CFG" >"$WORK/amuled.log" 2>&1 &
 PIDS+=($!)
 up=0
 for _ in $(seq 1 60); do
@@ -255,7 +266,7 @@ if [ "$DIRECTION" = remule-downloads ]; then
 	DONE="$WORK/remule-incoming/$NAME"
 	WAY=connected
 else
-	REMULE_TRACE=1 RUST_LOG=${RUST_LOG:-debug} in_remule "$REMULE" download --server "$SERVER:$SERVER_PORT" \
+	REMULE_TRACE=1 RUST_LOG=${RUST_LOG:-debug} bg_remule "$REMULE" download --server "$SERVER:$SERVER_PORT" \
 		--share "$WORK/remule-share" \
 		--temp "$WORK/remule-temp" --incoming "$WORK/remule-incoming" --config "$WORK/remule-config" \
 		--port "$REMULE_PORT" --udp-port 4673 --allow-lan "${REMULE_FLAGS[@]}" --duration "$TIMEOUT" --status-every 15 \

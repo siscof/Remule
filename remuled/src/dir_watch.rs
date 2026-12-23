@@ -15,6 +15,11 @@
 //! among them (aMule-org #2737, `RegisterAllPaths`' missing list): one
 //! that comes back (renamed back, a drive mounted after the start) is
 //! seen appear, and its files are shared again.
+//!
+//! A folder is known by its identity too, not only its time (aMule-org
+//! #3040, `PrepareWatch`): one deleted and made again at its path, or
+//! replaced by another moved there, counts as a change even when it
+//! carries the same time, as a copy restored with its times kept does.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -29,14 +34,47 @@ pub const POLL_EVERY: Duration = Duration::from_secs(2);
 /// What was seen of the shared folders.
 #[derive(Debug, Default)]
 pub struct DirWatch {
-    seen: HashMap<PathBuf, Option<SystemTime>>,
+    seen: HashMap<PathBuf, Option<Stamp>>,
     /// The last change, while a reload waits for quiet.
     changed_at: Option<Instant>,
     last_poll: Option<Instant>,
 }
 
-fn mtime(dir: &Path) -> Option<SystemTime> {
-    std::fs::metadata(dir).and_then(|m| m.modified()).ok()
+/// What a look at a folder tells: its time, and which folder it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    pub modified: SystemTime,
+    /// The folder itself (its inode on Unix, its creation time
+    /// elsewhere): another folder at the same path has another one.
+    pub id: u128,
+}
+
+impl From<SystemTime> for Stamp {
+    fn from(modified: SystemTime) -> Self {
+        Stamp { modified, id: 0 }
+    }
+}
+
+#[cfg(unix)]
+fn identity(m: &std::fs::Metadata) -> u128 {
+    use std::os::unix::fs::MetadataExt;
+    (u128::from(m.dev()) << 64) | u128::from(m.ino())
+}
+
+#[cfg(not(unix))]
+fn identity(m: &std::fs::Metadata) -> u128 {
+    m.created()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos())
+}
+
+fn stamp(dir: &Path) -> Option<Stamp> {
+    let m = std::fs::metadata(dir).ok()?;
+    Some(Stamp {
+        modified: m.modified().ok()?,
+        id: identity(&m),
+    })
 }
 
 impl DirWatch {
@@ -45,15 +83,16 @@ impl DirWatch {
     /// A folder seen for the first time is only noted: it is new because
     /// a reload just walked it.
     pub fn poll(&mut self, dirs: &[PathBuf], now: Instant) -> bool {
-        self.poll_with(dirs, now, mtime)
+        self.poll_with(dirs, now, stamp)
     }
 
-    /// [`DirWatch::poll`], each folder's time told by `stat`.
+    /// [`DirWatch::poll`], each folder's time and identity told by
+    /// `stat`.
     pub fn poll_with(
         &mut self,
         dirs: &[PathBuf],
         now: Instant,
-        stat: impl Fn(&Path) -> Option<SystemTime>,
+        stat: impl Fn(&Path) -> Option<Stamp>,
     ) -> bool {
         if self
             .last_poll
@@ -113,7 +152,7 @@ mod tests {
     #[test]
     fn a_missing_folder_coming_back_is_a_change() {
         let back: RefCell<bool> = RefCell::new(false);
-        let stat = |_: &Path| back.borrow().then_some(SystemTime::UNIX_EPOCH);
+        let stat = |_: &Path| back.borrow().then_some(SystemTime::UNIX_EPOCH.into());
         let dirs = vec![PathBuf::from("/mnt/films")];
         let mut w = DirWatch::default();
         let t = Instant::now();
@@ -129,7 +168,7 @@ mod tests {
     #[test]
     fn a_change_is_followed_by_one_reload_once_quiet() {
         let times: RefCell<HashMap<PathBuf, SystemTime>> = RefCell::default();
-        let stat = |d: &Path| times.borrow().get(d).copied();
+        let stat = |d: &Path| times.borrow().get(d).copied().map(Stamp::from);
         let set = |d: &str, secs: u64| {
             times.borrow_mut().insert(
                 PathBuf::from(d),
@@ -187,9 +226,47 @@ mod tests {
         assert!(!w.poll_with(&dirs, t0 + POLL_EVERY, stat), "seen now");
     }
 
+    /// The same path and time, another folder: a copy restored with its
+    /// times kept in place of the deleted one is a change.
+    #[test]
+    fn a_folder_made_again_with_the_same_time_is_a_change() {
+        let id: RefCell<u128> = RefCell::new(1);
+        let stat = |_: &Path| {
+            Some(Stamp {
+                modified: SystemTime::UNIX_EPOCH,
+                id: *id.borrow(),
+            })
+        };
+        let dirs = vec![PathBuf::from("/s/show")];
+        let mut w = DirWatch::default();
+        let t = Instant::now();
+        assert!(!w.poll_with(&dirs, t, stat));
+        assert!(!w.poll_with(&dirs, t + POLL_EVERY, stat), "the same one");
+        *id.borrow_mut() = 2;
+        let t = t + 2 * POLL_EVERY;
+        assert!(!w.poll_with(&dirs, t, stat), "seen, waiting for quiet");
+        assert!(w.poll_with(&dirs, t + DEBOUNCE, stat));
+    }
+
     #[test]
     fn a_real_folder_is_stat_ed() {
-        assert!(mtime(&std::env::temp_dir()).is_some());
-        assert!(mtime(Path::new("/remuled-no-such-folder")).is_none());
+        let tmp = std::env::temp_dir();
+        assert!(stamp(&tmp).is_some());
+        assert!(stamp(Path::new("/remuled-no-such-folder")).is_none());
+        // A folder of our own, which nothing else changes meanwhile.
+        let d = tmp.join(format!("remuled-dir-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir(&d).unwrap();
+        let first = stamp(&d).unwrap();
+        assert_eq!(stamp(&d), Some(first), "the same folder");
+        // A folder made again at its path is another folder.
+        std::fs::rename(&d, d.with_extension("old")).unwrap();
+        std::fs::create_dir(&d).unwrap();
+        let again = stamp(&d).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(d.with_extension("old"));
+        if cfg!(unix) {
+            assert_ne!(first.id, again.id);
+        }
     }
 }

@@ -4600,6 +4600,7 @@ dependencies = [
 name = "remule-gui"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "ed2k-formats",
  "ed2k-types",
  "eframe",

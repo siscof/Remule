@@ -1142,8 +1142,7 @@ async fn remule_gui_s_requests_against_a_running_daemon() {
             .find(|x| x.title == "Books")
             .unwrap()
             .index;
-        c.download_search_results(&[book.hash], books as u8)
-            .unwrap();
+        c.download_search_results(&[book.hash], books).unwrap();
         until(&mut c, "the result in the queue", &|c| {
             c.download_queue()
                 .unwrap()
@@ -2517,4 +2516,22 @@ fn double_encoded_names_are_repaired() {
     list.begin(&plan, Some(7), now);
     list.kad_result(7, keyword(5, "cafÃ©.avi", 4));
     assert_eq!(list.results()[0].name, "café.avi");
+}
+
+/// A search result downloaded into a category past 255 keeps it: the index
+/// is 32 bits, as part.met and the EC wire carry it (aMule-org #3034).
+#[test]
+fn a_search_result_keeps_a_category_past_255() {
+    use crate::ec_search::Searches;
+    let mut s = Searches::default();
+    let mut l = SearchList::default();
+    local(&mut l, Instant::now());
+    s.insert_by_id(9, l);
+    s.server_results(vec![result(1, "a.avi", 1000, 3, 1)]);
+    let dl = Packet::new(EC_OP_DOWNLOAD_SEARCH_RESULT)
+        .with(Tag::hash(EC_TAG_PARTFILE, [1; 16]).with(Tag::int(EC_TAG_PARTFILE_CAT, 257)));
+    let (p, todo) = crate::ec_search::downloads(&dl, &s);
+    assert_eq!(p.opcode, EC_OP_STRINGS);
+    assert_eq!(todo.len(), 1);
+    assert_eq!(todo[0].category, 257);
 }

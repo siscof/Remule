@@ -121,7 +121,18 @@ pub fn obfuscation_status(hello: Option<&Hello>, obfuscated: bool) -> u8 {
 }
 
 /// `GetDownloadState`, as far as the queue tells it.
-fn download_state(p: &SourcePeer) -> u8 {
+fn download_state(p: &SourcePeer, now: std::time::Instant) -> u8 {
+    use remule_core::download_queue::contact_route as cr;
+    // A callback asked for and not come yet: waited for as aMule waits
+    // (`DS_WAITCALLBACK`, `DS_WAITCALLBACKKAD`, `DS_LOWTOLOWIP`), so the
+    // list can name its route (aMule-org #2495).
+    if p.awaiting_callback(now) {
+        return match p.contact_route & cr::ROUTE_MASK {
+            cr::KAD_BUDDY => ds::WAITCALLBACKKAD,
+            cr::SERVER_HOLE_PUNCH | cr::NATT => ds::LOWTOLOWIP,
+            _ => ds::WAITCALLBACK,
+        };
+    }
     match (p.session, p.state) {
         (Some(State::Downloading), _) => ds::DOWNLOADING,
         (Some(State::ReqHashSet), _) => ds::REQHASHSET,
@@ -226,6 +237,7 @@ impl ClientIds {
                 os_info: v.os_info.clone().unwrap_or_default(),
                 upload_parts: v.up_parts.clone(),
                 up_complete_sources: v.up_complete_sources,
+                connection_route: v.connection_route,
                 ..Default::default()
             };
             if let Some(h) = &v.hello {
@@ -254,8 +266,11 @@ impl ClientIds {
                 next_requested_part: p.next_requested_part,
                 last_downloading_part: p.last_downloading_part,
                 down_speed: p.transferred_down.saturating_sub(before),
-                state: download_state(&p),
+                state: download_state(&p, std::time::Instant::now()),
                 from: source_from(p.origin),
+                from_mask: p.origins,
+                contact_route: p.contact_route,
+                connection_route: p.connection_route,
                 request_file: (files.download)(&p.file),
                 remote_filename: p.file_name.clone().unwrap_or_default(),
                 old_remote_rank: p.old_remote_rank.unwrap_or(0),

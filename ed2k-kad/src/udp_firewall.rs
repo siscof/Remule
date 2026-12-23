@@ -82,16 +82,47 @@ struct Used {
     current_round: bool,
 }
 
-/// The external port (`CPrefs::SetExternKadPort`, `FindExternKadPort`).
+/// An answer vouches for the external port this long, in seconds; Kad
+/// asks every minute while it uses the port (aMule-org #2749,
+/// `CExternKadPort::kFreshMs`).
+pub const EXTERNAL_PORT_FRESH: u64 = 5 * 60;
+
+/// What a `KADEMLIA2_PONG` did to the external port
+/// (`CExternKadPort::EAnswer`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortAnswer {
+    /// This IP already answered in this measurement.
+    Repeated,
+    /// A measurement answer that settles nothing yet.
+    Pending,
+    /// Two answers agree: the port is set.
+    Agreed,
+    /// Three answers, all different: no port.
+    Unreliable,
+    /// The measured port, again.
+    Confirmed,
+    /// Another port than the measured one: measuring again.
+    Moved,
+    /// No measurement and no port to check.
+    Ignored,
+}
+
+/// The external port (`CExternKadPort`, aMule-org #2749): a measurement
+/// asks up to three contacts, and two equal answers set the port. Once
+/// measured, each answer checks it; another port means our NAT moved the
+/// mapping, and that answer starts a new measurement, the old port kept
+/// until two answers agree.
 #[derive(Debug, Clone, Default)]
 pub struct ExternalPort {
     ips: Vec<u32>,
     ports: Vec<u16>,
     port: Option<u16>,
+    checked_at: Option<u64>,
 }
 
 impl ExternalPort {
-    /// `FindExternKadPort(reset)`: still looking? (`reset` starts over.)
+    /// `FindExternKadPort(reset)`: still looking? (`reset` starts over,
+    /// the port kept until the new measurement agrees on one.)
     pub fn finding(&mut self, reset: bool) -> bool {
         if reset {
             self.ips.clear();
@@ -100,26 +131,61 @@ impl ExternalPort {
         self.ips.len() < EXTERNAL_PORT_ASK_IPS
     }
 
-    /// `SetExternKadPort`: a port a node saw us at (`KADEMLIA2_PONG`); two
-    /// alike out of three IPs settle it.
-    pub fn vote(&mut self, port: u16, from_ip: u32) {
-        if !self.finding(false) || self.ips.contains(&from_ip) {
-            return;
+    /// `CExternKadPort::Answer`: a port the node at `from_ip` saw us at
+    /// (`KADEMLIA2_PONG`).
+    pub fn answer(&mut self, port: u16, from_ip: u32, now: u64) -> PortAnswer {
+        if self.finding(false) {
+            return self.measure(port, from_ip, now);
+        }
+        match self.port {
+            None => PortAnswer::Ignored,
+            Some(p) if p == port => {
+                self.checked_at = Some(now);
+                PortAnswer::Confirmed
+            }
+            Some(_) => {
+                self.checked_at = None;
+                self.finding(true);
+                self.measure(port, from_ip, now);
+                PortAnswer::Moved
+            }
+        }
+    }
+
+    fn measure(&mut self, port: u16, from_ip: u32, now: u64) -> PortAnswer {
+        if self.ips.contains(&from_ip) {
+            return PortAnswer::Repeated;
         }
         self.ips.push(from_ip);
         if self.ports.contains(&port) {
             self.port = Some(port);
+            self.checked_at = Some(now);
+            // Ends the measurement even when fewer than three were asked.
             while self.ips.len() < EXTERNAL_PORT_ASK_IPS {
                 self.ips.push(0);
             }
-            return;
+            return PortAnswer::Agreed;
         }
         self.ports.push(port);
+        if !self.finding(false) {
+            self.port = None;
+            return PortAnswer::Unreliable;
+        }
+        PortAnswer::Pending
     }
 
     /// `GetExternalKadPort` (none while unknown or unreliable).
     pub fn get(&self) -> Option<u16> {
         self.port
+    }
+
+    /// `IsFresh`: the port, when an answer vouched for it within
+    /// [`EXTERNAL_PORT_FRESH`].
+    pub fn fresh(&self, now: u64) -> Option<u16> {
+        self.port.filter(|_| {
+            self.checked_at
+                .is_some_and(|t| now >= t && now - t < EXTERNAL_PORT_FRESH)
+        })
     }
 }
 
@@ -151,6 +217,14 @@ pub struct UdpFirewallTester {
 }
 
 impl UdpFirewallTester {
+    /// The check done, reached on the external port when `external`.
+    #[cfg(test)]
+    pub(crate) fn set_done(&mut self, external: bool) {
+        self.finished = CLIENTS_TO_ASK;
+        self.running = 0;
+        self.use_external_port = external;
+    }
+
     /// `IsFWCheckUDPRunning`
     pub fn is_running(&self) -> bool {
         self.finished < CLIENTS_TO_ASK
@@ -399,22 +473,54 @@ mod tests {
     fn the_external_port_takes_two_of_three() {
         let mut e = ExternalPort::default();
         assert!(e.finding(false));
-        e.vote(5000, ip(1));
-        e.vote(5000, ip(1)); // the same IP counts once
+        assert_eq!(e.answer(5000, ip(1), 0), PortAnswer::Pending);
+        // The same IP counts once.
+        assert_eq!(e.answer(5000, ip(1), 0), PortAnswer::Repeated);
         assert_eq!(e.get(), None);
-        e.vote(6000, ip(2));
+        e.answer(6000, ip(2), 0);
         assert_eq!(e.get(), None);
-        e.vote(5000, ip(3));
+        assert_eq!(e.answer(5000, ip(3), 0), PortAnswer::Agreed);
         assert_eq!(e.get(), Some(5000));
         assert!(!e.finding(false));
         // Three disagreeing: done, unknown.
         let mut e = ExternalPort::default();
         for (p, n) in [(1, 1), (2, 2), (3, 3)] {
-            e.vote(p, ip(n));
+            e.answer(p, ip(n), 0);
         }
         assert!(!e.finding(false));
         assert_eq!(e.get(), None);
         assert!(e.finding(true));
+    }
+
+    /// aMule-org #2749: answers keep the port fresh, and it goes stale 5
+    /// minutes after the last; another port starts a new measurement, and
+    /// one wrong answer cannot move the port: two that agree do.
+    #[test]
+    fn the_external_port_is_kept_fresh_and_follows_a_moved_mapping() {
+        let mut e = ExternalPort::default();
+        assert_eq!(e.answer(5000, ip(9), 0), PortAnswer::Pending);
+        assert_eq!(e.answer(5000, ip(8), 10), PortAnswer::Agreed);
+        assert_eq!(e.fresh(10 + EXTERNAL_PORT_FRESH - 1), Some(5000));
+        assert_eq!(e.fresh(10 + EXTERNAL_PORT_FRESH), None, "stale");
+        assert_eq!(e.answer(5000, ip(1), 400), PortAnswer::Confirmed);
+        assert_eq!(e.fresh(400 + 60), Some(5000));
+        // The NAT moved the mapping: measuring again, the old port kept.
+        assert_eq!(e.answer(7000, ip(2), 460), PortAnswer::Moved);
+        assert!(e.finding(false));
+        assert_eq!(e.get(), Some(5000));
+        assert_eq!(e.fresh(460), None, "no longer vouched for");
+        // A second contact that disagrees does not move it either.
+        assert_eq!(e.answer(5000, ip(3), 475), PortAnswer::Pending);
+        assert_eq!(e.get(), Some(5000));
+        assert_eq!(e.answer(7000, ip(4), 490), PortAnswer::Agreed);
+        assert_eq!(e.get(), Some(7000));
+        assert_eq!(e.fresh(490), Some(7000));
+        // Nothing measured: nothing to check.
+        let mut e = ExternalPort::default();
+        for (p, n) in [(1, 1), (2, 2), (3, 3)] {
+            e.answer(p, ip(n), 0);
+        }
+        assert_eq!(e.answer(1, ip(4), 0), PortAnswer::Ignored);
     }
 
     #[test]

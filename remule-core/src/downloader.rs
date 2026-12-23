@@ -275,6 +275,12 @@ pub enum Command {
         /// The NAT-T transports its `0x51` declared.
         transports: u8,
     },
+    /// A node we serve refreshed its request (`ed2k_kad::Event::BuddyRefresh`).
+    BuddyRefresh {
+        user_hash: Md4Hash,
+        kad: SocketAddrV4,
+        transports: u8,
+    },
     /// A callback request for a buddy came over Kad
     /// (`ed2k_kad::Event::CallbackRequest`).
     BuddyCallback {
@@ -1515,7 +1521,7 @@ pub async fn run_with(
                     }
                     Some(Command::HolePunchDialBack { udp, hash, crypt }) => match uploader.as_mut() {
                         Some(up) if !queue.refuses(udp.ip(), now) => {
-                            up.answer_direct_callback(udp, hash, crypt, now, &mut || queue.new_conn_id(), true)
+                            up.answer_direct_callback(udp, hash, crypt, now, &mut || queue.new_conn_id(), true, crate::download_queue::connection_route::SERVER_HOLE_PUNCH)
                         }
                         _ => Vec::new(),
                     },
@@ -1654,6 +1660,10 @@ pub async fn run_with(
                     Some(Command::BuddyRequest { buddy_id, user_hash, tcp, transports }) => {
                         buddies.expect(buddy_id, user_hash, *tcp.ip(), transports, now)
                     }
+                    Some(Command::BuddyRefresh { user_hash, kad, transports }) => {
+                        buddies.refresh(user_hash, kad, transports);
+                        Vec::new()
+                    }
                     Some(Command::ServerCallback { addr, user_hash, crypt_options }) => {
                         match (uploader.as_mut(), server_callback(&queue, addr, user_hash, crypt_options, now)) {
                             (Some(up), Some((hash, crypt))) => up.answer_direct_callback(
@@ -1663,6 +1673,7 @@ pub async fn run_with(
                                 now,
                                 &mut || queue.new_conn_id(),
                                 false,
+                                crate::download_queue::connection_route::ANSWERED_SERVER_CALLBACK,
                             ),
                             _ => Vec::new(),
                         }
@@ -1695,7 +1706,7 @@ pub async fn run_with(
                                 {
                                     direct_callbacks.insert(*from.ip(), now);
                                     let addr = SocketAddrV4::new(*from.ip(), tcp_port);
-                                    up.answer_direct_callback(addr.into(), user_hash, connect_options, now, &mut || queue.new_conn_id(), false)
+                                    up.answer_direct_callback(addr.into(), user_hash, connect_options, now, &mut || queue.new_conn_id(), false, crate::download_queue::connection_route::ANSWERED_DIRECT_CALLBACK)
                                 }
                                 _ => Vec::new(),
                             }

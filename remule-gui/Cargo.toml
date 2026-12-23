@@ -14,6 +14,8 @@ ed2k-formats = { path = "../ed2k-formats" }
 eframe = { version = "0.29", features = ["persistence"] }
 egui_extras = "0.29"
 egui_plot = "0.29"
+# The clipboard read once on activation (aMule-org #3008); eframe has it already.
+arboard = { version = "3", default-features = false }
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]

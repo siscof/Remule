@@ -56,7 +56,8 @@ fn the_tree_is_amules_nodes_in_amules_order() {
             "Kad receiver keys",
             "Servers",
             "Shared Files",
-            "Kad Buddies"
+            "Kad Buddies",
+            "Diagnostics"
         ]
     );
     // Transfer's children by their sort IDs, highest first.
@@ -105,8 +106,10 @@ fn the_tree_is_amules_nodes_in_amules_order() {
         ]
     );
     assert_eq!(nodes(find(&t, "kad_receiver_keys").unwrap()).len(), 7);
-    assert_eq!(nodes(find(&t, "kad_buddies_serving").unwrap()).len(), 15);
-    assert_eq!(nodes(find(&t, "kad_buddies_own").unwrap()).len(), 10);
+    // aMule-org's 16, the NAT-T requests among them.
+    assert_eq!(nodes(find(&t, "kad_buddies_serving").unwrap()).len(), 16);
+    // aMule-org's 11, the searches held among them.
+    assert_eq!(nodes(find(&t, "kad_buddies_own").unwrap()).len(), 11);
     // Averages over nothing, and the time since a first transfer that
     // never happened, are hidden.
     for hidden in ["upload_avg_time", "since_first_transfer", "shared_avg_size"] {
@@ -354,9 +357,48 @@ fn clients_and_source_origins_are_counted() {
         ],
         found_sources: 4,
         source_origins: vec![(1, 3), (3, 1), (4, 0), (6, 0)],
+        sources_gained_origin: 2,
         ..Default::default()
     };
     let t = tree(&d, 0);
+    // aMule-org #2501: beside Found Sources, not among its children.
+    assert_eq!(val(find(&t, "sources_gained_origin").unwrap()).as_int(), 2);
+    // aMule-org #2500: Diagnostics, what we published.
+    let d2 = TreeData {
+        shared_count: 4,
+        publishing: remule_core::publish::PublishStats {
+            offered_now: 1,
+            offer_lists: 2,
+            files_offered: 5,
+            kad_lookups: 7,
+        },
+        ..Default::default()
+    };
+    let t2 = tree(&d2, 0);
+    let p = find(&t2, "publishing").unwrap();
+    assert_eq!(labels(p), ["Kad Sources", "eD2k Server"]);
+    assert_eq!(
+        val(find(&t2, "publishing_kad_lookups").unwrap()).as_int(),
+        7
+    );
+    assert_eq!(
+        val(find(&t2, "publishing_ed2k_files_offered").unwrap()).as_int(),
+        5
+    );
+    let share = val(find(&t2, "publishing_ed2k_offered_share").unwrap());
+    assert_eq!(share.as_double(), 25.0);
+    // Diagnostics, the source requests peers sent us.
+    let x = find(&t, "source_exchange").unwrap();
+    assert_eq!(labels(x).len(), 10);
+    assert_eq!(labels(x)[0], "Requests Received: %s");
+    // aMule-org #2491: and how sources were reached past a failed route.
+    let r = find(&t, "source_routes").unwrap();
+    assert_eq!(labels(r).len(), 4);
+    assert_eq!(labels(r)[0], "Next Route Tried After a Failed One: %s");
+    assert_eq!(
+        val(find(&t, "source_exchange_too_soon").unwrap()).as_int(),
+        0
+    );
     let clients = find(&t, "clients").unwrap();
     assert_eq!(
         labels(clients),
@@ -541,6 +583,7 @@ fn kad_buddies_are_counted() {
         ("kad_buddies_offers_sent", 12, plain),
         ("kad_buddies_requests_refused", 13 + 14 + 58, plain),
         ("kad_buddies_requests_rate_limited", 15, plain),
+        ("kad_buddies_requests_natt", 61, plain),
         ("kad_buddies_offers_unused", 31 + 32 + 59 + 60, plain),
         ("kad_buddies_served_started", 33, plain),
         ("kad_buddies_served_timed_out", 35, plain),
@@ -556,6 +599,7 @@ fn kad_buddies_are_counted() {
         ("kad_buddies_reasks_dropped", 43 + 44 + 45 + 56, plain),
         ("kad_buddies_busiest_minute", 46, bytes),
         ("kad_buddies_own_searches", 18, plain),
+        ("kad_buddies_own_searches_held", 3, plain),
         ("kad_buddies_own_requests_sent", 19, plain),
         ("kad_buddies_own_offers_received", 20, plain),
         ("kad_buddies_own_connect_failures", 48, plain),
@@ -569,6 +613,32 @@ fn kad_buddies_are_counted() {
         let v = val(find(&t, key).unwrap());
         assert_eq!((v.as_int(), typ(v)), (want, ty), "{key}");
     }
+    // The NAT-T requests come after the refused ones, as aMule-org's
+    // `kadBuddyRows` has them.
+    let serving = find(&t, "kad_buddies_serving").unwrap();
+    let keys: Vec<String> = nodes(serving)
+        .iter()
+        .take(6)
+        .map(|c| c.child_str(EC_TAG_STAT_NODE_KEY))
+        .collect();
+    assert_eq!(
+        keys[3..],
+        [
+            "kad_buddies_requests_refused",
+            "kad_buddies_requests_natt",
+            "kad_buddies_requests_rate_limited"
+        ]
+    );
+    let own = find(&t, "kad_buddies_own").unwrap();
+    let keys: Vec<String> = nodes(own)
+        .iter()
+        .take(2)
+        .map(|c| c.child_str(EC_TAG_STAT_NODE_KEY))
+        .collect();
+    assert_eq!(
+        keys,
+        ["kad_buddies_own_searches", "kad_buddies_own_searches_held"]
+    );
 }
 
 /// A stopped Kad node's buddy counts are added to the running one's; the

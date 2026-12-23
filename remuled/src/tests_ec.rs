@@ -212,6 +212,9 @@ fn busy() -> Status {
         connections: 3,
         sources: 9,
         source_origins: Vec::new(),
+        sources_gained_origin: 0,
+        source_exchange: Default::default(),
+        source_routes: Default::default(),
         upload_queue: 0,
         banned: 0,
         kad_receiver_keys: Default::default(),
@@ -1584,6 +1587,7 @@ pub(crate) fn buddy_status() -> ec::BuddyStatus {
             requests_refused_full: 14,
             requests_refused_same_ip: 58,
             requests_rate_limited: 15,
+            requests_natt: 61,
             callbacks_rate_limited: 16,
             callback_requests_peak: 17,
             searches: 18,
@@ -1600,6 +1604,8 @@ pub(crate) fn buddy_status() -> ec::BuddyStatus {
                 offers_duplicate: 59,
                 offers_evicted: 60,
                 served_started: 33,
+                served_refreshed: 0,
+                relays_for_departed: 0,
                 served_ended: 34,
                 served_timed_out: 35,
                 served_ended_ms: 36_000,
@@ -2014,4 +2020,38 @@ fn a_waiting_sources_next_ask_is_told() {
     assert!(ec::client_tag(&c, EC_DETAIL_FULL)
         .child(EC_TAG_CLIENT_NEXT_ASK_AT)
         .is_none());
+}
+
+/// aMule-org #2497: a source's channels go with it, one bit per
+/// `ESourceFrom`.
+#[test]
+fn a_sources_channels_are_told() {
+    let c = ec::Client {
+        ecid: 4,
+        source: Some(ec::SourceSide {
+            from: ec::sf::LOCAL_SERVER,
+            from_mask: (1 << ec::sf::LOCAL_SERVER) | (1 << ec::sf::KADEMLIA),
+            contact_route: 0x14,
+            connection_route: 0x51,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let t = ec::client_tag(&c, EC_DETAIL_FULL);
+    assert_eq!(
+        t.child_int(EC_TAG_CLIENT_FROM),
+        u64::from(ec::sf::LOCAL_SERVER)
+    );
+    assert_eq!(t.child_int(EC_TAG_CLIENT_FROM_MASK), 0b1010);
+    // Its contact route, packed (aMule-org #2495).
+    assert_eq!(t.child_int(EC_TAG_CLIENT_CONTACT_ROUTE), 0x14);
+    // And how its connection came about (aMule-org #2561): its upload
+    // side's while it has one.
+    assert_eq!(t.child_int(EC_TAG_CLIENT_CONNECTION_ROUTE), 0x51);
+    let up = ec::Client {
+        connection_route: 0x0a,
+        ..c.clone()
+    };
+    let t = ec::client_tag(&up, EC_DETAIL_FULL);
+    assert_eq!(t.child_int(EC_TAG_CLIENT_CONNECTION_ROUTE), 0x0a);
 }

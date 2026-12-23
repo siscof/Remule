@@ -17,8 +17,10 @@ use ed2k_codec::io::{LenField, StrEncoding};
 use ed2k_codec::tag::{read_kad_list, write_kad_list};
 use ed2k_codec::{Reader, Tag, TagName, TagValue, Writer};
 use ed2k_types::kad::{
-    KADEMLIAMAXENTRIES, KADEMLIAMAXINDEX, KADEMLIAMAXNOTES, KADEMLIAMAXNOTESPERFILE,
-    KADEMLIAMAXSOURCEPERFILE, KADEMLIAMAXSOURCES, KADEMLIAREPUBLISHTIMEK, KADEMLIAREPUBLISHTIMES,
+    KADEMLIAMAXENTRIES, KADEMLIAMAXINDEX, KADEMLIAMAXKEYWORDEXTRABYTES, KADEMLIAMAXKEYWORDNAMELEN,
+    KADEMLIAMAXKEYWORDNAMESLEN, KADEMLIAMAXKEYWORDSTRLEN, KADEMLIAMAXNOTES,
+    KADEMLIAMAXNOTESPERFILE, KADEMLIAMAXSOURCEPERFILE, KADEMLIAMAXSOURCES,
+    KADEMLIAMINKEYWORDEXTRABYTES, KADEMLIAREPUBLISHTIMEK, KADEMLIAREPUBLISHTIMES,
 };
 use ed2k_types::tags::kad as tag;
 use ed2k_types::UInt128;
@@ -75,7 +77,8 @@ pub struct Entry {
     pub lifetime: u64,
     /// `m_bSource`: a source entry carrying a `TAG_SOURCETYPE`.
     pub is_source: bool,
-    /// Bytes of tags we keep without knowing them (sources only).
+    /// Bytes of tags we keep without knowing them: index-wide for a
+    /// source, within its own budget for a keyword entry.
     pub extra_tag_bytes: u32,
     pub names: Vec<FileName>,
     pub tags: Vec<Tag>,
@@ -185,6 +188,27 @@ pub struct KeyEntry {
 /// Publishers per /24 across the index.
 type Tracking = HashMap<u32, u32>;
 
+/// `HasRoomForName`: whether `name` fits in the limits for one name and
+/// for all names of an entry with `names` (aMule-org #1870).
+fn room_for_name(names: &[FileName], name: &str) -> bool {
+    let len = name.chars().count();
+    let total = len + names.iter().map(|n| n.name.chars().count()).sum::<usize>();
+    len <= KADEMLIAMAXKEYWORDNAMELEN && total <= KADEMLIAMAXKEYWORDNAMESLEN
+}
+
+/// The known text tags of a keyword entry, each kept once.
+const KEYWORD_TEXT_TAGS: [&[u8]; 6] = [
+    tag::FILETYPE,
+    tag::FILEFORMAT,
+    tag::MEDIA_ARTIST,
+    tag::MEDIA_ALBUM,
+    tag::MEDIA_TITLE,
+    tag::MEDIA_CODEC,
+];
+
+/// The known number tags of a keyword entry, each kept once.
+const KEYWORD_NUMBER_TAGS: [&[u8]; 3] = [tag::SOURCES, tag::MEDIA_LENGTH, tag::MEDIA_BITRATE];
+
 fn track(map: &mut Tracking, ip: u32, up: bool) {
     let k = ip & 0xFFFF_FF00;
     let n = map.entry(k).or_insert(0);
@@ -203,6 +227,52 @@ impl KeyEntry {
         KeyEntry {
             entry,
             ..Default::default()
+        }
+    }
+
+    /// `AddPublishedTag`: a tag of a published or saved entry, within the
+    /// `KADEMLIAMAXKEYWORD*` limits (aMule-org #1870). `bytes` is its size
+    /// as sent. A name too long is not taken, and an entry without one is
+    /// not stored.
+    pub fn add_published_tag(&mut self, t: Tag, bytes: u32) {
+        let e = &mut self.entry;
+        if t.name.is(tag::FILENAME) {
+            let s = t.as_str().unwrap_or_default();
+            if e.common_name().is_empty() && room_for_name(&e.names, s) {
+                e.set_name(s);
+            }
+            return;
+        }
+        let text = KEYWORD_TEXT_TAGS.iter().any(|n| t.name.is(n));
+        let number = KEYWORD_NUMBER_TAGS.iter().any(|n| t.name.is(n));
+        let keep = if text || number {
+            // Known tags skip the extra budget, so each is kept once: the
+            // first usable one.
+            let usable = if text {
+                t.as_str()
+                    .is_some_and(|s| s.chars().count() <= KADEMLIAMAXKEYWORDSTRLEN)
+            } else {
+                t.as_int().is_some()
+            };
+            usable
+                && !e
+                    .tags
+                    .iter()
+                    .any(|k| k.name.as_bytes() == t.name.as_bytes())
+        } else {
+            // A small tag takes more memory than its size as sent.
+            let counted = bytes.max(KADEMLIAMINKEYWORDEXTRABYTES);
+            let keep = e.extra_tag_bytes + counted <= KADEMLIAMAXKEYWORDEXTRABYTES;
+            // Once one does not fit, the budget is spent.
+            e.extra_tag_bytes = if keep {
+                e.extra_tag_bytes + counted
+            } else {
+                KADEMLIAMAXKEYWORDEXTRABYTES
+            };
+            keep
+        };
+        if keep {
+            e.add_tag(t);
         }
     }
 
@@ -324,6 +394,11 @@ impl KeyEntry {
                 };
                 let names = &mut self.entry.names;
                 let push = |names: &mut Vec<FileName>, n: FileName| {
+                    // The stored names come first and fit, so only the
+                    // new one can be dropped (aMule-org #1870).
+                    if !room_for_name(names, &n.name) {
+                        return;
+                    }
                     if names.len() < MAX_FILENAMES {
                         names.push(n);
                     } else if let Some(w) = names.iter_mut().min_by_key(|x| x.popularity) {
@@ -469,6 +544,12 @@ impl Index {
 
     /// How many AICH hashes each stored publication of `source` under
     /// `key` carries.
+    /// Counts the index as holding `n` keyword entries.
+    #[cfg(test)]
+    pub(crate) fn set_keyword_total(&mut self, n: u32) {
+        self.total_keywords = n;
+    }
+
     #[cfg(test)]
     pub(crate) fn aich_counts(&self, key: UInt128, source: UInt128) -> Vec<u16> {
         self.keywords
@@ -484,6 +565,12 @@ impl Index {
 
     // ------------------------------------------------------------ adding
 
+    /// `IsKeywordIndexFull`: no room for another keyword entry, though
+    /// one already kept is still refreshed (aMule-org #1870).
+    pub fn keyword_index_full(&self) -> bool {
+        self.total_keywords >= KADEMLIAMAXENTRIES
+    }
+
     /// `AddKeyword`: whether it was stored, and the load to report (0..=100).
     pub fn add_keyword(
         &mut self,
@@ -498,9 +585,6 @@ impl Index {
             e.release(&mut s.tracking);
             (false, load)
         };
-        if self.total_keywords > KADEMLIAMAXENTRIES {
-            return reject(self, e, 100);
-        }
         if e.entry.size == 0
             || e.entry.common_name().is_empty()
             || e.entry.tag_count() == 0
@@ -509,7 +593,12 @@ impl Index {
             return reject(self, e, 0);
         }
         let max = KADEMLIAMAXINDEX as usize;
+        // A full index still takes the refresh of an entry it has.
+        let full = self.keyword_index_full();
         let Some(by_source) = self.keywords.get_mut(&key) else {
+            if full {
+                return reject(self, e, 100);
+            }
             e.merge(None, &mut self.tracking, now);
             self.keywords
                 .insert(key, BTreeMap::from([(source, VecDeque::from([e]))]));
@@ -527,10 +616,11 @@ impl Index {
                     return reject(self, e, 100);
                 }
                 // An entry of the same size is replaced (and merged).
-                let mut old = list
-                    .iter()
-                    .position(|x| x.entry.size == e.entry.size)
-                    .and_then(|i| list.remove(i));
+                let same = list.iter().position(|x| x.entry.size == e.entry.size);
+                if same.is_none() && full {
+                    return reject(self, e, 100);
+                }
+                let mut old = same.and_then(|i| list.remove(i));
                 e.merge(old.as_mut(), &mut self.tracking, now);
                 match old {
                     Some(mut o) => o.release(&mut self.tracking),
@@ -539,6 +629,7 @@ impl Index {
                 list.push_front(e);
                 (true, load)
             }
+            Some(_) | None if full => reject(self, e, 100),
             Some(list) => {
                 self.total_keywords += 1;
                 e.merge(None, &mut self.tracking, now);
@@ -890,16 +981,17 @@ impl Index {
                     // Saved with no publisher left (aMule before #2771 did):
                     // read past, not kept.
                     let unvouched = e.publishers.as_ref().is_some_and(VecDeque::is_empty);
-                    for t in read_kad_list(&mut r, true)? {
-                        if t.name.is(tag::FILENAME) {
-                            if e.entry.common_name().is_empty() {
-                                e.entry.set_name(t.as_str().unwrap_or_default());
-                            }
-                        } else if t.name.is(tag::FILESIZE) {
+                    // The limits of a publish hold for a saved entry too
+                    // (aMule-org #1870).
+                    for _ in 0..r.u8()? {
+                        let start = r.position();
+                        let t = Tag::read_kad(&mut r, true)?;
+                        let bytes = (r.position() - start) as u32;
+                        if t.name.is(tag::FILESIZE) {
                             e.entry.size = size_of(&t);
                         } else {
                             address_tag(&mut e.entry, &t);
-                            e.entry.add_tag(t);
+                            e.add_published_tag(t, bytes);
                         }
                     }
                     if unvouched {
@@ -987,7 +1079,10 @@ fn read_tracking(
     for _ in 0..n {
         let name = r.string(true, LenField::U16, false)?;
         let popularity = r.u32()?;
-        names.push(FileName { name, popularity });
+        // Older builds saved names of any length (aMule-org #1870).
+        if room_for_name(&names, &name) {
+            names.push(FileName { name, popularity });
+        }
     }
     e.entry.names = names;
     let n = r.u32()?;

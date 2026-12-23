@@ -135,6 +135,7 @@ pub fn add_kad_buddy(a: &mut ed2k_kad::node::BuddyStats, b: &ed2k_kad::node::Bud
     a.requests_refused_full += b.requests_refused_full;
     a.requests_refused_same_ip += b.requests_refused_same_ip;
     a.requests_rate_limited += b.requests_rate_limited;
+    a.requests_natt += b.requests_natt;
     a.callbacks_rate_limited += b.callbacks_rate_limited;
     a.callback_requests_peak = a.callback_requests_peak.max(b.callback_requests_peak);
     a.searches += b.searches;
@@ -243,6 +244,13 @@ pub struct Status {
     pub sources: u32,
     /// The sources by origin (`SF_*`, count), as the statistics show them.
     pub source_origins: Vec<(u8, u64)>,
+    /// Sources that turned up on another channel this session
+    /// (aMule-org #2501).
+    pub sources_gained_origin: u64,
+    /// The source requests peers sent us (aMule-org #2500).
+    pub source_exchange: remule_core::download_queue::SxStats,
+    /// How sources were reached past a failed route (aMule-org #2491).
+    pub source_routes: remule_core::download_queue::RouteStats,
     pub upload_queue: u32,
     pub banned: u32,
     /// The Kad requests that carried the receiver key we gave, and not,
@@ -408,6 +416,9 @@ pub struct Client {
     /// (`GetUpCompleteSourcesCount`).
     pub upload_parts: Option<Vec<bool>>,
     pub up_complete_sources: u16,
+    /// How its upload side's connection came about, while it has one
+    /// (aMule-org #2561); the download side's is the source's.
+    pub connection_route: u8,
     /// `GetCreditRatio`, in thousandths (1000 to 10000).
     pub credit_ratio_milli: u32,
     /// [`us`]: [`us::UPLOADING`] for an upload slot.
@@ -472,6 +483,15 @@ pub struct SourceSide {
     pub state: u8,
     /// `ESourceFrom`.
     pub from: u8,
+    /// Every channel it was seen on, one bit per `ESourceFrom`
+    /// (aMule-org #2497).
+    pub from_mask: u16,
+    /// How it is being contacted, or was last (`GetContactRoute`,
+    /// `remule_core::download_queue::contact_route`, aMule-org #2495).
+    pub contact_route: u8,
+    /// How its current or last connection came about
+    /// (`GetConnectionRoute`, aMule-org #2561).
+    pub connection_route: u8,
     /// The download it is asked for, by ECID (`GetRequestFile`).
     pub request_file: u32,
     /// What it calls that file (`GetClientFilename`).
@@ -508,8 +528,11 @@ pub mod ds {
     pub const ONQUEUE: u8 = 1;
     pub const CONNECTED: u8 = 2;
     pub const CONNECTING: u8 = 3;
+    pub const WAITCALLBACK: u8 = 4;
+    pub const WAITCALLBACKKAD: u8 = 5;
     pub const REQHASHSET: u8 = 6;
     pub const NONEEDEDPARTS: u8 = 7;
+    pub const LOWTOLOWIP: u8 = 10;
     pub const NONE: u8 = 13;
 }
 
@@ -560,6 +583,19 @@ pub fn client_tag(u: &Client, detail: u8) -> Tag {
         EC_TAG_CLIENT_FROM,
         src.map_or(sf::NONE, |s| s.from).into(),
     ));
+    add(int(
+        EC_TAG_CLIENT_FROM_MASK,
+        src.map_or(0, |s| s.from_mask).into(),
+    ));
+    add(int(
+        EC_TAG_CLIENT_CONTACT_ROUTE,
+        src.map_or(0, |s| s.contact_route).into(),
+    ));
+    // The upload side's connection while it has one, else the source's.
+    let route = Some(u.connection_route)
+        .filter(|r| *r != 0)
+        .unwrap_or_else(|| src.map_or(0, |s| s.connection_route));
+    add(int(EC_TAG_CLIENT_CONNECTION_ROUTE, route.into()));
     let (sip, sport) = u.server.map_or((0, 0), |s| (ip(*s.ip()), s.port()));
     add(int(EC_TAG_CLIENT_SERVER_IP, sip));
     add(int(EC_TAG_CLIENT_SERVER_PORT, sport.into()));

@@ -227,6 +227,21 @@ pub fn client(c: &Peer) -> Details {
         ("Country", c.country.clone()),
         ("Upload", c.upload_state_text().to_owned()),
         ("Download", c.download_state_at(now())),
+        // The route of the last contact, kept past its end (aMule-org
+        // #2495).
+        (
+            "Contact route",
+            c.contact_route
+                .and_then(updates::contact_route_text)
+                .unwrap_or_default()
+                .to_owned(),
+        ),
+        (
+            "Connection",
+            c.connection_route
+                .and_then(updates::connection_route_text)
+                .unwrap_or_default(),
+        ),
         ("File asked for", c.upload_file.clone()),
         ("Their file name", c.remote_filename.clone()),
         ("Queue place", c.waiting_position.to_string()),
@@ -283,7 +298,7 @@ pub fn client(c: &Peer) -> Details {
         ),
         (
             "Found by",
-            updates::source_from_text(c.source_from).to_owned(),
+            updates::origins_text(c.source_origins, c.source_from),
         ),
         // `ColumnUserSharedFiles`, the friend slot, and what it says it
         // can do beyond eMule (`GetModCapabilitiesText`).

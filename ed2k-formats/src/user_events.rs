@@ -56,6 +56,130 @@ impl Event {
     }
 }
 
+/// How a command line is split: by the Unix rules, or on Windows by the
+/// DOS ones, its program path quoted first (`ExternalCommand::Platform`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Unix,
+    Windows,
+}
+
+impl Platform {
+    /// This build's.
+    pub const NATIVE: Platform = if cfg!(windows) {
+        Platform::Windows
+    } else {
+        Platform::Unix
+    };
+}
+
+/// A command split as `platform` splits it: on Windows its unquoted
+/// program path quoted ([`quote_unquoted_program`], the files on disk
+/// asked), then the DOS rules ([`split_dos`]); elsewhere [`split`].
+pub fn split_for(cmd: &str, platform: Platform) -> Vec<String> {
+    match platform {
+        Platform::Unix => split(cmd),
+        Platform::Windows => split_dos(&quote_unquoted_program(cmd, |p| {
+            std::path::Path::new(p).is_file()
+        })),
+    }
+}
+
+/// `wxCmdLineParser::ConvertStringToArgs` with `wxCMD_LINE_SPLIT_DOS`:
+/// words split at blanks, double quotes keep blanks, and a backslash is
+/// itself but before a double quote, which it keeps as one. Single
+/// quotes are nothing special.
+pub fn split_dos(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut quoted = false;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'"') => {
+                chars.next();
+                cur.push('"');
+                in_word = true;
+            }
+            '"' => {
+                quoted = !quoted;
+                in_word = true;
+            }
+            ' ' | '\t' | '\n' | '\r' if !quoted => {
+                if in_word {
+                    out.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        out.push(cur);
+    }
+    out
+}
+
+/// `QuoteUnquotedProgram` (aMule-org #2171): an unquoted program path
+/// with blanks in it, `C:\Program Files\VideoLAN\VLC\vlc.exe`, quoted the
+/// way `CreateProcess` resolves it: the shortest run of words that names
+/// a file (`.exe` implied), and only an absolute one, so nothing is
+/// looked up in the current folder. Commands used to reach
+/// `CreateProcess` unsplit, which found such a path itself.
+pub fn quote_unquoted_program(cmd: &str, is_file: impl Fn(&str) -> bool) -> String {
+    let names = |c: &str| {
+        let has_ext = c
+            .rsplit(['\\', '/'])
+            .next()
+            .is_some_and(|last| last.contains('.'));
+        is_file(c) || (!has_ext && is_file(&format!("{c}.exe")))
+    };
+    let blank = |c: char| c == ' ' || c == '\t';
+    let Some(start) = cmd.find(|c: char| !blank(c)) else {
+        return cmd.to_owned();
+    };
+    if cmd[start..].starts_with('"') {
+        return cmd.to_owned();
+    }
+    let word_end = |from: usize| cmd[from..].find(blank).map(|i| from + i);
+    let Some(mut end) = word_end(start) else {
+        return cmd.to_owned();
+    };
+    if names(&cmd[start..end]) {
+        return cmd.to_owned();
+    }
+    while let Some(next) = cmd[end..].find(|c: char| !blank(c)).map(|i| end + i) {
+        if cmd[next..].starts_with('"') {
+            break;
+        }
+        let stop = word_end(next);
+        let candidate = &cmd[start..stop.unwrap_or(cmd.len())];
+        if is_absolute_windows(candidate) && names(candidate) {
+            return format!(
+                "{}\"{candidate}\"{}",
+                &cmd[..start],
+                stop.map_or("", |s| &cmd[s..])
+            );
+        }
+        match stop {
+            Some(s) => end = s,
+            None => break,
+        }
+    }
+    cmd.to_owned()
+}
+
+/// `C:\...` or `\\server\...`: an absolute Windows path.
+fn is_absolute_windows(p: &str) -> bool {
+    let b = p.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+        || p.starts_with(r"\\")
+}
+
 /// `wxCmdLineParser::ConvertStringToArgs` with `wxCMD_LINE_SPLIT_UNIX`:
 /// words split at blanks; a backslash takes the next character as it is
 /// (but in single quotes); single quotes keep all, double quotes keep all
@@ -227,10 +351,19 @@ fn protected(args: &[String]) -> usize {
 /// the program, nor become an interpreter's code or script, nor follow a
 /// launcher; a NUL anywhere refuses the whole.
 pub fn build(command: &str, values: &[(&str, &str)]) -> Result<Vec<String>, Rejection> {
+    build_for(command, values, Platform::NATIVE)
+}
+
+/// [`build`], the command split as `platform` splits it.
+pub fn build_for(
+    command: &str,
+    values: &[(&str, &str)],
+    platform: Platform,
+) -> Result<Vec<String>, Rejection> {
     if command.contains('\0') {
         return Err(Rejection::EmbeddedNul);
     }
-    let mut args = split(command);
+    let mut args = split_for(command, platform);
     if args.first().is_none_or(|a| a.is_empty()) {
         return Err(Rejection::EmptyCommand);
     }
@@ -300,38 +433,80 @@ mod tests {
         assert_eq!(seconds_to_hm(90_061), "1 days 01:01 hours");
     }
 
+    /// aMule-org #2171: on Windows a command splits the DOS way, its
+    /// backslashes kept, and an unquoted program path with blanks is
+    /// quoted as `CreateProcess` would find it.
+    #[test]
+    fn a_windows_program_path_with_blanks_is_found() {
+        assert_eq!(
+            split_dos(r#""C:\Program Files\VLC\vlc.exe" --x "a \"b\"" 'c d'"#),
+            [
+                r"C:\Program Files\VLC\vlc.exe",
+                "--x",
+                r#"a "b""#,
+                "'c",
+                "d'"
+            ]
+        );
+        let files = [
+            r"C:\Program Files\VideoLAN\VLC\vlc.exe",
+            r"C:\Tools\run.exe",
+        ];
+        let is_file = |p: &str| files.contains(&p);
+        assert_eq!(
+            quote_unquoted_program(r"C:\Program Files\VideoLAN\VLC\vlc.exe --fs %FILE", is_file),
+            r#""C:\Program Files\VideoLAN\VLC\vlc.exe" --fs %FILE"#
+        );
+        // ".exe" implied, as CreateProcess implies it.
+        assert_eq!(
+            quote_unquoted_program(r"C:\Program Files\VideoLAN\VLC\vlc", is_file),
+            r#""C:\Program Files\VideoLAN\VLC\vlc""#
+        );
+        // A first word that names a file, a quoted one and a relative
+        // run are left alone.
+        for kept in [
+            r"C:\Tools\run.exe --x",
+            r#""C:\Program Files\x.exe" a"#,
+            r"Program Files\VideoLAN\VLC\vlc.exe",
+            "",
+        ] {
+            assert_eq!(quote_unquoted_program(kept, is_file), kept);
+        }
+    }
+
     /// Values go into data words only, never as one word split again.
     #[test]
     fn values_go_where_they_may() {
         let v = [("%NAME", "a b; rm -rf ~"), ("%SIZE", "10")];
+        let unix = |c: &str, v: &[(&str, &str)]| build_for(c, v, Platform::Unix);
         assert_eq!(
-            build("notify-send Done %NAME(%SIZE)", &v).unwrap(),
+            unix("notify-send Done %NAME(%SIZE)", &v).unwrap(),
             ["notify-send", "Done", "a b; rm -rf ~(10)"]
         );
-        assert_eq!(build("%NAME", &v), Err(Rejection::ExecutableSubstitution));
+        assert_eq!(unix("%NAME", &v), Err(Rejection::ExecutableSubstitution));
         assert_eq!(
-            build("sh -c %NAME", &v),
+            unix("sh -c %NAME", &v),
             Err(Rejection::InterpreterSubstitution)
         );
         assert_eq!(
-            build("sh -c 'echo \"$1\"' sh %NAME", &v).unwrap()[4],
+            unix("sh -c 'echo \"$1\"' sh %NAME", &v).unwrap()[4],
             "a b; rm -rf ~"
         );
         assert_eq!(
-            build("python3 %NAME", &v),
+            unix("python3 %NAME", &v),
             Err(Rejection::InterpreterSubstitution)
         );
         assert_eq!(
-            build("python3 hook.py %NAME", &v).unwrap()[2],
+            unix("python3 hook.py %NAME", &v).unwrap()[2],
             "a b; rm -rf ~"
         );
         assert_eq!(
-            build("env X=1 run %NAME", &v),
+            unix("env X=1 run %NAME", &v),
             Err(Rejection::InterpreterSubstitution)
         );
-        assert_eq!(build("  ", &v), Err(Rejection::EmptyCommand));
+        assert_eq!(unix("  ", &v), Err(Rejection::EmptyCommand));
         assert_eq!(
-            build("run %NAME", &[("%NAME", "a\0b")]),
+            unix("run %NAME", &[("%NAME", "a\0b")]),
             Err(Rejection::EmbeddedNul)
         );
     }

@@ -254,6 +254,7 @@ impl Egress {
         let s = bind_waiting(|| {
             let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
             exclusive_address_use(&s)?;
+            grow_receive_buffer(&s);
             s.set_nonblocking(true)?;
             s.bind(&at.into())?;
             Ok(s)
@@ -320,6 +321,9 @@ impl Egress {
             s.set_reuse_address(true)?;
         }
         exclusive_address_use(&s)?;
+        if ty == socket2::Type::DGRAM {
+            grow_receive_buffer(&s);
+        }
         s.set_nonblocking(true)?;
         if let Some(name) = &self.interface {
             if let Err(e) = bind_to_interface_v6(&s, name) {
@@ -345,6 +349,42 @@ impl Egress {
                 r => return r.map(|()| s),
             }
         }
+    }
+}
+
+/// The receive buffer a UDP socket asks for (aMule-org #2597): a limit,
+/// not an allocation. The system's own (64 KB on Windows, 208 KB on
+/// Linux) drops a burst that comes while the reader is busy, and uTP
+/// halves its window for each loss.
+pub const UDP_RECEIVE_BUFFER: usize = 4 * 1024 * 1024;
+
+static SMALL_BUFFER_TOLD: AtomicBool = AtomicBool::new(false);
+
+/// Ask for [`UDP_RECEIVE_BUFFER`], and say once when less was granted.
+fn grow_receive_buffer(s: &socket2::Socket) {
+    if let Err(e) = s.set_recv_buffer_size(UDP_RECEIVE_BUFFER) {
+        tracing::debug!("Could not grow the UDP receive buffer: {e}");
+        return;
+    }
+    let got = s.recv_buffer_size().unwrap_or(0);
+    // Linux reports twice what it keeps for data, and grants at most
+    // twice net.core.rmem_max.
+    let kept = if cfg!(target_os = "linux") {
+        got / 2
+    } else {
+        got
+    };
+    if kept < UDP_RECEIVE_BUFFER && !SMALL_BUFFER_TOLD.swap(true, Ordering::Relaxed) {
+        let more = if cfg!(target_os = "linux") {
+            " (net.core.rmem_max gives more)"
+        } else {
+            ""
+        };
+        tracing::info!(
+            "UDP receive buffer: {} KiB of the {} KiB asked{more}.",
+            kept / 1024,
+            UDP_RECEIVE_BUFFER / 1024
+        );
     }
 }
 
@@ -657,6 +697,18 @@ mod tests {
         let again = e.udp(port).await;
         freeing.await.unwrap();
         assert!(again.is_ok(), "{again:?}");
+    }
+
+    /// aMule-org #2597: a UDP socket asks for a 4 MiB receive buffer, and
+    /// gets more than the system's own (Linux grants twice
+    /// net.core.rmem_max, 208 KB by default).
+    #[tokio::test]
+    async fn a_udp_socket_has_a_large_receive_buffer() {
+        let small = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let small = socket2::SockRef::from(&small).recv_buffer_size().unwrap();
+        let u = Egress::default().udp(0).await.unwrap();
+        let got = socket2::SockRef::from(&u).recv_buffer_size().unwrap();
+        assert!(got > small, "{got} not above the default {small}");
     }
 
     #[test]

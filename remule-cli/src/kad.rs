@@ -235,6 +235,7 @@ pub async fn run(a: KadArgs) -> Result<(), String> {
                     // No TCP here: no buddy either way.
                     Event::BuddyOffer { .. }
                     | Event::BuddyRequest { .. }
+                    | Event::BuddyRefresh { .. }
                     | Event::CallbackRequest { .. }
                     | Event::UdpFirewallCheck { .. }
                     | Event::UdpFirewalled(_)

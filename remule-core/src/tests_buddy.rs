@@ -310,10 +310,14 @@ fn a_buddy_we_serve() {
         (s.served_ended, s.served_ended_ms, s.served_timed_out),
         (1, 200_000, 0)
     );
-    // No buddy served now: dropped as such.
-    assert!(b
-        .relay(buddy_id, Md4Hash([5; 16]), asker, None, t1)
-        .is_empty());
+    // No buddy served now: dropped as such, named as one that left
+    // (aMule-org #2443).
+    let a = b.relay(buddy_id, Md4Hash([5; 16]), asker, None, t1);
+    assert!(sent(&a).is_empty());
+    assert!(matches!(
+        &reports(&a)[..],
+        [Report::BuddyRelayForDeparted { left_secs: 0, .. }]
+    ));
     assert_eq!(b.view(t1).stats.callbacks_no_buddy, 1);
 }
 
@@ -754,13 +758,22 @@ fn kad_is_told_the_addresses_buddies_hold() {
     };
     let (ip, hash) = (Ipv4Addr::new(192, 0, 2, 7), Md4Hash([7; 16]));
     let a = b.expect(UInt128::new(7), hash, ip, 0, t0);
-    assert_eq!(taken(&a), [vec![(ip, hash)]]);
+    assert_eq!(taken(&a), [vec![(ip, hash, false)]]);
     // The same node again: nothing new to tell.
     let a = b.expect(UInt128::new(7), hash, ip, 0, t0);
     assert!(taken(&a).is_empty());
-    // Served now: still that address and node.
+    // Served now: that address and node, served (aMule-org #2457).
     let a = b.accept(1, &Hello::amule(hash, 1, 4662, "fw"), ip, t0);
-    assert!(taken(&a).is_empty());
+    assert_eq!(taken(&a), [vec![(ip, hash, true)]]);
+    // Its keyed refresh: its Kad port and transports as it says them now;
+    // another node's, or one at another IP, is not ours to take.
+    let kad = SocketAddrV4::new(ip, 4672);
+    assert_eq!(b.refresh(hash, kad, 0x40), Some((0, 0)));
+    assert_eq!(b.refresh(hash, kad, 0x80), Some((4672, 0x40)));
+    assert_eq!(b.refresh(Md4Hash([8; 16]), kad, 0), None);
+    let elsewhere = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 8), 4672);
+    assert_eq!(b.refresh(hash, elsewhere, 0), None);
+    assert_eq!(b.view(t0).stats.served_refreshed, 2);
     assert_eq!(b.view(t0).served_now, 1);
     // The link ends: free.
     let a = b.closed(1, t0);
@@ -929,4 +942,47 @@ fn requiring_obfuscation_a_callback_waits_for_its_fields() {
     let mut f = linked(true);
     assert!(f.packet(7, plain(), t0).1.is_empty());
     assert_eq!(f.view(t0).stats.own_callbacks_without_fields, 1);
+}
+
+/// aMule-org #2443: a buddy we served that left is remembered, so a
+/// callback request or reask still coming for its BuddyID (either
+/// layout) is counted and named with its address and when it left, at
+/// most ten a minute; an unknown ID is not; after 5 h it is forgotten.
+#[test]
+fn relays_for_a_buddy_that_left_are_named() {
+    let t0 = Instant::now();
+    let mut b = Buddies::new(ours());
+    let fw_ip = Ipv4Addr::new(192, 0, 2, 50);
+    let fw = Hello::amule(Md4Hash([0x33; 16]), 1234, 4662, "firewalled");
+    let buddy_id = UInt128::new(0xABCD_EF01_2345_6789);
+    b.expect(buddy_id, fw.user_hash, fw_ip, 0, t0);
+    b.accept(3, &fw, fw_ip, t0);
+    b.closed(3, t0);
+    let asker = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 4711);
+    let later = t0 + Duration::from_secs(90);
+    let named = |a: &[Action]| {
+        all_reports(a)
+            .into_iter()
+            .filter(|r| matches!(r, Report::BuddyRelayForDeparted { .. }))
+            .collect::<Vec<_>>()
+    };
+    let a = b.relay(other_layout(buddy_id), Md4Hash([5; 16]), asker, None, later);
+    assert_eq!(
+        named(&a),
+        [Report::BuddyRelayForDeparted {
+            addr: SocketAddrV4::new(fw_ip, 4662),
+            what: "callback request",
+            left_secs: 90,
+        }]
+    );
+    assert!(named(&b.relay(UInt128::new(1), Md4Hash([5; 16]), asker, None, later)).is_empty());
+    for _ in 0..12 {
+        b.relay(buddy_id, Md4Hash([5; 16]), asker, None, later);
+    }
+    assert_eq!(b.view(later).stats.relays_for_departed, 13);
+    let a = b.relay(buddy_id, Md4Hash([5; 16]), asker, None, later);
+    assert!(named(&a).is_empty(), "ten a minute logged");
+    let gone = t0 + crate::buddy::DEPARTED_KEPT;
+    b.relay(buddy_id, Md4Hash([5; 16]), asker, None, gone);
+    assert_eq!(b.view(gone).stats.relays_for_departed, 14, "forgotten");
 }

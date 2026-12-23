@@ -1173,11 +1173,14 @@ async fn launch(
 }
 
 /// `Get_EC_Response_Search_Results_Download`.
-fn downloads(req: &Packet, list: &Searches) -> (Packet, Vec<ToDownload>) {
+pub(crate) fn downloads(req: &Packet, list: &Searches) -> (Packet, Vec<ToDownload>) {
     let mut out = Vec::new();
     let mut all_found = true;
     for t in &req.tags {
-        let category = t.child(EC_TAG_PARTFILE_CAT).map_or(0, |c| c.as_int() as u8);
+        // 32 bits, as part.met and the EC wire carry it (aMule-org #3034).
+        let category = t
+            .child(EC_TAG_PARTFILE_CAT)
+            .map_or(0, |c| c.as_int() as u32);
         let found = match t.child(EC_TAG_SEARCHFILE) {
             Some(id) => list.find_for_download(Some(id.as_int() as u32), None),
             None => list.find_for_download(None, t.as_hash().map(Md4Hash)),
@@ -1189,7 +1192,7 @@ fn downloads(req: &Packet, list: &Searches) -> (Packet, Vec<ToDownload>) {
                 size: f.size,
                 sources: f.clients.clone(),
                 kad_aich: f.kad_aich,
-                category: category.into(),
+                category,
             }),
             None => all_found = false,
         }

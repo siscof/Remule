@@ -149,6 +149,10 @@ pub fn category_tab_text(name: &str, files: &[&PartFile], infos: bool) -> String
 /// The categories aMule supports, besides the default one.
 pub const MAX_CATEGORIES: usize = 99;
 
+/// `LICENSE.md`, built in so that the text is there in every package and
+/// matches the source (aMule-org #3037).
+pub const LICENSE_TEXT: &str = include_str!("../../LICENSE.md");
+
 fn category_label(c: &model::Category) -> String {
     if c.index == 0 {
         "All (none)".to_owned()
@@ -257,6 +261,14 @@ pub fn rating_mark(f: &PartFile) -> Option<(String, String)> {
 /// The download whose sources are shown: its name, for theirs to be
 /// told apart.
 static SOURCES_OF: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// [`remule_ec::updates::connection_route_text`] of a client, empty
+/// before its first connection or from a daemon that does not tell it.
+fn connection_text(c: &remule_ec::updates::Peer) -> String {
+    c.connection_route
+        .and_then(remule_ec::updates::connection_route_text)
+        .unwrap_or_default()
+}
 
 /// Whether a source names the file otherwise than we do (case aside); a
 /// source that names none does not.
@@ -1877,12 +1889,17 @@ impl App {
             Col {
                 title: "Origin",
                 width: Column::initial(100.0),
+                // Every channel it was seen on (aMule-org #2497).
                 cmp: |(a, ..), (b, ..)| {
-                    remule_ec::updates::source_from_text(a.source_from)
-                        .cmp(remule_ec::updates::source_from_text(b.source_from))
+                    remule_ec::updates::origins_text(a.source_origins, a.source_from).cmp(
+                        &remule_ec::updates::origins_text(b.source_origins, b.source_from),
+                    )
                 },
                 show: |ui, (c, ..)| {
-                    ui.label(remule_ec::updates::source_from_text(c.source_from));
+                    ui.label(remule_ec::updates::origins_text(
+                        c.source_origins,
+                        c.source_from,
+                    ));
                 },
             },
             // `ColumnUserSharedFiles`: whether it lets us view its files.
@@ -1903,6 +1920,16 @@ impl App {
                 show: |ui, (_, other, _)| {
                     let ours = SOURCES_OF.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     ui.label(other.clone().unwrap_or(ours));
+                },
+            },
+            // How its current or last connection came about (aMule-org
+            // #2561); last, so saved column choices keep their places.
+            Col {
+                title: "Connection",
+                width: Column::initial(170.0).clip(true),
+                cmp: |(a, ..), (b, ..)| connection_text(a).cmp(&connection_text(b)),
+                show: |ui, (c, ..)| {
+                    ui.label(connection_text(c));
                 },
             },
         ];
@@ -2292,11 +2319,25 @@ impl App {
                 title: "Origin",
                 width: Column::initial(100.0),
                 cmp: |(a, _), (b, _)| {
-                    remule_ec::updates::source_from_text(a.source_from)
-                        .cmp(remule_ec::updates::source_from_text(b.source_from))
+                    remule_ec::updates::origins_text(a.source_origins, a.source_from).cmp(
+                        &remule_ec::updates::origins_text(b.source_origins, b.source_from),
+                    )
                 },
                 show: |ui, (c, _)| {
-                    ui.label(remule_ec::updates::source_from_text(c.source_from));
+                    ui.label(remule_ec::updates::origins_text(
+                        c.source_origins,
+                        c.source_from,
+                    ));
+                },
+            },
+            // How its connection came about (aMule-org #2561); last, so
+            // saved column choices keep their places.
+            Col {
+                title: "Connection",
+                width: Column::initial(170.0).clip(true),
+                cmp: |(a, _), (b, _)| connection_text(a).cmp(&connection_text(b)),
+                show: |ui, (c, _)| {
+                    ui.label(connection_text(c));
                 },
             },
         ];
@@ -2636,7 +2677,16 @@ impl App {
                     "'All-Platform' p2p client based on eMule. Part of aMule is based on                      Kademlia: Peer-to-peer routing based on the XOR metric,                      Copyright (c) 2002-2011 Petar Maymounkov.",
                 );
                 ui.label("Released under the GNU General Public License, version 2 or later.");
-                ui.hyperlink_to("aMule's website", "https://amule-org.github.io");
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Licenses")
+                        .on_hover_text("The full license text")
+                        .clicked()
+                    {
+                        self.licenses = true;
+                    }
+                    ui.hyperlink_to("aMule's website", "https://amule-org.github.io");
+                });
                 ui.separator();
                 ui.horizontal(|ui| {
                     check = ui
@@ -2667,6 +2717,31 @@ impl App {
         }
         if !open {
             self.about = false;
+        }
+    }
+
+    /// `CLicensesDialog` (aMule-org #3037): the license text, as written
+    /// (its Markdown marks kept), from the top, not to be edited.
+    pub fn licenses_window(&mut self, ctx: &egui::Context) {
+        if !self.licenses {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Licenses")
+            .open(&mut open)
+            .default_size([640.0, 480.0])
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let mut text = LICENSE_TEXT;
+                    ui.add(
+                        egui::TextEdit::multiline(&mut text)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+            });
+        if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.licenses = false;
         }
     }
 
@@ -3678,11 +3753,15 @@ impl App {
                 title: "Origin",
                 width: Column::initial(100.0),
                 cmp: |(a, _), (b, _)| {
-                    remule_ec::updates::source_from_text(a.source_from)
-                        .cmp(remule_ec::updates::source_from_text(b.source_from))
+                    remule_ec::updates::origins_text(a.source_origins, a.source_from).cmp(
+                        &remule_ec::updates::origins_text(b.source_origins, b.source_from),
+                    )
                 },
                 show: |ui, (c, _)| {
-                    ui.label(remule_ec::updates::source_from_text(c.source_from));
+                    ui.label(remule_ec::updates::origins_text(
+                        c.source_origins,
+                        c.source_from,
+                    ));
                 },
             },
             Col {
@@ -3691,6 +3770,16 @@ impl App {
                 cmp: |(a, _), (b, _)| a.hides_shared.cmp(&b.hides_shared),
                 show: |ui, (c, _)| {
                     ui.label(if c.hides_shared { "No" } else { "Yes" });
+                },
+            },
+            // How its connection came about (aMule-org #2561); last, so
+            // saved column choices keep their places.
+            Col {
+                title: "Connection",
+                width: Column::initial(170.0).clip(true),
+                cmp: |(a, _), (b, _)| connection_text(a).cmp(&connection_text(b)),
+                show: |ui, (c, _)| {
+                    ui.label(connection_text(c));
                 },
             },
         ];
@@ -5368,7 +5457,7 @@ impl App {
             .find(|c| c.index == cat)
             .map_or(0, |c| c.index);
         self.worker.job(move |c| {
-            c.download_search_results(&hashes, cat as u8)
+            c.download_search_results(&hashes, cat)
                 .map(|()| format!("Queued {n} download(s)"))
         });
     }
@@ -6829,6 +6918,19 @@ mod state_tests {
         assert!(!super::names_differ("", "a.iso"));
     }
 
+    /// aMule-org #2561: the Connection column names how a source's
+    /// connection came about; blank before one, or from an older daemon.
+    #[test]
+    fn a_sources_connection_is_named() {
+        let mut c = remule_ec::updates::Peer {
+            connection_route: Some(0x04),
+            ..Default::default()
+        };
+        assert_eq!(super::connection_text(&c), "Kad buddy callback (TCP, IPv4)");
+        c.connection_route = None;
+        assert_eq!(super::connection_text(&c), "");
+    }
+
     /// A download takes its category's colour, unless none was chosen.
     #[test]
     fn downloads_take_their_categorys_colour() {
@@ -7268,6 +7370,16 @@ fn search_tab_hover(t: &model::SearchTab) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// aMule-org #3037: the Licenses window shows `LICENSE.md` in full,
+    /// the GPL with it.
+    #[test]
+    fn the_license_text_is_built_in_whole() {
+        let file = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../LICENSE.md"));
+        assert_eq!(LICENSE_TEXT, file.unwrap());
+        assert!(LICENSE_TEXT.starts_with("# remule License"));
+        assert!(LICENSE_TEXT.contains("GNU GENERAL PUBLIC LICENSE"));
+    }
 
     /// The shared files' line and its hover, summed.
     #[test]

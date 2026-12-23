@@ -624,6 +624,8 @@ fn a_queued_source_calls_back_with_a_slot() {
         addr: ep.addr,
         rank: Some(3)
     }));
+    use crate::download_queue::connection_route as cr;
+    assert_eq!(w.q.source_peers()[0].connection_route, cr::DIAL);
     // The seeder hangs up; we stay in its queue.
     let (&conn, _) = w.conns.iter().next().unwrap();
     w.conns.remove(&conn);
@@ -639,6 +641,8 @@ fn a_queued_source_calls_back_with_a_slot() {
     let mut hello = s.hello.clone();
     hello.misc2 = s.hello.misc2;
     let a = w.q.packet(conn, wire(hello.to_hello().unwrap()), w.now);
+    // It came unasked (aMule-org #2561).
+    assert_eq!(w.q.source_peers()[0].connection_route, cr::INBOUND);
     w.run(a.into());
     let a = w.q.packet(conn, wire(packets::accept_upload_req()), w.now);
     w.run(a.into());
@@ -702,22 +706,25 @@ fn bad_and_duplicate_sources_are_refused() {
     let (dir, _d, h, mut q) = setup("q-filter");
     let now = Instant::now();
     let ep = |a: [u8; 4], port| Endpoint::new(SocketAddrV4::new(Ipv4Addr::from(a), port));
-    assert!(q
-        .add_source(h.ed2k, ep([0, 0, 0, 0], 4662), Origin::Kad, now)
-        .is_empty());
-    assert!(q
-        .add_source(h.ed2k, ep([1, 2, 3, 4], 0), Origin::Kad, now)
-        .is_empty());
-    assert!(q
-        .add_source(h.ed2k, ep([224, 0, 0, 1], 4662), Origin::Kad, now)
-        .is_empty());
+    // Each refusal logged with its reason (aMule-org #2314).
+    for bad in [
+        ep([0, 0, 0, 0], 4662),
+        ep([1, 2, 3, 4], 0),
+        ep([224, 0, 0, 1], 4662),
+    ] {
+        assert_eq!(
+            refused(&q.add_source(h.ed2k, bad, Origin::Kad, now)),
+            Some("invalid, or a LAN address while LAN addresses are filtered")
+        );
+    }
     assert!(q
         .add_source(Md4Hash([1; 16]), ep([1, 2, 3, 4], 4662), Origin::Kad, now)
         .is_empty());
     // Ourselves.
-    assert!(q
-        .add_source(h.ed2k, ep([10, 99, 0, 1], 4662), Origin::Kad, now)
-        .is_empty());
+    assert_eq!(
+        refused(&q.add_source(h.ed2k, ep([10, 99, 0, 1], 4662), Origin::Kad, now)),
+        Some("our own address")
+    );
     assert_eq!(
         q.add_source(h.ed2k, ep([1, 2, 3, 4], 4662), Origin::Kad, now)
             .len(),
@@ -733,17 +740,19 @@ fn bad_and_duplicate_sources_are_refused() {
     c.filter_lan = true;
     let mut q = DownloadQueue::new(c);
     q.add_file(PartFile::create(&dir.temp(), "x", Md4Hash([5; 16]), 100).unwrap());
-    assert!(q
-        .add_source(
+    assert_eq!(
+        refused(&q.add_source(
             Md4Hash([5; 16]),
             ep([192, 168, 1, 2], 4662),
             Origin::Kad,
             now
-        )
-        .is_empty());
-    assert!(q
-        .add_source(Md4Hash([5; 16]), ep([127, 0, 0, 1], 4662), Origin::Kad, now)
-        .is_empty());
+        )),
+        Some("invalid, or a LAN address while LAN addresses are filtered")
+    );
+    assert!(
+        refused(&q.add_source(Md4Hash([5; 16]), ep([127, 0, 0, 1], 4662), Origin::Kad, now))
+            .is_some()
+    );
     // `FilterLanIPs` turned off while running: taken from then on.
     q.set_tuning(&crate::downloader::Tuning {
         filter_lan: false,
@@ -818,9 +827,9 @@ fn sources_the_ip_filter_blocks_are_refused() {
     };
     let mut q = filter(true);
     assert!(q.blocks(Ipv4Addr::new(1, 2, 3, 4)));
-    assert!(q
-        .add_source(Md4Hash([5; 16]), ep([1, 2, 3, 4]), Origin::Server, now)
-        .is_empty());
+    assert!(
+        refused(&q.add_source(Md4Hash([5; 16]), ep([1, 2, 3, 4]), Origin::Server, now)).is_some()
+    );
     assert_eq!(
         q.add_source(Md4Hash([5; 16]), ep([5, 6, 7, 8]), Origin::Server, now)
             .len(),
@@ -1870,6 +1879,14 @@ fn a_known_source_takes_the_buddy_of_its_kad_copy() {
     w.tick_until(40, |w| asked(w).len() >= 3);
     let to = asked(&w);
     assert_eq!(&to[..3], [route(7).kad, route(7).kad, route(8).kad]);
+    // aMule-org #2491: one copy added the route, one was kept as a
+    // fallback, and that fallback was the next route tried.
+    let r = w.q.stats().routes;
+    assert_eq!(
+        (r.merge_took_route, r.merge_kept_fallback, r.next_route),
+        (1, 1, 1)
+    );
+    assert_eq!(r.reached_after_failure, 0);
 }
 
 /// No UDP reask without a UDP port of ours, or as a LowID (others cannot
@@ -1971,6 +1988,13 @@ fn a_firewalled_source_is_asked_through_its_buddy() {
     let addr = ep.addr;
     w.conns.insert(conn, addr);
     let a = w.q.packet(conn, wire(s.hello.to_hello().unwrap()), w.now);
+    // The connection is named as the callback it answers (aMule-org
+    // #2561).
+    use crate::download_queue::connection_route as cr;
+    assert_eq!(
+        w.q.source_peers()[0].connection_route,
+        cr::KAD_BUDDY_CALLBACK
+    );
     w.run(a.into());
     w.tick_until(20, World::completed);
 }
@@ -2086,14 +2110,25 @@ fn an_unanswered_buddy_callback_is_retried_within_the_round() {
     w.add_source(h.ed2k, ep);
     let start = w.now;
     let mut sent = Vec::new();
+    let mut routes = Vec::new();
     for _ in 0..400 {
         w.tick();
         for u in w.udp.drain(..) {
             if let Ok(KadPacket::CallbackReq { buddy_id, .. }) = KadPacket::parse(&u.payload) {
                 sent.push(((w.now - start).as_secs(), u.to, buddy_id));
+                // The route each went on, as the source list names it
+                // (aMule-org #2495): no hello proved it, and the last two
+                // are on the fallback.
+                let p = &w.q.source_peers()[0];
+                routes.push(p.contact_route);
+                assert!(p.awaiting_callback(w.now));
+                assert!(!p.awaiting_callback(w.now + Duration::from_secs(41)));
             }
         }
     }
+    use crate::download_queue::contact_route as cr;
+    let kad = cr::KAD_BUDDY | cr::UNPROVEN;
+    assert_eq!(routes, [kad, kad, kad | cr::FALLBACK, kad | cr::FALLBACK]);
     let at: Vec<u64> = sent.iter().map(|s| s.0).collect();
     let to: Vec<(SocketAddrV4, UInt128)> = sent.iter().map(|s| (s.1, s.2)).collect();
     assert_eq!(
@@ -2551,9 +2586,7 @@ fn banned_peers_are_refused() {
     assert!(q.refuses(ip, now));
     assert!(!q.blocks(ip), "not the IP filter's");
     let ep = Endpoint::new(SocketAddrV4::new(ip, 4662));
-    assert!(q
-        .add_source(Md4Hash([5; 16]), ep, Origin::Server, now)
-        .is_empty());
+    assert!(refused(&q.add_source(Md4Hash([5; 16]), ep, Origin::Server, now)).is_some());
     let later = now + BAN_TIME;
     assert!(!q.refuses(ip, later));
     assert_eq!(
@@ -3509,11 +3542,9 @@ fn ipv6_sources_are_dialled_where_we_take_ipv6() {
         q
     };
     let mut off = queue(false);
-    assert!(off
-        .add_source(file, v6("[2a00:1::5]:4662"), Origin::Kad, now)
-        .is_empty());
+    assert!(refused(&off.add_source(file, v6("[2a00:1::5]:4662"), Origin::Kad, now)).is_some());
     let mut q = queue(true);
-    for refused in [
+    for bad in [
         "[::1]:4662",
         "[fe80::1]:4662",
         "[fd00::1]:4662",
@@ -3525,8 +3556,8 @@ fn ipv6_sources_are_dialled_where_we_take_ipv6() {
         "[2a00:bad::1]:4662",
     ] {
         assert!(
-            q.add_source(file, v6(refused), Origin::Kad, now).is_empty(),
-            "{refused}"
+            refused(&q.add_source(file, v6(bad), Origin::Kad, now)).is_some(),
+            "{bad}"
         );
     }
     let at: SocketAddr = "[2a00:1::5]:4662".parse().unwrap();
@@ -4065,6 +4096,48 @@ fn a_refused_server_callback_gives_up_its_source() {
     let later = w.now + crate::download_queue::SERVER_CALLBACK_WAIT;
     w.q.server_callback_failed(later);
     assert_eq!(w.q.source_endpoints(&h.ed2k).len(), 1, "no longer out");
+
+    // One with a Kad buddy too is not given up: its buddy is asked at
+    // once, and the server no more (aMule-org #2469).
+    use crate::download_queue::BuddyRoute;
+    use ed2k_kad::packets::KadPacket;
+    let mut c = config(&dir);
+    c.ours.id = 0x0403_0201;
+    c.server = Some((srv, false));
+    c.reachable = true;
+    let mut q = DownloadQueue::new(c);
+    let _ = std::fs::remove_file(dir.temp().join("cb.bin.part"));
+    q.add_file(PartFile::create(&dir.temp(), "cb.bin", h.ed2k, SIZE).unwrap());
+    let mut w = World::new(q);
+    let mut ep = low(5);
+    let buddy = BuddyRoute {
+        kad: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4672),
+        id: ed2k_types::UInt128::new(0x0102),
+    };
+    ep.buddy = Some(buddy);
+    let callbacks = |w: &World| {
+        w.reports
+            .iter()
+            .filter(|r| matches!(r, Report::CallbackRequest { .. }))
+            .count()
+    };
+    w.add_source(h.ed2k, ep);
+    w.tick();
+    assert_eq!(callbacks(&w), 1, "the server first");
+    let now = w.now;
+    w.q.server_callback_failed(now);
+    assert_eq!(w.q.source_endpoints(&h.ed2k).len(), 1, "kept");
+    assert_eq!(w.q.stats().routes.next_route, 1);
+    w.tick();
+    let asked = w.udp.iter().any(|u| {
+        u.to == buddy.kad
+            && matches!(
+                KadPacket::parse(&u.payload),
+                Ok(KadPacket::CallbackReq { .. })
+            )
+    });
+    assert!(asked, "its buddy next");
+    assert_eq!(callbacks(&w), 1);
 }
 
 /// `ProcessCallbackRequested`: a HighID's `OP_CALLBACKREQUESTED` is dialled
@@ -5043,4 +5116,105 @@ fn a_source_request_is_answered_from_our_sources() {
     assert_eq!(records[0].port, at.port());
     // A peer that does not skip unknown tags gets no user hash.
     assert_eq!(records[0].user_hash, None);
+
+    // An SX1 request from a peer without SX1.
+    let old = Report::SourcesWanted {
+        conn: 99,
+        user: Md4Hash([6; 16]),
+        file: h.ed2k,
+        version: 0,
+        peer_sx2: false,
+        peer_sx1: 0,
+        peer_mod_misc: 0,
+        up_parts: None,
+    };
+    assert!(w.q.answer_sources(&old, now).is_none());
+    // aMule-org #2500: what every request got, counted.
+    use crate::download_queue::SxStats;
+    assert_eq!(
+        w.q.stats().sx,
+        SxStats {
+            requests: 8,
+            answered: 4,
+            too_soon: 1,
+            no_sources: 1,
+            unknown_file: 1,
+            unsupported: 1,
+            sources_sent: 4,
+            extended_answers: 1,
+            extended_sources: 1,
+            low_id_buddy_sources: 0,
+        }
+    );
+}
+
+/// aMule-org #2497: a source found again on another channel merges into
+/// the first copy, which keeps its own origin, and remembers every
+/// channel it was seen on.
+#[test]
+fn a_source_remembers_every_channel_it_was_seen_on() {
+    let dir = TempDir::new("q-origins");
+    let d = Arc::new(data(SIZE, 22));
+    let h = Arc::new(hashes(&d));
+    let mut q = DownloadQueue::new(config(&dir));
+    let pf = PartFile::create(&dir.temp(), "test file.bin", h.ed2k, SIZE).unwrap();
+    assert!(q.add_file(pf));
+    let now = Instant::now();
+    let ep = seeder_at(1, &d, &h, PartStatus::Complete).endpoint();
+    q.add_source(h.ed2k, ep, Origin::Server, now);
+    let peer = |q: &DownloadQueue| q.source_peers().into_iter().next().unwrap();
+    assert_eq!(peer(&q).origins, Origin::Server.bit());
+    q.add_source(h.ed2k, ep, Origin::Kad, now);
+    q.add_source(h.ed2k, ep, Origin::Kad, now);
+    let p = peer(&q);
+    assert_eq!(q.source_peers().len(), 1);
+    assert_eq!(p.origin, Origin::Server, "the first channel");
+    assert_eq!(p.origins, Origin::Server.bit() | Origin::Kad.bit());
+    assert_eq!(p.origins, 0b1010, "bits 1 (local server) and 3 (Kad)");
+    // aMule-org #2501: one source gained another channel, once.
+    assert_eq!(q.stats().gained_origin, 1);
+    q.add_source(h.ed2k, ep, Origin::SourceExchange, now);
+    assert_eq!(q.stats().gained_origin, 2);
+}
+
+/// aMule-org #2469: a server record whose ID reads as a LowID but is an
+/// IPv4 the source is known at (an IP ending in .0) is that HighID: it
+/// merges into the copy known there, which keeps its dial; with no such
+/// copy it is a LowID of its server.
+#[test]
+fn a_server_id_that_is_a_known_ip_is_that_highid() {
+    use ed2k_server::packets::Source;
+    let dir = TempDir::new("q-dot-zero");
+    let d = Arc::new(data(SIZE, 41));
+    let h = Arc::new(hashes(&d));
+    let srv: SocketAddr = "198.51.100.50:4661".parse().unwrap();
+    let mut c = config(&dir);
+    c.server = Some((srv, false));
+    let mut q = DownloadQueue::new(c);
+    q.add_file(PartFile::create(&dir.temp(), "z.bin", h.ed2k, SIZE).unwrap());
+    let known = SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 0), 4662);
+    let now = Instant::now();
+    assert!(!q
+        .add_source(h.ed2k, Endpoint::new(known), Origin::Kad, now)
+        .is_empty());
+    let record = |id| Source {
+        id,
+        port: 4662,
+        crypt_options: None,
+        user_hash: None,
+        ipv6: None,
+    };
+    // 1.2.3.0 as an ID: below 0x01000000.
+    let id = u32::from_le_bytes([1, 2, 3, 0]);
+    assert!(id < 0x0100_0000);
+    let ep = Endpoint::from_server_as(&record(id), Some(srv)).unwrap();
+    assert!(ep.low_id.is_some());
+    q.add_source(h.ed2k, ep, Origin::Server, now);
+    assert_eq!(q.source_endpoints(&h.ed2k).len(), 1, "merged");
+    assert_eq!(q.stats().gained_origin, 1, "seen on the server too");
+    // Another such ID with no copy there: a LowID of its server.
+    let other = u32::from_le_bytes([1, 2, 4, 0]);
+    let ep = Endpoint::from_server_as(&record(other), Some(srv)).unwrap();
+    q.add_source(h.ed2k, ep, Origin::Server, now);
+    assert_eq!(q.source_endpoints(&h.ed2k).len(), 2);
 }

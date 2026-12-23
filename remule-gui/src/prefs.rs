@@ -415,12 +415,19 @@ pub fn network_fields(ui: &mut Ui, n: &mut NetworkPrefs, password: &mut String) 
     });
 }
 
+/// `SharedFolderHint` (aMule-org #2200): said under every folder whose
+/// files are shared, the Incoming one and a category's.
+pub const SHARED_FOLDER_HINT: &str = "(All files in this folder are shared with other peers)";
+
 /// The Folders page's fields: the download folders, the shared ones and
 /// what sharing leaves out.
 pub fn folder_fields(ui: &mut Ui, p: &mut PrefsEdit) {
     let d = &mut p.dirs;
     egui::Grid::new("prefs_dirs").num_columns(3).show(ui, |ui| {
         text(ui, "Incoming", &mut d.incoming, "finished downloads");
+        ui.label("");
+        ui.label(egui::RichText::new(SHARED_FOLDER_HINT).weak());
+        ui.end_row();
         text(ui, "Temp", &mut d.temp, "downloads in progress");
     });
     ui.label(
@@ -1221,6 +1228,10 @@ pub fn category_fields(ui: &mut Ui, c: &mut remule_ec::model::Category) {
                 .hint_text("where its finished downloads go"),
         );
         ui.end_row();
+        // Shared like the main Incoming folder (aMule-org #2200).
+        ui.label("");
+        ui.label(egui::RichText::new(SHARED_FOLDER_HINT).weak());
+        ui.end_row();
         ui.label("Comment");
         ui.add(egui::TextEdit::singleline(&mut c.comment).desired_width(260.0));
         ui.end_row();
@@ -1650,6 +1661,16 @@ pub fn from_megabits(rate: f64, maximum: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{from_megabits, obfuscation_in_effect, to_megabits};
+
+    /// aMule-org #2200: the hint says what aMule's says, for the Incoming
+    /// folder and a category's alike.
+    #[test]
+    fn a_shared_folder_says_so() {
+        assert_eq!(
+            super::SHARED_FOLDER_HINT,
+            "(All files in this folder are shared with other peers)"
+        );
+    }
 
     /// aMule-org #2745: a flag stored on below one that is off is off.
     #[test]

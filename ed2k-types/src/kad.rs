@@ -63,8 +63,9 @@ pub const KADEMLIAREPUBLISHTIMEK: Duration = hours(24);
 pub const KADEMLIADISCONNECTDELAY: Duration = secs(20 * 60);
 /// `KADEMLIAMAXINDEX`: keyword indexes in total.
 pub const KADEMLIAMAXINDEX: u32 = 50_000;
-/// `KADEMLIAMAXENTRIES`: keyword entries in total.
-pub const KADEMLIAMAXENTRIES: u32 = 60_000;
+/// `KADEMLIAMAXENTRIES`: keyword entries in total, ~1.7 KB of RAM each
+/// (60,000 until aMule-org #1870: one popular keyword can take 50,000).
+pub const KADEMLIAMAXENTRIES: u32 = 100_000;
 /// `KADEMLIAMAXSOURCEPERFILE`: sources per file in the index.
 pub const KADEMLIAMAXSOURCEPERFILE: u32 = 1_000;
 /// `KADEMLIAMAXNOTESPERFILE`: notes per entry in the index.
@@ -83,6 +84,20 @@ pub const KADEMLIAMAXEXTRATAGBYTES: usize = 8 * 1024 * 1024;
 pub const KADEMLIAMAXNOTENAMELEN: usize = 255;
 /// `KADEMLIAMAXNOTECOMMENTLEN`: characters in a published note's comment.
 pub const KADEMLIAMAXNOTECOMMENTLEN: usize = 128;
+/// `KADEMLIAMAXKEYWORDNAMELEN`: characters in a keyword entry's file name.
+pub const KADEMLIAMAXKEYWORDNAMELEN: usize = 768;
+/// `KADEMLIAMAXKEYWORDNAMESLEN`: characters in all file names of a
+/// keyword entry.
+pub const KADEMLIAMAXKEYWORDNAMESLEN: usize = 4096;
+/// `KADEMLIAMAXKEYWORDSTRLEN`: characters in a known string tag of a
+/// keyword entry.
+pub const KADEMLIAMAXKEYWORDSTRLEN: usize = 128;
+/// `KADEMLIAMAXKEYWORDEXTRABYTES`: unknown tag bytes kept per keyword
+/// entry, as sent,
+pub const KADEMLIAMAXKEYWORDEXTRABYTES: u32 = 256;
+/// `KADEMLIAMINKEYWORDEXTRABYTES`: but each tag counts as at least this
+/// many.
+pub const KADEMLIAMINKEYWORDEXTRABYTES: u32 = 32;
 /// `KADEMLIAFIREWALLCHECKS`: firewall check requests at a time.
 pub const KADEMLIAFIREWALLCHECKS: u32 = 4;
 

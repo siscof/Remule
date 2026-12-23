@@ -68,6 +68,15 @@ pub struct TreeData {
     pub found_sources: u64,
     /// The sources by origin (`SF_*`, count).
     pub source_origins: Vec<(u8, u64)>,
+    /// Sources that turned up on another channel this session
+    /// (aMule-org #2501).
+    pub sources_gained_origin: u64,
+    /// The source requests peers sent us (aMule-org #2500).
+    pub source_exchange: remule_core::download_queue::SxStats,
+    /// What we published (aMule-org #2500).
+    pub publishing: remule_core::publish::PublishStats,
+    /// How sources were reached past a failed route (aMule-org #2491).
+    pub source_routes: remule_core::download_queue::RouteStats,
     /// Every client's software and version.
     pub clients: Vec<ClientSoft>,
     /// Sources sending us data.
@@ -193,6 +202,14 @@ impl Ids {
             self.number_new(c);
         }
     }
+}
+
+/// The node named `key`, anywhere under `n`.
+fn find_node<'a>(n: &'a mut Node, key: &str) -> Option<&'a mut Node> {
+    if n.key == Some(key) {
+        return Some(n);
+    }
+    n.children.iter_mut().find_map(|c| find_node(c, key))
 }
 
 fn value(v: u64) -> Tag {
@@ -1034,6 +1051,188 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
     buddies.children = vec![serving, own];
     root.children.push(buddies);
 
+    // A server source that a peer's source exchange also lists, a Kad
+    // source our server then offers... (aMule-org #2501): beside Found
+    // Sources, whose children partition its count. Made after every node
+    // aMule has, so their IDs stay aMule's.
+    let gained = ids.node(
+        "Sources That Gained Another Origin: %s",
+        Some("sources_gained_origin"),
+        counter(d.sources_gained_origin),
+    );
+    if let Some(downloads) = find_node(&mut root, "downloads") {
+        let at = downloads
+            .children
+            .iter()
+            .position(|c| c.key == Some("found_sources"))
+            .map_or(downloads.children.len(), |i| i + 1);
+        downloads.children.insert(at, gained);
+    }
+
+    // `Diagnostics` (aMule-org #2500): the source requests peers sent us
+    // and what they got.
+    let mut diagnostics = ids.node("Diagnostics", Some("diagnostics"), Vec::new());
+    // Publishing: the eD2k server's offers, and the Kad source lookups.
+    let mut publishing = ids.node("Publishing", Some("publishing"), Vec::new());
+    let mut kad = ids.node("Kad Sources", Some("publishing_kad"), Vec::new());
+    let mut ed2k = ids.node("eD2k Server", Some("publishing_ed2k"), Vec::new());
+    let p = &d.publishing;
+    kad.children.push(ids.node(
+        "Lookups Started (Session): %s",
+        Some("publishing_kad_lookups"),
+        counter(p.kad_lookups),
+    ));
+    ed2k.children.push(ids.node(
+        "Files Offered to the Connected Server: %s",
+        Some("publishing_ed2k_offered"),
+        counter(p.offered_now),
+    ));
+    let shared = d.shared_count.max(1) as f64;
+    ed2k.children.push(ids.node(
+        "Shared Files Offered: %.1f%%",
+        Some("publishing_ed2k_offered_share"),
+        vec![double(100.0 * p.offered_now as f64 / shared)],
+    ));
+    ed2k.children.push(ids.node(
+        "Offer Lists Sent (Session): %s",
+        Some("publishing_ed2k_offer_lists"),
+        counter(p.offer_lists),
+    ));
+    ed2k.children.push(ids.node(
+        "Files Offered (Session): %s",
+        Some("publishing_ed2k_files_offered"),
+        counter(p.files_offered),
+    ));
+    publishing.children = vec![kad, ed2k];
+    diagnostics.children.push(publishing);
+    let mut exchange = ids.node(
+        "Source Exchange (Session)",
+        Some("source_exchange"),
+        Vec::new(),
+    );
+    let x = &d.source_exchange;
+    for (label, key, n) in [
+        (
+            "Requests Received: %s",
+            "source_exchange_requests",
+            x.requests,
+        ),
+        (
+            "Requests Answered: %s",
+            "source_exchange_answered",
+            x.answered,
+        ),
+        (
+            "Not Answered, Asked Too Soon: %s",
+            "source_exchange_too_soon",
+            x.too_soon,
+        ),
+        (
+            "Not Answered, No Sources to Give: %s",
+            "source_exchange_no_sources",
+            x.no_sources,
+        ),
+        (
+            "Not Answered, Unknown File: %s",
+            "source_exchange_unknown_file",
+            x.unknown_file,
+        ),
+        (
+            "Not Answered, Unsupported Version: %s",
+            "source_exchange_unsupported",
+            x.unsupported,
+        ),
+        (
+            "Sources Sent: %s",
+            "source_exchange_sources_sent",
+            x.sources_sent,
+        ),
+        (
+            "Extended Answers Sent: %s",
+            "source_exchange_extended_answers",
+            x.extended_answers,
+        ),
+        (
+            "Extended Sources Sent: %s",
+            "source_exchange_extended_sources",
+            x.extended_sources,
+        ),
+        (
+            "LowID Sources Sent With a Buddy Route: %s",
+            "source_exchange_lowid_routed_sources",
+            x.low_id_buddy_sources,
+        ),
+    ] {
+        exchange
+            .children
+            .push(ids.node(label, Some(key), counter(n)));
+    }
+    diagnostics.children.push(exchange);
+    // Source Contact Routes (aMule-org #2491): how sources were reached
+    // when a route failed, and what merged copies brought.
+    let mut routes = ids.node(
+        "Source Contact Routes (Session)",
+        Some("source_routes"),
+        Vec::new(),
+    );
+    let r = &d.source_routes;
+    for (label, key, n) in [
+        (
+            "Next Route Tried After a Failed One: %s",
+            "source_routes_next_route",
+            r.next_route,
+        ),
+        (
+            "Sources Reached After a Failed Route: %s",
+            "source_routes_reached_after_failure",
+            r.reached_after_failure,
+        ),
+        (
+            "Copies That Added a Route: %s",
+            "source_routes_merge_took_route",
+            r.merge_took_route,
+        ),
+        (
+            "Copies Kept Only as a Fallback: %s",
+            "source_routes_merge_kept_fallback",
+            r.merge_kept_fallback,
+        ),
+    ] {
+        routes.children.push(ids.node(label, Some(key), counter(n)));
+    }
+    diagnostics.children.push(routes);
+    root.children.push(diagnostics);
+
+    // `kadBuddyRows`' NAT-T requests, after the refused ones; made after
+    // every node aMule numbered, so their IDs stay aMule's.
+    let natt = ids.node(
+        "Buddy Requests From NAT-T Nodes: %llu",
+        Some("kad_buddies_requests_natt"),
+        vec![value(d.buddy.kad.requests_natt)],
+    );
+    if let Some(serving) = find_node(&mut root, "kad_buddies_serving") {
+        let at = serving
+            .children
+            .iter()
+            .position(|c| c.key == Some("kad_buddies_requests_refused"))
+            .map_or(serving.children.len(), |i| i + 1);
+        serving.children.insert(at, natt);
+    }
+    // And the searches held, after the searches.
+    let held = ids.node(
+        "Buddy Searches Held for a Shared File: %llu",
+        Some("kad_buddies_own_searches_held"),
+        vec![value(d.buddy.kad.searches_held)],
+    );
+    if let Some(own) = find_node(&mut root, "kad_buddies_own") {
+        let at = own
+            .children
+            .iter()
+            .position(|c| c.key == Some("kad_buddies_own_searches"))
+            .map_or(own.children.len(), |i| i + 1);
+        own.children.insert(at, held);
+    }
+
     ids.number_new(&mut root);
     root.tag(cap.wrapping_sub(1)).expect("the root is visible")
 }
@@ -1123,6 +1322,10 @@ impl TreeTrack {
             upload_time_total: now.upload_sessions.upload_secs,
             found_sources: now.found_sources,
             source_origins: now.source_origins,
+            sources_gained_origin: now.sources_gained_origin,
+            source_exchange: now.source_exchange,
+            publishing: now.publishing,
+            source_routes: now.source_routes,
             clients: now.clients,
             active_downloads: now.active_downloads,
             clients_filtered: now.clients_filtered,
@@ -1188,6 +1391,14 @@ pub struct Moment {
     pub found_sources: u64,
     /// The sources by origin (`SF_*`, count).
     pub source_origins: Vec<(u8, u64)>,
+    /// Sources that turned up on another channel this session.
+    pub sources_gained_origin: u64,
+    /// The source requests peers sent us.
+    pub source_exchange: remule_core::download_queue::SxStats,
+    /// What we published.
+    pub publishing: remule_core::publish::PublishStats,
+    /// How sources were reached past a failed route.
+    pub source_routes: remule_core::download_queue::RouteStats,
     /// Every client: its software and version (`AddKnownClient`, or
     /// `AddUnknownClient` for `SO_UNKNOWN`).
     pub clients: Vec<ClientSoft>,

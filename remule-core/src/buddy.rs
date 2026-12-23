@@ -215,6 +215,12 @@ pub struct BuddyStats {
     pub offers_evicted: u64,
     /// Buddies we started serving.
     pub served_started: u64,
+    /// Keyed `0x51` refreshes from nodes we serve (`RefreshServedBuddy`,
+    /// aMule-org #2457).
+    pub served_refreshed: u64,
+    /// Callback requests and reasks not passed on whose BuddyID is of a
+    /// buddy that left (aMule-org #2443).
+    pub relays_for_departed: u64,
     /// Served links that ended, those of them silent too long, and how
     /// long the ended ones lasted.
     pub served_ended: u64,
@@ -309,10 +315,21 @@ fn packet_size(p: &Packet) -> u64 {
     p.payload.len() as u64 + 6
 }
 
+/// How long a buddy that left is remembered, to name relays for its
+/// BuddyID: the life of a Kad source entry (aMule-org #2443).
+pub const DEPARTED_KEPT: Duration = Duration::from_secs(5 * 3600);
+/// Relays for a buddy that left logged a minute, at most.
+const DEPARTED_LOGGED_PER_MINUTE: u32 = 10;
+
 /// Both halves of the buddy business.
 #[derive(Debug)]
 pub struct Buddies {
     ours: Hello,
+    /// Buddies we served that left: their BuddyID, address and when, at
+    /// most twice the slots and [`DEPARTED_KEPT`] (aMule-org #2443).
+    departed: Vec<(UInt128, SocketAddrV4, Instant)>,
+    /// The minute relays for them are logged in, and how many so far.
+    departed_logged: (Option<Instant>, u32),
     /// Our Kad ID: our buddy ID is it with every bit flipped.
     kad_id: Option<UInt128>,
     own: Option<Link>,
@@ -324,7 +341,7 @@ pub struct Buddies {
     /// What Kad was last told: no more offers.
     reported_full: bool,
     /// What Kad was last told: the addresses served or offered to.
-    reported_ips: Vec<(Ipv4Addr, Md4Hash)>,
+    reported_ips: Vec<(Ipv4Addr, Md4Hash, bool)>,
     /// When each sender last had a callback request passed on to each
     /// served buddy: one a minute.
     callback_asks: std::collections::HashMap<(Ipv4Addr, ConnId), Instant>,
@@ -408,6 +425,8 @@ impl Buddies {
     pub fn new(ours: Hello) -> Self {
         Buddies {
             ours,
+            departed: Vec::new(),
+            departed_logged: (None, 0),
             kad_id: None,
             own: None,
             served: Vec::new(),
@@ -557,16 +576,17 @@ impl Buddies {
         out
     }
 
-    /// The addresses we serve or have offered to, and the node at each:
-    /// Kad offers no other node there (aMule-org #2457).
-    fn taken_ips(&self) -> Vec<(Ipv4Addr, Md4Hash)> {
+    /// The addresses we serve or have offered to, the node at each, and
+    /// whether we serve it: Kad offers no other node there (aMule-org
+    /// #2457), and takes a keyed request of a served one as a refresh.
+    fn taken_ips(&self) -> Vec<(Ipv4Addr, Md4Hash, bool)> {
         let mut ips: Vec<_> = self
             .served
             .iter()
-            .map(|(l, _)| (*l.addr.ip(), l.user_hash))
-            .chain(self.expected.iter().map(|e| (e.ip, e.user_hash)))
+            .map(|(l, _)| (*l.addr.ip(), l.user_hash, true))
+            .chain(self.expected.iter().map(|e| (e.ip, e.user_hash, false)))
             .collect();
-        ips.sort_unstable_by_key(|(ip, h)| (u32::from(*ip), h.0));
+        ips.sort_unstable_by_key(|(ip, h, s)| (u32::from(*ip), h.0, *s));
         ips
     }
 
@@ -659,6 +679,27 @@ impl Buddies {
             });
         }
         self.full_changed()
+    }
+
+    /// `RefreshServedBuddy` (aMule-org #2457): a node we serve repeated
+    /// its `0x51`, keyed: its Kad port and NAT-T transports as it says
+    /// them now. Whether it is one we serve (its hash, at that IP); if
+    /// so, the old values.
+    pub fn refresh(
+        &mut self,
+        user_hash: Md4Hash,
+        kad: SocketAddrV4,
+        transports: u8,
+    ) -> Option<(u16, u8)> {
+        let (l, _) = self
+            .served
+            .iter_mut()
+            .find(|(l, _)| l.user_hash == user_hash && l.addr.ip() == kad.ip())?;
+        let before = (l.kad_port, l.transports);
+        l.kad_port = kad.port();
+        l.transports = transports;
+        self.stats.served_refreshed += 1;
+        Some(before)
     }
 
     /// Whether an incoming connection's hello is from a node we expect,
@@ -908,11 +949,11 @@ impl Buddies {
             // `RecordBuddyRelayDrop`
             None if any_up => {
                 self.stats.callbacks_mismatched += 1;
-                Vec::new()
+                self.for_departed(buddy_id, "callback request", now)
             }
             _ => {
                 self.stats.callbacks_no_buddy += 1;
-                Vec::new()
+                self.for_departed(buddy_id, "callback request", now)
             }
         }
     }
@@ -979,17 +1020,19 @@ impl Buddies {
             }
             None if any_up => {
                 self.stats.reasks_mismatched += 1;
-                match rendezvous {
-                    Some(r) => self.failure(from, buddy_id, failure::NO_SUCH_NODE, &r, now),
-                    None => Vec::new(),
+                let mut out = self.for_departed(target, "reask", now);
+                if let Some(r) = rendezvous {
+                    out.extend(self.failure(from, buddy_id, failure::NO_SUCH_NODE, &r, now));
                 }
+                out
             }
             _ => {
                 self.stats.reasks_no_buddy += 1;
-                match rendezvous {
-                    Some(r) => self.failure(from, buddy_id, failure::NO_SUCH_NODE, &r, now),
-                    None => Vec::new(),
+                let mut out = self.for_departed(target, "reask", now);
+                if let Some(r) = rendezvous {
+                    out.extend(self.failure(from, buddy_id, failure::NO_SUCH_NODE, &r, now));
                 }
+                out
             }
         }
     }
@@ -1054,11 +1097,19 @@ impl Buddies {
             })];
         }
         if let Some(i) = self.served_at(conn) {
-            let (l, _) = self.served.remove(i);
+            let (l, departed_id) = self.served.remove(i);
             self.relay_minutes.remove(&conn);
             self.callback_asks.retain(|(_, c), _| *c != conn);
             self.stats.served_ended += 1;
             self.stats.served_ended_ms += lasted(&l);
+            // Remembered, to name relays that still come for it.
+            self.departed.retain(|(_, a, t)| {
+                *a != l.addr && now.saturating_duration_since(*t) < DEPARTED_KEPT
+            });
+            if self.departed.len() >= 2 * self.max_served.max(1) {
+                self.departed.remove(0);
+            }
+            self.departed.push((departed_id, l.addr, now));
             if why == Why::Silent {
                 self.stats.served_timed_out += 1;
             }
@@ -1072,6 +1123,37 @@ impl Buddies {
             return out;
         }
         Vec::new()
+    }
+
+    /// A relay for no buddy we serve: one for a buddy that left is counted,
+    /// and logged with its address and when it left, at most
+    /// [`DEPARTED_LOGGED_PER_MINUTE`] a minute (aMule-org #2443).
+    fn for_departed(&mut self, buddy_id: UInt128, what: &'static str, now: Instant) -> Vec<Action> {
+        self.departed
+            .retain(|(.., t)| now.saturating_duration_since(*t) < DEPARTED_KEPT);
+        let Some(&(_, addr, left)) = self
+            .departed
+            .iter()
+            .rev()
+            .find(|(id, ..)| same_buddy_id(buddy_id, *id))
+        else {
+            return Vec::new();
+        };
+        self.stats.relays_for_departed += 1;
+        let (minute, n) = &mut self.departed_logged;
+        if minute.is_none_or(|m| now.saturating_duration_since(m) >= Duration::from_secs(60)) {
+            *minute = Some(now);
+            *n = 0;
+        }
+        if *n >= DEPARTED_LOGGED_PER_MINUTE {
+            return Vec::new();
+        }
+        *n += 1;
+        vec![Action::Report(Report::BuddyRelayForDeparted {
+            addr,
+            what,
+            left_secs: now.saturating_duration_since(left).as_secs(),
+        })]
     }
 
     /// The timers: our ping, links that went quiet or never came up,

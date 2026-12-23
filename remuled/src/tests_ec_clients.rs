@@ -43,6 +43,7 @@ fn slot(last: u8, sent: u64) -> UploadView {
         os_info: None,
         up_parts: None,
         up_complete_sources: 0,
+        connection_route: 0,
     }
 }
 
@@ -53,6 +54,7 @@ fn peer(last: u8, hash: Option<Md4Hash>) -> SourcePeer {
         user_hash: hash,
         hello: hash.map(|h| Hello::amule(h, 0x0A00_0001, 4662, "source")),
         origin: Origin::Kad,
+        origins: Origin::Kad.bit(),
         file: FILE_A,
         a4af: vec![FILE_B],
         state: SourceState::OnQueue,
@@ -68,6 +70,9 @@ fn peer(last: u8, hash: Option<Md4Hash>) -> SourcePeer {
         next_requested_part: 2,
         old_remote_rank: Some(20),
         os_info: Some("Linux".into()),
+        contact_route: 0,
+        contact_at: None,
+        connection_route: 0,
     }
 }
 
@@ -485,4 +490,28 @@ async fn only_uploading_clients_are_sent_when_asked() {
         assert_eq!(clients, want, "only uploading: {only}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// aMule-org #2495: a source whose callback is awaited waits for it by
+/// its route (a Kad buddy, a server, a hole punch), and tells the route;
+/// once the 40 s are over, or for a dial, its own state is told.
+#[test]
+fn a_source_awaiting_a_callback_waits_by_its_route() {
+    use remule_core::download_queue::contact_route as cr;
+    let mut ids = ClientIds::default();
+    let state = |ids: &mut ClientIds, route: u8, ago: u64| {
+        let mut p = peer(4, None);
+        p.state = SourceState::Idle;
+        p.contact_route = route;
+        p.contact_at = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(ago));
+        let v = view(ids, Vec::new(), vec![p]);
+        let s = v.sources[0].source.clone().unwrap();
+        (s.state, s.contact_route)
+    };
+    let kad = cr::KAD_BUDDY | cr::UNPROVEN;
+    assert_eq!(state(&mut ids, kad, 5), (ds::WAITCALLBACKKAD, kad));
+    assert_eq!(state(&mut ids, cr::SERVER_CALLBACK, 5).0, ds::WAITCALLBACK);
+    assert_eq!(state(&mut ids, cr::SERVER_HOLE_PUNCH, 5).0, ds::LOWTOLOWIP);
+    assert_eq!(state(&mut ids, kad, 45).0, ds::NONE, "no longer awaited");
+    assert_eq!(state(&mut ids, cr::DIAL, 5).0, ds::NONE);
 }

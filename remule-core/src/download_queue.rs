@@ -66,6 +66,11 @@ impl Origin {
             Origin::SourceSeeds => 7,
         }
     }
+
+    /// `SourceFromBit`: its bit in a set of channels (aMule-org #2497).
+    pub fn bit(self) -> u16 {
+        1 << self.source_from()
+    }
 }
 
 /// Obfuscation flags as servers, Kad and source exchange give them
@@ -818,8 +823,9 @@ pub enum Report {
         origin: Origin,
     },
     /// A source found and not taken (`LogDroppedSource`): the file is
-    /// stopped, it is on a dead source list, or its encryption settings
-    /// do not match ours.
+    /// stopped, it is on a dead source list, its encryption settings
+    /// do not match ours, its address is invalid, filtered or ours
+    /// (aMule-org #2314).
     SourceRefused {
         file: Md4Hash,
         addr: SocketAddr,
@@ -942,7 +948,7 @@ pub enum Report {
     },
     /// The addresses we serve as a buddy or have offered to, and the node
     /// at each: Kad offers no other node there (aMule-org #2457).
-    BuddyIpsTaken(Vec<(Ipv4Addr, Md4Hash)>),
+    BuddyIpsTaken(Vec<(Ipv4Addr, Md4Hash, bool)>),
     /// A Kad buddy link is up ([`crate::buddy`]): ours (we are firewalled),
     /// or one we serve.
     BuddyLinked {
@@ -969,6 +975,13 @@ pub enum Report {
         known: bool,
     },
     /// A Kad buddy link ended.
+    /// A callback request or reask came for a buddy we served that left
+    /// `left_secs` ago (aMule-org #2443).
+    BuddyRelayForDeparted {
+        addr: SocketAddrV4,
+        what: &'static str,
+        left_secs: u64,
+    },
     BuddyLost {
         addr: SocketAddr,
         serving: bool,
@@ -977,6 +990,69 @@ pub enum Report {
         /// asked again for an hour (aMule-org #2238).
         failed: bool,
     },
+}
+
+/// How a source is contacted (`EContactRouteReport`, aMule-org #2495),
+/// packed in one byte as `EC_TAG_CLIENT_CONTACT_ROUTE` carries it: the
+/// route in bits 0-3, then its flags.
+pub mod contact_route {
+    pub const NONE: u8 = 0;
+    pub const DIAL: u8 = 1;
+    pub const DIRECT_UDP_CALLBACK: u8 = 2;
+    pub const SERVER_CALLBACK: u8 = 3;
+    pub const KAD_BUDDY: u8 = 4;
+    /// A callback through the source's own server, not ours.
+    pub const FOREIGN_SERVER_CALLBACK: u8 = 5;
+    pub const SERVER_HOLE_PUNCH: u8 = 6;
+    /// A NAT-T rendezvous, while both ends are firewalled.
+    pub const NATT: u8 = 7;
+    pub const ROUTE_MASK: u8 = 0x0f;
+    /// The route comes from a record no hello has proved.
+    pub const UNPROVEN: u8 = 1 << 4;
+    /// The route is the one kept for when the others failed.
+    pub const FALLBACK: u8 = 1 << 5;
+    /// A dial to the peer's IPv6.
+    pub const IPV6: u8 = 1 << 6;
+}
+
+/// How a source's current or last connection came about
+/// (`EConnectionRoute`, aMule-org #2561), packed in one byte as
+/// `EC_TAG_CLIENT_CONNECTION_ROUTE` carries it: the route in bits 0-3,
+/// the transport in bits 4-5, then IPv6.
+pub mod connection_route {
+    pub const NONE: u8 = 0;
+    pub const DIAL: u8 = 1;
+    /// The peer dialled us unasked.
+    pub const INBOUND: u8 = 2;
+    pub const SERVER_CALLBACK: u8 = 3;
+    pub const KAD_BUDDY_CALLBACK: u8 = 4;
+    pub const DIRECT_UDP_CALLBACK: u8 = 5;
+    pub const FOREIGN_SERVER_CALLBACK: u8 = 6;
+    pub const SERVER_HOLE_PUNCH: u8 = 7;
+    pub const NATT_CALLBACK: u8 = 8;
+    /// Our answers to the peer's callback requests.
+    pub const ANSWERED_SERVER_CALLBACK: u8 = 9;
+    pub const ANSWERED_KAD_CALLBACK: u8 = 10;
+    pub const ANSWERED_DIRECT_CALLBACK: u8 = 11;
+    pub const ANSWERED_NATT_CALLBACK: u8 = 12;
+    pub const ROUTE_MASK: u8 = 0x0f;
+    pub const UTP: u8 = 1 << 4;
+    pub const IPV6: u8 = 1 << 6;
+
+    /// The connection that answers a contact asked on `contact`
+    /// ([`super::contact_route`]).
+    pub fn answering(contact: u8) -> u8 {
+        use super::contact_route as c;
+        match contact & c::ROUTE_MASK {
+            c::DIRECT_UDP_CALLBACK => DIRECT_UDP_CALLBACK,
+            c::SERVER_CALLBACK => SERVER_CALLBACK,
+            c::KAD_BUDDY => KAD_BUDDY_CALLBACK,
+            c::FOREIGN_SERVER_CALLBACK => FOREIGN_SERVER_CALLBACK,
+            c::SERVER_HOLE_PUNCH => SERVER_HOLE_PUNCH,
+            c::NATT => NATT_CALLBACK,
+            _ => INBOUND,
+        }
+    }
 }
 
 /// Where a source stands (`EDownloadState`, simplified).
@@ -993,11 +1069,36 @@ pub enum SourceState {
     NoNeededParts,
 }
 
+impl Source {
+    /// A contact goes out on `route` ([`contact_route`]), with the flags
+    /// it takes from what is known of the source (aMule-org #2495).
+    fn set_route(&mut self, route: u8, now: Instant) {
+        let mut r = route;
+        // Only a dial goes to an address a hello proves; the others come
+        // from a source record.
+        if route != contact_route::DIAL && self.hello.is_none() {
+            r |= contact_route::UNPROVEN;
+        }
+        if route == contact_route::KAD_BUDDY && self.on_fallback {
+            r |= contact_route::FALLBACK;
+        }
+        if route == contact_route::DIAL && self.endpoint.addr.is_ipv6() {
+            r |= contact_route::IPV6;
+        }
+        self.route = r;
+        self.route_at = Some(now);
+    }
+}
+
 #[derive(Debug)]
 struct Source {
     file: Md4Hash,
     endpoint: Endpoint,
     origin: Origin,
+    /// Every channel it was seen on, one [`Origin::bit`] each: a copy
+    /// from another channel merges into this one, which keeps its own
+    /// `origin` (aMule-org #2497).
+    origins: u16,
     state: SourceState,
     conn: Option<ConnId>,
     last_asked: Option<Instant>,
@@ -1031,6 +1132,21 @@ struct Source {
     /// republish missed keep the old address for hours, so the last result
     /// does not replace a working route.
     fallback_buddy: Option<BuddyRoute>,
+    /// A callback through its route went unanswered since it was last
+    /// reached ([`RouteStats::reached_after_failure`]).
+    route_failed: bool,
+    /// The route of the contact in flight, or of the last one tried
+    /// ([`contact_route`]), and when it went out (aMule-org #2495).
+    route: u8,
+    route_at: Option<Instant>,
+    /// The buddy in use is the one that was the fallback.
+    on_fallback: bool,
+    /// Our server refused a callback to it: its Kad buddy is asked
+    /// instead, until it is reached (aMule-org #2469).
+    server_route_failed: bool,
+    /// How its current or last connection came about
+    /// ([`connection_route`]).
+    connection: u8,
     /// Hole punch rounds asked for a LowID source without a connection
     /// (`SourceRetryPolicy::LowToLowRoundDelay`).
     punch_rounds: u32,
@@ -1184,6 +1300,8 @@ pub struct SourcePeer {
     /// Its hello, once one was heard.
     pub hello: Option<Hello>,
     pub origin: Origin,
+    /// Every channel it was seen on ([`Origin::bit`]s).
+    pub origins: u16,
     /// The file it is asked for.
     pub file: Md4Hash,
     /// The other files it is a source of.
@@ -1217,6 +1335,30 @@ pub struct SourcePeer {
     /// When it is asked next, while it waits for that (`GetNextAskTime`,
     /// aMule-org #2551): due, and its uploader's budget allowing.
     pub next_ask: Option<Instant>,
+    /// The route of its contact in flight, or of the last one tried
+    /// ([`contact_route`], aMule-org #2495).
+    pub contact_route: u8,
+    /// When that contact went out.
+    pub contact_at: Option<Instant>,
+    /// How its current or last connection came about
+    /// ([`connection_route`], aMule-org #2561).
+    pub connection_route: u8,
+}
+
+impl SourcePeer {
+    /// A callback asked of it is still awaited at `now`: within the 40 s
+    /// a callback is waited for, with no connection yet (aMule-org #2495).
+    pub fn awaiting_callback(&self, now: Instant) -> bool {
+        self.conn.is_none()
+            && self.state == SourceState::Idle
+            && !matches!(
+                self.contact_route & contact_route::ROUTE_MASK,
+                contact_route::NONE | contact_route::DIAL
+            )
+            && self.contact_at.is_some_and(|t| {
+                now.saturating_duration_since(t) < ed2k_types::ed2k::CONNECTION_TIMEOUT
+            })
+    }
 }
 
 /// `GetNextRequestedPart`: the part of the first pending block that is not
@@ -1242,6 +1384,55 @@ pub struct QueueStats {
     /// The sources by where they were found (`AddSourceOrigin`): server,
     /// Kad, source exchange, given by hand (a link), source seeds.
     pub by_origin: [usize; 5],
+    /// Sources this session that turned up on a channel beyond the one
+    /// they were first seen on (aMule-org #2501, `AdoptSourceOrigins`).
+    pub gained_origin: u64,
+    /// The source requests peers sent us this session.
+    pub sx: SxStats,
+    /// How sources were reached when a contact route failed, and what
+    /// copies merged in brought (aMule-org #2491).
+    pub routes: RouteStats,
+}
+
+/// The statistics' Source Contact Routes (Session) node (aMule-org #2491).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RouteStats {
+    /// The fallback buddy tried once callbacks through the first went
+    /// unanswered in both layouts.
+    pub next_route: u64,
+    /// Sources that connected after a callback through their route went
+    /// unanswered.
+    pub reached_after_failure: u64,
+    /// Copies of a known source that gave it a route it lacked (a buddy,
+    /// a direct callback, a NAT-T route).
+    pub merge_took_route: u64,
+    /// Copies whose other buddy was kept only as a fallback.
+    pub merge_kept_fallback: u64,
+}
+
+/// The source requests peers sent us, and what they got (aMule-org #2500,
+/// the statistics' Source Exchange node).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SxStats {
+    /// Received, whatever they got.
+    pub requests: u64,
+    /// Answered with sources.
+    pub answered: u64,
+    /// Not answered: asked again too soon.
+    pub too_soon: u64,
+    /// Not answered: no source worth passing on.
+    pub no_sources: u64,
+    /// Not answered: a file we do not download.
+    pub unknown_file: u64,
+    /// Not answered: an SX1 request from a peer without SX1.
+    pub unsupported: u64,
+    /// The sources sent, in all.
+    pub sources_sent: u64,
+    /// The answers in the extended format (ExtSX), and their sources.
+    pub extended_answers: u64,
+    pub extended_sources: u64,
+    /// LowID sources sent with a buddy route.
+    pub low_id_buddy_sources: u64,
 }
 
 /// The queue.
@@ -1252,6 +1443,12 @@ pub struct DownloadQueue {
     /// and the connections we asked (aMule-org #2573).
     public_ip_votes: crate::public_ip::PublicIpVotes,
     ip_asked: std::collections::HashSet<ConnId>,
+    /// [`QueueStats::gained_origin`].
+    gained_origin: u64,
+    /// [`QueueStats::sx`].
+    sx: SxStats,
+    /// [`QueueStats::routes`].
+    routes: RouteStats,
     /// When each peer last had its source request answered or refused as
     /// too soon (`GetLastSrcReqTime`).
     src_requests: HashMap<Md4Hash, Instant>,
@@ -1369,6 +1566,9 @@ impl DownloadQueue {
             config,
             public_ip_votes: Default::default(),
             ip_asked: Default::default(),
+            gained_origin: 0,
+            sx: SxStats::default(),
+            routes: RouteStats::default(),
             crypt_reasks: Vec::new(),
             src_requests: HashMap::new(),
             server_callbacks: Vec::new(),
@@ -2670,6 +2870,9 @@ impl DownloadQueue {
                     .then(|| self.next_ask(s))
                     .flatten();
                 SourcePeer {
+                    contact_route: s.route,
+                    contact_at: s.route_at,
+                    connection_route: s.connection,
                     next_ask,
                     addr,
                     user_hash: s
@@ -2678,6 +2881,7 @@ impl DownloadQueue {
                         .or_else(|| s.hello.as_ref().map(|h| h.user_hash)),
                     hello: s.hello.as_deref().cloned(),
                     origin: s.origin,
+                    origins: s.origins,
                     file: s.file,
                     a4af: a4af
                         .iter()
@@ -2735,6 +2939,9 @@ impl DownloadQueue {
             connections: self.conns.len(),
             sources: self.sources.len(),
             by_origin,
+            gained_origin: self.gained_origin,
+            sx: self.sx,
+            routes: self.routes,
         }
     }
 
@@ -2773,11 +2980,26 @@ impl DownloadQueue {
     fn add_source_into(
         &mut self,
         file: Md4Hash,
-        ep: Endpoint,
+        mut ep: Endpoint,
         origin: Origin,
         now: Instant,
         out: &mut Vec<Action>,
     ) -> bool {
+        // A server record whose ID is an IPv4 the source is known at is
+        // that HighID: one at an IP ending in .0 keeps its dial
+        // (aMule-org #2469).
+        if let Some(id) = ep.low_id {
+            let at = SocketAddr::from((ed2k_server::packets::id_to_ip(id), ep.addr.port()));
+            if self
+                .sources
+                .values()
+                .any(|s| s.file == file && s.endpoint.low_id.is_none() && s.endpoint.addr == at)
+            {
+                ep.addr = at;
+                ep.low_id = None;
+                ep.low_server = None;
+            }
+        }
         let refused = |why, out: &mut Vec<Action>| {
             out.push(Action::Report(Report::SourceRefused {
                 file,
@@ -2800,11 +3022,19 @@ impl DownloadQueue {
                 self.config.ipv6 && (self.config.ipv6_any_scope || is_global_ipv6(v6))
             }
         };
+        // Each drop logged, as aMule-org #2314 has them.
         if ep.addr.port() == 0 || !good {
-            return false;
+            return refused(
+                if ep.addr.is_ipv6() && ep.addr.port() != 0 {
+                    "an IPv6 address we do not use"
+                } else {
+                    "invalid, or a LAN address while LAN addresses are filtered"
+                },
+                out,
+            );
         }
         if ep.low_id.is_none() && self.refuses(ep.addr.ip(), now) {
-            return false;
+            return refused("IP filtered or banned", out);
         }
         if self
             .config
@@ -2821,7 +3051,7 @@ impl DownloadQueue {
         if (ours && ep.addr.port() == self.config.ours.port)
             || ep.user_hash == Some(self.config.ours.user_hash)
         {
-            return false;
+            return refused("our own address", out);
         }
         // A LowID's address names it only on its server.
         if let Some(s) = self.sources.values_mut().find(|s| {
@@ -2832,22 +3062,40 @@ impl DownloadQueue {
             if s.endpoint.user_hash.is_none() {
                 s.endpoint.user_hash = ep.user_hash;
             }
+            // `AdoptSourceOrigins`: the copy kept was seen here too, a
+            // channel beyond its first counted (aMule-org #2501).
+            if s.origins & origin.bit() == 0 {
+                s.origins |= origin.bit();
+                self.gained_origin += 1;
+            }
             s.endpoint.crypt |= ep.crypt;
             // A Kad result is the only source of a buddy route: the copy
             // kept takes what it lacks from it (aMule-org #2462), so a
             // source known from a server or source exchange keeps its
             // queue place through its buddy.
+            // Counted as the statistics' Source Contact Routes do
+            // (aMule-org #2491).
+            let mut took = false;
             match (s.endpoint.buddy, ep.buddy) {
-                (None, b) => s.endpoint.buddy = b,
-                (Some(kept), Some(b)) if kept.kad != b.kad => s.fallback_buddy = Some(b),
+                (None, Some(b)) => {
+                    s.endpoint.buddy = Some(b);
+                    took = true;
+                }
+                (Some(kept), Some(b)) if kept.kad != b.kad => {
+                    s.fallback_buddy = Some(b);
+                    self.routes.merge_kept_fallback += 1;
+                }
                 _ => {}
             }
-            if s.endpoint.direct_udp.is_none() {
+            if s.endpoint.direct_udp.is_none() && ep.direct_udp.is_some() {
                 s.endpoint.direct_udp = ep.direct_udp;
+                took = true;
             }
-            if s.endpoint.natt.is_none() {
+            if s.endpoint.natt.is_none() && ep.natt.is_some() {
                 s.endpoint.natt = ep.natt;
+                took = true;
             }
+            self.routes.merge_took_route += u64::from(took);
             return false;
         }
         // `IsDeadSource`: known to be dead or useless, for every download
@@ -2871,6 +3119,7 @@ impl DownloadQueue {
                 file,
                 endpoint: ep,
                 origin,
+                origins: origin.bit(),
                 state: SourceState::Idle,
                 conn: None,
                 last_asked: None,
@@ -2887,6 +3136,12 @@ impl DownloadQueue {
                 callback_other_layout: false,
                 callback_round: 0,
                 fallback_buddy: None,
+                route_failed: false,
+                route: contact_route::NONE,
+                route_at: None,
+                on_fallback: false,
+                server_route_failed: false,
+                connection: connection_route::NONE,
                 punch_rounds: 0,
                 retry_at: None,
                 file_name: None,
@@ -2914,7 +3169,8 @@ impl DownloadQueue {
     /// (the source left it, say). The answer names no request: with one
     /// out, the refusal is its, and that source is given up at once rather
     /// than waited for; with more, each waits for its time as before
-    /// (aMule-org #2617).
+    /// (aMule-org #2617). One with a Kad buddy as well moves on to it
+    /// (aMule-org #2469).
     pub fn server_callback_failed(&mut self, now: Instant) -> Vec<Action> {
         let mut out = Vec::new();
         self.server_callbacks.retain(|(id, at)| {
@@ -2926,6 +3182,19 @@ impl DownloadQueue {
         });
         if let [(id, _)] = self.server_callbacks[..] {
             self.server_callbacks.clear();
+            // A source with another route is not given up for this one:
+            // its Kad buddy is asked at once (aMule-org #2469).
+            if let Some(s) = self
+                .sources
+                .get_mut(&id)
+                .filter(|s| s.endpoint.buddy.is_some())
+            {
+                s.server_route_failed = true;
+                s.route_failed = true;
+                s.retry_at = Some(now);
+                self.routes.next_route += 1;
+                return out;
+            }
             self.drop_source(
                 id,
                 "Its server refused the callback",
@@ -3175,7 +3444,16 @@ impl DownloadQueue {
         else {
             return None;
         };
-        let e = self.files.get(file).filter(|e| !e.done && !e.stopped)?;
+        self.sx.requests += 1;
+        // An SX1 request from a peer without SX1.
+        if *version == 0 && *peer_sx1 == 0 {
+            self.sx.unsupported += 1;
+            return None;
+        }
+        let Some(e) = self.files.get(file).filter(|e| !e.done && !e.stopped) else {
+            self.sx.unknown_file += 1;
+            return None;
+        };
         let n = ed2k_peer::part_status::part_count(e.file.size()) as usize;
         if up_parts
             .as_ref()
@@ -3197,6 +3475,7 @@ impl DownloadQueue {
             .get(user)
             .is_some_and(|t| now.saturating_duration_since(*t) + CONNECTION_LATENCY <= interval)
         {
+            self.sx.too_soon += 1;
             return None;
         }
         self.src_requests.insert(*user, now);
@@ -3228,12 +3507,18 @@ impl DownloadQueue {
                 };
                 if r.should_offer(skips, natt) {
                     answer.add(&r);
+                    if r.is_low_id() && (r.buddy_port != 0 || r.buddy_id.is_some()) {
+                        self.sx.low_id_buddy_sources += 1;
+                    }
                 }
                 if answer.is_full() {
                     break;
                 }
             }
-            return answer.finish();
+            let sent = answer.len() as u64;
+            let p = answer.finish();
+            self.count_answer(p.is_some(), sent, true);
+            return p;
         }
         let mut answer = AnswerBuilder::new(*file, *peer_sx2, *peer_sx1, *version);
         for s in self.sources.values().filter(|s| s.file == *file) {
@@ -3258,7 +3543,24 @@ impl DownloadQueue {
                 break;
             }
         }
-        answer.finish()
+        let sent = answer.len() as u64;
+        let p = answer.finish();
+        self.count_answer(p.is_some(), sent, false);
+        p
+    }
+
+    /// An answer built: sent with `sent` sources, or none to send.
+    fn count_answer(&mut self, answered: bool, sent: u64, extended: bool) {
+        if !answered {
+            self.sx.no_sources += 1;
+            return;
+        }
+        self.sx.answered += 1;
+        self.sx.sources_sent += sent;
+        if extended {
+            self.sx.extended_answers += 1;
+            self.sx.extended_sources += sent;
+        }
     }
 
     /// A source worth passing on (`CreateSrcInfoPacket`): it sends to us
@@ -3566,6 +3868,8 @@ impl DownloadQueue {
                         payload: req.to_datagram(0),
                         obfuscate_for,
                     }));
+                    let s = self.sources.get_mut(&id).unwrap();
+                    s.set_route(contact_route::DIRECT_UDP_CALLBACK, now);
                 } else if !self.config.reachable {
                     // Neither side can be reached: the direct NAT-T path,
                     // when its record declares a transport we serve
@@ -3582,6 +3886,8 @@ impl DownloadQueue {
                                 crypt: ep.crypt,
                                 transports: bits & natt,
                             }));
+                            let s = self.sources.get_mut(&id).unwrap();
+                            s.set_route(contact_route::NATT, now);
                         }
                     }
                 }
@@ -3591,7 +3897,14 @@ impl DownloadQueue {
             // has it connect to us (`TryToConnect`, `OP_CALLBACKREQUEST`);
             // while we are LowID too, a round of the hole punch
             // (`TrySendLowIdHolePunchRequest`).
-            if let Some(low_id) = self.sources[&id].endpoint.low_id {
+            // Its server refused the last callback: on to its buddy
+            // (aMule-org #2469).
+            let s = &self.sources[&id];
+            let server_route = s
+                .endpoint
+                .low_id
+                .filter(|_| !(s.server_route_failed && s.endpoint.buddy.is_some()));
+            if let Some(low_id) = server_route {
                 let ours = self.config.ours.id;
                 let we_low = ours != 0 && ours < 0x0100_0000;
                 // Only on the server that gave the ID.
@@ -3617,11 +3930,13 @@ impl DownloadQueue {
                         user_hash: s.endpoint.user_hash,
                         crypt: s.endpoint.crypt,
                     }));
+                    s.set_route(contact_route::FOREIGN_SERVER_CALLBACK, now);
                     continue;
                 }
                 match on_its_server {
                     Some(_) if ours >= 0x0100_0000 => {
                         out.push(Action::Report(Report::CallbackRequest { low_id }));
+                        s.set_route(contact_route::SERVER_CALLBACK, now);
                         self.server_callbacks.push((id, now));
                     }
                     // While the server runs the punch: a round that sends
@@ -3629,6 +3944,7 @@ impl DownloadQueue {
                     Some((_, true)) if we_low => {
                         s.punch_rounds = s.punch_rounds.saturating_add(1).min(16);
                         out.push(Action::Report(Report::HolePunchRequest { low_id }));
+                        s.set_route(contact_route::SERVER_HOLE_PUNCH, now);
                     }
                     _ => {}
                 }
@@ -3658,6 +3974,7 @@ impl DownloadQueue {
                                 buddy_id: route.id.to_be_bytes(),
                                 file: s.file,
                             }));
+                            s.set_route(contact_route::NATT, now);
                         }
                     }
                     continue;
@@ -3671,15 +3988,19 @@ impl DownloadQueue {
                 }
                 let s = self.sources.get_mut(&id).unwrap();
                 if s.callback_unanswered {
+                    s.route_failed = true;
                     s.callback_other_layout = !s.callback_other_layout;
                     // Both layouts tried: the other address, if one came.
                     if !s.callback_other_layout {
                         if let Some(f) = s.fallback_buddy.take() {
                             s.fallback_buddy = s.endpoint.buddy.replace(f);
+                            s.on_fallback = !s.on_fallback;
+                            self.routes.next_route += 1;
                         }
                     }
                 }
                 s.callback_unanswered = true;
+                s.set_route(contact_route::KAD_BUDDY, now);
                 let route = s.endpoint.buddy.unwrap_or(route);
                 let buddy_id = if s.callback_other_layout {
                     ed2k_kad::search::buddy_id_other_layout(route.id)
@@ -3770,7 +4091,15 @@ impl DownloadQueue {
             s.state = SourceState::Connecting;
             s.last_asked = Some(now);
             s.udp_pending = false;
+            s.set_route(contact_route::DIAL, now);
             let ep = s.endpoint;
+            s.connection = connection_route::DIAL
+                | if ep.utp { connection_route::UTP } else { 0 }
+                | if ep.addr.is_ipv6() {
+                    connection_route::IPV6
+                } else {
+                    0
+                };
             let obfuscate_for = ep
                 .user_hash
                 .filter(|_| self.config.obfuscation.obfuscate_to(ep.crypt));
@@ -4148,6 +4477,20 @@ impl DownloadQueue {
         s.state = SourceState::Connected;
         s.last_asked = Some(now);
         s.callback_unanswered = false;
+        s.server_route_failed = false;
+        // A callback we asked for, while it is waited for; else the peer
+        // came unasked (aMule-org #2561).
+        let asked = s.route_at.is_some_and(|t| {
+            now.saturating_duration_since(t) < ed2k_types::ed2k::CONNECTION_TIMEOUT
+        });
+        s.connection = if asked {
+            connection_route::answering(s.route)
+        } else {
+            connection_route::INBOUND
+        };
+        if std::mem::take(&mut s.route_failed) {
+            self.routes.reached_after_failure += 1;
+        }
         s.callback_round = 0;
         if s.endpoint.buddy.is_some() {
             s.retry_at = None;

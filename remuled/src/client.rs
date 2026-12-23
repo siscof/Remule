@@ -360,6 +360,11 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
             debug!("Dropped source {}:{} of '{}': {why}", addr.ip(), addr.port(), name(file));
             return;
         }
+        // On the Kademlia Buddy debug log (aMule-org #2443).
+        Report::BuddyRelayForDeparted { addr, what, left_secs } => {
+            debug!("Kad buddy: {what} dropped for {addr}, a buddy we served that left {left_secs} s ago");
+            return;
+        }
         Report::VerifyDue(_)
         | Report::PeerMet { .. }
         | Report::PeerServer(_)
@@ -781,6 +786,9 @@ fn ec_status(i: EcInputs<'_>) -> Status {
             .zip(q.by_origin)
             .map(|(sf, n)| (sf, n as u64))
             .collect(),
+        sources_gained_origin: q.gained_origin,
+        source_exchange: q.sx,
+        source_routes: q.routes,
         // Set by the caller, with the clients (`ClientsView::into_status`).
         upload_queue: 0,
         banned: i.c.bans.count(i.now) as u32,
@@ -838,7 +846,9 @@ struct Starting<'a> {
     /// `KadMaxSourceSearches`.
     kad_max: usize,
     cmd: &'a mpsc::UnboundedSender<Command>,
-    server: Option<&'a ServerClient>,
+    /// The connected server's source asks: a new download goes first
+    /// (aMule-org #2110).
+    server_asks: &'a mut crate::server_asks::ServerAsks,
     /// Kad, when connected.
     kad: Option<&'a ed2k_kad::driver::KadHandle>,
 }
@@ -866,9 +876,7 @@ async fn take_download(add: Added, s: Starting<'_>) {
     if s.paused.contains(&hash) {
         return;
     }
-    if let Some(server) = s.server {
-        let _ = server.get_sources(hash, size).await;
-    }
+    s.server_asks.ask_first(hash, size);
     // `GetTotalFile() < GetKadMaxSourceSearches()`.
     if let Some(k) = s.kad.filter(|_| s.kad_searches.len() < s.kad_max) {
         match k.search_sources(hash, size).await {
@@ -2123,6 +2131,8 @@ pub async fn run(
     let mut last_disk_check: Option<Instant> = None;
     let mut next_status = Duration::ZERO;
     let mut next_server_ask = Instant::now();
+    // What the connected server is asked about, at its pace (aMule-org #2110).
+    let mut server_asks = crate::server_asks::ServerAsks::default();
     let mut kad_connected: Option<Instant> = None;
     let mut next_kad_ask: Option<Instant> = None;
     let mut kad_searches: HashMap<u32, Md4Hash> = HashMap::new();
@@ -2207,6 +2217,7 @@ pub async fn run(
                         publisher.server_connected();
                         next_offer = now;
                         next_server_ask = now;
+                        server_asks.clear();
                         natt.new_session();
                         if let Some((a, _)) = server_since {
                             natt.cross.forget_server(a);
@@ -3085,6 +3096,11 @@ pub async fn run(
                 // `StartNextFile` resumed it: asked for sources again.
                 if let Report::NextStarted { file } | Report::DiskSpaceAgain { file } = &r {
                     paused.remove(file);
+                    // `ResumeFile`'s `m_LastSearchTime = 0`: the server
+                    // first, not at the next reask.
+                    if let Some(&(h, size)) = wanted.iter().find(|(h, _)| h == file) {
+                        server_asks.ask_first(h, size);
+                    }
                     download_changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
                 // `AddServersFromClient`: the server a peer is on.
@@ -3485,6 +3501,10 @@ pub async fn run(
                         info!("[{:>5}s] Kad: buddy offer from {tcp}", start.elapsed().as_secs());
                         let _ = cmd.send(Command::BuddyOffer { tcp, kad_port, user_hash, connect_options });
                     }
+                    Some(KadEvent::BuddyRefresh { user_hash, kad, transports }) => {
+                        debug!("[{:>5}s] Kad: buddy refresh from served node {kad}, NAT-T transports {transports:#04x}", start.elapsed().as_secs());
+                        let _ = cmd.send(Command::BuddyRefresh { user_hash, kad, transports });
+                    }
                     Some(KadEvent::BuddyRequest { buddy_id, user_hash, tcp, transports }) => {
                         info!("[{:>5}s] Kad: buddy request from {tcp}, offered", start.elapsed().as_secs());
                         let _ = cmd.send(Command::BuddyRequest { buddy_id, user_hash, tcp, transports });
@@ -3577,7 +3597,7 @@ pub async fn run(
                                 let hash = add.hash;
                                 take_download(*add, Starting {
                                     names: &mut names, paused: &mut paused, wanted: &mut wanted,
-                                    kad_searches: &mut kad_searches, kad_max: c.kad_max_searches, cmd: &cmd, server: server.as_ref(),
+                                    kad_searches: &mut kad_searches, kad_max: c.kad_max_searches, cmd: &cmd, server_asks: &mut server_asks,
                                     kad: kad_node.as_ref().filter(|_| kad_connected.is_some()).map(|k| &k.handle),
                                 }).await;
                                 // `AddLink(link, category)`: into it.
@@ -3630,7 +3650,15 @@ pub async fn run(
                             match op {
                                 FileOp::Pause => { paused.insert(file); info!("[{t:>5}s] {name}: paused"); }
                                 FileOp::Stop => { paused.insert(file); info!("[{t:>5}s] {name}: stopped"); }
-                                FileOp::Resume => { paused.remove(&file); info!("[{t:>5}s] {name}: resumed"); }
+                                FileOp::Resume => {
+                                    paused.remove(&file);
+                                    // `ResumeFile`: asked of the server at once,
+                                    // within its budget (aMule-org #2110).
+                                    if let Some(&(h, size)) = wanted.iter().find(|(h, _)| *h == file) {
+                                        server_asks.ask_first(h, size);
+                                    }
+                                    info!("[{t:>5}s] {name}: resumed");
+                                }
                                 FileOp::Delete => {
                                     paused.remove(&file);
                                     wanted.retain(|(h, _)| *h != file);
@@ -3688,7 +3716,7 @@ pub async fn run(
                             if let Some(add) = add {
                                 take_download(add, Starting {
                                     names: &mut names, paused: &mut paused, wanted: &mut wanted,
-                                    kad_searches: &mut kad_searches, kad_max: c.kad_max_searches, cmd: &cmd, server: server.as_ref(),
+                                    kad_searches: &mut kad_searches, kad_max: c.kad_max_searches, cmd: &cmd, server_asks: &mut server_asks,
                                     kad: kad_node.as_ref().filter(|_| kad_connected.is_some()).map(|k| &k.handle),
                                 }).await;
                                 // `AddFileToDownloadByHash(hash, category)`:
@@ -4449,6 +4477,10 @@ pub async fn run(
                             upload_sessions,
                             found_sources: view.sources.into(),
                             source_origins: view.source_origins.clone(),
+                            sources_gained_origin: view.sources_gained_origin,
+                            source_exchange: view.source_exchange,
+                            source_routes: view.source_routes,
+                            publishing: publisher.stats(server.is_some()),
                             clients: {
                                 // Each peer once (an upload slot or a place in
                                 // the queue and a source are one client).
@@ -4993,6 +5025,7 @@ pub async fn run(
                                 k.handle.store_keyword(target, files).await
                             }
                             KadPublish::Source { hash, size, tags } => {
+                                publisher.kad_lookup_started();
                                 // A download's time kept in its met, as aMule
                                 // keeps `m_lastPublishTimeKadSrc`.
                                 let partial = {
@@ -5029,10 +5062,17 @@ pub async fn run(
                         debug!("Refreshing server connection");
                         let _ = s.keep_alive().await;
                     }
+                    // Every download due again, asked within the server's
+                    // budget (aMule-org #2110), not all at once.
                     if now >= next_server_ask {
                         next_server_ask = now + SERVERREASKTIME;
                         for (h, size) in wanted.iter().filter(|(h, _)| !paused.contains(h)) {
-                            let _ = s.get_sources(*h, *size).await;
+                            server_asks.ask(*h, *size);
+                        }
+                    }
+                    for (h, size) in server_asks.due(now) {
+                        if !paused.contains(&h) && wanted.iter().any(|(w, _)| *w == h) {
+                            let _ = s.get_sources(h, size).await;
                         }
                     }
                 }

@@ -37,7 +37,7 @@ use crate::packets::{ContactRecord, Hello, KadPacket, SearchAnswer, SizedTag};
 use crate::routing::{RoutingTable, CONTACT_FILE_LIMIT};
 use crate::search::{keyword_target, Action, Found, Search, SearchKind, SEARCH_TOLERANCE};
 use crate::tracking::{Admission, InTracker};
-use crate::udp_firewall::{ExternalPort, UdpFirewallTester};
+use crate::udp_firewall::{ExternalPort, PortAnswer, UdpFirewallTester};
 use ed2k_codec::{Tag, TagName, TagValue};
 use ed2k_types::kad::{
     FindType, KADEMLIAMAXNOTECOMMENTLEN, KADEMLIAMAXNOTENAMELEN, KADEMLIAMAXSOURCEEXTRABYTES,
@@ -67,6 +67,9 @@ pub const DISCONNECT_DELAY: u64 = 20 * 60;
 pub const BUDDY_SEARCH_RETRY: u64 = 10 * 60;
 /// `CLIENTBANTIME`: how long a flooder is ignored.
 pub const BAN_TIME: u64 = 2 * 3600;
+/// How often a ping keeps our NAT's mapping of an outside UDP port, in
+/// seconds (aMule-org #2749): a NAT may drop a quiet one after 2 minutes.
+pub const EXTERN_KEEPALIVE: u64 = 60;
 /// Answers per `KADEMLIA2_SEARCH_RES`.
 pub const RESULTS_PER_PACKET: usize = 50;
 
@@ -153,6 +156,14 @@ pub enum Event {
         user_hash: Md4Hash,
         tcp: SocketAddrV4,
         /// The NAT-T transports its request declared (0: none).
+        transports: u8,
+    },
+    /// A node we serve repeated its `0x51`, keyed so its IP is proven
+    /// (`RefreshServedBuddy`, aMule-org #2457): its Kad port and NAT-T
+    /// transports as it says them now. It gets no answer.
+    BuddyRefresh {
+        user_hash: Md4Hash,
+        kad: SocketAddrV4,
         transports: u8,
     },
     /// The UDP firewall test wants this node asked, over TCP
@@ -283,6 +294,9 @@ pub struct BuddyStats {
     pub requests_refused_same_ip: u64,
     /// Dropped by the flood protection.
     pub requests_rate_limited: u64,
+    /// From a node declaring NAT-T transports, while we are open
+    /// (`requestsNatT`, `IsNatTCapableRequest`).
+    pub requests_natt: u64,
     /// `KADEMLIA_CALLBACK_REQ` dropped by the flood protection.
     pub callbacks_rate_limited: u64,
     /// The most `KADEMLIA_CALLBACK_REQ` from one IP within a minute
@@ -437,9 +451,10 @@ pub struct Kad {
     /// We are some firewalled node's buddy (`GetBuddyStatus() ==
     /// Connected`): no more offers. The application keeps it.
     pub serving_buddy: bool,
-    /// The addresses we serve as a buddy or have offered to, and the node
-    /// at each (`EIncomingBuddy::SameIP`). The application keeps it.
-    pub buddy_ips: Vec<(Ipv4Addr, Md4Hash)>,
+    /// The addresses we serve as a buddy or have offered to, the node at
+    /// each (`EIncomingBuddy::SameIP`), and whether we serve it (a keyed
+    /// `0x51` of a served node is a refresh). The application keeps it.
+    pub buddy_ips: Vec<(Ipv4Addr, Md4Hash, bool)>,
     /// `m_nextFindBuddy`, and the flag it sets (`SetFindBuddy`).
     next_find_buddy: u64,
     find_buddy: bool,
@@ -457,6 +472,9 @@ pub struct Kad {
     pub udp_firewall: UdpFirewallTester,
     pub extern_port: ExternalPort,
     next_extern_lookup: u64,
+    /// The next ping that keeps our NAT's mapping of an outside port
+    /// (aMule-org #2749).
+    next_extern_keepalive: u64,
 }
 
 /// How long a legacy challenge waits for its answer.
@@ -523,6 +541,7 @@ impl Kad {
             udp_firewall: UdpFirewallTester::default(),
             extern_port: ExternalPort::default(),
             next_extern_lookup: now,
+            next_extern_keepalive: now + EXTERN_KEEPALIVE,
         }
     }
 
@@ -679,6 +698,28 @@ impl Kad {
     }
 
     /// `QueryNextClient`: hand the next test contact to the application.
+    /// Whether Kad uses an outside UDP port: its UDP check is done, and
+    /// we are reached on another port than the configured one.
+    pub fn uses_outside_port(&self) -> bool {
+        !self.udp_firewall.is_running() && self.udp_firewall.use_external_port
+    }
+
+    /// A `KADEMLIA2_PING` to a random contact, whose pong names the port
+    /// it saw us at.
+    fn ping_a_contact(&mut self, now: u64, out: &mut Output) {
+        let picked = self
+            .routing
+            .contacts()
+            .filter(|c| c.version >= 6 && c.kind <= 3)
+            .map(|c| (c.addr(), c.version, c.id, c.udp_key))
+            .collect::<Vec<_>>();
+        if !picked.is_empty() {
+            let (to, version, id, key) = picked[self.rng.gen_range(0..picked.len())];
+            let d = self.packet(&KadPacket::Ping, to, version, Some(id), key, now);
+            out.send.push(d);
+        }
+    }
+
     fn udp_query_next(&mut self, out: &mut Output) {
         let ours = self.cfg.kad_id;
         let public = self.routing.public_ip;
@@ -1521,20 +1562,20 @@ impl Kad {
         }
         // While the UDP test waits for our external port, a node is pinged
         // every 15 seconds; its pong says the port it saw.
+        // So does a new measurement after a pong saw the port move.
+        let outside = self.uses_outside_port();
         if self.next_extern_lookup <= now {
             self.next_extern_lookup = now + 15;
-            if self.udp_firewall.is_running() && self.extern_port.finding(false) {
-                let picked = self
-                    .routing
-                    .contacts()
-                    .filter(|c| c.version >= 6 && c.kind <= 3)
-                    .map(|c| (c.addr(), c.version, c.id, c.udp_key))
-                    .collect::<Vec<_>>();
-                if !picked.is_empty() {
-                    let (to, version, id, key) = picked[self.rng.gen_range(0..picked.len())];
-                    let d = self.packet(&KadPacket::Ping, to, version, Some(id), key, now);
-                    out.send.push(d);
-                }
+            if (self.udp_firewall.is_running() || outside) && self.extern_port.finding(false) {
+                self.ping_a_contact(now, &mut out);
+            }
+        }
+        // While we use an outside port, a ping a minute keeps the NAT's
+        // mapping, and its pong checks the port (aMule-org #2749).
+        if self.next_extern_keepalive <= now {
+            self.next_extern_keepalive = now + EXTERN_KEEPALIVE;
+            if outside && !self.extern_port.finding(false) {
+                self.ping_a_contact(now, &mut out);
             }
         }
         let firewalled = self.is_firewalled(now);
@@ -2044,21 +2085,40 @@ impl Kad {
                 tcp_port,
                 connect_options,
             } => {
+                // A node we serve repeats its request as a refresh, keyed
+                // so the IP is proven: no slot or firewall rule applies,
+                // and it gets no answer (ModderMule/emule-qt#281).
+                let hash = Md4Hash(user_hash.to_be_bytes());
+                if valid_key
+                    && self
+                        .buddy_ips
+                        .iter()
+                        .any(|(i, h, served)| *served && *i == *from.ip() && *h == hash)
+                {
+                    out.events.push(Event::BuddyRefresh {
+                        user_hash: hash,
+                        kad: from,
+                        transports: connect_options.unwrap_or(0) & 0xC0,
+                    });
+                    return;
+                }
                 self.stats.buddy.requests_received += 1;
                 if self.is_firewalled(now) || self.udp_firewalled(now) {
                     self.stats.buddy.requests_refused_firewalled += 1;
                     return;
+                }
+                if connect_options.unwrap_or(0) & 0xC0 != 0 {
+                    self.stats.buddy.requests_natt += 1;
                 }
                 if self.serving_buddy {
                     self.stats.buddy.requests_refused_full += 1;
                     return;
                 }
                 // The same node may ask again when our offer was lost.
-                let hash = Md4Hash(user_hash.to_be_bytes());
                 if self
                     .buddy_ips
                     .iter()
-                    .any(|(i, h)| *i == *from.ip() && *h != hash)
+                    .any(|(i, h, _)| *i == *from.ip() && *h != hash)
                 {
                     self.stats.buddy.requests_refused_same_ip += 1;
                     return;
@@ -2124,12 +2184,18 @@ impl Kad {
             }
             KadPacket::Pong { port } => {
                 if self.was_requested(ip, Opcode::Ping, now) {
-                    // `SetExternKadPort` while it is looked for.
-                    if self.extern_port.finding(false) {
-                        self.extern_port.vote(port, ip);
+                    // `CExternKadPort::Answer`: measured while it is looked
+                    // for, else checked (aMule-org #2749).
+                    let measuring = self.extern_port.finding(false);
+                    // A moved port is measured again, the next pings
+                    // every 15 s.
+                    if self.extern_port.answer(port, ip, now) == PortAnswer::Moved {
+                        self.next_extern_lookup = now + 15;
+                    }
+                    if measuring {
                         self.udp_query_next(out);
                     }
-                    self.external_port = self.extern_port.get().or(Some(port));
+                    self.external_port = self.extern_port.fresh(now).or(Some(port));
                 }
             }
             // `Process2FirewallUDP`: the answer to our UDP firewall test.
@@ -2537,6 +2603,7 @@ impl Kad {
             return None;
         }
         let mut load = 0;
+        let mut refused_full = false;
         for (file, tags) in files {
             let mut e = KeyEntry::new(Entry {
                 ip,
@@ -2546,12 +2613,8 @@ impl Kad {
                 lifetime: now + KADEMLIAREPUBLISHTIMEK.as_secs(),
                 ..Default::default()
             });
-            for SizedTag { tag: t, .. } in tags {
-                if t.name.is(tag::FILENAME) {
-                    if e.entry.common_name().is_empty() {
-                        e.entry.set_name(t.as_str().unwrap_or_default());
-                    }
-                } else if t.name.is(tag::FILESIZE) {
+            for SizedTag { tag: t, bytes } in tags {
+                if t.name.is(tag::FILESIZE) {
                     if e.entry.size == 0 {
                         e.entry.size = size_of(&t);
                     }
@@ -2564,16 +2627,20 @@ impl Kad {
                         }
                     }
                 } else {
-                    e.entry.add_tag(t);
+                    e.add_published_tag(t, bytes);
                 }
             }
             let (stored, l) = self.index.add_keyword(key, file, e, now);
             load = l;
             if stored {
                 self.stats.publishes_stored += 1;
+            } else {
+                refused_full |= l == 100 && self.index.keyword_index_full();
             }
         }
-        Some(load)
+        // A refresh after the refused entry must not hide that this node
+        // is full (aMule-org #1870).
+        Some(if refused_full { 100 } else { load })
     }
 
     /// `Process2PublishSourceRequest`: answered only when stored.

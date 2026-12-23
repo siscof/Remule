@@ -1523,7 +1523,7 @@ fn a_firewalled_node_finds_a_buddy() {
     // there is refused, the same one asking again is offered
     // (`EIncomingBuddy::SameIP`, aMule-org #2457).
     let at = net.addrs[9];
-    net.nodes[5].buddy_ips = vec![(*at.ip(), Md4Hash([0x44; 16]))];
+    net.nodes[5].buddy_ips = vec![(*at.ip(), Md4Hash([0x44; 16]), false)];
     let req = |hash: u8| KadPacket::FindBuddyReq {
         buddy_id: UInt128::new(5),
         user_hash: UInt128::from_be_bytes([hash; 16]),
@@ -1536,6 +1536,17 @@ fn a_firewalled_node_finds_a_buddy() {
     let out = net.nodes[5].handle(at, &req(0x44).to_datagram(), net.now);
     assert_eq!(out.send.len(), 1);
     assert_eq!(net.nodes[5].stats.buddy.requests_offered, 2);
+    // One declaring a NAT-T transport is counted as such (`requestsNatT`).
+    assert_eq!(net.nodes[5].stats.buddy.requests_natt, 0);
+    let natt = KadPacket::FindBuddyReq {
+        buddy_id: UInt128::new(5),
+        user_hash: UInt128::from_be_bytes([0x44; 16]),
+        tcp_port: 7,
+        connect_options: Some(0x80),
+    };
+    net.now += 600;
+    net.nodes[5].handle(at, &natt.to_datagram(), net.now);
+    assert_eq!(net.nodes[5].stats.buddy.requests_natt, 1);
 }
 
 /// `KADEMLIA_CALLBACK_REQ` with the requester's fields (aMule-org #2952):
@@ -1805,8 +1816,8 @@ fn a_udp_firewall_round() {
         net.nodes[1].routing.get_mut(ids[j]).unwrap().kind = 2;
     }
     // Our external port, as two nodes saw it.
-    net.nodes[0].extern_port.vote(4672, 1);
-    net.nodes[0].extern_port.vote(4672, 2);
+    net.nodes[0].extern_port.answer(4672, 1, 0);
+    net.nodes[0].extern_port.answer(4672, 2, 0);
     assert!(!net.nodes[0].extern_port.finding(false));
     // The first packet: connected; the lookup goes to node 1.
     let out = net.nodes[0].handle(net.addrs[1], &KadPacket::Ping.to_datagram(), net.now);
@@ -2134,6 +2145,65 @@ fn kad_counts_its_overhead() {
     assert!(o.sent_packets >= 1);
 }
 
+/// `RefreshServedBuddy` (aMule-org #2457): a node we serve repeats its
+/// `0x51` keyed, so its IP is proven: handed to the application with its
+/// Kad port and transports, not answered and not counted as a request.
+/// Plain, or from a node we only offered to, it is a request again.
+#[test]
+fn a_served_node_refreshes_its_buddy_request() {
+    let mut rng = StdRng::seed_from_u64(29);
+    let ids = [UInt128::new(rng.gen()), UInt128::new(rng.gen())];
+    let mut net = Net::new(&ids, &mut rng);
+    let (a, b) = (net.addrs[0], net.addrs[1]);
+    let key = UdpKey::new(
+        net.nodes[0].verify_key(u32::from(*b.ip())),
+        net.nodes[1].public_ip(),
+    );
+    let hash = Md4Hash([0x44; 16]);
+    let req = KadPacket::FindBuddyReq {
+        buddy_id: UInt128::new(1),
+        user_hash: UInt128::from_be_bytes(hash.0),
+        tcp_port: 4662,
+        connect_options: Some(0x43),
+    };
+    net.nodes[0].serving_buddy = true;
+    net.nodes[0].buddy_ips = vec![(*b.ip(), hash, true)];
+    let keyed = net.nodes[1].packet_for_test(&req, a, 9, Some(ids[0]), key, net.now);
+    let out = net.nodes[0].handle(b, &keyed.bytes, net.now);
+    assert!(out.send.is_empty());
+    let events: Vec<_> = out
+        .events
+        .into_iter()
+        .filter(|e| !matches!(e, Event::Connected))
+        .collect();
+    assert_eq!(
+        events,
+        [Event::BuddyRefresh {
+            user_hash: hash,
+            kad: b,
+            transports: 0x40
+        }]
+    );
+    assert_eq!(net.nodes[0].stats.buddy.requests_received, 0);
+    // Plain: a request again.
+    let out = net.nodes[0].handle(b, &req.to_datagram(), net.now);
+    assert!(!out
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::BuddyRefresh { .. })));
+    assert_eq!(net.nodes[0].stats.buddy.requests_received, 1);
+    // Only offered to: a request again.
+    net.nodes[0].buddy_ips = vec![(*b.ip(), hash, false)];
+    net.now += 600;
+    let keyed = net.nodes[1].packet_for_test(&req, a, 9, Some(ids[0]), key, net.now);
+    let out = net.nodes[0].handle(b, &keyed.bytes, net.now);
+    assert!(!out
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::BuddyRefresh { .. })));
+    assert_eq!(net.nodes[0].stats.buddy.requests_received, 2);
+}
+
 /// A node flooding us with packets keyed with our verify key (`MassiveFlood`)
 /// is banned, and the application told, so the whole client bans it.
 #[test]
@@ -2414,4 +2484,62 @@ fn a_sources_ip6_tag_is_read_and_written() {
         TagValue::String("2A00".into()),
     );
     assert_eq!(source_result(id, &base(3, Some(short))).unwrap().ipv6, None);
+}
+
+/// aMule-org #2749: while Kad uses an outside UDP port, a ping a minute
+/// keeps the NAT's mapping; a pong with another port measures it again,
+/// a ping every 15 s, and two agreeing answers move it.
+#[test]
+fn an_outside_port_is_kept_and_followed() {
+    let mut rng = StdRng::seed_from_u64(92);
+    let ids: Vec<UInt128> = (0..2).map(|_| UInt128::new(rng.gen())).collect();
+    let mut net = Net::new(&ids, &mut rng);
+    let t = net.now + 3600;
+    let a = net.addrs[1];
+    let mut v = true;
+    net.nodes[0].routing.add(
+        ids[1],
+        u32::from(*a.ip()),
+        a.port(),
+        4662,
+        8,
+        UdpKey::default(),
+        &mut v,
+        false,
+        false,
+        t,
+    );
+    net.nodes[0].routing.get_mut(ids[1]).unwrap().kind = 2;
+    let pings = |net: &Net, out: &crate::node::Output| {
+        out.send
+            .iter()
+            .filter(|d| d.to == net.addrs[1])
+            .filter(|d| {
+                matches!(
+                    read_as(&net.nodes[1], net.addrs[0], &d.bytes),
+                    KadPacket::Ping
+                )
+            })
+            .count()
+    };
+    net.nodes[0].extern_port.answer(30000, 1, t);
+    net.nodes[0].extern_port.answer(30000, 2, t);
+    // Not behind an outside port: no keepalive.
+    net.nodes[0].udp_firewall.set_done(false);
+    let out = net.nodes[0].tick(t);
+    assert_eq!(pings(&net, &out), 0);
+    net.nodes[0].udp_firewall.set_done(true);
+    assert!(net.nodes[0].uses_outside_port());
+    let out = net.nodes[0].tick(t + crate::node::EXTERN_KEEPALIVE);
+    assert_eq!(pings(&net, &out), 1, "a ping a minute");
+    let out = net.nodes[0].tick(t + crate::node::EXTERN_KEEPALIVE + 30);
+    assert_eq!(pings(&net, &out), 0, "not more");
+    // Its pong names another port: measured again, the old port kept.
+    let pong = KadPacket::Pong { port: 31000 }.to_datagram();
+    let at = t + crate::node::EXTERN_KEEPALIVE + 31;
+    net.nodes[0].handle(net.addrs[1], &pong, at);
+    assert!(net.nodes[0].extern_port.finding(false));
+    assert_eq!(net.nodes[0].extern_port.get(), Some(30000));
+    let out = net.nodes[0].tick(at + 15);
+    assert_eq!(pings(&net, &out), 1, "measuring: every 15 s");
 }

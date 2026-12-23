@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use eframe::egui::{self, Color32, RichText};
 use remule_ec::model::{
-    GraphPoint, PartFile, SearchKind, SearchProgress, SearchResult, Server, SharedFile, Stats,
+    GraphPoint, Hash, PartFile, SearchKind, SearchProgress, SearchResult, Server, SharedFile, Stats,
 };
 use remule_ec::{srp, ConnectOptions, ServerInfo};
 
@@ -129,6 +129,10 @@ pub struct Settings {
     /// Rows re-sorted as their values change (aMule's "Live column
     /// sorting"); off, they stay put until a header is clicked.
     pub live_sort: bool,
+    /// aMule-org #3008: when the window gets focus, the ed2k and magnet
+    /// file links copied to the clipboard are put in the empty links box,
+    /// to be added with a click. Off by default.
+    pub clipboard_links: bool,
     /// aMule's GUI commands for the user events this window sees: on or
     /// off, and the command (`/UserEvents/<Event>/GUIEnabled`, `GUICommand`).
     pub event_commands: Vec<EventCommand>,
@@ -269,6 +273,7 @@ impl Default for Settings {
             downloads_state: crate::pages::StateFilter::All,
             force_zlib: false,
             live_sort: true,
+            clipboard_links: false,
             event_commands: Vec::new(),
             sorting: Default::default(),
             hidden_columns: Default::default(),
@@ -291,6 +296,57 @@ pub fn links_in(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The hash of an ed2k file link or an ed2k magnet link, if it names one.
+pub fn link_file_hash(link: &str) -> Option<Hash> {
+    let lower = link.to_ascii_lowercase();
+    let hex = if let Some(rest) = lower.strip_prefix("ed2k://|file|") {
+        // name|size|hash|...
+        rest.split('|').nth(2)?.to_owned()
+    } else if lower.starts_with("magnet:") {
+        let at = lower
+            .find("urn:ed2k:")
+            .map(|i| i + 9)
+            .or_else(|| lower.find("urn:ed2khash:").map(|i| i + 13))?;
+        lower[at..].chars().take(32).collect()
+    } else {
+        return None;
+    };
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut h = [0u8; 16];
+    for (i, b) in h.iter_mut().enumerate() {
+        *b = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(h)
+}
+
+/// aMule-org #3008: what the links box is offered from the clipboard's
+/// `text`: its file links, but those `offered` before and those of a file
+/// in `known` (queued or shared); `None` when none is left. Other text is
+/// neither kept nor logged.
+pub fn clipboard_offer(
+    text: &str,
+    offered: &mut Vec<String>,
+    known: &std::collections::HashSet<Hash>,
+) -> Option<String> {
+    let links: Vec<String> = links_in(text)
+        .into_iter()
+        .filter(|l| link_file_hash(l).is_some_and(|h| !known.contains(&h)))
+        .filter(|l| !offered.contains(l))
+        .collect();
+    if links.is_empty() {
+        return None;
+    }
+    offered.extend(links.iter().cloned());
+    Some(links.join(" "))
+}
+
+/// The clipboard's text, read once.
+fn clipboard_text() -> Option<String> {
+    arboard::Clipboard::new().ok()?.get_text().ok()
 }
 
 /// The ed2k links of the rows selected on `page`: the downloads on
@@ -744,6 +800,10 @@ pub struct App {
     pub downloads: Vec<PartFile>,
     pub downloads_table: TableState,
     pub link_input: String,
+    /// The window had focus at the last frame.
+    pub window_focused: bool,
+    /// Links the clipboard offered already, not offered again.
+    pub clipboard_offered: Vec<String>,
     /// The lists' filters (`table::filter_box`).
     pub downloads_filter: String,
     pub shared_filter: String,
@@ -811,6 +871,8 @@ pub struct App {
     pub tray: crate::tray::TrayState,
     /// The About window is open.
     pub about: bool,
+    /// The license text is shown (aMule-org #3037).
+    pub licenses: bool,
     /// Shared files to delete from disk, once confirmed.
     pub confirm_delete: Option<Vec<remule_ec::model::SharedFile>>,
     /// A program about to be opened, while it waits for a yes.
@@ -1141,6 +1203,8 @@ impl App {
             // new profile, as aMule hides it.
             downloads_table: TableState::sorted_by(0, false).with_hidden([DOWNLOAD_PART_COLUMN]),
             link_input: String::new(),
+            window_focused: false,
+            clipboard_offered: Vec::new(),
             downloads_filter: String::new(),
             shared_filter: String::new(),
             results_filter: String::new(),
@@ -1172,6 +1236,7 @@ impl App {
             quit_confirmed: false,
             tray: Default::default(),
             about: false,
+            licenses: false,
             confirm_delete: None,
             confirm_open: None,
             confirm_open_focus: true,
@@ -1742,6 +1807,8 @@ impl App {
                 ui.checkbox(&mut self.settings.start_minimized, "Start minimized");
                 ui.checkbox(&mut self.settings.live_sort, "Live sorting")
                     .on_hover_text("Rows move as their values change; off, they stay put until a header is clicked");
+                ui.checkbox(&mut self.settings.clipboard_links, "Offer copied links")
+                    .on_hover_text("When this window gets focus, ed2k and magnet file links copied to the clipboard go in the empty links box; nothing is added without a click");
                 ui.checkbox(&mut self.settings.show_bars, "Progress bars");
                 ui.add_enabled_ui(self.settings.show_bars, |ui| {
                     ui.checkbox(&mut self.settings.show_percent, "Percentage on the progress bars");
@@ -2525,6 +2592,34 @@ impl App {
 }
 
 impl App {
+    /// aMule-org #3008: on the window's activation, the clipboard read
+    /// once when the option is on and the links box is shown and empty.
+    fn links_from_clipboard(&mut self, ctx: &egui::Context) {
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
+        let gained = focused && !self.window_focused;
+        self.window_focused = focused;
+        if !gained
+            || !self.settings.clipboard_links
+            || self.settings.page != Page::Transfers
+            || !self.link_input.trim().is_empty()
+            || !self.connected()
+        {
+            return;
+        }
+        let Some(text) = clipboard_text() else {
+            return;
+        };
+        let known: std::collections::HashSet<Hash> = self
+            .downloads
+            .iter()
+            .map(|f| f.hash)
+            .chain(self.shared.iter().map(|f| f.hash))
+            .collect();
+        if let Some(links) = clipboard_offer(&text, &mut self.clipboard_offered, &known) {
+            self.link_input = links;
+        }
+    }
+
     /// amulegui's `AddLinksFromFile`, once a second while connected: the
     /// links waiting in `ED2KLinks` in the aMule config directory (where
     /// `remule ed2k` and aMule's `ed2k` tool put them) sent to the daemon,
@@ -2613,6 +2708,7 @@ impl eframe::App for App {
         }
         self.drain_updates();
         self.links_from_file();
+        self.links_from_clipboard(ctx);
         // Something new while the window is behind others: the taskbar
         // asked to flash, once, as aMule's notification would.
         if std::mem::take(&mut self.attention_due)
@@ -2696,6 +2792,7 @@ impl eframe::App for App {
         self.path_mappings_window(ctx);
         self.kad_buddy_window(ctx);
         self.about_window(ctx);
+        self.licenses_window(ctx);
         self.delete_dialog(ctx);
         self.loading_splash(ctx);
         self.open_program_dialog(ctx);
@@ -3083,6 +3180,35 @@ mod drop_tests {
             ]
         );
         assert!(super::links_in("nothing here").is_empty());
+    }
+
+    /// aMule-org #3008: the clipboard offers its file links, not those of
+    /// a file queued or shared, not a server link, and none twice.
+    #[test]
+    fn the_clipboard_offers_new_file_links_once() {
+        let a = format!("ed2k://|file|a.iso|10|{}|/", "AA".repeat(16));
+        let b = format!("magnet:?xt=urn:ed2k:{}&xl=5&dn=b", "bb".repeat(16));
+        let shared = format!("ed2k://|file|c.iso|10|{}|/", "CC".repeat(16));
+        assert_eq!(super::link_file_hash(&a), Some([0xAA; 16]));
+        assert_eq!(super::link_file_hash(&b), Some([0xBB; 16]));
+        assert_eq!(super::link_file_hash("ed2k://|server|1.2.3.4|4661|/"), None);
+        assert_eq!(super::link_file_hash("ed2k://|file|x|1|ABC|/"), None);
+        let text = format!("secret words {a} {b} {shared} ed2k://|server|1.2.3.4|4661|/");
+        let known = std::collections::HashSet::from([[0xCC; 16]]);
+        let mut offered = Vec::new();
+        assert_eq!(
+            super::clipboard_offer(&text, &mut offered, &known),
+            Some(format!("{a} {b}"))
+        );
+        assert_eq!(
+            super::clipboard_offer(&text, &mut offered, &known),
+            None,
+            "once"
+        );
+        assert_eq!(
+            super::clipboard_offer("no links", &mut offered, &known),
+            None
+        );
     }
 }
 

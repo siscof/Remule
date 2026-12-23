@@ -263,6 +263,8 @@ impl OfferLimits {
 /// What has been published, and what is next.
 #[derive(Debug, Default)]
 pub struct Publisher {
+    /// What was published this session (aMule-org #2500).
+    counts: PublishStats,
     /// Offered to the server on this connection (`GetPublishedED2K`).
     offered: HashSet<Md4Hash>,
     /// Of those, the ones offered as incomplete (a download's parts): when
@@ -311,6 +313,17 @@ pub struct Publisher {
     source_waits: BTreeMap<Md4Hash, u64>,
 }
 
+/// The statistics' Publishing node (aMule-org #2500): the files offered
+/// to the connected server now, and this session's offer lists, files
+/// offered and Kad source lookups started.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PublishStats {
+    pub offered_now: u64,
+    pub offer_lists: u64,
+    pub files_offered: u64,
+    pub kad_lookups: u64,
+}
+
 /// `MaxKadSourceDeferral`: a due file waits for its last storing nodes at
 /// most this long, while files due after it go first.
 pub const MAX_SOURCE_DEFERRAL: u64 = 5 * 60;
@@ -357,6 +370,24 @@ impl Publisher {
         }
         self.partial_next_source.clear();
         self.source_due = DueOrder::default();
+    }
+
+    /// What was published, the files offered now counted only while
+    /// `connected` to a server (the offered flags outlive a disconnection).
+    pub fn stats(&self, connected: bool) -> PublishStats {
+        PublishStats {
+            offered_now: if connected {
+                self.offered.len() as u64
+            } else {
+                0
+            },
+            ..self.counts
+        }
+    }
+
+    /// A Kad source publish started (`Lookups Started`).
+    pub fn kad_lookup_started(&mut self) {
+        self.counts.kad_lookups += 1;
     }
 
     /// A new server connection: everything is offered again.
@@ -456,6 +487,10 @@ impl Publisher {
             })
             .take(limits.packet as usize)
             .collect();
+        if !chosen.is_empty() {
+            self.counts.offer_lists += 1;
+            self.counts.files_offered += chosen.len() as u64;
+        }
         chosen
             .into_iter()
             .map(|f| {

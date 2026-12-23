@@ -194,6 +194,16 @@ pub struct Peer {
     pub user_id: u32,
     /// Where we learnt of it as a source (`ESourceFrom`).
     pub source_from: u8,
+    /// Every channel it was seen on, one bit per `ESourceFrom`
+    /// (aMule-org #2497); `None` from a daemon that does not tell it.
+    pub source_origins: Option<u16>,
+    /// How it is being contacted, packed as
+    /// [`EC_TAG_CLIENT_CONTACT_ROUTE`] says (aMule-org #2495); `None`
+    /// from a daemon that does not tell it.
+    pub contact_route: Option<u8>,
+    /// How its current or last connection came about, packed as
+    /// [`EC_TAG_CLIENT_CONNECTION_ROUTE`] says (aMule-org #2561).
+    pub connection_route: Option<u8>,
     /// The server it is on, when told.
     pub server_ip: [u8; 4],
     pub server_port: u16,
@@ -267,6 +277,81 @@ pub fn source_from_text(from: u8) -> &'static str {
         7 => "Source seeds",
         8 => "Search result",
         _ => "",
+    }
+}
+
+/// `ContactRouteToText` (aMule-org #2495): the route of a packed
+/// [`EC_TAG_CLIENT_CONTACT_ROUTE`] byte as a noun phrase; `None` for no
+/// route, and for one this build does not know.
+pub fn contact_route_text(packed: u8) -> Option<&'static str> {
+    Some(match packed & 0x0f {
+        1 => "a direct connection",
+        2 => "a direct callback",
+        3 => "our server",
+        4 => "the Kad buddy",
+        5 => "the source's own server",
+        6 => "a server hole punch",
+        7 => "a NAT-T callback",
+        _ => return None,
+    })
+}
+
+/// `ContactRouteStatus` (aMule-org #2495): what the source list says
+/// while a contact is in flight, with whether its route is one kept for
+/// when the others failed, or one no hello has proved. A fallback is
+/// unproven as well, so the two are never said together.
+pub fn contact_route_status(packed: u8) -> Option<String> {
+    let name = contact_route_text(packed)?;
+    Some(if packed & 0x20 != 0 {
+        format!("Connecting via {name}, on a fallback route")
+    } else if packed & 0x10 != 0 {
+        format!("Connecting via {name}, on an unproven route")
+    } else {
+        format!("Connecting via {name}")
+    })
+}
+
+/// `ConnectionRouteToText` (aMule-org #2561): how a connection came
+/// about, with its transport and family, "Kad buddy callback (TCP,
+/// IPv4)"; `None` for none, and for a route this build does not know.
+pub fn connection_route_text(packed: u8) -> Option<String> {
+    let route = match packed & 0x0f {
+        1 => "Direct",
+        2 => "Incoming",
+        3 => "Server callback",
+        4 => "Kad buddy callback",
+        5 => "Direct UDP callback",
+        6 => "Callback by the source's server",
+        7 => "Server hole punch",
+        8 => "NAT-T callback",
+        9 => "Answered server callback",
+        10 => "Answered Kad buddy callback",
+        11 => "Answered direct UDP callback",
+        12 => "Answered NAT-T callback",
+        _ => return None,
+    };
+    let transport = match (packed >> 4) & 3 {
+        1 => "uTP",
+        2 => "QUIC",
+        _ => "TCP",
+    };
+    let family = if packed & 0x40 != 0 { "IPv6" } else { "IPv4" };
+    let proxy = if packed & 0x80 != 0 { ", proxy" } else { "" };
+    Some(format!("{route} ({transport}, {family}{proxy})"))
+}
+
+/// `OriginsToText` (aMule-org #2497): every channel in `mask` joined in
+/// `ESourceFrom` order, "Local server + Kad"; `primary` alone while the
+/// mask names none (or the daemon sent none).
+pub fn origins_text(mask: Option<u16>, primary: u8) -> String {
+    let joined: Vec<&str> = (1..=8u8)
+        .filter(|&f| mask.unwrap_or(0) & (1 << f) != 0)
+        .map(source_from_text)
+        .collect();
+    if joined.is_empty() {
+        source_from_text(primary).to_owned()
+    } else {
+        joined.join(" + ")
     }
 }
 
@@ -377,6 +462,13 @@ impl Peer {
     /// source waiting for its next ask "Waiting to ask (hh:mm:ss)", as
     /// aMule-org shows it (#2551), the state's name otherwise.
     pub fn download_state_at(&self, now: u64) -> String {
+        // While a contact is in flight its route says more than the
+        // state, which has one word for every callback (aMule-org #2495).
+        if matches!(self.download_state, 3 | 4 | 5 | 10) {
+            if let Some(route) = self.contact_route.and_then(contact_route_status) {
+                return route;
+            }
+        }
         if self.download_state == 13 && self.next_ask_at > now {
             let s = self.next_ask_at - now;
             return format!(
@@ -633,6 +725,13 @@ fn peer_of(t: &Tag) -> Peer {
         connected: t.child_int(EC_TAG_CLIENT_CONNECTED) != 0,
         user_id: t.child_int(EC_TAG_CLIENT_USER_ID) as u32,
         source_from: t.child_int(EC_TAG_CLIENT_FROM) as u8,
+        source_origins: t.child(EC_TAG_CLIENT_FROM_MASK).map(|m| m.as_int() as u16),
+        connection_route: t
+            .child(EC_TAG_CLIENT_CONNECTION_ROUTE)
+            .map(|m| m.as_int() as u8),
+        contact_route: t
+            .child(EC_TAG_CLIENT_CONTACT_ROUTE)
+            .map(|m| m.as_int() as u8),
         server_ip: (t.child_int(EC_TAG_CLIENT_SERVER_IP) as u32).to_le_bytes(),
         server_port: t.child_int(EC_TAG_CLIENT_SERVER_PORT) as u16,
         server_name: t.child_str(EC_TAG_CLIENT_SERVER_NAME),
@@ -790,6 +889,68 @@ mod tests {
     }
 
     use super::*;
+
+    /// aMule-org #2497: the channels a source was seen on, joined in
+    /// `ESourceFrom` order; its own origin while the daemon tells none.
+    #[test]
+    fn a_source_names_every_channel_it_was_seen_on() {
+        assert_eq!(origins_text(Some(0b1010), 3), "Local server + Kad");
+        assert_eq!(origins_text(Some(1 << 4), 4), "Source exchange");
+        assert_eq!(origins_text(None, 3), "Kad", "an older daemon");
+        assert_eq!(origins_text(Some(0), 6), "Link");
+        let t = Tag::int(EC_TAG_CLIENT, 7)
+            .with(Tag::int(EC_TAG_CLIENT_FROM, 1))
+            .with(Tag::int(EC_TAG_CLIENT_FROM_MASK, 0b11010));
+        let p = peer_of(&t);
+        assert_eq!((p.source_from, p.source_origins), (1, Some(0b11010)));
+        assert_eq!(peer_of(&Tag::int(EC_TAG_CLIENT, 7)).source_origins, None);
+    }
+
+    /// aMule-org #2561: how a connection came about, its transport and
+    /// family; nothing for none or an unknown route.
+    #[test]
+    fn a_connection_is_named_by_how_it_came_about() {
+        let t = Tag::int(EC_TAG_CLIENT, 7).with(Tag::int(EC_TAG_CLIENT_CONNECTION_ROUTE, 0x14));
+        assert_eq!(peer_of(&t).connection_route, Some(0x14));
+        let text = |b| connection_route_text(b);
+        assert_eq!(text(0x14).unwrap(), "Kad buddy callback (uTP, IPv4)");
+        assert_eq!(text(0x41).unwrap(), "Direct (TCP, IPv6)");
+        assert_eq!(text(0x82).unwrap(), "Incoming (TCP, IPv4, proxy)");
+        assert_eq!(text(0), None);
+        assert_eq!(text(0x0f), None);
+    }
+
+    /// aMule-org #2495: a source being contacted is named by its route and
+    /// its condition; with no route, an unknown one or an older daemon,
+    /// by its state.
+    #[test]
+    fn a_source_being_contacted_names_its_route() {
+        let t = Tag::int(EC_TAG_CLIENT, 7)
+            .with(Tag::int(EC_TAG_CLIENT_DOWNLOAD_STATE, 5))
+            .with(Tag::int(EC_TAG_CLIENT_CONTACT_ROUTE, 0x34));
+        let p = peer_of(&t);
+        assert_eq!(p.contact_route, Some(0x34));
+        assert_eq!(
+            p.download_state_at(0),
+            "Connecting via the Kad buddy, on a fallback route"
+        );
+        let at = |state, route| {
+            Peer {
+                download_state: state,
+                contact_route: route,
+                ..Default::default()
+            }
+            .download_state_at(0)
+        };
+        assert_eq!(
+            at(4, Some(0x13)),
+            "Connecting via our server, on an unproven route"
+        );
+        assert_eq!(at(3, Some(0x41)), "Connecting via a direct connection");
+        assert_eq!(at(4, Some(0x0e)), "Connecting via server", "unknown route");
+        assert_eq!(at(4, None), "Connecting via server", "an older daemon");
+        assert_eq!(at(1, Some(0x01)), "On Queue", "not in flight");
+    }
 
     /// The rank and its move as `ColumnUserQueueRankRemote` writes them.
     #[test]

@@ -74,12 +74,32 @@ fn server_offers_go_in_batches_within_the_limits() {
     let rest = p.server_offer(&s, flags::LARGEFILES, OfferLimits::legacy(2, 0), false);
     assert_eq!(rest.len(), 1);
     assert_eq!(rest[0].name, "big.mkv");
+    // aMule-org #2500: two lists, three files offered; none offered
+    // without a server.
+    let st = p.stats(true);
+    assert_eq!(
+        (st.offer_lists, st.files_offered, st.offered_now),
+        (2, 3, 3)
+    );
+    assert_eq!(p.stats(false).offered_now, 0);
     // A new connection: everything again.
     p.server_connected();
+    assert_eq!(p.stats(true).offered_now, 0);
     assert_eq!(
         p.server_offer(&s, flags::LARGEFILES, OfferLimits::legacy(0, 0), false)
             .len(),
         3
+    );
+    p.kad_lookup_started();
+    let st = p.stats(true);
+    assert_eq!(
+        (
+            st.offer_lists,
+            st.files_offered,
+            st.offered_now,
+            st.kad_lookups
+        ),
+        (3, 6, 3, 1)
     );
 }
 

@@ -2330,6 +2330,16 @@ impl App {
                     ));
                 },
             },
+            // How its connection came about (aMule-org #2561); last, so
+            // saved column choices keep their places.
+            Col {
+                title: "Connection",
+                width: Column::initial(170.0).clip(true),
+                cmp: |(a, _), (b, _)| connection_text(a).cmp(&connection_text(b)),
+                show: |ui, (c, _)| {
+                    ui.label(connection_text(c));
+                },
+            },
         ];
         let mut browse = None;
         let mut befriend = None;
@@ -3760,6 +3770,16 @@ impl App {
                 cmp: |(a, _), (b, _)| a.hides_shared.cmp(&b.hides_shared),
                 show: |ui, (c, _)| {
                     ui.label(if c.hides_shared { "No" } else { "Yes" });
+                },
+            },
+            // How its connection came about (aMule-org #2561); last, so
+            // saved column choices keep their places.
+            Col {
+                title: "Connection",
+                width: Column::initial(170.0).clip(true),
+                cmp: |(a, _), (b, _)| connection_text(a).cmp(&connection_text(b)),
+                show: |ui, (c, _)| {
+                    ui.label(connection_text(c));
                 },
             },
         ];

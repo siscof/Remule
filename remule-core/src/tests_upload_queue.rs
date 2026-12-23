@@ -351,9 +351,16 @@ fn unreachable_peers_wait_for_their_turn() {
     );
     q.set_connected(&low.user_hash, false);
     q.set_connected(&Md4Hash([3; 16]), false);
-    // The LowID is first but cannot be reached: the HighID is called back.
+    // The LowID is first but cannot be reached: it is asked to connect
+    // (aMule-org #2368), and the HighID is called back.
     let actions = q.process(0, t + Duration::from_secs(3));
-    assert_eq!(actions, [QueueAction::CallBack(Md4Hash([3; 16]))]);
+    assert_eq!(
+        actions,
+        [
+            QueueAction::AskToConnect(low.user_hash),
+            QueueAction::CallBack(Md4Hash([3; 16]))
+        ]
+    );
     // When the LowID connects again it gets its turn, one over the count.
     assert_eq!(
         q.request(
@@ -367,6 +374,56 @@ fn unreachable_peers_wait_for_their_turn() {
         Answer::Slot
     );
     assert_eq!(q.slot_count(), 3);
+}
+
+/// A LowID whose turn came while it is away is asked to connect once
+/// between two of its requests, and no more than two are on their way at
+/// once (aMule-org #2368).
+#[test]
+fn an_away_lowid_is_asked_to_connect_once_per_request() {
+    let mut q = two_slots();
+    let t = Instant::now();
+    ask(&mut q, asker(1), t);
+    let lows: Vec<Asker> = (2..=4)
+        .map(|n| {
+            let mut a = asker(n);
+            a.low_id = true;
+            a
+        })
+        .collect();
+    for (i, low) in lows.iter().enumerate() {
+        q.request(
+            low.clone(),
+            FILE,
+            priority::NORMAL,
+            false,
+            0,
+            t + Duration::from_secs(i as u64),
+        );
+        q.set_connected(&low.user_hash, false);
+    }
+    let asked = |a: &[QueueAction]| {
+        a.iter()
+            .filter_map(|x| match x {
+                QueueAction::AskToConnect(h) => Some(*h),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let at = |s| t + Duration::from_secs(s);
+    let first = asked(&q.process(0, at(5)));
+    assert_eq!(first, [lows[0].user_hash, lows[1].user_hash], "two at once");
+    assert_eq!(
+        asked(&q.process(0, at(7))),
+        [],
+        "the two still on their way"
+    );
+    // Their 30 s over: the third, not the first two again.
+    assert_eq!(asked(&q.process(0, at(40))), [lows[2].user_hash]);
+    assert_eq!(asked(&q.process(0, at(80))), []);
+    // A UDP reask of the first: asked again at its next turn.
+    q.udp_reask(lows[0].ip, 4672, FILE, at(81));
+    assert_eq!(asked(&q.process(0, at(82))), [lows[0].user_hash]);
 }
 
 #[test]

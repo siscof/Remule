@@ -136,6 +136,9 @@ pub struct UploadView {
 /// The upload side.
 pub struct Uploader {
     ours: Hello,
+    /// The server we are logged in to: a LowID of it can be asked to
+    /// connect to us through it.
+    server: Option<SocketAddr>,
     identity: Option<Arc<Identity>>,
     shares: Arc<Mutex<SharedFiles>>,
     queue: UploadQueue,
@@ -225,6 +228,7 @@ impl Uploader {
     ) -> Self {
         Uploader {
             ours,
+            server: None,
             identity,
             shares,
             queue,
@@ -347,6 +351,11 @@ impl Uploader {
 
     pub fn credits_mut(&mut self) -> Option<&mut Credits> {
         self.credits.as_mut()
+    }
+
+    /// The server we are logged in to (none: not logged in).
+    pub fn set_server(&mut self, server: Option<SocketAddr>) {
+        self.server = server;
     }
 
     /// A server login gave us this ID: the hellos of upload connections from
@@ -1648,6 +1657,20 @@ impl Uploader {
                 }
                 QueueAction::TakeSlot(user) => {
                     self.queue.ended(&user);
+                }
+                // `SendClassicCallbackRequest` (aMule-org #2368): a HighID
+                // asks the server a LowID waiting peer is on, ours, to have
+                // it connect; it gets the slot it waits for when it does.
+                QueueAction::AskToConnect(user) => {
+                    let high_id = self.ours.id >= 0x0100_0000;
+                    let low_id = self.queue.hello_of(&user).and_then(|h| {
+                        let ours = h.server.map(SocketAddr::V4) == self.server;
+                        (h.id != 0 && h.id < 0x0100_0000 && ours && self.server.is_some())
+                            .then_some(h.id)
+                    });
+                    if let (true, Some(low_id)) = (high_id, low_id) {
+                        out.push(Action::Report(Report::CallbackRequest { low_id }));
+                    }
                 }
             }
         }

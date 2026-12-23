@@ -1508,6 +1508,9 @@ pub async fn run_with(
                     }
                     Some(Command::SetServer(s)) => {
                         queue.set_server(s);
+                        if let Some(up) = uploader.as_mut() {
+                            up.set_server(s.map(|(a, _)| a));
+                        }
                         Vec::new()
                     }
                     Some(Command::SetForeignServers { usable, keyless }) => {

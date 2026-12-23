@@ -57,6 +57,12 @@ impl Default for UploadConfig {
     }
 }
 
+/// A LowID asked to connect counts as on its way this long.
+pub const CONNECT_ASK_FLIGHT: Duration = Duration::from_secs(30);
+/// The LowIDs asked to connect on their way at once: the slot that freed
+/// and the LowID alternation slot, so an all-LowID queue sends no burst.
+pub const CONNECT_ASKS_IN_FLIGHT: usize = 2;
+
 /// A peer asking for an upload.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Asker {
@@ -124,6 +130,10 @@ pub enum QueueAction {
     GiveSlot(Md4Hash),
     /// The peer has a slot but is not connected: connect to it, then accept.
     CallBack(Md4Hash),
+    /// A LowID's turn came while it is away: ask it to connect now rather
+    /// than wait for its next request (aMule-org #2368); it gets the slot
+    /// when it does.
+    AskToConnect(Md4Hash),
     /// Its slot is over (`SendOutOfPartReqsAndAddToWaitingQueue`): send
     /// `OP_OUTOFPARTREQS`; it waits again.
     TakeSlot(Md4Hash),
@@ -141,6 +151,9 @@ struct Waiting {
     /// A LowID at the top: it gets a slot when it next connects
     /// (`m_bAddNextConnect`).
     add_next_connect: bool,
+    /// Asked to connect since its last request ([`QueueAction::AskToConnect`]):
+    /// once between two of its requests.
+    asked_to_connect: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -215,6 +228,9 @@ const UNDERFILL_WINDOW: usize = 5;
 #[derive(Debug, Default)]
 pub struct UploadQueue {
     config: UploadConfig,
+    /// When each LowID we asked to connect was asked: each in flight for
+    /// [`CONNECT_ASK_FLIGHT`], at most [`CONNECT_ASKS_IN_FLIGHT`] at once.
+    connect_asks: Vec<Instant>,
     waiting: Vec<Waiting>,
     slots: Vec<Slot>,
     last_start: Option<Instant>,
@@ -594,6 +610,7 @@ impl UploadQueue {
         if let Some(i) = self.waiting.iter().position(|w| w.asker.user_hash == hash) {
             let w = &mut self.waiting[i];
             w.last_request = now;
+            w.asked_to_connect = false;
             w.connected = true;
             w.file = file;
             w.priority = file_priority;
@@ -626,6 +643,7 @@ impl UploadQueue {
             last_request: now,
             connected: true,
             add_next_connect: false,
+            asked_to_connect: false,
         });
         // Nobody else waits and a slot is free: straight in.
         let started_recently = self
@@ -678,6 +696,7 @@ impl UploadQueue {
         // `SetUDPPort`, `SetLastUpRequest`.
         w.asker.udp_port = port;
         w.last_request = now;
+        w.asked_to_connect = false;
         let (user, udp_version, crypt_udp) =
             (w.asker.user_hash, w.asker.udp_version, w.asker.crypt_udp);
         self.sort(now);
@@ -761,8 +780,17 @@ impl UploadQueue {
                 continue;
             }
             if w.asker.low_id && !w.connected {
-                // Its turn: it gets the slot when it next connects.
-                self.waiting[i].add_next_connect = true;
+                // Its turn: it gets the slot when it next connects, and is
+                // asked to connect now, once between two of its requests.
+                self.connect_asks
+                    .retain(|t| now.saturating_duration_since(*t) < CONNECT_ASK_FLIGHT);
+                let w = &mut self.waiting[i];
+                w.add_next_connect = true;
+                if !w.asked_to_connect && self.connect_asks.len() < CONNECT_ASKS_IN_FLIGHT {
+                    w.asked_to_connect = true;
+                    self.connect_asks.push(now);
+                    out.push(QueueAction::AskToConnect(w.asker.user_hash));
+                }
                 continue;
             }
             pick = Some(i);
@@ -819,6 +847,7 @@ impl UploadQueue {
             last_request: now,
             connected,
             add_next_connect: false,
+            asked_to_connect: false,
         });
         Some(QueueAction::TakeSlot(*hash))
     }
@@ -843,6 +872,7 @@ impl UploadQueue {
             last_request: now,
             connected,
             add_next_connect: false,
+            asked_to_connect: false,
         });
         true
     }

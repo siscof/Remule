@@ -486,8 +486,17 @@ impl UdpPort {
         public_ip: Option<Ipv4Addr>,
         require: bool,
     ) {
-        let SocketAddr::V4(to) = remule_net::unmap(to) else {
-            return;
+        let to = match remule_net::unmap(to) {
+            SocketAddr::V4(to) => to,
+            // From our pinned IPv6 source, keyed with it (aMule-org #2963,
+            // #2978): no advertised address needed.
+            SocketAddr::V6(to6) => {
+                if datagram.len() <= natt::MAX_PAYLOAD {
+                    let f = natt::frame(natt::frame::UTP, datagram);
+                    self.send_v6(&f, to6, key, require).await;
+                }
+                return;
+            }
         };
         if let Some(bytes) = utp_frame(datagram, key, public_ip, require) {
             send_to((&self.socket, self.ipv6), &self.route, &bytes, to).await;
@@ -584,8 +593,9 @@ async fn receive(
         };
         let from = match from {
             SocketAddr::V4(from) => from,
-            // IPv6: only NAT-T (QUIC to its carrier; a punch, CAPS and the
-            // like to the client), opened with the 35-byte IPv6 key.
+            // IPv6: only NAT-T (QUIC and uTP to their carriers, a key frame
+            // to uTP's; a punch, CAPS and the like to the client), opened
+            // with the 35-byte IPv6 key.
             SocketAddr::V6(from6) => {
                 if bans.is_banned(std::net::IpAddr::V6(*from6.ip()), std::time::Instant::now()) {
                     continue;
@@ -612,6 +622,17 @@ async fn receive(
                         let q = quic.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         if let Some(q) = q {
                             q.deliver(SocketAddr::V6(from6), dg);
+                        }
+                    }
+                    // uTP over IPv6 as over IPv4 (aMule-org #2959).
+                    Some((natt::frame::UTP, dg)) => {
+                        if let Some(c) = &utp {
+                            c.deliver(SocketAddr::V6(from6), dg, obfuscated);
+                        }
+                    }
+                    Some((natt::frame::KEY, payload)) => {
+                        if let (Some(c), Some(h)) = (&utp, natt::key_frame_hash(payload)) {
+                            c.key_frame(SocketAddr::V6(from6), h);
                         }
                     }
                     _ if plain.first() == Some(&natt::PROTOCOL)

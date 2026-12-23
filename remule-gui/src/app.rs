@@ -802,6 +802,10 @@ pub struct App {
     pub about: bool,
     /// Shared files to delete from disk, once confirmed.
     pub confirm_delete: Option<Vec<remule_ec::model::SharedFile>>,
+    /// A program about to be opened, while it waits for a yes.
+    pub confirm_open: Option<std::path::PathBuf>,
+    /// Whether that question's "No" is still to take the focus.
+    pub confirm_open_focus: bool,
     /// Anything else asked before it is done (servers or friends removed
     /// with the Delete key).
     pub confirm: Option<crate::pages::Confirm>,
@@ -1084,6 +1088,8 @@ impl App {
             tray: Default::default(),
             about: false,
             confirm_delete: None,
+            confirm_open: None,
+            confirm_open_focus: true,
             confirm: None,
             confirm_clear_history: false,
             events_open: false,
@@ -1837,6 +1843,7 @@ impl App {
         if self.confirm.take().is_some()
             || self.confirm_cancel.take().is_some()
             || self.confirm_delete.take().is_some()
+            || self.confirm_open.take().is_some()
         {
             return true;
         }
@@ -2554,6 +2561,7 @@ impl eframe::App for App {
         self.kad_buddy_window(ctx);
         self.about_window(ctx);
         self.delete_dialog(ctx);
+        self.open_program_dialog(ctx);
         self.confirm_dialog(ctx);
         self.clear_history_dialog(ctx);
         self.events_window(ctx);

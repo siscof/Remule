@@ -563,6 +563,8 @@ const EXTENSIONS: &[(&str, FileType)] = &[
     ("key", FileType::Document),
     ("kfx", FileType::Document),
     ("lha", FileType::Archive),
+    // Windows runs shortcuts and program information files (aMule-org #2992).
+    ("lnk", FileType::Program),
     ("lz", FileType::Archive),
     ("lz4", FileType::Archive),
     ("lzh", FileType::Archive),
@@ -639,6 +641,7 @@ const EXTENSIONS: &[(&str, FileType)] = &[
     ("pdf", FileType::Document),
     ("pic", FileType::Image),
     ("pict", FileType::Image),
+    ("pif", FileType::Program),
     ("png", FileType::Image),
     ("pps", FileType::Document),
     ("ppt", FileType::Document),

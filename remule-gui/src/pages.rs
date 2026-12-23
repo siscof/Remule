@@ -1324,9 +1324,7 @@ impl App {
                 .job(move |c| c.set_download_category(&t, cat).map(|()| String::new()));
         }
         if let Some(p) = preview {
-            if let Err(e) = crate::local::open_with_player(&self.settings.video_player, &p) {
-                self.notify(false, e);
-            }
+            self.open_local(p);
         }
         if let Some(url) = stats_page {
             if let Err(e) = crate::local::open_url_in(&self.settings.browser, &url) {
@@ -3003,6 +3001,59 @@ impl App {
         }
     }
 
+    /// A file on this machine opened, a program only once the user says so
+    /// (aMule-org #2992).
+    pub fn open_local(&mut self, p: std::path::PathBuf) {
+        if crate::local::is_program(&p) {
+            self.confirm_open = Some(p);
+            self.confirm_open_focus = true;
+        } else if let Err(e) = crate::local::open_with_player(&self.settings.video_player, &p) {
+            self.notify(false, e);
+        }
+    }
+
+    /// Asked before opening a program: it may run code on this machine.
+    pub fn open_program_dialog(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.confirm_open.clone() else {
+            return;
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut close = false;
+        let mut open = false;
+        egui::Window::new("Open executable file?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "The file '{name}' is a program. Opening it may execute code on this \
+                     computer. Do you want to open it?"
+                ));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    // "No" first and focused: the default.
+                    let no = ui.button("No");
+                    if self.confirm_open_focus {
+                        no.request_focus();
+                        self.confirm_open_focus = false;
+                    }
+                    close = no.clicked();
+                    open = ui.button("Yes").clicked();
+                });
+            });
+        if open {
+            if let Err(e) = crate::local::open_with_player(&self.settings.video_player, &path) {
+                self.notify(false, e);
+            }
+        }
+        if open || close {
+            self.confirm_open = None;
+        }
+    }
+
     /// Asked before deleting shared files from disk: it cannot be undone.
     pub fn delete_dialog(&mut self, ctx: &egui::Context) {
         let Some(files) = &self.confirm_delete else {
@@ -3411,9 +3462,7 @@ impl App {
             self.comment_edit = comment;
         }
         if let Some(p) = open_local {
-            if let Err(e) = crate::local::open_with_player(&self.settings.video_player, &p) {
-                self.notify(false, e);
-            }
+            self.open_local(p);
         }
         if let Some(url) = stats_page {
             if let Err(e) = crate::local::open_url_in(&self.settings.browser, &url) {

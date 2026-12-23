@@ -222,6 +222,64 @@ pub fn player_command(player: &str, path: &Path) -> Option<Vec<String>> {
     Some(args)
 }
 
+/// The most of a file `looks_executable` reads (`PrefixLimit`).
+const PREFIX_LIMIT: usize = 4096;
+
+/// `MediaExecutableSignature::LooksExecutable`: whether these first bytes
+/// of a file are a program's header: PE (an `MZ` header whose `e_lfanew`
+/// points at `PE\0\0` in them), ELF, or a universal or thin Mach-O. Not a
+/// virus scan.
+pub fn looks_executable(p: &[u8]) -> bool {
+    let be = |i: usize| u32::from_be_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]);
+    let le = |i: usize| u32::from_le_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]);
+    let size = p.len();
+    if size < 4 {
+        return false;
+    }
+    if size >= 64 && p.starts_with(b"MZ") {
+        let off = le(0x3c) as usize;
+        return off >= 64 && off <= size - 4 && &p[off..off + 4] == b"PE\0\0";
+    }
+    if size >= 16 && p.starts_with(b"\x7fELF") {
+        return matches!(p[4], 1 | 2) && matches!(p[5], 1 | 2) && p[6] == 1;
+    }
+    if size >= 8 && matches!(be(0), 0xcafe_babe | 0xcafe_babf) {
+        // Java class files share the magic; their major version is 45 on.
+        return (1..=44).contains(&be(4));
+    }
+    if size >= 28 {
+        let magic = be(0);
+        let little = matches!(magic, 0xcefa_edfe | 0xcffa_edfe);
+        let big = matches!(magic, 0xfeed_face | 0xfeed_facf);
+        let wide = matches!(magic, 0xcffa_edfe | 0xfeed_facf);
+        if (little || big) && (!wide || size >= 32) {
+            let file_type = if little { le(12) } else { be(12) };
+            // MH_EXECUTE, MH_DYLIB, MH_BUNDLE.
+            return matches!(file_type, 2 | 6 | 8);
+        }
+    }
+    false
+}
+
+/// `IsDisguisedMedia`: whether the file starts with a program's header.
+fn disguised_media(path: &Path) -> bool {
+    use std::io::Read;
+    let mut buf = Vec::with_capacity(PREFIX_LIMIT);
+    std::fs::File::open(path)
+        .and_then(|f| f.take(PREFIX_LIMIT as u64).read_to_end(&mut buf))
+        .is_ok_and(|_| looks_executable(&buf))
+}
+
+/// Whether opening `path` runs a program (`ftProgram`, e.g. a
+/// `movie.mp4.exe`): aMule asks first, "No" the default (aMule-org #2992).
+pub fn is_program(path: &Path) -> bool {
+    use ed2k_types::tags::FileType;
+    !path.is_dir()
+        && path
+            .file_name()
+            .is_some_and(|n| FileType::of_name(&n.to_string_lossy()) == Some(FileType::Program))
+}
+
 /// `FileLaunch::Open`: an unfinished download (a `.part`) can only be
 /// previewed with the video player, which must then be set; a finished
 /// video or audio file goes to the player when there is one (the desktop's
@@ -261,10 +319,16 @@ pub fn open_with_player(player: &str, path: &Path) -> Result<(), String> {
         return spawn(args);
     }
     use ed2k_types::tags::FileType;
-    let media = matches!(
-        FileType::of_name(&name),
-        Some(FileType::Video | FileType::Audio)
-    );
+    let kind = FileType::of_name(&name);
+    let media = matches!(kind, Some(FileType::Video | FileType::Audio));
+    // A file named as media that is a program is neither played nor handed
+    // to the desktop (aMule-org #2992).
+    if (media || kind == Some(FileType::Image)) && !path.is_dir() && disguised_media(path) {
+        return Err(format!(
+            "'{name}' appears to contain an executable program rather than media. remule did \
+             not open it. Check the file with your antivirus."
+        ));
+    }
     if media && path.exists() {
         if let Some(args) = player_command(player, path) {
             if spawn(args).is_ok() {
@@ -439,6 +503,63 @@ mod tests {
         );
         assert_eq!(completed_file(false, "/tmp", "a.iso"), None);
         assert_eq!(completed_file(true, "", "a.iso"), None);
+    }
+
+    /// aMule-org #2992: the program headers, and what only looks like them.
+    #[test]
+    fn program_headers_are_told_from_media() {
+        let mut pe = vec![0u8; 128];
+        pe[..2].copy_from_slice(b"MZ");
+        pe[0x3c] = 64;
+        pe[64..68].copy_from_slice(b"PE\0\0");
+        assert!(looks_executable(&pe));
+        pe[0x3c] = 8;
+        assert!(!looks_executable(&pe), "e_lfanew into the DOS header");
+        pe[0x3c] = 200;
+        assert!(!looks_executable(&pe), "e_lfanew past what was read");
+        let mut mz = vec![0u8; 128];
+        mz[..2].copy_from_slice(b"MZ");
+        assert!(!looks_executable(&mz), "MZ alone is not enough");
+
+        let mut elf = vec![0u8; 16];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        assert!(looks_executable(&elf));
+        elf[6] = 0;
+        assert!(!looks_executable(&elf));
+
+        let fat = [0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 2];
+        assert!(looks_executable(&fat));
+        let java = [0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 52];
+        assert!(!looks_executable(&java), "a Java class file");
+
+        let mut thin = vec![0u8; 32];
+        thin[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+        thin[12] = 2;
+        assert!(looks_executable(&thin));
+        thin[12] = 1; // MH_OBJECT
+        assert!(!looks_executable(&thin));
+
+        assert!(!looks_executable(b"\x1aE\xdf\xa3 matroska"));
+        assert!(!looks_executable(b"MZ"));
+    }
+
+    /// A program, also one named as media first, asks; a disguised video
+    /// is not opened.
+    #[test]
+    fn programs_ask_and_disguised_media_is_refused() {
+        assert!(is_program(Path::new("movie.mp4.exe")));
+        assert!(is_program(Path::new("Setup.LNK")));
+        assert!(is_program(Path::new("x.pif")));
+        assert!(!is_program(Path::new("movie.mp4")));
+        let dir = std::env::temp_dir().join(format!("remule-disguised-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("movie.mkv");
+        let mut elf = vec![0u8; 64];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        std::fs::write(&video, &elf).unwrap();
+        let e = open_with_player("", &video).unwrap_err();
+        assert!(e.contains("executable program rather than media"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

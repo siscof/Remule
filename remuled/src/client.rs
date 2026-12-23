@@ -2303,7 +2303,9 @@ pub async fn run(
                     key_ips.set_login_ip(public_ip);
                     let key_ip = match to {
                         SocketAddr::V4(a) => key_ips.for_peer(*a.ip(), now),
-                        SocketAddr::V6(_) => public_ip,
+                        // Keyed with our pinned IPv6 source, the IPv4 unused:
+                        // no advertised address needed (aMule-org #2978).
+                        SocketAddr::V6(_) => p.natt_source_v6().map(|_| public_ip.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED)),
                     };
                     if let (Some(k), Some(ip), true) = (key, key_ip, dg.first().is_some_and(|b| b & 0x80 != 0)) {
                         if key_frames.due(to, now) {
@@ -2321,7 +2323,9 @@ pub async fn run(
                     key_ips.set_login_ip(public_ip);
                     let key_ip = match to {
                         SocketAddr::V4(a) => key_ips.for_peer(*a.ip(), now),
-                        SocketAddr::V6(_) => public_ip,
+                        // Keyed with our pinned IPv6 source, the IPv4 unused:
+                        // no advertised address needed (aMule-org #2978).
+                        SocketAddr::V6(_) => p.natt_source_v6().map(|_| public_ip.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED)),
                     };
                     // Our key frame, obfuscated with the peer's hash, ahead
                     // of our SYN or of our answer to a plain SYN, so the

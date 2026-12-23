@@ -3465,6 +3465,10 @@ pub async fn run(
                         debug!("[{:>5}s] Kad: {ip} banned for flooding", start.elapsed().as_secs());
                         c.bans.ban(ip, Instant::now());
                     }
+                    // `LogKadBan`: kept out of Kad, not the whole client.
+                    Some(KadEvent::IdentityBan(ip)) => {
+                        debug!("[{:>5}s] Kad: banned {ip} after a second rejected identity change", start.elapsed().as_secs());
+                    }
                     Some(KadEvent::UdpFirewalled(f)) => {
                         info!("[{:>5}s] Kad: UDP {}", start.elapsed().as_secs(),
                             if f { "firewalled" } else { "open: others reach our UDP port" });

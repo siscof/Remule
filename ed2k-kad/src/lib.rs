@@ -27,6 +27,7 @@ pub mod node;
 pub mod packets;
 pub mod prefs;
 pub mod routing;
+pub mod safe_kad;
 pub mod search;
 pub mod send_budget;
 pub mod terms;

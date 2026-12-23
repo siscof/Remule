@@ -167,6 +167,9 @@ pub enum Event {
     /// A node flooded us and is banned (`MassiveFlood`): aMule bans the
     /// address from the whole client (`AddBannedClient`).
     Banned(Ipv4Addr),
+    /// The Kad node protection banned this address from Kad for four
+    /// hours: a second refused change of its Kad ID (`LogKadBan`).
+    IdentityBan(Ipv4Addr),
     /// Someone wants the firewalled node whose buddy ID is `buddy_id` to
     /// connect to it (`KADEMLIA_CALLBACK_REQ`): if we serve that buddy,
     /// send it `OP_CALLBACK` (`BuildBuddyCallback`).
@@ -1625,6 +1628,12 @@ impl Kad {
         if self.udp_firewall.wants_search() && self.start_udp_check_lookup(now, &mut out) {
             self.udp_firewall.connected(now);
         }
+        out.events.extend(
+            self.routing
+                .take_new_bans()
+                .into_iter()
+                .map(|ip| Event::IdentityBan(Ipv4Addr::from(ip))),
+        );
         out
     }
 
@@ -1772,7 +1781,7 @@ impl Kad {
                 if !self.was_requested(ip, Opcode::HelloRes, now) || !valid_key {
                     return;
                 }
-                self.routing.verify(id, ip);
+                self.routing.verify(id, ip, now);
             }
             KadPacket::Req {
                 count,
@@ -1802,6 +1811,21 @@ impl Kad {
                 if !self.was_requested(ip, Opcode::Req, now) {
                     self.stats.unrequested += 1;
                     return;
+                }
+                // A node judged bad since we asked it: the identity is the
+                // one we hold for it, checked, never recorded.
+                if let Some(id) = self
+                    .routing
+                    .get_by_addr(ip, from.port(), false)
+                    .map(|c| c.id)
+                {
+                    if self
+                        .routing
+                        .safe_kad
+                        .contradicts_proved_identity(ip, from.port(), id, now)
+                    {
+                        return;
+                    }
                 }
                 // A UDP firewall check lookup: the nodes it names go to the
                 // tester only, neither into the routing table nor asked
@@ -1849,7 +1873,7 @@ impl Kad {
                 // The answer to a legacy challenge: the contact is verified,
                 // and what it lists does not matter.
                 if let Some(id) = self.take_challenge(ip, target, now) {
-                    self.routing.verify(id, ip);
+                    self.routing.verify(id, ip, now);
                     return;
                 }
                 let filter_lan = self.routing.filter_lan;

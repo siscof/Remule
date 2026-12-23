@@ -238,6 +238,7 @@ pub async fn run(a: KadArgs) -> Result<(), String> {
                     | Event::UdpFirewallCheck { .. }
                     | Event::UdpFirewalled(_)
                     | Event::Banned(_)
+                    | Event::IdentityBan(_)
                     | Event::LostConnection => {}
                 }
             }

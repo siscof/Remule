@@ -1759,7 +1759,9 @@ pub async fn run_with(
                             // For the firewalled node we serve as its buddy.
                             match ed2k_peer::udp::UdpPacket::parse(&datagram, None) {
                                 Ok(ed2k_peer::udp::UdpPacket::ReaskCallbackUdp { buddy_id, ping }) => {
-                                    buddies.relay_reask(from, buddy_id, &ping, now)
+                                    let allowed = !queue.refuses(*from.ip(), now)
+                                        && crate::download_queue::is_good_ip(*from.ip(), queue.config().filter_lan);
+                                    buddies.relay_reask_from(from, allowed, buddy_id, &ping, now)
                                 }
                                 _ => {
                                     buddies.reask_malformed();

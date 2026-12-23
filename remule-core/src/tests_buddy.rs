@@ -747,6 +747,11 @@ fn a_rendezvous_request_end_to_end() {
         Some("[2001:db8::9]:4672".parse().unwrap()),
         "our IPv6 source named (aMule-org #2934)"
     );
+    // An asker the filter refuses gets no failure frame (aMule-org #2943).
+    let mut refused = Buddies::new(ours());
+    assert!(refused
+        .relay_reask_from(me, false, id, &ping, t0)
+        .is_empty());
     // A buddy serving no node with that ID: the same bytes come back.
     let mut none = Buddies::new(ours());
     let a = none.relay_reask(me, id, &ping, t0);

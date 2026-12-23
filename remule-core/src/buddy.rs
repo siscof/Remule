@@ -973,6 +973,21 @@ impl Buddies {
         ping: &[u8],
         now: Instant,
     ) -> Vec<Action> {
+        self.relay_reask_from(from, true, buddy_id, ping, now)
+    }
+
+    /// [`Buddies::relay_reask`], with `allowed` false for an asker the IP
+    /// filter, the ban list or the LAN rule refuses (`IsRendezvousPeerAllowed`,
+    /// aMule-org #2943): it gets no failure frame; its request is still
+    /// relayed, the served node judging it itself.
+    pub fn relay_reask_from(
+        &mut self,
+        from: SocketAddrV4,
+        allowed: bool,
+        buddy_id: [u8; 16],
+        ping: &[u8],
+        now: Instant,
+    ) -> Vec<Action> {
         use ed2k_peer::natt::{failure, Rendezvous};
         // Larger than the format can carry: not passed on.
         if 16 + ping.len() > MAX_REASK_RELAY_SIZE {
@@ -994,7 +1009,8 @@ impl Buddies {
                         let theirs = r.transports();
                         if theirs != 0 && transports != 0 && theirs & transports == 0 {
                             self.stats.rendezvous_no_shared_transport += 1;
-                            return self.failure(
+                            return self.failure_if(
+                                allowed,
                                 from,
                                 buddy_id,
                                 failure::NO_SHARED_TRANSPORT,
@@ -1029,7 +1045,14 @@ impl Buddies {
                 self.stats.reasks_mismatched += 1;
                 let mut out = self.for_departed(target, "reask", now);
                 if let Some(r) = rendezvous {
-                    out.extend(self.failure(from, buddy_id, failure::NO_SUCH_NODE, &r, now));
+                    out.extend(self.failure_if(
+                        allowed,
+                        from,
+                        buddy_id,
+                        failure::NO_SUCH_NODE,
+                        &r,
+                        now,
+                    ));
                 }
                 out
             }
@@ -1037,7 +1060,14 @@ impl Buddies {
                 self.stats.reasks_no_buddy += 1;
                 let mut out = self.for_departed(target, "reask", now);
                 if let Some(r) = rendezvous {
-                    out.extend(self.failure(from, buddy_id, failure::NO_SUCH_NODE, &r, now));
+                    out.extend(self.failure_if(
+                        allowed,
+                        from,
+                        buddy_id,
+                        failure::NO_SUCH_NODE,
+                        &r,
+                        now,
+                    ));
                 }
                 out
             }
@@ -1048,6 +1078,21 @@ impl Buddies {
     /// request named), keyed with the asker's hash when its connect
     /// options take obfuscation; at most one to an address every 3 s,
     /// since the source can be forged.
+    fn failure_if(
+        &mut self,
+        allowed: bool,
+        to: SocketAddrV4,
+        buddy_id: [u8; 16],
+        reason: u8,
+        r: &ed2k_peer::natt::Rendezvous,
+        now: Instant,
+    ) -> Vec<Action> {
+        if !allowed {
+            return Vec::new();
+        }
+        self.failure(to, buddy_id, reason, r, now)
+    }
+
     fn failure(
         &mut self,
         to: SocketAddrV4,

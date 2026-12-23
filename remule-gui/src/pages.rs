@@ -262,6 +262,14 @@ pub fn rating_mark(f: &PartFile) -> Option<(String, String)> {
 /// told apart.
 static SOURCES_OF: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
+/// [`remule_ec::updates::connection_route_text`] of a client, empty
+/// before its first connection or from a daemon that does not tell it.
+fn connection_text(c: &remule_ec::updates::Peer) -> String {
+    c.connection_route
+        .and_then(remule_ec::updates::connection_route_text)
+        .unwrap_or_default()
+}
+
 /// Whether a source names the file otherwise than we do (case aside); a
 /// source that names none does not.
 fn names_differ(theirs: &str, ours: &str) -> bool {
@@ -1912,6 +1920,16 @@ impl App {
                 show: |ui, (_, other, _)| {
                     let ours = SOURCES_OF.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     ui.label(other.clone().unwrap_or(ours));
+                },
+            },
+            // How its current or last connection came about (aMule-org
+            // #2561); last, so saved column choices keep their places.
+            Col {
+                title: "Connection",
+                width: Column::initial(170.0).clip(true),
+                cmp: |(a, ..), (b, ..)| connection_text(a).cmp(&connection_text(b)),
+                show: |ui, (c, ..)| {
+                    ui.label(connection_text(c));
                 },
             },
         ];
@@ -6878,6 +6896,19 @@ mod state_tests {
         assert!(super::names_differ("b.iso", "a.iso"));
         assert!(!super::names_differ("A.ISO", "a.iso"));
         assert!(!super::names_differ("", "a.iso"));
+    }
+
+    /// aMule-org #2561: the Connection column names how a source's
+    /// connection came about; blank before one, or from an older daemon.
+    #[test]
+    fn a_sources_connection_is_named() {
+        let mut c = remule_ec::updates::Peer {
+            connection_route: Some(0x04),
+            ..Default::default()
+        };
+        assert_eq!(super::connection_text(&c), "Kad buddy callback (TCP, IPv4)");
+        c.connection_route = None;
+        assert_eq!(super::connection_text(&c), "");
     }
 
     /// A download takes its category's colour, unless none was chosen.

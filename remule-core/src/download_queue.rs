@@ -3373,7 +3373,13 @@ impl DownloadQueue {
                     buddy_id,
                     file: ed2k_types::UInt128::from_be_bytes(s.file.0),
                     tcp_port: self.config.ours.port,
-                    requester: None,
+                    // Our connect options and user hash, so the source
+                    // can dial us obfuscated (aMule-org #2952); a buddy
+                    // without the extension reads the first 34 bytes.
+                    requester: ed2k_types::kad::CallbackRequester::new(
+                        self.config.obfuscation.connect_options(),
+                        self.config.ours.user_hash,
+                    ),
                 };
                 // `KadBuddyCallbackRetry` (aMule-org #2553): unanswered,
                 // the next of the round is asked soon, not at the next

@@ -1945,8 +1945,16 @@ fn a_firewalled_source_is_asked_through_its_buddy() {
             buddy_id: route.id,
             file: UInt128::from_be_bytes(h.ed2k.0),
             tcp_port: 4662,
-            requester: None,
+            requester: ed2k_types::kad::CallbackRequester::new(
+                w.q.config().obfuscation.connect_options(),
+                w.q.config().ours.user_hash,
+            ),
         }
+    );
+    assert_eq!(
+        req.payload.len(),
+        2 + 55,
+        "with our fields (aMule-org #2952)"
     );
     // Unanswered: the next one tries the other layout.
     w.tick_until(10, |w| w.udp.len() >= 2);

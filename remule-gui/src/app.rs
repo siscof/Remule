@@ -846,6 +846,8 @@ pub struct App {
     /// The preferences dialog: open, and the settings being edited (none
     /// until read).
     pub prefs_open: bool,
+    /// The shared folders' question, while it waits for an answer.
+    pub prefs_share_question: Option<String>,
     /// The category being edited, in its dialog.
     pub category_edit: Option<remule_ec::model::Category>,
     /// A shared file's comment and rating being edited: its hash and name,
@@ -1109,6 +1111,7 @@ impl App {
             browse_states: Default::default(),
             results_expanded: Default::default(),
             prefs_open: false,
+            prefs_share_question: None,
             category_edit: None,
             comment_edit: None,
             rename_edit: None,

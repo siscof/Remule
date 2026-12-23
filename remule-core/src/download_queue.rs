@@ -2863,13 +2863,29 @@ impl DownloadQueue {
     /// (`GetDownloadClientByIP_UDP`).
     pub fn udp_packet(&mut self, from: SocketAddrV4, datagram: &[u8], now: Instant) -> Vec<Action> {
         let mut out = Vec::new();
-        let Some((&id, s)) = self.sources.iter().find(|(_, s)| {
+        let ip = IpAddr::V4(*from.ip());
+        let exact = self.sources.iter().find(|(_, s)| {
             s.udp_pending
-                && s.endpoint.addr.ip() == IpAddr::V4(*from.ip())
+                && s.endpoint.addr.ip() == ip
                 && s.udp.is_some_and(|(p, _)| p == from.port())
-        }) else {
-            return out;
+        });
+        // From another port when no other source has the IP: a LowID behind
+        // a NAT that changes ports answers a relayed reask from a new one
+        // (aMule-org #2874). Not `OP_FILENOTFOUND`, which drops the source.
+        let (id, exact) = match exact {
+            Some((&id, _)) => (id, true),
+            None => {
+                let mut at_ip = self
+                    .sources
+                    .iter()
+                    .filter(|(_, s)| s.endpoint.addr.ip() == ip);
+                match (at_ip.next(), at_ip.next()) {
+                    (Some((&id, s)), None) if s.udp_pending => (id, false),
+                    _ => return out,
+                }
+            }
         };
+        let s = &self.sources[&id];
         let version = s.udp.map(|(_, v)| v);
         let (file, addr) = (s.file, s.endpoint.addr);
         match UdpPacket::parse(datagram, version) {
@@ -2887,14 +2903,19 @@ impl DownloadQueue {
                     rank: Some(u32::from(rank)),
                 }));
             }
+            // `UDPReaskQueueFull`: an answer only when our last ask found
+            // the queue full too; one that has us queued sends it to a
+            // reask it could not match, and the TCP ask follows (aMule-org
+            // #2832).
             Ok(UdpPacket::QueueFull) => {
                 let s = self.sources.get_mut(&id).unwrap();
-                s.udp_pending = false;
-                s.remote_queue_full = true;
-                s.last_asked = Some(now);
+                if s.remote_queue_full {
+                    s.udp_pending = false;
+                    s.last_asked = Some(now);
+                }
             }
             // `UDPReaskFNF`
-            Ok(UdpPacket::FileNotFound) => {
+            Ok(UdpPacket::FileNotFound) if exact => {
                 self.drop_source(id, "file not found (UDP)", Dead::File, now, &mut out);
             }
             _ => {}
@@ -3786,6 +3807,12 @@ impl DownloadQueue {
             };
             match ev {
                 Event::Handshake(h) => {
+                    // The file request goes out now: until the peer ranks
+                    // us, its queue counts as full (`SetRemoteQueueFull`
+                    // for an eMule client).
+                    if h.misc1.is_some() {
+                        s.remote_queue_full = true;
+                    }
                     s.endpoint.user_hash.get_or_insert(h.user_hash);
                     s.hello = Some(h.clone());
                     start_ident = self.config.identity.is_some();
@@ -3823,6 +3850,9 @@ impl DownloadQueue {
                     s.parts = Some(p);
                 }
                 Event::Queued { rank } => {
+                    if rank.is_some() {
+                        s.remote_queue_full = false;
+                    }
                     if let Some(r) = rank {
                         // `SetRemoteQueueRank`: the rank before, kept.
                         s.old_remote_rank = s.remote_rank;
@@ -3845,6 +3875,7 @@ impl DownloadQueue {
                 }
                 Event::Starved { speed } => starved = Some(speed),
                 Event::DownloadStarted => {
+                    s.remote_queue_full = false;
                     s.state = SourceState::Connected;
                     out.push(Action::Report(Report::DownloadStarted { file, addr }));
                 }

@@ -1728,6 +1728,61 @@ fn a_source_that_never_answers_a_source_request_is_reasked_over_udp() {
     assert_eq!(w.udp[0].to, udp_addr);
 }
 
+/// A reask's answer from another port counts when only one source has the
+/// IP (aMule-org #2874); `OP_QUEUEFULL` from an uploader that ranked us is no
+/// answer, and the TCP ask follows (aMule-org #2832).
+#[test]
+fn reask_answers_from_another_port_and_a_queue_full_while_ranked() {
+    let dir = TempDir::new("q-udp-answers");
+    let d = Arc::new(data(SIZE, 21));
+    let h = Arc::new(hashes(&d));
+    let mut c = config(&dir);
+    c.reask = Duration::from_secs(60);
+    c.ours.udp_port = 4672;
+    let mut q = DownloadQueue::new(c);
+    let pf = PartFile::create(&dir.temp(), "test file.bin", h.ed2k, SIZE).unwrap();
+    assert!(q.add_file(pf));
+    let mut w = World::new(q);
+    let mut s = seeder_at(1, &d, &h, PartStatus::Complete);
+    s.queue_first = true;
+    s.hello.udp_port = 4672;
+    let ep = s.endpoint();
+    let moved = SocketAddrV4::new(v4ip(ep.addr), 5555);
+    w.add_seeder(s.clone());
+    w.add_source(h.ed2k, ep);
+    w.tick();
+    let (&conn, _) = w.conns.iter().next().unwrap();
+    w.conns.remove(&conn);
+    let a = w.q.closed(conn, w.now);
+    w.run(a.into());
+    assert!(!w.q.source_peers()[0].remote_queue_full, "ranked");
+    while w.udp.is_empty() {
+        w.tick();
+    }
+    // The answer from another port: taken.
+    let ack = UdpPacket::ReaskAck {
+        parts: Some(PartStatus::Complete),
+        rank: 2,
+    };
+    let a = w.q.udp_packet(moved, &ack.to_datagram(4), w.now);
+    w.run(a.into());
+    assert_eq!(w.q.source_peers()[0].remote_rank, Some(2));
+    let acked = w.now;
+    // The next reask answered "queue full" though it ranked us: the TCP
+    // ask still comes at 60 s.
+    while w.udp.len() < 2 {
+        w.tick();
+    }
+    let a =
+        w.q.udp_packet(moved, &UdpPacket::QueueFull.to_datagram(4), w.now);
+    w.run(a.into());
+    assert!(!w.q.source_peers()[0].remote_queue_full);
+    while w.conns.is_empty() {
+        w.tick();
+        assert!(w.now <= acked + Duration::from_secs(62), "no TCP ask");
+    }
+}
+
 /// No UDP reask without a UDP port of ours, or as a LowID (others cannot
 /// answer what they cannot reach).
 #[test]

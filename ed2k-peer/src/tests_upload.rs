@@ -427,6 +427,20 @@ fn block_requests_are_checked() {
     assert_eq!(pk.len(), 1);
     assert!(up.pending_blocks().is_empty());
     assert!(req(&mut up, vec![0..1000]).events.is_empty());
+    // aMule-org #3019: at most 256 wait for one peer.
+    let mut asked = 0;
+    for i in 0..100u64 {
+        let r: Vec<Range<u64>> = (0..3)
+            .map(|j| (i * 3 + j) * 100 + 1000..(i * 3 + j) * 100 + 1100)
+            .collect();
+        for e in req(&mut up, r).events {
+            if let Event::BlocksRequested { blocks, .. } = e {
+                asked += blocks.len();
+            }
+        }
+    }
+    assert_eq!(asked, crate::upload::MAX_PENDING_BLOCKS);
+    assert_eq!(up.pending_blocks().len(), crate::upload::MAX_PENDING_BLOCKS);
     // The peer gives up the slot.
     let out = up.handle(wire(packets::cancel_transfer(), ctx), &shares);
     assert_eq!(out.events, [Event::UploadEnded]);

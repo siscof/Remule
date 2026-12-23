@@ -410,7 +410,127 @@ fn mp4(path: &Path) -> Result<Found, String> {
     if let Ok(tagged) = lofty::read_from_path(path) {
         tags_from(&tagged, &mut f);
     }
+    // Tags in an indexed `mdta` key table, which `lofty` does not read
+    // (aMule-org #3005).
+    if f.title.is_empty() || f.artist.is_empty() || f.album.is_empty() {
+        if let Some(moov) = read_moov(path) {
+            mdta_tags(&moov, &mut f);
+        }
+    }
     Ok(f)
+}
+
+/// `meta` and `udta/meta` of `moov` read for title, artist and album kept
+/// as QuickTime `mdta` keys (`isobmff.cpp`'s `meta` with an `mdta`
+/// handler): `keys` names them, `ilst` items are one-based indices into it.
+/// Only these three; a field already read is kept.
+fn mdta_tags(moov: &[u8], f: &mut Found) {
+    let metas = boxes(moov)
+        .into_iter()
+        .filter(|(t, _)| t == b"meta")
+        .map(|(_, b)| b)
+        .chain(child(moov, b"udta").into_iter().flat_map(|u| {
+            boxes(u)
+                .into_iter()
+                .filter(|(t, _)| t == b"meta")
+                .map(|(_, b)| b)
+        }));
+    for m in metas {
+        if m.len() < 8 {
+            continue;
+        }
+        // ISO's `meta` is a FullBox, QuickTime's is not.
+        let body = if &m[4..8] == b"hdlr" { m } else { &m[4..] };
+        let items = boxes(body);
+        let mdta = items
+            .iter()
+            .find(|(t, _)| t == b"hdlr")
+            .is_some_and(|(_, h)| h.get(8..12) == Some(b"mdta"));
+        let keys = items.iter().find(|(t, _)| t == b"keys").map(|(_, b)| *b);
+        let list = items.iter().find(|(t, _)| t == b"ilst").map(|(_, b)| *b);
+        let (true, Some(keys), Some(list)) = (mdta, keys, list) else {
+            continue;
+        };
+        let fields = mdta_keys(keys);
+        for (ty, item) in boxes(list) {
+            let index = u32::from_be_bytes(ty) as usize;
+            let Some(Some(field)) = index.checked_sub(1).and_then(|i| fields.get(i)) else {
+                continue;
+            };
+            let dst = match field {
+                MdtaField::Title => &mut f.title,
+                MdtaField::Artist => &mut f.artist,
+                MdtaField::Album => &mut f.album,
+            };
+            if !dst.is_empty() {
+                continue;
+            }
+            let Some((_, d)) = boxes(item).into_iter().find(|(t, _)| t == b"data") else {
+                continue;
+            };
+            if d.len() < 8 {
+                continue;
+            }
+            let raw = &d[8..d.len().min(8 + MAX_TAG_READ)];
+            *dst = match u32::from_be_bytes(d[0..4].try_into().unwrap()) & 0xFF_FFFF {
+                1 => String::from_utf8_lossy(raw).into_owned(),
+                2 => String::from_utf16_lossy(
+                    &raw.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_be_bytes(*c))
+                        .collect::<Vec<_>>(),
+                ),
+                _ => continue,
+            };
+        }
+    }
+}
+
+/// The longest tag text read (`kMaxTagRead`).
+const MAX_TAG_READ: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MdtaField {
+    Title,
+    Artist,
+    Album,
+}
+
+/// `metadataKeys`: the fields a `keys` box names, by index; none for a
+/// table that is cut off, or holds more than 256 keys.
+fn mdta_keys(keys: &[u8]) -> Vec<Option<MdtaField>> {
+    const MAX_KEYS: usize = 256;
+    if keys.len() < 8 || keys[0..4] != [0; 4] {
+        return Vec::new();
+    }
+    let count = u32::from_be_bytes(keys[4..8].try_into().unwrap()) as usize;
+    if count > MAX_KEYS || count > (keys.len() - 8) / 8 {
+        return Vec::new();
+    }
+    let mut fields = Vec::with_capacity(count);
+    let mut p = 8;
+    for _ in 0..count {
+        if keys.len() - p < 8 {
+            return Vec::new();
+        }
+        let size = u32::from_be_bytes(keys[p..p + 4].try_into().unwrap()) as usize;
+        if size < 8 || size > keys.len() - p {
+            return Vec::new();
+        }
+        fields.push(if size <= 72 && &keys[p + 4..p + 8] == b"mdta" {
+            match &keys[p + 8..p + size] {
+                b"title" | b"com.apple.quicktime.title" => Some(MdtaField::Title),
+                b"artist" | b"com.apple.quicktime.artist" => Some(MdtaField::Artist),
+                b"album" | b"com.apple.quicktime.album" => Some(MdtaField::Album),
+                _ => None,
+            }
+        } else {
+            None
+        });
+        p += size;
+    }
+    fields
 }
 
 /// The boxes of an ISO BMFF buffer: type and body.
@@ -566,31 +686,7 @@ fn entry_codec(ty: &[u8; 4], body: &[u8], video: bool) -> String {
 /// The first video track's codec, else the first audio track's, read
 /// from `moov` (at most 64 MiB of it).
 fn isobmff_codec(path: &Path) -> Option<String> {
-    let mut f = BufReader::new(File::open(path).ok()?);
-    let size = f.get_ref().metadata().ok()?.len();
-    let mut at = 0u64;
-    let moov = loop {
-        if at + 8 > size {
-            return None;
-        }
-        let h = read_at(&mut f, at, 8).ok()?;
-        let mut len = u64::from(u32::from_be_bytes(h[0..4].try_into().unwrap()));
-        let mut head = 8;
-        if len == 1 {
-            len = u64::from_be_bytes(read_at(&mut f, at + 8, 8).ok()?.try_into().ok()?);
-            head = 16;
-        } else if len == 0 {
-            len = size - at;
-        }
-        if len < head {
-            return None;
-        }
-        if &h[4..8] == b"moov" {
-            let body = (len - head).min(64 << 20) as usize;
-            break read_at(&mut f, at + head, body).ok()?;
-        }
-        at += len;
-    };
+    let moov = read_moov(path)?;
     let mut video = None;
     let mut audio = None;
     for (ty, trak) in boxes(&moov) {
@@ -617,6 +713,36 @@ fn isobmff_codec(path: &Path) -> Option<String> {
         }
     }
     video.or(audio)
+}
+
+/// The body of the file's `moov` box (at most 64 MiB of it).
+fn read_moov(path: &Path) -> Option<Vec<u8>> {
+    let mut f = BufReader::new(File::open(path).ok()?);
+    let size = f.get_ref().metadata().ok()?.len();
+    let mut at = 0u64;
+    let moov = loop {
+        if at + 8 > size {
+            return None;
+        }
+        let h = read_at(&mut f, at, 8).ok()?;
+        let mut len = u64::from(u32::from_be_bytes(h[0..4].try_into().unwrap()));
+        let mut head = 8;
+        if len == 1 {
+            len = u64::from_be_bytes(read_at(&mut f, at + 8, 8).ok()?.try_into().ok()?);
+            head = 16;
+        } else if len == 0 {
+            len = size - at;
+        }
+        if len < head {
+            return None;
+        }
+        if &h[4..8] == b"moov" {
+            let body = (len - head).min(64 << 20) as usize;
+            break read_at(&mut f, at + head, body).ok()?;
+        }
+        at += len;
+    };
+    Some(moov)
 }
 
 /// A RIFF chunk: its FourCC, and where its data lies.
@@ -824,6 +950,98 @@ mod tests {
         fmt.extend(16u16.to_le_bytes());
         let data = vec![0u8; (44100 * 4 * secs) as usize];
         riff(b"WAVE", &[chunk(b"fmt ", &fmt), chunk(b"data", &data)])
+    }
+
+    /// An ISO BMFF box of `ty` holding `parts`.
+    fn bx(ty: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
+        let body: Vec<u8> = parts.concat();
+        let mut v = ((8 + body.len()) as u32).to_be_bytes().to_vec();
+        v.extend(ty);
+        v.extend(body);
+        v
+    }
+
+    /// A `meta` with an `mdta` handler, its `keys` and its `ilst`; ISO's
+    /// (a FullBox) or QuickTime's.
+    fn mdta_meta(iso: bool, keys: &[&[u8]], items: &[(u32, u32, Vec<u8>)]) -> Vec<u8> {
+        let hdlr = bx(b"hdlr", &[&[0; 8], b"mdta", &[0; 12]]);
+        let mut k = vec![0u8; 4];
+        k.extend((keys.len() as u32).to_be_bytes());
+        for key in keys {
+            k.extend(bx(b"mdta", &[key]));
+        }
+        let keys = bx(b"keys", &[&k]);
+        let list: Vec<u8> = items
+            .iter()
+            .flat_map(|(index, ty, text)| {
+                let data = bx(b"data", &[&ty.to_be_bytes(), &[0; 4], text]);
+                bx(&index.to_be_bytes(), &[&data])
+            })
+            .collect();
+        let ilst = bx(b"ilst", &[&list]);
+        let head: &[u8] = if iso { &[0; 4] } else { &[] };
+        bx(b"meta", &[head, &hdlr, &keys, &ilst])
+    }
+
+    #[test]
+    fn indexed_mdta_tags_are_read() {
+        let utf16: Vec<u8> = "Álbum"
+            .encode_utf16()
+            .flat_map(|c| c.to_be_bytes())
+            .collect();
+        let items = vec![
+            (1, 1, b"A title".to_vec()),
+            (3, 2, utf16),
+            (2, 1, b"Here".to_vec()),
+            (4, 1, b"An artist".to_vec()),
+            (9, 1, b"no such key".to_vec()),
+        ];
+        let keys: &[&[u8]] = &[
+            b"com.apple.quicktime.title",
+            b"com.apple.quicktime.location.ISO6709",
+            b"album",
+            b"artist",
+        ];
+        for iso in [false, true] {
+            let moov = mdta_meta(iso, keys, &items);
+            let mut f = Found::default();
+            mdta_tags(&moov, &mut f);
+            assert_eq!(
+                (f.title.as_str(), f.artist.as_str(), f.album.as_str()),
+                ("A title", "An artist", "Álbum"),
+                "iso: {iso}"
+            );
+            // Under `udta` too; a field read already is kept.
+            let moov = bx(b"udta", &[&mdta_meta(iso, keys, &items)]);
+            let mut f = Found {
+                title: "kept".into(),
+                ..Default::default()
+            };
+            mdta_tags(&moov, &mut f);
+            assert_eq!((f.title.as_str(), f.artist.as_str()), ("kept", "An artist"));
+        }
+    }
+
+    #[test]
+    fn a_bad_mdta_key_table_gives_nothing() {
+        let items = vec![(1, 1, b"A title".to_vec())];
+        let good = mdta_meta(false, &[b"title"], &items);
+        let mut f = Found::default();
+        mdta_tags(&good, &mut f);
+        assert_eq!(f.title, "A title");
+        // Its count says two keys, one is there; too many keys; no table.
+        let mut cut = good.clone();
+        let at = cut.windows(4).position(|w| w == b"keys").unwrap() + 8;
+        cut[at + 3] = 2;
+        let many: Vec<&[u8]> = vec![b"title"; 257];
+        let mut no_keys = good.clone();
+        no_keys[at - 4..at].copy_from_slice(b"free");
+        for moov in [cut, mdta_meta(false, &many, &items), no_keys] {
+            let mut f = Found::default();
+            mdta_tags(&moov, &mut f);
+            assert_eq!(f.title, "");
+        }
+        assert_eq!(mdta_keys(&[0; 7]), Vec::new());
     }
 
     #[test]

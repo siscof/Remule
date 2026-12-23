@@ -677,11 +677,15 @@ pub fn parse_with(mut packet: Packet, ipv6_sentinel: bool) -> Result<ServerPacke
             if p.len() >= 12 {
                 c.aux_port = Some(r.u32().map_err(&e)?);
             }
-            if p.len() >= 20 {
+            // Our IP from 16 bytes on, as eMule reads it: Lugdunum servers
+            // and eNode-go send no obfuscation port (aMule-org #2573).
+            if p.len() >= 16 {
                 let ip = r.u32().map_err(&e)?;
                 // An address, not an ID: one ending in .0 reads as a
                 // LowID but is ours (aMule-org #2870); 0 is none.
                 c.reported_ip = (ip != 0).then_some(ip);
+            }
+            if p.len() >= 20 {
                 c.obfuscation_port = Some(r.u32().map_err(&e)?);
             }
             if p.len() >= 24 {

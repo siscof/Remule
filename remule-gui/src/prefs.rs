@@ -1032,6 +1032,10 @@ pub fn security_fields(ui: &mut Ui, s: &mut SecurityPrefs) {
     }
     ui.separator();
     ui.checkbox(&mut s.secure_ident, "Secure user identification");
+    ui.checkbox(
+        &mut s.kad_node_protection,
+        "Protect Kad from nodes that keep changing their ID",
+    );
     ui.horizontal(|ui| {
         ui.label("Who can see my shared files:");
         let shown = SEE_SHARES

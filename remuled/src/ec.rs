@@ -2544,10 +2544,13 @@ async fn connection(
         history: sh.history,
         version: &sh.identity.version,
     };
+    // A failed send: the commands the client sent before are still read
+    // and done, and nothing more is sent (aMule-org #3018).
+    let mut send_failed: Option<String> = None;
     loop {
         let mut header = [0u8; 8];
         if let Err(e) = s.read_exact(&mut header).await {
-            return e.to_string();
+            return send_failed.unwrap_or_else(|| e.to_string());
         }
         let (flags, len) = match conn.check_header(header) {
             Ok(x) => x,
@@ -2555,7 +2558,7 @@ async fn connection(
         };
         let mut body = vec![0u8; len];
         if let Err(e) = s.read_exact(&mut body).await {
-            return e.to_string();
+            return send_failed.unwrap_or_else(|| e.to_string());
         }
         let received = {
             let mut l = sh.limiter.lock().unwrap_or_else(|e| e.into_inner());
@@ -2625,8 +2628,10 @@ async fn connection(
                 }
             }
         };
-        if let Err(e) = s.write_all(&frame).await {
-            return e.to_string();
+        if send_failed.is_none() {
+            if let Err(e) = s.write_all(&frame).await {
+                send_failed = Some(e.to_string());
+            }
         }
     }
 }

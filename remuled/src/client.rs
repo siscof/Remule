@@ -220,6 +220,9 @@ pub struct ClientConfig {
     /// `KadStrictAichPublishers`: AICH hashes from keyword publishers known
     /// at a Kad version before 0x09 are refused.
     pub kad_strict_aich: bool,
+    /// `KadNodeProtection` (aMule-org #2987): nodes that keep changing
+    /// their Kad ID are refused, then banned from Kad.
+    pub kad_node_protection: bool,
     /// `ED2KAcceleratedPublication`: servers asked how fast they take our
     /// files, and offered them at that pace.
     pub accelerated_publication: bool,
@@ -1887,6 +1890,8 @@ pub async fn run(
     // restarts (aMule-org #2510).
     let keyword_times = c.config.join(remule_core::publish::KEYWORD_TIMES_FILE);
     let mut next_keyword_save = Instant::now() + Duration::from_secs(30 * 60);
+    // `SavePublishSeeds` with it, every 30 minutes (and at exit).
+    let mut next_seeds_save = Instant::now() + Duration::from_secs(30 * 60);
     if let Ok(b) = std::fs::read(&keyword_times) {
         if !publisher.load_keyword_times(&b, unix_now().into()) {
             debug!(
@@ -1935,6 +1940,7 @@ pub async fn run(
                     allow_lan: c.allow_lan,
                     trace_wire: kad::trace_from_env(),
                     strict_aich_publishers: c.kad_strict_aich,
+                    node_protection: c.kad_node_protection,
                     protocol10: c.kad_protocol10,
                     connect_options: c.obfuscation.connect_options(),
                     natt_transports: crate::natt::served_natt_transports(
@@ -3121,7 +3127,12 @@ pub async fn run(
                             own_buddy = Some(SocketAddrV4::new(ip, *kad_port));
                         }
                     }
-                    (Report::BuddyLost { serving: false, .. }, _) => own_buddy = None,
+                    (Report::BuddyLost { serving: false, failed, addr, .. }, k) => {
+                        own_buddy = None;
+                        if let (true, Some(k), std::net::IpAddr::V4(ip)) = (*failed, k, addr.ip()) {
+                            k.handle.buddy_failed(ip).await;
+                        }
+                    }
                     (Report::BuddyLinked { serving: true, .. }, Some(k)) => k.handle.set_serving_buddy(true).await,
                     (Report::BuddyLost { serving: true, .. }, Some(k)) => k.handle.set_serving_buddy(false).await,
                     _ => {}
@@ -3209,6 +3220,7 @@ pub async fn run(
                     }
                     Some(ServerEvent::CallbackFail) => {
                         debug!("[{:>5}s] server: a callback we asked for was refused", start.elapsed().as_secs());
+                        let _ = cmd.send(Command::ServerCallbackFailed);
                     }
                     // `HandleLowIdHolePunchInfo`: dial our source, or punch
                     // and wait for its dial; either way the peer's IP may
@@ -3465,9 +3477,14 @@ pub async fn run(
                         debug!("[{:>5}s] Kad: {ip} banned for flooding", start.elapsed().as_secs());
                         c.bans.ban(ip, Instant::now());
                     }
+                    // `LogKadBan`: kept out of Kad, not the whole client.
+                    Some(KadEvent::IdentityBan(ip)) => {
+                        debug!("[{:>5}s] Kad: banned {ip} after a second rejected identity change", start.elapsed().as_secs());
+                    }
                     Some(KadEvent::UdpFirewalled(f)) => {
                         info!("[{:>5}s] Kad: UDP {}", start.elapsed().as_secs(),
                             if f { "firewalled" } else { "open: others reach our UDP port" });
+                        let _ = cmd.send(Command::SetKadUdpOpen(!f));
                     }
                     Some(KadEvent::CallbackRequest { buddy_id, file, from }) => {
                         debug!("[{:>5}s] Kad: callback request from {from}", start.elapsed().as_secs());
@@ -4151,6 +4168,12 @@ pub async fn run(
                             ));
                             if let Some(k) = &kad_node {
                                 k.handle.set_protocol10(s.kad_protocol10).await;
+                            }
+                        }
+                        if s.kad_node_protection != c.kad_node_protection {
+                            c.kad_node_protection = s.kad_node_protection;
+                            if let Some(k) = &kad_node {
+                                k.handle.set_node_protection(s.kad_node_protection).await;
                             }
                         }
                         if s.kad_strict_aich != c.kad_strict_aich {
@@ -4854,6 +4877,24 @@ pub async fn run(
                 // Publish on Kad, when others can reach us.
                 if let (Some(k), Some(sh), true) = (&kad_node, &shares, kad_connected.is_some()) {
                     let running = k.handle.store_counts().await;
+                    if Instant::now() >= next_seeds_save {
+                        next_seeds_save = Instant::now() + Duration::from_secs(30 * 60);
+                        if let Some(b) = k.handle.publish_seeds().await {
+                            let path = k.dir.join(ed2k_kad::publish_seeds::FILE_NAME);
+                            if let Err(e) = remule_core::shared::write_safe(&path, &b) {
+                                warn!("Error while saving {}: {e}", ed2k_kad::publish_seeds::FILE_NAME);
+                            }
+                        }
+                    }
+                    // `PublishSeedsBusy`: files whose last storing nodes
+                    // have no source store left this minute wait a little.
+                    publisher.seeds_busy = k
+                        .handle
+                        .publish_seeds_busy()
+                        .await
+                        .into_iter()
+                        .map(|t| Md4Hash(t.to_be_bytes()))
+                        .collect();
                     // `DecideKadSourcePublish`: open, else a direct UDP
                     // callback, else through our buddy, else nothing.
                     let route = if reach.reachable() {
@@ -5220,6 +5261,7 @@ async fn restart_kad(
                 allow_lan: c.allow_lan,
                 trace_wire: kad::trace_from_env(),
                 strict_aich_publishers: c.kad_strict_aich,
+                node_protection: c.kad_node_protection,
                 protocol10: c.kad_protocol10,
                 connect_options: c.obfuscation.connect_options(),
                 natt_transports: natt,

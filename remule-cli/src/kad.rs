@@ -174,6 +174,7 @@ pub async fn run(a: KadArgs) -> Result<(), String> {
         allow_lan: a.allow_lan,
         trace_wire: remuled::kad::trace_from_env(),
         strict_aich_publishers: false,
+        node_protection: true,
         protocol10: true,
         connect_options: 0x03,
         natt_transports: 0,
@@ -238,6 +239,7 @@ pub async fn run(a: KadArgs) -> Result<(), String> {
                     | Event::UdpFirewallCheck { .. }
                     | Event::UdpFirewalled(_)
                     | Event::Banned(_)
+                    | Event::IdentityBan(_)
                     | Event::LostConnection => {}
                 }
             }

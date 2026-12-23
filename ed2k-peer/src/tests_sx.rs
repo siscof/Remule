@@ -203,7 +203,7 @@ fn request_input() -> SourceRequestInput {
         valid_sources: 5,
         max_sources_soft: 500,
         peer_complete: false,
-        since_peer_answer: None,
+        since_peer_asked: None,
         since_file_answer: Duration::ZERO,
     }
 }
@@ -230,12 +230,12 @@ fn sources_are_asked_when_the_file_needs_them() {
     }));
     // Asked recently: wait SOURCECLIENTREASKS.
     let recent = SourceRequestInput {
-        since_peer_answer: Some(Duration::from_secs(60)),
+        since_peer_asked: Some(Duration::from_secs(60)),
         ..base
     };
     assert!(!source_request_allowed(recent));
     assert!(source_request_allowed(SourceRequestInput {
-        since_peer_answer: Some(SOURCECLIENTREASKS + Duration::from_secs(1)),
+        since_peer_asked: Some(SOURCECLIENTREASKS + Duration::from_secs(1)),
         ..base
     }));
     // A rare file (≤ 50 sources): also wait SOURCECLIENTREASKF per file.
@@ -368,8 +368,15 @@ fn aich_recovery_packets() {
     );
     let bad = Packet::new(Protocol::Emule, 0x9Bu8, vec![0; 37]);
     assert!(PeerPacket::parse(bad, ParseContext::default()).is_err());
-    let cut = Packet::new(Protocol::Emule, 0x9Cu8, vec![0; 20]);
-    assert!(PeerPacket::parse(cut, ParseContext::default()).is_err());
+    // Too short for recovery data: a failed answer, another source asked
+    // (aMule-org #3019), not a closed connection.
+    for len in [20, 37] {
+        let cut = Packet::new(Protocol::Emule, 0x9Cu8, vec![0; len]);
+        assert_eq!(
+            PeerPacket::parse(cut, ParseContext::default()).unwrap(),
+            PeerPacket::AichAnswer(None)
+        );
+    }
 }
 
 // ---- secure ident between two clients ----

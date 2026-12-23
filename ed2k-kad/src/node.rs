@@ -167,6 +167,9 @@ pub enum Event {
     /// A node flooded us and is banned (`MassiveFlood`): aMule bans the
     /// address from the whole client (`AddBannedClient`).
     Banned(Ipv4Addr),
+    /// The Kad node protection banned this address from Kad for four
+    /// hours: a second refused change of its Kad ID (`LogKadBan`).
+    IdentityBan(Ipv4Addr),
     /// Someone wants the firewalled node whose buddy ID is `buddy_id` to
     /// connect to it (`KADEMLIA_CALLBACK_REQ`): if we serve that buddy,
     /// send it `OP_CALLBACK` (`BuildBuddyCallback`).
@@ -366,6 +369,12 @@ pub struct Kad {
     searches: BTreeMap<u32, Search>,
     /// The lookups that ended lately, for the lookup reports.
     recent_lookups: crate::lookups::Recent,
+    /// The nodes that took each target's last source or keyword publish
+    /// (`kadseeds.dat`, aMule-org #2524, #2550); `saved` on the node's
+    /// clock, Unix seconds.
+    pub publish_seeds: crate::publish_seeds::Seeds,
+    /// [`Self::publish_seeds`] changed since it was last written.
+    pub publish_seeds_changed: bool,
     /// The time of the last tick, seconds: when a lookup stopped ended.
     last_now: u64,
     /// What we send each node, kept under its flood limits.
@@ -459,6 +468,8 @@ impl Kad {
             routing,
             searches: BTreeMap::new(),
             recent_lookups: Default::default(),
+            publish_seeds: Default::default(),
+            publish_seeds_changed: false,
             last_now: 0,
             budgets: Default::default(),
             by_target: HashMap::new(),
@@ -632,8 +643,9 @@ impl Kad {
         Some((again, out))
     }
 
-    /// Start a `NODEFWCHECKUDP` lookup (`FindNodeFWCheckUDP`).
-    fn start_udp_check_lookup(&mut self, now: u64, out: &mut Output) {
+    /// Start a `NODEFWCHECKUDP` lookup (`FindNodeFWCheckUDP`); false, and
+    /// none, with no verified contact to ask.
+    fn start_udp_check_lookup(&mut self, now: u64, out: &mut Output) -> bool {
         let ids: Vec<u32> = self
             .searches
             .iter()
@@ -647,9 +659,14 @@ impl Kad {
             }
         }
         let target = UInt128::new(self.rng.gen());
+        // The same choice as `Search::go`.
+        if self.routing.closest_to(3, target, 1).is_empty() {
+            return false;
+        }
         if let Some((_, d)) = self.start(SearchKind::NodeFwCheckUdp, target, now) {
             out.send.extend(d);
         }
+        true
     }
 
     /// `QueryNextClient`: hand the next test contact to the application.
@@ -1229,6 +1246,12 @@ impl Kad {
         let mut s = Search::new(id, kind, target, now);
         s.budgets = Some(self.budgets.clone());
         self.set_budget_clock(now);
+        if matches!(
+            s.kind,
+            SearchKind::StoreSource { .. } | SearchKind::StoreKeyword { .. }
+        ) {
+            s.add_seeds(&self.routing, self.usable_seeds(target, now));
+        }
         let actions = s.go(&self.routing);
         self.searches.insert(id, s);
         self.by_target.insert(target, id);
@@ -1237,6 +1260,74 @@ impl Kad {
             .map(|a| self.action(a, target, now))
             .collect();
         Some((id, out))
+    }
+
+    /// `IsUsableSeed`: the seeds of `target`'s last publish, still current,
+    /// that pass the checks every contact does (checked now, so a filter
+    /// loaded since keeps them out).
+    fn usable_seeds(&self, target: UInt128, now: u64) -> Vec<Contact> {
+        let now32 = now as u32;
+        let Some(e) = self.publish_seeds.get(&target) else {
+            return Vec::new();
+        };
+        if !e.is_current(now32) {
+            return Vec::new();
+        }
+        e.seeds
+            .iter()
+            .filter(|s| s.version > 1 && self.routing.usable_address(s.ip, s.udp_port, s.version))
+            .map(|s| s.contact(now))
+            .collect()
+    }
+
+    /// `PublishSeedsBusy` (aMule-org #2524): the targets whose last source
+    /// publish went to a node with no source store left this minute; their
+    /// next publish waits a little, so it does not skip that node.
+    pub fn publish_seeds_busy(&self, now: u64) -> Vec<UInt128> {
+        let mut b = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
+        self.publish_seeds
+            .iter()
+            .filter(|(_, e)| e.is_current(now as u32))
+            .filter(|(_, e)| {
+                e.seeds
+                    .iter()
+                    .any(|s| !b.source_stores.allows(s.ip, now, 1))
+            })
+            .map(|(t, _)| *t)
+            .collect()
+    }
+
+    /// `RecordFailedBuddyIP` (aMule-org #2238): our buddy connection to
+    /// `ip` failed; the buddy hunt passes over it for an hour.
+    pub fn buddy_failed(&mut self, ip: Ipv4Addr, now: u64) {
+        let mut b = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
+        b.failed_buddies.retain(|_, t| *t > now);
+        b.failed_buddies
+            .insert(u32::from(ip), now + crate::send_budget::FAILED_BUDDY_FOR);
+    }
+
+    /// `KeepPublishSeeds`: a source or keyword publish that ran its course
+    /// leaves the nodes that took it for the next one.
+    fn keep_publish_seeds(&mut self, s: &Search, now: u64) {
+        if !matches!(
+            s.kind,
+            SearchKind::StoreSource { .. } | SearchKind::StoreKeyword { .. }
+        ) {
+            return;
+        }
+        let seeds = s.publish_seeds();
+        if seeds.is_empty() {
+            self.publish_seeds_changed |= self.publish_seeds.remove(&s.target).is_some();
+            return;
+        }
+        self.publish_seeds.insert(
+            s.target,
+            crate::publish_seeds::Entry {
+                saved: now as u32,
+                seeds,
+            },
+        );
+        self.publish_seeds_changed = true;
     }
 
     /// `FindNode`: a routing lookup.
@@ -1414,7 +1505,9 @@ impl Kad {
             if self.last_contact != 0 && self.udp_firewall.recheck(false, now) {
                 // Our external port may have changed too (`FindExternKadPort(true)`).
                 self.extern_port.finding(true);
-                self.start_udp_check_lookup(now, &mut out);
+                if !self.start_udp_check_lookup(now, &mut out) {
+                    self.udp_firewall.search_not_started();
+                }
             }
         }
         // While the UDP test waits for our external port, a node is pinged
@@ -1453,6 +1546,7 @@ impl Kad {
                     let s = self.searches.remove(&id).expect("present");
                     self.by_target.remove(&s.target);
                     self.recent_lookups.ended(&s, now);
+                    self.keep_publish_seeds(&s, now);
                     // Lookups and publishes report how they went; for a
                     // publish, answers are the nodes that took it.
                     if !matches!(
@@ -1597,10 +1691,6 @@ impl Kad {
         }
         if self.last_contact == 0 {
             out.events.push(Event::Connected);
-            // `CUDPFirewallTester::Connected`
-            if self.udp_firewall.connected(now) {
-                self.start_udp_check_lookup(now, &mut out);
-            }
         }
         self.last_contact = now;
         self.lost_told = false;
@@ -1615,6 +1705,18 @@ impl Kad {
             }
         }
         self.dispatch(packet, from, valid_receiver_key, sender_key, now, &mut out);
+        // `CUDPFirewallTester::Connected`, on each Kad packet: the round's
+        // lookup once a verified contact can be asked (aMule-org #2983:
+        // the first packets of a bootstrap come before one).
+        if self.udp_firewall.wants_search() && self.start_udp_check_lookup(now, &mut out) {
+            self.udp_firewall.connected(now);
+        }
+        out.events.extend(
+            self.routing
+                .take_new_bans()
+                .into_iter()
+                .map(|ip| Event::IdentityBan(Ipv4Addr::from(ip))),
+        );
         out
     }
 
@@ -1762,7 +1864,7 @@ impl Kad {
                 if !self.was_requested(ip, Opcode::HelloRes, now) || !valid_key {
                     return;
                 }
-                self.routing.verify(id, ip);
+                self.routing.verify(id, ip, now);
             }
             KadPacket::Req {
                 count,
@@ -1792,6 +1894,21 @@ impl Kad {
                 if !self.was_requested(ip, Opcode::Req, now) {
                     self.stats.unrequested += 1;
                     return;
+                }
+                // A node judged bad since we asked it: the identity is the
+                // one we hold for it, checked, never recorded.
+                if let Some(id) = self
+                    .routing
+                    .get_by_addr(ip, from.port(), false)
+                    .map(|c| c.id)
+                {
+                    if self
+                        .routing
+                        .safe_kad
+                        .contradicts_proved_identity(ip, from.port(), id, now)
+                    {
+                        return;
+                    }
                 }
                 // A UDP firewall check lookup: the nodes it names go to the
                 // tester only, neither into the routing table nor asked
@@ -1839,7 +1956,7 @@ impl Kad {
                 // The answer to a legacy challenge: the contact is verified,
                 // and what it lists does not matter.
                 if let Some(id) = self.take_challenge(ip, target, now) {
-                    self.routing.verify(id, ip);
+                    self.routing.verify(id, ip, now);
                     return;
                 }
                 let filter_lan = self.routing.filter_lan;

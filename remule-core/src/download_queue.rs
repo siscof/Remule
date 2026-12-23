@@ -396,6 +396,10 @@ pub const DEFAULT_WRITE_BUFFER_LIMIT: u64 = 128 << 20;
 /// `WriteToBuffer`'s early flush waits for this much of a file's data.
 const EARLY_FLUSH_MIN: u64 = 10240;
 
+/// The 40 s a server callback is waited for (`CONNECTION_TIMEOUT`,
+/// `CServerCallbackRequests`).
+pub const SERVER_CALLBACK_WAIT: Duration = Duration::from_secs(40);
+
 /// Settings.
 #[derive(Debug, Clone)]
 pub struct QueueConfig {
@@ -490,6 +494,10 @@ pub struct QueueConfig {
     /// Others can connect to us (`!IsFirewalled`): firewalled Kad sources
     /// can be asked, through their buddy, to connect.
     pub reachable: bool,
+    /// Kad found our UDP port open (`!IsFirewalledKadUDP`): while we are a
+    /// LowID, a source's answer to a reask through its buddy gets in only
+    /// then (aMule-org #2849).
+    pub kad_udp_open: bool,
     /// Listed servers that take a NAT callback request from a client of
     /// another server (`SRV_UDPFLG_FOREIGN_NAT_CALLBACK`) and gave us their
     /// UDP key for our IP: their LowID sources are kept while we are
@@ -541,6 +549,7 @@ impl QueueConfig {
             identity: None,
             our_public_ip: None,
             reachable: false,
+            kad_udp_open: false,
             natt_transports: 0,
             foreign_servers: Default::default(),
             foreign_keyless: Default::default(),
@@ -869,6 +878,9 @@ pub enum Report {
         addr: SocketAddr,
         serving: bool,
         why: String,
+        /// Our own, and it never came up: the node offering it is not
+        /// asked again for an hour (aMule-org #2238).
+        failed: bool,
     },
 }
 
@@ -902,7 +914,8 @@ struct Source {
     queued_parts: Option<PartStatus>,
     complete: bool,
     aich_root: Option<AichHash>,
-    last_source_answer: Option<Instant>,
+    /// When it was last asked for sources (aMule-org #3026: not answered).
+    last_sources_asked_peer: Option<Instant>,
     /// Its client UDP port and UDP version, from its hello.
     udp: Option<(u16, u8)>,
     /// `m_metaSessionCounted`: its visit counted in its history.
@@ -914,6 +927,12 @@ struct Source {
     /// (`NextBuddyIdUsesAmuleLayout`).
     callback_unanswered: bool,
     callback_other_layout: bool,
+    /// Another buddy address a later Kad result gave (aMule-org #2462):
+    /// tried once callbacks through the one kept went unanswered in both
+    /// layouts. The buddy ID stays over a buddy change, and nodes the
+    /// republish missed keep the old address for hours, so the last result
+    /// does not replace a working route.
+    fallback_buddy: Option<BuddyRoute>,
     /// Hole punch rounds asked for a LowID source without a connection
     /// (`SourceRetryPolicy::LowToLowRoundDelay`).
     punch_rounds: u32,
@@ -1121,6 +1140,10 @@ pub struct QueueStats {
 #[derive(Debug)]
 pub struct DownloadQueue {
     config: QueueConfig,
+    /// `CServerCallbackRequests` (aMule-org #2617): the sources we asked
+    /// our server to have call us (`OP_CALLBACKREQUEST`), and when; each
+    /// kept until it connects or [`SERVER_CALLBACK_WAIT`] passes.
+    server_callbacks: Vec<(u64, Instant)>,
     /// Our copy of each uploader's aggressiveness score for us, by its
     /// address and port, as one client (`CheckForAggressive`, aMule-org
     /// #2551): peers behind one router are separate clients.
@@ -1128,6 +1151,9 @@ pub struct DownloadQueue {
     /// AICH recovery requests no source may take yet (each would be an
     /// early request): retried every minute, with when last tried.
     aich_waiting: Vec<(Md4Hash, u16, AichHash, Instant)>,
+    /// The sources whose AICH recovery of a part failed, by file and part:
+    /// another is asked first (`ClientAICHRequestFailed`).
+    aich_failed: HashMap<(Md4Hash, u16), Vec<SocketAddr>>,
     files: HashMap<Md4Hash, FileEntry>,
     sources: HashMap<u64, Source>,
     conns: HashMap<ConnId, Conn>,
@@ -1226,8 +1252,10 @@ impl DownloadQueue {
         let seed = u64::from_le_bytes(config.ours.user_hash.0[..8].try_into().unwrap()) | 1;
         DownloadQueue {
             config,
+            server_callbacks: Vec::new(),
             asks: HashMap::new(),
             aich_waiting: Vec::new(),
+            aich_failed: HashMap::new(),
             files: HashMap::new(),
             sources: HashMap::new(),
             conns: HashMap::new(),
@@ -1305,6 +1333,11 @@ impl DownloadQueue {
     /// address for a HighID, and the public address the server saw, for the
     /// connections made from now on. 0 and `None` when logged out.
     /// Whether others can connect to us now.
+    /// See [`QueueConfig::kad_udp_open`].
+    pub fn set_kad_udp_open(&mut self, open: bool) {
+        self.config.kad_udp_open = open;
+    }
+
     pub fn set_reachable(&mut self, reachable: bool) {
         self.config.reachable = reachable;
     }
@@ -2347,6 +2380,19 @@ impl DownloadQueue {
         v
     }
 
+    /// For tests: each source's endpoint, by address.
+    #[cfg(test)]
+    pub(crate) fn source_endpoints(&self, file: &Md4Hash) -> Vec<Endpoint> {
+        let mut v: Vec<_> = self
+            .sources
+            .values()
+            .filter(|s| &s.file == file)
+            .map(|s| s.endpoint)
+            .collect();
+        v.sort_by_key(|e| e.addr);
+        v
+    }
+
     /// Where each file stands.
     pub fn progress(&self) -> Vec<FileProgress> {
         let mut v: Vec<FileProgress> = self
@@ -2654,6 +2700,21 @@ impl DownloadQueue {
                 s.endpoint.user_hash = ep.user_hash;
             }
             s.endpoint.crypt |= ep.crypt;
+            // A Kad result is the only source of a buddy route: the copy
+            // kept takes what it lacks from it (aMule-org #2462), so a
+            // source known from a server or source exchange keeps its
+            // queue place through its buddy.
+            match (s.endpoint.buddy, ep.buddy) {
+                (None, b) => s.endpoint.buddy = b,
+                (Some(kept), Some(b)) if kept.kad != b.kad => s.fallback_buddy = Some(b),
+                _ => {}
+            }
+            if s.endpoint.direct_udp.is_none() {
+                s.endpoint.direct_udp = ep.direct_udp;
+            }
+            if s.endpoint.natt.is_none() {
+                s.endpoint.natt = ep.natt;
+            }
             return false;
         }
         // `IsDeadSource`: known to be dead or useless, for every download
@@ -2685,12 +2746,13 @@ impl DownloadQueue {
                 queued_parts: None,
                 complete: false,
                 aich_root: None,
-                last_source_answer: None,
+                last_sources_asked_peer: None,
                 udp: None,
                 meta_counted: false,
                 crypt_udp: false,
                 callback_unanswered: false,
                 callback_other_layout: false,
+                fallback_buddy: None,
                 punch_rounds: 0,
                 retry_at: None,
                 file_name: None,
@@ -2712,6 +2774,33 @@ impl DownloadQueue {
             origin,
         }));
         true
+    }
+
+    /// `OP_CALLBACK_FAIL`: our server could not pass a callback request on
+    /// (the source left it, say). The answer names no request: with one
+    /// out, the refusal is its, and that source is given up at once rather
+    /// than waited for; with more, each waits for its time as before
+    /// (aMule-org #2617).
+    pub fn server_callback_failed(&mut self, now: Instant) -> Vec<Action> {
+        let mut out = Vec::new();
+        self.server_callbacks.retain(|(id, at)| {
+            now.saturating_duration_since(*at) < SERVER_CALLBACK_WAIT
+                && self
+                    .sources
+                    .get(id)
+                    .is_some_and(|s| s.state == SourceState::Idle && s.conn.is_none())
+        });
+        if let [(id, _)] = self.server_callbacks[..] {
+            self.server_callbacks.clear();
+            self.drop_source(
+                id,
+                "Its server refused the callback",
+                Dead::No,
+                now,
+                &mut out,
+            );
+        }
+        out
     }
 
     /// `CClientList::FilterQueues`, as far as the downloads go: the
@@ -2764,7 +2853,8 @@ impl DownloadQueue {
     ///
     /// A firewalled source (one reached through its Kad buddy) is asked
     /// through the buddy instead (`OP_REASKCALLBACKUDP`), unobfuscated;
-    /// it answers us directly, whether we are firewalled or not.
+    /// it answers us directly: as a LowID, only while Kad found our UDP
+    /// open, or the answer does not get in (aMule-org #2849).
     fn udp_reasks(&mut self, now: Instant, out: &mut Vec<Action>) {
         if self.config.ours.udp_port == 0 {
             return;
@@ -2779,7 +2869,7 @@ impl DownloadQueue {
                     && s.conn.is_none()
                     && !s.udp_pending
                     && s.udp.is_some()
-                    && (high_id || s.endpoint.buddy.is_some())
+                    && (high_id || (s.endpoint.buddy.is_some() && self.config.kad_udp_open))
                     && s.last_asked
                         .is_some_and(|t| now.saturating_duration_since(t) > early)
             })
@@ -2858,13 +2948,29 @@ impl DownloadQueue {
     /// (`GetDownloadClientByIP_UDP`).
     pub fn udp_packet(&mut self, from: SocketAddrV4, datagram: &[u8], now: Instant) -> Vec<Action> {
         let mut out = Vec::new();
-        let Some((&id, s)) = self.sources.iter().find(|(_, s)| {
+        let ip = IpAddr::V4(*from.ip());
+        let exact = self.sources.iter().find(|(_, s)| {
             s.udp_pending
-                && s.endpoint.addr.ip() == IpAddr::V4(*from.ip())
+                && s.endpoint.addr.ip() == ip
                 && s.udp.is_some_and(|(p, _)| p == from.port())
-        }) else {
-            return out;
+        });
+        // From another port when no other source has the IP: a LowID behind
+        // a NAT that changes ports answers a relayed reask from a new one
+        // (aMule-org #2874). Not `OP_FILENOTFOUND`, which drops the source.
+        let (id, exact) = match exact {
+            Some((&id, _)) => (id, true),
+            None => {
+                let mut at_ip = self
+                    .sources
+                    .iter()
+                    .filter(|(_, s)| s.endpoint.addr.ip() == ip);
+                match (at_ip.next(), at_ip.next()) {
+                    (Some((&id, s)), None) if s.udp_pending => (id, false),
+                    _ => return out,
+                }
+            }
         };
+        let s = &self.sources[&id];
         let version = s.udp.map(|(_, v)| v);
         let (file, addr) = (s.file, s.endpoint.addr);
         match UdpPacket::parse(datagram, version) {
@@ -2882,14 +2988,19 @@ impl DownloadQueue {
                     rank: Some(u32::from(rank)),
                 }));
             }
+            // `UDPReaskQueueFull`: an answer only when our last ask found
+            // the queue full too; one that has us queued sends it to a
+            // reask it could not match, and the TCP ask follows (aMule-org
+            // #2832).
             Ok(UdpPacket::QueueFull) => {
                 let s = self.sources.get_mut(&id).unwrap();
-                s.udp_pending = false;
-                s.remote_queue_full = true;
-                s.last_asked = Some(now);
+                if s.remote_queue_full {
+                    s.udp_pending = false;
+                    s.last_asked = Some(now);
+                }
             }
             // `UDPReaskFNF`
-            Ok(UdpPacket::FileNotFound) => {
+            Ok(UdpPacket::FileNotFound) if exact => {
                 self.drop_source(id, "file not found (UDP)", Dead::File, now, &mut out);
             }
             _ => {}
@@ -2976,7 +3087,8 @@ impl DownloadQueue {
                 .retain(|(.., t)| now.saturating_duration_since(*t) < AICH_RETRY);
             let mut sent = Vec::new();
             for (f, p, r) in retry {
-                self.ask_aich(f, p, r, now, &mut sent);
+                // A minute on, a source that failed may be asked again.
+                self.ask_aich(f, p, r, true, now, &mut sent);
             }
             out_early.extend(sent);
         }
@@ -3179,6 +3291,7 @@ impl DownloadQueue {
                 match on_its_server {
                     Some(_) if ours >= 0x0100_0000 => {
                         out.push(Action::Report(Report::CallbackRequest { low_id }));
+                        self.server_callbacks.push((id, now));
                     }
                     // While the server runs the punch: a round that sends
                     // nothing does not count.
@@ -3222,8 +3335,15 @@ impl DownloadQueue {
                 let s = self.sources.get_mut(&id).unwrap();
                 if s.callback_unanswered {
                     s.callback_other_layout = !s.callback_other_layout;
+                    // Both layouts tried: the other address, if one came.
+                    if !s.callback_other_layout {
+                        if let Some(f) = s.fallback_buddy.take() {
+                            s.fallback_buddy = s.endpoint.buddy.replace(f);
+                        }
+                    }
                 }
                 s.callback_unanswered = true;
+                let route = s.endpoint.buddy.unwrap_or(route);
                 let buddy_id = if s.callback_other_layout {
                     ed2k_kad::search::buddy_id_other_layout(route.id)
                 } else {
@@ -3756,6 +3876,7 @@ impl DownloadQueue {
         let mut told_name = None;
         let mut nothing_needed = false;
         let mut aich_answered = false;
+        let mut aich_failed = Vec::new();
         let mut starved = None;
         let mut exchanged = Vec::new();
         let mut wanted_keys: Vec<SocketAddr> = Vec::new();
@@ -3779,6 +3900,25 @@ impl DownloadQueue {
             };
             match ev {
                 Event::Handshake(h) => {
+                    // The file request goes out now: until the peer ranks
+                    // us, its queue counts as full (`SetRemoteQueueFull`
+                    // for an eMule client).
+                    if h.misc1.is_some() {
+                        s.remote_queue_full = true;
+                    }
+                    // A firewalled peer names its IPv4 Kad buddy in every
+                    // hello (`CT_EMULE_BUDDYIP`): one that names none has no
+                    // buddy we can reach now, and the route a Kad record
+                    // gave goes; a later record gives one back (aMule-org
+                    // #2856).
+                    match h.buddy {
+                        Some((ip, port)) if ip != 0 && port != 0 => {
+                            if let Some(r) = &mut s.endpoint.buddy {
+                                r.kad = SocketAddrV4::new(Ipv4Addr::from(ip.to_le_bytes()), port);
+                            }
+                        }
+                        _ => s.endpoint.buddy = None,
+                    }
                     s.endpoint.user_hash.get_or_insert(h.user_hash);
                     s.hello = Some(h.clone());
                     start_ident = self.config.identity.is_some();
@@ -3816,6 +3956,9 @@ impl DownloadQueue {
                     s.parts = Some(p);
                 }
                 Event::Queued { rank } => {
+                    if rank.is_some() {
+                        s.remote_queue_full = false;
+                    }
                     if let Some(r) = rank {
                         // `SetRemoteQueueRank`: the rank before, kept.
                         s.old_remote_rank = s.remote_rank;
@@ -3838,6 +3981,7 @@ impl DownloadQueue {
                 }
                 Event::Starved { speed } => starved = Some(speed),
                 Event::DownloadStarted => {
+                    s.remote_queue_full = false;
                     s.state = SourceState::Connected;
                     out.push(Action::Report(Report::DownloadStarted { file, addr }));
                 }
@@ -3848,9 +3992,11 @@ impl DownloadQueue {
                     s.received += r.end - r.start;
                     self.received += r.end - r.start;
                 }
-                Event::SourcesRequested => e.last_sources_asked = Some(now),
+                Event::SourcesRequested => {
+                    e.last_sources_asked = Some(now);
+                    s.last_sources_asked_peer = Some(now);
+                }
                 Event::Sources(list) => {
-                    s.last_source_answer = Some(now);
                     for x in list.iter() {
                         if x.is_low_id() && keyless.contains(&SocketAddr::V4(x.server)) {
                             wanted_keys.push(SocketAddr::V4(x.server));
@@ -3879,12 +4025,12 @@ impl DownloadQueue {
                             part: r.part,
                             bytes,
                         })),
-                        _ => e.file.aich_recovery_failed(r.part),
+                        _ => aich_failed.push(r.part),
                     }
                 }
                 Event::AichRecoveryFailed { part } => {
                     aich_answered = true;
-                    e.file.aich_recovery_failed(part);
+                    aich_failed.push(part);
                 }
                 Event::Identified(r) => out.push(Action::Report(Report::Identified {
                     addr,
@@ -3948,6 +4094,9 @@ impl DownloadQueue {
             if let Some(e) = self.files.get_mut(&file) {
                 let _ = e.file.flush();
             }
+        }
+        for part in aich_failed {
+            self.aich_source_failed(file, part, addr, now, out);
         }
         self.file_events(file, now, out);
         if nothing_needed || aich_answered {
@@ -4039,6 +4188,15 @@ impl DownloadQueue {
         let Some(c) = self.conns.remove(&conn) else {
             return;
         };
+        // An AICH recovery still asked of it: another source is asked
+        // (aMule-org #3019: the part was never recovered).
+        if let (Some(part), Some(id)) =
+            (c.session.as_ref().and_then(|s| s.aich_pending()), c.source)
+        {
+            if let Some((file, addr)) = self.sources.get(&id).map(|s| (s.file, s.endpoint.addr)) {
+                self.aich_source_failed(file, part, addr, now, out);
+            }
+        }
         let Some(id) = c.source else {
             return;
         };
@@ -4096,7 +4254,9 @@ impl DownloadQueue {
                     out.push(Action::Report(Report::PartCorrupt { file, part }))
                 }
                 FileEvent::AichRecoveryWanted { part, root } => {
-                    self.ask_aich(file, part, root, now, out)
+                    // A new round: no source failed it yet.
+                    self.aich_failed.remove(&(file, part));
+                    self.ask_aich(file, part, root, true, now, out)
                 }
                 FileEvent::ReadyToComplete => self.complete_file(file, now, out),
                 FileEvent::CorruptSender(verdict) => {
@@ -4147,13 +4307,37 @@ impl DownloadQueue {
         }
     }
 
+    /// `ClientAICHRequestFailed`: the source at `addr` could not recover
+    /// `part` (no data, data too short or not matching, or it went): another
+    /// source that reported the trusted root is asked now, one that failed
+    /// already only when no other is left (aMule-org #3019).
+    fn aich_source_failed(
+        &mut self,
+        file: Md4Hash,
+        part: u16,
+        addr: SocketAddr,
+        now: Instant,
+        out: &mut Vec<Action>,
+    ) {
+        let Some(root) = self.files.get(&file).and_then(|e| e.file.aich_root()) else {
+            if let Some(e) = self.files.get_mut(&file) {
+                e.file.aich_recovery_failed(part);
+            }
+            return;
+        };
+        self.aich_failed.entry((file, part)).or_default().push(addr);
+        self.ask_aich(file, part, root, false, now, out);
+    }
+
     /// `RequestAICHRecovery`: ask a connected source that reported the
-    /// trusted root, else give up for now.
+    /// trusted root, one whose recovery of the part did not fail first,
+    /// else give up for now.
     fn ask_aich(
         &mut self,
         file: Md4Hash,
         part: u16,
         root: AichHash,
+        retry_failed: bool,
         now: Instant,
         out: &mut Vec<Action>,
     ) {
@@ -4172,9 +4356,13 @@ impl DownloadQueue {
             .collect();
         // An AICH request counts as an upload request to its uploader
         // (aMule-org #2551): only one whose budget allows it.
+        let failed = self.aich_failed.get(&(file, part));
+        let tried = |a: &SocketAddr| failed.is_some_and(|f| f.contains(a));
+        let allowed = |a: &SocketAddr| self.asks.get(a).is_none_or(|x| ask_allowed(x, now));
         let pick = able
             .iter()
-            .find(|(_, a)| self.asks.get(a).is_none_or(|x| ask_allowed(x, now)))
+            .find(|(_, a)| !tried(a) && allowed(a))
+            .or_else(|| able.iter().find(|(_, a)| retry_failed && allowed(a)))
             .copied();
         let request = pick.and_then(|(conn, addr)| {
             let session = self.conns.get_mut(&conn)?.session.as_mut()?;
@@ -4286,8 +4474,8 @@ fn wants_sources(
         valid_sources: sources as u32,
         max_sources_soft: (config.max_sources_per_file as u32).min(MAX_SOURCES_FILE_SOFT),
         peer_complete: s.complete,
-        since_peer_answer: s
-            .last_source_answer
+        since_peer_asked: s
+            .last_sources_asked_peer
             .map(|t| now.saturating_duration_since(t)),
         since_file_answer: e
             .last_sources_asked

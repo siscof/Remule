@@ -95,8 +95,10 @@ enum Command {
     /// Whether the lookup may be widened again; None when it is gone.
     RequestMore(u32, oneshot::Sender<Option<bool>>),
     ServingBuddy(bool),
+    BuddyFailed(Ipv4Addr),
     FilterLan(bool),
     StrictAichPublishers(bool),
+    NodeProtection(bool),
     Protocol10(bool),
     ConnectOptions(u8),
     DirectCallback(oneshot::Sender<Option<Option<u16>>>),
@@ -114,6 +116,8 @@ enum Command {
     Lookups(oneshot::Sender<Vec<crate::lookups::LookupReport>>),
     Nodes(oneshot::Sender<Option<NodesDat>>),
     Index(oneshot::Sender<IndexFiles>),
+    PublishSeeds(oneshot::Sender<Option<Vec<u8>>>),
+    PublishSeedsBusy(oneshot::Sender<Vec<UInt128>>),
 }
 
 /// The application's side.
@@ -317,10 +321,20 @@ impl KadHandle {
         let _ = self.cmd.send(Command::ServingBuddy(serving)).await;
     }
 
+    /// See [`Kad::buddy_failed`].
+    pub async fn buddy_failed(&self, ip: Ipv4Addr) {
+        let _ = self.cmd.send(Command::BuddyFailed(ip)).await;
+    }
+
     /// `FilterLanIPs` changed: contacts on LAN addresses are kept out of
     /// the routing table and lookups from now on, or let in.
     pub async fn set_filter_lan(&self, on: bool) {
         let _ = self.cmd.send(Command::FilterLan(on)).await;
+    }
+
+    /// `KadNodeProtection` changed: off lifts the bans at once.
+    pub async fn set_node_protection(&self, on: bool) {
+        let _ = self.cmd.send(Command::NodeProtection(on)).await;
     }
 
     /// `KadStrictAichPublishers` changed: see
@@ -386,6 +400,19 @@ impl KadHandle {
     /// The index files to save.
     pub async fn index_files(&self) -> Option<IndexFiles> {
         self.ask(Command::Index).await
+    }
+
+    /// The `kadseeds.dat` to save (`SavePublishSeeds`): `None` with nothing
+    /// changed since the last one asked for.
+    pub async fn publish_seeds(&self) -> Option<Vec<u8>> {
+        self.ask(Command::PublishSeeds).await.flatten()
+    }
+
+    /// See [`Kad::publish_seeds_busy`].
+    pub async fn publish_seeds_busy(&self) -> Vec<UInt128> {
+        self.ask(Command::PublishSeedsBusy)
+            .await
+            .unwrap_or_default()
     }
 
     /// The nodes.dat to save (`None` below 25 contacts).
@@ -536,8 +563,10 @@ async fn run(
                         socket.send(vec![d]).await;
                     }
                     Command::ServingBuddy(serving) => kad.serving_buddy = serving,
+                    Command::BuddyFailed(ip) => kad.buddy_failed(ip, t),
                     Command::FilterLan(on) => kad.routing.filter_lan = on,
                     Command::StrictAichPublishers(on) => kad.strict_aich_publishers = on,
+                    Command::NodeProtection(on) => kad.routing.safe_kad.set_enabled(on),
                     Command::Protocol10(on) => kad.set_protocol10(on),
                     Command::ConnectOptions(o) => kad.connect_options = o,
                     Command::DirectCallback(tx) => {
@@ -570,6 +599,15 @@ async fn run(
                     Command::Snapshot(tx) => { let _ = tx.send(snapshot(&mut kad, t)); }
                     Command::Lookups(tx) => { let _ = tx.send(kad.lookups(t)); }
                     Command::Nodes(tx) => { let _ = tx.send(kad.nodes_to_save()); }
+                    Command::PublishSeeds(tx) => {
+                        let changed = std::mem::take(&mut kad.publish_seeds_changed);
+                        let _ = tx.send(changed.then(|| {
+                            crate::publish_seeds::write(&kad.publish_seeds, t as u32)
+                        }));
+                    }
+                    Command::PublishSeedsBusy(tx) => {
+                        let _ = tx.send(kad.publish_seeds_busy(t));
+                    }
                     Command::Index(tx) => {
                         let _ = tx.send(IndexFiles {
                             load: kad.index.write_load_file(t),

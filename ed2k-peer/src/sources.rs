@@ -262,8 +262,10 @@ pub struct SourceRequestInput {
     pub max_sources_soft: u32,
     /// The peer has the whole file (`m_bCompleteSource`).
     pub peer_complete: bool,
-    /// Since this peer last answered a source request (`None`: never asked).
-    pub since_peer_answer: Option<Duration>,
+    /// Since this peer was last asked for sources (`None`: never asked).
+    /// aMule-org #3026 counts from the request, as eMule does: a peer that
+    /// knows no other source never answers.
+    pub since_peer_asked: Option<Duration>,
     /// Since any peer last answered one for this file.
     pub since_file_answer: Duration,
 }
@@ -272,8 +274,8 @@ pub struct SourceRequestInput {
 /// [`CONNECTION_LATENCY`](ed2k_types::ed2k::CONNECTION_LATENCY) allowance
 /// already, if the caller wants it.
 pub fn source_request_allowed(i: SourceRequestInput) -> bool {
-    let never = i.since_peer_answer.is_none();
-    let peer = i.since_peer_answer.unwrap_or(Duration::MAX);
+    let never = i.since_peer_asked.is_none();
+    let peer = i.since_peer_asked.unwrap_or(Duration::MAX);
     let rare = RARE_FILE;
     let penalty = MINCOMMONPENALTY;
     i.ext_protocol

@@ -89,6 +89,8 @@ pub struct KadStart {
     pub trace_wire: bool,
     /// `KadStrictAichPublishers`: see `Kad::strict_aich_publishers`.
     pub strict_aich_publishers: bool,
+    /// `KadNodeProtection`: see [`ed2k_kad::safe_kad`].
+    pub node_protection: bool,
     /// `KadProtocol10`: see `Kad::set_protocol10`.
     pub protocol10: bool,
     /// Our connect options (`GetMyConnectOptions`).
@@ -177,6 +179,7 @@ fn load(a: &KadStart) -> Result<(Kad, KadPrefs), String> {
     }
     kad.trace_wire = a.trace_wire;
     kad.strict_aich_publishers = a.strict_aich_publishers;
+    kad.routing.safe_kad.set_enabled(a.node_protection);
     kad.set_protocol10(a.protocol10);
     kad.connect_options = a.connect_options;
     kad.natt_transports = a.natt_transports;
@@ -192,6 +195,16 @@ fn load(a: &KadStart) -> Result<(Kad, KadPrefs), String> {
         };
         if let Err(e) = r {
             info!("{name}: {e} (ignored)");
+        }
+    }
+    // `LoadPublishSeeds`
+    let seeds_path = a.dir.join(ed2k_kad::publish_seeds::FILE_NAME);
+    if let Ok(b) = std::fs::read(&seeds_path) {
+        if !ed2k_kad::publish_seeds::read(&b, now as u32, &mut kad.publish_seeds) {
+            info!(
+                "{}: damaged or newer; keeping what was read",
+                seeds_path.display()
+            );
         }
     }
     let st = kad.index.stats();
@@ -239,6 +252,11 @@ impl KadNode {
                 std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
             }
         }
+        if let Some(b) = self.handle.publish_seeds().await {
+            let path = self.dir.join(ed2k_kad::publish_seeds::FILE_NAME);
+            remule_core::shared::write_safe(&path, &b)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
         // With our public IP as nodes last told it.
         let mut p = self.prefs;
         if let Some(s) = self.handle.snapshot().await {
@@ -248,5 +266,73 @@ impl KadNode {
         }
         let path = self.dir.join(prefs::FILE_NAME);
         std::fs::write(&path, p.write()).map_err(|e| format!("{}: {e}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed2k_kad::publish_seeds::{self, Entry, Seed};
+
+    /// The seeds of the last publishes are read back at start, and not
+    /// written again on save while no publish changed them (aMule-org #2524).
+    #[tokio::test]
+    async fn publish_seeds_are_kept_across_restarts() {
+        let dir = std::env::temp_dir().join(format!("remuled-kadseeds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = driver::unix_now() as u32;
+        let target = UInt128::new(77);
+        let seed = Seed {
+            id: UInt128::new(5),
+            ip: 0x5000_0001,
+            udp_port: 4672,
+            tcp_port: 4662,
+            version: 9,
+            key: Default::default(),
+            verified: true,
+        };
+        let mut seeds = publish_seeds::Seeds::new();
+        seeds.insert(
+            target,
+            Entry {
+                saved: now - 60,
+                seeds: vec![seed.clone()],
+            },
+        );
+        let path = dir.join(publish_seeds::FILE_NAME);
+        std::fs::write(&path, publish_seeds::write(&seeds, now)).unwrap();
+        let a = KadStart {
+            dir: dir.clone(),
+            nodes: None,
+            bootstrap: vec![SocketAddrV4::new(
+                std::net::Ipv4Addr::new(80, 0, 0, 2),
+                4672,
+            )],
+            udp_port: 0,
+            tcp_port: 4662,
+            user_hash: Md4Hash([1; 16]),
+            reachable: false,
+            listening: false,
+            allow_lan: false,
+            trace_wire: false,
+            strict_aich_publishers: false,
+            node_protection: true,
+            protocol10: false,
+            connect_options: 0,
+            natt_transports: 0,
+            test_ips: Default::default(),
+            egress: Default::default(),
+            udp_key: 1,
+            ip_filter: None,
+        };
+        let (kad, _) = load(&a).unwrap();
+        assert_eq!(kad.publish_seeds, seeds);
+        // Unchanged: not written again.
+        std::fs::remove_file(&path).unwrap();
+        let node = start(&a).await.unwrap();
+        node.save().await.unwrap();
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

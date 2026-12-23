@@ -250,6 +250,7 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         ipfilter_auto_update: None,
         share_exclude: Default::default(),
         kad_strict_aich: false,
+        kad_node_protection: true,
         accelerated_publication: false,
         remember_searches: false,
         sleep_mode: Default::default(),

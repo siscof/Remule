@@ -973,6 +973,23 @@ fn secure_identification_follows_the_preference() {
     assert!(!s.switches().sec_ident);
 }
 
+/// `KadNodeProtection` (aMule-org #2987): on unless stored off, and changed
+/// for the running client; the EC page has it only when on.
+#[test]
+fn kad_node_protection_follows_the_preference() {
+    let d = TempDir::new("kad-node-protection");
+    let mut s = store(&d.0, "");
+    assert!(s.switches().kad_node_protection);
+    set(
+        &mut s,
+        Tag::empty(EC_TAG_PREFS_SECURITY).with(Tag::int(EC_TAG_SECURITY_KAD_NODE_PROTECTION, 0)),
+    );
+    assert!(!s.switches().kad_node_protection);
+    assert_eq!(conf(&d.0).get("/eMule/KadNodeProtection"), Some("0"));
+    let s = store(&d.0, "[eMule]\nKadNodeProtection=0\n");
+    assert!(!s.switches().kad_node_protection);
+}
+
 /// `UDPEnable` (EC carries its opposite): followed by the running client.
 #[test]
 fn udp_disabled_follows_the_preference() {

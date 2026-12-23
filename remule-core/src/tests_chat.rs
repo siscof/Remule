@@ -252,3 +252,61 @@ async fn secure_identification_is_offered_as_switched() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(offered(chat_with(c.port, &peer("q"), &[]).await), 3);
 }
+
+/// `OP_KAD_FWTCPCHECK_ACK` counts only over a plain TCP connection the
+/// checker opened to us; over one we opened it proves nothing of our port
+/// and is ignored (aMule-org #2634).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_firewall_check_ack_counts_only_over_the_checkers_connection() {
+    use ed2k_types::ed2k::client_tcp::Extended;
+
+    let ack = || Packet::new(Protocol::Emule, Extended::KadFwTcpCheckAck, Vec::new());
+    let mut c = client("fw-ack", ChatPrefs::default()).await;
+    chat_with(c.port, &peer("checker"), &[ack()]).await;
+    let acked = |reports: &mut mpsc::UnboundedReceiver<Report>| {
+        let mut got = (false, false);
+        while let Ok(r) = reports.try_recv() {
+            match r {
+                Report::KadFirewallAck { ip } => {
+                    assert_eq!(ip, Ipv4Addr::LOCALHOST);
+                    got.0 = true;
+                }
+                Report::Log(l) if l.contains("firewall check ack") => got.1 = true,
+                _ => {}
+            }
+        }
+        got
+    };
+    assert_eq!(acked(&mut c.reports), (true, false), "the checker dialled");
+
+    // Over a connection of ours (a browse): ignored.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    c.cmd
+        .send(Command::Browse {
+            id: 1,
+            addr: match addr {
+                std::net::SocketAddr::V4(a) => a,
+                _ => unreachable!(),
+            },
+            user: Some(Md4Hash([0x42; 16])),
+            obfuscate: false,
+        })
+        .unwrap();
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let cfg = ConnConfig::new(Arc::new(Bandwidth::unlimited()));
+    let (mut r, mut w) = establish(stream, Handshake::Plain, cfg).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), r.recv()).await;
+    w.send(
+        &peer("checker").to_hello_answer().unwrap(),
+        Priority::Standard,
+    )
+    .await
+    .unwrap();
+    w.send(&ack(), Priority::Standard).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(acked(&mut c.reports), (false, true), "we dialled");
+}

@@ -371,7 +371,20 @@ fn file_name_request_and_extended_info() {
     assert_eq!(e0, None);
     // Advertised but missing: aMule drops the client.
     assert!(PeerPacket::parse(request_file_name(HASH, None), ctx(true, 1)).is_err());
-    // Count 0 is not followed by a source count.
+    // Count 0, then the source count, as eMule sends it (aMule-org #3019).
+    let p = edonkey(Standard::RequestFilename, cat(&[&HASH.0, &[0, 0], &[4, 0]]));
+    let PeerPacket::RequestFileName { ext, .. } = PeerPacket::parse(p, ctx(true, 2)).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        ext,
+        Some(FileRequestExt {
+            parts: PartStatus::Complete,
+            complete_sources: Some(4)
+        })
+    );
+    // Count 0 and nothing after it: still taken.
     let p = edonkey(Standard::RequestFilename, cat(&[&HASH.0, &[0, 0]]));
     let PeerPacket::RequestFileName { ext, .. } = PeerPacket::parse(p, ctx(true, 2)).unwrap()
     else {
@@ -640,6 +653,17 @@ fn multipacket_as_amule_sends_it() {
             requests: vec![MultiRequest::FileName(None), MultiRequest::Sources]
         }
     );
+    // aMule-org #3019: a request asked twice in one packet ends it.
+    let twice = multi_packet(
+        HASH,
+        None,
+        &[
+            MultiRequest::FileStatus,
+            MultiRequest::Sources,
+            MultiRequest::FileStatus,
+        ],
+    );
+    assert!(PeerPacket::parse(twice, ctx(true, 0)).is_err());
 }
 
 #[test]
@@ -798,6 +822,24 @@ fn shared_folders_and_their_files_read_back() {
         assert_eq!(&a.payload[at..at + 4], &1u32.to_le_bytes());
         assert_eq!(&a.payload[at + 4..at + 20], &[3; 16]);
     }
+    // aMule-org #3020: a list too long for one packet ends before the
+    // limit, its count what it holds.
+    let many: Vec<BrowsedFile> = (0..40_000u32)
+        .map(|i| BrowsedFile {
+            hash: Md4Hash([(i % 251) as u8; 16]),
+            name: format!("{i:0>60}.bin"),
+            size: 1000,
+            file_type: None,
+            media: Default::default(),
+        })
+        .collect();
+    let a = ask_shared_files_dir_answer("Films", &many, None, true, true, true);
+    assert!(a.payload.len() <= crate::packets::MAX_PACKET_SIZE);
+    let (_, at) = parse_ask_shared_files_dir_answer(&a.payload, true).unwrap();
+    let n = u32::from_le_bytes(a.payload[at..at + 4].try_into().unwrap());
+    assert!(n > 10_000 && n < 40_000, "{n}");
+    let all = crate::packets::ask_shared_files_answer(&many[..100], None, true, true, true);
+    assert_eq!(&all.payload[..4], &100u32.to_le_bytes());
 }
 
 /// `CT_MOD_IP_V6` (0xAE): the peer's IPv6 as a 16-byte hash, written and

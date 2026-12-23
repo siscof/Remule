@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 use ed2k_types::UInt128;
 
 use crate::contact::{is_good_ip_port, is_lan_ip, Contact, UdpKey};
+use crate::safe_kad::SafeKad;
 
 /// Contacts per bin.
 pub const K: usize = 10;
@@ -74,6 +75,11 @@ pub struct RoutingTable {
     pub public_ip: u32,
     /// `thePrefs::FilterLanIPs`
     pub filter_lan: bool,
+    /// The Kad node protection (aMule-org #2987).
+    pub safe_kad: SafeKad,
+    /// Addresses it banned since last taken ([`Self::take_new_bans`]),
+    /// for the caller to log (`LogKadBan`).
+    new_bans: Vec<u32>,
 }
 
 const ROOT: usize = 0;
@@ -93,6 +99,8 @@ impl RoutingTable {
             subnets: HashMap::new(),
             public_ip: 0,
             filter_lan: true,
+            safe_kad: SafeKad::default(),
+            new_bans: Vec::new(),
         };
         t.new_zone(0, UInt128::ZERO, now);
         t
@@ -193,6 +201,14 @@ impl RoutingTable {
         self.ip_filter.as_ref().is_some_and(|f| (f.0)(ip))
     }
 
+    /// The address checks of [`Self::add`]: a good IP and port, not
+    /// filtered, and no old node on port 53.
+    pub fn usable_address(&self, ip: u32, udp_port: u16, version: u8) -> bool {
+        is_good_ip_port(ip, udp_port, self.filter_lan)
+            && !self.filtered(ip)
+            && !(udp_port == 53 && version <= 5)
+    }
+
     /// `CheckGlobalIPLimits`
     pub fn within_global_limits(&self, ip: u32) -> bool {
         if self.ips.get(&ip).copied().unwrap_or(0) >= MAX_CONTACTS_IP {
@@ -240,10 +256,7 @@ impl RoutingTable {
         from_hello: bool,
         now: u64,
     ) -> bool {
-        if !is_good_ip_port(ip, udp_port, self.filter_lan)
-            || self.filtered(ip)
-            || (udp_port == 53 && version <= 5)
-        {
+        if !self.usable_address(ip, udp_port, version) {
             return false;
         }
         self.add_unfiltered(
@@ -277,6 +290,25 @@ impl RoutingTable {
         now: u64,
     ) -> bool {
         if id == self.me {
+            return false;
+        }
+        // The Kad identity protections, at the table's front door: only a
+        // node's own claim (its hello) is recorded; anything else is a
+        // mention, checked against what was proved. One node per IP is
+        // left to the bins' own limits.
+        let refused = if from_hello {
+            let (bad, newly) =
+                self.safe_kad
+                    .is_bad_node(ip, udp_port, id, version, *ip_verified, false, now);
+            if newly {
+                self.new_bans.push(ip);
+            }
+            bad
+        } else {
+            self.safe_kad
+                .contradicts_proved_identity(ip, udp_port, id, now)
+        };
+        if refused {
             return false;
         }
         let mut c = Contact::new(id, ip, udp_port, tcp_port, version, key, *ip_verified, now);
@@ -597,15 +629,25 @@ impl RoutingTable {
         }
     }
 
-    /// `VerifyContact`: the contact proved it owns its IP.
-    pub fn verify(&mut self, id: UInt128, ip: u32) -> bool {
-        match self.get_mut(id) {
+    /// `VerifyContact`: the contact proved it owns its IP, and the Kad
+    /// node protection records its ID as proved.
+    pub fn verify(&mut self, id: UInt128, ip: u32, now: u64) -> bool {
+        let port = match self.get_mut(id) {
             Some(c) if c.ip == ip => {
                 c.ip_verified = true;
-                true
+                c.udp_port
             }
-            _ => false,
+            _ => return false,
+        };
+        if self.safe_kad.track_node(ip, port, id, true, now).1 {
+            self.new_bans.push(ip);
         }
+        true
+    }
+
+    /// The addresses the Kad node protection banned since the last call.
+    pub fn take_new_bans(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.new_bans)
     }
 
     /// `SetAllContactsVerified` (a nodes.dat without verified flags).
@@ -689,6 +731,15 @@ impl RoutingTable {
                 .filter(|(_, c)| c.kind == 4 && c.expires > 0 && c.expires <= now)
                 .map(|(i, _)| i)
                 .collect();
+            // A banned address is swept out, not only refused re-entry.
+            let ips: Vec<u32> = self.bin(z).iter().map(|c| c.ip).collect();
+            let mut dead = dead;
+            for (i, ip) in ips.into_iter().enumerate() {
+                if !dead.contains(&i) && self.safe_kad.is_banned(ip, now) {
+                    dead.push(i);
+                }
+            }
+            dead.sort_unstable();
             for i in dead.into_iter().rev() {
                 let c = self.bin_mut(z).remove(i);
                 self.track(c.ip, false);

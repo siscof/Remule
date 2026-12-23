@@ -303,7 +303,17 @@ pub struct Publisher {
     /// The IPv6 we advertise, published with every source as eMuleAI's
     /// `ip6` tag.
     ipv6: Option<std::net::Ipv6Addr>,
+    /// The files whose last source publish went to a node with no source
+    /// store left this minute (`PublishSeedsBusy`, aMule-org #2524), as the
+    /// Kad node told before this tick.
+    pub seeds_busy: HashSet<Md4Hash>,
+    /// The due files waiting for those nodes, with when each first waited.
+    source_waits: BTreeMap<Md4Hash, u64>,
 }
+
+/// `MaxKadSourceDeferral`: a due file waits for its last storing nodes at
+/// most this long, while files due after it go first.
+pub const MAX_SOURCE_DEFERRAL: u64 = 5 * 60;
 
 /// `KadKeywordPublishTimes::FileName`
 pub const KEYWORD_TIMES_FILE: &str = "kadkeywords.dat";
@@ -637,9 +647,27 @@ impl Publisher {
         if self.source_due.first_publish_turn() {
             for _ in 0..checks {
                 let h = self.next_source(files)?;
-                if time(self, &h) == 0 {
+                if time(self, &h) == 0 && !self.source_waits.contains_key(&h) {
                     return Some(h);
                 }
+            }
+        }
+        // `KadSourcePublishWaits`: a due file waits while a node it last
+        // stored on has no source store left, at most MAX_SOURCE_DEFERRAL.
+        let waits = |p: &Self, h: &Md4Hash, since: Option<u64>| {
+            p.seeds_busy.contains(h) && since.is_none_or(|s| now - s < MAX_SOURCE_DEFERRAL)
+        };
+        let waiting: Vec<(Md4Hash, u64)> =
+            self.source_waits.iter().map(|(h, s)| (*h, *s)).collect();
+        for (h, since) in waiting {
+            let t = time(self, &h);
+            let due = files.contains(&h) && t <= now;
+            if due && waits(self, &h, Some(since)) {
+                continue;
+            }
+            self.source_waits.remove(&h);
+            if due {
+                return Some(h);
             }
         }
         for _ in 0..checks {
@@ -647,13 +675,21 @@ impl Publisher {
                 break;
             };
             let t = time(self, &h);
-            if files.contains(&h) && t != 0 && t <= now {
+            if files.contains(&h) && t != 0 && t <= now && !self.source_waits.contains_key(&h) {
+                if waits(self, &h, None) {
+                    self.source_waits.insert(h, now);
+                    continue;
+                }
                 return Some(h);
             }
         }
         for _ in 0..checks {
             let h = self.next_source(files)?;
-            if time(self, &h) <= now {
+            if time(self, &h) <= now && !self.source_waits.contains_key(&h) {
+                if waits(self, &h, None) {
+                    self.source_waits.insert(h, now);
+                    continue;
+                }
                 return Some(h);
             }
         }

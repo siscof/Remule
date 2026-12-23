@@ -302,6 +302,10 @@ pub struct Search {
     /// The node's send budgets ([`crate::send_budget`]); none, nothing
     /// held back.
     pub budgets: Option<crate::send_budget::Shared>,
+    /// Started from the nodes of the last publish ([`Search::add_seeds`]).
+    pub seeded: bool,
+    /// The distances of those seeds, all asked at once by [`Search::go`].
+    seeds: Vec<UInt128>,
 }
 
 impl Search {
@@ -324,7 +328,45 @@ impl Search {
             keyword: String::new(),
             trace: Default::default(),
             budgets: None,
+            seeded: false,
+            seeds: Vec::new(),
         }
+    }
+
+    /// `AddPublishSeeds` (aMule-org #2524, #2550): a publish starts from the
+    /// nodes that took the last one, before [`Search::go`]. They are near
+    /// the target already, so all are asked at once, beside the closest
+    /// contacts of the routing table.
+    pub fn add_seeds(&mut self, routing: &RoutingTable, seeds: impl IntoIterator<Item = Contact>) {
+        let mut seeds = seeds.into_iter().peekable();
+        if seeds.peek().is_none() {
+            return;
+        }
+        self.possible.extend(routing.closest_to(3, self.target, 50));
+        for c in seeds {
+            let d = c.id ^ self.target;
+            self.seeds.push(d);
+            self.possible.entry(d).or_insert(c);
+        }
+        self.seeded = !self.seeds.is_empty();
+    }
+
+    /// `KeepPublishSeeds`: the nodes within [`SEARCH_TOLERANCE`] that
+    /// answered, the closest first, for the next publish; none when there
+    /// are none, or when a seeded publish was acknowledged by fewer than
+    /// [`crate::publish_seeds::MIN_SEEDED_ACKS`] nodes (its seeds have
+    /// drifted; the next one looks it up afresh).
+    pub fn publish_seeds(&self) -> Vec<crate::publish_seeds::Seed> {
+        if self.seeded && self.answering_nodes() < crate::publish_seeds::MIN_SEEDED_ACKS {
+            return Vec::new();
+        }
+        self.responded
+            .keys()
+            .take_while(|d| d.chunk(0) <= SEARCH_TOLERANCE)
+            .filter_map(|d| self.tried.get(d))
+            .take(crate::publish_seeds::MAX_SEEDS)
+            .map(crate::publish_seeds::Seed::of)
+            .collect()
     }
 
     /// The requests about to be sent, traced (`now` in seconds).
@@ -382,6 +424,16 @@ impl Search {
             .collect();
         let mut out = Vec::new();
         for (d, c) in first {
+            self.tried.insert(d, c.clone());
+            out.extend(self.find_value(&c, false));
+        }
+        for d in std::mem::take(&mut self.seeds) {
+            if self.tried.contains_key(&d) {
+                continue;
+            }
+            let Some(c) = self.possible.get(&d).cloned() else {
+                continue;
+            };
             self.tried.insert(d, c.clone());
             out.extend(self.find_value(&c, false));
         }
@@ -538,8 +590,21 @@ impl Search {
             }
         }
         let mut out = Vec::new();
+        let stores_before = self.requests;
         while let Some((&d, c)) = self.possible.iter().next() {
             let c = c.clone();
+            if !self.tried.contains_key(&d)
+                && self.seeded
+                && self.kind.is_store()
+                && self.requests > stores_before
+                && self.requests > STORE_TOTAL
+            {
+                // A seeded publish that just sent enough stores gives their
+                // acknowledgements a full stall period before asking a node
+                // past its seeds.
+                self.last_response = now;
+                break;
+            }
             if let std::collections::btree_map::Entry::Vacant(e) = self.tried.entry(d) {
                 e.insert(c.clone());
                 out.extend(self.find_value(&c, false));
@@ -569,6 +634,13 @@ impl Search {
             // as an answer (`m_answers++`).
             if self.answers > FINDBUDDY_TOTAL {
                 return None;
+            }
+            // `IsFailedBuddyIP`: its buddy connection failed lately.
+            if let Some(b) = &self.budgets {
+                let b = b.lock().unwrap_or_else(|e| e.into_inner());
+                if b.failed_buddies.get(&from.ip).is_some_and(|&t| b.now < t) {
+                    return None;
+                }
             }
             self.answers += 1;
             self.requests += 1;
@@ -987,6 +1059,85 @@ mod more_tests {
             true,
             0,
         )
+    }
+
+    /// The buddy hunt passes over a node whose buddy connection failed in
+    /// the last hour (aMule-org #2238).
+    #[test]
+    fn the_buddy_hunt_skips_a_node_whose_connection_failed() {
+        let budgets = crate::send_budget::Shared::default();
+        let mut s = Search::new(1, SearchKind::FindBuddy, UInt128::new(0), 100);
+        s.budgets = Some(budgets.clone());
+        {
+            let mut b = budgets.lock().unwrap();
+            b.now = 100;
+            b.failed_buddies.insert(contact(1).ip, 100 + 3600);
+        }
+        for n in 1..=2 {
+            let c = contact(n);
+            let d = c.id ^ s.target;
+            s.tried.insert(d, c.clone());
+            s.responded.insert(d, false);
+            s.possible.insert(d, c);
+        }
+        let asked: Vec<UInt128> = s
+            .jump_start(100)
+            .into_iter()
+            .filter_map(|a| match a {
+                Action::FindBuddy { to } => Some(to.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked, [contact(2).id]);
+        // An hour on, asked again.
+        budgets.lock().unwrap().now = 100 + 3600;
+        let c = contact(1);
+        let d = c.id ^ s.target;
+        s.possible.insert(d, c);
+        assert!(
+            matches!(&s.jump_start(3700)[..], [Action::FindBuddy { to }] if to.id == contact(1).id)
+        );
+    }
+
+    /// A seeded publish asks all its seeds at once; once enough took it, it
+    /// waits for their acknowledgements before asking past them; and it
+    /// keeps its seeds only when enough acknowledged.
+    #[test]
+    fn a_seeded_publish_asks_its_seeds_at_once() {
+        let routing = RoutingTable::new(UInt128::new(u128::MAX), 0);
+        let kind = SearchKind::StoreSource {
+            tags: Vec::new(),
+            size: 1,
+        };
+        let mut s = Search::new(1, kind, UInt128::new(0), 0);
+        s.add_seeds(&routing, (1..=12).map(contact));
+        assert!(s.seeded);
+        let asked = s.go(&routing);
+        assert_eq!(asked.len(), 12, "every seed asked by the first go");
+        for (d, _) in s.tried.clone() {
+            s.responded.insert(d, false);
+        }
+        // A node past the seeds, not asked yet.
+        let far = contact(200);
+        s.possible.insert(far.id ^ s.target, far.clone());
+        let stores = s.jump_start(10);
+        assert_eq!(stores.len(), 12);
+        assert!(stores
+            .iter()
+            .all(|a| matches!(a, Action::PublishSource { .. })));
+        assert!(!s.tried.contains_key(&(far.id ^ s.target)), "it waits");
+        assert!(s.jump_start(11).is_empty(), "a full stall period");
+        let next = s.jump_start(13);
+        assert!(matches!(&next[..], [Action::FindNodes { to, .. }] if to.id == far.id));
+        // Few acknowledgements: the seeds have drifted.
+        s.answers = 3;
+        assert!(s.publish_seeds().is_empty());
+        s.answers = 8;
+        assert_eq!(s.publish_seeds().len(), 12);
+        // Unseeded, the first lookup's answers are kept however few.
+        s.seeded = false;
+        s.answers = 1;
+        assert_eq!(s.publish_seeds().len(), 12);
     }
 
     /// "More" asks the closest node that answered, each once, at most

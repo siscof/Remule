@@ -108,7 +108,8 @@ fn the_tree_is_amules_nodes_in_amules_order() {
     assert_eq!(nodes(find(&t, "kad_receiver_keys").unwrap()).len(), 7);
     // aMule-org's 16, the NAT-T requests among them.
     assert_eq!(nodes(find(&t, "kad_buddies_serving").unwrap()).len(), 16);
-    assert_eq!(nodes(find(&t, "kad_buddies_own").unwrap()).len(), 10);
+    // aMule-org's 11, the searches held among them.
+    assert_eq!(nodes(find(&t, "kad_buddies_own").unwrap()).len(), 11);
     // Averages over nothing, and the time since a first transfer that
     // never happened, are hidden.
     for hidden in ["upload_avg_time", "since_first_transfer", "shared_avg_size"] {
@@ -598,6 +599,7 @@ fn kad_buddies_are_counted() {
         ("kad_buddies_reasks_dropped", 43 + 44 + 45 + 56, plain),
         ("kad_buddies_busiest_minute", 46, bytes),
         ("kad_buddies_own_searches", 18, plain),
+        ("kad_buddies_own_searches_held", 3, plain),
         ("kad_buddies_own_requests_sent", 19, plain),
         ("kad_buddies_own_offers_received", 20, plain),
         ("kad_buddies_own_connect_failures", 48, plain),
@@ -626,6 +628,16 @@ fn kad_buddies_are_counted() {
             "kad_buddies_requests_natt",
             "kad_buddies_requests_rate_limited"
         ]
+    );
+    let own = find(&t, "kad_buddies_own").unwrap();
+    let keys: Vec<String> = nodes(own)
+        .iter()
+        .take(2)
+        .map(|c| c.child_str(EC_TAG_STAT_NODE_KEY))
+        .collect();
+    assert_eq!(
+        keys,
+        ["kad_buddies_own_searches", "kad_buddies_own_searches_held"]
     );
 }
 

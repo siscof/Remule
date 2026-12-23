@@ -1218,6 +1218,20 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
             .map_or(serving.children.len(), |i| i + 1);
         serving.children.insert(at, natt);
     }
+    // And the searches held, after the searches.
+    let held = ids.node(
+        "Buddy Searches Held for a Shared File: %llu",
+        Some("kad_buddies_own_searches_held"),
+        vec![value(d.buddy.kad.searches_held)],
+    );
+    if let Some(own) = find_node(&mut root, "kad_buddies_own") {
+        let at = own
+            .children
+            .iter()
+            .position(|c| c.key == Some("kad_buddies_own_searches"))
+            .map_or(own.children.len(), |i| i + 1);
+        own.children.insert(at, held);
+    }
 
     ids.number_new(&mut root);
     root.tag(cap.wrapping_sub(1)).expect("the root is visible")

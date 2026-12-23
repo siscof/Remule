@@ -1543,6 +1543,14 @@ fn shared_folders_get_amules_public_names() {
     .collect();
     let sub = format!("share{SEP}sub");
     assert_eq!(names, ["share", sub.as_str(), "music", "music_2", "top"]);
+    // aMule-org #3020: a root with no public name is left out (`/`); a
+    // drive keeps its letter.
+    let roots: Vec<String> = public_dir_names(&[PathBuf::from(root)])
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    let expected: &[&str] = if cfg!(windows) { &["C:"] } else { &[] };
+    assert_eq!(roots, expected);
 }
 
 /// `AddServersFromClient`: the server a peer downloading from us says it

@@ -792,11 +792,18 @@ pub fn ask_shared_files_dir_answer(
     edonkey(Standard::AskSharedFilesDirAns, w.into_bytes())
 }
 
+/// The largest packet aMule and eMule take (`MAX_PACKET_SIZE`): a file
+/// list ends before it, or the peer closes the connection and shows
+/// nothing (aMule-org #3020).
+pub const MAX_PACKET_SIZE: usize = 2_000_000;
+
 /// A count, then each file as `CreateOfferedFilePacket` writes it for a
 /// client. A file over 4 GB is left out for a peer without large files
-/// (and not counted, where aMule's folder answer counts it).
+/// (and not counted, where aMule's folder answer counts it). The list ends
+/// where one more file would make the packet larger than
+/// [`MAX_PACKET_SIZE`], counting the `start` bytes before it.
 fn offered_files(
-    w: &mut Writer,
+    out: &mut Writer,
     files: &[BrowsedFile],
     ours: Option<(u32, u16)>,
     large_files: bool,
@@ -808,12 +815,15 @@ fn offered_files(
     let id = |t: FileTag| TagName::Id(t.value());
     let enc = str_enc(unicode);
     let (our_id, our_port) = ours.unwrap_or((0, 0));
-    let sent: Vec<&BrowsedFile> = files
+    // What goes before the list: the folder's name in a folder's answer.
+    let start = out.len();
+    let sent = files
         .iter()
-        .filter(|f| large_files || f.size <= u64::from(u32::MAX))
-        .collect();
-    w.u32(sent.len() as u32);
+        .filter(|f| large_files || f.size <= u64::from(u32::MAX));
+    let mut list = Writer::new();
+    let mut count = 0u32;
     for f in sent {
+        let mut w = Writer::new();
         let large = f.size > u64::from(u32::MAX);
         w.hash(f.hash).u32(our_id).u16(our_port);
         let mut tags = vec![Tag::new(
@@ -838,13 +848,21 @@ fn offered_files(
         w.u32(tags.len() as u32);
         for t in &tags {
             let ok = if new_tags {
-                t.write_ed2k(w, enc)
+                t.write_ed2k(&mut w, enc)
             } else {
-                t.write_kad(w)
+                t.write_kad(&mut w)
             };
             ok.expect("shared file tags are writable");
         }
+        let entry = w.into_bytes();
+        if start + 4 + list.len() + entry.len() > MAX_PACKET_SIZE {
+            break;
+        }
+        list.bytes(&entry);
+        count += 1;
     }
+    out.u32(count);
+    out.bytes(&list.into_bytes());
 }
 /// `OP_AICHFILEHASHREQ`
 pub fn aich_file_hash_req(hash: Md4Hash) -> Packet {

@@ -12,6 +12,28 @@
 
 use std::time::Duration;
 
+use crate::Md4Hash;
+
+/// What a requester that obfuscates adds to a Kad buddy callback
+/// (`KADEMLIA_CALLBACK_REQ`, `OP_CALLBACK`, aMule-org #2952): its connect
+/// options and its user hash, so the firewalled source can dial it
+/// obfuscated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallbackRequester {
+    pub connect_options: u8,
+    pub user_hash: Md4Hash,
+}
+
+impl CallbackRequester {
+    /// `None` for an all-zero hash, which names nobody.
+    pub fn new(connect_options: u8, user_hash: Md4Hash) -> Option<Self> {
+        (user_hash != Md4Hash([0; 16])).then_some(CallbackRequester {
+            connect_options,
+            user_hash,
+        })
+    }
+}
+
 const fn secs(s: u64) -> Duration {
     Duration::from_secs(s)
 }

@@ -3373,6 +3373,7 @@ impl DownloadQueue {
                     buddy_id,
                     file: ed2k_types::UInt128::from_be_bytes(s.file.0),
                     tcp_port: self.config.ours.port,
+                    requester: None,
                 };
                 // `KadBuddyCallbackRetry` (aMule-org #2553): unanswered,
                 // the next of the round is asked soon, not at the next

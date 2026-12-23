@@ -178,6 +178,9 @@ pub enum Event {
         file: Md4Hash,
         /// The asker, and the TCP port it listens on.
         from: SocketAddrV4,
+        /// Its connect options and user hash, when it sent them
+        /// (aMule-org #2952): passed on in the `OP_CALLBACK`.
+        requester: Option<ed2k_types::kad::CallbackRequester>,
     },
 }
 
@@ -2089,11 +2092,13 @@ impl Kad {
                 buddy_id,
                 file,
                 tcp_port,
+                requester,
             } => {
                 out.events.push(Event::CallbackRequest {
                     buddy_id,
                     file: Md4Hash(file.to_be_bytes()),
                     from: SocketAddrV4::new(*from.ip(), tcp_port),
+                    requester,
                 });
             }
             KadPacket::Ping => {

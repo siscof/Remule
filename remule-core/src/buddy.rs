@@ -688,6 +688,8 @@ impl Buddies {
                     file,
                     ip: *from.ip(),
                     tcp_port: from.port(),
+                    requester: None,
+                    tail: Vec::new(),
                 });
                 let conn = l.conn;
                 let bytes = packet_size(&p);

@@ -126,6 +126,8 @@ fn our_buddy() {
             file: Md4Hash([7; 16]),
             ip: *requester.ip(),
             tcp_port: requester.port(),
+            requester: None,
+            tail: Vec::new(),
         });
         let (_, cb) = b.packet(conn, wire(c), t1);
         assert_eq!(
@@ -141,6 +143,8 @@ fn our_buddy() {
         file: Md4Hash([7; 16]),
         ip: *requester.ip(),
         tcp_port: requester.port(),
+        requester: None,
+        tail: Vec::new(),
     });
     assert!(b.packet(conn, wire(c), t1).1.is_empty());
     assert_eq!(b.view(t1).stats.own_callbacks_received, 2);
@@ -244,6 +248,8 @@ fn a_buddy_we_serve() {
                 file: Md4Hash([5; 16]),
                 ip: *from.ip(),
                 tcp_port: 4711,
+                requester: None,
+                tail: Vec::new(),
             })]
         );
     }
@@ -259,6 +265,8 @@ fn a_buddy_we_serve() {
         file: Md4Hash([5; 16]),
         ip: *asker.ip(),
         tcp_port: 4711,
+        requester: None,
+        tail: Vec::new(),
     }));
     let s = b.view(t0).stats;
     assert_eq!((s.callbacks, s.callback_bytes), (2, 2 * one));

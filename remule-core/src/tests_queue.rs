@@ -1945,6 +1945,7 @@ fn a_firewalled_source_is_asked_through_its_buddy() {
             buddy_id: route.id,
             file: UInt128::from_be_bytes(h.ed2k.0),
             tcp_port: 4662,
+            requester: None,
         }
     );
     // Unanswered: the next one tries the other layout.

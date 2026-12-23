@@ -3055,6 +3055,11 @@ pub async fn run(
                 // is punched and dials us; or told why not.
                 if let Report::Rendezvous { from, request } = &r {
                     let now = Instant::now();
+                    // The IPv4 it names for itself, to key its datagrams
+                    // with when ours fail (aMule-org #2752).
+                    if let Some(p) = &udp_port {
+                        p.note_sender_key_ip(*from.ip(), request.tail.map(|(ip, _, _)| ip));
+                    }
                     let ours = crate::natt::served_natt_transports(utp.is_some(), quic.is_some());
                     let a = natt.serve(
                         SocketAddr::V4(*from),

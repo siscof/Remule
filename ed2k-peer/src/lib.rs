@@ -15,6 +15,7 @@
 //! Everything here is sans-IO: bytes in, values out.
 
 pub mod download;
+pub mod ext_sx;
 pub mod hello;
 pub mod natt;
 pub mod packets;

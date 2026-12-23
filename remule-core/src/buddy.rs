@@ -227,9 +227,10 @@ pub struct BuddyStats {
     pub reasks_malformed: u64,
     /// The most bytes passed on to a buddy we serve within a minute.
     pub peak_relay_bytes_per_minute: u64,
-    /// Callbacks and reasks not passed on: that buddy had its
+    /// Callbacks, and reasks, not passed on: that buddy had its
     /// [`RELAY_BYTES_PER_MINUTE`] (aMule-org #2457).
-    pub relays_capped: u64,
+    pub callbacks_over_budget: u64,
+    pub reasks_over_budget: u64,
     /// Connections to a buddy that offered, and of those that failed.
     pub own_connect_attempts: u64,
     pub own_connect_failures: u64,
@@ -371,13 +372,17 @@ impl Buddies {
     /// minute's total (and the highest so far) unless they would take it
     /// past [`RELAY_BYTES_PER_MINUTE`], when they are not passed on
     /// (aMule-org #2457).
-    fn relayed(&mut self, conn: ConnId, bytes: u64, now: Instant) -> bool {
+    fn relayed(&mut self, conn: ConnId, bytes: u64, callback: bool, now: Instant) -> bool {
         let m = self.relay_minutes.entry(conn).or_insert((now, 0));
         if now.saturating_duration_since(m.0) >= Duration::from_secs(60) {
             *m = (now, 0);
         }
         if m.1 + bytes > RELAY_BYTES_PER_MINUTE {
-            self.stats.relays_capped += 1;
+            if callback {
+                self.stats.callbacks_over_budget += 1;
+            } else {
+                self.stats.reasks_over_budget += 1;
+            }
             return false;
         }
         m.1 += bytes;
@@ -703,7 +708,7 @@ impl Buddies {
                 });
                 let conn = l.conn;
                 let bytes = packet_size(&p);
-                if !self.relayed(conn, bytes, now) {
+                if !self.relayed(conn, bytes, true, now) {
                     return Vec::new();
                 }
                 self.stats.callbacks += 1;
@@ -775,7 +780,7 @@ impl Buddies {
                 };
                 let p = ed2k_peer::packets::reask_callback_tcp(from, &ping);
                 let bytes = packet_size(&p);
-                if !self.relayed(conn, bytes, now) {
+                if !self.relayed(conn, bytes, false, now) {
                     return Vec::new();
                 }
                 self.stats.reasks += 1;

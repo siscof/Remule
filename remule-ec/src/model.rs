@@ -382,6 +382,18 @@ pub const BUDDY_COUNTERS: &[(&str, &str, u16, BuddyUnit)] = {
             Count,
         ),
         (
+            "Serving callbacks",
+            "Over budget",
+            EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_OVER_BUDGET,
+            Count,
+        ),
+        (
+            "Serving reasks",
+            "Over budget",
+            EC_TAG_KAD_BUDDY_SERVING_REASKS_OVER_BUDGET,
+            Count,
+        ),
+        (
             "Serving",
             "Peak relayed bytes a minute",
             EC_TAG_KAD_BUDDY_SERVING_RELAY_BYTES_PEAK,
@@ -4271,7 +4283,7 @@ mod tests {
         let mut names: Vec<u16> = BUDDY_COUNTERS.iter().map(|c| c.2).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 41);
+        assert_eq!(names.len(), 43);
     }
 
     /// The buddy's line, as `UpdateKadInfo` words it.

@@ -508,7 +508,7 @@ async fn requests_are_answered_as_process_request2_does() {
         false,
     )
     .await;
-    assert_eq!(r.tag(EC_TAG_KAD_BUDDY).unwrap().children.len(), 42);
+    assert_eq!(r.tag(EC_TAG_KAD_BUDDY).unwrap().children.len(), 44);
     // The contact distribution, only when asked for: empty before the
     // routing table is told, then as encoded.
     assert!(r.tag(EC_TAG_STATS_KAD_DISTRIBUTION).is_none());
@@ -1604,7 +1604,7 @@ pub(crate) fn buddy_status() -> ec::BuddyStatus {
                 callback_bytes: 38,
                 callbacks_no_buddy: 39,
                 callbacks_mismatched: 40,
-                callbacks_throttled: 0,
+                callbacks_throttled: 57,
                 reasks: 41,
                 reask_bytes: 42,
                 reasks_no_buddy: 43,
@@ -1614,7 +1614,8 @@ pub(crate) fn buddy_status() -> ec::BuddyStatus {
                 reasks_mismatched: 44,
                 reasks_malformed: 45,
                 peak_relay_bytes_per_minute: 46,
-                relays_capped: 0,
+                callbacks_over_budget: 55,
+                reasks_over_budget: 56,
                 own_connect_attempts: 47,
                 own_connect_failures: 48,
                 own_connected: 49,
@@ -1637,7 +1638,7 @@ pub(crate) fn buddy_status() -> ec::BuddyStatus {
 #[test]
 fn the_kad_buddy_tag_carries_the_counters() {
     let t = ec::kad_buddy_tag(&buddy_status());
-    assert_eq!(t.children.len(), 42);
+    assert_eq!(t.children.len(), 44);
     for (name, want) in [
         (EC_TAG_KAD_BUDDY_PENDING, 2),
         (EC_TAG_KAD_BUDDY_SERVING_REQUESTS, 11),
@@ -1659,12 +1660,15 @@ fn the_kad_buddy_tag_carries_the_counters() {
         (EC_TAG_KAD_BUDDY_SERVING_CALLBACK_BYTES, 38),
         (EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_NO_BUDDY, 39),
         (EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_MISMATCHED, 40),
-        (EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_RATE_LIMITED, 16),
+        // Kad's 16 and the 57 one sender asked again within the minute.
+        (EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_RATE_LIMITED, 73),
         (EC_TAG_KAD_BUDDY_SERVING_REASKS, 41),
         (EC_TAG_KAD_BUDDY_SERVING_REASK_BYTES, 42),
         (EC_TAG_KAD_BUDDY_SERVING_REASKS_NO_BUDDY, 43),
         (EC_TAG_KAD_BUDDY_SERVING_REASKS_MISMATCHED, 44),
         (EC_TAG_KAD_BUDDY_SERVING_REASKS_MALFORMED, 45),
+        (EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_OVER_BUDGET, 55),
+        (EC_TAG_KAD_BUDDY_SERVING_REASKS_OVER_BUDGET, 56),
         (EC_TAG_KAD_BUDDY_SERVING_RELAY_BYTES_PEAK, 46),
         (EC_TAG_KAD_BUDDY_SERVING_CALLBACK_REQUESTS_PEAK, 17),
         (EC_TAG_KAD_BUDDY_OWN_SEARCHES, 18),

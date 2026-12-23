@@ -363,7 +363,8 @@ fn relays_to_a_served_buddy_are_capped() {
         );
     }
     assert!(b.relay_reask(asker, id.to_be_bytes(), &ping, t0).is_empty());
-    assert_eq!(b.view(t0).stats.relays_capped, 1);
+    let s = b.view(t0).stats;
+    assert_eq!((s.reasks_over_budget, s.callbacks_over_budget), (1, 0));
     // A new minute.
     let t1 = t0 + Duration::from_secs(60);
     assert_eq!(b.relay_reask(asker, id.to_be_bytes(), &ping, t1).len(), 1);

@@ -1164,7 +1164,9 @@ pub fn kad_buddy_tag(b: &BuddyStatus) -> Tag {
         ),
         (
             EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_RATE_LIMITED,
-            k.callbacks_rate_limited,
+            // Kad's per-node allowance, and one sender a minute for each
+            // buddy (aMule-org #2457).
+            k.callbacks_rate_limited + l.callbacks_throttled,
         ),
         (EC_TAG_KAD_BUDDY_SERVING_REASKS, l.reasks),
         (EC_TAG_KAD_BUDDY_SERVING_REASK_BYTES, l.reask_bytes),
@@ -1176,6 +1178,14 @@ pub fn kad_buddy_tag(b: &BuddyStatus) -> Tag {
         (
             EC_TAG_KAD_BUDDY_SERVING_REASKS_MALFORMED,
             l.reasks_malformed,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_OVER_BUDGET,
+            l.callbacks_over_budget,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_SERVING_REASKS_OVER_BUDGET,
+            l.reasks_over_budget,
         ),
         (
             EC_TAG_KAD_BUDDY_SERVING_RELAY_BYTES_PEAK,

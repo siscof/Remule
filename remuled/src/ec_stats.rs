@@ -859,8 +859,16 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
         l.callbacks,
         l.reasks,
         l.callback_bytes + l.reask_bytes,
-        l.callbacks_no_buddy + l.callbacks_mismatched + k.callbacks_rate_limited,
-        l.reasks_no_buddy + l.reasks_mismatched + l.reasks_malformed,
+        l.callbacks_no_buddy
+            + l.callbacks_mismatched
+            + k.callbacks_rate_limited
+            + l.callbacks_throttled
+            + l.callbacks_over_budget,
+        l.reasks_no_buddy
+            + l.reasks_mismatched
+            + l.reasks_malformed
+            + l.reasks_over_budget
+            + l.rendezvous_no_shared_transport,
         l.peak_relay_bytes_per_minute,
         k.searches,
         k.requests_sent,

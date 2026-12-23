@@ -65,6 +65,9 @@ pub struct ScanResult {
     pub to_hash: Vec<PathBuf>,
     /// Directories left out, and why.
     pub skipped: Vec<(PathBuf, String)>,
+    /// New or changed files held back until they stop changing
+    /// ([`SharedFiles::set_settle`]).
+    pub settling: usize,
 }
 
 /// A file a walk found.
@@ -215,6 +218,31 @@ pub struct SharedFiles {
     partial: HashMap<Md4Hash, PartialShare>,
     /// Downloads completing: a read of one is to wait, not to fail.
     completing: std::collections::HashSet<Md4Hash>,
+    /// `AutoRescanSharedDirs` (aMule-org #3030): in a scan the folder
+    /// watcher starts, a new or changed file is hashed only once it has
+    /// stopped changing ([`settle_wait`]); meanwhile it is not shared. A
+    /// reload the user asks for hashes it at once.
+    settle: bool,
+    /// How often each path was hashed this session: its wait doubles each
+    /// time.
+    hash_counts: HashMap<PathBuf, u32>,
+    /// The files the last scan held back, and when (Unix seconds) each may
+    /// be hashed.
+    settling: HashMap<PathBuf, u32>,
+}
+
+/// `kSettleMs`: how long a changed file must stay unchanged before it is
+/// hashed again; doubled after each new hash of it, up to [`SETTLE_MAX`].
+pub const SETTLE_FIRST: u32 = 10;
+/// The longest wait.
+pub const SETTLE_MAX: u32 = 3600;
+
+/// The wait of a file hashed `count` times already this session.
+pub fn settle_wait(count: u32) -> u32 {
+    SETTLE_FIRST
+        .checked_shl(count)
+        .filter(|w| *w <= SETTLE_MAX && count < 32)
+        .unwrap_or(SETTLE_MAX)
 }
 
 /// [`SharedFiles::read_block`]'s word for a download completing: its
@@ -347,6 +375,9 @@ impl SharedFiles {
             scanned: false,
             partial: HashMap::new(),
             completing: Default::default(),
+            settle: false,
+            hash_counts: HashMap::new(),
+            settling: HashMap::new(),
         };
         if let Ok(b) = fs::read(dir.join(ed2k_formats::canceled_met::HISTORY_FILE_NAME)) {
             if let Ok(h) = ed2k_formats::canceled_met::CanceledMet::read(&b) {
@@ -439,6 +470,8 @@ impl SharedFiles {
             skipped: listing.skipped,
             ..Default::default()
         };
+        self.settling.clear();
+        let settle = std::mem::take(&mut self.settle);
         self.dirs = listing.dirs;
         for f in listing.files {
             let found = self
@@ -458,7 +491,23 @@ impl SharedFiles {
                     self.shared.entry(hash).or_insert(f.path);
                     result.known += 1;
                 }
-                None => result.to_hash.push(f.path),
+                None => {
+                    // Its size and date unchanged for its wait, counted
+                    // from the last change (its date): else held back, and
+                    // looked at again when due.
+                    let wait = settle_wait(self.hash_counts.get(&f.path).copied().unwrap_or(0));
+                    let due = f.date.saturating_add(wait).max(if f.date > now {
+                        now.saturating_add(wait)
+                    } else {
+                        0
+                    });
+                    if settle && self.scanned && due > now {
+                        result.settling += 1;
+                        self.settling.insert(f.path, due);
+                    } else {
+                        result.to_hash.push(f.path);
+                    }
+                }
             }
         }
         for (h, p) in during {
@@ -472,6 +521,28 @@ impl SharedFiles {
         self.dirty |= result.known > 0;
         self.scanned = true;
         result
+    }
+
+    /// The next scan is the folder watcher's: see [`SharedFiles::settle`].
+    pub fn settle_next_scan(&mut self) {
+        self.settle = true;
+    }
+
+    /// A file held back by the last scan may be hashed now: time for
+    /// another scan. Told once for each (the scan to come looks at it
+    /// again).
+    pub fn take_settle_due(&mut self, now: u32) -> bool {
+        let before = self.settling.len();
+        self.settling.retain(|_, due| *due > now);
+        self.settling.len() < before
+    }
+
+    /// A file changed while it was hashed: its hash is not taken, and it
+    /// waits as any changed file does.
+    pub fn changed_while_hashing(&mut self, path: &Path, now: u32) {
+        let wait = settle_wait(self.hash_counts.get(path).copied().unwrap_or(0));
+        self.settling
+            .insert(path.to_owned(), now.saturating_add(wait));
     }
 
     /// `UAPPref` (`GetNewAutoUp`): whether the files shared from now on
@@ -520,6 +591,7 @@ impl SharedFiles {
     /// modification time when hashing started. A file known under another
     /// name or time takes over the record, keeping its statistics.
     pub fn add_hashed(&mut self, path: &Path, hashes: &FileHashes, date: u32, now: u32) -> Md4Hash {
+        *self.hash_counts.entry(path.to_owned()).or_default() += 1;
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())

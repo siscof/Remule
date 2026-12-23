@@ -4616,8 +4616,10 @@ pub async fn run(
                                 }
                             }
                         }
-                        if dir_watch.poll(&dirs, now) {
+                        let settled = s.lock().unwrap_or_else(|e| e.into_inner()).take_settle_due(unix_now());
+                        if dir_watch.poll(&dirs, now) || settled {
                             info!("Shared folders changed: reloading shared files");
+                            s.lock().unwrap_or_else(|e| e.into_inner()).settle_next_scan();
                             shared_state.handle(
                                 crate::ec_shared::SharedRequest::Reload,
                                 Some(s),

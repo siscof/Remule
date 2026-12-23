@@ -82,6 +82,7 @@ macro_rules! wire_enum {
 pub mod aich;
 pub mod ed2k;
 pub mod hash;
+pub mod ip;
 pub mod kad;
 pub mod protocol;
 pub mod tags;

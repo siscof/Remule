@@ -29,10 +29,14 @@ fn ip(a: u8, b: u8, c: u8, d: u8) -> u32 {
 fn ip_rules_are_amules() {
     assert!(is_good_ip_port(ip(8, 8, 8, 8), 4672, true));
     assert!(!is_good_ip_port(ip(8, 8, 8, 8), 0, true));
+    // Loopback and link local only with the LAN addresses filtered: the
+    // rules the download queue's sources follow (`ed2k_types::ip`).
+    for local in [ip(127, 0, 0, 1), ip(169, 254, 1, 1)] {
+        assert!(is_good_ip_port(local, 4672, false));
+        assert!(!is_good_ip_port(local, 4672, true));
+    }
     for bad in [
         ip(0, 1, 2, 3),
-        ip(127, 0, 0, 1),
-        ip(169, 254, 1, 1),
         ip(192, 0, 2, 7),
         ip(224, 0, 0, 1),
         ip(250, 1, 1, 1),

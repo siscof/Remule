@@ -1214,12 +1214,9 @@ pub fn is_global_ipv6(ip: std::net::Ipv6Addr) -> bool {
         && !within(0x3fff << 112, 20)
 }
 
-pub fn is_good_ip(ip: Ipv4Addr, filter_lan: bool) -> bool {
-    if ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() || ip.octets()[0] == 0 {
-        return false;
-    }
-    !(filter_lan && (ip.is_private() || ip.is_loopback() || ip.is_link_local()))
-}
+/// `IsGoodIP`: the table Kad checks its contacts with too
+/// ([`ed2k_types::ip`]).
+pub use ed2k_types::ip::is_good_ip;
 
 impl DownloadQueue {
     pub fn new(config: QueueConfig) -> Self {

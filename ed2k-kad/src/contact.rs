@@ -120,48 +120,13 @@ impl Contact {
     }
 }
 
-/// (first octets, prefix length) of a range.
-type Range = ([u8; 4], u32);
-
-/// `reserved_ranges` (NetworkFunctions.cpp): special-purpose blocks from
-/// the IANA registry (RFC 6890), and multicast. RFC 3330 also listed 39/8,
-/// 128.0/16, 191.255/16 and 223.255.255/24 as reserved, but they have been
-/// allocated since (39/8 holds Chinese and Pakistani broadband), and
-/// aMule-org accepts them (#2532).
-const RESERVED: [Range; 9] = [
-    ([0, 0, 0, 0], 8),
-    ([127, 0, 0, 0], 8),
-    ([169, 254, 0, 0], 16),
-    ([192, 0, 0, 0], 24),
-    ([192, 0, 2, 0], 24),
-    ([192, 88, 99, 0], 24),
-    ([198, 18, 0, 0], 15),
-    ([224, 0, 0, 0], 4),
-    ([240, 0, 0, 0], 4),
-];
-
-/// `lan_ranges`: the RFC 1918 private networks.
-const LAN: [Range; 3] = [
-    ([10, 0, 0, 0], 8),
-    ([172, 16, 0, 0], 12),
-    ([192, 168, 0, 0], 16),
-];
-
-fn in_range(ip: u32, (net, bits): Range) -> bool {
-    let mask = if bits == 0 {
-        0
-    } else {
-        u32::MAX << (32 - bits)
-    };
-    ip & mask == u32::from_be_bytes(net) & mask
-}
-
-/// `::IsLanIP` on an aMule-order IP.
+/// `::IsLanIP` on an aMule-order IP ([`ed2k_types::ip::is_lan_ip`]).
 pub fn is_lan_ip(ip: u32) -> bool {
-    LAN.iter().any(|&r| in_range(ip, r))
+    ed2k_types::ip::is_lan_ip(std::net::Ipv4Addr::from(ip))
 }
 
-/// `::IsGoodIPPort`: not reserved, not LAN when filtering, and a port.
+/// `::IsGoodIPPort` on an aMule-order IP: [`ed2k_types::ip::is_good_ip`],
+/// and a port.
 pub fn is_good_ip_port(ip: u32, port: u16, filter_lan: bool) -> bool {
-    port != 0 && !RESERVED.iter().any(|&r| in_range(ip, r)) && !(filter_lan && is_lan_ip(ip))
+    port != 0 && ed2k_types::ip::is_good_ip(std::net::Ipv4Addr::from(ip), filter_lan)
 }

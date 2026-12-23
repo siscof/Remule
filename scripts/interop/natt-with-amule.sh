@@ -122,6 +122,15 @@ trap cleanup EXIT
 
 fail() {
 	echo "FAIL: $*"
+	# An amuled that died says why on its stdout, not in its log file (an
+	# ngtcp2 assertion, a crash report).
+	echo "----- amuled -----"
+	if [ -n "${AMULED_PID:-}" ] && kill -0 "$AMULED_PID" 2>/dev/null; then
+		echo "amuled still running"
+	elif [ -n "${AMULED_PID:-}" ]; then
+		echo "amuled is gone"
+	fi
+	tail -40 "$WORK/amuled.log" 2>/dev/null || true
 	echo "----- fake server -----"
 	cat "$WORK/server.log" 2>/dev/null || true
 	echo "----- remule (NAT-T and connections) -----"
@@ -237,7 +246,8 @@ open(path, "wb").write(struct.pack("<BI", 0x0E, 1) + socket.inet_aton(ip) + stru
 PY
 : >"$CFG/addresses.dat"
 bg_amule amuled --config-dir="$CFG" >"$WORK/amuled.log" 2>&1 &
-PIDS+=($!)
+AMULED_PID=$!
+PIDS+=("$AMULED_PID")
 up=0
 for _ in $(seq 1 60); do
 	cmd status | grep -q "Succeeded" && { up=1; break; }

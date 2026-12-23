@@ -1997,3 +1997,117 @@ fn a_known_clients_origin_outlives_a_visit_as_a_downloader() {
     let origin = c.history()[0].1.as_ref().unwrap().source_from;
     assert_eq!(origin, 2);
 }
+
+/// In a NAT callback both sides dial. Our dial-back, unanswered, is no
+/// client connected under the peer's hash, so the peer's own stream (the
+/// one it may have kept) is not refused for it (`AttachToAlreadyKnown`);
+/// once the peer answers ours, it is.
+#[test]
+fn an_unanswered_dial_back_is_no_connected_client() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::shared::SharedFiles;
+    use crate::uploader::Uploader;
+
+    let dir = TempDir::new("natt-unanswered");
+    let ip = Ipv4Addr::new(10, 77, 0, 2);
+    let now = Instant::now();
+    let ours = ed2k_peer::Hello::amule(Md4Hash([0x22; 16]), 3, 4663, "ours");
+    let shares = SharedFiles::load(&dir.0.join("config")).unwrap();
+    let mut u = Uploader::new(ours, None, Arc::new(Mutex::new(shares)), two_slots(), None);
+    let h = Md4Hash([0x11; 16]);
+    let mut ids = 0;
+    u.answer_direct_callback(
+        std::net::SocketAddr::from((ip, 4672)),
+        h,
+        0,
+        now,
+        &mut || {
+            ids += 1;
+            ids
+        },
+        true,
+    );
+    u.connected(1, now);
+    assert!(u.connected_as(&h).is_empty(), "unanswered");
+    let answer = ed2k_peer::Hello::amule(h, 1, 4662, "theirs")
+        .to_hello_answer()
+        .unwrap();
+    u.packet(1, answer, now);
+    assert_eq!(u.connected_as(&h), vec![(IpAddr::V4(ip), 4662, false)]);
+}
+
+/// Two streams to one peer, as a NAT callback leaves them: our dial-back
+/// (conn 5) and the peer's own (conn 6), the peer asking on ours and then
+/// keeping its own.
+fn two_streams(dir: &TempDir) -> (crate::uploader::Uploader, Md4Hash, Instant) {
+    let (mut up, d, _, now) = callback_setup(dir);
+    let file = d.pf.hash();
+    let ip = Ipv4Addr::new(10, 0, 0, 9);
+    let peer = downloader_hello();
+    up.answer_direct_callback(
+        std::net::SocketAddr::from((ip, 4711)),
+        peer.user_hash,
+        0,
+        now,
+        &mut || 5,
+        true,
+    );
+    up.connected(5, now);
+    let a = up.accept(6, peer.clone(), IpAddr::V4(ip), now);
+    assert!(up.owns(6), "the peer's stream taken: {a:?}");
+    up.packet(5, peer.to_hello_answer().unwrap(), now);
+    // Both slots are held: it waits.
+    up.packet(5, ed2k_peer::packets::start_upload_req(file), now);
+    assert_eq!(up.queue().waiting_count(), 1);
+    (up, file, now)
+}
+
+fn accepted_on(actions: &[crate::download_queue::Action]) -> Vec<crate::download_queue::ConnId> {
+    use crate::download_queue::Action;
+    let accept = ed2k_peer::packets::accept_upload_req();
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Send { conn, packets } if packets.contains(&accept) => Some(*conn),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The slot goes on the stream the peer was heard from last, not the one
+/// it asked on and then gave up; for the file it asked for.
+#[test]
+fn a_slot_goes_on_the_stream_the_peer_kept() {
+    use crate::download_queue::{Action, Report};
+
+    let dir = TempDir::new("natt-slot-kept");
+    let (mut up, file, now) = two_streams(&dir);
+    let later = now + Duration::from_secs(1);
+    up.packet(6, ed2k_peer::packets::hash_set_request(file), later);
+    up.queue_mut().ended(&Md4Hash([1; 16]));
+    let a = up.tick(later + Duration::from_secs(1), &mut || 99);
+    assert_eq!(accepted_on(&a), [6], "{a:?}");
+    assert!(a.iter().any(|x| matches!(
+        x,
+        Action::Report(Report::UploadStarted { file: f, .. }) if *f == file
+    )));
+}
+
+/// A slot given on the stream the peer then gives up moves, when that
+/// stream closes, to the one it kept, told again there.
+#[test]
+fn a_slot_moves_to_the_kept_stream_when_the_other_closes() {
+    let dir = TempDir::new("natt-slot-moves");
+    let (mut up, file, now) = two_streams(&dir);
+    // The peer still on ours when the slot comes.
+    let later = now + Duration::from_millis(500);
+    up.packet(5, ed2k_peer::packets::hash_set_request(file), later);
+    up.queue_mut().ended(&Md4Hash([1; 16]));
+    let a = up.tick(now + Duration::from_secs(1), &mut || 99);
+    assert_eq!(accepted_on(&a), [5], "{a:?}");
+    let a = up.closed(5);
+    assert_eq!(accepted_on(&a), [6], "{a:?}");
+    // Closing the stream that holds it, with no other: nothing to move.
+    assert!(accepted_on(&up.closed(6)).is_empty());
+}

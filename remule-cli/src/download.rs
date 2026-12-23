@@ -55,6 +55,8 @@ pub struct DownloadArgs {
     pub allow_lan: bool,
     /// NAT-T dials try uTP first.
     pub natt_utp_first: bool,
+    /// Debug lines logged too.
+    pub debug_log: bool,
     /// Seconds before asking a source again.
     pub reask: u64,
     /// Let everybody see our shared files (`SeeShare` everybody), else nobody.
@@ -260,8 +262,8 @@ pub async fn run(a: DownloadArgs) -> Result<(), String> {
         endgame: true,
         see_shares: if a.show_shares { 0 } else { 2 },
         chat: Default::default(),
-        verbose: false,
-        log_level: 1,
+        verbose: a.debug_log,
+        log_level: if a.debug_log { 0 } else { 1 },
         verbose_logfile: false,
         advertise_ipv6: 0,
         natt_utp_first: a.natt_utp_first,

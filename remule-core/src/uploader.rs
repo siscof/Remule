@@ -566,7 +566,11 @@ impl Uploader {
     pub fn connected_as(&self, user_hash: &Md4Hash) -> Vec<(IpAddr, u16, bool)> {
         self.peers
             .values()
-            .filter(|p| p.user_hash == *user_hash)
+            // A dial of ours its hello has not answered yet is no client
+            // connected: its hash is only the one we expect. (In a NAT
+            // callback both sides dial: the peer's stream must not be
+            // refused for ours, which the peer may already have given up.)
+            .filter(|p| p.user_hash == *user_hash && p.session.peer().is_some())
             .map(|p| {
                 (
                     p.ip,
@@ -1230,7 +1234,37 @@ impl Uploader {
 
     /// The connection went (or never came): a browse still waiting fails.
     pub fn closed(&mut self, conn: ConnId) -> Vec<Action> {
-        self.drop_peer(conn, false)
+        // A slot held on a stream the peer gave up (both dialled in a NAT
+        // callback, the peer keeping the other): moved to the one it kept,
+        // the slot told again there, or the peer, waiting for it on that
+        // stream, never asks for a block.
+        let slot = self
+            .peers
+            .get(&conn)
+            .filter(|p| p.session.state() == UploadState::Uploading)
+            .map(|p| p.user_hash);
+        let mut out = self.drop_peer(conn, false);
+        if let Some(user) = slot {
+            let kept = self
+                .peers
+                .iter_mut()
+                .filter(|(_, p)| {
+                    p.user_hash == user
+                        && p.session.peer().is_some()
+                        && !matches!(
+                            p.session.state(),
+                            UploadState::Closed | UploadState::Uploading
+                        )
+                })
+                .max_by_key(|(_, p)| p.last_seen);
+            if let Some((&other, p)) = kept {
+                out.push(Action::Send {
+                    conn: other,
+                    packets: vec![p.session.accept()],
+                });
+            }
+        }
+        out
     }
 
     /// `SendChatMessage`: the message to the peer with this user hash, on
@@ -1476,12 +1510,22 @@ impl Uploader {
         for a in self.queue.process_skipping(self.rate, now, &banned) {
             match a {
                 QueueAction::GiveSlot(user) => {
-                    let found = self.peers.iter_mut().find(|(_, p)| {
-                        p.user_hash == user && p.session.state() != UploadState::Closed
-                    });
+                    // Two streams to one peer (both dialled in a NAT
+                    // callback, the peer keeping one): the one heard from
+                    // last, an answered one before one still dialling. The
+                    // file is the one the queue holds the slot for: the
+                    // request may have come on the stream the peer gave up.
+                    let queued = self.queue.slot_file(&user);
+                    let found = self
+                        .peers
+                        .iter_mut()
+                        .filter(|(_, p)| {
+                            p.user_hash == user && p.session.state() != UploadState::Closed
+                        })
+                        .max_by_key(|(_, p)| (p.session.peer().is_some(), p.last_seen));
                     match found {
                         Some((&conn, p)) => {
-                            let file = p.session.file().unwrap_or(Md4Hash([0; 16]));
+                            let file = queued.or(p.session.file()).unwrap_or(Md4Hash([0; 16]));
                             self.shares
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())

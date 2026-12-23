@@ -24,8 +24,20 @@ with FAKE_INFO_LEN=36, the default, `<own ip 4><own udp 2>`), or
 `0x62` (`<target id 4><reason 1>`) when the target is unknown or has no
 UDP endpoint.
 
+With FAKE_NATCB=1 it relays a Lugdunum NAT callback instead (eserver
+17.15): a client opting in (`CT_SERVER_FLAGS` 0x1000) gets an odd LowID
+and the 24-byte `OP_IDCHANGE` with `SRV_TCPFLG_NAT_CALLBACK` (0x1000);
+the status ping (`0x96` plain on UDP port + 4, and obfuscated on port +
+12) is answered with the server's UDP key for the client's IP, its UDP
+obfuscation port (port + 7) and `SRV_UDPFLG_UDPOBFUSCATION`; a server-way
+`0xA6` (`<target id 4><requester id 4>`) to that port is forwarded to the
+target over TCP as `0x37` (`<seen ip 4><seen udp port 2><requester id
+4><crypt 1><user hash 16>`), as Lugdunum was seen to deliver it.
+
 Usage: fake_ed2k_server.py LISTEN_IP PORT
 """
+
+import hashlib
 
 import os
 
@@ -58,6 +70,19 @@ OP_NATT_KEEPALIVE = 0x9F
 LOWID = os.environ.get("FAKE_LOWID") == "1"
 # 30 (0.9.86) or 36 (0.9.88: with the receiver's own UDP endpoint).
 INFO_LEN = int(os.environ.get("FAKE_INFO_LEN", "36"))
+NATCB = os.environ.get("FAKE_NATCB") == "1"
+OP_NAT_CALLBACKREQUEST = 0xA6
+OP_NAT_CALLBACKREQUESTED = 0x37
+OP_GLOBSERVSTATREQ = 0x96
+OP_GLOBSERVSTATRES = 0x97
+SRV_TCPFLG_NAT_CALLBACK = 0x1000
+SRVCAP_NAT_CALLBACK = 0x1000
+SRV_UDPFLG_UDPOBFUSCATION = 0x0200
+OBF_UDP_OFFSET = 7
+CRYPT_PING_OFFSET = 12
+MAGICVALUE_UDP_SYNC_SERVER = 0x13EF24D5
+MAGICVALUE_UDP_SERVERCLIENT = 0xA5
+MAGICVALUE_UDP_CLIENTSERVER = 0x6B
 NEXT_ID = [1]
 SERVER_PORT = [0]
 OP_SEARCHRESULT = 0x33
@@ -76,6 +101,116 @@ TCP_FLAGS = 0x0001 | 0x0008 | 0x0010 | 0x0100 | 0x0400
 # Who is logged in: conn -> {"id", "port", "hash", "crypt", "offered"}.
 CLIENTS = {}
 LOCK = threading.Lock()
+
+
+class Rc4:
+    def __init__(self, key):
+        self.s = list(range(256))
+        j = 0
+        for i in range(256):
+            j = (j + self.s[i] + key[i % len(key)]) & 255
+            self.s[i], self.s[j] = self.s[j], self.s[i]
+        self.x = self.y = 0
+
+    def crypt(self, data):
+        out = bytearray()
+        for b in data:
+            self.x = (self.x + 1) & 255
+            a = self.s[self.x]
+            self.y = (self.y + a) & 255
+            self.s[self.x], self.s[self.y] = self.s[self.y], a
+            out.append(b ^ self.s[(a + self.s[self.x]) & 255])
+        return bytes(out)
+
+
+def server_rc4(base_key, magic, kp):
+    return Rc4(hashlib.md5(struct.pack("<I", base_key) + bytes([magic]) + kp).digest())
+
+
+def udp_key(ip):
+    """The server's UDP key for a client IP (any nonzero value per IP)."""
+    return struct.unpack("<I", hashlib.md5(b"fake" + socket.inet_aton(ip)).digest()[:4])[0] | 1
+
+
+def decrypt_from_client(d, key):
+    """`DecryptReceivedServer` on the server's side; None when plain."""
+    if len(d) <= 8 or d[0] == OP_EDONKEYPROT:
+        return None
+    r = server_rc4(key, MAGICVALUE_UDP_CLIENTSERVER, d[1:3])
+    head = r.crypt(d[3:8])
+    if struct.unpack("<I", head[:4])[0] != MAGICVALUE_UDP_SYNC_SERVER:
+        return None
+    pad = head[4] & 15
+    r.crypt(d[8:8 + pad])
+    return r.crypt(d[8 + pad:])
+
+
+def encrypt_to_client(payload, key):
+    """`EncryptSendServer` the other way (what a server sends)."""
+    marker = os.urandom(1)[0]
+    if marker == OP_EDONKEYPROT:
+        marker = 0x01
+    kp = os.urandom(2)
+    r = server_rc4(key, MAGICVALUE_UDP_SERVERCLIENT, kp)
+    return bytes([marker]) + kp + r.crypt(struct.pack("<I", MAGICVALUE_UDP_SYNC_SERVER) + b"\0" + payload)
+
+
+def status(challenge, key, port):
+    """OP_GLOBSERVSTATRES, 40 bytes: with the UDP obfuscation port and key."""
+    with LOCK:
+        users = len(CLIENTS)
+    flags = SRV_UDPFLG_UDPOBFUSCATION | 0x01 | 0x08 | 0x10 | 0x20 | 0x100
+    body = struct.pack("<IIIIIIII", challenge, users, 1, 1000, 100000, 100000, flags, users)
+    body += struct.pack("<HHI", port + OBF_UDP_OFFSET, 0, key)
+    return bytes([OP_EDONKEYPROT, OP_GLOBSERVSTATRES]) + body
+
+
+def nat_callback(d, frm):
+    """A server-way 0xA6 decrypted: forward it to its target as 0x37."""
+    target_id, requester_id = d[2:6], d[6:10]
+    with LOCK:
+        target = [(k, c) for k, c in CLIENTS.items() if c["id"] == target_id]
+        req = [c for c in CLIENTS.values() if c["id"] == requester_id] or [
+            c for c in CLIENTS.values() if c["ip"] == socket.inet_aton(frm[0])]
+    if not target or not req:
+        print(f"  0xA6 for {target_id.hex()}: no such client", flush=True)
+        return
+    tconn, _ = target[0]
+    r = req[0]
+    body = socket.inet_aton(frm[0]) + struct.pack("<H", frm[1]) + requester_id + bytes([r["crypt"]]) + r["hash"]
+    tconn.sendall(packet(OP_NAT_CALLBACKREQUESTED, body))
+    print(f"  0xA6 from {frm[0]}:{frm[1]} for {target_id.hex()} -> 0x37", flush=True)
+
+
+def obfuscated_udp(ip, port):
+    """The UDP obfuscation port: server-way datagrams from clients."""
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.bind((ip, port + OBF_UDP_OFFSET))
+    while True:
+        d, frm = u.recvfrom(2048)
+        plain = decrypt_from_client(d, udp_key(frm[0]))
+        if plain is None:
+            print(f"  obfuscated port: {len(d)} bytes from {frm} not decrypted", flush=True)
+        elif len(plain) >= 10 and plain[0] == OP_EDONKEYPROT and plain[1] == OP_NAT_CALLBACKREQUEST:
+            nat_callback(plain, frm)
+        elif len(plain) >= 6 and plain[0] == OP_EDONKEYPROT and plain[1] == OP_GLOBSERVSTATREQ:
+            u.sendto(encrypt_to_client(status(struct.unpack("<I", plain[2:6])[0], udp_key(frm[0]), port),
+                                       udp_key(frm[0])), frm)
+        else:
+            print(f"  obfuscated port: {plain[:2].hex()} from {frm}", flush=True)
+
+
+def crypt_pings(ip, port):
+    """The obfuscated status ping on port + 12: the challenge is the key."""
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.bind((ip, port + CRYPT_PING_OFFSET))
+    while True:
+        d, frm = u.recvfrom(2048)
+        if len(d) < 4:
+            continue
+        (challenge,) = struct.unpack("<I", d[:4])
+        u.sendto(encrypt_to_client(status(challenge, udp_key(frm[0]), port), challenge), frm)
+        print(f"  crypt ping from {frm[0]}:{frm[1]}", flush=True)
 
 
 def packet(opcode, payload=b""):
@@ -166,16 +301,23 @@ def login(conn, addr, body):
         if flags & cap:
             crypt |= bit
     with LOCK:
+        # A Lugdunum gives a client that opted in an odd LowID.
+        callback = NATCB and flags & SRVCAP_NAT_CALLBACK != 0
+        if callback and NEXT_ID[0] % 2 == 0:
+            NEXT_ID[0] += 1
         lowid = struct.pack("<I", NEXT_ID[0])
         NEXT_ID[0] += 1
         CLIENTS[conn] = {
-            "id": lowid if LOWID else socket.inet_aton(addr[0]),
+            # Both modes stand for clients nobody can reach: LowIDs.
+            "id": lowid if LOWID or NATCB else socket.inet_aton(addr[0]),
             "ip": socket.inet_aton(addr[0]),
             "udp": None,
             "port": port,
             "hash": user_hash,
             "crypt": crypt,
             "offered": set(),
+            "callback": callback,
+            "port_seen": addr[1],
         }
     print(f"  login: {user_hash.hex()} port {port} flags {flags:#x}", flush=True)
     return CLIENTS[conn]["id"]
@@ -212,12 +354,19 @@ def hole_punch(conn, body):
 
 
 def keepalives(ip, port):
-    """0x9F on UDP port + 4: <user hash 16>, from the session's own IP."""
+    """UDP port + 4: 0x9F <user hash 16> from the session's own IP; the
+    plain status ping; a plain 0xA6."""
     u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     u.bind((ip, port + 4))
     while True:
         d, frm = u.recvfrom(2048)
-        if len(d) >= 18 and d[0] == OP_EDONKEYPROT and d[1] == OP_NATT_KEEPALIVE:
+        if len(d) >= 6 and d[0] == OP_EDONKEYPROT and d[1] == OP_GLOBSERVSTATREQ:
+            # The plain answer carries the key too, as ed2k-server's does.
+            u.sendto(status(struct.unpack("<I", d[2:6])[0], udp_key(frm[0]), port), frm)
+            print(f"  status ping from {frm[0]}:{frm[1]}", flush=True)
+        elif len(d) >= 10 and d[0] == OP_EDONKEYPROT and d[1] == OP_NAT_CALLBACKREQUEST:
+            nat_callback(d, frm)
+        elif len(d) >= 18 and d[0] == OP_EDONKEYPROT and d[1] == OP_NATT_KEEPALIVE:
             h = d[2:18]
             with LOCK:
                 for c in CLIENTS.values():
@@ -293,9 +442,17 @@ def serve(conn, addr):
                 conn.sendall(packet(OP_SERVERMESSAGE, struct.pack("<H", len(msg)) + msg))
                 conn.sendall(packet(OP_SERVERSTATUS, struct.pack("<II", 1, 0)))
                 # The client's own address as its ID: first octet in the low byte.
-                flags = TCP_FLAGS | (0x20000 if LOWID else 0)
+                flags = TCP_FLAGS | (0x20000 if LOWID else 0) | (SRV_TCPFLG_NAT_CALLBACK if NATCB else 0)
                 idchange = given + struct.pack("<I", flags)
-                if LOWID:
+                with LOCK:
+                    me = CLIENTS.get(conn, {})
+                if me.get("callback"):
+                    # The 24-byte form answering an opt-in: <server port><reported
+                    # ip><obfuscation port><your port>, the last the TCP port as
+                    # seen (no NAT here: the one the login named).
+                    idchange += struct.pack("<I", SERVER_PORT[0]) + socket.inet_aton(addr[0])
+                    idchange += struct.pack("<II", 0, me["port"])
+                elif LOWID:
                     # <aux port 4><reported ip 4><obfuscation port 4>: a LowID
                     # learns its public IP here, as from a real server.
                     idchange += struct.pack("<I", SERVER_PORT[0]) + socket.inet_aton(addr[0]) + struct.pack("<I", 0)
@@ -327,8 +484,11 @@ def main():
     s.bind((ip, port))
     s.listen(4)
     print(f"listening on {ip}:{port}", flush=True)
-    if LOWID:
+    if LOWID or NATCB:
         threading.Thread(target=keepalives, args=(ip, port), daemon=True).start()
+    if NATCB:
+        threading.Thread(target=obfuscated_udp, args=(ip, port), daemon=True).start()
+        threading.Thread(target=crypt_pings, args=(ip, port), daemon=True).start()
     while True:
         conn, addr = s.accept()
         threading.Thread(target=serve, args=(conn, addr), daemon=True).start()

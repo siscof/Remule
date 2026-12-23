@@ -19,6 +19,10 @@
 # DIRECTION=amule-downloads: remule shares, aMule is the requester.
 # PREFER=0|1: aMule's NatTPreferredTransport (0 QUIC first, 1 uTP first).
 # REMULE_PREFER=0|1: remule's (--natt-utp-first).
+# ROUTE=holepunch (default): ed2k-server's LowID hole punch (0x9F, 0x60,
+#   0x61). ROUTE=natcb: a Lugdunum NAT callback instead (0xA6 server-way
+#   to the server's UDP obfuscation port, forwarded as TCP 0x37, and the
+#   reverse callback the same way).
 # EXPECT=QUIC|uTP: the transport remule must report the stream on (by
 #   default the requester's preference: QUIC, or uTP with 1).
 #
@@ -29,6 +33,10 @@
 #   SIZE=12000000                  bytes to share
 #   TIMEOUT=180                    seconds the download gets
 #   KEEP=1                         keep the work directory
+#   AMULE_IP=10.77.0.2 REMULE_IP=10.77.0.3
+#                                  the clients' addresses (/24 of the
+#                                  server's): swapped, aMule's SYN
+#                                  arbitration takes its other branch
 
 set -uo pipefail
 
@@ -45,18 +53,34 @@ TIMEOUT=${TIMEOUT:-180}
 DIRECTION=${DIRECTION:-remule-downloads}
 PREFER=${PREFER:-0}
 REMULE_PREFER=${REMULE_PREFER:-0}
+ROUTE=${ROUTE:-holepunch}
+case "$ROUTE" in
+holepunch) SERVER_MODE=FAKE_LOWID ;;
+natcb) SERVER_MODE=FAKE_NATCB ;;
+*) echo "ROUTE: holepunch or natcb"; exit 2 ;;
+esac
 if [ -z "${EXPECT:-}" ]; then
 	EXPECT=QUIC
-	[ "$DIRECTION" = amule-downloads ] && [ "$PREFER" = 1 ] && EXPECT=uTP
-	[ "$DIRECTION" = remule-downloads ] && [ "$REMULE_PREFER" = 1 ] && EXPECT=uTP
+	if [ "${ROUTE:-holepunch}" = natcb ]; then
+		# Both sides dial, each in its own order, and the hello's hash
+		# order keeps one stream: their common preference, or either.
+		if [ "$PREFER" != "$REMULE_PREFER" ]; then
+			EXPECT=either
+		elif [ "$PREFER" = 1 ]; then
+			EXPECT=uTP
+		fi
+	else
+		[ "$DIRECTION" = amule-downloads ] && [ "$PREFER" = 1 ] && EXPECT=uTP
+		[ "$DIRECTION" = remule-downloads ] && [ "$REMULE_PREFER" = 1 ] && EXPECT=uTP
+	fi
 fi
-REMULE_FLAGS=()
+REMULE_FLAGS=(--debug-log)
 [ "$REMULE_PREFER" = 1 ] && REMULE_FLAGS+=(--natt-utp-first)
 [ -n "${AMULE_DIR:-}" ] && PATH="$AMULE_DIR:$PATH"
 HERE=$(dirname "$(realpath "$0")")
 SERVER=10.77.0.1
-AMULE=10.77.0.2
-REMULE_IP=10.77.0.3
+AMULE=${AMULE_IP:-10.77.0.2}
+REMULE_IP=${REMULE_IP:-10.77.0.3}
 SERVER_PORT=4242
 AMULE_PORT=4662
 REMULE_PORT=4663
@@ -141,7 +165,7 @@ LINK=$("$REMULE" hash "$SRC" | grep -m1 '^ed2k://')
 HASH=$(printf '%s\n' "$LINK" | cut -d'|' -f5 | tr 'A-F' 'a-f')
 echo "link: $LINK"
 
-FAKE_LOWID=1 python3 "$HERE/fake_ed2k_server.py" "$SERVER" "$SERVER_PORT" >"$WORK/server.log" 2>&1 &
+env "$SERVER_MODE=1" python3 "$HERE/fake_ed2k_server.py" "$SERVER" "$SERVER_PORT" >"$WORK/server.log" 2>&1 &
 PIDS+=($!)
 sleep 0.5
 
@@ -166,6 +190,7 @@ GeoIPAutoUpdate=0
 NewVersionCheck=0
 MaxUpload=0
 NatTPreferredTransport=$PREFER
+LogLevel=debug
 [Obfuscation]
 IsClientCryptLayerSupported=1
 IsCryptLayerRequested=1
@@ -179,6 +204,14 @@ IpFilterClients=0
 IpFilterServers=0
 [Debug]
 VerboseDebug=1
+Cat_ED2k Client=1
+Cat_Local Client Protocol=1
+Cat_Remote Client Protocol=1
+Cat_ClientUDPSocket=1
+Cat_ListenSocket=1
+Cat_DownloadQueue=1
+Cat_Servers=1
+Cat_Source Routes=1
 EOF
 python3 - "$SERVER" "$SERVER_PORT" "$CFG/server.met" <<'PY'
 import socket, struct, sys
@@ -247,14 +280,36 @@ else
 	WAY=accepted
 fi
 
-grep -qs '0x9F' "$WORK/server.log" || fail "no client sent the server a 0x9F keepalive"
-grep -qs -- '-> 0x61' "$WORK/server.log" || fail "the server never coordinated a hole punch"
+if [ "$ROUTE" = holepunch ]; then
+	grep -qs '0x9F' "$WORK/server.log" || fail "no client sent the server a 0x9F keepalive"
+	grep -qs -- '-> 0x61' "$WORK/server.log" || fail "the server never coordinated a hole punch"
+else
+	grep -qs -- '-> 0x37' "$WORK/server.log" || fail "the server never forwarded a NAT callback"
+	grep -s -- '-> 0x37' "$WORK/server.log"
+fi
 echo "--- remule's streams with aMule ---"
 grep -s "^$AMULE:[0-9]* \(connected\|accepted\)" "$WORK/remule.log" | sort | uniq -c
 grep -qs "^$AMULE:[0-9]* \(connected\|accepted\), [a-z]*, TCP" "$WORK/remule.log" &&
 	fail "a TCP stream between two LowIDs"
-grep -qs "^$AMULE:[0-9]* $WAY, [a-z]*, $EXPECT\$" "$WORK/remule.log" ||
-	fail "remule never had a $EXPECT stream $WAY with aMule"
+if [ "$EXPECT" != either ]; then
+	# The requester dials; in a callback both do.
+	[ "$ROUTE" = natcb ] && WAY='\(connected\|accepted\)'
+	grep -qs "^$AMULE:[0-9]* $WAY, [a-z]*, $EXPECT\$" "$WORK/remule.log" ||
+		fail "remule never had a $EXPECT stream with aMule"
+fi
+# What carried the file: a callback has both sides dial, so a stream of
+# the other transport may come up too; the data must go on the expected
+# one alone (packets of 1000 bytes or more, by the carrier on each line).
+echo "--- large packets by carrier ---"
+grep -oE "^$AMULE:[0-9]+/(uTP|QUIC)#[0-9]+ (->|<-) 0x[0-9a-f]+/0x[0-9a-f]+ [0-9]{4,} bytes" "$WORK/remule.log" |
+	sed -E 's#^[^/]*/([A-Za-z]+)\#.*#\1#' | sort | uniq -c | tee "$WORK/carriers.txt"
+if [ "$EXPECT" = either ]; then
+	[ "$(wc -l <"$WORK/carriers.txt")" = 1 ] || fail "file data on no transport, or on both"
+	EXPECT=$(awk '{print $2}' "$WORK/carriers.txt")
+else
+	grep -q " $EXPECT\$" "$WORK/carriers.txt" || fail "no file data on $EXPECT"
+	grep -v " $EXPECT\$" "$WORK/carriers.txt" | grep -q . && fail "file data on another transport than $EXPECT"
+fi
 [ -f "$DONE" ] || fail "the file was not finished in ${TIMEOUT}s"
 cmp -s "$DONE" "$SRC" || fail "the finished file differs"
 # What carried the stream: NAT-T frames between the clients' UDP ports,
@@ -267,4 +322,4 @@ if command -v tcpdump >/dev/null; then
 	# hash (the 0x61 vouches for it): nothing goes plain.
 	grep -q ', plain$' "$WORK/pcap.txt" && fail "a NAT-T datagram went plain"
 fi
-echo "PASS: $DIRECTION over $EXPECT through a hole punch, $SIZE bytes"
+echo "PASS: $DIRECTION over $EXPECT through $ROUTE, $SIZE bytes"

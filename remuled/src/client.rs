@@ -3090,6 +3090,11 @@ pub async fn run(
                 // `StartNextFile` resumed it: asked for sources again.
                 if let Report::NextStarted { file } | Report::DiskSpaceAgain { file } = &r {
                     paused.remove(file);
+                    // `ResumeFile`'s `m_LastSearchTime = 0`: the server
+                    // first, not at the next reask.
+                    if let Some(&(h, size)) = wanted.iter().find(|(h, _)| h == file) {
+                        server_asks.ask_first(h, size);
+                    }
                     download_changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
                 // `AddServersFromClient`: the server a peer is on.
@@ -3635,7 +3640,15 @@ pub async fn run(
                             match op {
                                 FileOp::Pause => { paused.insert(file); info!("[{t:>5}s] {name}: paused"); }
                                 FileOp::Stop => { paused.insert(file); info!("[{t:>5}s] {name}: stopped"); }
-                                FileOp::Resume => { paused.remove(&file); info!("[{t:>5}s] {name}: resumed"); }
+                                FileOp::Resume => {
+                                    paused.remove(&file);
+                                    // `ResumeFile`: asked of the server at once,
+                                    // within its budget (aMule-org #2110).
+                                    if let Some(&(h, size)) = wanted.iter().find(|(h, _)| *h == file) {
+                                        server_asks.ask_first(h, size);
+                                    }
+                                    info!("[{t:>5}s] {name}: resumed");
+                                }
                                 FileOp::Delete => {
                                     paused.remove(&file);
                                     wanted.retain(|(h, _)| *h != file);

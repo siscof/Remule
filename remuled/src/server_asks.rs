@@ -118,6 +118,12 @@ mod tests {
         for w in sent.windows(8) {
             assert!(w[7] - w[0] >= 28, "8 within 28 s: {w:?}");
         }
+        // A resumed download already waiting moves to the front, once.
+        let mut b = ServerAsks::default();
+        b.ask(h(1), 1);
+        b.ask(h(2), 2);
+        b.ask_first(h(2), 2);
+        assert_eq!(b.due(t), [(h(2), 2), (h(1), 1)]);
         // Another server starts afresh.
         a.clear();
         assert!(a.is_empty());

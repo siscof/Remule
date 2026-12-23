@@ -237,6 +237,7 @@ impl ClientIds {
                 os_info: v.os_info.clone().unwrap_or_default(),
                 upload_parts: v.up_parts.clone(),
                 up_complete_sources: v.up_complete_sources,
+                connection_route: v.connection_route,
                 ..Default::default()
             };
             if let Some(h) = &v.hello {

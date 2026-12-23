@@ -2043,6 +2043,13 @@ fn a_sources_channels_are_told() {
     assert_eq!(t.child_int(EC_TAG_CLIENT_FROM_MASK), 0b1010);
     // Its contact route, packed (aMule-org #2495).
     assert_eq!(t.child_int(EC_TAG_CLIENT_CONTACT_ROUTE), 0x14);
-    // And how its connection came about (aMule-org #2561).
+    // And how its connection came about (aMule-org #2561): its upload
+    // side's while it has one.
     assert_eq!(t.child_int(EC_TAG_CLIENT_CONNECTION_ROUTE), 0x51);
+    let up = ec::Client {
+        connection_route: 0x0a,
+        ..c.clone()
+    };
+    let t = ec::client_tag(&up, EC_DETAIL_FULL);
+    assert_eq!(t.child_int(EC_TAG_CLIENT_CONNECTION_ROUTE), 0x0a);
 }

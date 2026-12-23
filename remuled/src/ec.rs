@@ -415,6 +415,9 @@ pub struct Client {
     /// (`GetUpCompleteSourcesCount`).
     pub upload_parts: Option<Vec<bool>>,
     pub up_complete_sources: u16,
+    /// How its upload side's connection came about, while it has one
+    /// (aMule-org #2561); the download side's is the source's.
+    pub connection_route: u8,
     /// `GetCreditRatio`, in thousandths (1000 to 10000).
     pub credit_ratio_milli: u32,
     /// [`us`]: [`us::UPLOADING`] for an upload slot.
@@ -587,10 +590,11 @@ pub fn client_tag(u: &Client, detail: u8) -> Tag {
         EC_TAG_CLIENT_CONTACT_ROUTE,
         src.map_or(0, |s| s.contact_route).into(),
     ));
-    add(int(
-        EC_TAG_CLIENT_CONNECTION_ROUTE,
-        src.map_or(0, |s| s.connection_route).into(),
-    ));
+    // The upload side's connection while it has one, else the source's.
+    let route = Some(u.connection_route)
+        .filter(|r| *r != 0)
+        .unwrap_or_else(|| src.map_or(0, |s| s.connection_route));
+    add(int(EC_TAG_CLIENT_CONNECTION_ROUTE, route.into()));
     let (sip, sport) = u.server.map_or((0, 0), |s| (ip(*s.ip()), s.port()));
     add(int(EC_TAG_CLIENT_SERVER_IP, sip));
     add(int(EC_TAG_CLIENT_SERVER_PORT, sport.into()));

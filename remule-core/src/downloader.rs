@@ -1521,7 +1521,7 @@ pub async fn run_with(
                     }
                     Some(Command::HolePunchDialBack { udp, hash, crypt }) => match uploader.as_mut() {
                         Some(up) if !queue.refuses(udp.ip(), now) => {
-                            up.answer_direct_callback(udp, hash, crypt, now, &mut || queue.new_conn_id(), true)
+                            up.answer_direct_callback(udp, hash, crypt, now, &mut || queue.new_conn_id(), true, crate::download_queue::connection_route::SERVER_HOLE_PUNCH)
                         }
                         _ => Vec::new(),
                     },
@@ -1673,6 +1673,7 @@ pub async fn run_with(
                                 now,
                                 &mut || queue.new_conn_id(),
                                 false,
+                                crate::download_queue::connection_route::ANSWERED_SERVER_CALLBACK,
                             ),
                             _ => Vec::new(),
                         }
@@ -1705,7 +1706,7 @@ pub async fn run_with(
                                 {
                                     direct_callbacks.insert(*from.ip(), now);
                                     let addr = SocketAddrV4::new(*from.ip(), tcp_port);
-                                    up.answer_direct_callback(addr.into(), user_hash, connect_options, now, &mut || queue.new_conn_id(), false)
+                                    up.answer_direct_callback(addr.into(), user_hash, connect_options, now, &mut || queue.new_conn_id(), false, crate::download_queue::connection_route::ANSWERED_DIRECT_CALLBACK)
                                 }
                                 _ => Vec::new(),
                             }

@@ -62,6 +62,9 @@ struct Peer {
     browse: Option<BrowseState>,
     /// Chat messages of ours to send once it has said hello.
     chat_out: Vec<String>,
+    /// How its connection came about
+    /// ([`crate::download_queue::connection_route`], aMule-org #2561).
+    connection: u8,
 }
 
 /// A browse of ours: its ID; whether the list was asked for yet; when the
@@ -131,6 +134,9 @@ pub struct UploadView {
     /// The complete sources of that file it knows of, as it said
     /// (`GetUpCompleteSourcesCount`).
     pub up_complete_sources: u16,
+    /// How its connection came about, while it has one
+    /// ([`crate::download_queue::connection_route`], aMule-org #2561).
+    pub connection_route: u8,
 }
 
 /// The upload side.
@@ -787,6 +793,7 @@ impl Uploader {
                 up_complete_sources: 0,
                 browse: None,
                 chat_out: Vec::new(),
+                connection: crate::download_queue::connection_route::INBOUND,
             },
         );
         self.queue.set_connected(&user_hash, true);
@@ -854,6 +861,7 @@ impl Uploader {
             obfuscated: false,
             os_info: peer.and_then(|p| p.session.peer_os()).map(str::to_owned),
             up_complete_sources: peer.map_or(0, |p| p.up_complete_sources),
+            connection_route: peer.map_or(0, |p| p.connection),
             up_parts: {
                 let size = self
                     .shares
@@ -1530,6 +1538,7 @@ impl Uploader {
                 up_complete_sources: 0,
                 browse: None,
                 chat_out: vec![text.to_owned()],
+                connection: crate::download_queue::connection_route::DIAL,
             },
         );
         Some(vec![Action::Connect {
@@ -1580,6 +1589,7 @@ impl Uploader {
                     files: Vec::new(),
                 }),
                 chat_out: Vec::new(),
+                connection: crate::download_queue::connection_route::DIAL,
             },
         );
         vec![Action::Connect {
@@ -1914,6 +1924,7 @@ impl Uploader {
                 up_complete_sources: 0,
                 browse: None,
                 chat_out: Vec::new(),
+                connection: crate::download_queue::connection_route::ANSWERED_KAD_CALLBACK,
             },
         );
         let obfuscate_for = requester
@@ -1951,6 +1962,9 @@ impl Uploader {
     /// `OP_DIRECTCALLBACKREQ` (we are firewalled, but take UDP): the peer at
     /// `addr` wants us to connect; do, obfuscated when it supports that,
     /// and serve it as if it had connected.
+    /// `route`: the request answered, a
+    /// [`crate::download_queue::connection_route`] (aMule-org #2561).
+    #[allow(clippy::too_many_arguments)]
     pub fn answer_direct_callback(
         &mut self,
         addr: SocketAddr,
@@ -1959,6 +1973,7 @@ impl Uploader {
         now: Instant,
         new_conn: &mut dyn FnMut() -> ConnId,
         utp: bool,
+        route: u8,
     ) -> Vec<Action> {
         let Ok((session, hello)) = UploadSession::connect_on_request(self.ours.clone()) else {
             return Vec::new();
@@ -1979,6 +1994,12 @@ impl Uploader {
                 up_complete_sources: 0,
                 browse: None,
                 chat_out: Vec::new(),
+                connection: route
+                    | if utp {
+                        crate::download_queue::connection_route::UTP
+                    } else {
+                        0
+                    },
             },
         );
         let obfuscate_for = (connect_options & 0x01 != 0).then_some(user_hash);
@@ -2031,6 +2052,7 @@ impl Uploader {
                 up_complete_sources: 0,
                 browse: None,
                 chat_out: Vec::new(),
+                connection: crate::download_queue::connection_route::DIAL,
             },
         );
         vec![Action::Connect {

@@ -1344,6 +1344,8 @@ fn a_waiting_peer_is_listed_with_its_last_hello() {
     assert_eq!(w.len(), 1);
     let w = &w[0];
     assert!(w.on_queue && !w.connected && w.conn.is_none());
+    // Gone, so no connection to name (aMule-org #2561).
+    assert_eq!(w.connection_route, 0);
     assert_eq!(w.slot.user_hash, Md4Hash([0x11; 16]));
     assert_eq!(w.slot.ip, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)));
     assert_eq!(w.slot.file, d.pf.hash());
@@ -2462,6 +2464,7 @@ fn an_unanswered_dial_back_is_no_connected_client() {
             ids
         },
         true,
+        crate::download_queue::connection_route::SERVER_HOLE_PUNCH,
     );
     u.connected(1, now);
     assert!(u.connected_as(&h).is_empty(), "unanswered");
@@ -2487,6 +2490,7 @@ fn two_streams(dir: &TempDir) -> (crate::uploader::Uploader, Md4Hash, Instant) {
         now,
         &mut || 5,
         true,
+        crate::download_queue::connection_route::ANSWERED_DIRECT_CALLBACK,
     );
     up.connected(5, now);
     let a = up.accept(6, peer.clone(), IpAddr::V4(ip), now);
@@ -2495,6 +2499,14 @@ fn two_streams(dir: &TempDir) -> (crate::uploader::Uploader, Md4Hash, Instant) {
     // Both slots are held: it waits.
     up.packet(5, ed2k_peer::packets::start_upload_req(file), now);
     assert_eq!(up.queue().waiting_count(), 1);
+    // Its connection is named: our answer to its direct callback request
+    // (over uTP), or the stream it opened (aMule-org #2561).
+    use crate::download_queue::connection_route as cr;
+    let route = up.waiting(now)[0].connection_route;
+    assert!(
+        [cr::ANSWERED_DIRECT_CALLBACK | cr::UTP, cr::INBOUND].contains(&route),
+        "{route:#x}"
+    );
     (up, file, now)
 }
 

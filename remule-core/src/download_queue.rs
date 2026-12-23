@@ -1023,6 +1023,11 @@ pub mod connection_route {
     pub const FOREIGN_SERVER_CALLBACK: u8 = 6;
     pub const SERVER_HOLE_PUNCH: u8 = 7;
     pub const NATT_CALLBACK: u8 = 8;
+    /// Our answers to the peer's callback requests.
+    pub const ANSWERED_SERVER_CALLBACK: u8 = 9;
+    pub const ANSWERED_KAD_CALLBACK: u8 = 10;
+    pub const ANSWERED_DIRECT_CALLBACK: u8 = 11;
+    pub const ANSWERED_NATT_CALLBACK: u8 = 12;
     pub const ROUTE_MASK: u8 = 0x0f;
     pub const UTP: u8 = 1 << 4;
     pub const IPV6: u8 = 1 << 6;

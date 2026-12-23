@@ -492,6 +492,8 @@ struct ConnHandle {
     sent: Arc<std::sync::atomic::AtomicU64>,
     /// The connection came up obfuscated.
     obfuscated: Arc<std::sync::atomic::AtomicBool>,
+    /// A TCP connection the peer opened to us.
+    incoming_tcp: bool,
 }
 
 /// The file data a part packet carries: its payload less the hash and the
@@ -956,6 +958,7 @@ pub async fn run_with(
         let (tx, rx) = mpsc::unbounded_channel();
         let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let obfuscated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let incoming_tcp = matches!(how, How::Incoming(Incoming::Tcp(_), _));
         let task = tokio::spawn(conn_task(
             conn,
             how,
@@ -972,6 +975,7 @@ pub async fn run_with(
                 task,
                 sent,
                 obfuscated,
+                incoming_tcp,
             },
         );
     };
@@ -1036,10 +1040,25 @@ pub async fn run_with(
                         _ => queue.connected(c, now),
                     },
                     // `OP_KAD_FWTCPCHECK_ACK`: a Kad node we asked to check our
-                    // firewall got through. Kad's business, on any connection.
+                    // firewall got through. Kad's business, counted only over a
+                    // plain TCP connection the checker opened to us (aMule-org
+                    // #2634): eMule sends it over one we opened too, which
+                    // proves nothing of our port.
                     NetEvent::Packet(c, p) if is_kad_firewall_ack(&p) => {
-                        if let Some(SocketAddr::V4(a)) = peer_addrs.get(&c) {
-                            let _ = reports.send(Report::KadFirewallAck { ip: *a.ip() });
+                        let theirs = conns.get(&c).is_some_and(|h| {
+                            h.incoming_tcp
+                                && !h.obfuscated.load(std::sync::atomic::Ordering::Relaxed)
+                        });
+                        match peer_addrs.get(&c) {
+                            Some(SocketAddr::V4(a)) if theirs => {
+                                let _ = reports.send(Report::KadFirewallAck { ip: *a.ip() });
+                            }
+                            Some(a) => {
+                                let _ = reports.send(Report::Log(format!(
+                                    "Kad: firewall check ack from {a} ignored: not over a connection it opened"
+                                )));
+                            }
+                            None => {}
                         }
                         Vec::new()
                     }

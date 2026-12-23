@@ -399,6 +399,60 @@ fn the_partial_update_protocol_leaves_out_what_is_unchanged_and_names_what_is_go
     assert!(removed(&p).is_empty());
 }
 
+/// aMule-org #2927: a client that asks for it takes its first update in
+/// pages of 1,000 new files, downloads first; a page with more to come says
+/// so and leaves out the clients, servers and friends; the files it holds
+/// back go on the next page, and the pages end once all are sent.
+#[test]
+fn the_first_update_goes_in_pages_when_asked() {
+    use crate::ec_update::FIRST_UPDATE_PAGE;
+    let n = FIRST_UPDATE_PAGE as u32 + 500;
+    let data = UpdateData {
+        shared: (100..100 + n).map(shared).collect(),
+        ..Default::default()
+    };
+    let dl = vec![download(5000, vec![(0, 9)]), download(5001, vec![(0, 9)])];
+    let kinds = |p: &Packet, name| p.tags.iter().filter(|t| t.name == name).count();
+    let more = |p: &Packet| kinds(p, EC_TAG_UPDATE_MORE) == 1;
+
+    let mut st = UpdateState::default();
+    st.start_paging();
+    let p = st.reply(&dl, &data, true);
+    assert_eq!(kinds(&p, EC_TAG_PARTFILE), 2, "downloads first");
+    assert_eq!(kinds(&p, EC_TAG_KNOWNFILE), FIRST_UPDATE_PAGE - 2);
+    assert!(more(&p));
+    assert_eq!(
+        kinds(&p, EC_TAG_CLIENT),
+        0,
+        "clients wait for the last page"
+    );
+    assert_eq!(kinds(&p, EC_TAG_FILE_REMOVED), 0);
+    let p = st.reply(&dl, &data, true);
+    assert_eq!(kinds(&p, EC_TAG_KNOWNFILE), 502);
+    assert_eq!(
+        kinds(&p, EC_TAG_PARTFILE),
+        0,
+        "what the client has, unchanged"
+    );
+    assert_eq!(kinds(&p, EC_TAG_FILE_REMOVED), 0, "held back is not gone");
+    assert!(!more(&p));
+    assert_eq!(kinds(&p, EC_TAG_CLIENT), 1);
+    // Paging is over: a big change later goes in one reply.
+    let all = UpdateData {
+        shared: (9000..9000 + n).map(shared).collect(),
+        ..Default::default()
+    };
+    let p = st.reply(&dl, &all, true);
+    assert_eq!(kinds(&p, EC_TAG_KNOWNFILE), n as usize);
+    assert!(!more(&p));
+
+    // A client that did not ask: one reply, as before.
+    let mut one = UpdateState::default();
+    let p = one.reply(&dl, &data, true);
+    assert_eq!(kinds(&p, EC_TAG_KNOWNFILE), n as usize);
+    assert!(!more(&p));
+}
+
 /// Source names as `CPartFile_Encoder` sends them: new names with a new
 /// ID, the name and the count; afterwards only changes, a changed count by
 /// ID, a name gone by ID with a count of 0; nothing when nothing changed.

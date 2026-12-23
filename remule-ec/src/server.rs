@@ -197,6 +197,8 @@ pub struct ServerConn {
     notify: bool,
     /// `m_partialUpdateActive`.
     partial_update: bool,
+    /// `m_pagingFirstUpdate`, until the update code takes it.
+    paged_update: bool,
     /// `m_partialSearchActive`.
     partial_search: bool,
     multi_search: bool,
@@ -285,6 +287,7 @@ impl ServerConn {
             credential: None,
             notify: false,
             partial_update: false,
+            paged_update: false,
             partial_search: false,
             multi_search: false,
             progress_union: false,
@@ -323,6 +326,13 @@ impl ServerConn {
     /// incremental updates, and removed ones named.
     pub fn partial_update(&self) -> bool {
         self.partial_update
+    }
+
+    /// Whether the client asked for its first update in pages
+    /// (`EC_TAG_CAN_PAGED_UPDATE` with the partial-update protocol); true
+    /// once, then false.
+    pub fn take_paged_update(&mut self) -> bool {
+        std::mem::take(&mut self.paged_update)
     }
 
     /// Whether the client applies that rule to search results too
@@ -548,6 +558,7 @@ impl ServerConn {
         }
         self.notify = req.tag(EC_TAG_CAN_NOTIFY).is_some();
         self.partial_update = req.tag(EC_TAG_CAN_PARTIAL_UPDATE).is_some();
+        self.paged_update = self.partial_update && req.tag(EC_TAG_CAN_PAGED_UPDATE).is_some();
         self.partial_search = req.tag(EC_TAG_CAN_PARTIAL_SEARCH).is_some();
         self.multi_search = req.tag(EC_TAG_CAN_MULTI_SEARCH).is_some();
         self.progress_union = req.tag(EC_TAG_CAN_SEARCH_PROGRESS_UNION).is_some();

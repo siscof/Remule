@@ -1129,6 +1129,9 @@ struct Source {
     route_at: Option<Instant>,
     /// The buddy in use is the one that was the fallback.
     on_fallback: bool,
+    /// Our server refused a callback to it: its Kad buddy is asked
+    /// instead, until it is reached (aMule-org #2469).
+    server_route_failed: bool,
     /// How its current or last connection came about
     /// ([`connection_route`]).
     connection: u8,
@@ -3110,6 +3113,7 @@ impl DownloadQueue {
                 route: contact_route::NONE,
                 route_at: None,
                 on_fallback: false,
+                server_route_failed: false,
                 connection: connection_route::NONE,
                 punch_rounds: 0,
                 retry_at: None,
@@ -3138,7 +3142,8 @@ impl DownloadQueue {
     /// (the source left it, say). The answer names no request: with one
     /// out, the refusal is its, and that source is given up at once rather
     /// than waited for; with more, each waits for its time as before
-    /// (aMule-org #2617).
+    /// (aMule-org #2617). One with a Kad buddy as well moves on to it
+    /// (aMule-org #2469).
     pub fn server_callback_failed(&mut self, now: Instant) -> Vec<Action> {
         let mut out = Vec::new();
         self.server_callbacks.retain(|(id, at)| {
@@ -3150,6 +3155,19 @@ impl DownloadQueue {
         });
         if let [(id, _)] = self.server_callbacks[..] {
             self.server_callbacks.clear();
+            // A source with another route is not given up for this one:
+            // its Kad buddy is asked at once (aMule-org #2469).
+            if let Some(s) = self
+                .sources
+                .get_mut(&id)
+                .filter(|s| s.endpoint.buddy.is_some())
+            {
+                s.server_route_failed = true;
+                s.route_failed = true;
+                s.retry_at = Some(now);
+                self.routes.next_route += 1;
+                return out;
+            }
             self.drop_source(
                 id,
                 "Its server refused the callback",
@@ -3852,7 +3870,14 @@ impl DownloadQueue {
             // has it connect to us (`TryToConnect`, `OP_CALLBACKREQUEST`);
             // while we are LowID too, a round of the hole punch
             // (`TrySendLowIdHolePunchRequest`).
-            if let Some(low_id) = self.sources[&id].endpoint.low_id {
+            // Its server refused the last callback: on to its buddy
+            // (aMule-org #2469).
+            let s = &self.sources[&id];
+            let server_route = s
+                .endpoint
+                .low_id
+                .filter(|_| !(s.server_route_failed && s.endpoint.buddy.is_some()));
+            if let Some(low_id) = server_route {
                 let ours = self.config.ours.id;
                 let we_low = ours != 0 && ours < 0x0100_0000;
                 // Only on the server that gave the ID.
@@ -4425,6 +4450,7 @@ impl DownloadQueue {
         s.state = SourceState::Connected;
         s.last_asked = Some(now);
         s.callback_unanswered = false;
+        s.server_route_failed = false;
         // A callback we asked for, while it is waited for; else the peer
         // came unasked (aMule-org #2561).
         let asked = s.route_at.is_some_and(|t| {

@@ -4096,6 +4096,48 @@ fn a_refused_server_callback_gives_up_its_source() {
     let later = w.now + crate::download_queue::SERVER_CALLBACK_WAIT;
     w.q.server_callback_failed(later);
     assert_eq!(w.q.source_endpoints(&h.ed2k).len(), 1, "no longer out");
+
+    // One with a Kad buddy too is not given up: its buddy is asked at
+    // once, and the server no more (aMule-org #2469).
+    use crate::download_queue::BuddyRoute;
+    use ed2k_kad::packets::KadPacket;
+    let mut c = config(&dir);
+    c.ours.id = 0x0403_0201;
+    c.server = Some((srv, false));
+    c.reachable = true;
+    let mut q = DownloadQueue::new(c);
+    let _ = std::fs::remove_file(dir.temp().join("cb.bin.part"));
+    q.add_file(PartFile::create(&dir.temp(), "cb.bin", h.ed2k, SIZE).unwrap());
+    let mut w = World::new(q);
+    let mut ep = low(5);
+    let buddy = BuddyRoute {
+        kad: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4672),
+        id: ed2k_types::UInt128::new(0x0102),
+    };
+    ep.buddy = Some(buddy);
+    let callbacks = |w: &World| {
+        w.reports
+            .iter()
+            .filter(|r| matches!(r, Report::CallbackRequest { .. }))
+            .count()
+    };
+    w.add_source(h.ed2k, ep);
+    w.tick();
+    assert_eq!(callbacks(&w), 1, "the server first");
+    let now = w.now;
+    w.q.server_callback_failed(now);
+    assert_eq!(w.q.source_endpoints(&h.ed2k).len(), 1, "kept");
+    assert_eq!(w.q.stats().routes.next_route, 1);
+    w.tick();
+    let asked = w.udp.iter().any(|u| {
+        u.to == buddy.kad
+            && matches!(
+                KadPacket::parse(&u.payload),
+                Ok(KadPacket::CallbackReq { .. })
+            )
+    });
+    assert!(asked, "its buddy next");
+    assert_eq!(callbacks(&w), 1);
 }
 
 /// `ProcessCallbackRequested`: a HighID's `OP_CALLBACKREQUESTED` is dialled

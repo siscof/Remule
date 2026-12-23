@@ -1771,13 +1771,15 @@ impl Uploader {
     }
 
     /// `OP_CALLBACK` through our Kad buddy: someone at `addr` wants `file`
-    /// and cannot reach us; connect to it (plain: its user hash is not
-    /// known), and serve it as if it had connected. Nothing for a file we
-    /// do not share.
+    /// and cannot reach us; connect to it, and serve it as if it had
+    /// connected. Plain, unless our buddy passed on its user hash and its
+    /// connect options take obfuscation (aMule-org #2952), as for a direct
+    /// callback. Nothing for a file we do not share.
     pub fn answer_callback(
         &mut self,
         addr: SocketAddrV4,
         file: Md4Hash,
+        requester: Option<ed2k_types::kad::CallbackRequester>,
         now: Instant,
         new_conn: &mut dyn FnMut() -> ConnId,
     ) -> Vec<Action> {
@@ -1810,10 +1812,13 @@ impl Uploader {
                 chat_out: Vec::new(),
             },
         );
+        let obfuscate_for = requester
+            .filter(|r| r.connect_options & 0x01 != 0)
+            .map(|r| r.user_hash);
         vec![Action::Connect {
             conn,
             addr: SocketAddr::V4(addr),
-            obfuscate_for: None,
+            obfuscate_for,
         }]
     }
 

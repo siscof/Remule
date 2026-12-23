@@ -1208,8 +1208,8 @@ pub async fn run_with(
                                 (ForUploader::Rendezvous { from, request }, _) => {
                                     a.push(Action::Report(Report::Rendezvous { from, request }));
                                 }
-                                (ForUploader::CallBack { addr, file }, Some(up)) => {
-                                    a.extend(up.answer_callback(addr, file, now, &mut || queue.new_conn_id()));
+                                (ForUploader::CallBack { addr, file, requester }, Some(up)) => {
+                                    a.extend(up.answer_callback(addr, file, requester, now, &mut || queue.new_conn_id()));
                                 }
                                 (ForUploader::Reask { from, datagram }, Some(up)) => {
                                     a.extend(up.udp_reask(from, &datagram, now));

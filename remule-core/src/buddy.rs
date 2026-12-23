@@ -167,7 +167,13 @@ struct Expected {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForUploader {
     /// `OP_CALLBACK`: connect to `addr`, who wants `file` from us.
-    CallBack { addr: SocketAddrV4, file: Md4Hash },
+    CallBack {
+        addr: SocketAddrV4,
+        file: Md4Hash,
+        /// The requester's connect options and user hash, when our buddy
+        /// passed them on (aMule-org #2952).
+        requester: Option<ed2k_types::kad::CallbackRequester>,
+    },
     /// `OP_REASKCALLBACKTCP`: a reask from `from`, answered over UDP there
     /// as an `OP_REASKFILEPING` would be; `datagram` is that ping.
     Reask {
@@ -609,6 +615,7 @@ impl Buddies {
                         callbacks.push(ForUploader::CallBack {
                             addr: SocketAddrV4::new(c.ip, c.tcp_port),
                             file: c.file,
+                            requester: c.requester,
                         });
                     }
                 }

@@ -975,6 +975,32 @@ fn a_kad_only_lowid_waiter_is_asked_for_a_direct_callback() {
     );
 }
 
+/// A Kad buddy callback is dialled plain, unless our buddy passed on the
+/// requester's user hash and its connect options take obfuscation
+/// (aMule-org #2952).
+#[test]
+fn a_buddy_callback_with_the_requester_s_hash_is_dialled_obfuscated() {
+    use crate::download_queue::Action;
+    use ed2k_types::kad::CallbackRequester;
+
+    let dir = TempDir::new("upload-kad-callback");
+    let (mut up, d, _, now) = callback_setup(&dir);
+    let file = d.pf.hash();
+    let addr = std::net::SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 4711);
+    let hash = Md4Hash([0x5A; 16]);
+    for (n, fields, want) in [
+        (11, None, None),
+        (12, CallbackRequester::new(0x00, hash), None),
+        (13, CallbackRequester::new(0x01, hash), Some(hash)),
+    ] {
+        let a = up.answer_callback(addr, file, fields, now, &mut || n);
+        let [Action::Connect { obfuscate_for, .. }] = a[..] else {
+            panic!("{a:?}")
+        };
+        assert_eq!(obfuscate_for, want, "{fields:?}");
+    }
+}
+
 #[test]
 fn a_waiting_peer_is_called_back_when_a_slot_frees() {
     use crate::download_queue::{Action, Report};

@@ -120,13 +120,16 @@ fn our_buddy() {
 
     // Callbacks: ours in both layouts; a stranger's ID is dropped.
     let requester = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 4711);
-    for id in [our_buddy_id, other_layout(our_buddy_id)] {
+    // The second with the requester's fields, which come along
+    // (aMule-org #2952).
+    let fields = ed2k_types::kad::CallbackRequester::new(0x03, Md4Hash([0x5A; 16]));
+    for (id, fields) in [(our_buddy_id, None), (other_layout(our_buddy_id), fields)] {
         let c = callback(&BuddyCallback {
             buddy_id: id,
             file: Md4Hash([7; 16]),
             ip: *requester.ip(),
             tcp_port: requester.port(),
-            requester: None,
+            requester: fields,
             tail: Vec::new(),
         });
         let (_, cb) = b.packet(conn, wire(c), t1);
@@ -134,7 +137,8 @@ fn our_buddy() {
             cb,
             vec![ForUploader::CallBack {
                 addr: requester,
-                file: Md4Hash([7; 16])
+                file: Md4Hash([7; 16]),
+                requester: fields,
             }]
         );
     }

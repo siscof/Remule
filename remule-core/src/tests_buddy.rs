@@ -200,6 +200,11 @@ fn a_buddy_we_serve() {
     assert!(!b.wants_incoming(&fw, Ipv4Addr::new(1, 2, 3, 4), t0));
     // Too late.
     assert!(!b.wants_incoming(&fw, fw_ip, t0 + Duration::from_secs(121)));
+    // With a HighID it needs no buddy (aMule-org #2457).
+    let mut high = fw.clone();
+    high.id = 0x0900_000A;
+    assert!(!b.wants_incoming(&high, fw_ip, t0));
+    assert!(b.accept(9, &high, fw_ip, t0).is_empty());
     assert!(b.wants_incoming(&fw, fw_ip, t0 + Duration::from_secs(30)));
 
     let conn: ConnId = 3;

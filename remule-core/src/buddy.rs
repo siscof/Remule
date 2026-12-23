@@ -496,9 +496,11 @@ impl Buddies {
     }
 
     /// Whether an incoming connection's hello is from a node we expect,
-    /// with a slot for it.
+    /// with a slot for it. A HighID is reached directly and needs no buddy
+    /// (aMule-org #2457): it is served as any other peer.
     pub fn wants_incoming(&self, hello: &Hello, ip: Ipv4Addr, now: Instant) -> bool {
-        self.served.len() < self.max_served
+        hello.id < 0x0100_0000
+            && self.served.len() < self.max_served
             && !self.served.iter().any(|(l, _)| *l.addr.ip() == ip)
             && self
                 .expected

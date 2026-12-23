@@ -2968,11 +2968,26 @@ impl DownloadQueue {
     fn add_source_into(
         &mut self,
         file: Md4Hash,
-        ep: Endpoint,
+        mut ep: Endpoint,
         origin: Origin,
         now: Instant,
         out: &mut Vec<Action>,
     ) -> bool {
+        // A server record whose ID is an IPv4 the source is known at is
+        // that HighID: one at an IP ending in .0 keeps its dial
+        // (aMule-org #2469).
+        if let Some(id) = ep.low_id {
+            let at = SocketAddr::from((ed2k_server::packets::id_to_ip(id), ep.addr.port()));
+            if self
+                .sources
+                .values()
+                .any(|s| s.file == file && s.endpoint.low_id.is_none() && s.endpoint.addr == at)
+            {
+                ep.addr = at;
+                ep.low_id = None;
+                ep.low_server = None;
+            }
+        }
         let refused = |why, out: &mut Vec<Action>| {
             out.push(Action::Report(Report::SourceRefused {
                 file,

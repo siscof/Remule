@@ -5176,3 +5176,45 @@ fn a_source_remembers_every_channel_it_was_seen_on() {
     q.add_source(h.ed2k, ep, Origin::SourceExchange, now);
     assert_eq!(q.stats().gained_origin, 2);
 }
+
+/// aMule-org #2469: a server record whose ID reads as a LowID but is an
+/// IPv4 the source is known at (an IP ending in .0) is that HighID: it
+/// merges into the copy known there, which keeps its dial; with no such
+/// copy it is a LowID of its server.
+#[test]
+fn a_server_id_that_is_a_known_ip_is_that_highid() {
+    use ed2k_server::packets::Source;
+    let dir = TempDir::new("q-dot-zero");
+    let d = Arc::new(data(SIZE, 41));
+    let h = Arc::new(hashes(&d));
+    let srv: SocketAddr = "198.51.100.50:4661".parse().unwrap();
+    let mut c = config(&dir);
+    c.server = Some((srv, false));
+    let mut q = DownloadQueue::new(c);
+    q.add_file(PartFile::create(&dir.temp(), "z.bin", h.ed2k, SIZE).unwrap());
+    let known = SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 0), 4662);
+    let now = Instant::now();
+    assert!(!q
+        .add_source(h.ed2k, Endpoint::new(known), Origin::Kad, now)
+        .is_empty());
+    let record = |id| Source {
+        id,
+        port: 4662,
+        crypt_options: None,
+        user_hash: None,
+        ipv6: None,
+    };
+    // 1.2.3.0 as an ID: below 0x01000000.
+    let id = u32::from_le_bytes([1, 2, 3, 0]);
+    assert!(id < 0x0100_0000);
+    let ep = Endpoint::from_server_as(&record(id), Some(srv)).unwrap();
+    assert!(ep.low_id.is_some());
+    q.add_source(h.ed2k, ep, Origin::Server, now);
+    assert_eq!(q.source_endpoints(&h.ed2k).len(), 1, "merged");
+    assert_eq!(q.stats().gained_origin, 1, "seen on the server too");
+    // Another such ID with no copy there: a LowID of its server.
+    let other = u32::from_le_bytes([1, 2, 4, 0]);
+    let ep = Endpoint::from_server_as(&record(other), Some(srv)).unwrap();
+    q.add_source(h.ed2k, ep, Origin::Server, now);
+    assert_eq!(q.source_endpoints(&h.ed2k).len(), 2);
+}

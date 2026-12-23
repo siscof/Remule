@@ -4867,7 +4867,12 @@ impl App {
             let known = ui
                 .checkbox(&mut self.results_hide_known, "Hide known files")
                 .on_hover_text("Hide the files already downloaded, downloading or cancelled");
-            if invert.changed() || known.changed() {
+            let fake = ui
+                .checkbox(&mut self.results_hide_fake, "Hide files reported as fake")
+                .on_hover_text(
+                    "Hide the files rated \"Invalid / Corrupt / Fake\", by us or in a Kad note",
+                );
+            if invert.changed() || known.changed() || fake.changed() {
                 self.queued_here.clear();
             }
         });
@@ -5250,7 +5255,9 @@ impl App {
             self.results_invert,
             self.results_hide_known && !self.queued_here.contains(&r.hash),
             r,
-        )
+        ) && !(self.results_hide_fake
+            && !self.queued_here.contains(&r.hash)
+            && reported_fake(r, &self.search_results))
     }
 
     fn download(&mut self, hashes: Vec<model::Hash>) {
@@ -6024,6 +6031,17 @@ pub fn result_link(r: &SearchResult) -> String {
 fn result_passes(filter: &str, invert: bool, hide_known: bool, r: &SearchResult) -> bool {
     let matched = filter.trim().is_empty() || table::matches(filter, &r.name) != invert;
     matched && (!hide_known || r.status == 0)
+}
+
+/// aMule's `SearchRatingFilter::HidesGroup`: the file (judged by its parent
+/// result, so a group is hidden whole) is rated 1, "Invalid / Corrupt /
+/// Fake", or a Kad note on it is.
+fn reported_fake(r: &SearchResult, results: &[SearchResult]) -> bool {
+    let root = r
+        .parent
+        .and_then(|p| results.iter().find(|x| x.ecid == p))
+        .unwrap_or(r);
+    root.rating == 1 || root.comments.iter().any(|c| c.rating == 1)
 }
 
 /// A search result's colour, as aMule's search list has it: green for a
@@ -6830,8 +6848,36 @@ mod result_colour_tests {
 
 #[cfg(test)]
 mod result_filter_tests {
-    use super::result_passes;
-    use remule_ec::model::SearchResult;
+    use super::{reported_fake, result_passes};
+    use remule_ec::model::{FileComment, SearchResult};
+
+    /// A file rated fake, by us or in a Kad note, is hidden with its
+    /// other names; a poor rating that is not "fake" is not.
+    #[test]
+    fn results_reported_as_fake_hidden_as_a_group() {
+        let r = |ecid, rating, parent| SearchResult {
+            ecid,
+            rating,
+            parent,
+            ..Default::default()
+        };
+        let noted = SearchResult {
+            ecid: 3,
+            comments: vec![FileComment {
+                rating: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let results = vec![r(1, 1, None), r(2, 0, Some(1)), noted, r(4, 2, None)];
+        assert!(reported_fake(&results[0], &results));
+        assert!(reported_fake(&results[1], &results), "the parent decides");
+        assert!(
+            reported_fake(&results[2], &results),
+            "a Kad note rated fake"
+        );
+        assert!(!reported_fake(&results[3], &results), "poor, not fake");
+    }
 
     /// The filter, its inverse, and known files hidden.
     #[test]

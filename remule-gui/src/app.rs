@@ -752,6 +752,9 @@ pub struct App {
     /// `CSearchListCtrl::SetFilter`).
     pub results_invert: bool,
     pub results_hide_known: bool,
+    /// Hide the results reported as fake (aMule-org #2997); kept across
+    /// searches.
+    pub results_hide_fake: bool,
     /// The results queued from the list since the filter was last set:
     /// still shown while known files are hidden, as aMule keeps them.
     pub queued_here: std::collections::HashSet<remule_ec::model::Hash>,
@@ -1056,6 +1059,7 @@ impl App {
             results_filter: String::new(),
             results_invert: false,
             results_hide_known: false,
+            results_hide_fake: false,
             queued_here: Default::default(),
             keys_free: true,
             search_category: 0,

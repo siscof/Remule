@@ -672,6 +672,13 @@ impl Buddies {
         if self.own.is_some() {
             return Vec::new();
         }
+        // `CryptSettingsForbidDial` (aMule-org #2729): while we require
+        // obfuscation, an offer from a node we could reach only plain (no
+        // crypt layer, or Kad 1) is not taken; the next one is.
+        let required = self.ours.misc2.is_some_and(|m| m.requires_crypt);
+        if required && connect_options & 0x01 == 0 {
+            return Vec::new();
+        }
         let mut link = Link::new(conn, tcp, user_hash, now);
         link.kad_port = kad_port;
         self.own = Some(link);

@@ -5214,9 +5214,12 @@ pub async fn run(
                     let _ = cmd.send(Command::SetReachable(reach.reachable()));
                 }
                 // Firewalled with no buddy: look for one when it is time;
-                // not with obfuscation required, as a callback request could
-                // not be answered (`!IsClientCryptLayerRequired`).
-                let may_find_buddy = !c.obfuscation.required();
+                // with obfuscation required only while we serve a NAT-T
+                // transport, whose rendezvous a buddy relays with the
+                // requester's hash (`MaySearchBuddy`, aMule-org #2729): a
+                // classic callback could not be answered.
+                let may_find_buddy = !c.obfuscation.required()
+                    || crate::natt::served_natt_transports(utp.is_some(), quic.is_some()) != 0;
                 if let (Some(k), Some(_), true) = (&kad_node, kad_connected, may_find_buddy) {
                     let shared = shares.as_ref().map_or(0, |s| s.lock().unwrap_or_else(|e| e.into_inner()).shared_count());
                     let sharing = has_shared_file(shared, wanted.len());

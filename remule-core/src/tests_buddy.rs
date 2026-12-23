@@ -920,7 +920,7 @@ fn requiring_obfuscation_a_callback_waits_for_its_fields() {
         let mut f = Buddies::new(o.clone());
         f.set_kad_id(Some(UInt128::new(5)));
         let buddy = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4662);
-        f.offer(buddy, 4672, Md4Hash([0x22; 16]), 0, 7, t0);
+        f.offer(buddy, 4672, Md4Hash([0x22; 16]), 0x01, 7, t0);
         let mut answer = Hello::amule(Md4Hash([0x22; 16]), 0x0700_A8C0, 4662, "buddy");
         answer.mod_misc_options =
             relays.then_some(crate::downloader::MOD_MISCOPT_KADCALLBACK_CRYPT);
@@ -1150,4 +1150,31 @@ fn a_buddy_hints_the_served_nodes_endpoint() {
             .is_empty(),
         "past 3 s"
     );
+}
+
+/// aMule-org #2729: while we require obfuscation, a buddy offer from a node
+/// we could reach only plain is not taken; the next, obfuscated one is.
+#[test]
+fn under_require_a_plain_buddy_offer_is_not_taken() {
+    let t0 = Instant::now();
+    let mut o = ours();
+    o.misc2 = Some(ed2k_peer::hello::MiscOptions2 {
+        supports_crypt: true,
+        requests_crypt: true,
+        requires_crypt: true,
+        ..Default::default()
+    });
+    let mut b = Buddies::new(o);
+    let addr = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4662);
+    let theirs = Md4Hash([0x22; 16]);
+    assert!(b.offer(addr, 4672, theirs, 0, 7, t0).is_empty());
+    assert!(!b.has_own());
+    let a = b.offer(addr, 4672, theirs, 0x01, 8, t0);
+    assert!(matches!(
+        &a[..],
+        [Action::Connect { obfuscate_for: Some(h), .. }] if *h == theirs
+    ));
+    // Without "require", a plain offer is taken.
+    let mut b = Buddies::new(ours());
+    assert_eq!(b.offer(addr, 4672, theirs, 0, 9, t0).len(), 1);
 }

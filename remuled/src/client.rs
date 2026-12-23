@@ -2249,7 +2249,11 @@ pub async fn run(
                 if let (Some((from6, plain, _obfuscated)), Some(p)) = (d, &udp_port) {
                     let now = Instant::now();
                     let from = SocketAddr::V6(from6);
-                    if plain == [0xC5, ed2k_types::ed2k::client_udp::Opcode::HolePunch as u8] {
+                    if plain.first() == Some(&(ed2k_types::Protocol::Edonkey as u8)) {
+                        // Our connected server's status over IPv6.
+                        let connected = match (&server, server_since) { (Some(_), Some((SocketAddr::V4(a), _))) => Some(a), _ => None };
+                        server_stats.ipv6_datagram(from6, &plain, connected, now, &mut server_list);
+                    } else if plain == [0xC5, ed2k_types::ed2k::client_udp::Opcode::HolePunch as u8] {
                         natt.punched(from, now);
                         // Its first punch brings a handoff at once.
                         natt.handoffs.punched(from, now);
@@ -5026,6 +5030,17 @@ pub async fn run(
                     );
                     if let Some(o) = o {
                         stats_out(u, o, &mut server_list, &mut connector, server_crypt_ip(&c, public_ip)).await;
+                        // The connected server's IPv6 asked too (aMule-org #2873).
+                        let connected = match server_since { Some((SocketAddr::V4(a), _)) => Some(a), _ => None };
+                        let to = match (&server, &udp_port) {
+                            (Some(s), Some(p)) => ipv6_status_to(&c, s, connected, p),
+                            _ => None,
+                        };
+                        let ask = server_stats.ipv6_request(connected, to, now, &mut rand::thread_rng());
+                        if let (Some((to, packet)), Some(p)) = (ask, &udp_port) {
+                            // Plain, as the IPv4 status ping.
+                            p.send_v6(&packet.to_udp_bytes(), to, None, false).await;
+                        }
                     }
                 }
                 let capable = crypt_capable_servers(c.obfuscate_given_ports, &server_list, connector.servers());
@@ -5708,6 +5723,24 @@ fn ipv6_keepalive_to(
         && remule_core::download_queue::is_global_ipv6(v6)
         && !k.c.ip_filter.as_ref().is_some_and(|f| f.blocks_server(v6))
         && !k.c.obfuscation.required()
+        && p.natt_source_v6().is_some();
+    ok.then(|| std::net::SocketAddrV6::new(v6, port.wrapping_add(4), 0, 0))
+}
+
+/// `ShouldPingServerOverIPv6` (aMule-org #2873): where the connected
+/// server's IPv6 status request goes, its `ST_IPV6` at its TCP port + 4,
+/// when that is a global IPv6 the server IP filter lets through and we have
+/// an IPv6 source. Not its `ST_NATT_IPV6`, which is for the proof `0x9F`.
+fn ipv6_status_to(
+    c: &ClientConfig,
+    s: &ServerClient,
+    connected: Option<std::net::SocketAddrV4>,
+    p: &crate::udp_port::UdpPort,
+) -> Option<std::net::SocketAddrV6> {
+    let v6 = s.info().server_ipv6?;
+    let port = connected?.port();
+    let ok = remule_core::download_queue::is_global_ipv6(v6)
+        && !c.ip_filter.as_ref().is_some_and(|f| f.blocks_server(v6))
         && p.natt_source_v6().is_some();
     ok.then(|| std::net::SocketAddrV6::new(v6, port.wrapping_add(4), 0, 0))
 }

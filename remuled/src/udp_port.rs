@@ -604,6 +604,17 @@ async fn receive(
                     Some(&b) if b == natt::PROTOCOL || b == Protocol::Emule as u8 => {
                         (datagram.to_vec(), false)
                     }
+                    // The connected server's plain status answer to our
+                    // request over IPv6 (aMule-org #2873).
+                    Some(&b)
+                        if b == Protocol::Edonkey as u8
+                            && datagram.get(1)
+                                == Some(&u8::from(
+                                    ed2k_types::ed2k::server_udp::Opcode::GlobServStatRes,
+                                )) =>
+                    {
+                        (datagram.to_vec(), false)
+                    }
                     _ => {
                         let own = OwnKeys {
                             user_hash,
@@ -636,7 +647,8 @@ async fn receive(
                         }
                     }
                     _ if plain.first() == Some(&natt::PROTOCOL)
-                        || plain.first() == Some(&(Protocol::Emule as u8)) =>
+                        || plain.first() == Some(&(Protocol::Emule as u8))
+                        || plain.first() == Some(&(Protocol::Edonkey as u8)) =>
                     {
                         let tx = v6_in.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         if let Some(tx) = tx {

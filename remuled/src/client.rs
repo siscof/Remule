@@ -366,6 +366,7 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         | Report::Queued { rank: None, .. }
         | Report::KadFirewallAck { .. }
         | Report::UdpCheckEnded { .. }
+        | Report::BuddySlotsFull(_)
         | Report::UdpCheckRequested { .. }
         | Report::ChatMessage { .. }
         | Report::Ipv6Hello { .. }
@@ -3142,8 +3143,7 @@ pub async fn run(
                             k.handle.buddy_failed(ip).await;
                         }
                     }
-                    (Report::BuddyLinked { serving: true, .. }, Some(k)) => k.handle.set_serving_buddy(true).await,
-                    (Report::BuddyLost { serving: true, .. }, Some(k)) => k.handle.set_serving_buddy(false).await,
+                    (Report::BuddySlotsFull(full), Some(k)) => k.handle.set_serving_buddy(*full).await,
                     _ => {}
                 }
                 // A file shared since the start (hashed later, or by a

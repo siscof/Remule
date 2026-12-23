@@ -218,7 +218,8 @@ fn a_buddy_we_serve() {
             serving: true
         }]
     );
-    assert!(b.serving() && b.owns(conn));
+    assert!(!b.serving(), "one of eight slots taken");
+    assert!(b.owns(conn));
 
     let (a, _) = b.packet(conn, wire(buddy_ping()), t0);
     assert!(matches!(sent(&a)[..], [PeerPacket::BuddyPong]));
@@ -272,31 +273,89 @@ fn a_buddy_we_serve() {
     assert_eq!(b.view(t1).stats.callbacks_no_buddy, 1);
 }
 
-/// Offers whose node never connects expire; when one connects, the other
-/// offers are withdrawn (we serve one at a time).
+/// Offers whose node never connects expire; one IP has one offer or
+/// served node at a time, and an offer accepted leaves the others
+/// (aMule-org #2457).
 #[test]
-fn offers_expire_or_are_superseded() {
+fn offers_expire_and_one_ip_has_one() {
     let t0 = Instant::now();
     let mut b = Buddies::new(ours());
-    let ip = Ipv4Addr::new(192, 0, 2, 50);
-    b.expect(UInt128::new(1), Md4Hash([1; 16]), ip, 0, t0);
+    let ip = |n| Ipv4Addr::new(192, 0, 2, n);
+    b.expect(UInt128::new(1), Md4Hash([1; 16]), ip(50), 0, t0);
     let t1 = t0 + Duration::from_secs(121);
     b.tick(t1);
     assert_eq!(
         (b.view(t1).pending, b.view(t1).stats.offers_expired),
         (0, 1)
     );
-    b.expect(UInt128::new(2), Md4Hash([2; 16]), ip, 0, t1);
-    b.expect(UInt128::new(3), Md4Hash([3; 16]), ip, 0, t1);
-    b.expect(UInt128::new(4), Md4Hash([4; 16]), ip, 0, t1);
-    assert_eq!(b.view(t1).pending, 3);
-    let hello = Hello::amule(Md4Hash([3; 16]), 1, 4662, "fw");
-    b.accept(5, &hello, ip, t1);
+    b.expect(UInt128::new(2), Md4Hash([2; 16]), ip(50), 0, t1);
+    b.expect(UInt128::new(3), Md4Hash([3; 16]), ip(50), 0, t1);
+    b.expect(UInt128::new(4), Md4Hash([4; 16]), ip(51), 0, t1);
+    assert_eq!(b.view(t1).pending, 2, "the second from .50 refused");
+    let hello = |n| Hello::amule(Md4Hash([n; 16]), 1, 4662, "fw");
+    assert!(!b.wants_incoming(&hello(3), ip(50), t1));
+    b.accept(5, &hello(2), ip(50), t1);
     let s = b.view(t1);
-    assert_eq!(
-        (s.pending, s.stats.offers_superseded, s.stats.offers_expired),
-        (0, 2, 1)
+    assert_eq!((s.pending, s.served_now), (1, 1), "the other offer stays");
+    // .50 is served: no other node from it.
+    b.expect(UInt128::new(6), Md4Hash([6; 16]), ip(50), 0, t1);
+    assert_eq!(b.view(t1).pending, 1);
+    b.accept(7, &hello(4), ip(51), t1);
+    assert_eq!(b.view(t1).served_now, 2);
+}
+
+/// Up to `KadMaxServedBuddies` nodes are served, offers counted against
+/// the free slots; Kad is told when they are all taken, and when one frees
+/// (aMule-org #2457).
+#[test]
+fn buddy_slots_fill_and_free() {
+    let t0 = Instant::now();
+    let mut b = Buddies::new(ours());
+    let full = |a: &[Action]| {
+        reports(a)
+            .into_iter()
+            .filter_map(|r| match r {
+                Report::BuddySlotsFull(f) => Some(f),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(full(&b.set_max_served(99)).is_empty());
+    assert!(full(&b.set_max_served(1)).is_empty(), "clamped to 4");
+    for n in 1..=3u8 {
+        let a = b.expect(
+            UInt128::new(n.into()),
+            Md4Hash([n; 16]),
+            Ipv4Addr::new(192, 0, 2, n),
+            0,
+            t0,
+        );
+        assert!(full(&a).is_empty());
+    }
+    let hello = |n| Hello::amule(Md4Hash([n; 16]), 1, 4662, "fw");
+    b.accept(1, &hello(1), Ipv4Addr::new(192, 0, 2, 1), t0);
+    let a = b.expect(
+        UInt128::new(4),
+        Md4Hash([4; 16]),
+        Ipv4Addr::new(192, 0, 2, 4),
+        0,
+        t0,
     );
+    assert_eq!(full(&a), [true], "one served and three offered");
+    assert!(b.serving());
+    // A fifth offer: no slot for it.
+    b.expect(
+        UInt128::new(5),
+        Md4Hash([5; 16]),
+        Ipv4Addr::new(192, 0, 2, 5),
+        0,
+        t0,
+    );
+    assert_eq!(b.view(t0).pending, 3);
+    // The offers expire: free again.
+    let a = b.tick(t0 + Duration::from_secs(121));
+    assert_eq!(full(&a), [false]);
+    assert!(full(&b.set_max_served(16)).is_empty());
 }
 
 /// A reask for the firewalled node we serve (`OP_REASKCALLBACKUDP`, its ID

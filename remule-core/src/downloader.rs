@@ -1627,8 +1627,7 @@ pub async fn run_with(
                         Vec::new()
                     }
                     Some(Command::BuddyRequest { buddy_id, user_hash, tcp, transports }) => {
-                        buddies.expect(buddy_id, user_hash, *tcp.ip(), transports, now);
-                        Vec::new()
+                        buddies.expect(buddy_id, user_hash, *tcp.ip(), transports, now)
                     }
                     Some(Command::ServerCallback { addr, user_hash, crypt_options }) => {
                         match (uploader.as_mut(), server_callback(&queue, addr, user_hash, crypt_options, now)) {

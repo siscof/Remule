@@ -848,6 +848,10 @@ pub enum Report {
     Chat(String),
     /// Any other line aMule writes to its log (a peer browsing our shares).
     Log(String),
+    /// Every buddy slot we serve is taken or offered (`true`), or one is
+    /// free again: Kad makes buddy offers only while one is
+    /// ([`crate::buddy`], aMule-org #2457).
+    BuddySlotsFull(bool),
     /// A Kad buddy link is up ([`crate::buddy`]): ours (we are firewalled),
     /// or one we serve.
     BuddyLinked {

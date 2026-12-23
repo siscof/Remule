@@ -502,6 +502,17 @@ impl UploadQueue {
             .collect()
     }
 
+    /// A waiting peer's address, whether it takes obfuscated UDP, and its
+    /// last hello.
+    pub fn asker_of(&self, hash: &Md4Hash) -> Option<(IpAddr, bool, ed2k_peer::Hello)> {
+        let a = &self
+            .waiting
+            .iter()
+            .find(|w| &w.asker.user_hash == hash)?
+            .asker;
+        Some((a.ip, a.crypt_udp, a.hello.clone()?))
+    }
+
     /// The last hello of a peer waiting or with a slot.
     pub fn hello_of(&self, hash: &Md4Hash) -> Option<&ed2k_peer::Hello> {
         self.slots

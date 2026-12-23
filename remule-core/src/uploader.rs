@@ -171,7 +171,13 @@ pub struct Uploader {
     see_shares: u8,
     /// Our friends, who may see them with `SeeShare` at friends.
     friends: crate::friends::Friends,
+    /// When we last asked each IP for a direct UDP callback: a peer takes
+    /// one from us every three minutes (aMule-org #2574).
+    direct_asks: HashMap<std::net::Ipv4Addr, Instant>,
 }
+
+/// A peer takes one `OP_DIRECTCALLBACKREQ` from an IP every this often.
+const DIRECT_CALLBACK_THROTTLE: Duration = Duration::from_secs(3 * 60);
 
 /// [`Report::PeerHello`] for a peer at `ip` that said `hello`.
 fn peer_hello(hello: &Hello, ip: IpAddr) -> Option<Action> {
@@ -248,6 +254,7 @@ impl Uploader {
             started: Instant::now(),
             see_shares: SEE_SHARES_NOBODY,
             friends: Default::default(),
+            direct_asks: HashMap::new(),
         }
     }
 
@@ -1705,6 +1712,12 @@ impl Uploader {
                 // it connect; it gets the slot it waits for when it does.
                 QueueAction::AskToConnect(user) => {
                     let high_id = self.ours.id >= 0x0100_0000;
+                    // `TryToContact`: a direct UDP callback first, which
+                    // needs no server (aMule-org #2574).
+                    if let Some(a) = self.direct_callback_ask(user, now) {
+                        out.push(a);
+                        continue;
+                    }
                     let low_id = self.queue.hello_of(&user).and_then(|h| {
                         let ours = h.server.map(SocketAddr::V4) == self.server;
                         (h.id != 0 && h.id < 0x0100_0000 && ours && self.server.is_some())
@@ -1717,6 +1730,44 @@ impl Uploader {
             }
         }
         out
+    }
+
+    /// `OP_DIRECTCALLBACKREQ` to a waiting LowID whose turn came, when it
+    /// takes one (`SupportsDirectUDPCallback`, its Kad UDP port known) and
+    /// can reach us (HighID, with a UDP port to ask from): one packet, at
+    /// most one to its IP every three minutes. The peer answers by
+    /// connecting, or not at all.
+    fn direct_callback_ask(&mut self, user: Md4Hash, now: Instant) -> Option<Action> {
+        use crate::obfuscation::bits;
+        let (ip, crypt_udp, hello) = self.queue.asker_of(&user)?;
+        let IpAddr::V4(v4) = ip else {
+            return None;
+        };
+        let takes = hello.misc2.is_some_and(|m| m.direct_udp_callback) && hello.kad_port != 0;
+        if !takes || self.ours.id < 0x0100_0000 || self.ours.udp_port == 0 {
+            return None;
+        }
+        self.direct_asks
+            .retain(|_, t| now.saturating_duration_since(*t) < DIRECT_CALLBACK_THROTTLE);
+        if self.direct_asks.contains_key(&v4) {
+            return None;
+        }
+        self.direct_asks.insert(v4, now);
+        // `GetMyConnectOptions(true, false)`
+        let m = self.ours.misc2.unwrap_or_default();
+        let bit = |on: bool, b: u8| if on { b } else { 0 };
+        let req = UdpPacket::DirectCallbackReq {
+            tcp_port: self.ours.port,
+            user_hash: self.ours.user_hash,
+            connect_options: bit(m.supports_crypt, bits::SUPPORTED)
+                | bit(m.requests_crypt, bits::REQUESTED)
+                | bit(m.requires_crypt, bits::REQUIRED),
+        };
+        Some(Action::SendUdp(UdpOut {
+            to: SocketAddrV4::new(v4, hello.kad_port),
+            payload: req.to_datagram(0),
+            obfuscate_for: crypt_udp.then_some(user),
+        }))
     }
 
     /// `OP_CALLBACK` through our Kad buddy: someone at `addr` wants `file`

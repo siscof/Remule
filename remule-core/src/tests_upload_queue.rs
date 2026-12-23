@@ -887,6 +887,16 @@ fn downloader_hello() -> ed2k_peer::Hello {
 
 /// The downloader asks, waits in the queue, and its connection goes idle.
 fn queue_then_go_idle(up: &mut crate::uploader::Uploader, d: &mut Downloader, now: Instant) {
+    queue_then_go_idle_as(up, d, downloader_hello(), now)
+}
+
+/// [`queue_then_go_idle`], the downloader saying `ours` in its hello.
+fn queue_then_go_idle_as(
+    up: &mut crate::uploader::Uploader,
+    d: &mut Downloader,
+    ours: ed2k_peer::Hello,
+    now: Instant,
+) {
     use crate::download_queue::Action;
     use ed2k_codec::Packet;
     use ed2k_peer::download::Session;
@@ -894,7 +904,7 @@ fn queue_then_go_idle(up: &mut crate::uploader::Uploader, d: &mut Downloader, no
 
     let (session, hello) = {
         let view = d.view();
-        Session::connect(downloader_hello(), &view, now).unwrap()
+        Session::connect(ours, &view, now).unwrap()
     };
     d.session = Some(session);
     let p = Packet::parse_tcp(&hello.to_tcp_bytes().unwrap()).unwrap();
@@ -919,6 +929,50 @@ fn queue_then_go_idle(up: &mut crate::uploader::Uploader, d: &mut Downloader, no
     let _ = s.closed(&mut d.view());
     d.session = Some(s);
     assert_eq!(up.queue().waiting_count(), 1);
+}
+
+/// A LowID waiting peer that takes direct UDP callbacks is asked with one
+/// `OP_DIRECTCALLBACKREQ` to its Kad port when its turn comes, no server
+/// needed (aMule-org #2574).
+#[test]
+fn a_kad_only_lowid_waiter_is_asked_for_a_direct_callback() {
+    use crate::download_queue::Action;
+    use ed2k_peer::udp::UdpPacket;
+
+    let dir = TempDir::new("upload-direct-callback");
+    let (mut up, mut d, _, now) = callback_setup(&dir);
+    up.set_ports(None, Some(4672));
+    let mut hello = downloader_hello();
+    hello.id = 5;
+    hello.kad_port = 4673;
+    hello.misc2.as_mut().unwrap().direct_udp_callback = true;
+    queue_then_go_idle_as(&mut up, &mut d, hello, now);
+    up.queue_mut().ended(&Md4Hash([1; 16]));
+    let direct = |a: &[Action]| {
+        a.iter()
+            .filter_map(|a| match a {
+                Action::SendUdp(u) => match UdpPacket::parse(&u.payload, None) {
+                    Ok(UdpPacket::DirectCallbackReq {
+                        tcp_port,
+                        user_hash,
+                        ..
+                    }) => Some((u.to, tcp_port, user_hash)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let a = up.tick(now + Duration::from_secs(45), &mut || 7);
+    assert_eq!(
+        direct(&a),
+        [("10.0.0.9:4673".parse().unwrap(), 4662, Md4Hash([0x22; 16]))],
+        "{a:?}"
+    );
+    assert!(
+        !a.iter().any(|a| matches!(a, Action::Connect { .. })),
+        "{a:?}"
+    );
 }
 
 #[test]

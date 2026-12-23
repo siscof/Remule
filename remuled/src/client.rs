@@ -2430,6 +2430,14 @@ pub async fn run(
                             }
                         }
                         crate::kad_rendezvous::Due::Send(t) => {
+                            // Our outside UDP port as Kad's nodes saw it,
+                            // the configured one while unknown
+                            // (`ExternalUdpPortForPeers`, aMule-org #2700).
+                            let named_port = match &kad_node {
+                                Some(k) => k.handle.snapshot().await.and_then(|s| s.peer_udp_port),
+                                None => None,
+                            }
+                            .unwrap_or(c.udp_port);
                             if let Some(p) = &udp_port {
                                 let served = crate::natt::served_natt_transports(utp.is_some(), quic.is_some());
                                 // Our IPv6 NAT-T source, for the source's
@@ -2450,7 +2458,7 @@ pub async fn run(
                                     c.obfuscation.connect_options(),
                                     served,
                                     public_ip,
-                                    c.udp_port,
+                                    named_port,
                                     udp6,
                                 );
                                 p.send_ed2k(&out, public_ip).await;

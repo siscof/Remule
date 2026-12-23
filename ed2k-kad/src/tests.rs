@@ -2586,3 +2586,25 @@ fn an_outside_port_is_kept_and_followed() {
     let out = net.nodes[0].tick(at + 15);
     assert_eq!(pings(&net, &out), 1, "measuring: every 15 s");
 }
+
+/// aMule-org #2700: the port our Kad rendezvous names is the outside port
+/// Kad's nodes agree on; none before they do, nor when each saw another.
+#[test]
+fn the_port_for_peers_is_the_agreed_outside_port() {
+    let mut rng = StdRng::seed_from_u64(93);
+    let ids: Vec<UInt128> = (0..1).map(|_| UInt128::new(rng.gen())).collect();
+    let mut net = Net::new(&ids, &mut rng);
+    let t = net.now;
+    let port = |net: &mut Net| crate::driver::snapshot(&mut net.nodes[0], t).peer_udp_port;
+    assert_eq!(port(&mut net), None);
+    net.nodes[0].extern_port.answer(30000, 1, t);
+    assert_eq!(port(&mut net), None, "one answer");
+    net.nodes[0].extern_port.answer(30000, 2, t);
+    assert_eq!(port(&mut net), Some(30000));
+    // A NAT that maps a port per destination: three different ports.
+    let mut net = Net::new(&ids, &mut rng);
+    for (i, p) in [30001u16, 30002, 30003].into_iter().enumerate() {
+        net.nodes[0].extern_port.answer(p, i as u32 + 1, t);
+    }
+    assert_eq!(port(&mut net), None);
+}

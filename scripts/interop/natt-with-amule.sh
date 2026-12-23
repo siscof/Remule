@@ -22,7 +22,10 @@
 # ROUTE=holepunch (default): ed2k-server's LowID hole punch (0x9F, 0x60,
 #   0x61). ROUTE=natcb: a Lugdunum NAT callback instead (0xA6 server-way
 #   to the server's UDP obfuscation port, forwarded as TCP 0x37, and the
-#   reverse callback the same way).
+#   reverse callback the same way). ROUTE=natcb-udp: the same, with the
+#   server's quick path: the reverse callback comes to the requester,
+#   whose own request is recent, over UDP as 0xA7, obfuscated the server
+#   way (it must be taken at least once).
 # EXPECT=QUIC|uTP: the transport remule must report the stream on (by
 #   default the requester's preference: QUIC, or uTP with 1).
 #
@@ -54,14 +57,17 @@ DIRECTION=${DIRECTION:-remule-downloads}
 PREFER=${PREFER:-0}
 REMULE_PREFER=${REMULE_PREFER:-0}
 ROUTE=${ROUTE:-holepunch}
+NATCB=0
+QUICK=0
 case "$ROUTE" in
 holepunch) SERVER_MODE=FAKE_LOWID ;;
-natcb) SERVER_MODE=FAKE_NATCB ;;
-*) echo "ROUTE: holepunch or natcb"; exit 2 ;;
+natcb) SERVER_MODE=FAKE_NATCB NATCB=1 ;;
+natcb-udp) SERVER_MODE=FAKE_NATCB NATCB=1 QUICK=1 ;;
+*) echo "ROUTE: holepunch, natcb or natcb-udp"; exit 2 ;;
 esac
 if [ -z "${EXPECT:-}" ]; then
 	EXPECT=QUIC
-	if [ "${ROUTE:-holepunch}" = natcb ]; then
+	if [ "$NATCB" = 1 ]; then
 		# Both sides dial, each in its own order, and the hello's hash
 		# order keeps one stream: their common preference, or either.
 		if [ "$PREFER" != "$REMULE_PREFER" ]; then
@@ -176,7 +182,7 @@ LINK=$("$REMULE" hash "$SRC" | grep -m1 '^ed2k://')
 HASH=$(printf '%s\n' "$LINK" | cut -d'|' -f5 | tr 'A-F' 'a-f')
 echo "link: $LINK"
 
-env "$SERVER_MODE=1" python3 "$HERE/fake_ed2k_server.py" "$SERVER" "$SERVER_PORT" >"$WORK/server.log" 2>&1 &
+env "$SERVER_MODE=1" FAKE_NATCB_QUICK="$QUICK" python3 "$HERE/fake_ed2k_server.py" "$SERVER" "$SERVER_PORT" >"$WORK/server.log" 2>&1 &
 PIDS+=($!)
 sleep 0.5
 
@@ -304,7 +310,7 @@ grep -qs "^$AMULE:[0-9]* \(connected\|accepted\), [a-z]*, TCP" "$WORK/remule.log
 	fail "a TCP stream between two LowIDs"
 if [ "$EXPECT" != either ]; then
 	# The requester dials; in a callback both do.
-	[ "$ROUTE" = natcb ] && WAY='\(connected\|accepted\)'
+	[ "$NATCB" = 1 ] && WAY='\(connected\|accepted\)'
 	grep -qs "^$AMULE:[0-9]* $WAY, [a-z]*, $EXPECT\$" "$WORK/remule.log" ||
 		fail "remule never had a $EXPECT stream with aMule"
 fi
@@ -332,5 +338,10 @@ if command -v tcpdump >/dev/null; then
 	# Both know their public IP (the server reports it) and the other's
 	# hash (the 0x61 vouches for it): nothing goes plain.
 	grep -q ', plain$' "$WORK/pcap.txt" && fail "a NAT-T datagram went plain"
+fi
+if [ "$QUICK" = 1 ]; then
+	grep -q -- '-> 0xA7' "$WORK/server.log" || fail "the server's quick path (0xA7 over UDP) was never taken"
+	echo "--- the server's forwards ---"
+	grep -o -- '-> 0x[0-9A-F]*' "$WORK/server.log" | sort | uniq -c
 fi
 echo "PASS: $DIRECTION over $EXPECT through $ROUTE, $SIZE bytes"

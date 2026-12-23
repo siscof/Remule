@@ -34,6 +34,13 @@ obfuscation port (port + 7) and `SRV_UDPFLG_UDPOBFUSCATION`; a server-way
 target over TCP as `0x37` (`<seen ip 4><seen udp port 2><requester id
 4><crypt 1><user hash 16>`), as Lugdunum was seen to deliver it.
 
+With FAKE_NATCB_QUICK=1 as well, the server's quick path: a forward to a
+target whose own `0xA6` came less than 20 s ago (a requester waiting on
+its reverse callback) goes to the endpoint that sent it over UDP instead,
+as `0xA7` (`OP_NAT_CALLBACKREQUESTED_UDP`, the same body), obfuscated the
+server way with the target's key, from the UDP obfuscation port
+(ed2k-server and JEmuleServer keep it 20 s).
+
 Usage: fake_ed2k_server.py LISTEN_IP PORT
 """
 
@@ -45,6 +52,7 @@ import socket
 import struct
 import sys
 import threading
+import time
 import zlib
 
 OP_EDONKEYPROT = 0xE3
@@ -73,6 +81,11 @@ INFO_LEN = int(os.environ.get("FAKE_INFO_LEN", "36"))
 NATCB = os.environ.get("FAKE_NATCB") == "1"
 OP_NAT_CALLBACKREQUEST = 0xA6
 OP_NAT_CALLBACKREQUESTED = 0x37
+OP_NAT_CALLBACKREQUESTED_UDP = 0xA7
+NATCB_QUICK = os.environ.get("FAKE_NATCB_QUICK") == "1"
+QUICK_PATH_FOR = 20.0
+# A client's last 0xA6: its ID -> (when, the UDP endpoint it came from).
+LAST_REQUEST = {}
 OP_GLOBSERVSTATREQ = 0x96
 OP_GLOBSERVSTATRES = 0x97
 SRV_TCPFLG_NAT_CALLBACK = 0x1000
@@ -165,10 +178,14 @@ def status(challenge, key, port):
     return bytes([OP_EDONKEYPROT, OP_GLOBSERVSTATRES]) + body
 
 
-def nat_callback(d, frm):
-    """A server-way 0xA6 decrypted: forward it to its target as 0x37."""
+def nat_callback(d, frm, u):
+    """A server-way 0xA6 decrypted: forward it to its target as 0x37, or
+    as 0xA7 over UDP on the quick path."""
     target_id, requester_id = d[2:6], d[6:10]
+    now = time.monotonic()
     with LOCK:
+        LAST_REQUEST[requester_id] = (now, frm)
+        quick = LAST_REQUEST.get(target_id) if NATCB_QUICK else None
         target = [(k, c) for k, c in CLIENTS.items() if c["id"] == target_id]
         req = [c for c in CLIENTS.values() if c["id"] == requester_id] or [
             c for c in CLIENTS.values() if c["ip"] == socket.inet_aton(frm[0])]
@@ -178,6 +195,12 @@ def nat_callback(d, frm):
     tconn, _ = target[0]
     r = req[0]
     body = socket.inet_aton(frm[0]) + struct.pack("<H", frm[1]) + requester_id + bytes([r["crypt"]]) + r["hash"]
+    if quick and now - quick[0] < QUICK_PATH_FOR:
+        to = quick[1]
+        u.sendto(encrypt_to_client(bytes([OP_EDONKEYPROT, OP_NAT_CALLBACKREQUESTED_UDP]) + body,
+                                   udp_key(to[0])), to)
+        print(f"  0xA6 from {frm[0]}:{frm[1]} for {target_id.hex()} -> 0xA7 to {to[0]}:{to[1]}", flush=True)
+        return
     tconn.sendall(packet(OP_NAT_CALLBACKREQUESTED, body))
     print(f"  0xA6 from {frm[0]}:{frm[1]} for {target_id.hex()} -> 0x37", flush=True)
 
@@ -192,7 +215,7 @@ def obfuscated_udp(ip, port):
         if plain is None:
             print(f"  obfuscated port: {len(d)} bytes from {frm} not decrypted", flush=True)
         elif len(plain) >= 10 and plain[0] == OP_EDONKEYPROT and plain[1] == OP_NAT_CALLBACKREQUEST:
-            nat_callback(plain, frm)
+            nat_callback(plain, frm, u)
         elif len(plain) >= 6 and plain[0] == OP_EDONKEYPROT and plain[1] == OP_GLOBSERVSTATREQ:
             u.sendto(encrypt_to_client(status(struct.unpack("<I", plain[2:6])[0], udp_key(frm[0]), port),
                                        udp_key(frm[0])), frm)

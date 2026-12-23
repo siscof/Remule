@@ -208,6 +208,10 @@ pub enum KadPacket {
         /// A 35th byte: connect options declaring the NAT-T transports the
         /// asker serves (`0x80` uTP, `0x40` QUIC); none in a 34-byte one.
         connect_options: Option<u8>,
+        /// After the 35 bytes, a served node's block in its refresh
+        /// (`<type 1><length 1><value>` elements, aMule-org #2989), as
+        /// received; written only after connect options.
+        block: Vec<u8>,
     },
     /// `KADEMLIA_FINDBUDDY_RES`: an offer.
     /// `<buddy ID 16><user hash 16><tcp port 2>[<connect options 1>]`
@@ -373,10 +377,12 @@ impl KadPacket {
                 user_hash,
                 tcp_port,
                 connect_options,
+                block,
             } => {
                 w.uint128(*buddy_id).uint128(*user_hash).u16(*tcp_port);
                 if let Some(o) = connect_options {
                     w.u8(*o);
+                    w.bytes(block);
                 }
             }
             KadPacket::FirewallUdp {
@@ -568,11 +574,13 @@ impl KadPacket {
                 } else {
                     Some(r.u8().map_err(e)?)
                 };
+                let block = r.bytes(r.remaining()).map_err(e)?.to_vec();
                 return Ok(KadPacket::FindBuddyReq {
                     buddy_id,
                     user_hash,
                     tcp_port,
                     connect_options,
+                    block,
                 });
             }
             Ok(V1::FindBuddyRes) => {

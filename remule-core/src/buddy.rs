@@ -105,6 +105,45 @@ pub fn rendezvous_request(
     }
 }
 
+/// A refresh this soon after a hint sends it again.
+pub const HINT_AGAIN_WITHIN: Duration = Duration::from_secs(3);
+
+/// An endpoint hint sent ([`Buddies::refreshed`]).
+#[derive(Debug, Clone)]
+struct RecentHint {
+    /// The served node it names.
+    served: Md4Hash,
+    to: SocketAddrV4,
+    hint: ed2k_peer::natt::EndpointHint,
+    /// Its request had a `0x03`: the block follows.
+    reads_block: bool,
+    /// Its request named the requester's IPv6: a `0x02` may follow.
+    v6: bool,
+    obfuscate_for: Option<Md4Hash>,
+    at: Instant,
+}
+
+impl RecentHint {
+    /// The hint, with the served block for a requester that reads one,
+    /// and one punch.
+    fn actions(&self, block: &[u8]) -> Vec<Action> {
+        let mut hint = self.hint.to_datagram();
+        if self.reads_block {
+            hint.extend(ed2k_peer::natt::hint_block(block, self.v6));
+        }
+        [hint, vec![0xC5, 0xA1]]
+            .into_iter()
+            .map(|payload| {
+                Action::SendUdp(crate::download_queue::UdpOut {
+                    to: self.to,
+                    payload,
+                    obfuscate_for: self.obfuscate_for,
+                })
+            })
+            .collect()
+    }
+}
+
 /// A failure frame goes to an address at most this often.
 pub const FAILURE_EVERY: Duration = Duration::from_secs(3);
 /// `ReceiveTimeout`: silence that ends a link.
@@ -134,6 +173,8 @@ struct Link {
     natt_port: u16,
     /// Its hello's crypt bits (supports, requests, requires).
     crypt: u8,
+    /// The block after its last refresh (aMule-org #2989).
+    block: Vec<u8>,
     /// Our buddy relays a callback's crypt fields (bit 12 of its hello's
     /// `CT_MOD_MISCOPTIONS`, aMule-org #2952).
     relays_crypt: bool,
@@ -156,6 +197,7 @@ impl Link {
             relays_crypt: false,
             natt_port: 0,
             crypt: 0,
+            block: Vec::new(),
         }
     }
 
@@ -359,6 +401,9 @@ pub struct Buddies {
     expected: Vec<Expected>,
     /// When a failure frame last went to each address.
     failures_sent: std::collections::HashMap<Ipv4Addr, Instant>,
+    /// The hints of the last [`HINT_AGAIN_WITHIN`]: a refresh that moves
+    /// the port or changes the block sends them again (aMule-org #2989).
+    recent_hints: Vec<RecentHint>,
     stats: BuddyStats,
     /// Bytes passed on to each served buddy in the minute that started
     /// then.
@@ -447,6 +492,7 @@ impl Buddies {
             callback_asks: Default::default(),
             expected: Vec::new(),
             failures_sent: Default::default(),
+            recent_hints: Vec::new(),
             stats: BuddyStats::default(),
             relay_minutes: Default::default(),
             crypt_fields: Vec::new(),
@@ -700,6 +746,47 @@ impl Buddies {
         if let Some(e) = self.expected.iter_mut().find(|e| e.user_hash == *user_hash) {
             e.udp_port = port;
         }
+    }
+
+    /// A refresh with its block (aMule-org #2989): [`Buddies::refresh`],
+    /// the block kept for the hints; a refresh that moves the port or
+    /// changes the block within [`HINT_AGAIN_WITHIN`] of a hint sends that
+    /// requester a second one with both.
+    pub fn refreshed(
+        &mut self,
+        user_hash: Md4Hash,
+        kad: SocketAddrV4,
+        transports: u8,
+        block: Vec<u8>,
+        now: Instant,
+    ) -> Vec<Action> {
+        let Some((port, _)) = self.refresh(user_hash, kad, transports) else {
+            return Vec::new();
+        };
+        let Some((l, _)) = self
+            .served
+            .iter_mut()
+            .find(|(l, _)| l.user_hash == user_hash)
+        else {
+            return Vec::new();
+        };
+        let changed = port != kad.port() || l.block != block;
+        l.block = block.clone();
+        self.recent_hints
+            .retain(|h| now.saturating_duration_since(h.at) < HINT_AGAIN_WITHIN);
+        if !changed {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for h in self
+            .recent_hints
+            .iter_mut()
+            .filter(|h| h.served == user_hash)
+        {
+            h.hint.udp = SocketAddrV4::new(*h.hint.udp.ip(), kad.port());
+            out.extend(h.actions(&block));
+        }
+        out
     }
 
     /// `RefreshServedBuddy` (aMule-org #2457): a node we serve repeated
@@ -1022,15 +1109,27 @@ impl Buddies {
             return Vec::new();
         }
         let rendezvous = Rendezvous::parse(ping);
+        // Its `0x03`: it reads the block after a hint (for us only).
+        let reads_block = ed2k_peer::natt::has_element(ping, ed2k_peer::natt::EXT_READS_HINT_BLOCK);
         let target = UInt128::from_be_bytes(buddy_id);
         let link = self
             .served
             .iter()
             .find(|(l, id)| l.up && same_buddy_id(target, *id))
-            .map(|(l, _)| (l.conn, l.transports, *l.addr.ip(), l.natt_port, l.crypt));
+            .map(|(l, _)| {
+                (
+                    l.conn,
+                    l.transports,
+                    *l.addr.ip(),
+                    l.natt_port,
+                    l.crypt,
+                    l.user_hash,
+                    l.block.clone(),
+                )
+            });
         let any_up = self.served.iter().any(|(l, _)| l.up);
         match link {
-            Some((conn, transports, served_ip, natt_port, crypt)) => {
+            Some((conn, transports, served_ip, natt_port, crypt, served_hash, block)) => {
                 let ping = match rendezvous {
                     Some(r) => {
                         let theirs = r.transports();
@@ -1085,13 +1184,20 @@ impl Buddies {
                         udp: SocketAddrV4::new(served_ip, natt_port),
                         options: (crypt & 0x07) | (transports & ed2k_peer::natt::transport::MASK),
                     };
-                    let obfuscate_for = (r.connect_options & 0x01 != 0).then_some(r.user_hash);
-                    for payload in [hint.to_datagram(), vec![0xC5, 0xA1]] {
-                        out.push(Action::SendUdp(crate::download_queue::UdpOut {
-                            to: from,
-                            payload,
-                            obfuscate_for,
-                        }));
+                    let recent = RecentHint {
+                        served: served_hash,
+                        to: from,
+                        hint,
+                        reads_block,
+                        v6: r.requester_udp6.is_some(),
+                        obfuscate_for: (r.connect_options & 0x01 != 0).then_some(r.user_hash),
+                        at: now,
+                    };
+                    out.extend(recent.actions(&block));
+                    self.recent_hints
+                        .retain(|h| now.saturating_duration_since(h.at) < HINT_AGAIN_WITHIN);
+                    if self.recent_hints.len() < 64 {
+                        self.recent_hints.push(recent);
                     }
                 }
                 out

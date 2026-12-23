@@ -223,6 +223,79 @@ fn ext_requester_udp6(mut d: &[u8]) -> Option<SocketAddrV6> {
     found
 }
 
+/// `kExtServedUdp6`: the served node's IPv6 UDP endpoint, in its block
+/// after a refresh and after an endpoint hint (aMule-org #2989).
+pub const EXT_SERVED_UDP6: u8 = 0x02;
+/// `kExtReadsHintBlock`: empty, in a rendezvous request: the requester
+/// reads a block after an endpoint hint. For the buddy only.
+pub const EXT_READS_HINT_BLOCK: u8 = 0x03;
+/// The most a served node's block takes after a hint (it goes over UDP
+/// to an address nobody verified).
+pub const MAX_SERVED_BLOCK: usize = 128;
+
+/// An IPv6 endpoint element, `<type><18><IPv6 16><port 2 LE>`.
+pub fn udp6_element(ty: u8, a: SocketAddrV6) -> Vec<u8> {
+    let mut v = vec![ty, 18];
+    v.extend_from_slice(&a.ip().octets());
+    v.extend_from_slice(&a.port().to_le_bytes());
+    v
+}
+
+/// A block's elements, `(type, value)`; `None` when one runs past the end
+/// or a lone byte ends it.
+pub fn elements(mut d: &[u8]) -> Option<Vec<(u8, &[u8])>> {
+    let mut out = Vec::new();
+    while !d.is_empty() {
+        let len = *d.get(1)? as usize;
+        let value = d.get(2..2 + len)?;
+        out.push((d[0], value));
+        d = &d[2 + len..];
+    }
+    Some(out)
+}
+
+/// The first usable IPv6 endpoint of type `ty` in a block (a global
+/// unicast with a nonzero port).
+pub fn udp6_of(block: &[u8], ty: u8) -> Option<SocketAddrV6> {
+    elements(block)?.into_iter().find_map(|(t, v)| {
+        if t != ty || v.len() != 18 {
+            return None;
+        }
+        let a = Ipv6Addr::from(<[u8; 16]>::try_from(&v[..16]).unwrap());
+        let port = u16::from_le_bytes([v[16], v[17]]);
+        usable_udp6(a, port).then(|| SocketAddrV6::new(a, port, 0, 0))
+    })
+}
+
+/// Whether a rendezvous ping's extension block has an element of type
+/// `ty` (its `0x03`, say).
+pub fn has_element(ping: &[u8], ty: u8) -> bool {
+    ping.get(17 + 40..)
+        .and_then(elements)
+        .is_some_and(|e| e.iter().any(|(t, _)| *t == ty))
+}
+
+/// The block a buddy appends to its hint (aMule-org #2989), from the
+/// served node's last refresh block: its `0x02` checked and first, only
+/// for a requester that named its own IPv6; elements of other types as
+/// received; the unknown ones dropped past [`MAX_SERVED_BLOCK`].
+pub fn hint_block(served: &[u8], requester_v6: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    if let (true, Some(a)) = (requester_v6, udp6_of(served, EXT_SERVED_UDP6)) {
+        out = udp6_element(EXT_SERVED_UDP6, a);
+    }
+    let rest: Vec<u8> = elements(served)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(t, _)| *t != EXT_SERVED_UDP6)
+        .flat_map(|(t, v)| [&[t, v.len() as u8][..], v].concat())
+        .collect();
+    if out.len() + rest.len() <= MAX_SERVED_BLOCK {
+        out.extend(rest);
+    }
+    out
+}
+
 /// The most unknown extension bytes a buddy passes on.
 pub const MAX_PASSED_EXTENSION: usize = 256;
 
@@ -250,7 +323,8 @@ pub fn unknown_elements(ping: &[u8]) -> Vec<u8> {
         let Some(element) = d.get(..2 + len as usize) else {
             return Vec::new();
         };
-        if element[0] != EXT_REQUESTER_UDP6 {
+        // Not the `0x01` rebuilt, nor the `0x03`, which is for the buddy.
+        if element[0] != EXT_REQUESTER_UDP6 && element[0] != EXT_READS_HINT_BLOCK {
             out.extend_from_slice(element);
         }
         d = &d[element.len()..];
@@ -540,6 +614,35 @@ mod tests {
         assert_eq!(key_frame_hash(&key), Some(Md4Hash([7; 16])));
         assert_eq!(key_frame_hash(&[0; 16]), None);
         assert_eq!(key_frame_hash(&[7; 15]), None);
+    }
+
+    /// aMule-org #2989: the served block after a hint, its `0x02` first
+    /// and only for a requester with IPv6, others as received, bounded.
+    #[test]
+    fn the_served_block_after_a_hint() {
+        let v6: SocketAddrV6 = "[2001:db8::5]:4672".parse().unwrap();
+        let other = vec![0x09, 2, 1, 2];
+        let served = [other.clone(), udp6_element(EXT_SERVED_UDP6, v6)].concat();
+        assert_eq!(udp6_of(&served, EXT_SERVED_UDP6), Some(v6));
+        assert_eq!(
+            hint_block(&served, true),
+            [udp6_element(EXT_SERVED_UDP6, v6), other.clone()].concat()
+        );
+        assert_eq!(hint_block(&served, false), other);
+        let big = [
+            udp6_element(EXT_SERVED_UDP6, v6),
+            vec![0x09, 120],
+            vec![0; 120],
+        ]
+        .concat();
+        assert_eq!(
+            hint_block(&big, true),
+            udp6_element(EXT_SERVED_UDP6, v6),
+            "the unknown dropped"
+        );
+        assert_eq!(hint_block(&[0x09], true), Vec::<u8>::new(), "malformed");
+        let local = udp6_element(EXT_SERVED_UDP6, "[fe80::1]:4672".parse().unwrap());
+        assert_eq!(hint_block(&local, true), Vec::<u8>::new(), "not global");
     }
 
     /// An endpoint hint round trip; a short one, another version, a zero

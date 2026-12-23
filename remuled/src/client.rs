@@ -3049,7 +3049,7 @@ pub async fn run(
                             // A rendezvous we act on: our refresh, so the
                             // buddy's next hint has our current port.
                             if let (Some(k), Some(b)) = (&kad_node, own_buddy) {
-                                k.handle.refresh_buddy(b).await;
+                                k.handle.refresh_buddy(b, our_served_block(udp_port.as_ref(), crate::natt::served_natt_transports(utp.is_some(), quic.is_some()), c.udp_port)).await;
                             }
                             // Its stream is the rendezvous our buddy
                             // forwarded (aMule-org #2975).
@@ -3257,7 +3257,7 @@ pub async fn run(
                     // #2457), keyed as its offer was; Kad keeps the 45 s gap.
                     (Report::OwnBuddyPinged, Some(k)) => {
                         if let Some(b) = own_buddy {
-                            k.handle.refresh_buddy(b).await;
+                            k.handle.refresh_buddy(b, our_served_block(udp_port.as_ref(), crate::natt::served_natt_transports(utp.is_some(), quic.is_some()), c.udp_port)).await;
                         }
                     }
                     (Report::BuddyLinked { serving: false, addr, kad_port }, _) => {
@@ -3604,9 +3604,9 @@ pub async fn run(
                         info!("[{:>5}s] Kad: buddy offer from {tcp}", start.elapsed().as_secs());
                         let _ = cmd.send(Command::BuddyOffer { tcp, kad_port, user_hash, connect_options });
                     }
-                    Some(KadEvent::BuddyRefresh { user_hash, kad, transports }) => {
+                    Some(KadEvent::BuddyRefresh { user_hash, kad, transports, block }) => {
                         debug!("[{:>5}s] Kad: buddy refresh from served node {kad}, NAT-T transports {transports:#04x}", start.elapsed().as_secs());
-                        let _ = cmd.send(Command::BuddyRefresh { user_hash, kad, transports });
+                        let _ = cmd.send(Command::BuddyRefresh { user_hash, kad, transports, block });
                     }
                     Some(KadEvent::BuddyRequest { buddy_id, user_hash, tcp, transports, udp_port }) => {
                         info!("[{:>5}s] Kad: buddy request from {tcp}, offered", start.elapsed().as_secs());
@@ -5661,6 +5661,19 @@ fn open_natt(
 }
 
 /// The CAPS options we answer with: what we serve.
+/// Our block after a refresh to our buddy (aMule-org #2989): our IPv6
+/// NAT-T source and UDP port as `0x02`, when we run a transport over it
+/// (none through a proxy, which hides that address).
+fn our_served_block(p: Option<&UdpPort>, served: u8, udp_port: u16) -> Vec<u8> {
+    match p.and_then(|p| p.natt_source_v6()).filter(|_| served != 0) {
+        Some(ip) => ed2k_peer::natt::udp6_element(
+            ed2k_peer::natt::EXT_SERVED_UDP6,
+            std::net::SocketAddrV6::new(ip, udp_port, 0, 0),
+        ),
+        None => Vec::new(),
+    }
+}
+
 fn caps_options(utp: bool, quic: bool) -> u8 {
     use ed2k_peer::natt::caps;
     (if utp { caps::UTP } else { 0 }) | (if quic { caps::QUIC } else { 0 })

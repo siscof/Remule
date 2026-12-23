@@ -1085,4 +1085,48 @@ fn a_buddy_hints_the_served_nodes_endpoint() {
     let a = b.relay_reask_from(asker, false, buddy_id.to_be_bytes(), &ask.ping(), t0);
     assert!(udps(&a).is_empty());
     assert_eq!(sent(&a).len(), 1, "still relayed");
+
+    // aMule-org #2989: the served block after the hint, for a requester
+    // whose request had a 0x03 (its 0x02 only for one that named its own
+    // IPv6); the 0x03 goes no further; a refresh within 3 s that moves
+    // the port hints again.
+    use ed2k_peer::natt::{udp6_element, EXT_READS_HINT_BLOCK, EXT_SERVED_UDP6};
+    let served6: std::net::SocketAddrV6 = "[2001:db8::50]:4672".parse().unwrap();
+    let block = udp6_element(EXT_SERVED_UDP6, served6);
+    let mut b = serving(40000);
+    let kad = SocketAddrV4::new(fw_ip, 40000);
+    assert!(b
+        .refreshed(fw.user_hash, kad, transport::UTP, block.clone(), t0)
+        .is_empty());
+    let v6ask = Rendezvous {
+        requester_udp6: Some("[2001:db8::9]:4672".parse().unwrap()),
+        ..ask
+    };
+    let mut ping = v6ask.ping();
+    ping.extend_from_slice(&[EXT_READS_HINT_BLOCK, 0]);
+    let a = b.relay_reask(asker, buddy_id.to_be_bytes(), &ping, t0);
+    let u = udps(&a);
+    assert_eq!(
+        &u[0].payload[2 + 56..],
+        &block[..],
+        "the 0x02 after the 56 bytes"
+    );
+    let [PeerPacket::ReaskCallbackTcp { ping: relayed, .. }] = &sent(&a)[..] else {
+        panic!()
+    };
+    assert_eq!(*relayed, v6ask.ping(), "no 0x03 passed on");
+    let moved = SocketAddrV4::new(fw_ip, 40001);
+    let t1 = t0 + std::time::Duration::from_secs(2);
+    let again = udps(&b.refreshed(fw.user_hash, moved, transport::UTP, block.clone(), t1));
+    assert_eq!(again.len(), 2);
+    assert_eq!(
+        EndpointHint::parse(&again[0].payload[2..]).unwrap().udp,
+        moved
+    );
+    let t2 = t0 + std::time::Duration::from_secs(4);
+    assert!(
+        b.refreshed(fw.user_hash, kad, transport::UTP, block, t2)
+            .is_empty(),
+        "past 3 s"
+    );
 }

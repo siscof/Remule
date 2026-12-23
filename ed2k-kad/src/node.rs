@@ -168,6 +168,8 @@ pub enum Event {
         user_hash: Md4Hash,
         kad: SocketAddrV4,
         transports: u8,
+        /// Its block after the 35 bytes, as received (aMule-org #2989).
+        block: Vec<u8>,
     },
     /// The UDP firewall test wants this node asked, over TCP
     /// (`DoRequestFirewallCheckUDP`): connect, say hello, send
@@ -668,7 +670,14 @@ impl Kad {
     /// endpoint, as its offer came from; aMule-org #2457): our `0x51`
     /// again, keyed with the key its `0x5A` carried; none without one, nor
     /// within [`BUDDY_REFRESH_GAP`] of our last `0x51`.
-    pub fn refresh_buddy(&mut self, kad: SocketAddrV4, now: u64) -> Option<Datagram> {
+    /// `block` follows the 35 bytes (aMule-org #2989: our IPv6 endpoint),
+    /// only here, never in a buddy search's `0x51`, which goes to strangers.
+    pub fn refresh_buddy(
+        &mut self,
+        kad: SocketAddrV4,
+        block: Vec<u8>,
+        now: u64,
+    ) -> Option<Datagram> {
         let key = *self.offer_keys.get(&kad)?;
         if self
             .last_find_buddy
@@ -682,8 +691,9 @@ impl Kad {
             buddy_id: self.cfg.kad_id ^ UInt128::new(u128::MAX),
             user_hash: UInt128::from_be_bytes(self.cfg.user_hash.0),
             tcp_port: self.cfg.tcp_port,
-            connect_options: (self.natt_transports != 0)
-                .then_some((self.connect_options & 0x07) | self.natt_transports),
+            // The options byte always, so a block can follow it.
+            connect_options: Some((self.connect_options & 0x07) | self.natt_transports),
+            block,
         };
         Some(self.packet(&p, kad, 0, None, key, now))
     }
@@ -1282,6 +1292,7 @@ impl Kad {
                 self.last_find_buddy = Some(now);
                 self.send_to_contact(
                     &KadPacket::FindBuddyReq {
+                        block: Vec::new(),
                         buddy_id: search_target,
                         user_hash: UInt128::from_be_bytes(self.cfg.user_hash.0),
                         tcp_port: self.cfg.tcp_port,
@@ -2131,6 +2142,7 @@ impl Kad {
                 user_hash,
                 tcp_port,
                 connect_options,
+                block,
             } => {
                 // A node we serve repeats its request as a refresh, keyed
                 // so the IP is proven: no slot or firewall rule applies,
@@ -2146,6 +2158,7 @@ impl Kad {
                         user_hash: hash,
                         kad: from,
                         transports: connect_options.unwrap_or(0) & 0xC0,
+                        block,
                     });
                     return;
                 }

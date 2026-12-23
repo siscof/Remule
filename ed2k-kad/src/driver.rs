@@ -90,7 +90,7 @@ enum Command {
     StoreNotesCount(oneshot::Sender<usize>),
     Bootstrap(SocketAddrV4),
     FirewallAck(Ipv4Addr),
-    RefreshBuddy(SocketAddrV4),
+    RefreshBuddy(SocketAddrV4, Vec<u8>),
     FirewalledAck(SocketAddrV4),
     StopSearch(u32),
     /// Whether the lookup may be widened again; None when it is gone.
@@ -373,9 +373,10 @@ impl KadHandle {
         let _ = self.cmd.send(Command::Bootstrap(to)).await;
     }
 
-    /// [`Kad::refresh_buddy`]: our refresh to the buddy at `kad`.
-    pub async fn refresh_buddy(&self, kad: SocketAddrV4) {
-        let _ = self.cmd.send(Command::RefreshBuddy(kad)).await;
+    /// [`Kad::refresh_buddy`]: our refresh to the buddy at `kad`, `block`
+    /// after it.
+    pub async fn refresh_buddy(&self, kad: SocketAddrV4, block: Vec<u8>) {
+        let _ = self.cmd.send(Command::RefreshBuddy(kad, block)).await;
     }
 
     /// `OP_KAD_FWTCPCHECK_ACK` came from `ip` over TCP (see [`Kad::firewall_ack`]).
@@ -555,8 +556,8 @@ async fn run(
                         let d = kad.bootstrap(to, t);
                         socket.send(vec![d]).await;
                     }
-                    Command::RefreshBuddy(kad_ep) => {
-                        if let Some(d) = kad.refresh_buddy(kad_ep, t) {
+                    Command::RefreshBuddy(kad_ep, block) => {
+                        if let Some(d) = kad.refresh_buddy(kad_ep, block, t) {
                             socket.send(vec![d]).await;
                         }
                     }

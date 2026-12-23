@@ -290,6 +290,8 @@ pub enum Command {
         user_hash: Md4Hash,
         kad: SocketAddrV4,
         transports: u8,
+        /// Its block after the 35 bytes (aMule-org #2989).
+        block: Vec<u8>,
     },
     /// A callback request for a buddy came over Kad
     /// (`ed2k_kad::Event::CallbackRequest`).
@@ -1709,9 +1711,8 @@ pub async fn run_with(
                         buddies.note_request_port(&user_hash, udp_port);
                         a
                     }
-                    Some(Command::BuddyRefresh { user_hash, kad, transports }) => {
-                        buddies.refresh(user_hash, kad, transports);
-                        Vec::new()
+                    Some(Command::BuddyRefresh { user_hash, kad, transports, block }) => {
+                        buddies.refreshed(user_hash, kad, transports, block, now)
                     }
                     Some(Command::ServerCallback { addr, user_hash, crypt_options }) => {
                         match (uploader.as_mut(), server_callback(&queue, addr, user_hash, crypt_options, now)) {

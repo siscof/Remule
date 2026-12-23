@@ -540,8 +540,8 @@ fn rendezvous_requests_through_a_buddy() {
         tail: Some((Ipv4Addr::new(203, 0, 113, 9), 4672, 1)),
         requester_udp6: None,
     };
-    // Shared uTP: passed on, rebuilt (the extension block after the tail
-    // is not copied).
+    // Shared uTP: passed on, rebuilt (a `0x01` element that is not an
+    // IPv6 endpoint is dropped).
     let mut b = serving(natt::transport::UTP);
     let mut ping = r(0x81).ping();
     ping.extend_from_slice(&[0x01, 0x02, 0xAA, 0xBB]);
@@ -566,6 +566,16 @@ fn rendezvous_requests_through_a_buddy() {
             from: asker,
             ping: v6.ping()
         }]
+    );
+    // An element of a type we do not know is passed on as received, after
+    // the rebuilt `0x01` (aMule-org #2936).
+    let mut b = serving(natt::transport::UTP);
+    let mut ping = v6.ping();
+    ping.extend_from_slice(&[0x07, 0x02, 0xAA, 0xBB]);
+    let a = b.relay_reask(asker, buddy_id.to_be_bytes(), &ping, t0);
+    assert_eq!(
+        sent(&a),
+        vec![PeerPacket::ReaskCallbackTcp { from: asker, ping }]
     );
     // The served node declared none: passed on as before.
     let mut b = serving(0);

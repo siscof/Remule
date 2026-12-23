@@ -174,6 +174,41 @@ fn ext_requester_udp6(mut d: &[u8]) -> Option<SocketAddrV6> {
     found
 }
 
+/// The most unknown extension bytes a buddy passes on.
+pub const MAX_PASSED_EXTENSION: usize = 256;
+
+/// The elements of a rendezvous ping's extension block that are not ours
+/// to check (any type but `0x01`), as received, for a buddy to pass on
+/// after the `0x01` it rebuilt (aMule-org #2936): empty when the ping has
+/// no tail, or its block is malformed or past
+/// [`MAX_PASSED_EXTENSION`] bytes. The served node checks them.
+pub fn unknown_elements(ping: &[u8]) -> Vec<u8> {
+    let Some(mut d) = ping.get(17 + 40..) else {
+        return Vec::new();
+    };
+    if ping.len() < 50
+        || ping[..16] != [0; 16]
+        || ping[16] != RENDEZVOUS
+        || d.len() > MAX_PASSED_EXTENSION
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    while !d.is_empty() {
+        let Some(&len) = d.get(1) else {
+            return Vec::new();
+        };
+        let Some(element) = d.get(..2 + len as usize) else {
+            return Vec::new();
+        };
+        if element[0] != EXT_REQUESTER_UDP6 {
+            out.extend_from_slice(element);
+        }
+        d = &d[element.len()..];
+    }
+    out
+}
+
 impl Rendezvous {
     /// The ping (the bytes after the buddy ID) when it is a rendezvous
     /// request; the extension block after the tail is not read.
@@ -452,6 +487,25 @@ mod tests {
             None,
             "past the end voids it"
         );
+        // Unknown elements, as received, for the buddy to pass on.
+        let unknown = [vec![0x07, 1, 9], vec![0x09, 0]].concat();
+        let full = [
+            tail_only.clone(),
+            el(1, "2001:db8::5", 4672),
+            unknown.clone(),
+        ]
+        .concat();
+        assert_eq!(unknown_elements(&full), unknown);
+        assert_eq!(
+            unknown_elements(&[full.clone(), vec![0x09]].concat()),
+            Vec::<u8>::new(),
+            "malformed"
+        );
+        let big = [tail_only.clone(), vec![0x07, 255], vec![0; 255]].concat();
+        assert_eq!(unknown_elements(&big), Vec::<u8>::new(), "past 256 bytes");
+        let at_most = [tail_only.clone(), vec![0x07, 254], vec![0; 254]].concat();
+        assert_eq!(unknown_elements(&at_most).len(), 256);
+        assert_eq!(unknown_elements(&tail_only), Vec::<u8>::new());
         let f = handoff_frame(7, Md4Hash([3; 16]), 0xC1, 4662, Some(*v6.ip()));
         assert_eq!(&f[..4], &[0xB2, 0x11, 1, 0x07]);
         assert_eq!(f.len(), 2 + 41);

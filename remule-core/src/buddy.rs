@@ -1002,7 +1002,13 @@ impl Buddies {
                             );
                         }
                         self.stats.rendezvous_relayed += 1;
-                        r.ping()
+                        // Rebuilt, the elements we do not know passed on
+                        // as received (aMule-org #2936).
+                        let mut rebuilt = r.ping();
+                        if r.tail.is_some() {
+                            rebuilt.extend(ed2k_peer::natt::unknown_elements(ping));
+                        }
+                        rebuilt
                     }
                     None => ping.to_vec(),
                 };

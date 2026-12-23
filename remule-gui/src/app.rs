@@ -2200,10 +2200,10 @@ impl App {
                 ui.menu_button(
                     format!(
                         "Up: {}{}{}  Down: {}{}{}",
-                        crate::fmt::speed(s.ul_speed),
+                        crate::fmt::rate(s.ul_speed),
                         overhead_suffix(overhead, s.ul_overhead),
                         limit_suffix(s.ul_limit),
-                        crate::fmt::speed(s.dl_speed),
+                        crate::fmt::rate(s.dl_speed),
                         overhead_suffix(overhead, s.dl_overhead),
                         limit_suffix(s.dl_limit)
                     ),
@@ -2763,19 +2763,10 @@ fn window_title(unread: usize, rates_at: u8, rates: Option<String>, version: boo
 }
 
 /// The rates (bytes a second) as aMule's title shows them: KiB/s, MiB/s
-/// from 1 MiB/s, no unit for nothing.
+/// from 1 MiB/s, a unit at nothing too (aMule-org #2478).
 fn title_rates(up: u64, down: u64) -> String {
-    let one = |b: u64| {
-        let k = b as f64 / 1024.0;
-        if k >= 1024.0 {
-            format!("{:.1} MiB/s", k / 1024.0)
-        } else if k > 0.0 {
-            format!("{k:.1} KiB/s")
-        } else {
-            "0.0".to_owned()
-        }
-    };
-    format!("Up: {} | Down: {}", one(up), one(down))
+    use crate::fmt::rate;
+    format!("Up: {} | Down: {}", rate(up), rate(down))
 }
 
 #[cfg(test)]
@@ -3136,7 +3127,7 @@ mod title_tests {
         );
         let r = super::title_rates(2048, 3 * 1024 * 1024);
         assert_eq!(r, "Up: 2.0 KiB/s | Down: 3.0 MiB/s");
-        assert_eq!(super::title_rates(0, 0), "Up: 0.0 | Down: 0.0");
+        assert_eq!(super::title_rates(0, 0), "Up: 0.0 KiB/s | Down: 0.0 KiB/s");
         assert_eq!(
             super::window_title(0, 1, Some(r.clone()), false),
             format!("remule -- {r}")

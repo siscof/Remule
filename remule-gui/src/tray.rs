@@ -152,8 +152,8 @@ pub fn status(
             kad.into(),
             format!(
                 "Download: {}  Upload: {}",
-                crate::fmt::speed(s.dl_speed),
-                crate::fmt::speed(s.ul_speed)
+                crate::fmt::rate(s.dl_speed),
+                crate::fmt::rate(s.ul_speed)
             ),
         ],
     }
@@ -812,7 +812,7 @@ mod tests {
         assert_eq!(t.title, "remule-gui — box");
         assert!(t.lines[0].starts_with("eD2k: HighID"));
         assert_eq!(t.lines[1], "Kad: connected");
-        assert!(t.lines[2].starts_with(&format!("Download: {}", crate::fmt::speed(2048))));
+        assert!(t.lines[2].starts_with(&format!("Download: {}", crate::fmt::rate(2048))));
         // Connected: Disconnect offered; no daemon: neither.
         assert_eq!(t.online, Some(true));
         assert_eq!(status(None, "h", "", &me).online, None);

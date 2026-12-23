@@ -206,6 +206,10 @@ const UNDERFILL_FOR: Duration = Duration::from_secs(5);
 const UNDERFILL_PACING: Duration = Duration::from_secs(2);
 /// `kUnderfillSlotPercent`: below this share of the limit, underfilled.
 const UNDERFILL_PERCENT: u64 = 95;
+/// The seconds the underfill rate is averaged over
+/// (`s_underfillUploadRate`, a 5-second `CPreciseRateCounter`,
+/// aMule-org #2914).
+const UNDERFILL_WINDOW: usize = 5;
 
 /// The queue.
 #[derive(Debug, Default)]
@@ -224,9 +228,9 @@ pub struct UploadQueue {
     transferred_up: HashMap<Md4Hash, u64>,
     /// The bytes sent in the second under way, since its start.
     second: Option<(Instant, u64)>,
-    /// The upload rate over the last whole second, bytes/s
-    /// (`GetDisplayUploadRate`).
-    rate_1s: u64,
+    /// The bytes sent in each of the last whole seconds, oldest first, at
+    /// most [`UNDERFILL_WINDOW`] of them (`s_underfillUploadRate`).
+    last_seconds: std::collections::VecDeque<u64>,
     /// Since when the upload is below the limit (`m_underfillSince`).
     underfill_since: Option<Instant>,
 }
@@ -298,32 +302,46 @@ impl UploadQueue {
         n.min(MAX_UP_CLIENTS_ALLOWED) as usize
     }
 
-    /// The rate over the last whole second, the second under way rolled
-    /// over first when it is done.
+    /// The second under way rolled over once it is done: its bytes kept,
+    /// and a second each for those that passed with nothing sent.
     fn roll_second(&mut self, now: Instant) {
         let Some((start, bytes)) = self.second else {
             self.second = Some((now, 0));
             return;
         };
-        let elapsed = now.saturating_duration_since(start);
-        if elapsed >= Duration::from_secs(2) {
-            self.rate_1s = 0;
-            self.second = Some((now, 0));
-        } else if elapsed >= Duration::from_secs(1) {
-            self.rate_1s = bytes;
-            self.second = Some((now, 0));
+        let elapsed = now.saturating_duration_since(start).as_secs();
+        if elapsed == 0 {
+            return;
+        }
+        self.last_seconds.push_back(bytes);
+        for _ in 1..elapsed.min(UNDERFILL_WINDOW as u64) {
+            self.last_seconds.push_back(0);
+        }
+        while self.last_seconds.len() > UNDERFILL_WINDOW {
+            self.last_seconds.pop_front();
+        }
+        self.second = Some((now, 0));
+    }
+
+    /// `GetUnderfillUploadRate`: the bytes a second over the last five
+    /// whole seconds (fewer at the start), which a single burst cannot
+    /// lift above the limit's 95% as the last second alone could.
+    fn underfill_rate(&self) -> u64 {
+        match self.last_seconds.len() {
+            0 => 0,
+            n => self.last_seconds.iter().sum::<u64>() / n as u64,
         }
     }
 
     /// `IsUploadRateUnderfilled`: a limit of at least
-    /// [`SLOT_SCALING_MIN_UPLOAD`] (none never is), and the last second's
-    /// upload below 95% of it.
+    /// [`SLOT_SCALING_MIN_UPLOAD`] (none never is), and the upload of the
+    /// last five seconds below 95% of it.
     fn underfilled(&self) -> bool {
         let cap = self.config.max_upload_kbps;
         if cap < SLOT_SCALING_MIN_UPLOAD {
             return false;
         }
-        self.rate_1s * 100 < u64::from(cap) * 1024 * UNDERFILL_PERCENT
+        self.underfill_rate() * 100 < u64::from(cap) * 1024 * UNDERFILL_PERCENT
     }
 
     /// `UnderfillHasRoom`: extra slots on, underfilled, and fewer slots
@@ -673,9 +691,10 @@ impl UploadQueue {
         self.waiting
             .retain(|w| now.saturating_duration_since(w.last_request) <= purge);
         let mut out = Vec::new();
-        // `UpdateUnderfillState`
+        // `UpdateUnderfillState`: counted only while every base slot is
+        // held (aMule-org #2914), so free base slots are filled first.
         self.roll_second(now);
-        if !self.underfilled() {
+        if !self.underfilled() || self.slots.len() < self.max_slots(rate) {
             self.underfill_since = None;
         } else if self.underfill_since.is_none() {
             self.underfill_since = Some(now);

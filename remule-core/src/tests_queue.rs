@@ -3973,7 +3973,7 @@ fn a_firewalled_kad_source_is_asked_for_a_rendezvous() {
     let kad = |crypt| SourceResult {
         user_hash: Md4Hash([0x66; 16]),
         source_type: 3,
-        ip: Ipv4Addr::new(192, 0, 2, 66),
+        ip: Ipv4Addr::new(198, 51, 100, 66),
         tcp_port: 4662,
         udp_port: 4672,
         buddy_ip: Ipv4Addr::new(198, 51, 100, 1),
@@ -4010,7 +4010,7 @@ fn a_firewalled_kad_source_is_asked_for_a_rendezvous() {
         r,
         vec![Report::KadRendezvous {
             user_hash: Md4Hash([0x66; 16]),
-            udp: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 66), 4672),
+            udp: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 66), 4672),
             crypt: 0x01,
             buddy: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 4672),
             buddy_id: UInt128::new(0x77).to_be_bytes(),
@@ -4021,7 +4021,7 @@ fn a_firewalled_kad_source_is_asked_for_a_rendezvous() {
     assert!(asks(0x41, 0x80).1.is_empty(), "QUIC only");
     assert!(asks(0x81, 0).1.is_empty(), "no NAT-T of ours");
     let now = Instant::now();
-    let at: SocketAddr = "192.0.2.66:4672".parse().unwrap();
+    let at: SocketAddr = "198.51.100.66:4672".parse().unwrap();
     let a = q.dial_kad_source(Md4Hash([0x66; 16]), at, 0x01, now);
     let [Action::ConnectUtp {
         conn: first,
@@ -4033,7 +4033,7 @@ fn a_firewalled_kad_source_is_asked_for_a_rendezvous() {
         panic!("{a:?}")
     };
     assert_eq!((addr, k), (at, Md4Hash([0x66; 16])));
-    let moved: SocketAddr = "192.0.2.66:40000".parse().unwrap();
+    let moved: SocketAddr = "198.51.100.66:40000".parse().unwrap();
     let a = q.dial_kad_source(Md4Hash([0x66; 16]), moved, 0x01, now);
     assert!(
         matches!(a[..], [Action::Close { conn }, Action::ConnectUtp { addr, .. }] if conn == first && addr == moved),
@@ -4093,7 +4093,7 @@ fn the_direct_natt_path() {
     let kad = |crypt| SourceResult {
         user_hash: Md4Hash([0x66; 16]),
         source_type: 6,
-        ip: Ipv4Addr::new(192, 0, 2, 6),
+        ip: Ipv4Addr::new(198, 51, 100, 6),
         tcp_port: 4662,
         udp_port: 4672,
         buddy_ip: Ipv4Addr::UNSPECIFIED,
@@ -4127,7 +4127,7 @@ fn the_direct_natt_path() {
         asks(0x89),
         vec![Report::DirectNatt {
             user_hash: Md4Hash([0x66; 16]),
-            udp: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 6), 4672),
+            udp: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 6), 4672),
             crypt: 0x01,
             transports: 0x80,
         }]
@@ -4152,7 +4152,7 @@ fn a_stray_file_not_found_keeps_a_natt_source() {
     let src = SourceResult {
         user_hash: Md4Hash([0x66; 16]),
         source_type: 3,
-        ip: Ipv4Addr::new(192, 0, 2, 66),
+        ip: Ipv4Addr::new(198, 51, 100, 66),
         tcp_port: 4662,
         udp_port: 4672,
         buddy_ip: Ipv4Addr::new(198, 51, 100, 1),
@@ -4164,7 +4164,7 @@ fn a_stray_file_not_found_keeps_a_natt_source() {
     q.add_source(h.ed2k, Endpoint::from_kad(&src).unwrap(), Origin::Kad, now);
     q.tick(now);
     q.udp_packet(
-        SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 66), 40000),
+        SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 66), 40000),
         &[0xC5, 0x92],
         now,
     );

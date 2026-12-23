@@ -4565,6 +4565,9 @@ impl App {
         self.search_results.clear();
         self.queued_here.clear();
         self.search.running = true;
+        // Until this one is known, a late "finished" of the search it
+        // replaces is not this one's (aMule-org #2807).
+        self.search_replaced = self.search_progress.id;
         self.search_tab = 0;
         self.more_exhausted.remove(&0);
         let params = SearchParams {
@@ -4807,6 +4810,9 @@ impl App {
                     self.search_results.clear();
                     self.queued_here.clear();
                     self.search.running = true;
+                    // Until this one is known, a late "finished" of the search it
+                    // replaces is not this one's (aMule-org #2807).
+                    self.search_replaced = self.search_progress.id;
                     self.search_tab = 0;
                     self.more_exhausted.remove(&0);
                     // Kept for the tab it becomes (at most a few waiting).

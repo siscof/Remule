@@ -904,6 +904,8 @@ pub struct App {
 
     pub search_results: Vec<SearchResult>,
     pub search_progress: SearchProgress,
+    /// The search a new one replaced, while the new one's ID is not known.
+    pub search_replaced: Option<u32>,
     pub search_table: TableState,
     pub search: SearchForm,
     /// `GetSearchForm`: the form each search tab was started from, by its
@@ -934,6 +936,21 @@ pub fn assign_tab_forms(
         }
     }
     forms.retain(|id, _| tabs.iter().any(|x| x.id == *id));
+}
+
+/// Whether the search started is still running after progress `p`: a
+/// finished one ends it, but not the progress of the search it replaced,
+/// which a poll already under way can still bring (aMule-org #2807:
+/// Search came back while the new search ran). Progress of another search
+/// tells the new one is known.
+pub fn still_running(running: bool, p: &SearchProgress, replaced: &mut Option<u32>) -> bool {
+    if p.id.is_some() && p.id == *replaced {
+        return running;
+    }
+    if p.id.is_some() {
+        *replaced = None;
+    }
+    running && !p.finished
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1151,6 +1168,7 @@ impl App {
             new_friend_hash: String::new(),
             search_results: Vec::new(),
             search_progress: SearchProgress::default(),
+            search_replaced: None,
             search_table: TableState::sorted_by(2, true),
             tab_forms: Default::default(),
             pending_forms: Vec::new(),
@@ -1518,7 +1536,8 @@ impl App {
                     if let (Some(id), Some(b)) = (p.id, p.browse) {
                         self.browse_states.insert(id, b);
                     }
-                    self.search.running = !p.finished && self.search.running;
+                    self.search.running =
+                        still_running(self.search.running, &p, &mut self.search_replaced);
                     self.search_table
                         .retain(|id| r.iter().any(|x| u64::from(x.ecid) == id));
                     self.search_results = r;
@@ -3071,5 +3090,39 @@ mod search_form_tests {
         super::assign_tab_forms(&mut pending, &mut forms, &[tab(8, "film")]);
         assert!(!forms.contains_key(&7), "gone");
         assert_eq!(forms[&8].extension, "avi");
+    }
+}
+
+#[cfg(test)]
+mod search_running_tests {
+    use super::still_running;
+    use remule_ec::model::SearchProgress;
+
+    /// aMule-org #2807: the old search's late "finished" leaves the new one
+    /// running; the new one's own "finished" ends it.
+    #[test]
+    fn a_late_finish_of_the_replaced_search_does_not_end_the_new_one() {
+        let progress = |id, finished| SearchProgress {
+            id,
+            finished,
+            ..Default::default()
+        };
+        let mut replaced = Some(5);
+        assert!(still_running(true, &progress(Some(5), true), &mut replaced));
+        assert!(still_running(
+            true,
+            &progress(Some(6), false),
+            &mut replaced
+        ));
+        assert_eq!(replaced, None, "the new search is known");
+        assert!(!still_running(
+            true,
+            &progress(Some(6), true),
+            &mut replaced
+        ));
+        // A daemon without search IDs: as before.
+        let mut none = None;
+        assert!(!still_running(true, &progress(None, true), &mut none));
+        assert!(!still_running(false, &progress(None, false), &mut none));
     }
 }

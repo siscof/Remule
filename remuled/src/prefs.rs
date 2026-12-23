@@ -1102,6 +1102,14 @@ const ROWS: &[Row] = &[
         I(128),
         Rw,
     ),
+    row(
+        TWEAKS,
+        EC_TAG_CORETW_KAD_MAX_SERVED_BUDDIES,
+        Int,
+        "/eMule/KadMaxServedBuddies",
+        I(8),
+        Rw,
+    ),
     conv(
         row(
             TWEAKS,
@@ -1886,6 +1894,8 @@ impl PrefStore {
             extra_upload_slots: self.int(EC_TAG_CONN_EXTRA_UPLOAD_SLOTS) != 0,
             max_sources_per_file: usize::from(self.int(EC_TAG_CONN_MAX_FILE_SOURCES) as u16),
             max_connections: usize::from(self.int(EC_TAG_CONN_MAX_CONN) as u16),
+            max_served_buddies: self.int(EC_TAG_CORETW_KAD_MAX_SERVED_BUDDIES).clamp(4, 16)
+                as usize,
             max_conn_per_five: usize::from(self.int(EC_TAG_CORETW_MAX_CONN_PER_FIVE) as u16),
             start_next_file: self.int(EC_TAG_FILES_START_NEXT_PAUSED) != 0,
             start_next_same_cat: self.int(EC_TAG_FILES_RESUME_SAME_CAT) != 0,
@@ -2309,6 +2319,8 @@ impl PrefStore {
                     (EC_TAG_CORETW_KAD_MAX_SEARCHES, Val::I(n)) => Val::I(n.clamp(5, 50)),
                     // `SetWriteBufferLimitMiB`
                     (EC_TAG_CORETW_WRITE_BUFFER_LIMIT_MIB, Val::I(n)) => Val::I(n.clamp(1, 1024)),
+                    // `SetKadMaxServedBuddies`: 4 to 16.
+                    (EC_TAG_CORETW_KAD_MAX_SERVED_BUDDIES, Val::I(n)) => Val::I(n.clamp(4, 16)),
                     (EC_TAG_CORETW_KAD_REASK_MS, Val::I(ms)) => {
                         Val::I((ms / 60000).clamp(30, 60) * 60000)
                     }

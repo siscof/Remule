@@ -357,6 +357,8 @@ pub struct Tuning {
     pub max_sources_per_file: usize,
     /// `MaxConnections`: connections at once.
     pub max_connections: usize,
+    /// `KadMaxServedBuddies`: firewalled nodes served as their Kad buddy.
+    pub max_served_buddies: usize,
     /// `MaxConnectionsPerFiveSeconds`: connections opened in five seconds.
     pub max_conn_per_five: usize,
     /// `StartNextFile`: a completed or cancelled download resumes a paused
@@ -403,6 +405,7 @@ impl Default for Tuning {
             queue_size: 5000,
             max_sources_per_file: 300,
             max_connections: 500,
+            max_served_buddies: crate::buddy::DEFAULT_MAX_SERVED,
             max_conn_per_five: 50,
             start_next_file: false,
             start_next_same_cat: false,
@@ -940,6 +943,10 @@ pub async fn run_with(
         }),
     );
     let mut buddies = Buddies::new(queue.config().ours.clone());
+    let _ = buddies.set_max_served(crate::buddy::effective_served_limit(
+        queue.config().max_served_buddies,
+        queue.config().max_connections,
+    ));
     let mut udp_checks = UdpChecks::new(queue.config().ours.clone());
     let mut chat = crate::chat::Chat::new(config.chat.clone());
     if let Some(up) = uploader.as_mut() {
@@ -1445,7 +1452,10 @@ pub async fn run_with(
                         chat.set_prefs(t.chat.clone());
                         buddies.set_ours(queue.config().ours.clone());
                         udp_checks.set_ours(queue.config().ours.clone());
-                        Vec::new()
+                        buddies.set_max_served(crate::buddy::effective_served_limit(
+                            t.max_served_buddies,
+                            t.max_connections,
+                        ))
                     }
                     Some(Command::SetCategoryDirs(dirs)) => {
                         queue.set_category_dirs(dirs);

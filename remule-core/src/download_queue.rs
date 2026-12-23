@@ -412,6 +412,8 @@ pub struct QueueConfig {
     pub category_dirs: Vec<PathBuf>,
     /// Connections at once.
     pub max_connections: usize,
+    /// `KadMaxServedBuddies`: firewalled nodes served as their Kad buddy.
+    pub max_served_buddies: usize,
     /// New connections per tick (aMule: `MAXCONPER5SEC` in five seconds).
     pub max_new_per_tick: usize,
     /// `MaxConnectionsPerFiveSeconds`: connections opened in each five
@@ -519,6 +521,7 @@ impl QueueConfig {
             incoming,
             category_dirs: Vec::new(),
             max_connections: 50,
+            max_served_buddies: crate::buddy::DEFAULT_MAX_SERVED,
             max_new_per_tick: 10,
             max_conn_per_five: 50,
             max_sources_per_file: 300,
@@ -1362,6 +1365,7 @@ impl DownloadQueue {
     pub fn set_tuning(&mut self, t: &crate::downloader::Tuning) {
         self.config.max_sources_per_file = t.max_sources_per_file;
         self.config.max_connections = t.max_connections;
+        self.config.max_served_buddies = t.max_served_buddies;
         self.config.max_conn_per_five = t.max_conn_per_five;
         self.config.reask = t.reask;
         self.config.start_next_file = t.start_next_file;

@@ -176,6 +176,9 @@ pub struct ClientConfig {
     pub kad_reask: Duration,
     /// `KadMaxSourceSearches`: Kad source searches running at once.
     pub kad_max_searches: usize,
+    /// `KadMaxServedBuddies`: firewalled nodes we serve as their Kad
+    /// buddy, 4 to 16 (aMule-org #2457).
+    pub max_served_buddies: usize,
     /// `ServerKeepAliveTimeout`: the server is pinged after this long
     /// without sending it anything (zero: never).
     pub server_keepalive: Duration,
@@ -1804,6 +1807,7 @@ pub async fn run(
     })));
     qc.min_free = c.min_free_space;
     qc.max_connections = c.max_connections;
+    qc.max_served_buddies = c.max_served_buddies;
     qc.max_sources_per_file = c.max_sources_per_file;
     qc.drop_slow_sources = c.drop_slow_sources;
     qc.identity = c.sec_ident.then(|| c.identity.clone());

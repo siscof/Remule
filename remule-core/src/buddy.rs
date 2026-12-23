@@ -33,6 +33,16 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 pub const DEFAULT_MAX_SERVED: usize = 8;
 pub const MIN_SERVED: usize = 4;
 pub const MAX_SERVED: usize = 16;
+/// `EffectiveServedBuddyLimit`: the `KadMaxServedBuddies` setting, 4 to
+/// 16, capped at a tenth of `MaxConnections` since each served node holds
+/// a connection; never fewer than one, the stock count.
+pub fn effective_served_limit(setting: usize, max_connections: usize) -> usize {
+    setting
+        .clamp(MIN_SERVED, MAX_SERVED)
+        .min(max_connections / 10)
+        .max(1)
+}
+
 /// `PingInterval`
 pub const PING_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// `IncomingPingInterval`: pings answered at most this often.
@@ -384,11 +394,11 @@ impl Buddies {
         self.served.len() + self.expected.len() >= self.max_served
     }
 
-    /// `KadMaxServedBuddies`: how many firewalled nodes we serve at once,
-    /// 4 to 16 (aMule-org #2457). Links past a lowered limit stay until
+    /// How many firewalled nodes we serve at once, at least one
+    /// ([`effective_served_limit`]). Links past a lowered limit stay until
     /// they end.
     pub fn set_max_served(&mut self, n: usize) -> Vec<Action> {
-        self.max_served = n.clamp(MIN_SERVED, MAX_SERVED);
+        self.max_served = n.max(1);
         self.full_changed()
     }
 

@@ -63,6 +63,22 @@ fn set(s: &mut PrefStore, page: Tag) -> Packet {
     )
 }
 
+/// `KadMaxServedBuddies` reaches the queues, held to 4..16 (aMule-org
+/// #2457).
+#[test]
+fn kad_max_served_buddies_is_read_within_its_range() {
+    let d = TempDir::new("served-buddies");
+    for (conf, want) in [
+        ("", 8),
+        ("KadMaxServedBuddies=12\n", 12),
+        ("KadMaxServedBuddies=99\n", 16),
+        ("KadMaxServedBuddies=1\n", 4),
+    ] {
+        let s = store(&d.0, &format!("[eMule]\n{conf}"));
+        assert_eq!(s.tuning().max_served_buddies, want, "{conf:?}");
+    }
+}
+
 /// With no folder in `allowed-remote-dirs.dat` the daemon names the file
 /// at startup (aMule-org #2172); comments alone list none.
 #[test]

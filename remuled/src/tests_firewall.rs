@@ -352,6 +352,7 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         server_keepalive: Duration::ZERO,
         kad_reask: Duration::from_secs(30 * 60),
         kad_max_searches: 30,
+        max_served_buddies: 8,
         new_auto_up: true,
         reachable: false,
         allow_lan: true,

@@ -676,6 +676,8 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         kad_max_searches: crate::client::kad_max_searches(
             conf_int(&conf, "/eMule/KadMaxSourceSearches").map_or(30, |n| n.max(0) as u64),
         ),
+        max_served_buddies: conf_int(&conf, "/eMule/KadMaxServedBuddies")
+            .map_or(8, |n| n.clamp(4, 16) as usize),
         kad_reask: crate::client::kad_reask(
             conf_int(&conf, "/eMule/KadSourceReaskMinutes").map_or(30, |m| m.max(0) as u64),
         ),

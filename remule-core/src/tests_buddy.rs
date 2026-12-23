@@ -304,6 +304,19 @@ fn offers_expire_and_one_ip_has_one() {
     assert_eq!(b.view(t1).served_now, 2);
 }
 
+/// `EffectiveServedBuddyLimit`: the setting in its range, at most a tenth
+/// of the connection limit, at least one.
+#[test]
+fn the_served_buddy_limit_follows_the_connection_limit() {
+    use crate::buddy::effective_served_limit as limit;
+    assert_eq!(limit(8, 500), 8);
+    assert_eq!(limit(16, 500), 16);
+    assert_eq!(limit(99, 500), 16);
+    assert_eq!(limit(1, 500), 4);
+    assert_eq!(limit(8, 40), 4);
+    assert_eq!(limit(8, 5), 1);
+}
+
 /// Up to `KadMaxServedBuddies` nodes are served, offers counted against
 /// the free slots; Kad is told when they are all taken, and when one frees
 /// (aMule-org #2457).
@@ -320,8 +333,7 @@ fn buddy_slots_fill_and_free() {
             })
             .collect::<Vec<_>>()
     };
-    assert!(full(&b.set_max_served(99)).is_empty());
-    assert!(full(&b.set_max_served(1)).is_empty(), "clamped to 4");
+    assert!(full(&b.set_max_served(4)).is_empty());
     for n in 1..=3u8 {
         let a = b.expect(
             UInt128::new(n.into()),

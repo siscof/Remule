@@ -524,6 +524,10 @@ pub mod client_udp {
             /// `OP_HOLEPUNCH`: (null). An empty peer punch; the recipient dials uTP back.
             /// Only in aMule builds with `ENABLE_NATT_SERVER_COORDINATION`.
             HolePunch = 0xA1,
+            /// `OP_NATT_ENDPOINT_HINT`: `<version 1><target hash 16><buddy ID 16>
+            /// <file hash 16><IPv4 4><UDP port 2><connect options 1>`, a buddy's
+            /// word on the served node's endpoint (aMule-org #2663).
+            NattEndpointHint = 0xAA,
             /// `OP_NATT_SOURCE_ECHO`: `<IP 4><PORT 2>`, to a punched peer whose datagram
             /// no key decoded. Only in aMule builds with uTP or QUIC transport.
             NattSourceEcho = 0xAB,

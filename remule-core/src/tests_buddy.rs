@@ -1010,3 +1010,75 @@ fn relays_for_a_buddy_that_left_are_named() {
     b.relay(buddy_id, Md4Hash([5; 16]), asker, None, gone);
     assert_eq!(b.view(gone).stats.relays_for_departed, 14, "forgotten");
 }
+
+/// aMule-org #2663: a rendezvous that asks for an endpoint hint gets one
+/// from our buddy, naming the served node's IPv4 with the port its `0x51`
+/// came from, and a punch; none without the ask, the port or a file, nor
+/// to an asker the filters refuse.
+#[test]
+fn a_buddy_hints_the_served_nodes_endpoint() {
+    use ed2k_peer::natt::{transport, EndpointHint, Rendezvous, ASKS_ENDPOINT_HINT};
+    let t0 = Instant::now();
+    let fw_ip = Ipv4Addr::new(81, 2, 69, 160);
+    let mut fw = Hello::amule(Md4Hash([0x33; 16]), 1234, 4662, "firewalled");
+    fw.misc2 = Some(ed2k_peer::hello::MiscOptions2 {
+        supports_crypt: true,
+        ..Default::default()
+    });
+    let buddy_id = UInt128::new(0x1111_2222_3333_4444);
+    let serving = |port| {
+        let mut b = Buddies::new(ours());
+        b.expect(buddy_id, fw.user_hash, fw_ip, transport::UTP, t0);
+        b.note_request_port(&fw.user_hash, port);
+        b.accept(3, &fw, fw_ip, t0);
+        b
+    };
+    let asker = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 4672);
+    let r = |opts, file| Rendezvous {
+        user_hash: Md4Hash([0x44; 16]),
+        connect_options: opts,
+        file: Md4Hash([file; 16]),
+        tail: Some((Ipv4Addr::new(203, 0, 113, 9), 4672, 1)),
+        requester_udp6: None,
+    };
+    let udps = |a: &[Action]| -> Vec<crate::download_queue::UdpOut> {
+        a.iter()
+            .filter_map(|a| match a {
+                Action::SendUdp(d) => Some(d.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut b = serving(40000);
+    let ask = r(0x81 | ASKS_ENDPOINT_HINT, 0x55);
+    let a = b.relay_reask(asker, buddy_id.to_be_bytes(), &ask.ping(), t0);
+    let u = udps(&a);
+    assert_eq!(u.len(), 2, "{a:?}");
+    assert!(u
+        .iter()
+        .all(|d| d.to == asker && d.obfuscate_for == Some(Md4Hash([0x44; 16]))));
+    assert_eq!(
+        EndpointHint::parse(&u[0].payload[2..]),
+        Some(EndpointHint {
+            target: Md4Hash([0x44; 16]),
+            buddy_id: buddy_id.to_be_bytes(),
+            file: Md4Hash([0x55; 16]),
+            udp: SocketAddrV4::new(fw_ip, 40000),
+            options: 0x01 | transport::UTP,
+        })
+    );
+    assert_eq!(u[1].payload, [0xC5, 0xA1]);
+    // None unasked, without the port, without a file, or refused.
+    let mut b = serving(40000);
+    let a = b.relay_reask(asker, buddy_id.to_be_bytes(), &r(0x81, 0x55).ping(), t0);
+    assert!(udps(&a).is_empty());
+    let mut b = serving(0);
+    assert!(udps(&b.relay_reask(asker, buddy_id.to_be_bytes(), &ask.ping(), t0)).is_empty());
+    let mut b = serving(40000);
+    let no_file = r(0x81 | ASKS_ENDPOINT_HINT, 0);
+    assert!(udps(&b.relay_reask(asker, buddy_id.to_be_bytes(), &no_file.ping(), t0)).is_empty());
+    let mut b = serving(40000);
+    let a = b.relay_reask_from(asker, false, buddy_id.to_be_bytes(), &ask.ping(), t0);
+    assert!(udps(&a).is_empty());
+    assert_eq!(sent(&a).len(), 1, "still relayed");
+}

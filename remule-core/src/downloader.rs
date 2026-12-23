@@ -282,6 +282,8 @@ pub enum Command {
         tcp: SocketAddrV4,
         /// The NAT-T transports its `0x51` declared.
         transports: u8,
+        /// The UDP port its `0x51` came from.
+        udp_port: u16,
     },
     /// A node we serve refreshed its request (`ed2k_kad::Event::BuddyRefresh`).
     BuddyRefresh {
@@ -1702,8 +1704,10 @@ pub async fn run_with(
                         }
                         Vec::new()
                     }
-                    Some(Command::BuddyRequest { buddy_id, user_hash, tcp, transports }) => {
-                        buddies.expect(buddy_id, user_hash, *tcp.ip(), transports, now)
+                    Some(Command::BuddyRequest { buddy_id, user_hash, tcp, transports, udp_port }) => {
+                        let a = buddies.expect(buddy_id, user_hash, *tcp.ip(), transports, now);
+                        buddies.note_request_port(&user_hash, udp_port);
+                        a
                     }
                     Some(Command::BuddyRefresh { user_hash, kad, transports }) => {
                         buddies.refresh(user_hash, kad, transports);

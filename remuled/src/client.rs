@@ -3572,9 +3572,9 @@ pub async fn run(
                         debug!("[{:>5}s] Kad: buddy refresh from served node {kad}, NAT-T transports {transports:#04x}", start.elapsed().as_secs());
                         let _ = cmd.send(Command::BuddyRefresh { user_hash, kad, transports });
                     }
-                    Some(KadEvent::BuddyRequest { buddy_id, user_hash, tcp, transports }) => {
+                    Some(KadEvent::BuddyRequest { buddy_id, user_hash, tcp, transports, udp_port }) => {
                         info!("[{:>5}s] Kad: buddy request from {tcp}, offered", start.elapsed().as_secs());
-                        let _ = cmd.send(Command::BuddyRequest { buddy_id, user_hash, tcp, transports });
+                        let _ = cmd.send(Command::BuddyRequest { buddy_id, user_hash, tcp, transports, udp_port });
                     }
                     // The UDP firewall test: ask this node over TCP.
                     Some(KadEvent::UdpFirewallCheck { tcp }) => {

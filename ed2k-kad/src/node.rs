@@ -157,6 +157,9 @@ pub enum Event {
         tcp: SocketAddrV4,
         /// The NAT-T transports its request declared (0: none).
         transports: u8,
+        /// The UDP port the request came from: its NAT's outside port, the
+        /// one a buddy's endpoint hint names (aMule-org #2663).
+        udp_port: u16,
     },
     /// A node we serve repeated its `0x51`, keyed so its IP is proven
     /// (`RefreshServedBuddy`, aMule-org #2457): its Kad port and NAT-T
@@ -2138,6 +2141,7 @@ impl Kad {
                     user_hash: Md4Hash(user_hash.to_be_bytes()),
                     tcp: SocketAddrV4::new(*from.ip(), tcp_port),
                     transports: connect_options.unwrap_or(0) & 0xC0,
+                    udp_port: from.port(),
                 });
             }
             // `ProcessFindBuddyResponse`: an offer for the ID we searched.

@@ -65,6 +65,55 @@ pub fn parse_failure(payload: &[u8]) -> Option<([u8; 16], u8)> {
     (id != [0; 16]).then_some((id, reason))
 }
 
+/// `CONNECT_OPT_NATT_ENDPOINT_HINT` (eMuleAI): a rendezvous request's
+/// connect options bit asking the buddy for an endpoint hint.
+pub const ASKS_ENDPOINT_HINT: u8 = 0x20;
+
+/// `OP_NATT_ENDPOINT_HINT` (aMule-org #2663): the served node's endpoint,
+/// from its buddy to a requester whose rendezvous asked for one: its IPv4
+/// with the UDP port its `0x51` or last refresh came from (its NAT's
+/// outside port), its crypt bits and NAT-T transports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndpointHint {
+    pub target: Md4Hash,
+    pub buddy_id: [u8; 16],
+    pub file: Md4Hash,
+    pub udp: std::net::SocketAddrV4,
+    pub options: u8,
+}
+
+impl EndpointHint {
+    /// Its client datagram, `0xC5 0xAA` and 56 bytes, version 1.
+    pub fn to_datagram(&self) -> Vec<u8> {
+        let mut v = vec![0xC5, 0xAA, 1];
+        v.extend_from_slice(&self.target.0);
+        v.extend_from_slice(&self.buddy_id);
+        v.extend_from_slice(&self.file.0);
+        v.extend_from_slice(&self.udp.ip().octets());
+        v.extend_from_slice(&self.udp.port().to_le_bytes());
+        v.push(self.options);
+        v
+    }
+
+    /// Its payload (after `0xC5 0xAA`): version 1, at least 56 bytes (a
+    /// block may follow), a nonzero target and port.
+    pub fn parse(p: &[u8]) -> Option<EndpointHint> {
+        if p.len() < 56 || p[0] != 1 {
+            return None;
+        }
+        let target = Md4Hash(p[1..17].try_into().unwrap());
+        let ip = Ipv4Addr::new(p[49], p[50], p[51], p[52]);
+        let port = u16::from_le_bytes([p[53], p[54]]);
+        (target.0 != [0; 16] && port != 0).then(|| EndpointHint {
+            target,
+            buddy_id: p[17..33].try_into().unwrap(),
+            file: Md4Hash(p[33..49].try_into().unwrap()),
+            udp: std::net::SocketAddrV4::new(ip, port),
+            options: p[55],
+        })
+    }
+}
+
 /// `OP_RENDEZVOUS`: the control opcode a Kad buddy rendezvous request
 /// carries where a reask has its opcode, after 16 zero bytes for the file
 /// hash.
@@ -491,6 +540,35 @@ mod tests {
         assert_eq!(key_frame_hash(&key), Some(Md4Hash([7; 16])));
         assert_eq!(key_frame_hash(&[0; 16]), None);
         assert_eq!(key_frame_hash(&[7; 15]), None);
+    }
+
+    /// An endpoint hint round trip; a short one, another version, a zero
+    /// target or port refused; a block after it read past.
+    #[test]
+    fn an_endpoint_hint() {
+        let h = EndpointHint {
+            target: Md4Hash([7; 16]),
+            buddy_id: [8; 16],
+            file: Md4Hash([9; 16]),
+            udp: "203.0.113.5:40000".parse().unwrap(),
+            options: 0x81,
+        };
+        let d = h.to_datagram();
+        assert_eq!((d.len(), &d[..3]), (2 + 56, &[0xC5u8, 0xAA, 1][..]));
+        assert_eq!(EndpointHint::parse(&d[2..]), Some(h));
+        assert_eq!(
+            EndpointHint::parse(&[&d[2..], &[2, 0][..]].concat()),
+            Some(h)
+        );
+        assert_eq!(EndpointHint::parse(&d[2..57]), None);
+        let mut v = d[2..].to_vec();
+        v[0] = 2;
+        assert_eq!(EndpointHint::parse(&v), None);
+        let zero = EndpointHint {
+            udp: "203.0.113.5:0".parse().unwrap(),
+            ..h
+        };
+        assert_eq!(EndpointHint::parse(&zero.to_datagram()[2..]), None);
     }
 
     /// The extension block: the first valid `0x01` kept, others dropped, a

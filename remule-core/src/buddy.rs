@@ -128,6 +128,11 @@ struct Link {
     last_incoming_ping: Option<Instant>,
     /// The NAT-T transports a node we serve declared in its `0x51`.
     transports: u8,
+    /// The UDP port its `0x51` or last refresh came from: what an
+    /// endpoint hint names (0: not known).
+    natt_port: u16,
+    /// Its hello's crypt bits (supports, requests, requires).
+    crypt: u8,
     /// Our buddy relays a callback's crypt fields (bit 12 of its hello's
     /// `CT_MOD_MISCOPTIONS`, aMule-org #2952).
     relays_crypt: bool,
@@ -148,6 +153,8 @@ impl Link {
             last_incoming_ping: None,
             transports: 0,
             relays_crypt: false,
+            natt_port: 0,
+            crypt: 0,
         }
     }
 
@@ -165,6 +172,8 @@ struct Expected {
     user_hash: Md4Hash,
     ip: Ipv4Addr,
     transports: u8,
+    /// The UDP port its `0x51` came from (0: not known).
+    udp_port: u16,
     until: Instant,
 }
 
@@ -676,10 +685,20 @@ impl Buddies {
                 user_hash,
                 ip,
                 transports,
+                udp_port: 0,
                 until: now + REQUEST_TIMEOUT,
             });
         }
         self.full_changed()
+    }
+
+    /// The UDP port the `0x51` of the node we offered to serve came from:
+    /// its NAT's outside port, which our endpoint hints name
+    /// (aMule-org #2663).
+    pub fn note_request_port(&mut self, user_hash: &Md4Hash, port: u16) {
+        if let Some(e) = self.expected.iter_mut().find(|e| e.user_hash == *user_hash) {
+            e.udp_port = port;
+        }
     }
 
     /// `RefreshServedBuddy` (aMule-org #2457): a node we serve repeated
@@ -698,6 +717,7 @@ impl Buddies {
             .find(|(l, _)| l.user_hash == user_hash && l.addr.ip() == kad.ip())?;
         let before = (l.kad_port, l.transports);
         l.kad_port = kad.port();
+        l.natt_port = kad.port();
         l.transports = transports;
         self.stats.served_refreshed += 1;
         Some(before)
@@ -741,6 +761,12 @@ impl Buddies {
         link.up = true;
         link.udp_port = hello.udp_port;
         link.transports = e.transports;
+        link.natt_port = e.udp_port;
+        link.crypt = hello.misc2.map_or(0, |m| {
+            u8::from(m.supports_crypt)
+                | u8::from(m.requests_crypt) << 1
+                | u8::from(m.requires_crypt) << 2
+        });
         self.served.push((link, e.buddy_id));
         self.stats.served_started += 1;
         self.expire(now);
@@ -1000,10 +1026,10 @@ impl Buddies {
             .served
             .iter()
             .find(|(l, id)| l.up && same_buddy_id(target, *id))
-            .map(|(l, _)| (l.conn, l.transports));
+            .map(|(l, _)| (l.conn, l.transports, *l.addr.ip(), l.natt_port, l.crypt));
         let any_up = self.served.iter().any(|(l, _)| l.up);
         match link {
-            Some((conn, transports)) => {
+            Some((conn, transports, served_ip, natt_port, crypt)) => {
                 let ping = match rendezvous {
                     Some(r) => {
                         let theirs = r.transports();
@@ -1036,10 +1062,38 @@ impl Buddies {
                 }
                 self.stats.reasks += 1;
                 self.stats.reask_bytes += bytes;
-                vec![Action::Send {
+                let mut out = vec![Action::Send {
                     conn,
                     packets: vec![p],
-                }]
+                }];
+                // An endpoint hint asked (aMule-org #2663): the served
+                // node's IPv4 with its NAT's outside port, and one punch;
+                // none without a file, a known port or a public address,
+                // nor to an asker the filters refuse.
+                if let Some(r) = rendezvous.filter(|r| {
+                    r.connect_options & ed2k_peer::natt::ASKS_ENDPOINT_HINT != 0
+                        && r.file.0 != [0; 16]
+                        && allowed
+                        && natt_port != 0
+                        && ed2k_types::ip::is_good_ip(served_ip, true)
+                }) {
+                    let hint = ed2k_peer::natt::EndpointHint {
+                        target: r.user_hash,
+                        buddy_id,
+                        file: r.file,
+                        udp: SocketAddrV4::new(served_ip, natt_port),
+                        options: (crypt & 0x07) | (transports & ed2k_peer::natt::transport::MASK),
+                    };
+                    let obfuscate_for = (r.connect_options & 0x01 != 0).then_some(r.user_hash);
+                    for payload in [hint.to_datagram(), vec![0xC5, 0xA1]] {
+                        out.push(Action::SendUdp(crate::download_queue::UdpOut {
+                            to: from,
+                            payload,
+                            obfuscate_for,
+                        }));
+                    }
+                }
+                out
             }
             None if any_up => {
                 self.stats.reasks_mismatched += 1;

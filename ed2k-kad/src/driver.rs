@@ -115,6 +115,7 @@ enum Command {
     Lookups(oneshot::Sender<Vec<crate::lookups::LookupReport>>),
     Nodes(oneshot::Sender<Option<NodesDat>>),
     Index(oneshot::Sender<IndexFiles>),
+    PublishSeeds(oneshot::Sender<Option<Vec<u8>>>),
 }
 
 /// The application's side.
@@ -394,6 +395,12 @@ impl KadHandle {
         self.ask(Command::Index).await
     }
 
+    /// The `kadseeds.dat` to save (`SavePublishSeeds`): `None` with nothing
+    /// changed since the last one asked for.
+    pub async fn publish_seeds(&self) -> Option<Vec<u8>> {
+        self.ask(Command::PublishSeeds).await.flatten()
+    }
+
     /// The nodes.dat to save (`None` below 25 contacts).
     pub async fn nodes(&self) -> Option<NodesDat> {
         self.ask(Command::Nodes).await.flatten()
@@ -577,6 +584,12 @@ async fn run(
                     Command::Snapshot(tx) => { let _ = tx.send(snapshot(&mut kad, t)); }
                     Command::Lookups(tx) => { let _ = tx.send(kad.lookups(t)); }
                     Command::Nodes(tx) => { let _ = tx.send(kad.nodes_to_save()); }
+                    Command::PublishSeeds(tx) => {
+                        let changed = std::mem::take(&mut kad.publish_seeds_changed);
+                        let _ = tx.send(changed.then(|| {
+                            crate::publish_seeds::write(&kad.publish_seeds, t as u32)
+                        }));
+                    }
                     Command::Index(tx) => {
                         let _ = tx.send(IndexFiles {
                             load: kad.index.write_load_file(t),

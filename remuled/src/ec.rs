@@ -1152,7 +1152,11 @@ pub fn kad_buddy_tag(b: &BuddyStatus) -> Tag {
             EC_TAG_KAD_BUDDY_SERVING_OFFERS_SUPERSEDED,
             l.offers_superseded,
         ),
-        (EC_TAG_KAD_BUDDY_SERVING_OFFERS_DUPLICATE, 0),
+        (
+            EC_TAG_KAD_BUDDY_SERVING_OFFERS_DUPLICATE,
+            l.offers_duplicate,
+        ),
+        (EC_TAG_KAD_BUDDY_SERVING_OFFERS_EVICTED, l.offers_evicted),
         (EC_TAG_KAD_BUDDY_SERVING_STARTED, l.served_started),
         (EC_TAG_KAD_BUDDY_SERVING_RELEASED_EXTRA, 0),
         (EC_TAG_KAD_BUDDY_SERVING_ENDED, l.served_ended),

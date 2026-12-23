@@ -298,6 +298,12 @@ pub const BUDDY_COUNTERS: &[(&str, &str, u16, BuddyUnit)] = {
             Count,
         ),
         (
+            "Serving requests",
+            "Offers evicted",
+            EC_TAG_KAD_BUDDY_SERVING_OFFERS_EVICTED,
+            Count,
+        ),
+        (
             "Serving buddies",
             "Started",
             EC_TAG_KAD_BUDDY_SERVING_STARTED,
@@ -4289,7 +4295,7 @@ mod tests {
         let mut names: Vec<u16> = BUDDY_COUNTERS.iter().map(|c| c.2).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 44);
+        assert_eq!(names.len(), 45);
     }
 
     /// The buddy's line, as `UpdateKadInfo` words it.

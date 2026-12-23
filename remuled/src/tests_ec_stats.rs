@@ -541,7 +541,7 @@ fn kad_buddies_are_counted() {
         ("kad_buddies_offers_sent", 12, plain),
         ("kad_buddies_requests_refused", 13 + 14 + 58, plain),
         ("kad_buddies_requests_rate_limited", 15, plain),
-        ("kad_buddies_offers_unused", 31 + 32, plain),
+        ("kad_buddies_offers_unused", 31 + 32 + 59 + 60, plain),
         ("kad_buddies_served_started", 33, plain),
         ("kad_buddies_served_timed_out", 35, plain),
         ("kad_buddies_time_served", 40, time),

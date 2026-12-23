@@ -194,8 +194,13 @@ pub enum ForUploader {
 pub struct BuddyStats {
     /// Offers made over Kad whose node never connected in time.
     pub offers_expired: u64,
-    /// Offers withdrawn: another node connected first.
+    /// Offers withdrawn: other nodes took every slot first.
     pub offers_superseded: u64,
+    /// Offers dropped: the node linked through another offer.
+    pub offers_duplicate: u64,
+    /// Offers dropped for a newer request: as many were pending as we
+    /// serve (aMule-org #2457).
+    pub offers_evicted: u64,
     /// Buddies we started serving.
     pub served_started: u64,
     /// Served links that ended, those of them silent too long, and how
@@ -364,8 +369,20 @@ impl Buddies {
         }
     }
 
-    /// Offers whose node did not come in time are dropped (and counted).
+    /// Offers are dropped (and counted, `KS_INCOMING_BUDDY` in
+    /// `Process`): whose node linked through another, all of them when
+    /// every slot is served, and whose node did not come in time.
     fn expire(&mut self, now: Instant) {
+        let before = self.expected.len();
+        let served = &self.served;
+        self.expected
+            .retain(|e| !served.iter().any(|(_, id)| *id == e.buddy_id));
+        let after = self.expected.len();
+        self.stats.offers_duplicate += (before - after) as u64;
+        if self.serving() {
+            self.stats.offers_superseded += after as u64;
+            self.expected.clear();
+        }
         let before = self.expected.len();
         self.expected.retain(|e| e.until > now);
         self.stats.offers_expired += (before - self.expected.len()) as u64;
@@ -425,9 +442,10 @@ impl Buddies {
             .map(|l| (*l.addr.ip(), l.udp_port))
     }
 
-    /// Every slot is served or offered: Kad makes no more offers.
+    /// Every slot is served: Kad makes no more offers. A pending offer
+    /// holds none (`AdmitsServedBuddy`, aMule-org #2457).
     pub fn serving(&self) -> bool {
-        self.served.len() + self.expected.len() >= self.max_served
+        self.served.len() >= self.max_served
     }
 
     /// How many firewalled nodes we serve at once, at least one
@@ -539,6 +557,14 @@ impl Buddies {
         let ip_taken = self.served.iter().any(|(l, _)| *l.addr.ip() == ip)
             || self.expected.iter().any(|e| e.ip == ip);
         if !ip_taken && !self.serving() {
+            // Capped, as a forged request costs one UDP packet: the
+            // oldest goes (`EvictOldestBuddyOffer`).
+            if self.expected.len() >= self.max_served {
+                if let Some(i) = (0..self.expected.len()).min_by_key(|&i| self.expected[i].until) {
+                    self.expected.remove(i);
+                    self.stats.offers_evicted += 1;
+                }
+            }
             self.expected.push(Expected {
                 buddy_id,
                 user_hash,

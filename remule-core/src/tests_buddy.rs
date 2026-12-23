@@ -35,7 +35,16 @@ fn sent(actions: &[Action]) -> Vec<PeerPacket> {
         .collect()
 }
 
+/// The reports, but for the taken addresses Kad is told of
+/// ([`all_reports`]).
 fn reports(actions: &[Action]) -> Vec<Report> {
+    all_reports(actions)
+        .into_iter()
+        .filter(|r| !matches!(r, Report::BuddyIpsTaken(_)))
+        .collect()
+}
+
+fn all_reports(actions: &[Action]) -> Vec<Report> {
     actions
         .iter()
         .filter_map(|a| match a {
@@ -405,38 +414,44 @@ fn buddy_slots_fill_and_free() {
             .collect::<Vec<_>>()
     };
     assert!(full(&b.set_max_served(4)).is_empty());
-    for n in 1..=3u8 {
-        let a = b.expect(
+    let at = |n: u8| t0 + Duration::from_secs(n.into());
+    let offer = |b: &mut Buddies, n: u8| {
+        b.expect(
             UInt128::new(n.into()),
             Md4Hash([n; 16]),
             Ipv4Addr::new(192, 0, 2, n),
             0,
-            t0,
-        );
-        assert!(full(&a).is_empty());
+            at(n),
+        )
+    };
+    // A pending offer holds no slot, but as many are kept as we serve: a
+    // fifth drops the oldest (`EvictOldestBuddyOffer`).
+    for n in 1..=5u8 {
+        assert!(full(&offer(&mut b, n)).is_empty());
     }
+    assert_eq!(b.view(at(5)).pending, 4);
+    assert_eq!(b.view(at(5)).stats.offers_evicted, 1);
     let hello = |n| Hello::amule(Md4Hash([n; 16]), 1, 4662, "fw");
-    b.accept(1, &hello(1), Ipv4Addr::new(192, 0, 2, 1), t0);
-    let a = b.expect(
-        UInt128::new(4),
-        Md4Hash([4; 16]),
-        Ipv4Addr::new(192, 0, 2, 4),
-        0,
-        t0,
-    );
-    assert_eq!(full(&a), [true], "one served and three offered");
+    assert!(b
+        .accept(1, &hello(1), Ipv4Addr::new(192, 0, 2, 1), at(6))
+        .is_empty());
+    for n in 2..=4u8 {
+        let a = b.accept(n.into(), &hello(n), Ipv4Addr::new(192, 0, 2, n), at(6));
+        assert!(full(&a).is_empty(), "{n}");
+    }
+    assert!(!b.serving(), "three served, one offered");
+    offer(&mut b, 6);
+    // The fourth slot is taken: the other offer is withdrawn.
+    let a = b.accept(5, &hello(5), Ipv4Addr::new(192, 0, 2, 5), at(7));
+    assert_eq!(full(&a), [true]);
     assert!(b.serving());
-    // A fifth offer: no slot for it.
-    b.expect(
-        UInt128::new(5),
-        Md4Hash([5; 16]),
-        Ipv4Addr::new(192, 0, 2, 5),
-        0,
-        t0,
-    );
-    assert_eq!(b.view(t0).pending, 3);
-    // The offers expire: free again.
-    let a = b.tick(t0 + Duration::from_secs(121));
+    let v = b.view(at(7));
+    assert_eq!((v.pending, v.stats.offers_superseded), (0, 1));
+    // No offer while full.
+    offer(&mut b, 7);
+    assert_eq!(b.view(at(7)).pending, 0);
+    // A link ends: free again.
+    let a = b.closed(2, at(8));
     assert_eq!(full(&a), [false]);
     assert!(full(&b.set_max_served(16)).is_empty());
 }
@@ -729,7 +744,7 @@ fn kad_is_told_the_addresses_buddies_hold() {
     let t0 = Instant::now();
     let mut b = Buddies::new(ours());
     let taken = |a: &[Action]| {
-        reports(a)
+        all_reports(a)
             .into_iter()
             .filter_map(|r| match r {
                 Report::BuddyIpsTaken(ips) => Some(ips),

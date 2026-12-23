@@ -508,7 +508,7 @@ async fn requests_are_answered_as_process_request2_does() {
         false,
     )
     .await;
-    assert_eq!(r.tag(EC_TAG_KAD_BUDDY).unwrap().children.len(), 45);
+    assert_eq!(r.tag(EC_TAG_KAD_BUDDY).unwrap().children.len(), 46);
     // The contact distribution, only when asked for: empty before the
     // routing table is told, then as encoded.
     assert!(r.tag(EC_TAG_STATS_KAD_DISTRIBUTION).is_none());
@@ -1597,6 +1597,8 @@ pub(crate) fn buddy_status() -> ec::BuddyStatus {
             stats: BuddyStats {
                 offers_expired: 31,
                 offers_superseded: 32,
+                offers_duplicate: 59,
+                offers_evicted: 60,
                 served_started: 33,
                 served_ended: 34,
                 served_timed_out: 35,
@@ -1639,7 +1641,7 @@ pub(crate) fn buddy_status() -> ec::BuddyStatus {
 #[test]
 fn the_kad_buddy_tag_carries_the_counters() {
     let t = ec::kad_buddy_tag(&buddy_status());
-    assert_eq!(t.children.len(), 45);
+    assert_eq!(t.children.len(), 46);
     for (name, want) in [
         (EC_TAG_KAD_BUDDY_PENDING, 2),
         (EC_TAG_KAD_BUDDY_SERVING_REQUESTS, 11),
@@ -1651,7 +1653,8 @@ fn the_kad_buddy_tag_carries_the_counters() {
         (EC_TAG_KAD_BUDDY_SERVING_RATE_LIMITED, 15),
         (EC_TAG_KAD_BUDDY_SERVING_OFFERS_EXPIRED, 31),
         (EC_TAG_KAD_BUDDY_SERVING_OFFERS_SUPERSEDED, 32),
-        (EC_TAG_KAD_BUDDY_SERVING_OFFERS_DUPLICATE, 0),
+        (EC_TAG_KAD_BUDDY_SERVING_OFFERS_DUPLICATE, 59),
+        (EC_TAG_KAD_BUDDY_SERVING_OFFERS_EVICTED, 60),
         (EC_TAG_KAD_BUDDY_SERVING_STARTED, 33),
         (EC_TAG_KAD_BUDDY_SERVING_RELEASED_EXTRA, 0),
         (EC_TAG_KAD_BUDDY_SERVING_ENDED, 34),

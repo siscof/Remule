@@ -851,8 +851,8 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
         // for being known already).
         k.requests_refused_firewalled + k.requests_refused_full + k.requests_refused_same_ip,
         k.requests_rate_limited,
-        // Expired, superseded or duplicate (none are duplicates here).
-        l.offers_expired + l.offers_superseded,
+        // Expired, superseded, duplicate or evicted.
+        l.offers_expired + l.offers_superseded + l.offers_duplicate + l.offers_evicted,
         l.served_started,
         l.served_timed_out,
         crate::ec::buddy_served_secs(&d.buddy),

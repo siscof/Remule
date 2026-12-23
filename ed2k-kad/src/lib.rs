@@ -26,6 +26,7 @@ pub mod lookups;
 pub mod node;
 pub mod packets;
 pub mod prefs;
+pub mod publish_seeds;
 pub mod routing;
 pub mod safe_kad;
 pub mod search;

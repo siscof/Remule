@@ -29,11 +29,25 @@ use crate::download_queue::{Action, ConnId, Report, UdpOut};
 use crate::shared::SharedFiles;
 use crate::upload_queue::{Answer, Asker, QueueAction, UdpReask, UploadQueue};
 
+/// `SecIdent::HashProof`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HashProof {
+    Given,
+    /// We asked for the signature, and it can still come.
+    Pending,
+    Missing,
+}
+
 struct Peer {
     session: UploadSession,
     user_hash: Md4Hash,
     ip: IpAddr,
     ident: IdentState,
+    /// We asked it for its signature, and it can still come.
+    ident_due: bool,
+    /// Requests for our shares that wait for its signature (aMule-org
+    /// #3020: a friend we have the key of must prove its hash).
+    browse_waiting: Vec<Packet>,
     /// The last packet from it, or when the connection began.
     last_seen: Instant,
     /// Our hello, to send once a callback connects.
@@ -414,6 +428,65 @@ impl Uploader {
         see_shares_hello(&mut self.ours, who);
     }
 
+    /// `ProofOfHash`: whether a peer is the client whose user hash it
+    /// uses. Anyone can send a hash; once we have the client's key, only
+    /// its signature proves it (aMule-org #3020).
+    fn hash_proof(&self, p: &Peer) -> HashProof {
+        let hash = p.session.peer().map_or(p.user_hash, |h| h.user_hash);
+        let key_known = self
+            .credits
+            .as_ref()
+            .is_some_and(|c| c.public_key(&hash).is_some());
+        if !key_known || p.ident == IdentState::Identified {
+            HashProof::Given
+        } else if p.ident_due {
+            HashProof::Pending
+        } else {
+            HashProof::Missing
+        }
+    }
+
+    /// `HasProvenFriendSlot`: a friend slot, for the friend itself.
+    fn friend_slot(&self, p: &Peer) -> bool {
+        let Some(hello) = p.session.peer() else {
+            return false;
+        };
+        let slot = match p.ip {
+            IpAddr::V4(v4) => self
+                .friends
+                .has_friend_slot(hello.user_hash, v4, hello.port),
+            IpAddr::V6(_) => false,
+        };
+        slot && self.hash_proof(p) == HashProof::Given
+    }
+
+    /// `MaySeeSharesOnceProven`: a request for our shares from a friend
+    /// whose signature is on its way waits for it.
+    fn browse_waits(&self, conn: ConnId, packet: &Packet) -> bool {
+        use ed2k_types::ed2k::client_tcp::Standard;
+        let Some(p) = self.peers.get(&conn) else {
+            return false;
+        };
+        let Some(hello) = p.session.peer() else {
+            return false;
+        };
+        let browse = packet.protocol == ed2k_types::Protocol::Edonkey as u8
+            && matches!(
+                Standard::try_from(packet.opcode),
+                Ok(Standard::AskSharedFiles
+                    | Standard::AskSharedDirs
+                    | Standard::AskSharedFilesDir)
+            );
+        let friend = match p.ip {
+            IpAddr::V4(v4) => self.friends.is_friend(hello.user_hash, v4, hello.port),
+            IpAddr::V6(_) => false,
+        };
+        browse
+            && self.see_shares == SEE_SHARES_FRIENDS
+            && friend
+            && self.hash_proof(p) == HashProof::Pending
+    }
+
     /// `OP_ASKSHAREDFILES`, `OP_ASKSHAREDDIRS`, `OP_ASKSHAREDFILESDIR`
     /// (`CClientTCPSocket::ProcessPacket`): a banned peer gets nothing; one
     /// that may see our shares (everybody, or a friend with `SeeShare` at
@@ -460,7 +533,7 @@ impl Uploader {
         let friend = match p.ip {
             IpAddr::V4(v4) => self.friends.is_friend(hello.user_hash, v4, hello.port),
             IpAddr::V6(_) => false,
-        };
+        } && self.hash_proof(p) == HashProof::Given;
         let allowed = self.see_shares == SEE_SHARES_EVERYBODY
             || (self.see_shares == SEE_SHARES_FRIENDS && friend);
         log.push(match (op, allowed) {
@@ -627,12 +700,13 @@ impl Uploader {
             }
             out.extend(peer_hello(&peer, ip));
         }
+        let mut ident_due = false;
         if let Some(cfg) = self.ident_config(&real_hash, ip) {
-            send.extend(
-                session
-                    .start_secure_ident(cfg, challenge(now, &real_hash))
-                    .send,
-            );
+            let start = session
+                .start_secure_ident(cfg, challenge(now, &real_hash))
+                .send;
+            ident_due = !start.is_empty();
+            send.extend(start);
         }
         self.peers.insert(
             conn,
@@ -641,6 +715,8 @@ impl Uploader {
                 user_hash,
                 ip,
                 ident: IdentState::NotAvailable,
+                ident_due,
+                browse_waiting: Vec::new(),
                 last_seen: now,
                 hello: None,
                 up_parts: None,
@@ -901,6 +977,7 @@ impl Uploader {
                         .map_or(1.0, |c| c.score_ratio(&p.user_hash, p.ident, crypto));
                     let hello = p.session.peer().cloned();
                     let crypt_udp = hello.as_ref().is_some_and(|h| self.obfuscate_for(h));
+                    let friend_slot = self.peers.get(&conn).is_some_and(|p| self.friend_slot(p));
                     let Some(p) = self.peers.get_mut(&conn) else {
                         break;
                     };
@@ -916,14 +993,7 @@ impl Uploader {
                             .and_then(|h| h.misc1)
                             .map_or(0, |m| m.udp_version),
                         crypt_udp,
-                        friend_slot: match p.ip {
-                            IpAddr::V4(v4) => self.friends.has_friend_slot(
-                                hello.as_ref().map_or(p.user_hash, |h| h.user_hash),
-                                v4,
-                                hello.as_ref().map_or(0, |h| h.port),
-                            ),
-                            IpAddr::V6(_) => false,
-                        },
+                        friend_slot,
                         hello,
                     };
                     let had_slot = self.queue.has_slot(&p.user_hash);
@@ -1041,6 +1111,19 @@ impl Uploader {
                         }
                         IdentResult::Failed => IdentState::Failed,
                     };
+                    p.ident_due = false;
+                    let waiting = std::mem::take(&mut p.browse_waiting);
+                    let mut log = Vec::new();
+                    for pk in waiting {
+                        send.extend(self.browse_answer(conn, &pk, &mut log).flatten());
+                    }
+                    out.extend(log.into_iter().map(|l| Action::Report(Report::Log(l))));
+                    // The friend slot, now that it proved who it is.
+                    if let Some(p) = self.peers.get(&conn) {
+                        let slot = self.friend_slot(p);
+                        let user = p.user_hash;
+                        self.queue.set_friend_slot(&user, slot);
+                    }
                 }
                 Event::CalledBack => {
                     let (user, ip) = (p.user_hash, p.ip);
@@ -1048,11 +1131,12 @@ impl Uploader {
                     self.queue.set_connected(&user, true);
                     if let Some(cfg) = self.ident_config(&user, ip) {
                         let p = self.peers.get_mut(&conn).unwrap();
-                        send.extend(
-                            p.session
-                                .start_secure_ident(cfg, challenge(now, &user))
-                                .send,
-                        );
+                        let start = p
+                            .session
+                            .start_secure_ident(cfg, challenge(now, &user))
+                            .send;
+                        p.ident_due |= !start.is_empty();
+                        send.extend(start);
                     }
                     out.push(Action::Report(Report::UploadStarted { user, file }));
                 }
@@ -1113,6 +1197,12 @@ impl Uploader {
                                 }
                                 out.push(Action::Report(r));
                                 close = true;
+                            }
+                            continue;
+                        }
+                        if self.browse_waits(conn, &pk) {
+                            if let Some(p) = self.peers.get_mut(&conn) {
+                                p.browse_waiting.push(pk);
                             }
                             continue;
                         }
@@ -1309,6 +1399,8 @@ impl Uploader {
                 user_hash: user,
                 ip: IpAddr::V4(*addr.ip()),
                 ident: IdentState::NotAvailable,
+                ident_due: false,
+                browse_waiting: Vec::new(),
                 last_seen: now,
                 hello: Some(hello),
                 up_parts: None,
@@ -1352,6 +1444,8 @@ impl Uploader {
                 user_hash: user.unwrap_or(Md4Hash([0; 16])),
                 ip: IpAddr::V4(*addr.ip()),
                 ident: IdentState::NotAvailable,
+                ident_due: false,
+                browse_waiting: Vec::new(),
                 last_seen: now,
                 hello: Some(hello),
                 up_parts: None,
@@ -1590,6 +1684,8 @@ impl Uploader {
                 user_hash: Md4Hash([0; 16]),
                 ip: IpAddr::V4(*addr.ip()),
                 ident: IdentState::NotAvailable,
+                ident_due: false,
+                browse_waiting: Vec::new(),
                 last_seen: now,
                 hello: Some(hello),
                 up_parts: None,
@@ -1628,6 +1724,8 @@ impl Uploader {
                 user_hash,
                 ip: addr.ip(),
                 ident: IdentState::NotAvailable,
+                ident_due: false,
+                browse_waiting: Vec::new(),
                 last_seen: now,
                 hello: Some(hello),
                 up_parts: None,
@@ -1678,6 +1776,8 @@ impl Uploader {
                 user_hash: user,
                 ip: cb.addr.ip(),
                 ident: IdentState::NotAvailable,
+                ident_due: false,
+                browse_waiting: Vec::new(),
                 last_seen: now,
                 hello: Some(hello),
                 up_parts: None,

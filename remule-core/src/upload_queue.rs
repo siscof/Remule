@@ -866,6 +866,21 @@ impl UploadQueue {
 
     /// Whether the peer is connected now. A waiting peer keeps its place
     /// either way; a slot ends with its connection.
+    /// Whether the peer under `hash` has a friend slot, now that its
+    /// signature said whether it is the friend (aMule-org #3020).
+    pub fn set_friend_slot(&mut self, hash: &Md4Hash, slot: bool) {
+        for w in self
+            .waiting
+            .iter_mut()
+            .filter(|w| &w.asker.user_hash == hash)
+        {
+            w.asker.friend_slot = slot;
+        }
+        for s in self.slots.iter_mut().filter(|s| &s.asker.user_hash == hash) {
+            s.asker.friend_slot = slot;
+        }
+    }
+
     pub fn set_connected(&mut self, hash: &Md4Hash, connected: bool) {
         self.connected.insert(*hash, connected);
         for w in self

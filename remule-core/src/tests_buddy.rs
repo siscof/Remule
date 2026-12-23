@@ -1085,6 +1085,27 @@ fn a_buddy_hints_the_served_nodes_endpoint() {
     let a = b.relay_reask_from(asker, false, buddy_id.to_be_bytes(), &ask.ping(), t0);
     assert!(udps(&a).is_empty());
     assert_eq!(sent(&a).len(), 1, "still relayed");
+    // aMule-org #2709: while we require obfuscation, none to an asker
+    // that cannot take it; obfuscated to one that can.
+    let requiring = || {
+        let mut o = ours();
+        o.misc2 = Some(ed2k_peer::hello::MiscOptions2 {
+            supports_crypt: true,
+            requests_crypt: true,
+            requires_crypt: true,
+            ..Default::default()
+        });
+        let mut b = Buddies::new(o);
+        b.expect(buddy_id, fw.user_hash, fw_ip, transport::UTP, t0);
+        b.note_request_port(&fw.user_hash, 40000);
+        b.accept(3, &fw, fw_ip, t0);
+        b
+    };
+    let plain_ask = r(0x80 | ASKS_ENDPOINT_HINT, 0x55);
+    let a = requiring().relay_reask(asker, buddy_id.to_be_bytes(), &plain_ask.ping(), t0);
+    assert!(udps(&a).is_empty(), "{a:?}");
+    let a = requiring().relay_reask(asker, buddy_id.to_be_bytes(), &ask.ping(), t0);
+    assert_eq!(udps(&a).len(), 2, "{a:?}");
 
     // aMule-org #2989: the served block after the hint, for a requester
     // whose request had a 0x03 (its 0x02 only for one that named its own

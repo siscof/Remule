@@ -1169,11 +1169,16 @@ impl Buddies {
                 // An endpoint hint asked (aMule-org #2663): the served
                 // node's IPv4 with its NAT's outside port, and one punch;
                 // none without a file, a known port or a public address,
-                // nor to an asker the filters refuse.
+                // nor to an asker the filters refuse. Obfuscated with the
+                // asker's hash when it supports obfuscation; plain
+                // otherwise, but never while we require obfuscation
+                // (aMule-org #2709).
+                let required = self.ours.misc2.is_some_and(|m| m.requires_crypt);
                 if let Some(r) = rendezvous.filter(|r| {
                     r.connect_options & ed2k_peer::natt::ASKS_ENDPOINT_HINT != 0
                         && r.file.0 != [0; 16]
                         && allowed
+                        && (r.connect_options & 0x01 != 0 || !required)
                         && natt_port != 0
                         && ed2k_types::ip::is_good_ip(served_ip, true)
                 }) {

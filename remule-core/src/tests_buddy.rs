@@ -240,7 +240,7 @@ fn a_buddy_we_serve() {
     let asker = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 4711);
     let second = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 10), 4711);
     for (id, from) in [(buddy_id, asker), (other_layout(buddy_id), second)] {
-        let a = b.relay(id, Md4Hash([5; 16]), from, t0);
+        let a = b.relay(id, Md4Hash([5; 16]), from, None, t0);
         assert_eq!(
             sent(&a),
             vec![PeerPacket::Callback(BuddyCallback {
@@ -255,10 +255,12 @@ fn a_buddy_we_serve() {
     }
     // One a minute from a sender for this buddy (aMule-org #2457).
     let again = t0 + Duration::from_secs(59);
-    assert!(b.relay(buddy_id, Md4Hash([6; 16]), asker, again).is_empty());
+    assert!(b
+        .relay(buddy_id, Md4Hash([6; 16]), asker, None, again)
+        .is_empty());
     assert_eq!(b.view(again).stats.callbacks_throttled, 1);
     assert!(b
-        .relay(UInt128::new(1), Md4Hash([5; 16]), asker, t0)
+        .relay(UInt128::new(1), Md4Hash([5; 16]), asker, None, t0)
         .is_empty());
     let one = size(&callback(&BuddyCallback {
         buddy_id,
@@ -272,6 +274,15 @@ fn a_buddy_we_serve() {
     assert_eq!((s.callbacks, s.callback_bytes), (2, 2 * one));
     assert_eq!((s.callbacks_mismatched, s.callbacks_no_buddy), (1, 0));
     assert_eq!(s.peak_relay_bytes_per_minute, 2 * one);
+    // The requester's connect options and user hash go on with it
+    // (aMule-org #2952).
+    let third = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 11), 4711);
+    let r = ed2k_types::kad::CallbackRequester::new(0x03, Md4Hash([0x5A; 16]));
+    let a = b.relay(buddy_id, Md4Hash([5; 16]), third, r, t0);
+    let [PeerPacket::Callback(c)] = &sent(&a)[..] else {
+        panic!("{a:?}")
+    };
+    assert_eq!(c.requester, r);
 
     let t1 = t0 + Duration::from_secs(200);
     assert_eq!(b.view(t1).served_linked_ms, 200_000);
@@ -287,7 +298,9 @@ fn a_buddy_we_serve() {
         (1, 200_000, 0)
     );
     // No buddy served now: dropped as such.
-    assert!(b.relay(buddy_id, Md4Hash([5; 16]), asker, t1).is_empty());
+    assert!(b
+        .relay(buddy_id, Md4Hash([5; 16]), asker, None, t1)
+        .is_empty());
     assert_eq!(b.view(t1).stats.callbacks_no_buddy, 1);
 }
 

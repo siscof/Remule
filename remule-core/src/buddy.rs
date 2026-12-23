@@ -655,12 +655,14 @@ impl Buddies {
 
     /// `ProcessCallbackRequest` and `BuildBuddyCallback`: a callback request
     /// came over Kad for `buddy_id`; if we serve that buddy (either
-    /// layout), pass it on with the ID we know it by.
+    /// layout), pass it on with the ID we know it by, and the requester's
+    /// connect options and user hash when it sent them.
     pub fn relay(
         &mut self,
         buddy_id: UInt128,
         file: Md4Hash,
         from: SocketAddrV4,
+        requester: Option<ed2k_types::kad::CallbackRequester>,
         now: Instant,
     ) -> Vec<Action> {
         let target = self
@@ -688,7 +690,8 @@ impl Buddies {
                     file,
                     ip: *from.ip(),
                     tcp_port: from.port(),
-                    requester: None,
+                    // Passed on as they came (aMule-org #2952).
+                    requester,
                     tail: Vec::new(),
                 });
                 let conn = l.conn;

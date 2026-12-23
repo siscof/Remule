@@ -4408,6 +4408,19 @@ fn our_hello_declares_utp_only_while_firewalled() {
     assert_eq!(back.mod_misc_options, Some(0x02));
 }
 
+/// Our hello says we pass a requester's fields on as a Kad buddy (bit 12,
+/// aMule-org #2952), with the NAT-T bits when they apply.
+#[test]
+fn our_hello_declares_the_kad_callback_fields() {
+    use crate::downloader::{hello_mod_misc_options, MOD_MISCOPT_KADCALLBACK_CRYPT};
+    assert_eq!(MOD_MISCOPT_KADCALLBACK_CRYPT, 0x1000);
+    assert_eq!(
+        hello_mod_misc_options(0x0403_0201, true, 0x80),
+        Some(0x1000)
+    );
+    assert_eq!(hello_mod_misc_options(77, true, 0x80), Some(0x1002));
+}
+
 /// The hole punch when the requester's own dial is lost (its SYN met the
 /// target's NAT before the target's punch opened it): the target dials
 /// back, its hello names it by its LowID on our server, the stream takes

@@ -2029,6 +2029,15 @@ pub async fn run(
                     creds,
                 },
             ));
+            // amuled never writes it, and without it every remote folder
+            // change is refused: say which file to edit (aMule-org #2172).
+            if let Some(path) = crate::prefs::no_allowed_remote_dirs(&c.config) {
+                info!(
+                    "no folder listed in {}: remote folder changes are refused; \
+                     put one allowed folder a line there and restart",
+                    path.display()
+                );
+            }
             ec_view = Some(tx);
         }
     }

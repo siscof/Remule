@@ -1656,7 +1656,9 @@ impl PrefStore {
                     return CategoryResult::Refused {
                         index: None,
                         folder: Some(new.path),
-                        message: "The category folder is outside the allowed remote directories.",
+                        message: "The category folder is outside the allowed remote directories \
+                                  (allowed-remote-dirs.dat in the config folder, one folder a line, \
+                                  restart after a change).",
                     }
                 }
             }
@@ -1697,7 +1699,9 @@ impl PrefStore {
                     return CategoryResult::Refused {
                         index: None,
                         folder: Some(new.path),
-                        message: "The category folder is outside the allowed remote directories.",
+                        message: "The category folder is outside the allowed remote directories \
+                                  (allowed-remote-dirs.dat in the config folder, one folder a line, \
+                                  restart after a change).",
                     }
                 }
             }
@@ -2467,7 +2471,8 @@ impl PrefStore {
             }
             message.push_str(
                 "One or more folders were outside the allowed remote directories and were left \
-                 unchanged.",
+                 unchanged (allowed-remote-dirs.dat in the config folder, one folder a line, \
+                 restart after a change).",
             );
         }
         if !message.is_empty() {
@@ -2787,8 +2792,20 @@ fn read_lines(path: &Path) -> Vec<String> {
 /// `allowed-remote-dirs.dat` (`LoadAllowedRemoteDirRoots`): one folder a
 /// line, blank lines and `#` comments left out.
 pub fn allowed_remote_dirs(dir: &Path) -> Vec<String> {
-    read_lines(&dir.join("allowed-remote-dirs.dat"))
+    read_lines(&dir.join(ALLOWED_REMOTE_DIRS))
 }
+
+/// The path of `allowed-remote-dirs.dat` when it lists no folder, so
+/// every remote folder change is refused (aMule-org #2172).
+pub fn no_allowed_remote_dirs(dir: &Path) -> Option<std::path::PathBuf> {
+    allowed_remote_dirs(dir)
+        .is_empty()
+        .then(|| dir.join(ALLOWED_REMOTE_DIRS))
+}
+
+/// Where the folders a remote client may share or point a category at
+/// are listed, named in each refusal.
+pub const ALLOWED_REMOTE_DIRS: &str = "allowed-remote-dirs.dat";
 
 /// A password MD5 kept in hex, as the 16 bytes EC carries.
 fn md5_bytes(hex: &str) -> Option<[u8; 16]> {

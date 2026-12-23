@@ -63,6 +63,21 @@ fn set(s: &mut PrefStore, page: Tag) -> Packet {
     )
 }
 
+/// With no folder in `allowed-remote-dirs.dat` the daemon names the file
+/// at startup (aMule-org #2172); comments alone list none.
+#[test]
+fn a_missing_or_empty_allowed_remote_dirs_is_named() {
+    let d = TempDir::new("no-roots");
+    assert_eq!(
+        crate::prefs::no_allowed_remote_dirs(&d.0),
+        Some(d.0.join("allowed-remote-dirs.dat"))
+    );
+    std::fs::write(d.0.join("allowed-remote-dirs.dat"), "# none yet\n").unwrap();
+    assert!(crate::prefs::no_allowed_remote_dirs(&d.0).is_some());
+    std::fs::write(d.0.join("allowed-remote-dirs.dat"), "/srv\n").unwrap();
+    assert_eq!(crate::prefs::no_allowed_remote_dirs(&d.0), None);
+}
+
 #[test]
 fn the_pages_are_the_ones_asked_for_with_amule_conf_s_values() {
     let d = TempDir::new("pages");

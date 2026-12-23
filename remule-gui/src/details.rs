@@ -236,6 +236,12 @@ pub fn client(c: &Peer) -> Details {
                 .unwrap_or_default()
                 .to_owned(),
         ),
+        (
+            "Connection",
+            c.connection_route
+                .and_then(updates::connection_route_text)
+                .unwrap_or_default(),
+        ),
         ("File asked for", c.upload_file.clone()),
         ("Their file name", c.remote_filename.clone()),
         ("Queue place", c.waiting_position.to_string()),

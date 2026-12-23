@@ -516,6 +516,7 @@ fn client(ecid: u32, rank: u16) -> ec::Client {
             from: ec::sf::KADEMLIA,
             from_mask: 1 << ec::sf::KADEMLIA,
             contact_route: 0,
+            connection_route: 0,
             request_file: 5,
             remote_filename: "film.mkv".into(),
             remote_rank: rank,

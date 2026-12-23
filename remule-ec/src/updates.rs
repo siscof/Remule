@@ -201,6 +201,9 @@ pub struct Peer {
     /// [`EC_TAG_CLIENT_CONTACT_ROUTE`] says (aMule-org #2495); `None`
     /// from a daemon that does not tell it.
     pub contact_route: Option<u8>,
+    /// How its current or last connection came about, packed as
+    /// [`EC_TAG_CLIENT_CONNECTION_ROUTE`] says (aMule-org #2561).
+    pub connection_route: Option<u8>,
     /// The server it is on, when told.
     pub server_ip: [u8; 4],
     pub server_port: u16,
@@ -306,6 +309,35 @@ pub fn contact_route_status(packed: u8) -> Option<String> {
     } else {
         format!("Connecting via {name}")
     })
+}
+
+/// `ConnectionRouteToText` (aMule-org #2561): how a connection came
+/// about, with its transport and family, "Kad buddy callback (TCP,
+/// IPv4)"; `None` for none, and for a route this build does not know.
+pub fn connection_route_text(packed: u8) -> Option<String> {
+    let route = match packed & 0x0f {
+        1 => "Direct",
+        2 => "Incoming",
+        3 => "Server callback",
+        4 => "Kad buddy callback",
+        5 => "Direct UDP callback",
+        6 => "Callback by the source's server",
+        7 => "Server hole punch",
+        8 => "NAT-T callback",
+        9 => "Answered server callback",
+        10 => "Answered Kad buddy callback",
+        11 => "Answered direct UDP callback",
+        12 => "Answered NAT-T callback",
+        _ => return None,
+    };
+    let transport = match (packed >> 4) & 3 {
+        1 => "uTP",
+        2 => "QUIC",
+        _ => "TCP",
+    };
+    let family = if packed & 0x40 != 0 { "IPv6" } else { "IPv4" };
+    let proxy = if packed & 0x80 != 0 { ", proxy" } else { "" };
+    Some(format!("{route} ({transport}, {family}{proxy})"))
 }
 
 /// `OriginsToText` (aMule-org #2497): every channel in `mask` joined in
@@ -694,6 +726,9 @@ fn peer_of(t: &Tag) -> Peer {
         user_id: t.child_int(EC_TAG_CLIENT_USER_ID) as u32,
         source_from: t.child_int(EC_TAG_CLIENT_FROM) as u8,
         source_origins: t.child(EC_TAG_CLIENT_FROM_MASK).map(|m| m.as_int() as u16),
+        connection_route: t
+            .child(EC_TAG_CLIENT_CONNECTION_ROUTE)
+            .map(|m| m.as_int() as u8),
         contact_route: t
             .child(EC_TAG_CLIENT_CONTACT_ROUTE)
             .map(|m| m.as_int() as u8),
@@ -869,6 +904,20 @@ mod tests {
         let p = peer_of(&t);
         assert_eq!((p.source_from, p.source_origins), (1, Some(0b11010)));
         assert_eq!(peer_of(&Tag::int(EC_TAG_CLIENT, 7)).source_origins, None);
+    }
+
+    /// aMule-org #2561: how a connection came about, its transport and
+    /// family; nothing for none or an unknown route.
+    #[test]
+    fn a_connection_is_named_by_how_it_came_about() {
+        let t = Tag::int(EC_TAG_CLIENT, 7).with(Tag::int(EC_TAG_CLIENT_CONNECTION_ROUTE, 0x14));
+        assert_eq!(peer_of(&t).connection_route, Some(0x14));
+        let text = |b| connection_route_text(b);
+        assert_eq!(text(0x14).unwrap(), "Kad buddy callback (uTP, IPv4)");
+        assert_eq!(text(0x41).unwrap(), "Direct (TCP, IPv6)");
+        assert_eq!(text(0x82).unwrap(), "Incoming (TCP, IPv4, proxy)");
+        assert_eq!(text(0), None);
+        assert_eq!(text(0x0f), None);
     }
 
     /// aMule-org #2495: a source being contacted is named by its route and

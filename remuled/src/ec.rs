@@ -485,6 +485,9 @@ pub struct SourceSide {
     /// How it is being contacted, or was last (`GetContactRoute`,
     /// `remule_core::download_queue::contact_route`, aMule-org #2495).
     pub contact_route: u8,
+    /// How its current or last connection came about
+    /// (`GetConnectionRoute`, aMule-org #2561).
+    pub connection_route: u8,
     /// The download it is asked for, by ECID (`GetRequestFile`).
     pub request_file: u32,
     /// What it calls that file (`GetClientFilename`).
@@ -583,6 +586,10 @@ pub fn client_tag(u: &Client, detail: u8) -> Tag {
     add(int(
         EC_TAG_CLIENT_CONTACT_ROUTE,
         src.map_or(0, |s| s.contact_route).into(),
+    ));
+    add(int(
+        EC_TAG_CLIENT_CONNECTION_ROUTE,
+        src.map_or(0, |s| s.connection_route).into(),
     ));
     let (sip, sport) = u.server.map_or((0, 0), |s| (ip(*s.ip()), s.port()));
     add(int(EC_TAG_CLIENT_SERVER_IP, sip));

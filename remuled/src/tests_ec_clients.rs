@@ -71,6 +71,7 @@ fn peer(last: u8, hash: Option<Md4Hash>) -> SourcePeer {
         os_info: Some("Linux".into()),
         contact_route: 0,
         contact_at: None,
+        connection_route: 0,
     }
 }
 

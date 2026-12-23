@@ -380,6 +380,14 @@ pub const EC_TAG_CLIENT_FROM_MASK: u16 = 0x0635;
 /// a fallback route, bit 6 a dial to the peer's IPv6. A daemon that does
 /// not tell it sends none.
 pub const EC_TAG_CLIENT_CONTACT_ROUTE: u16 = 0x0634;
+/// How a client's current or last connection came about, one packed byte
+/// (aMule-org #2561): the route in bits 0-3 (0 none, 1 we dialled, 2 it
+/// dialled us unasked, 3 server callback, 4 Kad buddy callback, 5 direct
+/// UDP callback, 6 the source's own server, 7 server hole punch, 8 a
+/// NAT-T callback, 9-12 a callback request of its we answered), the
+/// transport in bits 4-5 (0 TCP, 1 uTP, 2 QUIC), bit 6 IPv6, bit 7 a
+/// proxy. A daemon that does not tell it sends none.
+pub const EC_TAG_CLIENT_CONNECTION_ROUTE: u16 = 0x0637;
 /// Unix time a source waiting for its next ask is asked, 0 for none
 /// (aMule-org #2551); a daemon that does not tell it sends none.
 pub const EC_TAG_CLIENT_NEXT_ASK_AT: u16 = 0x0636;

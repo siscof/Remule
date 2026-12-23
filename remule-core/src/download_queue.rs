@@ -1008,6 +1008,41 @@ pub mod contact_route {
     pub const IPV6: u8 = 1 << 6;
 }
 
+/// How a source's current or last connection came about
+/// (`EConnectionRoute`, aMule-org #2561), packed in one byte as
+/// `EC_TAG_CLIENT_CONNECTION_ROUTE` carries it: the route in bits 0-3,
+/// the transport in bits 4-5, then IPv6.
+pub mod connection_route {
+    pub const NONE: u8 = 0;
+    pub const DIAL: u8 = 1;
+    /// The peer dialled us unasked.
+    pub const INBOUND: u8 = 2;
+    pub const SERVER_CALLBACK: u8 = 3;
+    pub const KAD_BUDDY_CALLBACK: u8 = 4;
+    pub const DIRECT_UDP_CALLBACK: u8 = 5;
+    pub const FOREIGN_SERVER_CALLBACK: u8 = 6;
+    pub const SERVER_HOLE_PUNCH: u8 = 7;
+    pub const NATT_CALLBACK: u8 = 8;
+    pub const ROUTE_MASK: u8 = 0x0f;
+    pub const UTP: u8 = 1 << 4;
+    pub const IPV6: u8 = 1 << 6;
+
+    /// The connection that answers a contact asked on `contact`
+    /// ([`super::contact_route`]).
+    pub fn answering(contact: u8) -> u8 {
+        use super::contact_route as c;
+        match contact & c::ROUTE_MASK {
+            c::DIRECT_UDP_CALLBACK => DIRECT_UDP_CALLBACK,
+            c::SERVER_CALLBACK => SERVER_CALLBACK,
+            c::KAD_BUDDY => KAD_BUDDY_CALLBACK,
+            c::FOREIGN_SERVER_CALLBACK => FOREIGN_SERVER_CALLBACK,
+            c::SERVER_HOLE_PUNCH => SERVER_HOLE_PUNCH,
+            c::NATT => NATT_CALLBACK,
+            _ => INBOUND,
+        }
+    }
+}
+
 /// Where a source stands (`EDownloadState`, simplified).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceState {
@@ -1094,6 +1129,9 @@ struct Source {
     route_at: Option<Instant>,
     /// The buddy in use is the one that was the fallback.
     on_fallback: bool,
+    /// How its current or last connection came about
+    /// ([`connection_route`]).
+    connection: u8,
     /// Hole punch rounds asked for a LowID source without a connection
     /// (`SourceRetryPolicy::LowToLowRoundDelay`).
     punch_rounds: u32,
@@ -1287,6 +1325,9 @@ pub struct SourcePeer {
     pub contact_route: u8,
     /// When that contact went out.
     pub contact_at: Option<Instant>,
+    /// How its current or last connection came about
+    /// ([`connection_route`], aMule-org #2561).
+    pub connection_route: u8,
 }
 
 impl SourcePeer {
@@ -2816,6 +2857,7 @@ impl DownloadQueue {
                 SourcePeer {
                     contact_route: s.route,
                     contact_at: s.route_at,
+                    connection_route: s.connection,
                     next_ask,
                     addr,
                     user_hash: s
@@ -3068,6 +3110,7 @@ impl DownloadQueue {
                 route: contact_route::NONE,
                 route_at: None,
                 on_fallback: false,
+                connection: connection_route::NONE,
                 punch_rounds: 0,
                 retry_at: None,
                 file_name: None,
@@ -3998,6 +4041,13 @@ impl DownloadQueue {
             s.udp_pending = false;
             s.set_route(contact_route::DIAL, now);
             let ep = s.endpoint;
+            s.connection = connection_route::DIAL
+                | if ep.utp { connection_route::UTP } else { 0 }
+                | if ep.addr.is_ipv6() {
+                    connection_route::IPV6
+                } else {
+                    0
+                };
             let obfuscate_for = ep
                 .user_hash
                 .filter(|_| self.config.obfuscation.obfuscate_to(ep.crypt));
@@ -4375,6 +4425,16 @@ impl DownloadQueue {
         s.state = SourceState::Connected;
         s.last_asked = Some(now);
         s.callback_unanswered = false;
+        // A callback we asked for, while it is waited for; else the peer
+        // came unasked (aMule-org #2561).
+        let asked = s.route_at.is_some_and(|t| {
+            now.saturating_duration_since(t) < ed2k_types::ed2k::CONNECTION_TIMEOUT
+        });
+        s.connection = if asked {
+            connection_route::answering(s.route)
+        } else {
+            connection_route::INBOUND
+        };
         if std::mem::take(&mut s.route_failed) {
             self.routes.reached_after_failure += 1;
         }

@@ -624,6 +624,8 @@ fn a_queued_source_calls_back_with_a_slot() {
         addr: ep.addr,
         rank: Some(3)
     }));
+    use crate::download_queue::connection_route as cr;
+    assert_eq!(w.q.source_peers()[0].connection_route, cr::DIAL);
     // The seeder hangs up; we stay in its queue.
     let (&conn, _) = w.conns.iter().next().unwrap();
     w.conns.remove(&conn);
@@ -639,6 +641,8 @@ fn a_queued_source_calls_back_with_a_slot() {
     let mut hello = s.hello.clone();
     hello.misc2 = s.hello.misc2;
     let a = w.q.packet(conn, wire(hello.to_hello().unwrap()), w.now);
+    // It came unasked (aMule-org #2561).
+    assert_eq!(w.q.source_peers()[0].connection_route, cr::INBOUND);
     w.run(a.into());
     let a = w.q.packet(conn, wire(packets::accept_upload_req()), w.now);
     w.run(a.into());
@@ -1984,6 +1988,13 @@ fn a_firewalled_source_is_asked_through_its_buddy() {
     let addr = ep.addr;
     w.conns.insert(conn, addr);
     let a = w.q.packet(conn, wire(s.hello.to_hello().unwrap()), w.now);
+    // The connection is named as the callback it answers (aMule-org
+    // #2561).
+    use crate::download_queue::connection_route as cr;
+    assert_eq!(
+        w.q.source_peers()[0].connection_route,
+        cr::KAD_BUDDY_CALLBACK
+    );
     w.run(a.into());
     w.tick_until(20, World::completed);
 }

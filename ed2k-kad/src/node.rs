@@ -632,8 +632,9 @@ impl Kad {
         Some((again, out))
     }
 
-    /// Start a `NODEFWCHECKUDP` lookup (`FindNodeFWCheckUDP`).
-    fn start_udp_check_lookup(&mut self, now: u64, out: &mut Output) {
+    /// Start a `NODEFWCHECKUDP` lookup (`FindNodeFWCheckUDP`); false, and
+    /// none, with no verified contact to ask.
+    fn start_udp_check_lookup(&mut self, now: u64, out: &mut Output) -> bool {
         let ids: Vec<u32> = self
             .searches
             .iter()
@@ -647,9 +648,14 @@ impl Kad {
             }
         }
         let target = UInt128::new(self.rng.gen());
+        // The same choice as `Search::go`.
+        if self.routing.closest_to(3, target, 1).is_empty() {
+            return false;
+        }
         if let Some((_, d)) = self.start(SearchKind::NodeFwCheckUdp, target, now) {
             out.send.extend(d);
         }
+        true
     }
 
     /// `QueryNextClient`: hand the next test contact to the application.
@@ -1414,7 +1420,9 @@ impl Kad {
             if self.last_contact != 0 && self.udp_firewall.recheck(false, now) {
                 // Our external port may have changed too (`FindExternKadPort(true)`).
                 self.extern_port.finding(true);
-                self.start_udp_check_lookup(now, &mut out);
+                if !self.start_udp_check_lookup(now, &mut out) {
+                    self.udp_firewall.search_not_started();
+                }
             }
         }
         // While the UDP test waits for our external port, a node is pinged
@@ -1597,10 +1605,6 @@ impl Kad {
         }
         if self.last_contact == 0 {
             out.events.push(Event::Connected);
-            // `CUDPFirewallTester::Connected`
-            if self.udp_firewall.connected(now) {
-                self.start_udp_check_lookup(now, &mut out);
-            }
         }
         self.last_contact = now;
         self.lost_told = false;
@@ -1615,6 +1619,12 @@ impl Kad {
             }
         }
         self.dispatch(packet, from, valid_receiver_key, sender_key, now, &mut out);
+        // `CUDPFirewallTester::Connected`, on each Kad packet: the round's
+        // lookup once a verified contact can be asked (aMule-org #2983:
+        // the first packets of a bootstrap come before one).
+        if self.udp_firewall.wants_search() && self.start_udp_check_lookup(now, &mut out) {
+            self.udp_firewall.connected(now);
+        }
         out
     }
 

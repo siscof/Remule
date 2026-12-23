@@ -203,8 +203,20 @@ impl UdpFirewallTester {
         }
     }
 
-    /// `Connected`: Kad is up; the first round starts (a node lookup for
-    /// test contacts: true when one should start now).
+    /// Whether the round waits for its node lookup to start: none could
+    /// with no verified contact to ask (aMule-org #2983).
+    pub fn wants_search(&self) -> bool {
+        !self.node_search_started && self.is_running()
+    }
+
+    /// The lookup [`recheck`](Self::recheck) asked for could not start:
+    /// the next Kad packet tries again.
+    pub fn search_not_started(&mut self) {
+        self.node_search_started = false;
+    }
+
+    /// `Connected`: a Kad packet came and the round's node lookup for test
+    /// contacts started; the round starts (true) unless it had already.
     pub fn connected(&mut self, now: u64) -> bool {
         if !self.node_search_started && self.is_running() {
             self.node_search_started = true;

@@ -1770,6 +1770,48 @@ fn a_udp_firewall_round() {
     );
 }
 
+/// The UDP firewall round's lookup waits for a verified contact to ask: a
+/// bootstrap's first packet comes before one, and the next packet starts it
+/// (aMule-org #2983), not the hourly recheck.
+#[test]
+fn the_udp_firewall_lookup_waits_for_a_contact() {
+    let mut rng = StdRng::seed_from_u64(92);
+    let ids: Vec<UInt128> = (0..2).map(|_| UInt128::new(rng.gen())).collect();
+    let mut net = Net::new(&ids, &mut rng);
+    let lookups = |net: &Net, out: &crate::node::Output| {
+        out.send
+            .iter()
+            .filter(|d| d.to == net.addrs[1])
+            .filter(|d| {
+                matches!(
+                    read_as(&net.nodes[1], net.addrs[0], &d.bytes),
+                    KadPacket::Req { .. }
+                )
+            })
+            .count()
+    };
+    let out = net.nodes[0].handle(net.addrs[1], &KadPacket::Ping.to_datagram(), net.now);
+    assert_eq!(lookups(&net, &out), 0, "nobody to ask yet");
+    assert!(net.nodes[0].udp_firewall.wants_search());
+    let a = net.addrs[1];
+    let mut v = true;
+    net.nodes[0].routing.add(
+        ids[1],
+        u32::from(*a.ip()),
+        a.port(),
+        4662,
+        8,
+        UdpKey::default(),
+        &mut v,
+        false,
+        false,
+        1000,
+    );
+    let out = net.nodes[0].handle(net.addrs[1], &KadPacket::Ping.to_datagram(), net.now);
+    assert_eq!(lookups(&net, &out), 1, "the next packet starts it");
+    assert!(!net.nodes[0].udp_firewall.wants_search());
+}
+
 /// `DirectCallbackAvailable` / `NeedsBuddy`: TCP-firewalled, but the UDP
 /// test says open: sources go out as type 6, and no buddy is looked for.
 #[test]

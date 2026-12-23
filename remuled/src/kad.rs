@@ -89,6 +89,8 @@ pub struct KadStart {
     pub trace_wire: bool,
     /// `KadStrictAichPublishers`: see `Kad::strict_aich_publishers`.
     pub strict_aich_publishers: bool,
+    /// `KadNodeProtection`: see [`ed2k_kad::safe_kad`].
+    pub node_protection: bool,
     /// `KadProtocol10`: see `Kad::set_protocol10`.
     pub protocol10: bool,
     /// Our connect options (`GetMyConnectOptions`).
@@ -177,6 +179,7 @@ fn load(a: &KadStart) -> Result<(Kad, KadPrefs), String> {
     }
     kad.trace_wire = a.trace_wire;
     kad.strict_aich_publishers = a.strict_aich_publishers;
+    kad.routing.safe_kad.set_enabled(a.node_protection);
     kad.set_protocol10(a.protocol10);
     kad.connect_options = a.connect_options;
     kad.natt_transports = a.natt_transports;

@@ -220,6 +220,9 @@ pub struct ClientConfig {
     /// `KadStrictAichPublishers`: AICH hashes from keyword publishers known
     /// at a Kad version before 0x09 are refused.
     pub kad_strict_aich: bool,
+    /// `KadNodeProtection` (aMule-org #2987): nodes that keep changing
+    /// their Kad ID are refused, then banned from Kad.
+    pub kad_node_protection: bool,
     /// `ED2KAcceleratedPublication`: servers asked how fast they take our
     /// files, and offered them at that pace.
     pub accelerated_publication: bool,
@@ -1935,6 +1938,7 @@ pub async fn run(
                     allow_lan: c.allow_lan,
                     trace_wire: kad::trace_from_env(),
                     strict_aich_publishers: c.kad_strict_aich,
+                    node_protection: c.kad_node_protection,
                     protocol10: c.kad_protocol10,
                     connect_options: c.obfuscation.connect_options(),
                     natt_transports: crate::natt::served_natt_transports(
@@ -4157,6 +4161,12 @@ pub async fn run(
                                 k.handle.set_protocol10(s.kad_protocol10).await;
                             }
                         }
+                        if s.kad_node_protection != c.kad_node_protection {
+                            c.kad_node_protection = s.kad_node_protection;
+                            if let Some(k) = &kad_node {
+                                k.handle.set_node_protection(s.kad_node_protection).await;
+                            }
+                        }
                         if s.kad_strict_aich != c.kad_strict_aich {
                             c.kad_strict_aich = s.kad_strict_aich;
                             if let Some(k) = &kad_node {
@@ -5224,6 +5234,7 @@ async fn restart_kad(
                 allow_lan: c.allow_lan,
                 trace_wire: kad::trace_from_env(),
                 strict_aich_publishers: c.kad_strict_aich,
+                node_protection: c.kad_node_protection,
                 protocol10: c.kad_protocol10,
                 connect_options: c.obfuscation.connect_options(),
                 natt_transports: natt,

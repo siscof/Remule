@@ -97,6 +97,7 @@ enum Command {
     ServingBuddy(bool),
     FilterLan(bool),
     StrictAichPublishers(bool),
+    NodeProtection(bool),
     Protocol10(bool),
     ConnectOptions(u8),
     DirectCallback(oneshot::Sender<Option<Option<u16>>>),
@@ -323,6 +324,11 @@ impl KadHandle {
         let _ = self.cmd.send(Command::FilterLan(on)).await;
     }
 
+    /// `KadNodeProtection` changed: off lifts the bans at once.
+    pub async fn set_node_protection(&self, on: bool) {
+        let _ = self.cmd.send(Command::NodeProtection(on)).await;
+    }
+
     /// `KadStrictAichPublishers` changed: see
     /// [`Kad::strict_aich_publishers`].
     pub async fn set_strict_aich_publishers(&self, on: bool) {
@@ -538,6 +544,7 @@ async fn run(
                     Command::ServingBuddy(serving) => kad.serving_buddy = serving,
                     Command::FilterLan(on) => kad.routing.filter_lan = on,
                     Command::StrictAichPublishers(on) => kad.strict_aich_publishers = on,
+                    Command::NodeProtection(on) => kad.routing.safe_kad.set_enabled(on),
                     Command::Protocol10(on) => kad.set_protocol10(on),
                     Command::ConnectOptions(o) => kad.connect_options = o,
                     Command::DirectCallback(tx) => {

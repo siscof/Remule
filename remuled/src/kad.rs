@@ -254,7 +254,8 @@ impl KadNode {
         }
         if let Some(b) = self.handle.publish_seeds().await {
             let path = self.dir.join(ed2k_kad::publish_seeds::FILE_NAME);
-            std::fs::write(&path, b).map_err(|e| format!("{}: {e}", path.display()))?;
+            remule_core::shared::write_safe(&path, &b)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
         }
         // With our public IP as nodes last told it.
         let mut p = self.prefs;

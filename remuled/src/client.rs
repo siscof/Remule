@@ -1890,6 +1890,8 @@ pub async fn run(
     // restarts (aMule-org #2510).
     let keyword_times = c.config.join(remule_core::publish::KEYWORD_TIMES_FILE);
     let mut next_keyword_save = Instant::now() + Duration::from_secs(30 * 60);
+    // `SavePublishSeeds` with it, every 30 minutes (and at exit).
+    let mut next_seeds_save = Instant::now() + Duration::from_secs(30 * 60);
     if let Ok(b) = std::fs::read(&keyword_times) {
         if !publisher.load_keyword_times(&b, unix_now().into()) {
             debug!(
@@ -4875,6 +4877,15 @@ pub async fn run(
                 // Publish on Kad, when others can reach us.
                 if let (Some(k), Some(sh), true) = (&kad_node, &shares, kad_connected.is_some()) {
                     let running = k.handle.store_counts().await;
+                    if Instant::now() >= next_seeds_save {
+                        next_seeds_save = Instant::now() + Duration::from_secs(30 * 60);
+                        if let Some(b) = k.handle.publish_seeds().await {
+                            let path = k.dir.join(ed2k_kad::publish_seeds::FILE_NAME);
+                            if let Err(e) = remule_core::shared::write_safe(&path, &b) {
+                                warn!("Error while saving {}: {e}", ed2k_kad::publish_seeds::FILE_NAME);
+                            }
+                        }
+                    }
                     // `PublishSeedsBusy`: files whose last storing nodes
                     // have no source store left this minute wait a little.
                     publisher.seeds_busy = k

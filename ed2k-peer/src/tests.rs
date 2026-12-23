@@ -732,16 +732,49 @@ fn buddy_packets() {
         file: Md4Hash([7; 16]),
         ip: std::net::Ipv4Addr::new(203, 0, 113, 9),
         tcp_port: 4711,
+        requester: None,
+        tail: Vec::new(),
     };
     let p = callback(&c);
     assert_eq!(p.opcode, 0x99);
     // WriteUInt128: four 32-bit words, most significant first, each little-endian.
     assert_eq!(&p.payload[..4], &[4, 3, 2, 1]);
     assert_eq!(&p.payload[32..38], &[9, 113, 0, 203, 0x67, 0x12]);
-    assert_eq!(round(p).unwrap(), PeerPacket::Callback(c));
+    assert_eq!(round(p).unwrap(), PeerPacket::Callback(c.clone()));
     let mut short = callback(&c);
     short.payload.truncate(37);
     assert!(PeerPacket::parse(short, ctx).is_err());
+    // With the requester's fields and a tail (aMule-org #2952): 55 bytes
+    // and the tail; a longer tail is dropped, the fields kept; a part of
+    // the fields, or an all-zero hash, is a legacy callback.
+    let r = ed2k_types::kad::CallbackRequester::new(0x03, Md4Hash([0x5A; 16])).unwrap();
+    let mut x = c.clone();
+    x.requester = Some(r);
+    x.tail = vec![1, 2, 0xAA, 0xBB];
+    let p = callback(&x);
+    assert_eq!(p.payload.len(), 55 + 4);
+    assert_eq!(p.payload[38], 0x03);
+    assert_eq!(&p.payload[39..55], &[0x5A; 16]);
+    assert_eq!(round(p.clone()).unwrap(), PeerPacket::Callback(x.clone()));
+    let mut long = p.clone();
+    long.payload.truncate(55);
+    long.payload.extend_from_slice(&[0; 257]);
+    let PeerPacket::Callback(got) = round(long).unwrap() else {
+        panic!()
+    };
+    assert_eq!((got.requester, got.tail.len()), (Some(r), 0));
+    let mut part = p.clone();
+    part.payload.truncate(50);
+    let PeerPacket::Callback(got) = round(part).unwrap() else {
+        panic!()
+    };
+    assert_eq!(got.requester, None);
+    let mut zero = p;
+    zero.payload[39..55].fill(0);
+    let PeerPacket::Callback(got) = round(zero).unwrap() else {
+        panic!()
+    };
+    assert_eq!(got.requester, None);
 }
 
 /// `OP_REASKCALLBACKUDP` (to the buddy) and `OP_REASKCALLBACKTCP` (from
@@ -880,4 +913,27 @@ fn a_hellos_view_of_our_ipv6_is_read_in_its_hash_form_only() {
     };
     assert_eq!(back.your_ip, None);
     assert_eq!(back.other_tags.len(), 1);
+}
+
+/// `OP_PUBLICIP_REQ` and `OP_PUBLICIP_ANSWER` (the IP's octets in order);
+/// an answer not four bytes long gives no IP.
+#[test]
+fn public_ip_request_and_answer() {
+    use crate::packets::{public_ip_answer, public_ip_req};
+    let round = |p: Packet| {
+        PeerPacket::parse(
+            Packet::parse_tcp(&p.to_tcp_bytes().unwrap()).unwrap(),
+            ParseContext::default(),
+        )
+    };
+    assert_eq!(round(public_ip_req()).unwrap(), PeerPacket::PublicIpReq);
+    let a = public_ip_answer(std::net::Ipv4Addr::new(203, 0, 113, 9));
+    assert_eq!(a.payload, [203, 0, 113, 9]);
+    assert_eq!(
+        round(a.clone()).unwrap(),
+        PeerPacket::PublicIpAnswer(Some(std::net::Ipv4Addr::new(203, 0, 113, 9)))
+    );
+    let mut short = a;
+    short.payload.pop();
+    assert_eq!(round(short).unwrap(), PeerPacket::PublicIpAnswer(None));
 }

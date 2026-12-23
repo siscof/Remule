@@ -459,6 +459,71 @@ fn limits_on_addresses_and_queue_size() {
     assert_eq!(q.waiting_count(), 0);
 }
 
+/// One address holds two slots while others can use them, and spare ones
+/// up to ten when nobody else can (aMule-org #2043, #2092).
+#[test]
+fn an_address_over_its_cap_gets_only_spare_slots_up_to_ten() {
+    let mut q = UploadQueue::new(UploadConfig::default());
+    let t = Instant::now();
+    let at = |s: u64| t + Duration::from_secs(s);
+    let x = |n: u8| Asker {
+        ip: IpAddr::V4(Ipv4Addr::new(10, 9, 9, 9)),
+        ..asker(100 + n)
+    };
+    let given = |a: &[QueueAction]| {
+        a.iter()
+            .filter_map(|a| match a {
+                QueueAction::GiveSlot(h) => Some(h.0[0] % 100),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ask(&mut q, x(1), at(0)), Answer::Slot);
+    assert_eq!(ask(&mut q, x(2), at(2)), Answer::Slot);
+    // Asked within a second of the last slot: it waits, the only one.
+    assert!(matches!(ask(&mut q, x(3), at(2)), Answer::Queued(_)));
+    assert_eq!(given(&q.process(0, at(4))), [3], "a spare slot");
+    // Another address waits too: it goes first.
+    assert!(matches!(ask(&mut q, x(4), at(4)), Answer::Queued(_)));
+    let a2 = ask(&mut q, asker(2), at(4));
+    assert!(matches!(a2, Answer::Queued(_)), "{a2:?}");
+    assert_eq!(given(&q.process(0, at(6))), [2], "the other address first");
+    assert_eq!(given(&q.process(0, at(8))), [4], "then the spare one");
+    let mut s = 8;
+    for n in 5..=11u8 {
+        assert!(matches!(ask(&mut q, x(n), at(s)), Answer::Queued(_)));
+        s += 2;
+        let want: &[u8] = if n <= 10 { &[n] } else { &[] };
+        assert_eq!(given(&q.process(0, at(s))), want, "{n}: ten at most");
+    }
+    assert_eq!(q.slot_count(), 11);
+}
+
+/// Addresses of one IPv6 /64 count as one for the queue and slot caps
+/// (aMule-org #2043): a host cannot rotate inside its own prefix.
+#[test]
+fn one_ipv6_slash_64_is_one_address_for_the_caps() {
+    let mut q = UploadQueue::new(UploadConfig::default());
+    let t = Instant::now();
+    let v6 = |n: u8| Asker {
+        ip: format!("2a01:db8:5:6::{n}").parse().unwrap(),
+        ..asker(100 + n)
+    };
+    // Others wait, so nobody is let straight in.
+    ask(&mut q, asker(1), t);
+    ask(&mut q, asker(2), t);
+    for n in 1..=4u8 {
+        let a = ask(&mut q, v6(n), t);
+        assert_eq!(a == Answer::Refused, n == 4, "{n}: {a:?}");
+    }
+    let mut other = v6(9);
+    other.ip = "2a01:db8:5:7::9".parse().unwrap();
+    assert!(
+        matches!(ask(&mut q, other, t), Answer::Queued(_)),
+        "another /64"
+    );
+}
+
 #[test]
 fn a_slot_ends_with_its_connection() {
     let mut q = two_slots();
@@ -822,6 +887,16 @@ fn downloader_hello() -> ed2k_peer::Hello {
 
 /// The downloader asks, waits in the queue, and its connection goes idle.
 fn queue_then_go_idle(up: &mut crate::uploader::Uploader, d: &mut Downloader, now: Instant) {
+    queue_then_go_idle_as(up, d, downloader_hello(), now)
+}
+
+/// [`queue_then_go_idle`], the downloader saying `ours` in its hello.
+fn queue_then_go_idle_as(
+    up: &mut crate::uploader::Uploader,
+    d: &mut Downloader,
+    ours: ed2k_peer::Hello,
+    now: Instant,
+) {
     use crate::download_queue::Action;
     use ed2k_codec::Packet;
     use ed2k_peer::download::Session;
@@ -829,7 +904,7 @@ fn queue_then_go_idle(up: &mut crate::uploader::Uploader, d: &mut Downloader, no
 
     let (session, hello) = {
         let view = d.view();
-        Session::connect(downloader_hello(), &view, now).unwrap()
+        Session::connect(ours, &view, now).unwrap()
     };
     d.session = Some(session);
     let p = Packet::parse_tcp(&hello.to_tcp_bytes().unwrap()).unwrap();
@@ -854,6 +929,162 @@ fn queue_then_go_idle(up: &mut crate::uploader::Uploader, d: &mut Downloader, no
     let _ = s.closed(&mut d.view());
     d.session = Some(s);
     assert_eq!(up.queue().waiting_count(), 1);
+}
+
+/// A LowID waiting peer that takes direct UDP callbacks is asked with one
+/// `OP_DIRECTCALLBACKREQ` to its Kad port when its turn comes, no server
+/// needed (aMule-org #2574).
+#[test]
+fn a_kad_only_lowid_waiter_is_asked_for_a_direct_callback() {
+    use crate::download_queue::Action;
+    use ed2k_peer::udp::UdpPacket;
+
+    let dir = TempDir::new("upload-direct-callback");
+    let (mut up, mut d, _, now) = callback_setup(&dir);
+    up.set_ports(None, Some(4672));
+    let mut hello = downloader_hello();
+    hello.id = 5;
+    hello.kad_port = 4673;
+    hello.misc2.as_mut().unwrap().direct_udp_callback = true;
+    queue_then_go_idle_as(&mut up, &mut d, hello, now);
+    up.queue_mut().ended(&Md4Hash([1; 16]));
+    let direct = |a: &[Action]| {
+        a.iter()
+            .filter_map(|a| match a {
+                Action::SendUdp(u) => match UdpPacket::parse(&u.payload, None) {
+                    Ok(UdpPacket::DirectCallbackReq {
+                        tcp_port,
+                        user_hash,
+                        ..
+                    }) => Some((u.to, tcp_port, user_hash)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let a = up.tick(now + Duration::from_secs(45), &mut || 7);
+    assert_eq!(
+        direct(&a),
+        [("10.0.0.9:4673".parse().unwrap(), 4662, Md4Hash([0x22; 16]))],
+        "{a:?}"
+    );
+    assert!(
+        !a.iter().any(|a| matches!(a, Action::Connect { .. })),
+        "{a:?}"
+    );
+}
+
+/// A Kad buddy callback is dialled plain, unless our buddy passed on the
+/// requester's user hash and its connect options take obfuscation
+/// (aMule-org #2952).
+#[test]
+fn a_buddy_callback_with_the_requester_s_hash_is_dialled_obfuscated() {
+    use crate::download_queue::Action;
+    use ed2k_types::kad::CallbackRequester;
+
+    let dir = TempDir::new("upload-kad-callback");
+    let (mut up, d, _, now) = callback_setup(&dir);
+    let file = d.pf.hash();
+    let addr = std::net::SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 4711);
+    let hash = Md4Hash([0x5A; 16]);
+    for (n, fields, want) in [
+        (11, None, None),
+        (12, CallbackRequester::new(0x00, hash), None),
+        (13, CallbackRequester::new(0x01, hash), Some(hash)),
+    ] {
+        let a = up.answer_callback(addr, file, fields, now, &mut || n);
+        let [Action::Connect { obfuscate_for, .. }] = a[..] else {
+            panic!("{a:?}")
+        };
+        assert_eq!(obfuscate_for, want, "{fields:?}");
+    }
+}
+
+/// A LowID waiting peer we also download from, with no direct callback and
+/// not on our server, is asked through its Kad buddy when its turn comes,
+/// for the file it is our source of; its buddy IP not again within 65 s
+/// (aMule-org #2583).
+#[test]
+fn a_lowid_waiter_we_download_from_is_called_back_through_its_buddy() {
+    use crate::download_queue::{Action, BuddyRoute};
+    use ed2k_kad::packets::KadPacket;
+
+    let dir = TempDir::new("upload-buddy-callback");
+    let (mut up, mut d, _, now) = callback_setup(&dir);
+    let mut hello = downloader_hello();
+    hello.id = 5;
+    queue_then_go_idle_as(&mut up, &mut d, hello, now);
+    let route = BuddyRoute {
+        kad: std::net::SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4672),
+        id: ed2k_types::UInt128::new(0x0102),
+    };
+    let theirs = Md4Hash([0x44; 16]);
+    up.set_buddy_routes([(Md4Hash([0x11; 16]), (route, theirs))].into());
+    up.queue_mut().ended(&Md4Hash([1; 16]));
+    let asks = |a: &[Action]| {
+        a.iter()
+            .filter_map(|a| match a {
+                Action::SendUdp(u) => match KadPacket::parse(&u.payload) {
+                    Ok(KadPacket::CallbackReq {
+                        buddy_id,
+                        file,
+                        tcp_port,
+                        requester,
+                    }) => Some((
+                        u.to,
+                        buddy_id,
+                        file,
+                        tcp_port,
+                        requester.map(|r| r.user_hash),
+                    )),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let a = up.tick(now + Duration::from_secs(45), &mut || 7);
+    assert_eq!(
+        asks(&a),
+        [(
+            route.kad,
+            route.id,
+            ed2k_types::UInt128::from_be_bytes(theirs.0),
+            4662,
+            Some(Md4Hash([0x22; 16]))
+        )],
+        "{a:?}"
+    );
+}
+
+/// `OP_PUBLICIP_REQ` is answered with the IP we see the peer at.
+#[test]
+fn a_public_ip_request_is_answered_with_the_peer_s_ip() {
+    use crate::download_queue::Action;
+    use ed2k_peer::PeerPacket;
+
+    let dir = TempDir::new("upload-public-ip");
+    let (mut up, _, _, now) = callback_setup(&dir);
+    up.accept(
+        1,
+        downloader_hello(),
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)),
+        now,
+    );
+    let a = up.packet(1, ed2k_peer::packets::public_ip_req(), now);
+    let [Action::Send {
+        conn: 1,
+        ref packets,
+    }] = a[..]
+    else {
+        panic!("{a:?}")
+    };
+    let p = ed2k_codec::Packet::parse_tcp(&packets[0].to_tcp_bytes().unwrap()).unwrap();
+    assert_eq!(
+        PeerPacket::parse(p, Default::default()).unwrap(),
+        PeerPacket::PublicIpAnswer(Some(Ipv4Addr::new(10, 0, 0, 9)))
+    );
 }
 
 #[test]
@@ -1773,6 +2004,65 @@ fn a_friend_with_a_known_key_must_prove_its_hash_to_browse() {
     }
 }
 
+/// Text for a friend we have the key of waits for its signature
+/// (aMule-org #3032): with one to come nothing goes out yet; a peer that
+/// is no friend gets it at once.
+#[test]
+fn text_for_a_friend_with_a_known_key_waits_for_its_signature() {
+    use crate::download_queue::Action;
+    use crate::friends::{Friend, Friends};
+    use ed2k_types::ed2k::client_tcp::Standard;
+    use rand::SeedableRng;
+
+    let messages = |a: &[Action]| -> usize {
+        a.iter()
+            .map(|a| match a {
+                Action::Send { packets, .. } => packets
+                    .iter()
+                    .filter(|p| p.opcode == u8::from(Standard::Message))
+                    .count(),
+                _ => 0,
+            })
+            .sum()
+    };
+    let friend = Md4Hash([0x11; 16]);
+    let ck =
+        ed2k_formats::cryptkey_dat::CryptKey::generate(&mut rand::rngs::StdRng::seed_from_u64(3))
+            .unwrap();
+    let identity = std::sync::Arc::new(ed2k_peer::secident::Identity {
+        key: ck.private_key().unwrap(),
+        public: ck.public_key().unwrap(),
+    });
+    for is_friend in [true, false] {
+        let dir = TempDir::new("upload-chat-proof");
+        let mut credits = Credits::load(&dir.0.join("config"), 1).unwrap();
+        assert!(credits.set_public_key(&friend, &[7; 76], 1));
+        let (mut up, _, _, now) = callback_setup_as(&dir, Some(identity.clone()), Some(credits));
+        let friends = Friends::default();
+        if is_friend {
+            friends.set(vec![Friend {
+                user_hash: Some(friend),
+                ip: Ipv4Addr::UNSPECIFIED,
+                port: 0,
+                slot: false,
+            }]);
+        }
+        up.set_friends(friends);
+        up.accept(
+            1,
+            downloader_hello(),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)),
+            now,
+        );
+        let a = up.chat(friend, None, false, "hi", now, &mut || 2).unwrap();
+        assert_eq!(
+            messages(&a),
+            usize::from(!is_friend),
+            "a friend waits for its signature: {a:?}"
+        );
+    }
+}
+
 /// `RequestSharedFileList`: we browse a peer (here another uploader of
 /// ours): our hello, then `OP_ASKSHAREDFILES` once it answers, then its
 /// list as a report and the connection closed; a refusal, or a
@@ -2255,4 +2545,44 @@ fn a_slot_moves_to_the_kept_stream_when_the_other_closes() {
     assert_eq!(accepted_on(&a), [6], "{a:?}");
     // Closing the stream that holds it, with no other: nothing to move.
     assert!(accepted_on(&up.closed(6)).is_empty());
+}
+
+/// A callback dialled plain is dialled again, obfuscated, once an `0xAD`
+/// brings the requester's hash, unless the requester is connected by then
+/// (aMule-org #2952).
+#[test]
+fn a_plain_kad_callback_is_dialled_again_with_the_hash() {
+    use crate::download_queue::Action;
+    use ed2k_types::kad::CallbackRequester;
+
+    let dir = TempDir::new("upload-kad-callback-again");
+    let (mut up, d, _, now) = callback_setup(&dir);
+    let file = d.pf.hash();
+    let addr = std::net::SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 9), 4711);
+    // The requester connected meanwhile, with that hash.
+    let p = ed2k_codec::Packet::parse_tcp(
+        &downloader_hello()
+            .to_hello()
+            .unwrap()
+            .to_tcp_bytes()
+            .unwrap(),
+    )
+    .unwrap();
+    let ed2k_peer::PeerPacket::Hello(h) =
+        ed2k_peer::PeerPacket::parse(p, Default::default()).unwrap()
+    else {
+        panic!()
+    };
+    up.accept(1, h, IpAddr::V4(*addr.ip()), now);
+    let known = CallbackRequester::new(0x01, Md4Hash([0x11; 16])).unwrap();
+    assert!(up
+        .answer_callback_again(addr, file, known, now, &mut || 21)
+        .is_empty());
+    // Another node there is dialled, obfuscated.
+    let fields = CallbackRequester::new(0x01, Md4Hash([0x5A; 16])).unwrap();
+    let a = up.answer_callback_again(addr, file, fields, now, &mut || 22);
+    let [Action::Connect { obfuscate_for, .. }] = a[..] else {
+        panic!("{a:?}")
+    };
+    assert_eq!(obfuscate_for, Some(fields.user_hash));
 }

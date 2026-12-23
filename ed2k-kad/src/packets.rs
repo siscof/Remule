@@ -9,9 +9,9 @@ use ed2k_codec::tag::{read_kad_list, write_kad_list};
 use ed2k_codec::{Packet, Reader, Tag, TagName, TagValue, Writer};
 use ed2k_types::kad::v1::Opcode as V1;
 use ed2k_types::kad::v2::Opcode;
-use ed2k_types::kad::FindType;
+use ed2k_types::kad::{CallbackRequester, FindType};
 use ed2k_types::tags::kad as tag;
-use ed2k_types::{Protocol, UInt128};
+use ed2k_types::{Md4Hash, Protocol, UInt128};
 
 /// A contact as packets carry it: `<id 16><ip 4><udp 2><tcp 2><version 1>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,11 +219,15 @@ pub enum KadPacket {
         connect_options: Option<u8>,
     },
     /// `KADEMLIA_CALLBACK_REQ`: to a firewalled source's buddy, asking it to
-    /// have the source connect to us. `<buddy ID 16><file hash 16><tcp port 2>`
+    /// have the source connect to us. `<buddy ID 16><file hash 16><tcp port 2>`,
+    /// then, from a requester that obfuscates (aMule-org #2952), a 4-byte
+    /// slot written zero (eMuleAI reads an IP hint there), its connect
+    /// options and its raw user hash: 55 bytes.
     CallbackReq {
         buddy_id: UInt128,
         file: UInt128,
         tcp_port: u16,
+        requester: Option<CallbackRequester>,
     },
     /// Anything else (or older): the opcode and payload.
     Other {
@@ -396,8 +400,12 @@ impl KadPacket {
                 buddy_id,
                 file,
                 tcp_port,
+                requester,
             } => {
                 w.uint128(*buddy_id).uint128(*file).u16(*tcp_port);
+                if let Some(r) = requester {
+                    w.u32(0).u8(r.connect_options).bytes(&r.user_hash.0);
+                }
             }
             KadPacket::SearchNotesReq { target, size } => {
                 w.uint128(*target).u64(*size);
@@ -584,10 +592,21 @@ impl KadPacket {
                 });
             }
             Ok(V1::CallbackReq) => {
+                let buddy_id = r.uint128().map_err(e)?;
+                let file = r.uint128().map_err(e)?;
+                let tcp_port = r.u16().map_err(e)?;
+                // The extension whole, else read as the legacy request.
+                let requester = (|| {
+                    let _slot = r.u32().ok()?;
+                    let connect_options = r.u8().ok()?;
+                    let user_hash = Md4Hash(r.bytes(16).ok()?.try_into().ok()?);
+                    CallbackRequester::new(connect_options, user_hash)
+                })();
                 return Ok(KadPacket::CallbackReq {
-                    buddy_id: r.uint128().map_err(e)?,
-                    file: r.uint128().map_err(e)?,
-                    tcp_port: r.u16().map_err(e)?,
+                    buddy_id,
+                    file,
+                    tcp_port,
+                    requester,
                 });
             }
             _ => {}

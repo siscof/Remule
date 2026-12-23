@@ -1362,6 +1362,7 @@ fn buddy_packets_round_trip() {
             buddy_id: a,
             file: b,
             tcp_port: 4711,
+            requester: None,
         },
     ] {
         let d = p.to_datagram();
@@ -1517,6 +1518,51 @@ fn a_firewalled_node_finds_a_buddy() {
     assert_eq!(b6.requests_refused_full, b6.requests_received);
     // An open node does not need a buddy.
     assert_eq!(net.nodes[1].stats.buddy.needed_secs, 0);
+
+    // A node 5 serves, or offered to, holds its address: another node
+    // there is refused, the same one asking again is offered
+    // (`EIncomingBuddy::SameIP`, aMule-org #2457).
+    let at = net.addrs[9];
+    net.nodes[5].buddy_ips = vec![(*at.ip(), Md4Hash([0x44; 16]))];
+    let req = |hash: u8| KadPacket::FindBuddyReq {
+        buddy_id: UInt128::new(5),
+        user_hash: UInt128::from_be_bytes([hash; 16]),
+        tcp_port: 7,
+        connect_options: None,
+    };
+    let out = net.nodes[5].handle(at, &req(0x55).to_datagram(), net.now);
+    assert!(out.send.is_empty() && out.events.is_empty());
+    assert_eq!(net.nodes[5].stats.buddy.requests_refused_same_ip, 1);
+    let out = net.nodes[5].handle(at, &req(0x44).to_datagram(), net.now);
+    assert_eq!(out.send.len(), 1);
+    assert_eq!(net.nodes[5].stats.buddy.requests_offered, 2);
+}
+
+/// `KADEMLIA_CALLBACK_REQ` with the requester's fields (aMule-org #2952):
+/// 55 bytes, a zero slot after the legacy 34; a partial extension or an
+/// all-zero hash reads as the legacy request.
+#[test]
+fn a_callback_request_carries_the_requester() {
+    use ed2k_types::kad::CallbackRequester;
+    let r = CallbackRequester::new(0x07, Md4Hash([0x5A; 16]));
+    let req = KadPacket::CallbackReq {
+        buddy_id: UInt128::new(1),
+        file: UInt128::new(2),
+        tcp_port: 4662,
+        requester: r,
+    };
+    let d = req.to_datagram();
+    assert_eq!(d.len(), 2 + 55);
+    assert_eq!(&d[2 + 34..2 + 38], &[0; 4]);
+    assert_eq!(KadPacket::parse(&d).unwrap(), req);
+    let legacy = |d: &[u8]| match KadPacket::parse(d).unwrap() {
+        KadPacket::CallbackReq { requester, .. } => requester,
+        _ => panic!(),
+    };
+    assert_eq!(legacy(&d[..2 + 50]), None);
+    let mut zero = d.clone();
+    zero[2 + 39..].fill(0);
+    assert_eq!(legacy(&zero), None);
 }
 
 /// `KADEMLIA_CALLBACK_REQ` reaches the application with the asker's
@@ -1530,6 +1576,7 @@ fn callback_requests_reach_the_application() {
         buddy_id: UInt128::new(99),
         file: UInt128::from_be_bytes([7; 16]),
         tcp_port: 4711,
+        requester: None,
     };
     let out = net.nodes[0].handle(net.addrs[1], &req.to_datagram(), 1000);
     // (The first packet also says Kad is connected.)
@@ -1544,14 +1591,20 @@ fn callback_requests_reach_the_application() {
             buddy_id: UInt128::new(99),
             file: Md4Hash([7; 16]),
             from: SocketAddrV4::new(*net.addrs[1].ip(), 4711),
+            requester: None,
         }]
     );
     // The most from one IP in a minute (`callbackRequestsPerClient`).
-    // The second within the minute is over the flood limit (one a
-    // minute), counted either way.
-    let out = net.nodes[0].handle(net.addrs[1], &req.to_datagram(), 1010);
+    // Sixteen at once pass (one for each buddy we may serve,
+    // aMule-org #2457); the seventeenth is over the flood limit, counted
+    // either way.
+    for i in 0..15 {
+        let out = net.nodes[0].handle(net.addrs[1], &req.to_datagram(), 1000);
+        assert_eq!(out.events.len(), 1, "{i}");
+    }
+    let out = net.nodes[0].handle(net.addrs[1], &req.to_datagram(), 1000);
     assert!(out.events.is_empty());
-    assert_eq!(net.nodes[0].stats.buddy.callback_requests_peak, 2);
+    assert_eq!(net.nodes[0].stats.buddy.callback_requests_peak, 17);
     assert_eq!(net.nodes[0].stats.buddy.callbacks_rate_limited, 1);
     // Buddy requests: two a minute; the third is not handled.
     let find = KadPacket::FindBuddyReq {
@@ -1567,8 +1620,8 @@ fn callback_requests_reach_the_application() {
     assert_eq!((b.requests_received, b.requests_rate_limited), (2, 1));
     net.nodes[0].handle(net.addrs[1], &req.to_datagram(), 1070);
     assert_eq!(
-        net.nodes[0].stats.buddy.callback_requests_peak, 2,
-        "a new minute"
+        net.nodes[0].stats.buddy.callback_requests_peak, 17,
+        "a new minute keeps the peak"
     );
 }
 
@@ -2025,6 +2078,7 @@ fn receiver_keys_are_counted_per_request() {
         buddy_id: UInt128::new(1),
         file: UInt128::new(3),
         tcp_port: 4662,
+        requester: None,
     };
     net.nodes[0].handle(b, &callback.to_datagram(), net.now);
     let k = &net.nodes[0].stats.receiver_keys;

@@ -1102,6 +1102,14 @@ const ROWS: &[Row] = &[
         I(128),
         Rw,
     ),
+    row(
+        TWEAKS,
+        EC_TAG_CORETW_KAD_MAX_SERVED_BUDDIES,
+        Int,
+        "/eMule/KadMaxServedBuddies",
+        I(8),
+        Rw,
+    ),
     conv(
         row(
             TWEAKS,
@@ -1656,7 +1664,9 @@ impl PrefStore {
                     return CategoryResult::Refused {
                         index: None,
                         folder: Some(new.path),
-                        message: "The category folder is outside the allowed remote directories.",
+                        message: "The category folder is outside the allowed remote directories \
+                                  (allowed-remote-dirs.dat in the config folder, one folder a line, \
+                                  restart after a change).",
                     }
                 }
             }
@@ -1697,7 +1707,9 @@ impl PrefStore {
                     return CategoryResult::Refused {
                         index: None,
                         folder: Some(new.path),
-                        message: "The category folder is outside the allowed remote directories.",
+                        message: "The category folder is outside the allowed remote directories \
+                                  (allowed-remote-dirs.dat in the config folder, one folder a line, \
+                                  restart after a change).",
                     }
                 }
             }
@@ -1882,6 +1894,8 @@ impl PrefStore {
             extra_upload_slots: self.int(EC_TAG_CONN_EXTRA_UPLOAD_SLOTS) != 0,
             max_sources_per_file: usize::from(self.int(EC_TAG_CONN_MAX_FILE_SOURCES) as u16),
             max_connections: usize::from(self.int(EC_TAG_CONN_MAX_CONN) as u16),
+            max_served_buddies: self.int(EC_TAG_CORETW_KAD_MAX_SERVED_BUDDIES).clamp(4, 16)
+                as usize,
             max_conn_per_five: usize::from(self.int(EC_TAG_CORETW_MAX_CONN_PER_FIVE) as u16),
             start_next_file: self.int(EC_TAG_FILES_START_NEXT_PAUSED) != 0,
             start_next_same_cat: self.int(EC_TAG_FILES_RESUME_SAME_CAT) != 0,
@@ -2305,6 +2319,8 @@ impl PrefStore {
                     (EC_TAG_CORETW_KAD_MAX_SEARCHES, Val::I(n)) => Val::I(n.clamp(5, 50)),
                     // `SetWriteBufferLimitMiB`
                     (EC_TAG_CORETW_WRITE_BUFFER_LIMIT_MIB, Val::I(n)) => Val::I(n.clamp(1, 1024)),
+                    // `SetKadMaxServedBuddies`: 4 to 16.
+                    (EC_TAG_CORETW_KAD_MAX_SERVED_BUDDIES, Val::I(n)) => Val::I(n.clamp(4, 16)),
                     (EC_TAG_CORETW_KAD_REASK_MS, Val::I(ms)) => {
                         Val::I((ms / 60000).clamp(30, 60) * 60000)
                     }
@@ -2467,7 +2483,8 @@ impl PrefStore {
             }
             message.push_str(
                 "One or more folders were outside the allowed remote directories and were left \
-                 unchanged.",
+                 unchanged (allowed-remote-dirs.dat in the config folder, one folder a line, \
+                 restart after a change).",
             );
         }
         if !message.is_empty() {
@@ -2787,8 +2804,20 @@ fn read_lines(path: &Path) -> Vec<String> {
 /// `allowed-remote-dirs.dat` (`LoadAllowedRemoteDirRoots`): one folder a
 /// line, blank lines and `#` comments left out.
 pub fn allowed_remote_dirs(dir: &Path) -> Vec<String> {
-    read_lines(&dir.join("allowed-remote-dirs.dat"))
+    read_lines(&dir.join(ALLOWED_REMOTE_DIRS))
 }
+
+/// The path of `allowed-remote-dirs.dat` when it lists no folder, so
+/// every remote folder change is refused (aMule-org #2172).
+pub fn no_allowed_remote_dirs(dir: &Path) -> Option<std::path::PathBuf> {
+    allowed_remote_dirs(dir)
+        .is_empty()
+        .then(|| dir.join(ALLOWED_REMOTE_DIRS))
+}
+
+/// Where the folders a remote client may share or point a category at
+/// are listed, named in each refusal.
+pub const ALLOWED_REMOTE_DIRS: &str = "allowed-remote-dirs.dat";
 
 /// A password MD5 kept in hex, as the 16 bytes EC carries.
 fn md5_bytes(hex: &str) -> Option<[u8; 16]> {

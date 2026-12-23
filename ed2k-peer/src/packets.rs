@@ -289,6 +289,11 @@ pub enum PeerPacket {
         from: std::net::SocketAddrV4,
         ping: Vec<u8>,
     },
+    /// `OP_PUBLICIP_REQ`: the peer asks which IP it connects from.
+    PublicIpReq,
+    /// `OP_PUBLICIP_ANSWER`: the IP the peer sees us at; `None` when the
+    /// answer is not four bytes (`ProcessPublicIPAnswer` takes nothing).
+    PublicIpAnswer(Option<std::net::Ipv4Addr>),
     /// Anything else, for the caller to handle or ignore.
     Other(Packet),
 }
@@ -296,7 +301,7 @@ pub enum PeerPacket {
 /// What an `OP_CALLBACK` carries (`BuildBuddyCallback`):
 /// `<buddy ID 16><file hash 16><IP 4><TCP port 2>`, the ID and the hash
 /// written as Kad writes a 128-bit number (`WriteUInt128`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuddyCallback {
     /// The buddy ID (in aMule's byte order or eMule's: compare both).
     pub buddy_id: ed2k_types::UInt128,
@@ -305,7 +310,17 @@ pub struct BuddyCallback {
     /// The requester, to connect to.
     pub ip: std::net::Ipv4Addr,
     pub tcp_port: u16,
+    /// Its connect options and user hash, from a buddy that relays them
+    /// (aMule-org #2952): 17 bytes after the 38.
+    pub requester: Option<ed2k_types::kad::CallbackRequester>,
+    /// `<type 1><length 1><value>` elements after them, at most
+    /// [`CALLBACK_TAIL_MAX`] bytes, copied unread.
+    pub tail: Vec<u8>,
 }
+
+/// The most an `OP_CALLBACK`'s tail holds; a longer one is dropped and the
+/// fields still relayed (aMule-org #2952).
+pub const CALLBACK_TAIL_MAX: usize = 256;
 
 /// The recovery data in an `OP_AICHANSWER`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -363,6 +378,16 @@ pub fn buddy_ping() -> Packet {
     emule(Extended::BuddyPing, Vec::new())
 }
 
+/// `OP_PUBLICIP_REQ`
+pub fn public_ip_req() -> Packet {
+    emule(Extended::PublicIpReq, Vec::new())
+}
+
+/// `OP_PUBLICIP_ANSWER`: the IP we see the peer at, its octets in order.
+pub fn public_ip_answer(ip: std::net::Ipv4Addr) -> Packet {
+    emule(Extended::PublicIpAnswer, ip.octets().to_vec())
+}
+
 /// `OP_BUDDYPONG`
 pub fn buddy_pong() -> Packet {
     emule(Extended::BuddyPong, Vec::new())
@@ -376,6 +401,13 @@ pub fn callback(c: &BuddyCallback) -> Packet {
     p.extend_from_slice(&ed2k_types::UInt128::from_be_bytes(c.file.0).to_wire_bytes());
     p.extend_from_slice(&u32::from(c.ip).to_le_bytes());
     p.extend_from_slice(&c.tcp_port.to_le_bytes());
+    if let Some(r) = c.requester {
+        p.push(r.connect_options);
+        p.extend_from_slice(&r.user_hash.0);
+        if c.tail.len() <= CALLBACK_TAIL_MAX {
+            p.extend_from_slice(&c.tail);
+        }
+    }
     emule(Extended::Callback, p)
 }
 
@@ -646,8 +678,15 @@ pub fn request_sources(hash: Md4Hash) -> Packet {
 
 /// `OP_REQUESTSOURCES2` at our version, without options.
 pub fn request_sources2(hash: Md4Hash) -> Packet {
+    request_sources2_at(hash, SOURCEEXCHANGE2_VERSION)
+}
+
+/// `OP_REQUESTSOURCES2` at `version`, without options:
+/// [`ext_sx::VERSION`](crate::ext_sx::VERSION) asks for Extended Source
+/// Exchange.
+pub fn request_sources2_at(hash: Md4Hash, version: u8) -> Packet {
     let mut w = Writer::new();
-    w.u8(SOURCEEXCHANGE2_VERSION).u16(0).hash(hash);
+    w.u8(version).u16(0).hash(hash);
     emule(Extended::RequestSources2, w.into_bytes())
 }
 
@@ -1152,6 +1191,10 @@ impl PeerPacket {
                 }
             }
             Extended::BuddyPing => PeerPacket::BuddyPing,
+            Extended::PublicIpReq => PeerPacket::PublicIpReq,
+            Extended::PublicIpAnswer => PeerPacket::PublicIpAnswer(
+                <[u8; 4]>::try_from(p).ok().map(std::net::Ipv4Addr::from),
+            ),
             Extended::BuddyPong => PeerPacket::BuddyPong,
             Extended::Callback => {
                 if p.len() < 38 {
@@ -1169,6 +1212,18 @@ impl PeerPacket {
                     file: Md4Hash(ed2k_types::UInt128::from_wire_bytes(file).to_be_bytes()),
                     ip: std::net::Ipv4Addr::from(u32::from_le_bytes([p[32], p[33], p[34], p[35]])),
                     tcp_port: u16::from_le_bytes([p[36], p[37]]),
+                    // The fields whole, else a legacy callback.
+                    requester: p.get(38..55).and_then(|f| {
+                        ed2k_types::kad::CallbackRequester::new(
+                            f[0],
+                            Md4Hash(f[1..].try_into().unwrap()),
+                        )
+                    }),
+                    tail: p
+                        .get(55..)
+                        .filter(|t| t.len() <= CALLBACK_TAIL_MAX)
+                        .unwrap_or_default()
+                        .to_vec(),
                 })
             }
             Extended::RequestPartsI64 => parse_request_parts(p, true)?,

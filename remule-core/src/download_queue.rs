@@ -321,6 +321,73 @@ impl Endpoint {
     }
 }
 
+impl Endpoint {
+    /// An Extended Source Exchange record (`AddExtendedSource`, aMule-org
+    /// #2473), sanitized first: a HighID dialled on its ID; a LowID with
+    /// its own IPv4 through its buddy, else by a direct callback, else
+    /// through its server as [`Endpoint::from_exchange_as`] keeps one. A
+    /// LowID named by nothing but its IPv6 or a buddy ID is not kept: a
+    /// source is known by its IPv4 here.
+    pub fn from_ext_record(
+        r: &ed2k_peer::ext_sx::Record,
+        filter_lan: bool,
+        keep: impl Fn(SocketAddr) -> bool,
+    ) -> Option<Endpoint> {
+        let mut r = *r;
+        let good = |ip: Ipv4Addr| is_good_ip(ip, filter_lan);
+        // No third party's IPv6 is used.
+        r.sanitize(good, |_| false);
+        let crypt = r.connect_options.unwrap_or(0) & 0x07;
+        let base = |addr: SocketAddrV4| Endpoint {
+            addr: addr.into(),
+            user_hash: r.user_hash,
+            crypt,
+            buddy: None,
+            direct_udp: None,
+            natt: None,
+            utp: false,
+            low_id: None,
+            low_server: None,
+        };
+        if r.port == 0 {
+            return None;
+        }
+        if !r.is_low_id() {
+            let ip = Ipv4Addr::from(r.ed2k_id().to_le_bytes());
+            return Some(base(SocketAddrV4::new(ip, r.port)));
+        }
+        let own =
+            (!r.callback_ip.is_unspecified()).then(|| SocketAddrV4::new(r.callback_ip, r.port));
+        if let (Some(own), Some(id), false) = (own, r.buddy_id, r.buddy_ip.is_unspecified()) {
+            return Some(Endpoint {
+                buddy: Some(BuddyRoute {
+                    kad: SocketAddrV4::new(r.buddy_ip, r.buddy_port),
+                    // `CUInt128::ToByteArray` order.
+                    id: ed2k_types::UInt128::from_be_bytes(id),
+                }),
+                ..base(own)
+            });
+        }
+        if let (Some(own), true) = (own, r.has_direct_callback()) {
+            return Some(Endpoint {
+                direct_udp: Some(r.kad_port),
+                ..base(own)
+            });
+        }
+        let server = SocketAddr::V4(SocketAddrV4::new(r.server_ip, r.server_port));
+        let classic = ExchangedSource {
+            id: r.hybrid_id,
+            port: r.port,
+            server: SocketAddrV4::new(r.server_ip, r.server_port),
+            user_hash: r.user_hash,
+            crypt_options: r.connect_options,
+        };
+        (ed2k_peer::ext_sx::has_server_route(r.server_ip, r.server_port) && keep(server))
+            .then(|| Endpoint::from_exchange_as(&classic, |_| true))
+            .flatten()
+    }
+}
+
 /// A source's rating and comment of a download (`SFileRating`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileRating {
@@ -412,6 +479,8 @@ pub struct QueueConfig {
     pub category_dirs: Vec<PathBuf>,
     /// Connections at once.
     pub max_connections: usize,
+    /// `KadMaxServedBuddies`: firewalled nodes served as their Kad buddy.
+    pub max_served_buddies: usize,
     /// New connections per tick (aMule: `MAXCONPER5SEC` in five seconds).
     pub max_new_per_tick: usize,
     /// `MaxConnectionsPerFiveSeconds`: connections opened in each five
@@ -519,6 +588,7 @@ impl QueueConfig {
             incoming,
             category_dirs: Vec::new(),
             max_connections: 50,
+            max_served_buddies: crate::buddy::DEFAULT_MAX_SERVED,
             max_new_per_tick: 10,
             max_conn_per_five: 50,
             max_sources_per_file: 300,
@@ -848,6 +918,31 @@ pub enum Report {
     Chat(String),
     /// Any other line aMule writes to its log (a peer browsing our shares).
     Log(String),
+    /// Two /16s of peers agree on our public IP, which we knew none of
+    /// (aMule-org #2573): it is ours from now on (`SetPublicIP`).
+    PublicIpAgreed(Ipv4Addr),
+    /// Every buddy slot we serve is taken or offered (`true`), or one is
+    /// free again: Kad makes buddy offers only while one is
+    /// ([`crate::buddy`], aMule-org #2457).
+    BuddySlotsFull(bool),
+    /// A peer we upload to asked for other sources of `file` (SX1 when
+    /// `version` is 0): [`DownloadQueue::answer_sources`] answers it.
+    SourcesWanted {
+        conn: ConnId,
+        user: Md4Hash,
+        file: Md4Hash,
+        version: u8,
+        peer_sx2: bool,
+        peer_sx1: u8,
+        /// Its hello's `CT_MOD_MISCOPTIONS`: Extended Source Exchange and
+        /// NAT-T.
+        peer_mod_misc: u32,
+        /// The parts it has of the file, when it said.
+        up_parts: Option<PartStatus>,
+    },
+    /// The addresses we serve as a buddy or have offered to, and the node
+    /// at each: Kad offers no other node there (aMule-org #2457).
+    BuddyIpsTaken(Vec<(Ipv4Addr, Md4Hash)>),
     /// A Kad buddy link is up ([`crate::buddy`]): ours (we are firewalled),
     /// or one we serve.
     BuddyLinked {
@@ -926,6 +1021,9 @@ struct Source {
     /// the next goes with the buddy ID in the other layout
     /// (`NextBuddyIdUsesAmuleLayout`).
     callback_unanswered: bool,
+    /// Kad callbacks sent in this round: each layout of the buddy, then of
+    /// the fallback, one after the other (aMule-org #2553).
+    callback_round: u8,
     callback_other_layout: bool,
     /// Another buddy address a later Kad result gave (aMule-org #2462):
     /// tried once callbacks through the one kept went unanswered in both
@@ -964,6 +1062,16 @@ struct Source {
     /// before then (`m_A4AF_list[file].timestamp`, `PURGESOURCESWAPSTOP`).
     swap_suspended_until: Option<Instant>,
 }
+
+/// A Kad callback request to the same buddy IP within a round goes this
+/// long after the last: eMule's Kad flood protection drops a second one
+/// within a minute (aMule-org #2553).
+const CALLBACK_RETRY_SAME_IP: Duration = Duration::from_secs(65);
+/// How long an `OP_FILENOTFOUND` from a source we sent our crypt fields
+/// (`0xAD`) answers that, not a reask (`KadCallbackCrypt::SentReasks`,
+/// aMule-org #2952); and the most such sends kept.
+const CALLBACK_CRYPT_ANSWER: Duration = Duration::from_secs(30);
+const CALLBACK_CRYPT_SENT_MAX: usize = 64;
 
 /// `PURGESOURCESWAPSTOP`: how long a peer swapped away from a file is not
 /// swapped back to it.
@@ -1140,6 +1248,16 @@ pub struct QueueStats {
 #[derive(Debug)]
 pub struct DownloadQueue {
     config: QueueConfig,
+    /// Peers' answers to `OP_PUBLICIP_REQ`, while we know no public IP,
+    /// and the connections we asked (aMule-org #2573).
+    public_ip_votes: crate::public_ip::PublicIpVotes,
+    ip_asked: std::collections::HashSet<ConnId>,
+    /// When each peer last had its source request answered or refused as
+    /// too soon (`GetLastSrcReqTime`).
+    src_requests: HashMap<Md4Hash, Instant>,
+    /// The sources' IPv4s we sent our crypt fields to through their buddy
+    /// (`0xAD`), and when (aMule-org #2952).
+    crypt_reasks: Vec<(IpAddr, Instant)>,
     /// `CServerCallbackRequests` (aMule-org #2617): the sources we asked
     /// our server to have call us (`OP_CALLBACKREQUEST`), and when; each
     /// kept until it connects or [`SERVER_CALLBACK_WAIT`] passes.
@@ -1249,6 +1367,10 @@ impl DownloadQueue {
         let seed = u64::from_le_bytes(config.ours.user_hash.0[..8].try_into().unwrap()) | 1;
         DownloadQueue {
             config,
+            public_ip_votes: Default::default(),
+            ip_asked: Default::default(),
+            crypt_reasks: Vec::new(),
+            src_requests: HashMap::new(),
             server_callbacks: Vec::new(),
             asks: HashMap::new(),
             aich_waiting: Vec::new(),
@@ -1322,6 +1444,16 @@ impl DownloadQueue {
             .collect()
     }
 
+    /// The Kad buddy route of each firewalled source we know the user hash
+    /// of, and the file it is a source of: how the upload side can have a
+    /// queued LowID call us (aMule-org #2583).
+    pub fn buddy_routes(&self) -> HashMap<Md4Hash, (BuddyRoute, Md4Hash)> {
+        self.sources
+            .values()
+            .filter_map(|s| Some((s.endpoint.user_hash?, (s.endpoint.buddy?, s.file))))
+            .collect()
+    }
+
     pub fn config(&self) -> &QueueConfig {
         &self.config
     }
@@ -1358,6 +1490,7 @@ impl DownloadQueue {
     pub fn set_tuning(&mut self, t: &crate::downloader::Tuning) {
         self.config.max_sources_per_file = t.max_sources_per_file;
         self.config.max_connections = t.max_connections;
+        self.config.max_served_buddies = t.max_served_buddies;
         self.config.max_conn_per_five = t.max_conn_per_five;
         self.config.reask = t.reask;
         self.config.start_next_file = t.start_next_file;
@@ -1715,6 +1848,9 @@ impl DownloadQueue {
     }
 
     pub fn set_our_id(&mut self, id: u32, public_ip: Option<Ipv4Addr>) {
+        if (id, public_ip) != (self.config.ours.id, self.config.our_public_ip) {
+            self.public_ip_votes.reset();
+        }
         self.config.ours.id = id;
         self.config.our_public_ip = public_ip;
     }
@@ -2749,6 +2885,7 @@ impl DownloadQueue {
                 crypt_udp: false,
                 callback_unanswered: false,
                 callback_other_layout: false,
+                callback_round: 0,
                 fallback_buddy: None,
                 punch_rounds: 0,
                 retry_at: None,
@@ -2970,7 +3107,16 @@ impl DownloadQueue {
         let s = &self.sources[&id];
         let version = s.udp.map(|(_, v)| v);
         let (file, addr) = (s.file, s.endpoint.addr);
+        // From a source our crypt fields (`0xAD`) went to: a target without
+        // the extension answers them `OP_FILENOTFOUND`, which keeps the
+        // source (aMule-org #2952).
+        let fields_answer = self.crypt_reasks.iter().position(|(i, t)| {
+            *i == ip && now.saturating_duration_since(*t) <= CALLBACK_CRYPT_ANSWER
+        });
         match UdpPacket::parse(datagram, version) {
+            Ok(UdpPacket::FileNotFound) if fields_answer.is_some() => {
+                self.crypt_reasks.remove(fields_answer.unwrap());
+            }
             // `UDPReaskACK`
             Ok(UdpPacket::ReaskAck { rank, .. }) => {
                 let s = self.sources.get_mut(&id).unwrap();
@@ -3003,6 +3149,194 @@ impl DownloadQueue {
             _ => {}
         }
         out
+    }
+
+    /// `AnswerSourceRequest` and `CPartFile::CreateSrcInfoPacket`: the
+    /// answer to a peer's source request for a file we download, at most
+    /// once in 40 minutes for a rare file (and 160 otherwise) for each
+    /// peer. The sources passed on are HighIDs whose hello we had, that
+    /// send to us or have us queued with room, and have a part the peer
+    /// lacks; only one with parts we know of. None: nothing to send.
+    pub fn answer_sources(&mut self, want: &Report, now: Instant) -> Option<Packet> {
+        use ed2k_peer::sources::AnswerBuilder;
+        use ed2k_types::ed2k::{
+            CONNECTION_LATENCY, MINCOMMONPENALTY, RARE_FILE, SOURCECLIENTREASKS,
+        };
+        let Report::SourcesWanted {
+            user,
+            file,
+            version,
+            peer_sx2,
+            peer_sx1,
+            peer_mod_misc,
+            up_parts,
+            ..
+        } = want
+        else {
+            return None;
+        };
+        let e = self.files.get(file).filter(|e| !e.done && !e.stopped)?;
+        let n = ed2k_peer::part_status::part_count(e.file.size()) as usize;
+        if up_parts
+            .as_ref()
+            .is_some_and(|p| p.wire_count() != 0 && p.wire_count() != n)
+        {
+            return None;
+        }
+        let count = self.sources.values().filter(|s| s.file == *file).count();
+        let interval = if count <= RARE_FILE as usize {
+            SOURCECLIENTREASKS
+        } else {
+            SOURCECLIENTREASKS * MINCOMMONPENALTY
+        };
+        let horizon = SOURCECLIENTREASKS * MINCOMMONPENALTY;
+        self.src_requests
+            .retain(|_, t| now.saturating_duration_since(*t) <= horizon);
+        if self
+            .src_requests
+            .get(user)
+            .is_some_and(|t| now.saturating_duration_since(*t) + CONNECTION_LATENCY <= interval)
+        {
+            return None;
+        }
+        self.src_requests.insert(*user, now);
+        use ed2k_peer::ext_sx::{self, MOD_MISCOPT_EXTENDED_XS, MOD_MISCOPT_EXTXS_SKIP_TAGS};
+        let ours_ext = self
+            .config
+            .ours
+            .mod_misc_options
+            .is_some_and(|m| m & MOD_MISCOPT_EXTENDED_XS != 0);
+        // Both hellos declare it and the peer asked for its version
+        // (aMule-org #2473).
+        if *peer_sx2
+            && *version == ext_sx::VERSION
+            && ours_ext
+            && peer_mod_misc & MOD_MISCOPT_EXTENDED_XS != 0
+        {
+            let skips = peer_mod_misc & MOD_MISCOPT_EXTXS_SKIP_TAGS != 0;
+            let natt = peer_mod_misc
+                & (crate::downloader::MOD_MISCOPT_NAT_TRAVERSAL
+                    | crate::downloader::MOD_MISCOPT_NAT_TRAVERSAL_QUIC)
+                != 0;
+            let mut answer = ext_sx::AnswerBuilder::new(*file, skips);
+            for s in self.sources.values().filter(|s| s.file == *file) {
+                if !Self::worth_passing_on(s, up_parts.as_ref(), n) {
+                    continue;
+                }
+                let Some(r) = Self::ext_record(&s.endpoint) else {
+                    continue;
+                };
+                if r.should_offer(skips, natt) {
+                    answer.add(&r);
+                }
+                if answer.is_full() {
+                    break;
+                }
+            }
+            return answer.finish();
+        }
+        let mut answer = AnswerBuilder::new(*file, *peer_sx2, *peer_sx1, *version);
+        for s in self.sources.values().filter(|s| s.file == *file) {
+            let ep = &s.endpoint;
+            // The classic format: HighIDs only.
+            let (SocketAddr::V4(addr), None, None, None, Some(hash)) =
+                (ep.addr, ep.low_id, ep.buddy, ep.direct_udp, ep.user_hash)
+            else {
+                continue;
+            };
+            if !Self::worth_passing_on(s, up_parts.as_ref(), n) {
+                continue;
+            }
+            answer.add(&ExchangedSource {
+                id: u32::from_le_bytes(addr.ip().octets()),
+                port: addr.port(),
+                server: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
+                user_hash: Some(hash),
+                crypt_options: Some(ep.crypt),
+            });
+            if answer.is_full() {
+                break;
+            }
+        }
+        answer.finish()
+    }
+
+    /// A source worth passing on (`CreateSrcInfoPacket`): it sends to us
+    /// or has us queued with room, and has a part the peer lacks, of the
+    /// parts we know it has.
+    fn worth_passing_on(s: &Source, up_parts: Option<&PartStatus>, n: usize) -> bool {
+        let valid = s.state == SourceState::Connected
+            || (s.state == SourceState::OnQueue && !s.remote_queue_full);
+        let Some(parts) = s
+            .parts
+            .as_ref()
+            .filter(|p| p.wire_count() == 0 || p.wire_count() == n)
+        else {
+            return false;
+        };
+        valid && (0..n).any(|i| parts.has(i) && !up_parts.is_some_and(|u| u.has(i)))
+    }
+
+    /// `GetExtendedSourceRecord`: a source as an ExtSX record, its route
+    /// with it: a HighID's ID, a Kad LowID's buddy or direct callback, a
+    /// server LowID's server.
+    fn ext_record(ep: &Endpoint) -> Option<ed2k_peer::ext_sx::Record> {
+        use ed2k_peer::ext_sx::Record;
+        let SocketAddr::V4(addr) = ep.addr else {
+            return None;
+        };
+        let base = Record {
+            port: addr.port(),
+            user_hash: ep.user_hash,
+            connect_options: Some(ep.crypt),
+            ..Default::default()
+        };
+        Some(match (ep.low_id, ep.buddy, ep.direct_udp) {
+            (Some(id), ..) => {
+                let SocketAddr::V4(server) = ep.low_server? else {
+                    return None;
+                };
+                Record {
+                    hybrid_id: id,
+                    server_ip: *server.ip(),
+                    server_port: server.port(),
+                    ..base
+                }
+            }
+            // A Kad LowID's ID is 1, as `CPartFile` makes it.
+            (None, Some(b), _) => Record {
+                hybrid_id: 1,
+                callback_ip: *addr.ip(),
+                buddy_ip: *b.kad.ip(),
+                buddy_port: b.kad.port(),
+                buddy_id: Some(b.id.to_be_bytes()),
+                ..base
+            },
+            (None, None, Some(kad_port)) => Record {
+                hybrid_id: 1,
+                callback_ip: *addr.ip(),
+                kad_port,
+                connect_options: Some(ep.crypt | 0x08),
+                ..base
+            },
+            (None, None, None) => Record {
+                hybrid_id: u32::from_le_bytes(addr.ip().octets()).swap_bytes(),
+                ..base
+            },
+        })
+    }
+
+    /// For tests: the sources at `addr` wait for a UDP answer from `port`.
+    #[cfg(test)]
+    pub(crate) fn test_udp_pending(&mut self, addr: SocketAddr, port: u16) {
+        for s in self
+            .sources
+            .values_mut()
+            .filter(|s| s.endpoint.addr == addr)
+        {
+            s.udp_pending = true;
+            s.udp = Some((port, 4));
+        }
     }
 
     /// For tests: the sources at `addr` last asked at `t`, and that many
@@ -3328,7 +3662,13 @@ impl DownloadQueue {
                     }
                     continue;
                 }
-                self.asks.entry(addr).or_default().request(now);
+                let s = self.sources.get_mut(&id).unwrap();
+                // At its reask a new round starts, counted as one request
+                // to its uploader; a retry within one comes by `retry_at`.
+                if s.retry_at.take().is_none() {
+                    s.callback_round = 0;
+                    self.asks.entry(addr).or_default().request(now);
+                }
                 let s = self.sources.get_mut(&id).unwrap();
                 if s.callback_unanswered {
                     s.callback_other_layout = !s.callback_other_layout;
@@ -3350,7 +3690,71 @@ impl DownloadQueue {
                     buddy_id,
                     file: ed2k_types::UInt128::from_be_bytes(s.file.0),
                     tcp_port: self.config.ours.port,
+                    // Our connect options and user hash, so the source
+                    // can dial us obfuscated (aMule-org #2952); a buddy
+                    // without the extension reads the first 34 bytes.
+                    requester: ed2k_types::kad::CallbackRequester::new(
+                        self.config.obfuscation.connect_options(),
+                        self.config.ours.user_hash,
+                    ),
                 };
+                // `KadBuddyCallbackRetry` (aMule-org #2553): unanswered,
+                // the next of the round is asked soon, not at the next
+                // reask: the other layout, then the fallback's. eMule takes
+                // one callback request from an IP a minute, so one to the
+                // same buddy waits 65 s; another buddy is asked at once.
+                s.callback_round += 1;
+                let tries = if s.fallback_buddy.is_some() { 4 } else { 2 };
+                if s.callback_round < tries {
+                    let next_same_ip = !s.callback_other_layout || s.fallback_buddy.is_none();
+                    let next_same_ip = next_same_ip
+                        || s.fallback_buddy
+                            .is_some_and(|f| f.kad.ip() == route.kad.ip());
+                    s.retry_at = Some(if next_same_ip {
+                        now + CALLBACK_RETRY_SAME_IP
+                    } else {
+                        now
+                    });
+                }
+                // When we or the source require obfuscation, our crypt
+                // fields go first in a reask, which every buddy forwards,
+                // for one that rebuilds the `0x52` without them
+                // (`OP_KADCALLBACK_CRYPT`, aMule-org #2952).
+                let required =
+                    self.config.obfuscation.required() || s.endpoint.crypt & crypt::REQUIRED != 0;
+                let fields = ed2k_types::kad::CallbackRequester::new(
+                    self.config.obfuscation.connect_options(),
+                    self.config.ours.user_hash,
+                );
+                if let (true, Some(requester), Some(tcp_port)) = (
+                    required,
+                    fields,
+                    std::num::NonZeroU16::new(self.config.ours.port),
+                ) {
+                    let f = ed2k_peer::natt::KadCallbackCrypt {
+                        requester,
+                        file: s.file,
+                        tcp_port: tcp_port.get(),
+                    };
+                    let reask = UdpPacket::ReaskCallbackUdp {
+                        buddy_id: buddy_id.to_be_bytes(),
+                        ping: f.ping(),
+                    };
+                    out.push(Action::SendUdp(UdpOut {
+                        to: route.kad,
+                        payload: reask.to_datagram(0),
+                        obfuscate_for: None,
+                    }));
+                    let ip = s.endpoint.addr.ip();
+                    let sent = &mut self.crypt_reasks;
+                    sent.retain(|(i, t)| {
+                        *i != ip && now.saturating_duration_since(*t) <= CALLBACK_CRYPT_ANSWER
+                    });
+                    if sent.len() >= CALLBACK_CRYPT_SENT_MAX {
+                        sent.remove(0);
+                    }
+                    sent.push((ip, now));
+                }
                 // Unobfuscated: the buddy's Kad version is not known.
                 out.push(Action::SendUdp(UdpOut {
                     to: route.kad,
@@ -3471,6 +3875,28 @@ impl DownloadQueue {
             return out;
         };
         match PeerPacket::parse(packet, session.parse_context()) {
+            // `ProcessPublicIPAnswer`: only an answer we asked for, while
+            // we still know no IP; two /16s must agree.
+            Ok(PeerPacket::PublicIpAnswer(ip)) => {
+                let asked = self.ip_asked.remove(&conn);
+                let answerer = self
+                    .source_of(conn)
+                    .map(|id| self.sources[&id].endpoint.addr.ip());
+                if let (true, None, Some(ip), Some(IpAddr::V4(from))) =
+                    (asked, self.config.our_public_ip, ip, answerer)
+                {
+                    if let Some(agreed) = self.public_ip_votes.add(from, ip, self.config.ours.id) {
+                        self.config.our_public_ip = Some(agreed);
+                        out.push(Action::Report(Report::PublicIpAgreed(agreed)));
+                    }
+                }
+            }
+            Ok(PeerPacket::PublicIpReq) => {
+                if let Some(id) = self.source_of(conn) {
+                    let ip = self.sources[&id].endpoint.addr.ip();
+                    out.extend(crate::uploader::public_ip_answer(conn, ip));
+                }
+            }
             Ok(p) => self.with_session(conn, now, &mut out, |s, v, now| s.handle(p, v, now)),
             Err(e) => {
                 self.close_conn(conn, now, &mut out);
@@ -3722,6 +4148,10 @@ impl DownloadQueue {
         s.state = SourceState::Connected;
         s.last_asked = Some(now);
         s.callback_unanswered = false;
+        s.callback_round = 0;
+        if s.endpoint.buddy.is_some() {
+            s.retry_at = None;
+        }
         s.endpoint.user_hash.get_or_insert(hello.user_hash);
         note_udp(s, &hello, &self.config.obfuscation);
         let e = self.files.get_mut(&s.file).unwrap();
@@ -3919,6 +4349,19 @@ impl DownloadQueue {
                     s.endpoint.user_hash.get_or_insert(h.user_hash);
                     s.hello = Some(h.clone());
                     start_ident = self.config.identity.is_some();
+                    // No public IP from our ID, the server or Kad: an IPv4
+                    // peer is asked which it sees (`SendPublicIPRequest`,
+                    // while on a server).
+                    if self.config.our_public_ip.is_none()
+                        && self.config.server.is_some()
+                        && s.endpoint.addr.is_ipv4()
+                        && self.ip_asked.insert(conn)
+                    {
+                        out.push(Action::Send {
+                            conn,
+                            packets: vec![ed2k_peer::packets::public_ip_req()],
+                        });
+                    }
                     out.push(Action::Report(Report::PeerMet {
                         user: h.user_hash,
                         meta: crate::credits::MetaUpdate::from_hello(
@@ -4001,6 +4444,12 @@ impl DownloadQueue {
                     }
                     exchanged.extend(list.iter().filter_map(|x| {
                         Endpoint::from_exchange_as(x, |srv| keep_low.contains(&srv))
+                    }));
+                }
+                Event::ExtSources(list) => {
+                    let filter_lan = self.config.filter_lan;
+                    exchanged.extend(list.iter().filter_map(|r| {
+                        Endpoint::from_ext_record(r, filter_lan, |srv| keep_low.contains(&srv))
                     }));
                 }
                 Event::AichFileHash(root) => {
@@ -4185,6 +4634,7 @@ impl DownloadQueue {
         let Some(c) = self.conns.remove(&conn) else {
             return;
         };
+        self.ip_asked.remove(&conn);
         // An AICH recovery still asked of it: another source is asked
         // (aMule-org #3019: the part was never recovered).
         if let (Some(part), Some(id)) =

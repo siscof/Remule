@@ -1302,6 +1302,17 @@ pub fn hash_new_until(
         match SharedFiles::hash(p) {
             Ok(h) => {
                 let mut s = shares.lock().unwrap_or_else(|e| e.into_inner());
+                // Changed meanwhile (aMule-org #3030): that hash is of no
+                // file; it waits as a changed one.
+                let after = std::fs::metadata(p).map(|m| (mtime(&m), m.len())).ok();
+                if after != Some((date, h.size)) {
+                    info!(
+                        "{} changed while hashed: hashed again once it stops changing",
+                        p.display()
+                    );
+                    s.changed_while_hashing(p, unix_now());
+                    continue;
+                }
                 s.add_hashed(p, &h, date, unix_now());
                 info!("hashed {}", p.display());
                 new += 1;

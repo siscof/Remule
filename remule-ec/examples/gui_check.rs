@@ -254,13 +254,15 @@ fn run(host: &str, port: u16, password: &str, incoming: &Path, shutdown: bool) -
     )?;
     let lookups = c.kad_lookups().map_err(e)?;
     println!("ok: {} Kad lookups reported", lookups.len());
-    // The Kad buddy counters: every one of MakeKadBuddyTag's told.
+    // The Kad buddy counters: at least the 41 an aMule without the
+    // evicted, same-address and over-budget ones (0x222D, 0x222E, 0x2240,
+    // 0x2241) tells; a newer one, or remuled, tells those too.
     let buddy = c
         .kad_buddy_counters()
         .map_err(e)?
         .ok_or("no EC_TAG_KAD_BUDDY in the statistics")?;
     check(
-        buddy.len() == remule_ec::model::BUDDY_COUNTERS.len(),
+        (41..=remule_ec::model::BUDDY_COUNTERS.len()).contains(&buddy.len()),
         format!("{} of the Kad buddy counters", buddy.len()),
     )?;
     println!("ok: the {} Kad buddy counters", buddy.len());

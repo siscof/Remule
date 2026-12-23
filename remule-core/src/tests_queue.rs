@@ -217,6 +217,9 @@ impl Seeder {
                     data,
                 })]
             }
+            PeerPacket::PublicIpReq => {
+                vec![packets::public_ip_answer(Ipv4Addr::new(203, 0, 113, 200))]
+            }
             _ => Vec::new(),
         }
     }
@@ -1945,7 +1948,16 @@ fn a_firewalled_source_is_asked_through_its_buddy() {
             buddy_id: route.id,
             file: UInt128::from_be_bytes(h.ed2k.0),
             tcp_port: 4662,
+            requester: ed2k_types::kad::CallbackRequester::new(
+                w.q.config().obfuscation.connect_options(),
+                w.q.config().ours.user_hash,
+            ),
         }
+    );
+    assert_eq!(
+        req.payload.len(),
+        2 + 55,
+        "with our fields (aMule-org #2952)"
     );
     // Unanswered: the next one tries the other layout.
     w.tick_until(10, |w| w.udp.len() >= 2);
@@ -1961,6 +1973,191 @@ fn a_firewalled_source_is_asked_through_its_buddy() {
     let a = w.q.packet(conn, wire(s.hello.to_hello().unwrap()), w.now);
     w.run(a.into());
     w.tick_until(20, World::completed);
+}
+
+/// A firewalled Kad source that requires obfuscation: our crypt fields go
+/// to its buddy first, in a reask with a zero file hash and `0xAD`, then
+/// the `0x52`. An `OP_FILENOTFOUND` from the source within 30 s answers
+/// the fields and keeps it; a later one drops it (aMule-org #2952).
+#[test]
+fn our_crypt_fields_go_to_a_buddy_before_the_callback() {
+    use crate::download_queue::{crypt, BuddyRoute};
+    use ed2k_kad::packets::KadPacket;
+    use ed2k_peer::natt::KadCallbackCrypt;
+    use ed2k_peer::udp::UdpPacket;
+    use ed2k_types::UInt128;
+    let (_dir, d, h, mut q) = setup("q-buddy-crypt-fields");
+    q.set_reachable(true);
+    let mut w = World::new(q);
+    let s = seeder_at(1, &d, &h, PartStatus::Complete);
+    let route = BuddyRoute {
+        kad: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4672),
+        id: UInt128::new(0x0102),
+    };
+    let mut ep = s.endpoint();
+    ep.buddy = Some(route);
+    ep.crypt = crypt::SUPPORTED | crypt::REQUESTED | crypt::REQUIRED;
+    w.add_source(h.ed2k, ep);
+    w.tick_until(10, |w| w.udp.len() >= 2);
+    assert!(w.udp.iter().all(|u| u.to == route.kad));
+    let Ok(UdpPacket::ReaskCallbackUdp { buddy_id, ping }) =
+        UdpPacket::parse(&w.udp[0].payload, None)
+    else {
+        panic!("{:?}", w.udp[0])
+    };
+    assert_eq!(buddy_id, route.id.to_be_bytes());
+    let f = KadCallbackCrypt::parse(&ping).expect("our fields");
+    assert_eq!(f.requester.user_hash, w.q.config().ours.user_hash);
+    assert_eq!((f.file, f.tcp_port), (h.ed2k, 4662));
+    assert!(matches!(
+        KadPacket::parse(&w.udp[1].payload),
+        Ok(KadPacket::CallbackReq { .. })
+    ));
+    // A target without the extension answers the fields: kept.
+    let std::net::IpAddr::V4(ip) = ep.addr.ip() else {
+        panic!()
+    };
+    let from = SocketAddrV4::new(ip, 4672);
+    w.q.test_udp_pending(ep.addr, 4672);
+    let fnf = UdpPacket::FileNotFound.to_datagram(4);
+    assert!(w.q.udp_packet(from, &fnf, w.now).is_empty());
+    assert_eq!(w.q.source_count(&h.ed2k), 1);
+    // A second is a reask's answer: dropped.
+    w.q.udp_packet(from, &fnf, w.now);
+    assert_eq!(w.q.source_count(&h.ed2k), 0);
+}
+
+/// Neither side requires obfuscation: no fields go first.
+#[test]
+fn no_crypt_fields_when_neither_side_requires_obfuscation() {
+    use crate::download_queue::BuddyRoute;
+    use ed2k_kad::packets::KadPacket;
+    use ed2k_types::UInt128;
+    let (_dir, d, h, mut q) = setup("q-buddy-no-crypt-fields");
+    q.set_reachable(true);
+    let mut w = World::new(q);
+    let s = seeder_at(1, &d, &h, PartStatus::Complete);
+    let mut ep = s.endpoint();
+    ep.buddy = Some(BuddyRoute {
+        kad: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4672),
+        id: UInt128::new(0x0102),
+    });
+    w.add_source(h.ed2k, ep);
+    w.tick_until(10, |w| !w.udp.is_empty());
+    assert!(matches!(
+        KadPacket::parse(&w.udp[0].payload),
+        Ok(KadPacket::CallbackReq { .. })
+    ));
+}
+
+/// An unanswered Kad callback is followed within the round, not at the
+/// next reask: the other layout to the same buddy 65 s on (eMule drops a
+/// second request from an IP within a minute), then the fallback buddy at
+/// once, then its other layout; then nothing until the reask
+/// (aMule-org #2553).
+#[test]
+fn an_unanswered_buddy_callback_is_retried_within_the_round() {
+    use crate::download_queue::BuddyRoute;
+    use ed2k_kad::packets::KadPacket;
+    use ed2k_kad::search::buddy_id_other_layout;
+    use ed2k_types::UInt128;
+    let dir = TempDir::new("q-buddy-retry");
+    let d = Arc::new(data(SIZE, 21));
+    let h = Arc::new(hashes(&d));
+    let mut c = config(&dir);
+    c.reask = Duration::from_secs(30 * 60);
+    c.reachable = true;
+    let mut q = DownloadQueue::new(c);
+    assert!(q.add_file(PartFile::create(&dir.temp(), "f.bin", h.ed2k, SIZE).unwrap()));
+    let mut w = World::new(q);
+    let s = seeder_at(1, &d, &h, PartStatus::Complete);
+    let a = BuddyRoute {
+        kad: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4672),
+        id: UInt128::new(0x0102),
+    };
+    let b = BuddyRoute {
+        kad: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 8), 4672),
+        id: UInt128::new(0x0304),
+    };
+    let mut ep = s.endpoint();
+    ep.buddy = Some(a);
+    w.add_source(h.ed2k, ep);
+    ep.buddy = Some(b);
+    w.add_source(h.ed2k, ep);
+    let start = w.now;
+    let mut sent = Vec::new();
+    for _ in 0..400 {
+        w.tick();
+        for u in w.udp.drain(..) {
+            if let Ok(KadPacket::CallbackReq { buddy_id, .. }) = KadPacket::parse(&u.payload) {
+                sent.push(((w.now - start).as_secs(), u.to, buddy_id));
+            }
+        }
+    }
+    let at: Vec<u64> = sent.iter().map(|s| s.0).collect();
+    let to: Vec<(SocketAddrV4, UInt128)> = sent.iter().map(|s| (s.1, s.2)).collect();
+    assert_eq!(
+        to,
+        [
+            (a.kad, a.id),
+            (a.kad, buddy_id_other_layout(a.id)),
+            (b.kad, b.id),
+            (b.kad, buddy_id_other_layout(b.id)),
+        ],
+        "{sent:?}"
+    );
+    assert!(at[1] - at[0] >= 65 && at[1] - at[0] <= 67, "{at:?}");
+    assert!(at[2] - at[1] <= 2, "another buddy at once: {at:?}");
+    assert!(at[3] - at[2] >= 65 && at[3] - at[2] <= 67, "{at:?}");
+}
+
+/// With no public IP while on a server, each IPv4 source is asked which
+/// IP it sees us at (`OP_PUBLICIP_REQ`); the answers of two /16s agreeing
+/// make it ours (aMule-org #2573), and then nobody is asked.
+#[test]
+fn two_sources_in_two_slash_16s_tell_us_our_ip() {
+    let dir = TempDir::new("q-public-ip");
+    let d = Arc::new(data(SIZE, 21));
+    let h = Arc::new(hashes(&d));
+    let mut c = config(&dir);
+    c.server = Some(("198.51.100.50:4661".parse().unwrap(), false));
+    let mut q = DownloadQueue::new(c);
+    assert!(q.add_file(PartFile::create(&dir.temp(), "ip.bin", h.ed2k, SIZE).unwrap()));
+    let mut w = World::new(q);
+    let us = Ipv4Addr::new(203, 0, 113, 200);
+    let agreed = |w: &World| {
+        w.reports
+            .iter()
+            .filter(|r| **r == Report::PublicIpAgreed(us))
+            .count()
+    };
+    // They queue us: no download ends the connections.
+    let mut one = Seeder::new(
+        Ipv4Addr::new(203, 0, 113, 9),
+        4662,
+        d.clone(),
+        h.clone(),
+        PartStatus::Complete,
+    );
+    one.queue_first = true;
+    w.add_seeder(one.clone());
+    w.add_source(h.ed2k, one.endpoint());
+    for _ in 0..5 {
+        w.tick();
+    }
+    assert_eq!(agreed(&w), 0, "one /16 is not enough");
+    let mut two = Seeder::new(
+        Ipv4Addr::new(8, 8, 4, 4),
+        4662,
+        d.clone(),
+        h.clone(),
+        PartStatus::Complete,
+    );
+    two.queue_first = true;
+    w.add_seeder(two.clone());
+    w.add_source(h.ed2k, two.endpoint());
+    w.tick_until(20, |w| agreed(w) == 1);
+    assert_eq!(w.q.config().our_public_ip, Some(us));
 }
 
 /// A Kad source that takes UDP but not TCP (type 6, direct callback flag
@@ -4346,6 +4543,21 @@ fn our_hello_declares_utp_only_while_firewalled() {
     assert_eq!(back.mod_misc_options, Some(0x02));
 }
 
+/// Our hello says we pass a requester's fields on as a Kad buddy (bit 12,
+/// aMule-org #2952), with the NAT-T bits when they apply.
+#[test]
+fn our_hello_declares_the_kad_callback_fields() {
+    use crate::downloader::{hello_mod_misc_options, MOD_MISCOPT_KADCALLBACK_CRYPT};
+    assert_eq!(MOD_MISCOPT_KADCALLBACK_CRYPT, 0x1000);
+    // With Extended Source Exchange, its unknown tags skipped (bits 0 and
+    // 5, aMule-org #2473).
+    assert_eq!(
+        hello_mod_misc_options(0x0403_0201, true, 0x80),
+        Some(0x1021)
+    );
+    assert_eq!(hello_mod_misc_options(77, true, 0x80), Some(0x1023));
+}
+
 /// The hole punch when the requester's own dial is lost (its SYN met the
 /// target's NAT before the target's punch opened it): the target dials
 /// back, its hello names it by its LowID on our server, the stream takes
@@ -4653,4 +4865,182 @@ async fn a_failed_send_leaves_the_rest_to_read() {
     )
     .await;
     assert!(t.elapsed() >= Duration::from_millis(50));
+}
+
+/// An Extended Source Exchange record as a source (aMule-org #2473): a
+/// HighID on its ID; a LowID through its buddy, else its direct callback,
+/// else its server when that server is kept; a refused buddy address, or
+/// no route of its own, keeps none.
+#[test]
+fn extended_source_exchange_records_become_sources() {
+    use crate::download_queue::{BuddyRoute, Endpoint};
+    use ed2k_peer::ext_sx::Record;
+    use ed2k_types::UInt128;
+    let own = Ipv4Addr::new(198, 51, 100, 9);
+    let low = Record {
+        hybrid_id: 5,
+        port: 4662,
+        callback_ip: own,
+        kad_port: 4672,
+        udp_port: 4673,
+        buddy_ip: Ipv4Addr::new(198, 51, 100, 7),
+        buddy_port: 4672,
+        buddy_id: Some([0x42; 16]),
+        user_hash: Some(Md4Hash([0x5A; 16])),
+        connect_options: Some(0x09),
+        ..Default::default()
+    };
+    let none = |_: SocketAddr| false;
+    let ep = Endpoint::from_ext_record(&low, true, none).unwrap();
+    assert_eq!(ep.addr, SocketAddr::from((own, 4662)));
+    assert_eq!(
+        ep.buddy,
+        Some(BuddyRoute {
+            kad: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4672),
+            id: UInt128::from_be_bytes([0x42; 16]),
+        })
+    );
+    assert_eq!((ep.user_hash, ep.crypt), (low.user_hash, 0x01));
+    // The buddy on our LAN, refused: its direct callback.
+    let lan_buddy = Record {
+        buddy_ip: Ipv4Addr::new(192, 168, 1, 2),
+        ..low
+    };
+    let ep = Endpoint::from_ext_record(&lan_buddy, true, none).unwrap();
+    assert_eq!((ep.buddy, ep.direct_udp), (None, Some(4672)));
+    // Neither: its server, only when kept.
+    let server = Record {
+        buddy_id: None,
+        connect_options: None,
+        server_ip: Ipv4Addr::new(192, 0, 2, 1),
+        server_port: 4661,
+        ..low
+    };
+    let at = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 4661));
+    assert!(Endpoint::from_ext_record(&server, true, none).is_none());
+    let ep = Endpoint::from_ext_record(&server, true, |s| s == at).unwrap();
+    assert_eq!((ep.low_id, ep.low_server), (Some(5), Some(at)));
+    // A HighID: its ID is its address.
+    let ip = Ipv4Addr::new(203, 0, 113, 50);
+    let high = Record {
+        hybrid_id: u32::from_be_bytes(ip.octets()),
+        port: 4662,
+        ..low
+    };
+    let ep = Endpoint::from_ext_record(&high, true, none).unwrap();
+    assert_eq!((ep.addr, ep.buddy), (SocketAddr::from((ip, 4662)), None));
+    // A buddy ID and nothing of its own.
+    let bare = Record {
+        callback_ip: Ipv4Addr::UNSPECIFIED,
+        ..low
+    };
+    assert!(Endpoint::from_ext_record(&bare, true, none).is_none());
+}
+
+/// A peer's source request for a file we download is answered with the
+/// sources that have us queued and a part it lacks; not again within 40
+/// minutes for a rare file; not for a file we do not download
+/// (`AnswerSourceRequest`, `CPartFile::CreateSrcInfoPacket`).
+#[test]
+fn a_source_request_is_answered_from_our_sources() {
+    use ed2k_peer::sources::parse_answer;
+    use ed2k_peer::PeerPacket;
+    let (_dir, d, h, q) = setup("q-answer-sources");
+    let mut w = World::new(q);
+    let mut s = seeder_at(1, &d, &h, PartStatus::Complete);
+    s.queue_first = true;
+    let ep = s.endpoint();
+    w.add_seeder(s);
+    w.add_source(h.ed2k, ep);
+    w.tick_until(10, |w| {
+        w.reports.iter().any(|r| matches!(r, Report::Queued { .. }))
+    });
+    let want = |user: u8, parts: Option<PartStatus>, file| Report::SourcesWanted {
+        conn: 99,
+        user: Md4Hash([user; 16]),
+        file,
+        version: 4,
+        peer_sx2: true,
+        peer_sx1: 3,
+        peer_mod_misc: 0,
+        up_parts: parts,
+    };
+    let now = w.now;
+    let p =
+        w.q.answer_sources(&want(1, None, h.ed2k), now)
+            .expect("an answer");
+    let Ok(PeerPacket::AnswerSources2 {
+        version,
+        hash,
+        body,
+    }) = PeerPacket::parse(p, Default::default())
+    else {
+        panic!()
+    };
+    assert_eq!((version, hash), (4, h.ed2k));
+    let got = parse_answer(&body, true, version).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        SocketAddr::from((got[0].ip().unwrap(), got[0].port)),
+        ep.addr
+    );
+    assert_eq!(got[0].user_hash, ep.user_hash);
+    // The same peer again: too soon; after 40 minutes, a rare file's.
+    assert!(w.q.answer_sources(&want(1, None, h.ed2k), now).is_none());
+    let later = now + Duration::from_secs(41 * 60);
+    assert!(w.q.answer_sources(&want(1, None, h.ed2k), later).is_some());
+    // A peer that has every part needs none of them.
+    assert!(w
+        .q
+        .answer_sources(&want(2, Some(PartStatus::Complete), h.ed2k), now)
+        .is_none());
+    // Not a file we download.
+    assert!(w
+        .q
+        .answer_sources(&want(3, None, Md4Hash([9; 16])), now)
+        .is_none());
+
+    // Both hellos declare Extended Source Exchange, and it asks for its
+    // version: records (aMule-org #2473).
+    use ed2k_peer::ext_sx::{read_answer, MOD_MISCOPT_EXTENDED_XS};
+    let ext = |user: u8| Report::SourcesWanted {
+        conn: 99,
+        user: Md4Hash([user; 16]),
+        file: h.ed2k,
+        version: 1,
+        peer_sx2: true,
+        peer_sx1: 3,
+        peer_mod_misc: MOD_MISCOPT_EXTENDED_XS,
+        up_parts: None,
+    };
+    // Not while our hello does not declare it: a classic v1 answer.
+    let p = w.q.answer_sources(&ext(4), now).unwrap();
+    let Ok(PeerPacket::AnswerSources2 { version, body, .. }) =
+        PeerPacket::parse(p, Default::default())
+    else {
+        panic!()
+    };
+    assert_eq!(parse_answer(&body, true, version).unwrap().len(), 1);
+    w.q.set_mod_misc_options(crate::downloader::hello_mod_misc_options(
+        0x0403_0201,
+        true,
+        0,
+    ));
+    let p = w.q.answer_sources(&ext(5), now).unwrap();
+    let Ok(PeerPacket::AnswerSources2 { version, body, .. }) =
+        PeerPacket::parse(p, Default::default())
+    else {
+        panic!()
+    };
+    assert_eq!(version, 1);
+    let (records, err) = read_answer(&body);
+    assert!(err.is_none());
+    assert_eq!(records.len(), 1);
+    let SocketAddr::V4(at) = ep.addr else {
+        panic!()
+    };
+    assert_eq!(records[0].ed2k_id(), u32::from_le_bytes(at.ip().octets()));
+    assert_eq!(records[0].port, at.port());
+    // A peer that does not skip unknown tags gets no user hash.
+    assert_eq!(records[0].user_hash, None);
 }

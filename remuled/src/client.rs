@@ -176,6 +176,9 @@ pub struct ClientConfig {
     pub kad_reask: Duration,
     /// `KadMaxSourceSearches`: Kad source searches running at once.
     pub kad_max_searches: usize,
+    /// `KadMaxServedBuddies`: firewalled nodes we serve as their Kad
+    /// buddy, 4 to 16 (aMule-org #2457).
+    pub max_served_buddies: usize,
     /// `ServerKeepAliveTimeout`: the server is pinged after this long
     /// without sending it anything (zero: never).
     pub server_keepalive: Duration,
@@ -366,6 +369,10 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         | Report::Queued { rank: None, .. }
         | Report::KadFirewallAck { .. }
         | Report::UdpCheckEnded { .. }
+        | Report::BuddySlotsFull(_)
+        | Report::BuddyIpsTaken(_)
+        | Report::SourcesWanted { .. }
+        | Report::PublicIpAgreed(_)
         | Report::UdpCheckRequested { .. }
         | Report::ChatMessage { .. }
         | Report::Ipv6Hello { .. }
@@ -1803,6 +1810,7 @@ pub async fn run(
     })));
     qc.min_free = c.min_free_space;
     qc.max_connections = c.max_connections;
+    qc.max_served_buddies = c.max_served_buddies;
     qc.max_sources_per_file = c.max_sources_per_file;
     qc.drop_slow_sources = c.drop_slow_sources;
     qc.identity = c.sec_ident.then(|| c.identity.clone());
@@ -2029,6 +2037,15 @@ pub async fn run(
                     creds,
                 },
             ));
+            // amuled never writes it, and without it every remote folder
+            // change is refused: say which file to edit (aMule-org #2172).
+            if let Some(path) = crate::prefs::no_allowed_remote_dirs(&c.config) {
+                info!(
+                    "no folder listed in {}: remote folder changes are refused; \
+                     put one allowed folder a line there and restart",
+                    path.display()
+                );
+            }
             ec_view = Some(tx);
         }
     }
@@ -3097,6 +3114,15 @@ pub async fn run(
                     }
                     _ => {}
                 }
+                // `SetPublicIP` from the peers' answers, while nothing else
+                // gave one.
+                if let Report::PublicIpAgreed(ip) = &r {
+                    if public_ip.is_none() {
+                        info!("[{:>5}s] two /16 networks of peers confirm our IP {ip}", start.elapsed().as_secs());
+                        public_ip = Some(*ip);
+                        server_stats.public_ip_changed(*ip, u64::from(unix_now()), &mut server_list);
+                    }
+                }
                 if let Report::PeerServer(a) = &r {
                     if c.add_servers_from_client
                         && crate::ec_servers::add_told_server(&mut server_list, &mut connector, *a, c.ip_filter.as_deref(), !c.allow_lan)
@@ -3133,8 +3159,8 @@ pub async fn run(
                             k.handle.buddy_failed(ip).await;
                         }
                     }
-                    (Report::BuddyLinked { serving: true, .. }, Some(k)) => k.handle.set_serving_buddy(true).await,
-                    (Report::BuddyLost { serving: true, .. }, Some(k)) => k.handle.set_serving_buddy(false).await,
+                    (Report::BuddySlotsFull(full), Some(k)) => k.handle.set_serving_buddy(*full).await,
+                    (Report::BuddyIpsTaken(ips), Some(k)) => k.handle.set_buddy_ips(ips.clone()).await,
                     _ => {}
                 }
                 // A file shared since the start (hashed later, or by a
@@ -3486,9 +3512,9 @@ pub async fn run(
                             if f { "firewalled" } else { "open: others reach our UDP port" });
                         let _ = cmd.send(Command::SetKadUdpOpen(!f));
                     }
-                    Some(KadEvent::CallbackRequest { buddy_id, file, from }) => {
+                    Some(KadEvent::CallbackRequest { buddy_id, file, from, requester }) => {
                         debug!("[{:>5}s] Kad: callback request from {from}", start.elapsed().as_secs());
-                        let _ = cmd.send(Command::BuddyCallback { buddy_id, file, from });
+                        let _ = cmd.send(Command::BuddyCallback { buddy_id, file, from, requester });
                     }
                     None => {
                         kad_node = None;
@@ -4616,8 +4642,10 @@ pub async fn run(
                                 }
                             }
                         }
-                        if dir_watch.poll(&dirs, now) {
+                        let settled = s.lock().unwrap_or_else(|e| e.into_inner()).take_settle_due(unix_now());
+                        if dir_watch.poll(&dirs, now) || settled {
                             info!("Shared folders changed: reloading shared files");
+                            s.lock().unwrap_or_else(|e| e.into_inner()).settle_next_scan();
                             shared_state.handle(
                                 crate::ec_shared::SharedRequest::Reload,
                                 Some(s),

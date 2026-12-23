@@ -618,6 +618,8 @@ pub const EC_TAG_CORETW_WRITE_BUFFER_LIMIT_MIB: u16 = 0x1D09;
 pub const EC_TAG_CORETW_VERBOSE_LOGFILE: u16 = 0x1D0A;
 pub const EC_TAG_CORETW_DEBUG_CATEGORIES: u16 = 0x1D0B;
 pub const EC_TAG_CORETW_DEBUG_CATEGORIES_ENABLED: u16 = 0x1D0C;
+/// `KadMaxServedBuddies`, 4 to 16 (aMule-org #2457).
+pub const EC_TAG_CORETW_KAD_MAX_SERVED_BUDDIES: u16 = 0x1D0D;
 /// `LogLevel`, 0 DEBUG to 3 ERROR (aMule-org #2819).
 pub const EC_TAG_CORETW_LOG_LEVEL: u16 = 0x1D0E;
 pub const EC_TAG_PREFS_KADEMLIA: u16 = 0x1E00;
@@ -698,6 +700,15 @@ pub const EC_TAG_KAD_BUDDY_SERVING_REASKS_MALFORMED: u16 = 0x2229;
 pub const EC_TAG_KAD_BUDDY_SERVING_RELAY_BYTES_PEAK: u16 = 0x222A;
 pub const EC_TAG_KAD_BUDDY_SERVING_CALLBACK_REQUESTS_PEAK: u16 = 0x222B;
 pub const EC_TAG_KAD_BUDDY_SERVING_OFFERS_DUPLICATE: u16 = 0x222C;
+/// Callbacks, and reasks, not passed on: that buddy had its relay budget
+/// for the minute (aMule-org #2457).
+/// Offers dropped for a newer request (aMule-org #2457).
+pub const EC_TAG_KAD_BUDDY_SERVING_OFFERS_EVICTED: u16 = 0x222D;
+/// Buddy requests refused: we serve, or offered to, another node at
+/// that address (aMule-org #2457).
+pub const EC_TAG_KAD_BUDDY_SERVING_REFUSED_SAME_IP: u16 = 0x222E;
+pub const EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_OVER_BUDGET: u16 = 0x2240;
+pub const EC_TAG_KAD_BUDDY_SERVING_REASKS_OVER_BUDGET: u16 = 0x2241;
 pub const EC_TAG_KAD_BUDDY_OWN_SEARCHES: u16 = 0x2230;
 /// Due buddy searches held for want of a shared file (aMule-org #2459).
 pub const EC_TAG_KAD_BUDDY_OWN_SEARCHES_HELD: u16 = 0x2242;

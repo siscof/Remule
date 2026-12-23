@@ -1719,6 +1719,10 @@ async fn remule_gui_s_folders_against_a_running_daemon() {
         d3.share_hidden = false;
         let e = c.set_dir_prefs(&d3).unwrap_err().to_string();
         assert!(e.contains("outside the allowed remote directories"), "{e}");
+        assert!(
+            e.contains("allowed-remote-dirs.dat"),
+            "names the file to edit: {e}"
+        );
         let after = c.dir_prefs().unwrap();
         assert_eq!(after.temp, d2.temp, "kept");
         assert!(!after.share_hidden, "applied");

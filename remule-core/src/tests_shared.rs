@@ -515,3 +515,48 @@ fn a_file_shared_during_the_walk_stays_shared() {
     s.apply_listing(listing, NOW);
     assert_eq!(s.shared_count(), 2, "the late file kept");
 }
+
+/// aMule-org #3030: in a scan the folder watcher starts, a new or changed
+/// file is hashed only once its size and date have stayed the same for
+/// 10 s, counted from the last change; 20 s after its next change, and so
+/// on. A scan the user asks for hashes it at once.
+#[test]
+fn a_changed_file_is_hashed_once_it_stops_changing() {
+    let dir = TempDir::new("scan-settle");
+    std::fs::write(dir.incoming().join("old.txt"), b"old").unwrap();
+    let mut s = SharedFiles::load(&dir.0.join("config")).unwrap();
+    let date = |p: &std::path::Path| crate::shared::mtime(&std::fs::metadata(p).unwrap());
+    // The first scan hashes what is there.
+    let r = s.scan(&opts(&dir), NOW);
+    assert_eq!(r.to_hash.len(), 1);
+    hash_all(&mut s, &r.to_hash);
+    let new = dir.incoming().join("new.txt");
+    std::fs::write(&new, b"being written").unwrap();
+    let m = date(&new);
+    s.settle_next_scan();
+    let r = s.scan(&opts(&dir), m + 1);
+    assert!(r.to_hash.is_empty());
+    assert_eq!(r.settling, 1);
+    assert!(!s.take_settle_due(m + 9));
+    assert!(s.take_settle_due(m + 10), "time to look again");
+    assert!(!s.take_settle_due(m + 11), "told once");
+    s.settle_next_scan();
+    let r = s.scan(&opts(&dir), m + 10);
+    assert_eq!(r.to_hash, std::slice::from_ref(&new));
+    hash_all(&mut s, &r.to_hash);
+    // Changed again: twice as long.
+    std::fs::write(&new, b"being written, and more").unwrap();
+    let m = date(&new);
+    s.settle_next_scan();
+    assert_eq!(s.scan(&opts(&dir), m + 19).settling, 1);
+    s.settle_next_scan();
+    assert_eq!(
+        s.scan(&opts(&dir), m + 20).to_hash,
+        std::slice::from_ref(&new)
+    );
+    // A scan the user asks for: at once.
+    std::fs::write(&new, b"x").unwrap();
+    let m = date(&new);
+    assert_eq!(s.scan(&opts(&dir), m).to_hash, [new]);
+    assert_eq!(crate::shared::settle_wait(10), crate::shared::SETTLE_MAX);
+}

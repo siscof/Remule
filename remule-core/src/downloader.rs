@@ -281,6 +281,9 @@ pub enum Command {
         buddy_id: ed2k_types::UInt128,
         file: Md4Hash,
         from: SocketAddrV4,
+        /// The requester's connect options and user hash, if it sent them
+        /// (aMule-org #2952).
+        requester: Option<ed2k_types::kad::CallbackRequester>,
     },
     /// `OP_CALLBACKREQUESTED` or `OP_IPV6_CALLBACKREQUESTED`: a requester
     /// of our server waits at `addr` for us to dial it
@@ -357,6 +360,8 @@ pub struct Tuning {
     pub max_sources_per_file: usize,
     /// `MaxConnections`: connections at once.
     pub max_connections: usize,
+    /// `KadMaxServedBuddies`: firewalled nodes served as their Kad buddy.
+    pub max_served_buddies: usize,
     /// `MaxConnectionsPerFiveSeconds`: connections opened in five seconds.
     pub max_conn_per_five: usize,
     /// `StartNextFile`: a completed or cancelled download resumes a paused
@@ -403,6 +408,7 @@ impl Default for Tuning {
             queue_size: 5000,
             max_sources_per_file: 300,
             max_connections: 500,
+            max_served_buddies: crate::buddy::DEFAULT_MAX_SERVED,
             max_conn_per_five: 50,
             start_next_file: false,
             start_next_same_cat: false,
@@ -939,7 +945,19 @@ pub async fn run_with(
             0
         }),
     );
+    {
+        let c = queue.config();
+        let misc = hello_mod_misc_options(c.ours.id, c.reachable, c.natt_transports);
+        queue.set_mod_misc_options(misc);
+        if let Some(up) = uploader.as_mut() {
+            up.set_mod_misc_options(misc);
+        }
+    }
     let mut buddies = Buddies::new(queue.config().ours.clone());
+    let _ = buddies.set_max_served(crate::buddy::effective_served_limit(
+        queue.config().max_served_buddies,
+        queue.config().max_connections,
+    ));
     let mut udp_checks = UdpChecks::new(queue.config().ours.clone());
     let mut chat = crate::chat::Chat::new(config.chat.clone());
     if let Some(up) = uploader.as_mut() {
@@ -1001,6 +1019,7 @@ pub async fn run_with(
                 let mut a = queue.tick(now);
                 if let Some(up) = uploader.as_mut() {
                     up.set_downloading(queue.downloading_from());
+                    up.set_buddy_routes(queue.buddy_routes());
                     // The downloads' checked parts, given as aMule gives
                     // its part files.
                     let partial = queue.partial_shares();
@@ -1190,8 +1209,11 @@ pub async fn run_with(
                                 (ForUploader::Rendezvous { from, request }, _) => {
                                     a.push(Action::Report(Report::Rendezvous { from, request }));
                                 }
-                                (ForUploader::CallBack { addr, file }, Some(up)) => {
-                                    a.extend(up.answer_callback(addr, file, now, &mut || queue.new_conn_id()));
+                                (ForUploader::CallBack { addr, file, requester }, Some(up)) => {
+                                    a.extend(up.answer_callback(addr, file, requester, now, &mut || queue.new_conn_id()));
+                                }
+                                (ForUploader::CallBackAgain { addr, file, requester }, Some(up)) => {
+                                    a.extend(up.answer_callback_again(addr, file, requester, now, &mut || queue.new_conn_id()));
                                 }
                                 (ForUploader::Reask { from, datagram }, Some(up)) => {
                                     a.extend(up.udp_reask(from, &datagram, now));
@@ -1445,7 +1467,10 @@ pub async fn run_with(
                         chat.set_prefs(t.chat.clone());
                         buddies.set_ours(queue.config().ours.clone());
                         udp_checks.set_ours(queue.config().ours.clone());
-                        Vec::new()
+                        buddies.set_max_served(crate::buddy::effective_served_limit(
+                            t.max_served_buddies,
+                            t.max_connections,
+                        ))
                     }
                     Some(Command::SetCategoryDirs(dirs)) => {
                         queue.set_category_dirs(dirs);
@@ -1578,7 +1603,7 @@ pub async fn run_with(
                     }
                     Some(Command::SetOurId { id, public_ip }) => {
                         queue.set_our_id(id, public_ip);
-                        let misc = mod_misc_options(id, queue.config().reachable, queue.config().natt_transports);
+                        let misc = hello_mod_misc_options(id, queue.config().reachable, queue.config().natt_transports);
                         queue.set_mod_misc_options(misc);
                         if let Some(up) = uploader.as_mut() {
                             up.set_our_id(id);
@@ -1619,7 +1644,7 @@ pub async fn run_with(
                     }
                     Some(Command::SetReachable(r)) => {
                         queue.set_reachable(r);
-                        let misc = mod_misc_options(queue.config().ours.id, r, queue.config().natt_transports);
+                        let misc = hello_mod_misc_options(queue.config().ours.id, r, queue.config().natt_transports);
                         queue.set_mod_misc_options(misc);
                         if let Some(up) = uploader.as_mut() {
                             up.set_mod_misc_options(misc);
@@ -1627,8 +1652,7 @@ pub async fn run_with(
                         Vec::new()
                     }
                     Some(Command::BuddyRequest { buddy_id, user_hash, tcp, transports }) => {
-                        buddies.expect(buddy_id, user_hash, *tcp.ip(), transports, now);
-                        Vec::new()
+                        buddies.expect(buddy_id, user_hash, *tcp.ip(), transports, now)
                     }
                     Some(Command::ServerCallback { addr, user_hash, crypt_options }) => {
                         match (uploader.as_mut(), server_callback(&queue, addr, user_hash, crypt_options, now)) {
@@ -1643,8 +1667,8 @@ pub async fn run_with(
                             _ => Vec::new(),
                         }
                     }
-                    Some(Command::BuddyCallback { buddy_id, file, from }) => {
-                        buddies.relay(buddy_id, file, from, now)
+                    Some(Command::BuddyCallback { buddy_id, file, from, requester }) => {
+                        buddies.relay(buddy_id, file, from, requester, now)
                     }
                     Some(Command::Udp { from, datagram }) => {
                         if datagram.get(1) == Some(&(UdpOpcode::DirectCallbackReq as u8)) {
@@ -1767,6 +1791,20 @@ pub async fn run_with(
                 }
             }
         };
+        // A source request the upload side took: answered from ours.
+        let actions = actions.into_iter().filter_map(|a| match a {
+            Action::Report(r @ Report::SourcesWanted { .. }) => {
+                let Report::SourcesWanted { conn, .. } = r else {
+                    unreachable!()
+                };
+                let now = Instant::now();
+                queue.answer_sources(&r, now).map(|p| Action::Send {
+                    conn,
+                    packets: vec![p],
+                })
+            }
+            a => Some(a),
+        });
         for a in actions {
             match a {
                 Action::Connect {
@@ -2040,6 +2078,23 @@ fn incoming_hash_in_use(
 pub const MOD_MISCOPT_NAT_TRAVERSAL: u32 = 0x02;
 /// `MOD_MISCOPT_NAT_TRAVERSAL_QUIC`: the one that declares QUIC NAT-T.
 pub const MOD_MISCOPT_NAT_TRAVERSAL_QUIC: u32 = 0x10;
+/// `MOD_MISCOPT_KADCALLBACK_CRYPT`: as a Kad buddy we pass a requester's
+/// connect options and user hash on in `OP_CALLBACK` (aMule-org #2952).
+pub const MOD_MISCOPT_KADCALLBACK_CRYPT: u32 = 1 << 12;
+
+/// `CT_MOD_MISCOPTIONS` in our hello: the NAT-T bits of
+/// [`mod_misc_options`], and always [`MOD_MISCOPT_KADCALLBACK_CRYPT`] and
+/// Extended Source Exchange, whose unknown tags we skip
+/// (`MOD_MISCOPT_ALWAYS_ADVERTISED`, aMule-org #2473).
+pub fn hello_mod_misc_options(our_id: u32, reachable: bool, natt: u8) -> Option<u32> {
+    use ed2k_peer::ext_sx::{MOD_MISCOPT_EXTENDED_XS, MOD_MISCOPT_EXTXS_SKIP_TAGS};
+    Some(
+        mod_misc_options(our_id, reachable, natt).unwrap_or(0)
+            | MOD_MISCOPT_KADCALLBACK_CRYPT
+            | MOD_MISCOPT_EXTENDED_XS
+            | MOD_MISCOPT_EXTXS_SKIP_TAGS,
+    )
+}
 
 /// `LocalAdvertisedModMiscOptions`: our hello declares the NAT-T transports
 /// we serve only while firewalled: a LowID, or not reachable at all (a

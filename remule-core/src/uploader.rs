@@ -171,6 +171,36 @@ pub struct Uploader {
     see_shares: u8,
     /// Our friends, who may see them with `SeeShare` at friends.
     friends: crate::friends::Friends,
+    /// When we last asked each IP for a direct UDP callback: a peer takes
+    /// one from us every three minutes (aMule-org #2574).
+    direct_asks: HashMap<std::net::Ipv4Addr, Instant>,
+    /// The download side's Kad buddy routes of its sources.
+    buddy_routes: HashMap<Md4Hash, (crate::download_queue::BuddyRoute, Md4Hash)>,
+    /// When we last sent a callback request to each buddy IP: eMule's
+    /// buddies take one from an IP a minute.
+    buddy_asks: HashMap<std::net::Ipv4Addr, Instant>,
+}
+
+/// A Kad callback request to the same buddy IP at most this often.
+const BUDDY_ASK_EVERY: Duration = Duration::from_secs(65);
+
+/// A peer takes one `OP_DIRECTCALLBACKREQ` from an IP every this often.
+const DIRECT_CALLBACK_THROTTLE: Duration = Duration::from_secs(3 * 60);
+
+/// `OP_PUBLICIP_REQ`: the IP we see the peer at, if it has an IPv4 form;
+/// none is sent otherwise (zero names nobody).
+pub fn public_ip_answer(conn: ConnId, ip: IpAddr) -> Vec<Action> {
+    let v4 = match ip {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+    };
+    match v4.filter(|v| !v.is_unspecified()) {
+        Some(v4) => vec![Action::Send {
+            conn,
+            packets: vec![packets::public_ip_answer(v4)],
+        }],
+        None => Vec::new(),
+    }
 }
 
 /// [`Report::PeerHello`] for a peer at `ip` that said `hello`.
@@ -248,6 +278,9 @@ impl Uploader {
             started: Instant::now(),
             see_shares: SEE_SHARES_NOBODY,
             friends: Default::default(),
+            direct_asks: HashMap::new(),
+            buddy_routes: HashMap::new(),
+            buddy_asks: HashMap::new(),
         }
     }
 
@@ -299,6 +332,15 @@ impl Uploader {
     /// The peers we download from now, by user hash.
     pub fn set_downloading(&mut self, peers: HashSet<Md4Hash>) {
         self.downloading = peers;
+    }
+
+    /// The download side's Kad buddy routes, by user hash, with the file
+    /// each is a source of ([`crate::download_queue::DownloadQueue::buddy_routes`]).
+    pub fn set_buddy_routes(
+        &mut self,
+        routes: HashMap<Md4Hash, (crate::download_queue::BuddyRoute, Md4Hash)>,
+    ) {
+        self.buddy_routes = routes;
     }
 
     /// `CheckForAggressive`, then `IsBanned`: an upload request from
@@ -467,6 +509,19 @@ impl Uploader {
             IpAddr::V6(_) => false,
         };
         slot && self.hash_proof(p) == HashProof::Given
+    }
+
+    /// aMule-org #3032: text for a friend whose key we have waits for its
+    /// signature; another client can use its user hash.
+    fn chat_waits(&self, p: &Peer) -> bool {
+        let Some(hello) = p.session.peer() else {
+            return false;
+        };
+        let friend = match p.ip {
+            IpAddr::V4(v4) => self.friends.is_friend(hello.user_hash, v4, hello.port),
+            IpAddr::V6(_) => false,
+        };
+        friend && self.hash_proof(p) != HashProof::Given
     }
 
     /// `MaySeeSharesOnceProven`: a request for our shares from a friend
@@ -891,6 +946,9 @@ impl Uploader {
             Ok(x) => x,
             Err(_) => return self.drop_peer(conn, true),
         };
+        if let PeerPacket::PublicIpReq = parsed {
+            return public_ip_answer(conn, p.ip);
+        }
         let shares = self.shares.clone();
         let output = {
             let s = shares.lock().unwrap_or_else(|e| e.into_inner());
@@ -1121,6 +1179,28 @@ impl Uploader {
                         IdentResult::Failed => IdentState::Failed,
                     };
                     p.ident_due = false;
+                    // Our text for it: sent once it proved who it is, else
+                    // not at all (aMule-org #3032).
+                    let text = std::mem::take(&mut p.chat_out);
+                    if !text.is_empty() {
+                        let user = p.user_hash;
+                        if p.ident == IdentState::Identified {
+                            let unicode = p
+                                .session
+                                .peer()
+                                .and_then(|h| h.misc1)
+                                .is_some_and(|m| m.unicode);
+                            send.extend(
+                                text.iter().map(|t| crate::chat::message_packet(t, unicode)),
+                            );
+                        } else {
+                            out.push(Action::Report(Report::Log(format!(
+                                "{} message(s) to {user} not sent: it did not prove who it is",
+                                text.len()
+                            ))));
+                        }
+                    }
+                    let p = self.peers.get_mut(&conn).unwrap();
                     let waiting = std::mem::take(&mut p.browse_waiting);
                     let mut log = Vec::new();
                     for pk in waiting {
@@ -1165,11 +1245,15 @@ impl Uploader {
                     // A browse of ours: now ask, its folders when it shares
                     // them by folder (`m_fSharedDirectories`), else every
                     // file at once.
+                    let chat_waits = self.peers.get(&conn).is_some_and(|p| self.chat_waits(p));
                     if let Some(p) = self.peers.get_mut(&conn) {
-                        // Chat messages of ours waiting for it.
+                        // Chat messages of ours waiting for it; for a
+                        // friend we have the key of, until it signs.
                         let unicode = h.misc1.is_some_and(|m| m.unicode);
-                        for text in p.chat_out.drain(..) {
-                            send.push(crate::chat::message_packet(&text, unicode));
+                        if !chat_waits {
+                            for text in p.chat_out.drain(..) {
+                                send.push(crate::chat::message_packet(&text, unicode));
+                            }
                         }
                         if let Some(b) = p.browse.as_mut().filter(|b| !b.asked) {
                             b.asked = true;
@@ -1222,7 +1306,35 @@ impl Uploader {
                         out.extend(log.into_iter().map(|l| Action::Report(Report::Log(l))));
                     }
                 }
-                Event::SourcesRequested { .. } => {}
+                // `AnswerSourceRequest`: the sources are the download
+                // side's.
+                Event::SourcesRequested { hash, version, .. } => {
+                    if let Some(p) = self.peers.get(&conn) {
+                        let (m1, m2) = p
+                            .session
+                            .peer()
+                            .map(|h| (h.misc1.unwrap_or_default(), h.misc2.unwrap_or_default()))
+                            .unwrap_or_default();
+                        let peer_mod_misc = p
+                            .session
+                            .peer()
+                            .and_then(|h| h.mod_misc_options)
+                            .unwrap_or(0);
+                        // An SX1 request from a peer without SX1.
+                        if version > 0 || m1.source_exchange1_version > 0 {
+                            out.push(Action::Report(Report::SourcesWanted {
+                                conn,
+                                user: p.user_hash,
+                                file: hash,
+                                version,
+                                peer_sx2: m2.source_exchange2,
+                                peer_sx1: m1.source_exchange1_version,
+                                peer_mod_misc,
+                                up_parts: p.up_parts.clone(),
+                            }));
+                        }
+                    }
+                }
             }
         }
         if !send.is_empty() {
@@ -1380,10 +1492,12 @@ impl Uploader {
     ) -> Option<Vec<Action>> {
         let known = self
             .peers
-            .iter_mut()
-            .find(|(_, p)| p.user_hash == user && !user.is_bad_user_hash());
-        if let Some((&conn, p)) = known {
-            return Some(match p.session.peer() {
+            .iter()
+            .find(|(_, p)| p.user_hash == user && !user.is_bad_user_hash())
+            .map(|(&c, p)| (c, self.chat_waits(p)));
+        if let Some((conn, waits)) = known {
+            let p = self.peers.get_mut(&conn).unwrap();
+            return Some(match p.session.peer().filter(|_| !waits) {
                 Some(h) => vec![Action::Send {
                     conn,
                     packets: vec![crate::chat::message_packet(
@@ -1391,7 +1505,8 @@ impl Uploader {
                         h.misc1.is_some_and(|m| m.unicode),
                     )],
                 }],
-                // Connecting: sent with the rest once it answers.
+                // Connecting: sent with the rest once it answers (a friend
+                // we have the key of: once it signs).
                 None => {
                     p.chat_out.push(text.to_owned());
                     Vec::new()
@@ -1663,6 +1778,12 @@ impl Uploader {
                 // it connect; it gets the slot it waits for when it does.
                 QueueAction::AskToConnect(user) => {
                     let high_id = self.ours.id >= 0x0100_0000;
+                    // `TryToContact`: a direct UDP callback first, which
+                    // needs no server (aMule-org #2574).
+                    if let Some(a) = self.direct_callback_ask(user, now) {
+                        out.push(a);
+                        continue;
+                    }
                     let low_id = self.queue.hello_of(&user).and_then(|h| {
                         let ours = h.server.map(SocketAddr::V4) == self.server;
                         (h.id != 0 && h.id < 0x0100_0000 && ours && self.server.is_some())
@@ -1670,6 +1791,8 @@ impl Uploader {
                     });
                     if let (true, Some(low_id)) = (high_id, low_id) {
                         out.push(Action::Report(Report::CallbackRequest { low_id }));
+                    } else if let Some(a) = self.buddy_callback_ask(user, now) {
+                        out.push(a);
                     }
                 }
             }
@@ -1677,14 +1800,91 @@ impl Uploader {
         out
     }
 
+    /// `OP_DIRECTCALLBACKREQ` to a waiting LowID whose turn came, when it
+    /// takes one (`SupportsDirectUDPCallback`, its Kad UDP port known) and
+    /// can reach us (HighID, with a UDP port to ask from): one packet, at
+    /// most one to its IP every three minutes. The peer answers by
+    /// connecting, or not at all.
+    fn direct_callback_ask(&mut self, user: Md4Hash, now: Instant) -> Option<Action> {
+        use crate::obfuscation::bits;
+        let (ip, crypt_udp, hello) = self.queue.asker_of(&user)?;
+        let IpAddr::V4(v4) = ip else {
+            return None;
+        };
+        let takes = hello.misc2.is_some_and(|m| m.direct_udp_callback) && hello.kad_port != 0;
+        if !takes || self.ours.id < 0x0100_0000 || self.ours.udp_port == 0 {
+            return None;
+        }
+        self.direct_asks
+            .retain(|_, t| now.saturating_duration_since(*t) < DIRECT_CALLBACK_THROTTLE);
+        if self.direct_asks.contains_key(&v4) {
+            return None;
+        }
+        self.direct_asks.insert(v4, now);
+        // `GetMyConnectOptions(true, false)`
+        let m = self.ours.misc2.unwrap_or_default();
+        let bit = |on: bool, b: u8| if on { b } else { 0 };
+        let req = UdpPacket::DirectCallbackReq {
+            tcp_port: self.ours.port,
+            user_hash: self.ours.user_hash,
+            connect_options: bit(m.supports_crypt, bits::SUPPORTED)
+                | bit(m.requests_crypt, bits::REQUESTED)
+                | bit(m.requires_crypt, bits::REQUIRED),
+        };
+        Some(Action::SendUdp(UdpOut {
+            to: SocketAddrV4::new(v4, hello.kad_port),
+            payload: req.to_datagram(0),
+            obfuscate_for: crypt_udp.then_some(user),
+        }))
+    }
+
+    /// `KADEMLIA_CALLBACK_REQ` to a waiting LowID's Kad buddy, when we
+    /// also download from it and so know its buddy (aMule-org #2583): for
+    /// the file it is our source of, which it shares, so it connects to
+    /// us. We must be reachable; one to a buddy IP every 65 s.
+    fn buddy_callback_ask(&mut self, user: Md4Hash, now: Instant) -> Option<Action> {
+        if self.ours.id < 0x0100_0000 {
+            return None;
+        }
+        let (route, file) = *self.buddy_routes.get(&user)?;
+        let ip = *route.kad.ip();
+        self.buddy_asks
+            .retain(|_, t| now.saturating_duration_since(*t) < BUDDY_ASK_EVERY);
+        if self.buddy_asks.contains_key(&ip) {
+            return None;
+        }
+        self.buddy_asks.insert(ip, now);
+        use crate::obfuscation::bits;
+        let m = self.ours.misc2.unwrap_or_default();
+        let bit = |on: bool, b: u8| if on { b } else { 0 };
+        let req = ed2k_kad::packets::KadPacket::CallbackReq {
+            buddy_id: route.id,
+            file: ed2k_types::UInt128::from_be_bytes(file.0),
+            tcp_port: self.ours.port,
+            requester: ed2k_types::kad::CallbackRequester::new(
+                bit(m.supports_crypt, bits::SUPPORTED)
+                    | bit(m.requests_crypt, bits::REQUESTED)
+                    | bit(m.requires_crypt, bits::REQUIRED),
+                self.ours.user_hash,
+            ),
+        };
+        Some(Action::SendUdp(UdpOut {
+            to: route.kad,
+            payload: req.to_datagram(),
+            obfuscate_for: None,
+        }))
+    }
+
     /// `OP_CALLBACK` through our Kad buddy: someone at `addr` wants `file`
-    /// and cannot reach us; connect to it (plain: its user hash is not
-    /// known), and serve it as if it had connected. Nothing for a file we
-    /// do not share.
+    /// and cannot reach us; connect to it, and serve it as if it had
+    /// connected. Plain, unless our buddy passed on its user hash and its
+    /// connect options take obfuscation (aMule-org #2952), as for a direct
+    /// callback. Nothing for a file we do not share.
     pub fn answer_callback(
         &mut self,
         addr: SocketAddrV4,
         file: Md4Hash,
+        requester: Option<ed2k_types::kad::CallbackRequester>,
         now: Instant,
         new_conn: &mut dyn FnMut() -> ConnId,
     ) -> Vec<Action> {
@@ -1717,11 +1917,36 @@ impl Uploader {
                 chat_out: Vec::new(),
             },
         );
+        let obfuscate_for = requester
+            .filter(|r| r.connect_options & 0x01 != 0)
+            .map(|r| r.user_hash);
         vec![Action::Connect {
             conn,
             addr: SocketAddr::V4(addr),
-            obfuscate_for: None,
+            obfuscate_for,
         }]
+    }
+
+    /// [`ForUploader::CallBackAgain`](crate::buddy::ForUploader): the
+    /// callback dialled plain, again with the requester's hash, unless it
+    /// is connected by then (aMule-org #2952).
+    pub fn answer_callback_again(
+        &mut self,
+        addr: SocketAddrV4,
+        file: Md4Hash,
+        requester: ed2k_types::kad::CallbackRequester,
+        now: Instant,
+        new_conn: &mut dyn FnMut() -> ConnId,
+    ) -> Vec<Action> {
+        let ip = IpAddr::V4(*addr.ip());
+        if self
+            .peers
+            .values()
+            .any(|p| p.ip == ip && p.user_hash == requester.user_hash)
+        {
+            return Vec::new();
+        }
+        self.answer_callback(addr, file, Some(requester), now, new_conn)
     }
 
     /// `OP_DIRECTCALLBACKREQ` (we are firewalled, but take UDP): the peer at

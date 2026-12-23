@@ -63,6 +63,37 @@ fn set(s: &mut PrefStore, page: Tag) -> Packet {
     )
 }
 
+/// `KadMaxServedBuddies` reaches the queues, held to 4..16 (aMule-org
+/// #2457).
+#[test]
+fn kad_max_served_buddies_is_read_within_its_range() {
+    let d = TempDir::new("served-buddies");
+    for (conf, want) in [
+        ("", 8),
+        ("KadMaxServedBuddies=12\n", 12),
+        ("KadMaxServedBuddies=99\n", 16),
+        ("KadMaxServedBuddies=1\n", 4),
+    ] {
+        let s = store(&d.0, &format!("[eMule]\n{conf}"));
+        assert_eq!(s.tuning().max_served_buddies, want, "{conf:?}");
+    }
+}
+
+/// With no folder in `allowed-remote-dirs.dat` the daemon names the file
+/// at startup (aMule-org #2172); comments alone list none.
+#[test]
+fn a_missing_or_empty_allowed_remote_dirs_is_named() {
+    let d = TempDir::new("no-roots");
+    assert_eq!(
+        crate::prefs::no_allowed_remote_dirs(&d.0),
+        Some(d.0.join("allowed-remote-dirs.dat"))
+    );
+    std::fs::write(d.0.join("allowed-remote-dirs.dat"), "# none yet\n").unwrap();
+    assert!(crate::prefs::no_allowed_remote_dirs(&d.0).is_some());
+    std::fs::write(d.0.join("allowed-remote-dirs.dat"), "/srv\n").unwrap();
+    assert_eq!(crate::prefs::no_allowed_remote_dirs(&d.0), None);
+}
+
 #[test]
 fn the_pages_are_the_ones_asked_for_with_amule_conf_s_values() {
     let d = TempDir::new("pages");

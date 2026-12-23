@@ -133,10 +133,12 @@ pub fn add_kad_buddy(a: &mut ed2k_kad::node::BuddyStats, b: &ed2k_kad::node::Bud
     a.requests_offered += b.requests_offered;
     a.requests_refused_firewalled += b.requests_refused_firewalled;
     a.requests_refused_full += b.requests_refused_full;
+    a.requests_refused_same_ip += b.requests_refused_same_ip;
     a.requests_rate_limited += b.requests_rate_limited;
     a.callbacks_rate_limited += b.callbacks_rate_limited;
     a.callback_requests_peak = a.callback_requests_peak.max(b.callback_requests_peak);
     a.searches += b.searches;
+    a.searches_held += b.searches_held;
     a.requests_sent += b.requests_sent;
     a.offers_received += b.offers_received;
     a.needed_secs += b.needed_secs;
@@ -1138,6 +1140,10 @@ pub fn kad_buddy_tag(b: &BuddyStatus) -> Tag {
         ),
         (EC_TAG_KAD_BUDDY_SERVING_REFUSED_CONFLICT, 0),
         (
+            EC_TAG_KAD_BUDDY_SERVING_REFUSED_SAME_IP,
+            k.requests_refused_same_ip,
+        ),
+        (
             EC_TAG_KAD_BUDDY_SERVING_RATE_LIMITED,
             k.requests_rate_limited,
         ),
@@ -1146,7 +1152,11 @@ pub fn kad_buddy_tag(b: &BuddyStatus) -> Tag {
             EC_TAG_KAD_BUDDY_SERVING_OFFERS_SUPERSEDED,
             l.offers_superseded,
         ),
-        (EC_TAG_KAD_BUDDY_SERVING_OFFERS_DUPLICATE, 0),
+        (
+            EC_TAG_KAD_BUDDY_SERVING_OFFERS_DUPLICATE,
+            l.offers_duplicate,
+        ),
+        (EC_TAG_KAD_BUDDY_SERVING_OFFERS_EVICTED, l.offers_evicted),
         (EC_TAG_KAD_BUDDY_SERVING_STARTED, l.served_started),
         (EC_TAG_KAD_BUDDY_SERVING_RELEASED_EXTRA, 0),
         (EC_TAG_KAD_BUDDY_SERVING_ENDED, l.served_ended),
@@ -1164,7 +1174,9 @@ pub fn kad_buddy_tag(b: &BuddyStatus) -> Tag {
         ),
         (
             EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_RATE_LIMITED,
-            k.callbacks_rate_limited,
+            // Kad's per-node allowance, and one sender a minute for each
+            // buddy (aMule-org #2457).
+            k.callbacks_rate_limited + l.callbacks_throttled,
         ),
         (EC_TAG_KAD_BUDDY_SERVING_REASKS, l.reasks),
         (EC_TAG_KAD_BUDDY_SERVING_REASK_BYTES, l.reask_bytes),
@@ -1176,6 +1188,14 @@ pub fn kad_buddy_tag(b: &BuddyStatus) -> Tag {
         (
             EC_TAG_KAD_BUDDY_SERVING_REASKS_MALFORMED,
             l.reasks_malformed,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_OVER_BUDGET,
+            l.callbacks_over_budget,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_SERVING_REASKS_OVER_BUDGET,
+            l.reasks_over_budget,
         ),
         (
             EC_TAG_KAD_BUDDY_SERVING_RELAY_BYTES_PEAK,

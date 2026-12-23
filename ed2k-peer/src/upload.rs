@@ -38,6 +38,9 @@ pub const MAX_BLOCK: u64 = 3 * EMBLOCKSIZE as u64;
 
 /// The most block requests that wait for one peer (aMule-org #3019).
 pub const MAX_PENDING_BLOCKS: usize = 256;
+/// `MaxDoneBlocks` (aMule-org #1801): the sent blocks a session keeps to
+/// tell a repeated request from a new one.
+pub const MAX_DONE_BLOCKS: usize = 64;
 
 /// A shared file as the session needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,7 +168,8 @@ pub struct UploadSession {
     file: Option<Md4Hash>,
     /// Blocks asked for and not sent yet, then those sent.
     pending: Vec<Range<u64>>,
-    done: Vec<Range<u64>>,
+    /// The newest [`MAX_DONE_BLOCKS`] blocks sent, oldest first.
+    done: std::collections::VecDeque<Range<u64>>,
     ident: Option<SecureIdent>,
     early_ident_state: Option<(Need, u32)>,
     /// Compression turned off for this session (a fast slot).
@@ -292,7 +296,7 @@ impl UploadSession {
             caps: PeerCaps::default(),
             file: None,
             pending: Vec::new(),
-            done: Vec::new(),
+            done: Default::default(),
             ident: None,
             early_ident_state: None,
             no_compression: false,
@@ -330,7 +334,7 @@ impl UploadSession {
             caps: PeerCaps::default(),
             file: None,
             pending: Vec::new(),
-            done: Vec::new(),
+            done: Default::default(),
             ident: None,
             early_ident_state: None,
             no_compression: false,
@@ -456,7 +460,14 @@ impl UploadSession {
         if let Some(i) = self.pending.iter().position(|b| *b == block) {
             self.pending.remove(i);
         }
-        self.done.push(block.clone());
+        // `PushDoneBlock` (aMule-org #1801): only the newest are kept. A
+        // repeated request can only repeat a block still in flight (peers
+        // keep at most 24), and each request walks the list; a request for
+        // an older block is a real download again, and served.
+        self.done.push_back(block.clone());
+        if self.done.len() > MAX_DONE_BLOCKS {
+            self.done.pop_front();
+        }
         if rate > 150 * 1024 {
             self.no_compression = true;
         }

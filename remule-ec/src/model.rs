@@ -269,6 +269,12 @@ pub const BUDDY_COUNTERS: &[(&str, &str, u16, BuddyUnit)] = {
         ),
         (
             "Serving requests",
+            "Refused, same address",
+            EC_TAG_KAD_BUDDY_SERVING_REFUSED_SAME_IP,
+            Count,
+        ),
+        (
+            "Serving requests",
             "Rate limited",
             EC_TAG_KAD_BUDDY_SERVING_RATE_LIMITED,
             Count,
@@ -289,6 +295,12 @@ pub const BUDDY_COUNTERS: &[(&str, &str, u16, BuddyUnit)] = {
             "Serving requests",
             "Offers duplicate",
             EC_TAG_KAD_BUDDY_SERVING_OFFERS_DUPLICATE,
+            Count,
+        ),
+        (
+            "Serving requests",
+            "Offers evicted",
+            EC_TAG_KAD_BUDDY_SERVING_OFFERS_EVICTED,
             Count,
         ),
         (
@@ -379,6 +391,18 @@ pub const BUDDY_COUNTERS: &[(&str, &str, u16, BuddyUnit)] = {
             "Serving reasks",
             "Malformed",
             EC_TAG_KAD_BUDDY_SERVING_REASKS_MALFORMED,
+            Count,
+        ),
+        (
+            "Serving callbacks",
+            "Over budget",
+            EC_TAG_KAD_BUDDY_SERVING_CALLBACKS_OVER_BUDGET,
+            Count,
+        ),
+        (
+            "Serving reasks",
+            "Over budget",
+            EC_TAG_KAD_BUDDY_SERVING_REASKS_OVER_BUDGET,
             Count,
         ),
         (
@@ -4271,7 +4295,7 @@ mod tests {
         let mut names: Vec<u16> = BUDDY_COUNTERS.iter().map(|c| c.2).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 41);
+        assert_eq!(names.len(), 45);
     }
 
     /// The buddy's line, as `UpdateKadInfo` words it.

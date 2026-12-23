@@ -35,7 +35,16 @@ fn sent(actions: &[Action]) -> Vec<PeerPacket> {
         .collect()
 }
 
+/// The reports, but for the taken addresses Kad is told of
+/// ([`all_reports`]).
 fn reports(actions: &[Action]) -> Vec<Report> {
+    all_reports(actions)
+        .into_iter()
+        .filter(|r| !matches!(r, Report::BuddyIpsTaken(_)))
+        .collect()
+}
+
+fn all_reports(actions: &[Action]) -> Vec<Report> {
     actions
         .iter()
         .filter_map(|a| match a {
@@ -120,19 +129,25 @@ fn our_buddy() {
 
     // Callbacks: ours in both layouts; a stranger's ID is dropped.
     let requester = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 4711);
-    for id in [our_buddy_id, other_layout(our_buddy_id)] {
+    // The second with the requester's fields, which come along
+    // (aMule-org #2952).
+    let fields = ed2k_types::kad::CallbackRequester::new(0x03, Md4Hash([0x5A; 16]));
+    for (id, fields) in [(our_buddy_id, None), (other_layout(our_buddy_id), fields)] {
         let c = callback(&BuddyCallback {
             buddy_id: id,
             file: Md4Hash([7; 16]),
             ip: *requester.ip(),
             tcp_port: requester.port(),
+            requester: fields,
+            tail: Vec::new(),
         });
         let (_, cb) = b.packet(conn, wire(c), t1);
         assert_eq!(
             cb,
             vec![ForUploader::CallBack {
                 addr: requester,
-                file: Md4Hash([7; 16])
+                file: Md4Hash([7; 16]),
+                requester: fields,
             }]
         );
     }
@@ -141,6 +156,8 @@ fn our_buddy() {
         file: Md4Hash([7; 16]),
         ip: *requester.ip(),
         tcp_port: requester.port(),
+        requester: None,
+        tail: Vec::new(),
     });
     assert!(b.packet(conn, wire(c), t1).1.is_empty());
     assert_eq!(b.view(t1).stats.own_callbacks_received, 2);
@@ -200,6 +217,11 @@ fn a_buddy_we_serve() {
     assert!(!b.wants_incoming(&fw, Ipv4Addr::new(1, 2, 3, 4), t0));
     // Too late.
     assert!(!b.wants_incoming(&fw, fw_ip, t0 + Duration::from_secs(121)));
+    // With a HighID it needs no buddy (aMule-org #2457).
+    let mut high = fw.clone();
+    high.id = 0x0900_000A;
+    assert!(!b.wants_incoming(&high, fw_ip, t0));
+    assert!(b.accept(9, &high, fw_ip, t0).is_empty());
     assert!(b.wants_incoming(&fw, fw_ip, t0 + Duration::from_secs(30)));
 
     let conn: ConnId = 3;
@@ -218,7 +240,8 @@ fn a_buddy_we_serve() {
             serving: true
         }]
     );
-    assert!(b.serving() && b.owns(conn));
+    assert!(!b.serving(), "one of eight slots taken");
+    assert!(b.owns(conn));
 
     let (a, _) = b.packet(conn, wire(buddy_ping()), t0);
     assert!(matches!(sent(&a)[..], [PeerPacket::BuddyPong]));
@@ -228,31 +251,51 @@ fn a_buddy_we_serve() {
     assert!(matches!(sent(&a)[..], [PeerPacket::BuddyPong]));
 
     let asker = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 4711);
-    for id in [buddy_id, other_layout(buddy_id)] {
-        let a = b.relay(id, Md4Hash([5; 16]), asker, t0);
+    let second = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 10), 4711);
+    for (id, from) in [(buddy_id, asker), (other_layout(buddy_id), second)] {
+        let a = b.relay(id, Md4Hash([5; 16]), from, None, t0);
         assert_eq!(
             sent(&a),
             vec![PeerPacket::Callback(BuddyCallback {
                 buddy_id,
                 file: Md4Hash([5; 16]),
-                ip: *asker.ip(),
+                ip: *from.ip(),
                 tcp_port: 4711,
+                requester: None,
+                tail: Vec::new(),
             })]
         );
     }
+    // One a minute from a sender for this buddy (aMule-org #2457).
+    let again = t0 + Duration::from_secs(59);
     assert!(b
-        .relay(UInt128::new(1), Md4Hash([5; 16]), asker, t0)
+        .relay(buddy_id, Md4Hash([6; 16]), asker, None, again)
+        .is_empty());
+    assert_eq!(b.view(again).stats.callbacks_throttled, 1);
+    assert!(b
+        .relay(UInt128::new(1), Md4Hash([5; 16]), asker, None, t0)
         .is_empty());
     let one = size(&callback(&BuddyCallback {
         buddy_id,
         file: Md4Hash([5; 16]),
         ip: *asker.ip(),
         tcp_port: 4711,
+        requester: None,
+        tail: Vec::new(),
     }));
     let s = b.view(t0).stats;
     assert_eq!((s.callbacks, s.callback_bytes), (2, 2 * one));
     assert_eq!((s.callbacks_mismatched, s.callbacks_no_buddy), (1, 0));
     assert_eq!(s.peak_relay_bytes_per_minute, 2 * one);
+    // The requester's connect options and user hash go on with it
+    // (aMule-org #2952).
+    let third = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 11), 4711);
+    let r = ed2k_types::kad::CallbackRequester::new(0x03, Md4Hash([0x5A; 16]));
+    let a = b.relay(buddy_id, Md4Hash([5; 16]), third, r, t0);
+    let [PeerPacket::Callback(c)] = &sent(&a)[..] else {
+        panic!("{a:?}")
+    };
+    assert_eq!(c.requester, r);
 
     let t1 = t0 + Duration::from_secs(200);
     assert_eq!(b.view(t1).served_linked_ms, 200_000);
@@ -268,35 +311,149 @@ fn a_buddy_we_serve() {
         (1, 200_000, 0)
     );
     // No buddy served now: dropped as such.
-    assert!(b.relay(buddy_id, Md4Hash([5; 16]), asker, t1).is_empty());
+    assert!(b
+        .relay(buddy_id, Md4Hash([5; 16]), asker, None, t1)
+        .is_empty());
     assert_eq!(b.view(t1).stats.callbacks_no_buddy, 1);
 }
 
-/// Offers whose node never connects expire; when one connects, the other
-/// offers are withdrawn (we serve one at a time).
+/// Offers whose node never connects expire; one IP has one offer or
+/// served node at a time, and an offer accepted leaves the others
+/// (aMule-org #2457).
 #[test]
-fn offers_expire_or_are_superseded() {
+fn offers_expire_and_one_ip_has_one() {
     let t0 = Instant::now();
     let mut b = Buddies::new(ours());
-    let ip = Ipv4Addr::new(192, 0, 2, 50);
-    b.expect(UInt128::new(1), Md4Hash([1; 16]), ip, 0, t0);
+    let ip = |n| Ipv4Addr::new(192, 0, 2, n);
+    b.expect(UInt128::new(1), Md4Hash([1; 16]), ip(50), 0, t0);
     let t1 = t0 + Duration::from_secs(121);
     b.tick(t1);
     assert_eq!(
         (b.view(t1).pending, b.view(t1).stats.offers_expired),
         (0, 1)
     );
-    b.expect(UInt128::new(2), Md4Hash([2; 16]), ip, 0, t1);
-    b.expect(UInt128::new(3), Md4Hash([3; 16]), ip, 0, t1);
-    b.expect(UInt128::new(4), Md4Hash([4; 16]), ip, 0, t1);
-    assert_eq!(b.view(t1).pending, 3);
-    let hello = Hello::amule(Md4Hash([3; 16]), 1, 4662, "fw");
-    b.accept(5, &hello, ip, t1);
+    b.expect(UInt128::new(2), Md4Hash([2; 16]), ip(50), 0, t1);
+    b.expect(UInt128::new(3), Md4Hash([3; 16]), ip(50), 0, t1);
+    b.expect(UInt128::new(4), Md4Hash([4; 16]), ip(51), 0, t1);
+    assert_eq!(b.view(t1).pending, 2, "the second from .50 refused");
+    let hello = |n| Hello::amule(Md4Hash([n; 16]), 1, 4662, "fw");
+    assert!(!b.wants_incoming(&hello(3), ip(50), t1));
+    b.accept(5, &hello(2), ip(50), t1);
     let s = b.view(t1);
-    assert_eq!(
-        (s.pending, s.stats.offers_superseded, s.stats.offers_expired),
-        (0, 2, 1)
-    );
+    assert_eq!((s.pending, s.served_now), (1, 1), "the other offer stays");
+    // .50 is served: no other node from it.
+    b.expect(UInt128::new(6), Md4Hash([6; 16]), ip(50), 0, t1);
+    assert_eq!(b.view(t1).pending, 1);
+    b.accept(7, &hello(4), ip(51), t1);
+    assert_eq!(b.view(t1).served_now, 2);
+}
+
+/// What one served buddy is passed on is held to 64 KiB a minute, and a
+/// reask larger than its format can carry is dropped (aMule-org #2457).
+#[test]
+fn relays_to_a_served_buddy_are_capped() {
+    use crate::buddy::{MAX_REASK_RELAY_SIZE, RELAY_BYTES_PER_MINUTE};
+    let t0 = Instant::now();
+    let mut b = Buddies::new(ours());
+    let ip = Ipv4Addr::new(192, 0, 2, 50);
+    let fw = Hello::amule(Md4Hash([0x33; 16]), 1234, 4662, "firewalled");
+    let id = UInt128::new(0xABCD);
+    b.expect(id, fw.user_hash, ip, 0, t0);
+    b.accept(3, &fw, ip, t0);
+    let asker = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 4672);
+    let ping = vec![1u8; 8000];
+    let one = 8000 + 6 + 6;
+    let fit = (RELAY_BYTES_PER_MINUTE / one) as usize;
+    for i in 0..fit {
+        assert_eq!(
+            b.relay_reask(asker, id.to_be_bytes(), &ping, t0).len(),
+            1,
+            "{i}"
+        );
+    }
+    assert!(b.relay_reask(asker, id.to_be_bytes(), &ping, t0).is_empty());
+    let s = b.view(t0).stats;
+    assert_eq!((s.reasks_over_budget, s.callbacks_over_budget), (1, 0));
+    // A new minute.
+    let t1 = t0 + Duration::from_secs(60);
+    assert_eq!(b.relay_reask(asker, id.to_be_bytes(), &ping, t1).len(), 1);
+    let big = vec![1u8; MAX_REASK_RELAY_SIZE - 16 + 1];
+    assert!(b.relay_reask(asker, id.to_be_bytes(), &big, t1).is_empty());
+    assert_eq!(b.view(t1).stats.reasks_malformed, 1);
+    let most = vec![1u8; MAX_REASK_RELAY_SIZE - 16];
+    assert_eq!(b.relay_reask(asker, id.to_be_bytes(), &most, t1).len(), 1);
+}
+
+/// `EffectiveServedBuddyLimit`: the setting in its range, at most a tenth
+/// of the connection limit, at least one.
+#[test]
+fn the_served_buddy_limit_follows_the_connection_limit() {
+    use crate::buddy::effective_served_limit as limit;
+    assert_eq!(limit(8, 500), 8);
+    assert_eq!(limit(16, 500), 16);
+    assert_eq!(limit(99, 500), 16);
+    assert_eq!(limit(1, 500), 4);
+    assert_eq!(limit(8, 40), 4);
+    assert_eq!(limit(8, 5), 1);
+}
+
+/// Up to `KadMaxServedBuddies` nodes are served, offers counted against
+/// the free slots; Kad is told when they are all taken, and when one frees
+/// (aMule-org #2457).
+#[test]
+fn buddy_slots_fill_and_free() {
+    let t0 = Instant::now();
+    let mut b = Buddies::new(ours());
+    let full = |a: &[Action]| {
+        reports(a)
+            .into_iter()
+            .filter_map(|r| match r {
+                Report::BuddySlotsFull(f) => Some(f),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(full(&b.set_max_served(4)).is_empty());
+    let at = |n: u8| t0 + Duration::from_secs(n.into());
+    let offer = |b: &mut Buddies, n: u8| {
+        b.expect(
+            UInt128::new(n.into()),
+            Md4Hash([n; 16]),
+            Ipv4Addr::new(192, 0, 2, n),
+            0,
+            at(n),
+        )
+    };
+    // A pending offer holds no slot, but as many are kept as we serve: a
+    // fifth drops the oldest (`EvictOldestBuddyOffer`).
+    for n in 1..=5u8 {
+        assert!(full(&offer(&mut b, n)).is_empty());
+    }
+    assert_eq!(b.view(at(5)).pending, 4);
+    assert_eq!(b.view(at(5)).stats.offers_evicted, 1);
+    let hello = |n| Hello::amule(Md4Hash([n; 16]), 1, 4662, "fw");
+    assert!(b
+        .accept(1, &hello(1), Ipv4Addr::new(192, 0, 2, 1), at(6))
+        .is_empty());
+    for n in 2..=4u8 {
+        let a = b.accept(n.into(), &hello(n), Ipv4Addr::new(192, 0, 2, n), at(6));
+        assert!(full(&a).is_empty(), "{n}");
+    }
+    assert!(!b.serving(), "three served, one offered");
+    offer(&mut b, 6);
+    // The fourth slot is taken: the other offer is withdrawn.
+    let a = b.accept(5, &hello(5), Ipv4Addr::new(192, 0, 2, 5), at(7));
+    assert_eq!(full(&a), [true]);
+    assert!(b.serving());
+    let v = b.view(at(7));
+    assert_eq!((v.pending, v.stats.offers_superseded), (0, 1));
+    // No offer while full.
+    offer(&mut b, 7);
+    assert_eq!(b.view(at(7)).pending, 0);
+    // A link ends: free again.
+    let a = b.closed(2, at(8));
+    assert_eq!(full(&a), [false]);
+    assert!(full(&b.set_max_served(16)).is_empty());
 }
 
 /// A reask for the firewalled node we serve (`OP_REASKCALLBACKUDP`, its ID
@@ -577,4 +734,199 @@ fn a_rendezvous_request_end_to_end() {
         natt::parse_failure(&d.payload[2..]),
         Some((buddy_id.to_be_bytes(), natt::failure::NO_SUCH_NODE))
     );
+}
+
+/// Kad is told the addresses we serve or have offered to, and the node at
+/// each, whenever they change: it offers no other node there
+/// (`EIncomingBuddy::SameIP`, aMule-org #2457).
+#[test]
+fn kad_is_told_the_addresses_buddies_hold() {
+    let t0 = Instant::now();
+    let mut b = Buddies::new(ours());
+    let taken = |a: &[Action]| {
+        all_reports(a)
+            .into_iter()
+            .filter_map(|r| match r {
+                Report::BuddyIpsTaken(ips) => Some(ips),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (ip, hash) = (Ipv4Addr::new(192, 0, 2, 7), Md4Hash([7; 16]));
+    let a = b.expect(UInt128::new(7), hash, ip, 0, t0);
+    assert_eq!(taken(&a), [vec![(ip, hash)]]);
+    // The same node again: nothing new to tell.
+    let a = b.expect(UInt128::new(7), hash, ip, 0, t0);
+    assert!(taken(&a).is_empty());
+    // Served now: still that address and node.
+    let a = b.accept(1, &Hello::amule(hash, 1, 4662, "fw"), ip, t0);
+    assert!(taken(&a).is_empty());
+    assert_eq!(b.view(t0).served_now, 1);
+    // The link ends: free.
+    let a = b.closed(1, t0);
+    assert_eq!(taken(&a), [Vec::new()]);
+}
+
+/// The served node: an `0xAD` our buddy forwards brings the crypt fields
+/// for a callback that comes without them in the next 10 s; one that comes
+/// within 10 s of a callback we dialled plain dials it again with them. A
+/// later one, or for another address, does neither (aMule-org #2952).
+#[test]
+fn an_0xad_brings_the_fields_for_a_kad_callback() {
+    use ed2k_peer::natt::KadCallbackCrypt;
+    use ed2k_peer::packets::reask_callback_tcp;
+    use ed2k_types::kad::CallbackRequester;
+    let t0 = Instant::now();
+    let mut f = Buddies::new(ours());
+    f.set_kad_id(Some(UInt128::new(5)));
+    let buddy = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4662);
+    f.offer(buddy, 4672, Md4Hash([0x22; 16]), 0, 7, t0);
+    let answer = Hello::amule(Md4Hash([0x22; 16]), 0x0700_A8C0, 4662, "buddy");
+    f.packet(7, wire(answer.to_hello_answer().unwrap()), t0);
+    let our_buddy_id = UInt128::new(u128::MAX) ^ UInt128::new(5);
+    let file = Md4Hash([7; 16]);
+    let requester = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 4711);
+    let fields = CallbackRequester::new(0x03, Md4Hash([0x5A; 16])).unwrap();
+    // The buddy saw the requester's UDP port; the fields name its TCP one.
+    let ad = |tcp_port| {
+        let f = KadCallbackCrypt {
+            requester: fields,
+            file,
+            tcp_port,
+        };
+        wire(reask_callback_tcp(
+            SocketAddrV4::new(*requester.ip(), 4672),
+            &f.ping(),
+        ))
+    };
+    let plain = || {
+        wire(callback(&BuddyCallback {
+            buddy_id: our_buddy_id,
+            file,
+            ip: *requester.ip(),
+            tcp_port: requester.port(),
+            requester: None,
+            tail: Vec::new(),
+        }))
+    };
+    let dialled = |requester_fields| {
+        vec![ForUploader::CallBack {
+            addr: requester,
+            file,
+            requester: requester_fields,
+        }]
+    };
+
+    // The `0xAD` first: it is no reask, and the callback takes its fields.
+    let (_, work) = f.packet(7, ad(requester.port()), t0);
+    assert!(work.is_empty());
+    let (_, work) = f.packet(7, plain(), t0 + Duration::from_secs(9));
+    assert_eq!(work, dialled(Some(fields)));
+    assert_eq!(f.view(t0).stats.own_reasks_received, 0);
+    // Used once: the next callback is plain.
+    let t1 = t0 + Duration::from_secs(20);
+    let (_, work) = f.packet(7, plain(), t1);
+    assert_eq!(work, dialled(None));
+    // Its `0xAD` after it: dialled again, with the hash.
+    let (_, work) = f.packet(7, ad(requester.port()), t1 + Duration::from_secs(10));
+    assert_eq!(
+        work,
+        vec![ForUploader::CallBackAgain {
+            addr: requester,
+            file,
+            requester: fields,
+        }]
+    );
+    // Too late for the callback, or another port: kept for a callback.
+    let t2 = t1 + Duration::from_secs(60);
+    f.packet(7, plain(), t2);
+    let (_, work) = f.packet(7, ad(requester.port()), t2 + Duration::from_secs(11));
+    assert!(work.is_empty());
+    // The fields that one brought went stale in 10 s.
+    let t3 = t2 + Duration::from_secs(60);
+    assert_eq!(f.packet(7, plain(), t3).1, dialled(None));
+    let (_, work) = f.packet(7, ad(4712), t3);
+    assert!(work.is_empty());
+    let (_, work) = f.packet(7, plain(), t3 + Duration::from_secs(1));
+    assert_eq!(work, dialled(None));
+}
+
+/// Requiring obfuscation, a callback without the requester's hash is not
+/// dialled plain: through a buddy that does not relay the fields it waits
+/// 3 s for an `0xAD`, through one that does (bit 12) it is dropped
+/// (aMule-org #2952).
+#[test]
+fn requiring_obfuscation_a_callback_waits_for_its_fields() {
+    use ed2k_peer::hello::{CryptSettings, MiscOptions2};
+    use ed2k_peer::natt::KadCallbackCrypt;
+    use ed2k_peer::packets::reask_callback_tcp;
+    use ed2k_types::kad::CallbackRequester;
+    let t0 = Instant::now();
+    let mut o = ours();
+    o.misc2 = Some(MiscOptions2::amule(
+        0,
+        CryptSettings {
+            supported: true,
+            requested: true,
+            required: true,
+        },
+    ));
+    let file = Md4Hash([7; 16]);
+    let requester = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 4711);
+    let fields = CallbackRequester::new(0x07, Md4Hash([0x5A; 16])).unwrap();
+    let our_buddy_id = UInt128::new(u128::MAX) ^ UInt128::new(5);
+    let linked = |relays: bool| {
+        let mut f = Buddies::new(o.clone());
+        f.set_kad_id(Some(UInt128::new(5)));
+        let buddy = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4662);
+        f.offer(buddy, 4672, Md4Hash([0x22; 16]), 0, 7, t0);
+        let mut answer = Hello::amule(Md4Hash([0x22; 16]), 0x0700_A8C0, 4662, "buddy");
+        answer.mod_misc_options =
+            relays.then_some(crate::downloader::MOD_MISCOPT_KADCALLBACK_CRYPT);
+        f.packet(7, wire(answer.to_hello_answer().unwrap()), t0);
+        f
+    };
+    let plain = || {
+        wire(callback(&BuddyCallback {
+            buddy_id: our_buddy_id,
+            file,
+            ip: *requester.ip(),
+            tcp_port: requester.port(),
+            requester: None,
+            tail: Vec::new(),
+        }))
+    };
+    let ad = || {
+        let f = KadCallbackCrypt {
+            requester: fields,
+            file,
+            tcp_port: requester.port(),
+        };
+        wire(reask_callback_tcp(
+            SocketAddrV4::new(*requester.ip(), 4672),
+            &f.ping(),
+        ))
+    };
+
+    let mut f = linked(false);
+    assert!(f.packet(7, plain(), t0).1.is_empty(), "held");
+    let (_, work) = f.packet(7, ad(), t0 + Duration::from_secs(2));
+    assert_eq!(
+        work,
+        vec![ForUploader::CallBack {
+            addr: requester,
+            file,
+            requester: Some(fields),
+        }]
+    );
+    // No `0xAD` within 3 s: let go, and counted.
+    let t1 = t0 + Duration::from_secs(30);
+    assert!(f.packet(7, plain(), t1).1.is_empty());
+    f.tick(t1 + Duration::from_secs(4));
+    assert_eq!(f.view(t1).stats.own_callbacks_without_fields, 1);
+    assert!(f.packet(7, ad(), t1 + Duration::from_secs(5)).1.is_empty());
+
+    let mut f = linked(true);
+    assert!(f.packet(7, plain(), t0).1.is_empty());
+    assert_eq!(f.view(t0).stats.own_callbacks_without_fields, 1);
 }

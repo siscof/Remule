@@ -9,8 +9,9 @@
 //! (`OP_CALLBACK`) and the firewalled client connects to the asker.
 //!
 //! Both halves are here: our own buddy when we are firewalled (one at a
-//! time: the first offer is taken), and the one we serve when we are open
-//! (one at a time too: Kad offers only while we serve none). Either link
+//! time: the first offer is taken), and those we serve when we are open
+//! (up to `KadMaxServedBuddies`, one an IP: Kad offers only while a slot
+//! is free, aMule-org #2457). Either link
 //! stays up while packets come: the firewalled side pings every ten
 //! minutes, the buddy answers (at most every three), and 25 minutes of
 //! silence end it. A link that has not come up two minutes after the offer
@@ -28,6 +29,30 @@ use crate::download_queue::{Action, ConnId, Report};
 
 /// `CBuddyLiveness::RequestTimeout`: a link that has not come up.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+/// `KadMaxServedBuddies`: its default and range (aMule-org #2457).
+pub const DEFAULT_MAX_SERVED: usize = 8;
+pub const MIN_SERVED: usize = 4;
+pub const MAX_SERVED: usize = 16;
+/// `EffectiveServedBuddyLimit`: the `KadMaxServedBuddies` setting, 4 to
+/// 16, capped at a tenth of `MaxConnections` since each served node holds
+/// a connection; never fewer than one, the stock count.
+pub fn effective_served_limit(setting: usize, max_connections: usize) -> usize {
+    setting
+        .clamp(MIN_SERVED, MAX_SERVED)
+        .min(max_connections / 10)
+        .max(1)
+}
+
+/// One callback request a minute from a sender for each buddy we serve
+/// (aMule-org #2457).
+pub const CALLBACK_ASK_EVERY: Duration = Duration::from_secs(60);
+/// `ServedBuddyRelayBytesPerMinute`: what one served buddy is passed on in
+/// a minute; a busy node needs a few KB (aMule-org #2457).
+pub const RELAY_BYTES_PER_MINUTE: u64 = 64 * 1024;
+/// `MaxReaskRelaySize`: the largest `OP_REASKCALLBACKUDP` after its
+/// opcode: buddy ID, file hash, part count, a bit for each of 65,535 parts
+/// and the complete sources.
+pub const MAX_REASK_RELAY_SIZE: usize = 8228;
 /// `PingInterval`
 pub const PING_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// `IncomingPingInterval`: pings answered at most this often.
@@ -102,6 +127,9 @@ struct Link {
     last_incoming_ping: Option<Instant>,
     /// The NAT-T transports a node we serve declared in its `0x51`.
     transports: u8,
+    /// Our buddy relays a callback's crypt fields (bit 12 of its hello's
+    /// `CT_MOD_MISCOPTIONS`, aMule-org #2952).
+    relays_crypt: bool,
 }
 
 impl Link {
@@ -118,6 +146,7 @@ impl Link {
             next_ping: now + PING_INTERVAL,
             last_incoming_ping: None,
             transports: 0,
+            relays_crypt: false,
         }
     }
 
@@ -142,7 +171,21 @@ struct Expected {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForUploader {
     /// `OP_CALLBACK`: connect to `addr`, who wants `file` from us.
-    CallBack { addr: SocketAddrV4, file: Md4Hash },
+    CallBack {
+        addr: SocketAddrV4,
+        file: Md4Hash,
+        /// The requester's connect options and user hash, when our buddy
+        /// passed them on (aMule-org #2952).
+        requester: Option<ed2k_types::kad::CallbackRequester>,
+    },
+    /// An `0xAD` brought the crypt fields of a callback we dialled plain
+    /// within [`CALLBACK_CRYPT_FRESH`]: dial `addr` again with them, unless
+    /// the requester is connected by then (aMule-org #2952).
+    CallBackAgain {
+        addr: SocketAddrV4,
+        file: Md4Hash,
+        requester: ed2k_types::kad::CallbackRequester,
+    },
     /// `OP_REASKCALLBACKTCP`: a reask from `from`, answered over UDP there
     /// as an `OP_REASKFILEPING` would be; `datagram` is that ping.
     Reask {
@@ -163,8 +206,13 @@ pub enum ForUploader {
 pub struct BuddyStats {
     /// Offers made over Kad whose node never connected in time.
     pub offers_expired: u64,
-    /// Offers withdrawn: another node connected first.
+    /// Offers withdrawn: other nodes took every slot first.
     pub offers_superseded: u64,
+    /// Offers dropped: the node linked through another offer.
+    pub offers_duplicate: u64,
+    /// Offers dropped for a newer request: as many were pending as we
+    /// serve (aMule-org #2457).
+    pub offers_evicted: u64,
     /// Buddies we started serving.
     pub served_started: u64,
     /// Served links that ended, those of them silent too long, and how
@@ -178,9 +226,15 @@ pub struct BuddyStats {
     /// Callback requests not passed on: we serve no buddy, or another.
     pub callbacks_no_buddy: u64,
     pub callbacks_mismatched: u64,
+    /// Callback requests dropped: the sender asked for that buddy within
+    /// the minute (aMule-org #2457).
+    pub callbacks_throttled: u64,
     /// `OP_REASKCALLBACKTCP` passed on, and their bytes.
     pub reasks: u64,
     pub reask_bytes: u64,
+    /// Callbacks not dialled: we require obfuscation and the requester's
+    /// hash never came (aMule-org #2952).
+    pub own_callbacks_without_fields: u64,
     /// `OP_REASKCALLBACKUDP` not passed on: no buddy, another, too short.
     pub reasks_no_buddy: u64,
     /// Rendezvous requests our buddy forwarded to us.
@@ -191,8 +245,12 @@ pub struct BuddyStats {
     pub rendezvous_no_shared_transport: u64,
     pub reasks_mismatched: u64,
     pub reasks_malformed: u64,
-    /// The most bytes passed on to the buddy we serve within a minute.
+    /// The most bytes passed on to a buddy we serve within a minute.
     pub peak_relay_bytes_per_minute: u64,
+    /// Callbacks, and reasks, not passed on: that buddy had its
+    /// [`RELAY_BYTES_PER_MINUTE`] (aMule-org #2457).
+    pub callbacks_over_budget: u64,
+    pub reasks_over_budget: u64,
     /// Connections to a buddy that offered, and of those that failed.
     pub own_connect_attempts: u64,
     pub own_connect_failures: u64,
@@ -258,14 +316,92 @@ pub struct Buddies {
     /// Our Kad ID: our buddy ID is it with every bit flipped.
     kad_id: Option<UInt128>,
     own: Option<Link>,
-    served: Option<(Link, UInt128)>,
+    /// The firewalled nodes we serve, and their buddy IDs: at most
+    /// `max_served`, one an IP (aMule-org #2457).
+    served: Vec<(Link, UInt128)>,
+    /// `KadMaxServedBuddies`
+    max_served: usize,
+    /// What Kad was last told: no more offers.
+    reported_full: bool,
+    /// What Kad was last told: the addresses served or offered to.
+    reported_ips: Vec<(Ipv4Addr, Md4Hash)>,
+    /// When each sender last had a callback request passed on to each
+    /// served buddy: one a minute.
+    callback_asks: std::collections::HashMap<(Ipv4Addr, ConnId), Instant>,
     expected: Vec<Expected>,
     /// When a failure frame last went to each address.
     failures_sent: std::collections::HashMap<Ipv4Addr, Instant>,
     stats: BuddyStats,
-    /// Bytes passed on to the served buddy in the minute that started
+    /// Bytes passed on to each served buddy in the minute that started
     /// then.
-    relay_minute: Option<(Instant, u64)>,
+    relay_minutes: std::collections::HashMap<ConnId, (Instant, u64)>,
+    /// Crypt fields an `0xAD` brought, by the requester's address, for a
+    /// callback that comes without them (aMule-org #2952).
+    crypt_fields: Vec<(SocketAddrV4, ed2k_types::kad::CallbackRequester, Instant)>,
+    /// Callbacks we dialled with no fields: an `0xAD` soon after dials
+    /// again.
+    plain_callbacks: Vec<(SocketAddrV4, Md4Hash, Instant)>,
+    /// Callbacks with no fields while we require obfuscation, held for an
+    /// `0xAD` for [`CALLBACK_CRYPT_WAIT`].
+    held_callbacks: Vec<(SocketAddrV4, Md4Hash, Instant)>,
+}
+
+/// How long a callback with no fields waits for an `0xAD` while we
+/// require obfuscation (aMule-org #2952).
+pub const CALLBACK_CRYPT_WAIT: Duration = Duration::from_secs(3);
+
+/// How long an `0xAD`'s fields wait for their callback, and a plain
+/// callback for its `0xAD` (aMule-org #2952).
+pub const CALLBACK_CRYPT_FRESH: Duration = Duration::from_secs(10);
+/// The most of each kept.
+pub const CALLBACK_CRYPT_MAX: usize = 64;
+
+/// Keeps `entry` for its address, the fresh ones and at most
+/// [`CALLBACK_CRYPT_MAX`] (the oldest go).
+fn note_fresh<T>(v: &mut Vec<(SocketAddrV4, T, Instant)>, entry: (SocketAddrV4, T, Instant)) {
+    let now = entry.2;
+    v.retain(|(a, _, t)| {
+        *a != entry.0 && now.saturating_duration_since(*t) <= CALLBACK_CRYPT_FRESH
+    });
+    if v.len() >= CALLBACK_CRYPT_MAX {
+        v.remove(0);
+    }
+    v.push(entry);
+}
+
+/// The fresh entry for `addr`, taken out.
+fn take_fresh<T>(
+    v: &mut Vec<(SocketAddrV4, T, Instant)>,
+    addr: SocketAddrV4,
+    now: Instant,
+) -> Option<T> {
+    take_within(v, addr, now, CALLBACK_CRYPT_FRESH)
+}
+
+/// The entry for `addr` noted within `window`, taken out.
+fn take_within<T>(
+    v: &mut Vec<(SocketAddrV4, T, Instant)>,
+    addr: SocketAddrV4,
+    now: Instant,
+    window: Duration,
+) -> Option<T> {
+    let i = v
+        .iter()
+        .position(|(a, _, t)| *a == addr && now.saturating_duration_since(*t) <= window)?;
+    Some(v.remove(i).1)
+}
+
+/// Holds a callback for its address (at most [`CALLBACK_CRYPT_MAX`]); the
+/// held ones go at their [`CALLBACK_CRYPT_WAIT`] in [`Buddies::tick`].
+fn note_held(
+    v: &mut Vec<(SocketAddrV4, Md4Hash, Instant)>,
+    entry: (SocketAddrV4, Md4Hash, Instant),
+) {
+    v.retain(|(a, ..)| *a != entry.0);
+    if v.len() >= CALLBACK_CRYPT_MAX {
+        v.remove(0);
+    }
+    v.push(entry);
 }
 
 impl Buddies {
@@ -274,23 +410,37 @@ impl Buddies {
             ours,
             kad_id: None,
             own: None,
-            served: None,
+            served: Vec::new(),
+            max_served: DEFAULT_MAX_SERVED,
+            reported_full: false,
+            reported_ips: Vec::new(),
+            callback_asks: Default::default(),
             expected: Vec::new(),
             failures_sent: Default::default(),
             stats: BuddyStats::default(),
-            relay_minute: None,
+            relay_minutes: Default::default(),
+            crypt_fields: Vec::new(),
+            plain_callbacks: Vec::new(),
+            held_callbacks: Vec::new(),
         }
     }
 
     /// The counters and the state now.
     pub fn view(&self, now: Instant) -> BuddyView {
         let linked = |l: &Link| now.saturating_duration_since(l.since).as_millis() as u64;
-        let served = self.served.as_ref().map(|(l, _)| l).filter(|l| l.up);
+        let up: Vec<&Link> = self
+            .served
+            .iter()
+            .map(|(l, _)| l)
+            .filter(|l| l.up)
+            .collect();
+        // The longest served link.
+        let served = up.iter().copied().min_by_key(|l| l.since);
         let own = self.own.as_ref().filter(|l| l.up);
         BuddyView {
             stats: self.stats.clone(),
             pending: self.expected.iter().filter(|e| e.until > now).count() as u32,
-            served_now: served.is_some() as u32,
+            served_now: up.len() as u32,
             served_linked_ms: served.map_or(0, linked),
             own_linked_ms: own.map_or(0, linked),
             status: if own.is_some() || served.is_some() {
@@ -304,28 +454,46 @@ impl Buddies {
         }
     }
 
-    /// Offers whose node did not come in time are dropped (and counted).
+    /// Offers are dropped (and counted, `KS_INCOMING_BUDDY` in
+    /// `Process`): whose node linked through another, all of them when
+    /// every slot is served, and whose node did not come in time.
     fn expire(&mut self, now: Instant) {
+        let before = self.expected.len();
+        let served = &self.served;
+        self.expected
+            .retain(|e| !served.iter().any(|(_, id)| *id == e.buddy_id));
+        let after = self.expected.len();
+        self.stats.offers_duplicate += (before - after) as u64;
+        if self.serving() {
+            self.stats.offers_superseded += after as u64;
+            self.expected.clear();
+        }
         let before = self.expected.len();
         self.expected.retain(|e| e.until > now);
         self.stats.offers_expired += (before - self.expected.len()) as u64;
     }
 
-    /// Bytes passed on to the buddy we serve: its minute's total, and the
-    /// highest so far.
-    fn relayed(&mut self, bytes: u64, now: Instant) {
-        let total = match &mut self.relay_minute {
-            Some((start, n)) if now.saturating_duration_since(*start) < Duration::from_secs(60) => {
-                *n += bytes;
-                *n
+    /// Bytes to pass on to the buddy we serve on `conn`: added to its
+    /// minute's total (and the highest so far) unless they would take it
+    /// past [`RELAY_BYTES_PER_MINUTE`], when they are not passed on
+    /// (aMule-org #2457).
+    fn relayed(&mut self, conn: ConnId, bytes: u64, callback: bool, now: Instant) -> bool {
+        let m = self.relay_minutes.entry(conn).or_insert((now, 0));
+        if now.saturating_duration_since(m.0) >= Duration::from_secs(60) {
+            *m = (now, 0);
+        }
+        if m.1 + bytes > RELAY_BYTES_PER_MINUTE {
+            if callback {
+                self.stats.callbacks_over_budget += 1;
+            } else {
+                self.stats.reasks_over_budget += 1;
             }
-            m => {
-                *m = Some((now, bytes));
-                bytes
-            }
-        };
+            return false;
+        }
+        m.1 += bytes;
         let peak = &mut self.stats.peak_relay_bytes_per_minute;
-        *peak = (*peak).max(total);
+        *peak = (*peak).max(m.1);
+        true
     }
 
     /// Our hello changed (a new ID from the server).
@@ -359,15 +527,56 @@ impl Buddies {
             .map(|l| (*l.addr.ip(), l.udp_port))
     }
 
-    /// We serve a buddy: Kad makes no more offers.
+    /// Every slot is served: Kad makes no more offers. A pending offer
+    /// holds none (`AdmitsServedBuddy`, aMule-org #2457).
     pub fn serving(&self) -> bool {
-        self.served.is_some()
+        self.served.len() >= self.max_served
+    }
+
+    /// How many firewalled nodes we serve at once, at least one
+    /// ([`effective_served_limit`]). Links past a lowered limit stay until
+    /// they end.
+    pub fn set_max_served(&mut self, n: usize) -> Vec<Action> {
+        self.max_served = n.max(1);
+        self.full_changed()
+    }
+
+    /// [`Report::BuddySlotsFull`] when whether Kad may offer changed.
+    fn full_changed(&mut self) -> Vec<Action> {
+        let mut out = Vec::new();
+        let full = self.serving();
+        if full != self.reported_full {
+            self.reported_full = full;
+            out.push(Action::Report(Report::BuddySlotsFull(full)));
+        }
+        let ips = self.taken_ips();
+        if ips != self.reported_ips {
+            self.reported_ips = ips.clone();
+            out.push(Action::Report(Report::BuddyIpsTaken(ips)));
+        }
+        out
+    }
+
+    /// The addresses we serve or have offered to, and the node at each:
+    /// Kad offers no other node there (aMule-org #2457).
+    fn taken_ips(&self) -> Vec<(Ipv4Addr, Md4Hash)> {
+        let mut ips: Vec<_> = self
+            .served
+            .iter()
+            .map(|(l, _)| (*l.addr.ip(), l.user_hash))
+            .chain(self.expected.iter().map(|e| (e.ip, e.user_hash)))
+            .collect();
+        ips.sort_unstable_by_key(|(ip, h)| (u32::from(*ip), h.0));
+        ips
+    }
+
+    fn served_at(&self, conn: ConnId) -> Option<usize> {
+        self.served.iter().position(|(l, _)| l.conn == conn)
     }
 
     /// Whether a connection is one of ours.
     pub fn owns(&self, conn: ConnId) -> bool {
-        self.own.as_ref().is_some_and(|l| l.conn == conn)
-            || self.served.as_ref().is_some_and(|(l, _)| l.conn == conn)
+        self.own.as_ref().is_some_and(|l| l.conn == conn) || self.served_at(conn).is_some()
     }
 
     /// `RequestBuddy`: an offer, for when we are firewalled. Taken if we
@@ -418,6 +627,8 @@ impl Buddies {
     /// connect within two minutes.
     /// `transports`: the NAT-T transports its `0x51` declared (0: none),
     /// which a rendezvous for it is checked against.
+    /// One node an IP, served or offered, and an offer only for a free
+    /// slot (aMule-org #2457): the rest are not expected.
     pub fn expect(
         &mut self,
         buddy_id: UInt128,
@@ -425,21 +636,38 @@ impl Buddies {
         ip: Ipv4Addr,
         transports: u8,
         now: Instant,
-    ) {
+    ) -> Vec<Action> {
         self.expire(now);
         self.expected.retain(|e| e.user_hash != user_hash);
-        self.expected.push(Expected {
-            buddy_id,
-            user_hash,
-            ip,
-            transports,
-            until: now + REQUEST_TIMEOUT,
-        });
+        let ip_taken = self.served.iter().any(|(l, _)| *l.addr.ip() == ip)
+            || self.expected.iter().any(|e| e.ip == ip);
+        if !ip_taken && !self.serving() {
+            // Capped, as a forged request costs one UDP packet: the
+            // oldest goes (`EvictOldestBuddyOffer`).
+            if self.expected.len() >= self.max_served {
+                if let Some(i) = (0..self.expected.len()).min_by_key(|&i| self.expected[i].until) {
+                    self.expected.remove(i);
+                    self.stats.offers_evicted += 1;
+                }
+            }
+            self.expected.push(Expected {
+                buddy_id,
+                user_hash,
+                ip,
+                transports,
+                until: now + REQUEST_TIMEOUT,
+            });
+        }
+        self.full_changed()
     }
 
-    /// Whether an incoming connection's hello is from the node we expect.
+    /// Whether an incoming connection's hello is from a node we expect,
+    /// with a slot for it. A HighID is reached directly and needs no buddy
+    /// (aMule-org #2457): it is served as any other peer.
     pub fn wants_incoming(&self, hello: &Hello, ip: Ipv4Addr, now: Instant) -> bool {
-        self.served.is_none()
+        hello.id < 0x0100_0000
+            && self.served.len() < self.max_served
+            && !self.served.iter().any(|(l, _)| *l.addr.ip() == ip)
             && self
                 .expected
                 .iter()
@@ -455,6 +683,9 @@ impl Buddies {
         ip: Ipv4Addr,
         now: Instant,
     ) -> Vec<Action> {
+        if !self.wants_incoming(hello, ip, now) {
+            return Vec::new();
+        }
         let Some(i) = self
             .expected
             .iter()
@@ -468,14 +699,10 @@ impl Buddies {
         link.up = true;
         link.udp_port = hello.udp_port;
         link.transports = e.transports;
-        self.served = Some((link, e.buddy_id));
+        self.served.push((link, e.buddy_id));
         self.stats.served_started += 1;
-        self.relay_minute = None;
-        // The other offers are withdrawn: we serve one at a time.
         self.expire(now);
-        self.stats.offers_superseded += self.expected.len() as u64;
-        self.expected.clear();
-        let mut out = Vec::new();
+        let mut out = self.full_changed();
         if let Ok(p) = self.ours.to_hello_answer() {
             out.push(Action::Send {
                 conn,
@@ -506,6 +733,9 @@ impl Buddies {
             match parsed {
                 Ok(PeerPacket::HelloAnswer(h)) if !l.up => {
                     l.up = true;
+                    l.relays_crypt = h
+                        .mod_misc_options
+                        .is_some_and(|m| m & crate::downloader::MOD_MISCOPT_KADCALLBACK_CRYPT != 0);
                     l.user_hash = h.user_hash;
                     l.udp_port = h.udp_port;
                     l.since = now;
@@ -523,21 +753,73 @@ impl Buddies {
                     let ours = self.kad_id.map(|id| UInt128::new(u128::MAX) ^ id);
                     if ours.is_some_and(|b| same_buddy_id(c.buddy_id, b)) {
                         self.stats.own_callbacks_received += 1;
-                        callbacks.push(ForUploader::CallBack {
-                            addr: SocketAddrV4::new(c.ip, c.tcp_port),
-                            file: c.file,
-                        });
+                        let addr = SocketAddrV4::new(c.ip, c.tcp_port);
+                        // Without the fields: those an `0xAD` brought from
+                        // that requester, else dialled plain and noted
+                        // (aMule-org #2952).
+                        let requester = c
+                            .requester
+                            .or_else(|| take_fresh(&mut self.crypt_fields, addr, now));
+                        let required = self.ours.misc2.is_some_and(|m| m.requires_crypt);
+                        match (requester, required, l.relays_crypt) {
+                            // Requiring obfuscation, no dial without the
+                            // hash: a buddy that relays the fields got none
+                            // from the requester; through another, an
+                            // `0xAD` may yet bring them.
+                            (None, true, true) => {
+                                self.stats.own_callbacks_without_fields += 1;
+                            }
+                            (None, true, false) => {
+                                note_held(&mut self.held_callbacks, (addr, c.file, now));
+                            }
+                            (None, false, _) => {
+                                note_fresh(&mut self.plain_callbacks, (addr, c.file, now));
+                                callbacks.push(ForUploader::CallBack {
+                                    addr,
+                                    file: c.file,
+                                    requester: None,
+                                });
+                            }
+                            (Some(_), ..) => callbacks.push(ForUploader::CallBack {
+                                addr,
+                                file: c.file,
+                                requester,
+                            }),
+                        }
                     }
                 }
-                // A rendezvous request is no reask, and a payload with a
-                // zero file hash and no `0xA0` is malformed: neither is
-                // answered `OP_FILENOTFOUND`.
+                // A rendezvous request or a callback's crypt fields
+                // (`0xAD`) is no reask, and a payload with a zero file hash
+                // and neither is malformed: none is answered
+                // `OP_FILENOTFOUND`.
                 Ok(PeerPacket::ReaskCallbackTcp { from, ping })
                     if ping.get(..16).is_some_and(|h| h == [0; 16]) =>
                 {
                     if let Some(request) = ed2k_peer::natt::Rendezvous::parse(&ping) {
                         self.stats.own_rendezvous_received += 1;
                         callbacks.push(ForUploader::Rendezvous { from, request });
+                    } else if let Some(f) = ed2k_peer::natt::KadCallbackCrypt::parse(&ping) {
+                        // The requester's address as its callback names
+                        // it: the IP the buddy saw, its TCP port.
+                        let addr = SocketAddrV4::new(*from.ip(), f.tcp_port);
+                        let held =
+                            take_within(&mut self.held_callbacks, addr, now, CALLBACK_CRYPT_WAIT);
+                        if let Some(file) = held {
+                            callbacks.push(ForUploader::CallBack {
+                                addr,
+                                file,
+                                requester: Some(f.requester),
+                            });
+                        } else if let Some(file) = take_fresh(&mut self.plain_callbacks, addr, now)
+                        {
+                            callbacks.push(ForUploader::CallBackAgain {
+                                addr,
+                                file,
+                                requester: f.requester,
+                            });
+                        } else {
+                            note_fresh(&mut self.crypt_fields, (addr, f.requester, now));
+                        }
                     }
                 }
                 Ok(PeerPacket::ReaskCallbackTcp { from, ping }) => {
@@ -551,7 +833,7 @@ impl Buddies {
                 }
                 _ => {}
             }
-        } else if let Some((l, _)) = self.served.as_mut().filter(|(l, _)| l.conn == conn) {
+        } else if let Some((l, _)) = self.served.iter_mut().find(|(l, _)| l.conn == conn) {
             l.last_received = now;
             if let Ok(PeerPacket::BuddyPing) = parsed {
                 let allowed = l
@@ -572,34 +854,59 @@ impl Buddies {
 
     /// `ProcessCallbackRequest` and `BuildBuddyCallback`: a callback request
     /// came over Kad for `buddy_id`; if we serve that buddy (either
-    /// layout), pass it on with the ID we know it by.
+    /// layout), pass it on with the ID we know it by, and the requester's
+    /// connect options and user hash when it sent them.
     pub fn relay(
         &mut self,
         buddy_id: UInt128,
         file: Md4Hash,
         from: SocketAddrV4,
+        requester: Option<ed2k_types::kad::CallbackRequester>,
         now: Instant,
     ) -> Vec<Action> {
-        match &self.served {
-            Some((l, id)) if l.up && same_buddy_id(buddy_id, *id) => {
+        let target = self
+            .served
+            .iter()
+            .find(|(l, id)| l.up && same_buddy_id(buddy_id, *id));
+        let any_up = self.served.iter().any(|(l, _)| l.up);
+        match target {
+            Some((l, _))
+                if self
+                    .callback_asks
+                    .get(&(*from.ip(), l.conn))
+                    .is_some_and(|t| now.saturating_duration_since(*t) < CALLBACK_ASK_EVERY) =>
+            {
+                self.stats.callbacks_throttled += 1;
+                Vec::new()
+            }
+            Some((l, id)) => {
+                let key = (*from.ip(), l.conn);
+                self.callback_asks
+                    .retain(|_, t| now.saturating_duration_since(*t) < CALLBACK_ASK_EVERY);
+                self.callback_asks.insert(key, now);
                 let p = callback(&BuddyCallback {
                     buddy_id: *id,
                     file,
                     ip: *from.ip(),
                     tcp_port: from.port(),
+                    // Passed on as they came (aMule-org #2952).
+                    requester,
+                    tail: Vec::new(),
                 });
                 let conn = l.conn;
                 let bytes = packet_size(&p);
+                if !self.relayed(conn, bytes, true, now) {
+                    return Vec::new();
+                }
                 self.stats.callbacks += 1;
                 self.stats.callback_bytes += bytes;
-                self.relayed(bytes, now);
                 vec![Action::Send {
                     conn,
                     packets: vec![p],
                 }]
             }
             // `RecordBuddyRelayDrop`
-            Some((l, _)) if l.up => {
+            None if any_up => {
                 self.stats.callbacks_mismatched += 1;
                 Vec::new()
             }
@@ -625,14 +932,25 @@ impl Buddies {
         now: Instant,
     ) -> Vec<Action> {
         use ed2k_peer::natt::{failure, Rendezvous};
+        // Larger than the format can carry: not passed on.
+        if 16 + ping.len() > MAX_REASK_RELAY_SIZE {
+            self.stats.reasks_malformed += 1;
+            return Vec::new();
+        }
         let rendezvous = Rendezvous::parse(ping);
         let target = UInt128::from_be_bytes(buddy_id);
-        match &self.served {
-            Some((l, id)) if l.up && same_buddy_id(target, *id) => {
+        let link = self
+            .served
+            .iter()
+            .find(|(l, id)| l.up && same_buddy_id(target, *id))
+            .map(|(l, _)| (l.conn, l.transports));
+        let any_up = self.served.iter().any(|(l, _)| l.up);
+        match link {
+            Some((conn, transports)) => {
                 let ping = match rendezvous {
                     Some(r) => {
                         let theirs = r.transports();
-                        if theirs != 0 && l.transports != 0 && theirs & l.transports == 0 {
+                        if theirs != 0 && transports != 0 && theirs & transports == 0 {
                             self.stats.rendezvous_no_shared_transport += 1;
                             return self.failure(
                                 from,
@@ -648,17 +966,18 @@ impl Buddies {
                     None => ping.to_vec(),
                 };
                 let p = ed2k_peer::packets::reask_callback_tcp(from, &ping);
-                let conn = l.conn;
                 let bytes = packet_size(&p);
+                if !self.relayed(conn, bytes, false, now) {
+                    return Vec::new();
+                }
                 self.stats.reasks += 1;
                 self.stats.reask_bytes += bytes;
-                self.relayed(bytes, now);
                 vec![Action::Send {
                     conn,
                     packets: vec![p],
                 }]
             }
-            Some((l, _)) if l.up => {
+            None if any_up => {
                 self.stats.reasks_mismatched += 1;
                 match rendezvous {
                     Some(r) => self.failure(from, buddy_id, failure::NO_SUCH_NODE, &r, now),
@@ -734,19 +1053,23 @@ impl Buddies {
                 failed: !l.up,
             })];
         }
-        if self.served.as_ref().is_some_and(|(l, _)| l.conn == conn) {
-            let (l, _) = self.served.take().unwrap();
+        if let Some(i) = self.served_at(conn) {
+            let (l, _) = self.served.remove(i);
+            self.relay_minutes.remove(&conn);
+            self.callback_asks.retain(|(_, c), _| *c != conn);
             self.stats.served_ended += 1;
             self.stats.served_ended_ms += lasted(&l);
             if why == Why::Silent {
                 self.stats.served_timed_out += 1;
             }
-            return vec![Action::Report(Report::BuddyLost {
+            let mut out = vec![Action::Report(Report::BuddyLost {
                 addr: l.addr.into(),
                 serving: true,
                 why: why.text().to_owned(),
                 failed: false,
             })];
+            out.extend(self.full_changed());
+            return out;
         }
         Vec::new()
     }
@@ -756,6 +1079,11 @@ impl Buddies {
     pub fn tick(&mut self, now: Instant) -> Vec<Action> {
         let mut out = Vec::new();
         self.expire(now);
+        // No `0xAD` came for them: not dialled (aMule-org #2952).
+        let before = self.held_callbacks.len();
+        self.held_callbacks
+            .retain(|(.., t)| now.saturating_duration_since(*t) <= CALLBACK_CRYPT_WAIT);
+        self.stats.own_callbacks_without_fields += (before - self.held_callbacks.len()) as u64;
         let mut dead = Vec::new();
         if let Some(l) = self.own.as_mut() {
             if !l.up && now.saturating_duration_since(l.since) >= REQUEST_TIMEOUT {
@@ -770,7 +1098,7 @@ impl Buddies {
                 });
             }
         }
-        if let Some((l, _)) = &self.served {
+        for (l, _) in &self.served {
             if now.saturating_duration_since(l.last_received) >= RECEIVE_TIMEOUT {
                 dead.push((l.conn, Why::Silent));
             }
@@ -779,6 +1107,8 @@ impl Buddies {
             out.push(Action::Close { conn });
             out.extend(self.drop_link(conn, why, now));
         }
+        // Offers that expired free their slots.
+        out.extend(self.full_changed());
         out
     }
 }

@@ -840,7 +840,9 @@ struct Starting<'a> {
     /// `KadMaxSourceSearches`.
     kad_max: usize,
     cmd: &'a mpsc::UnboundedSender<Command>,
-    server: Option<&'a ServerClient>,
+    /// The connected server's source asks: a new download goes first
+    /// (aMule-org #2110).
+    server_asks: &'a mut crate::server_asks::ServerAsks,
     /// Kad, when connected.
     kad: Option<&'a ed2k_kad::driver::KadHandle>,
 }
@@ -868,9 +870,7 @@ async fn take_download(add: Added, s: Starting<'_>) {
     if s.paused.contains(&hash) {
         return;
     }
-    if let Some(server) = s.server {
-        let _ = server.get_sources(hash, size).await;
-    }
+    s.server_asks.ask_first(hash, size);
     // `GetTotalFile() < GetKadMaxSourceSearches()`.
     if let Some(k) = s.kad.filter(|_| s.kad_searches.len() < s.kad_max) {
         match k.search_sources(hash, size).await {
@@ -2125,6 +2125,8 @@ pub async fn run(
     let mut last_disk_check: Option<Instant> = None;
     let mut next_status = Duration::ZERO;
     let mut next_server_ask = Instant::now();
+    // What the connected server is asked about, at its pace (aMule-org #2110).
+    let mut server_asks = crate::server_asks::ServerAsks::default();
     let mut kad_connected: Option<Instant> = None;
     let mut next_kad_ask: Option<Instant> = None;
     let mut kad_searches: HashMap<u32, Md4Hash> = HashMap::new();
@@ -2209,6 +2211,7 @@ pub async fn run(
                         publisher.server_connected();
                         next_offer = now;
                         next_server_ask = now;
+                        server_asks.clear();
                         natt.new_session();
                         if let Some((a, _)) = server_since {
                             natt.cross.forget_server(a);
@@ -3579,7 +3582,7 @@ pub async fn run(
                                 let hash = add.hash;
                                 take_download(*add, Starting {
                                     names: &mut names, paused: &mut paused, wanted: &mut wanted,
-                                    kad_searches: &mut kad_searches, kad_max: c.kad_max_searches, cmd: &cmd, server: server.as_ref(),
+                                    kad_searches: &mut kad_searches, kad_max: c.kad_max_searches, cmd: &cmd, server_asks: &mut server_asks,
                                     kad: kad_node.as_ref().filter(|_| kad_connected.is_some()).map(|k| &k.handle),
                                 }).await;
                                 // `AddLink(link, category)`: into it.
@@ -3690,7 +3693,7 @@ pub async fn run(
                             if let Some(add) = add {
                                 take_download(add, Starting {
                                     names: &mut names, paused: &mut paused, wanted: &mut wanted,
-                                    kad_searches: &mut kad_searches, kad_max: c.kad_max_searches, cmd: &cmd, server: server.as_ref(),
+                                    kad_searches: &mut kad_searches, kad_max: c.kad_max_searches, cmd: &cmd, server_asks: &mut server_asks,
                                     kad: kad_node.as_ref().filter(|_| kad_connected.is_some()).map(|k| &k.handle),
                                 }).await;
                                 // `AddFileToDownloadByHash(hash, category)`:
@@ -5035,10 +5038,17 @@ pub async fn run(
                         debug!("Refreshing server connection");
                         let _ = s.keep_alive().await;
                     }
+                    // Every download due again, asked within the server's
+                    // budget (aMule-org #2110), not all at once.
                     if now >= next_server_ask {
                         next_server_ask = now + SERVERREASKTIME;
                         for (h, size) in wanted.iter().filter(|(h, _)| !paused.contains(h)) {
-                            let _ = s.get_sources(*h, *size).await;
+                            server_asks.ask(*h, *size);
+                        }
+                    }
+                    for (h, size) in server_asks.due(now) {
+                        if !paused.contains(&h) && wanted.iter().any(|(w, _)| *w == h) {
+                            let _ = s.get_sources(h, size).await;
                         }
                     }
                 }

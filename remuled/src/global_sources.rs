@@ -57,7 +57,7 @@ pub fn max_sources_udp(max_sources_per_file: u32) -> u32 {
 
 /// `CRefill`: a budget that refills one unit every `per`, up to `capacity`.
 #[derive(Debug, Clone)]
-struct Refill {
+pub(crate) struct Refill {
     capacity: u32,
     per: Duration,
     /// When it is back to capacity.
@@ -65,7 +65,7 @@ struct Refill {
 }
 
 impl Refill {
-    fn new(capacity: u32, per: Duration) -> Self {
+    pub(crate) fn new(capacity: u32, per: Duration) -> Self {
         Refill {
             capacity,
             per,
@@ -73,7 +73,7 @@ impl Refill {
         }
     }
 
-    fn available(&self, now: Instant) -> u32 {
+    pub(crate) fn available(&self, now: Instant) -> u32 {
         let Some(full) = self.full_at.filter(|&f| f > now) else {
             return self.capacity;
         };
@@ -86,7 +86,7 @@ impl Refill {
         }
     }
 
-    fn spend(&mut self, now: Instant, units: u32) {
+    pub(crate) fn spend(&mut self, now: Instant, units: u32) {
         let from = self.full_at.map_or(now, |f| f.max(now));
         self.full_at = Some(from + self.per * units);
     }

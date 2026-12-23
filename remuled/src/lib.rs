@@ -66,6 +66,7 @@ pub mod onlinesig;
 pub mod power;
 pub mod prefs;
 pub mod process_usage;
+pub mod server_asks;
 pub mod server_conn;
 pub mod server_stats;
 pub mod server_udp;

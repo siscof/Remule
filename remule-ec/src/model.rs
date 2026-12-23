@@ -4109,7 +4109,7 @@ impl Client {
         check(self.request(&p)?).map(drop)
     }
 
-    pub fn download_search_results(&mut self, hashes: &[Hash], category: u8) -> Result<(), Error> {
+    pub fn download_search_results(&mut self, hashes: &[Hash], category: u32) -> Result<(), Error> {
         let mut p = Packet::new(EC_OP_DOWNLOAD_SEARCH_RESULT);
         for &h in hashes {
             p = p.with(

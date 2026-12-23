@@ -5368,7 +5368,7 @@ impl App {
             .find(|c| c.index == cat)
             .map_or(0, |c| c.index);
         self.worker.job(move |c| {
-            c.download_search_results(&hashes, cat as u8)
+            c.download_search_results(&hashes, cat)
                 .map(|()| format!("Queued {n} download(s)"))
         });
     }

@@ -335,7 +335,7 @@ impl Uploader {
     }
 
     /// The download side's Kad buddy routes, by user hash, with the file
-    /// each is a source of ([`crate::DownloadQueue::buddy_routes`]).
+    /// each is a source of ([`crate::download_queue::DownloadQueue::buddy_routes`]).
     pub fn set_buddy_routes(
         &mut self,
         routes: HashMap<Md4Hash, (crate::download_queue::BuddyRoute, Md4Hash)>,

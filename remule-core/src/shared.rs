@@ -66,7 +66,7 @@ pub struct ScanResult {
     /// Directories left out, and why.
     pub skipped: Vec<(PathBuf, String)>,
     /// New or changed files held back until they stop changing
-    /// ([`SharedFiles::set_settle`]).
+    /// ([`SharedFiles::settle_next_scan`]).
     pub settling: usize,
 }
 
@@ -523,7 +523,7 @@ impl SharedFiles {
         result
     }
 
-    /// The next scan is the folder watcher's: see [`SharedFiles::settle`].
+    /// The next scan is the folder watcher's: new or changed files wait until they stop changing.
     pub fn settle_next_scan(&mut self) {
         self.settle = true;
     }

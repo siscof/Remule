@@ -1280,6 +1280,23 @@ impl Kad {
             .collect()
     }
 
+    /// `PublishSeedsBusy` (aMule-org #2524): the targets whose last source
+    /// publish went to a node with no source store left this minute; their
+    /// next publish waits a little, so it does not skip that node.
+    pub fn publish_seeds_busy(&self, now: u64) -> Vec<UInt128> {
+        let mut b = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
+        self.publish_seeds
+            .iter()
+            .filter(|(_, e)| e.is_current(now as u32))
+            .filter(|(_, e)| {
+                e.seeds
+                    .iter()
+                    .any(|s| !b.source_stores.allows(s.ip, now, 1))
+            })
+            .map(|(t, _)| *t)
+            .collect()
+    }
+
     /// `KeepPublishSeeds`: a source or keyword publish that ran its course
     /// leaves the nodes that took it for the next one.
     fn keep_publish_seeds(&mut self, s: &Search, now: u64) {

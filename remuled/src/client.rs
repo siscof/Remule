@@ -4868,6 +4868,15 @@ pub async fn run(
                 // Publish on Kad, when others can reach us.
                 if let (Some(k), Some(sh), true) = (&kad_node, &shares, kad_connected.is_some()) {
                     let running = k.handle.store_counts().await;
+                    // `PublishSeedsBusy`: files whose last storing nodes
+                    // have no source store left this minute wait a little.
+                    publisher.seeds_busy = k
+                        .handle
+                        .publish_seeds_busy()
+                        .await
+                        .into_iter()
+                        .map(|t| Md4Hash(t.to_be_bytes()))
+                        .collect();
                     // `DecideKadSourcePublish`: open, else a direct UDP
                     // callback, else through our buddy, else nothing.
                     let route = if reach.reachable() {

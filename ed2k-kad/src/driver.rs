@@ -116,6 +116,7 @@ enum Command {
     Nodes(oneshot::Sender<Option<NodesDat>>),
     Index(oneshot::Sender<IndexFiles>),
     PublishSeeds(oneshot::Sender<Option<Vec<u8>>>),
+    PublishSeedsBusy(oneshot::Sender<Vec<UInt128>>),
 }
 
 /// The application's side.
@@ -401,6 +402,13 @@ impl KadHandle {
         self.ask(Command::PublishSeeds).await.flatten()
     }
 
+    /// See [`Kad::publish_seeds_busy`].
+    pub async fn publish_seeds_busy(&self) -> Vec<UInt128> {
+        self.ask(Command::PublishSeedsBusy)
+            .await
+            .unwrap_or_default()
+    }
+
     /// The nodes.dat to save (`None` below 25 contacts).
     pub async fn nodes(&self) -> Option<NodesDat> {
         self.ask(Command::Nodes).await.flatten()
@@ -589,6 +597,9 @@ async fn run(
                         let _ = tx.send(changed.then(|| {
                             crate::publish_seeds::write(&kad.publish_seeds, t as u32)
                         }));
+                    }
+                    Command::PublishSeedsBusy(tx) => {
+                        let _ = tx.send(kad.publish_seeds_busy(t));
                     }
                     Command::Index(tx) => {
                         let _ = tx.send(IndexFiles {

@@ -332,11 +332,13 @@ pub enum SharedRequest {
     },
     /// `SetFileCommentRating`: the user's comment and rating of a shared
     /// file, kept in `amule.conf`.
+    /// The reply: whether the file is known. A rating above 5 is not
+    /// kept.
     SetComment {
         hash: Md4Hash,
         comment: String,
-        rating: u8,
-        reply: oneshot::Sender<()>,
+        rating: u64,
+        reply: oneshot::Sender<bool>,
     },
     /// `RenameFile`: a complete shared file renamed on disk.
     Rename {
@@ -477,11 +479,7 @@ pub async fn answer(req: &Packet, control: &mpsc::UnboundedSender<Control>) -> O
                 .tag(EC_TAG_KNOWNFILE_COMMENT)
                 .map(Tag::as_str)
                 .unwrap_or_default();
-            // 0 to 5, as it is read back from amule.conf.
-            let rating = req
-                .tag(EC_TAG_KNOWNFILE_RATING)
-                .map_or(0, Tag::as_int)
-                .min(5) as u8;
+            let rating = req.tag(EC_TAG_KNOWNFILE_RATING).map_or(0, Tag::as_int);
             if let Some(hash) = hash {
                 let r = ask(control, |reply| SharedRequest::SetComment {
                     hash: Md4Hash(hash),
@@ -490,8 +488,17 @@ pub async fn answer(req: &Packet, control: &mpsc::UnboundedSender<Control>) -> O
                     reply,
                 })
                 .await;
-                if r.is_none() {
-                    return Some(gone());
+                match r {
+                    None => return Some(gone()),
+                    // 0 to 5 (aMule-org #2998): a known file keeps its
+                    // comment and rating; an unknown one is no error.
+                    Some(true) if rating > 5 => {
+                        return Some(Packet::new(EC_OP_FAILED).with(Tag::string(
+                            EC_TAG_STRING,
+                            "Rating must be between 0 and 5.",
+                        )))
+                    }
+                    Some(_) => {}
                 }
             }
             Packet::new(EC_OP_NOOP)
@@ -765,12 +772,14 @@ impl SharedState {
                 rating,
                 reply,
             } => {
-                if shares.is_some_and(|s| {
+                let known = shares.is_some_and(|s| {
                     s.lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .get(&hash)
                         .is_some()
-                }) {
+                });
+                if known && rating <= 5 {
+                    let rating = rating as u8;
                     // `SetLastPublishTimeKadNotes(0)`: published anew.
                     if self.set_comment(config, hash, comment.clone(), rating) {
                         if let Some(s) = shares {
@@ -782,7 +791,7 @@ impl SharedState {
                         }
                     }
                 }
-                let _ = reply.send(());
+                let _ = reply.send(known);
             }
             SharedRequest::Rename { hash, name, reply } => {
                 let r = match shares {

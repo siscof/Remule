@@ -215,6 +215,9 @@ pub struct BuddyStats {
     pub offers_evicted: u64,
     /// Buddies we started serving.
     pub served_started: u64,
+    /// Keyed `0x51` refreshes from nodes we serve (`RefreshServedBuddy`,
+    /// aMule-org #2457).
+    pub served_refreshed: u64,
     /// Served links that ended, those of them silent too long, and how
     /// long the ended ones lasted.
     pub served_ended: u64,
@@ -324,7 +327,7 @@ pub struct Buddies {
     /// What Kad was last told: no more offers.
     reported_full: bool,
     /// What Kad was last told: the addresses served or offered to.
-    reported_ips: Vec<(Ipv4Addr, Md4Hash)>,
+    reported_ips: Vec<(Ipv4Addr, Md4Hash, bool)>,
     /// When each sender last had a callback request passed on to each
     /// served buddy: one a minute.
     callback_asks: std::collections::HashMap<(Ipv4Addr, ConnId), Instant>,
@@ -557,16 +560,17 @@ impl Buddies {
         out
     }
 
-    /// The addresses we serve or have offered to, and the node at each:
-    /// Kad offers no other node there (aMule-org #2457).
-    fn taken_ips(&self) -> Vec<(Ipv4Addr, Md4Hash)> {
+    /// The addresses we serve or have offered to, the node at each, and
+    /// whether we serve it: Kad offers no other node there (aMule-org
+    /// #2457), and takes a keyed request of a served one as a refresh.
+    fn taken_ips(&self) -> Vec<(Ipv4Addr, Md4Hash, bool)> {
         let mut ips: Vec<_> = self
             .served
             .iter()
-            .map(|(l, _)| (*l.addr.ip(), l.user_hash))
-            .chain(self.expected.iter().map(|e| (e.ip, e.user_hash)))
+            .map(|(l, _)| (*l.addr.ip(), l.user_hash, true))
+            .chain(self.expected.iter().map(|e| (e.ip, e.user_hash, false)))
             .collect();
-        ips.sort_unstable_by_key(|(ip, h)| (u32::from(*ip), h.0));
+        ips.sort_unstable_by_key(|(ip, h, s)| (u32::from(*ip), h.0, *s));
         ips
     }
 
@@ -659,6 +663,27 @@ impl Buddies {
             });
         }
         self.full_changed()
+    }
+
+    /// `RefreshServedBuddy` (aMule-org #2457): a node we serve repeated
+    /// its `0x51`, keyed: its Kad port and NAT-T transports as it says
+    /// them now. Whether it is one we serve (its hash, at that IP); if
+    /// so, the old values.
+    pub fn refresh(
+        &mut self,
+        user_hash: Md4Hash,
+        kad: SocketAddrV4,
+        transports: u8,
+    ) -> Option<(u16, u8)> {
+        let (l, _) = self
+            .served
+            .iter_mut()
+            .find(|(l, _)| l.user_hash == user_hash && l.addr.ip() == kad.ip())?;
+        let before = (l.kad_port, l.transports);
+        l.kad_port = kad.port();
+        l.transports = transports;
+        self.stats.served_refreshed += 1;
+        Some(before)
     }
 
     /// Whether an incoming connection's hello is from a node we expect,

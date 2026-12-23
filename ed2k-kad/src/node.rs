@@ -158,6 +158,14 @@ pub enum Event {
         /// The NAT-T transports its request declared (0: none).
         transports: u8,
     },
+    /// A node we serve repeated its `0x51`, keyed so its IP is proven
+    /// (`RefreshServedBuddy`, aMule-org #2457): its Kad port and NAT-T
+    /// transports as it says them now. It gets no answer.
+    BuddyRefresh {
+        user_hash: Md4Hash,
+        kad: SocketAddrV4,
+        transports: u8,
+    },
     /// The UDP firewall test wants this node asked, over TCP
     /// (`DoRequestFirewallCheckUDP`): connect, say hello, send
     /// `OP_FWCHECKUDPREQ` ([`Kad::udp_check_request`]); if the connection
@@ -440,9 +448,10 @@ pub struct Kad {
     /// We are some firewalled node's buddy (`GetBuddyStatus() ==
     /// Connected`): no more offers. The application keeps it.
     pub serving_buddy: bool,
-    /// The addresses we serve as a buddy or have offered to, and the node
-    /// at each (`EIncomingBuddy::SameIP`). The application keeps it.
-    pub buddy_ips: Vec<(Ipv4Addr, Md4Hash)>,
+    /// The addresses we serve as a buddy or have offered to, the node at
+    /// each (`EIncomingBuddy::SameIP`), and whether we serve it (a keyed
+    /// `0x51` of a served node is a refresh). The application keeps it.
+    pub buddy_ips: Vec<(Ipv4Addr, Md4Hash, bool)>,
     /// `m_nextFindBuddy`, and the flag it sets (`SetFindBuddy`).
     next_find_buddy: u64,
     find_buddy: bool,
@@ -2073,6 +2082,23 @@ impl Kad {
                 tcp_port,
                 connect_options,
             } => {
+                // A node we serve repeats its request as a refresh, keyed
+                // so the IP is proven: no slot or firewall rule applies,
+                // and it gets no answer (ModderMule/emule-qt#281).
+                let hash = Md4Hash(user_hash.to_be_bytes());
+                if valid_key
+                    && self
+                        .buddy_ips
+                        .iter()
+                        .any(|(i, h, served)| *served && *i == *from.ip() && *h == hash)
+                {
+                    out.events.push(Event::BuddyRefresh {
+                        user_hash: hash,
+                        kad: from,
+                        transports: connect_options.unwrap_or(0) & 0xC0,
+                    });
+                    return;
+                }
                 self.stats.buddy.requests_received += 1;
                 if self.is_firewalled(now) || self.udp_firewalled(now) {
                     self.stats.buddy.requests_refused_firewalled += 1;
@@ -2083,11 +2109,10 @@ impl Kad {
                     return;
                 }
                 // The same node may ask again when our offer was lost.
-                let hash = Md4Hash(user_hash.to_be_bytes());
                 if self
                     .buddy_ips
                     .iter()
-                    .any(|(i, h)| *i == *from.ip() && *h != hash)
+                    .any(|(i, h, _)| *i == *from.ip() && *h != hash)
                 {
                     self.stats.buddy.requests_refused_same_ip += 1;
                     return;

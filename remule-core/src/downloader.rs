@@ -275,6 +275,12 @@ pub enum Command {
         /// The NAT-T transports its `0x51` declared.
         transports: u8,
     },
+    /// A node we serve refreshed its request (`ed2k_kad::Event::BuddyRefresh`).
+    BuddyRefresh {
+        user_hash: Md4Hash,
+        kad: SocketAddrV4,
+        transports: u8,
+    },
     /// A callback request for a buddy came over Kad
     /// (`ed2k_kad::Event::CallbackRequest`).
     BuddyCallback {
@@ -1653,6 +1659,10 @@ pub async fn run_with(
                     }
                     Some(Command::BuddyRequest { buddy_id, user_hash, tcp, transports }) => {
                         buddies.expect(buddy_id, user_hash, *tcp.ip(), transports, now)
+                    }
+                    Some(Command::BuddyRefresh { user_hash, kad, transports }) => {
+                        buddies.refresh(user_hash, kad, transports);
+                        Vec::new()
                     }
                     Some(Command::ServerCallback { addr, user_hash, crypt_options }) => {
                         match (uploader.as_mut(), server_callback(&queue, addr, user_hash, crypt_options, now)) {

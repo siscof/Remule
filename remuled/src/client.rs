@@ -3496,6 +3496,10 @@ pub async fn run(
                         info!("[{:>5}s] Kad: buddy offer from {tcp}", start.elapsed().as_secs());
                         let _ = cmd.send(Command::BuddyOffer { tcp, kad_port, user_hash, connect_options });
                     }
+                    Some(KadEvent::BuddyRefresh { user_hash, kad, transports }) => {
+                        debug!("[{:>5}s] Kad: buddy refresh from served node {kad}, NAT-T transports {transports:#04x}", start.elapsed().as_secs());
+                        let _ = cmd.send(Command::BuddyRefresh { user_hash, kad, transports });
+                    }
                     Some(KadEvent::BuddyRequest { buddy_id, user_hash, tcp, transports }) => {
                         info!("[{:>5}s] Kad: buddy request from {tcp}, offered", start.elapsed().as_secs());
                         let _ = cmd.send(Command::BuddyRequest { buddy_id, user_hash, tcp, transports });

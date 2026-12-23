@@ -754,13 +754,22 @@ fn kad_is_told_the_addresses_buddies_hold() {
     };
     let (ip, hash) = (Ipv4Addr::new(192, 0, 2, 7), Md4Hash([7; 16]));
     let a = b.expect(UInt128::new(7), hash, ip, 0, t0);
-    assert_eq!(taken(&a), [vec![(ip, hash)]]);
+    assert_eq!(taken(&a), [vec![(ip, hash, false)]]);
     // The same node again: nothing new to tell.
     let a = b.expect(UInt128::new(7), hash, ip, 0, t0);
     assert!(taken(&a).is_empty());
-    // Served now: still that address and node.
+    // Served now: that address and node, served (aMule-org #2457).
     let a = b.accept(1, &Hello::amule(hash, 1, 4662, "fw"), ip, t0);
-    assert!(taken(&a).is_empty());
+    assert_eq!(taken(&a), [vec![(ip, hash, true)]]);
+    // Its keyed refresh: its Kad port and transports as it says them now;
+    // another node's, or one at another IP, is not ours to take.
+    let kad = SocketAddrV4::new(ip, 4672);
+    assert_eq!(b.refresh(hash, kad, 0x40), Some((0, 0)));
+    assert_eq!(b.refresh(hash, kad, 0x80), Some((4672, 0x40)));
+    assert_eq!(b.refresh(Md4Hash([8; 16]), kad, 0), None);
+    let elsewhere = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 8), 4672);
+    assert_eq!(b.refresh(hash, elsewhere, 0), None);
+    assert_eq!(b.view(t0).stats.served_refreshed, 2);
     assert_eq!(b.view(t0).served_now, 1);
     // The link ends: free.
     let a = b.closed(1, t0);

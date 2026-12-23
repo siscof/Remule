@@ -1523,7 +1523,7 @@ fn a_firewalled_node_finds_a_buddy() {
     // there is refused, the same one asking again is offered
     // (`EIncomingBuddy::SameIP`, aMule-org #2457).
     let at = net.addrs[9];
-    net.nodes[5].buddy_ips = vec![(*at.ip(), Md4Hash([0x44; 16]))];
+    net.nodes[5].buddy_ips = vec![(*at.ip(), Md4Hash([0x44; 16]), false)];
     let req = |hash: u8| KadPacket::FindBuddyReq {
         buddy_id: UInt128::new(5),
         user_hash: UInt128::from_be_bytes([hash; 16]),
@@ -2132,6 +2132,65 @@ fn kad_counts_its_overhead() {
     // Node 0 answered, and counted that.
     assert_eq!(o.sent_packets, out.send.len() as u64);
     assert!(o.sent_packets >= 1);
+}
+
+/// `RefreshServedBuddy` (aMule-org #2457): a node we serve repeats its
+/// `0x51` keyed, so its IP is proven: handed to the application with its
+/// Kad port and transports, not answered and not counted as a request.
+/// Plain, or from a node we only offered to, it is a request again.
+#[test]
+fn a_served_node_refreshes_its_buddy_request() {
+    let mut rng = StdRng::seed_from_u64(29);
+    let ids = [UInt128::new(rng.gen()), UInt128::new(rng.gen())];
+    let mut net = Net::new(&ids, &mut rng);
+    let (a, b) = (net.addrs[0], net.addrs[1]);
+    let key = UdpKey::new(
+        net.nodes[0].verify_key(u32::from(*b.ip())),
+        net.nodes[1].public_ip(),
+    );
+    let hash = Md4Hash([0x44; 16]);
+    let req = KadPacket::FindBuddyReq {
+        buddy_id: UInt128::new(1),
+        user_hash: UInt128::from_be_bytes(hash.0),
+        tcp_port: 4662,
+        connect_options: Some(0x43),
+    };
+    net.nodes[0].serving_buddy = true;
+    net.nodes[0].buddy_ips = vec![(*b.ip(), hash, true)];
+    let keyed = net.nodes[1].packet_for_test(&req, a, 9, Some(ids[0]), key, net.now);
+    let out = net.nodes[0].handle(b, &keyed.bytes, net.now);
+    assert!(out.send.is_empty());
+    let events: Vec<_> = out
+        .events
+        .into_iter()
+        .filter(|e| !matches!(e, Event::Connected))
+        .collect();
+    assert_eq!(
+        events,
+        [Event::BuddyRefresh {
+            user_hash: hash,
+            kad: b,
+            transports: 0x40
+        }]
+    );
+    assert_eq!(net.nodes[0].stats.buddy.requests_received, 0);
+    // Plain: a request again.
+    let out = net.nodes[0].handle(b, &req.to_datagram(), net.now);
+    assert!(!out
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::BuddyRefresh { .. })));
+    assert_eq!(net.nodes[0].stats.buddy.requests_received, 1);
+    // Only offered to: a request again.
+    net.nodes[0].buddy_ips = vec![(*b.ip(), hash, false)];
+    net.now += 600;
+    let keyed = net.nodes[1].packet_for_test(&req, a, 9, Some(ids[0]), key, net.now);
+    let out = net.nodes[0].handle(b, &keyed.bytes, net.now);
+    assert!(!out
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::BuddyRefresh { .. })));
+    assert_eq!(net.nodes[0].stats.buddy.requests_received, 2);
 }
 
 /// A node flooding us with packets keyed with our verify key (`MassiveFlood`)

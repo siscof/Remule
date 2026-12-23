@@ -1603,6 +1603,7 @@ pub(crate) fn buddy_status() -> ec::BuddyStatus {
                 offers_duplicate: 59,
                 offers_evicted: 60,
                 served_started: 33,
+                served_refreshed: 0,
                 served_ended: 34,
                 served_timed_out: 35,
                 served_ended_ms: 36_000,

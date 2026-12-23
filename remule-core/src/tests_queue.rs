@@ -1821,7 +1821,8 @@ fn a_hello_without_a_buddy_drops_the_buddy_route() {
 
 /// A Kad result for a source already known from elsewhere is not added
 /// again, but the copy kept takes its buddy route (aMule-org #2462); one it
-/// has already is kept.
+/// has already is kept, the other address kept beside it: tried once
+/// callbacks through the first went unanswered in both layouts.
 #[test]
 fn a_known_source_takes_the_buddy_of_its_kad_copy() {
     use crate::download_queue::BuddyRoute;
@@ -1850,6 +1851,22 @@ fn a_known_source_takes_the_buddy_of_its_kad_copy() {
     kad.buddy = Some(route(8));
     w.add_source(h.ed2k, kad);
     assert_eq!(w.q.source_endpoints(&h.ed2k)[0].buddy, Some(route(7)));
+    w.q.set_reachable(true);
+    let asked = |w: &World| -> Vec<SocketAddrV4> {
+        w.udp
+            .iter()
+            .filter(|u| {
+                matches!(
+                    ed2k_kad::packets::KadPacket::parse(&u.payload),
+                    Ok(ed2k_kad::packets::KadPacket::CallbackReq { .. })
+                )
+            })
+            .map(|u| u.to)
+            .collect()
+    };
+    w.tick_until(40, |w| asked(w).len() >= 3);
+    let to = asked(&w);
+    assert_eq!(&to[..3], [route(7).kad, route(7).kad, route(8).kad]);
 }
 
 /// No UDP reask without a UDP port of ours, or as a LowID (others cannot

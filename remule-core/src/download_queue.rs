@@ -927,6 +927,12 @@ struct Source {
     /// (`NextBuddyIdUsesAmuleLayout`).
     callback_unanswered: bool,
     callback_other_layout: bool,
+    /// Another buddy address a later Kad result gave (aMule-org #2462):
+    /// tried once callbacks through the one kept went unanswered in both
+    /// layouts. The buddy ID stays over a buddy change, and nodes the
+    /// republish missed keep the old address for hours, so the last result
+    /// does not replace a working route.
+    fallback_buddy: Option<BuddyRoute>,
     /// Hole punch rounds asked for a LowID source without a connection
     /// (`SourceRetryPolicy::LowToLowRoundDelay`).
     punch_rounds: u32,
@@ -2698,8 +2704,10 @@ impl DownloadQueue {
             // kept takes what it lacks from it (aMule-org #2462), so a
             // source known from a server or source exchange keeps its
             // queue place through its buddy.
-            if s.endpoint.buddy.is_none() {
-                s.endpoint.buddy = ep.buddy;
+            match (s.endpoint.buddy, ep.buddy) {
+                (None, b) => s.endpoint.buddy = b,
+                (Some(kept), Some(b)) if kept.kad != b.kad => s.fallback_buddy = Some(b),
+                _ => {}
             }
             if s.endpoint.direct_udp.is_none() {
                 s.endpoint.direct_udp = ep.direct_udp;
@@ -2744,6 +2752,7 @@ impl DownloadQueue {
                 crypt_udp: false,
                 callback_unanswered: false,
                 callback_other_layout: false,
+                fallback_buddy: None,
                 punch_rounds: 0,
                 retry_at: None,
                 file_name: None,
@@ -3326,8 +3335,15 @@ impl DownloadQueue {
                 let s = self.sources.get_mut(&id).unwrap();
                 if s.callback_unanswered {
                     s.callback_other_layout = !s.callback_other_layout;
+                    // Both layouts tried: the other address, if one came.
+                    if !s.callback_other_layout {
+                        if let Some(f) = s.fallback_buddy.take() {
+                            s.fallback_buddy = s.endpoint.buddy.replace(f);
+                        }
+                    }
                 }
                 s.callback_unanswered = true;
+                let route = s.endpoint.buddy.unwrap_or(route);
                 let buddy_id = if s.callback_other_layout {
                     ed2k_kad::search::buddy_id_other_layout(route.id)
                 } else {

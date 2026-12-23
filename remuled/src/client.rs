@@ -4202,7 +4202,21 @@ pub async fn run(
                     // reload of the shared files.
                     Some(Control::CategoryDirs(dirs)) => {
                         // Walked by the shared files' reloads from now on.
-                        reload_dirs.categories = category_folders(dirs.clone());
+                        let folders = category_folders(dirs.clone());
+                        // A category's folder created, changed or gone:
+                        // shared, or no longer, now (aMule-org #2788), not
+                        // at whatever reload comes next.
+                        let changed = folders != reload_dirs.categories;
+                        reload_dirs.categories = folders;
+                        if let (true, Some(s)) = (changed, &shares) {
+                            info!("Category folders changed: reloading shared files");
+                            shared_state.handle(
+                                crate::ec_shared::SharedRequest::Reload,
+                                Some(s),
+                                &reload_dirs,
+                                &c.config,
+                            );
+                        }
                         let _ = cmd.send(Command::SetCategoryDirs(dirs));
                     }
                     Some(Control::Incoming(dir)) => {

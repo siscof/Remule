@@ -1315,6 +1315,11 @@ impl Uploader {
                             .peer()
                             .map(|h| (h.misc1.unwrap_or_default(), h.misc2.unwrap_or_default()))
                             .unwrap_or_default();
+                        let peer_mod_misc = p
+                            .session
+                            .peer()
+                            .and_then(|h| h.mod_misc_options)
+                            .unwrap_or(0);
                         // An SX1 request from a peer without SX1.
                         if version > 0 || m1.source_exchange1_version > 0 {
                             out.push(Action::Report(Report::SourcesWanted {
@@ -1324,6 +1329,7 @@ impl Uploader {
                                 version,
                                 peer_sx2: m2.source_exchange2,
                                 peer_sx1: m1.source_exchange1_version,
+                                peer_mod_misc,
                                 up_parts: p.up_parts.clone(),
                             }));
                         }

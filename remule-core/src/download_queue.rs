@@ -934,6 +934,9 @@ pub enum Report {
         version: u8,
         peer_sx2: bool,
         peer_sx1: u8,
+        /// Its hello's `CT_MOD_MISCOPTIONS`: Extended Source Exchange and
+        /// NAT-T.
+        peer_mod_misc: u32,
         /// The parts it has of the file, when it said.
         up_parts: Option<PartStatus>,
     },
@@ -3165,6 +3168,7 @@ impl DownloadQueue {
             version,
             peer_sx2,
             peer_sx1,
+            peer_mod_misc,
             up_parts,
             ..
         } = want
@@ -3196,26 +3200,51 @@ impl DownloadQueue {
             return None;
         }
         self.src_requests.insert(*user, now);
+        use ed2k_peer::ext_sx::{self, MOD_MISCOPT_EXTENDED_XS, MOD_MISCOPT_EXTXS_SKIP_TAGS};
+        let ours_ext = self
+            .config
+            .ours
+            .mod_misc_options
+            .is_some_and(|m| m & MOD_MISCOPT_EXTENDED_XS != 0);
+        // Both hellos declare it and the peer asked for its version
+        // (aMule-org #2473).
+        if *peer_sx2
+            && *version == ext_sx::VERSION
+            && ours_ext
+            && peer_mod_misc & MOD_MISCOPT_EXTENDED_XS != 0
+        {
+            let skips = peer_mod_misc & MOD_MISCOPT_EXTXS_SKIP_TAGS != 0;
+            let natt = peer_mod_misc
+                & (crate::downloader::MOD_MISCOPT_NAT_TRAVERSAL
+                    | crate::downloader::MOD_MISCOPT_NAT_TRAVERSAL_QUIC)
+                != 0;
+            let mut answer = ext_sx::AnswerBuilder::new(*file, skips);
+            for s in self.sources.values().filter(|s| s.file == *file) {
+                if !Self::worth_passing_on(s, up_parts.as_ref(), n) {
+                    continue;
+                }
+                let Some(r) = Self::ext_record(&s.endpoint) else {
+                    continue;
+                };
+                if r.should_offer(skips, natt) {
+                    answer.add(&r);
+                }
+                if answer.is_full() {
+                    break;
+                }
+            }
+            return answer.finish();
+        }
         let mut answer = AnswerBuilder::new(*file, *peer_sx2, *peer_sx1, *version);
         for s in self.sources.values().filter(|s| s.file == *file) {
-            let valid = s.state == SourceState::Connected
-                || (s.state == SourceState::OnQueue && !s.remote_queue_full);
             let ep = &s.endpoint;
-            let (SocketAddr::V4(addr), None, None, Some(hash)) =
-                (ep.addr, ep.low_id, ep.buddy, ep.user_hash)
+            // The classic format: HighIDs only.
+            let (SocketAddr::V4(addr), None, None, None, Some(hash)) =
+                (ep.addr, ep.low_id, ep.buddy, ep.direct_udp, ep.user_hash)
             else {
                 continue;
             };
-            let Some(parts) = s
-                .parts
-                .as_ref()
-                .filter(|p| p.wire_count() == 0 || p.wire_count() == n)
-            else {
-                continue;
-            };
-            let needed =
-                (0..n).any(|i| parts.has(i) && !up_parts.as_ref().is_some_and(|u| u.has(i)));
-            if !valid || !needed {
+            if !Self::worth_passing_on(s, up_parts.as_ref(), n) {
                 continue;
             }
             answer.add(&ExchangedSource {
@@ -3230,6 +3259,71 @@ impl DownloadQueue {
             }
         }
         answer.finish()
+    }
+
+    /// A source worth passing on (`CreateSrcInfoPacket`): it sends to us
+    /// or has us queued with room, and has a part the peer lacks, of the
+    /// parts we know it has.
+    fn worth_passing_on(s: &Source, up_parts: Option<&PartStatus>, n: usize) -> bool {
+        let valid = s.state == SourceState::Connected
+            || (s.state == SourceState::OnQueue && !s.remote_queue_full);
+        let Some(parts) = s
+            .parts
+            .as_ref()
+            .filter(|p| p.wire_count() == 0 || p.wire_count() == n)
+        else {
+            return false;
+        };
+        valid && (0..n).any(|i| parts.has(i) && !up_parts.is_some_and(|u| u.has(i)))
+    }
+
+    /// `GetExtendedSourceRecord`: a source as an ExtSX record, its route
+    /// with it: a HighID's ID, a Kad LowID's buddy or direct callback, a
+    /// server LowID's server.
+    fn ext_record(ep: &Endpoint) -> Option<ed2k_peer::ext_sx::Record> {
+        use ed2k_peer::ext_sx::Record;
+        let SocketAddr::V4(addr) = ep.addr else {
+            return None;
+        };
+        let base = Record {
+            port: addr.port(),
+            user_hash: ep.user_hash,
+            connect_options: Some(ep.crypt),
+            ..Default::default()
+        };
+        Some(match (ep.low_id, ep.buddy, ep.direct_udp) {
+            (Some(id), ..) => {
+                let SocketAddr::V4(server) = ep.low_server? else {
+                    return None;
+                };
+                Record {
+                    hybrid_id: id,
+                    server_ip: *server.ip(),
+                    server_port: server.port(),
+                    ..base
+                }
+            }
+            // A Kad LowID's ID is 1, as `CPartFile` makes it.
+            (None, Some(b), _) => Record {
+                hybrid_id: 1,
+                callback_ip: *addr.ip(),
+                buddy_ip: *b.kad.ip(),
+                buddy_port: b.kad.port(),
+                buddy_id: Some(b.id.to_be_bytes()),
+                ..base
+            },
+            (None, None, Some(kad_port)) => Record {
+                hybrid_id: 1,
+                callback_ip: *addr.ip(),
+                kad_port,
+                connect_options: Some(ep.crypt | 0x08),
+                ..base
+            },
+            (None, None, None) => Record {
+                hybrid_id: u32::from_le_bytes(addr.ip().octets()).swap_bytes(),
+                ..base
+            },
+        })
     }
 
     /// For tests: the sources at `addr` wait for a UDP answer from `port`.

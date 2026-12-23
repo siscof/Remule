@@ -373,6 +373,68 @@ pub fn read_answer(body: &[u8]) -> (Vec<Record>, Option<TagError>) {
     (out, None)
 }
 
+/// An Extended Source Exchange answer (`CSourceExchangePacket` with
+/// `extended`): `OP_ANSWERSOURCES2` at [`VERSION`], packed above 354 bytes
+/// as any answer.
+#[derive(Debug, Clone)]
+pub struct AnswerBuilder {
+    hash: Md4Hash,
+    skips_unknown_tags: bool,
+    data: Writer,
+    count: usize,
+}
+
+impl AnswerBuilder {
+    /// For a peer that skips unknown tags (`MOD_MISCOPT_EXTXS_SKIP_TAGS`)
+    /// or not.
+    pub fn new(hash: Md4Hash, skips_unknown_tags: bool) -> Self {
+        AnswerBuilder {
+            hash,
+            skips_unknown_tags,
+            data: Writer::new(),
+            count: 0,
+        }
+    }
+
+    /// `AddExtendedSource`
+    pub fn add(&mut self, r: &Record) {
+        r.write(&mut self.data, self.skips_unknown_tags);
+        self.count += 1;
+    }
+
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.count >= crate::sources::MAX_SOURCES_PER_ANSWER
+    }
+
+    /// `None` without sources, which is not sent.
+    pub fn finish(self) -> Option<ed2k_codec::Packet> {
+        if self.count == 0 {
+            return None;
+        }
+        let mut w = Writer::new();
+        w.u8(VERSION).hash(self.hash).u16(self.count as u16);
+        let mut payload = w.into_bytes();
+        payload.extend_from_slice(&self.data.into_bytes());
+        let mut p = ed2k_codec::Packet::new(
+            ed2k_types::Protocol::Emule,
+            ed2k_types::ed2k::client_tcp::Extended::AnswerSources2,
+            payload,
+        );
+        if p.payload.len() > 354 {
+            p.pack();
+        }
+        Some(p)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

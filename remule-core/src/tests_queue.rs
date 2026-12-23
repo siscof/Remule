@@ -4549,11 +4549,13 @@ fn our_hello_declares_utp_only_while_firewalled() {
 fn our_hello_declares_the_kad_callback_fields() {
     use crate::downloader::{hello_mod_misc_options, MOD_MISCOPT_KADCALLBACK_CRYPT};
     assert_eq!(MOD_MISCOPT_KADCALLBACK_CRYPT, 0x1000);
+    // With Extended Source Exchange, its unknown tags skipped (bits 0 and
+    // 5, aMule-org #2473).
     assert_eq!(
         hello_mod_misc_options(0x0403_0201, true, 0x80),
-        Some(0x1000)
+        Some(0x1021)
     );
-    assert_eq!(hello_mod_misc_options(77, true, 0x80), Some(0x1002));
+    assert_eq!(hello_mod_misc_options(77, true, 0x80), Some(0x1023));
 }
 
 /// The hole punch when the requester's own dial is lost (its SYN met the
@@ -4960,6 +4962,7 @@ fn a_source_request_is_answered_from_our_sources() {
         version: 4,
         peer_sx2: true,
         peer_sx1: 3,
+        peer_mod_misc: 0,
         up_parts: parts,
     };
     let now = w.now;
@@ -4996,4 +4999,48 @@ fn a_source_request_is_answered_from_our_sources() {
         .q
         .answer_sources(&want(3, None, Md4Hash([9; 16])), now)
         .is_none());
+
+    // Both hellos declare Extended Source Exchange, and it asks for its
+    // version: records (aMule-org #2473).
+    use ed2k_peer::ext_sx::{read_answer, MOD_MISCOPT_EXTENDED_XS};
+    let ext = |user: u8| Report::SourcesWanted {
+        conn: 99,
+        user: Md4Hash([user; 16]),
+        file: h.ed2k,
+        version: 1,
+        peer_sx2: true,
+        peer_sx1: 3,
+        peer_mod_misc: MOD_MISCOPT_EXTENDED_XS,
+        up_parts: None,
+    };
+    // Not while our hello does not declare it: a classic v1 answer.
+    let p = w.q.answer_sources(&ext(4), now).unwrap();
+    let Ok(PeerPacket::AnswerSources2 { version, body, .. }) =
+        PeerPacket::parse(p, Default::default())
+    else {
+        panic!()
+    };
+    assert_eq!(parse_answer(&body, true, version).unwrap().len(), 1);
+    w.q.set_mod_misc_options(crate::downloader::hello_mod_misc_options(
+        0x0403_0201,
+        true,
+        0,
+    ));
+    let p = w.q.answer_sources(&ext(5), now).unwrap();
+    let Ok(PeerPacket::AnswerSources2 { version, body, .. }) =
+        PeerPacket::parse(p, Default::default())
+    else {
+        panic!()
+    };
+    assert_eq!(version, 1);
+    let (records, err) = read_answer(&body);
+    assert!(err.is_none());
+    assert_eq!(records.len(), 1);
+    let SocketAddr::V4(at) = ep.addr else {
+        panic!()
+    };
+    assert_eq!(records[0].ed2k_id(), u32::from_le_bytes(at.ip().octets()));
+    assert_eq!(records[0].port, at.port());
+    // A peer that does not skip unknown tags gets no user hash.
+    assert_eq!(records[0].user_hash, None);
 }

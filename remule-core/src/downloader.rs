@@ -2083,9 +2083,17 @@ pub const MOD_MISCOPT_NAT_TRAVERSAL_QUIC: u32 = 0x10;
 pub const MOD_MISCOPT_KADCALLBACK_CRYPT: u32 = 1 << 12;
 
 /// `CT_MOD_MISCOPTIONS` in our hello: the NAT-T bits of
-/// [`mod_misc_options`], and [`MOD_MISCOPT_KADCALLBACK_CRYPT`] always.
+/// [`mod_misc_options`], and always [`MOD_MISCOPT_KADCALLBACK_CRYPT`] and
+/// Extended Source Exchange, whose unknown tags we skip
+/// (`MOD_MISCOPT_ALWAYS_ADVERTISED`, aMule-org #2473).
 pub fn hello_mod_misc_options(our_id: u32, reachable: bool, natt: u8) -> Option<u32> {
-    Some(mod_misc_options(our_id, reachable, natt).unwrap_or(0) | MOD_MISCOPT_KADCALLBACK_CRYPT)
+    use ed2k_peer::ext_sx::{MOD_MISCOPT_EXTENDED_XS, MOD_MISCOPT_EXTXS_SKIP_TAGS};
+    Some(
+        mod_misc_options(our_id, reachable, natt).unwrap_or(0)
+            | MOD_MISCOPT_KADCALLBACK_CRYPT
+            | MOD_MISCOPT_EXTENDED_XS
+            | MOD_MISCOPT_EXTXS_SKIP_TAGS,
+    )
 }
 
 /// `LocalAdvertisedModMiscOptions`: our hello declares the NAT-T transports

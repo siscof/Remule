@@ -157,6 +157,9 @@ pub enum Event {
     /// Other sources of the file, from the peer (source exchange). They are
     /// not filtered: bad and banned addresses are the application's.
     Sources(Vec<ExchangedSource>),
+    /// The same in Extended Source Exchange, with their LowID routes
+    /// (aMule-org #2473); not sanitized.
+    ExtSources(Vec<crate::ext_sx::Record>),
     /// A source answer that does not fit its version; aMule drops it.
     SourcesRejected(String),
     /// The peer's secure identification ended.
@@ -212,6 +215,9 @@ struct PeerCaps {
     source_exchange2: bool,
     /// Secure ident versions (`m_bySupportSecIdent`).
     secure_ident: u8,
+    /// Extended Source Exchange (bit 0 of `CT_MOD_MISCOPTIONS`,
+    /// aMule-org #2473).
+    ext_sx: bool,
 }
 
 /// One connection to a peer, downloading one file.
@@ -388,9 +394,33 @@ impl Session {
             source_exchange1: m1.source_exchange1_version,
             source_exchange2: m2.source_exchange2,
             secure_ident: m1.secure_ident,
+            ext_sx: hello
+                .mod_misc_options
+                .is_some_and(|m| m & crate::ext_sx::MOD_MISCOPT_EXTENDED_XS != 0),
         };
         out.events.push(Event::Handshake(Box::new(hello.clone())));
         self.peer = Some(hello);
+    }
+
+    /// Source answers with the peer are Extended Source Exchange: both
+    /// hellos declare it (`UsesExtendedSourceExchange`).
+    fn uses_ext_sx(&self) -> bool {
+        self.caps.ext_sx
+            && self
+                .ours
+                .mod_misc_options
+                .is_some_and(|m| m & crate::ext_sx::MOD_MISCOPT_EXTENDED_XS != 0)
+    }
+
+    /// The SX2 version we ask the peer for (`SourceExchange2RequestVersion`):
+    /// eMuleAI clamps only the version byte, so asked for more it writes the
+    /// v2-v4 tail after each record's tags.
+    fn sources2_version(&self) -> u8 {
+        if self.uses_ext_sx() {
+            crate::ext_sx::VERSION
+        } else {
+            SOURCEEXCHANGE2_VERSION
+        }
     }
 
     // --------------------------------------------------------- sending ---
@@ -418,7 +448,7 @@ impl Session {
             if ask_sources {
                 reqs.push(if self.caps.source_exchange2 {
                     MultiRequest::Sources2 {
-                        version: SOURCEEXCHANGE2_VERSION,
+                        version: self.sources2_version(),
                         options: 0,
                     }
                 } else {
@@ -438,7 +468,7 @@ impl Session {
             }
             if ask_sources {
                 out.send.push(if self.caps.source_exchange2 {
-                    packets::request_sources2(self.file)
+                    packets::request_sources2_at(self.file, self.sources2_version())
                 } else {
                     packets::request_sources(self.file)
                 });
@@ -753,7 +783,13 @@ impl Session {
                 hash,
                 body,
             } if hash == self.file => {
-                self.sources(sources::parse_answer(&body, true, version), out);
+                if version == crate::ext_sx::VERSION && self.uses_ext_sx() {
+                    // The records read before a bad one are kept.
+                    let (records, _) = crate::ext_sx::read_answer(&body);
+                    out.events.push(Event::ExtSources(records));
+                } else {
+                    self.sources(sources::parse_answer(&body, true, version), out);
+                }
             }
             PeerPacket::SecIdentState { need, challenge } => match &mut self.ident {
                 Some(ident) => out.send.extend(ident.on_state(need, challenge)),

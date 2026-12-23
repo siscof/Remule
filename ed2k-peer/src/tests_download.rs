@@ -164,8 +164,12 @@ struct Rig {
 
 impl Rig {
     fn connect(f: MockFile) -> Self {
+        Self::connect_as(ours(), f)
+    }
+
+    fn connect_as(ours: Hello, f: MockFile) -> Self {
         let now = Instant::now();
-        let (s, hello) = Session::connect(ours(), &f, now).unwrap();
+        let (s, hello) = Session::connect(ours, &f, now).unwrap();
         let mut rig = Rig {
             s,
             f,
@@ -676,6 +680,55 @@ mod sx_ident_aich {
         b.add(&source(3));
         r.deliver(b.finish().unwrap());
         assert!(matches!(r.events()[..], [Event::Unhandled(_)]));
+    }
+
+    /// Both hellos declare Extended Source Exchange: asked for its
+    /// version 1, and its answer read as records with their routes. Only
+    /// one side declaring it: classic SX2 (aMule-org #2473).
+    #[test]
+    fn extended_source_exchange_through_the_session() {
+        use crate::ext_sx::{Record, MOD_MISCOPT_EXTENDED_XS};
+        use ed2k_codec::Writer;
+        let ext = |mut h: Hello| {
+            h.mod_misc_options = Some(MOD_MISCOPT_EXTENDED_XS);
+            h
+        };
+        let asked = |ours: Hello, peer: Hello| {
+            let mut r = Rig::connect_as(ours, wanting_sources());
+            r.sent();
+            r.deliver(peer.to_hello_answer().unwrap());
+            let PeerPacket::MultiPacket { requests, .. } = &r.sent()[0] else {
+                panic!()
+            };
+            let v = requests.iter().find_map(|q| match q {
+                MultiRequest::Sources2 { version, .. } => Some(*version),
+                _ => None,
+            });
+            (r, v)
+        };
+        assert_eq!(asked(ours(), ext(peer_hello(true))).1, Some(4));
+        assert_eq!(asked(ext(ours()), peer_hello(true)).1, Some(4));
+        let (mut r, v) = asked(ext(ours()), ext(peer_hello(true)));
+        assert_eq!(v, Some(1));
+        r.events();
+        let rec = Record {
+            hybrid_id: 5,
+            port: 4662,
+            callback_ip: Ipv4Addr::new(198, 51, 100, 9),
+            buddy_ip: Ipv4Addr::new(198, 51, 100, 7),
+            buddy_port: 4672,
+            buddy_id: Some([0x42; 16]),
+            ..Default::default()
+        };
+        let mut w = Writer::new();
+        w.u8(1).hash(FILE).u16(1);
+        rec.write(&mut w, false);
+        r.deliver(ed2k_codec::Packet::new(
+            ed2k_types::Protocol::Emule,
+            ed2k_types::ed2k::client_tcp::Extended::AnswerSources2,
+            w.into_bytes(),
+        ));
+        assert_eq!(r.events(), [Event::ExtSources(vec![rec])]);
     }
 
     #[test]

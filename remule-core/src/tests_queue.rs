@@ -4864,3 +4864,73 @@ async fn a_failed_send_leaves_the_rest_to_read() {
     .await;
     assert!(t.elapsed() >= Duration::from_millis(50));
 }
+
+/// An Extended Source Exchange record as a source (aMule-org #2473): a
+/// HighID on its ID; a LowID through its buddy, else its direct callback,
+/// else its server when that server is kept; a refused buddy address, or
+/// no route of its own, keeps none.
+#[test]
+fn extended_source_exchange_records_become_sources() {
+    use crate::download_queue::{BuddyRoute, Endpoint};
+    use ed2k_peer::ext_sx::Record;
+    use ed2k_types::UInt128;
+    let own = Ipv4Addr::new(198, 51, 100, 9);
+    let low = Record {
+        hybrid_id: 5,
+        port: 4662,
+        callback_ip: own,
+        kad_port: 4672,
+        udp_port: 4673,
+        buddy_ip: Ipv4Addr::new(198, 51, 100, 7),
+        buddy_port: 4672,
+        buddy_id: Some([0x42; 16]),
+        user_hash: Some(Md4Hash([0x5A; 16])),
+        connect_options: Some(0x09),
+        ..Default::default()
+    };
+    let none = |_: SocketAddr| false;
+    let ep = Endpoint::from_ext_record(&low, true, none).unwrap();
+    assert_eq!(ep.addr, SocketAddr::from((own, 4662)));
+    assert_eq!(
+        ep.buddy,
+        Some(BuddyRoute {
+            kad: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4672),
+            id: UInt128::from_be_bytes([0x42; 16]),
+        })
+    );
+    assert_eq!((ep.user_hash, ep.crypt), (low.user_hash, 0x01));
+    // The buddy on our LAN, refused: its direct callback.
+    let lan_buddy = Record {
+        buddy_ip: Ipv4Addr::new(192, 168, 1, 2),
+        ..low
+    };
+    let ep = Endpoint::from_ext_record(&lan_buddy, true, none).unwrap();
+    assert_eq!((ep.buddy, ep.direct_udp), (None, Some(4672)));
+    // Neither: its server, only when kept.
+    let server = Record {
+        buddy_id: None,
+        connect_options: None,
+        server_ip: Ipv4Addr::new(192, 0, 2, 1),
+        server_port: 4661,
+        ..low
+    };
+    let at = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 4661));
+    assert!(Endpoint::from_ext_record(&server, true, none).is_none());
+    let ep = Endpoint::from_ext_record(&server, true, |s| s == at).unwrap();
+    assert_eq!((ep.low_id, ep.low_server), (Some(5), Some(at)));
+    // A HighID: its ID is its address.
+    let ip = Ipv4Addr::new(203, 0, 113, 50);
+    let high = Record {
+        hybrid_id: u32::from_be_bytes(ip.octets()),
+        port: 4662,
+        ..low
+    };
+    let ep = Endpoint::from_ext_record(&high, true, none).unwrap();
+    assert_eq!((ep.addr, ep.buddy), (SocketAddr::from((ip, 4662)), None));
+    // A buddy ID and nothing of its own.
+    let bare = Record {
+        callback_ip: Ipv4Addr::UNSPECIFIED,
+        ..low
+    };
+    assert!(Endpoint::from_ext_record(&bare, true, none).is_none());
+}

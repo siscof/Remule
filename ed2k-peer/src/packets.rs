@@ -678,8 +678,15 @@ pub fn request_sources(hash: Md4Hash) -> Packet {
 
 /// `OP_REQUESTSOURCES2` at our version, without options.
 pub fn request_sources2(hash: Md4Hash) -> Packet {
+    request_sources2_at(hash, SOURCEEXCHANGE2_VERSION)
+}
+
+/// `OP_REQUESTSOURCES2` at `version`, without options:
+/// [`ext_sx::VERSION`](crate::ext_sx::VERSION) asks for Extended Source
+/// Exchange.
+pub fn request_sources2_at(hash: Md4Hash, version: u8) -> Packet {
     let mut w = Writer::new();
-    w.u8(SOURCEEXCHANGE2_VERSION).u16(0).hash(hash);
+    w.u8(version).u16(0).hash(hash);
     emule(Extended::RequestSources2, w.into_bytes())
 }
 

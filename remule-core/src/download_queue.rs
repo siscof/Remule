@@ -321,6 +321,73 @@ impl Endpoint {
     }
 }
 
+impl Endpoint {
+    /// An Extended Source Exchange record (`AddExtendedSource`, aMule-org
+    /// #2473), sanitized first: a HighID dialled on its ID; a LowID with
+    /// its own IPv4 through its buddy, else by a direct callback, else
+    /// through its server as [`Endpoint::from_exchange_as`] keeps one. A
+    /// LowID named by nothing but its IPv6 or a buddy ID is not kept: a
+    /// source is known by its IPv4 here.
+    pub fn from_ext_record(
+        r: &ed2k_peer::ext_sx::Record,
+        filter_lan: bool,
+        keep: impl Fn(SocketAddr) -> bool,
+    ) -> Option<Endpoint> {
+        let mut r = *r;
+        let good = |ip: Ipv4Addr| is_good_ip(ip, filter_lan);
+        // No third party's IPv6 is used.
+        r.sanitize(good, |_| false);
+        let crypt = r.connect_options.unwrap_or(0) & 0x07;
+        let base = |addr: SocketAddrV4| Endpoint {
+            addr: addr.into(),
+            user_hash: r.user_hash,
+            crypt,
+            buddy: None,
+            direct_udp: None,
+            natt: None,
+            utp: false,
+            low_id: None,
+            low_server: None,
+        };
+        if r.port == 0 {
+            return None;
+        }
+        if !r.is_low_id() {
+            let ip = Ipv4Addr::from(r.ed2k_id().to_le_bytes());
+            return Some(base(SocketAddrV4::new(ip, r.port)));
+        }
+        let own =
+            (!r.callback_ip.is_unspecified()).then(|| SocketAddrV4::new(r.callback_ip, r.port));
+        if let (Some(own), Some(id), false) = (own, r.buddy_id, r.buddy_ip.is_unspecified()) {
+            return Some(Endpoint {
+                buddy: Some(BuddyRoute {
+                    kad: SocketAddrV4::new(r.buddy_ip, r.buddy_port),
+                    // `CUInt128::ToByteArray` order.
+                    id: ed2k_types::UInt128::from_be_bytes(id),
+                }),
+                ..base(own)
+            });
+        }
+        if let (Some(own), true) = (own, r.has_direct_callback()) {
+            return Some(Endpoint {
+                direct_udp: Some(r.kad_port),
+                ..base(own)
+            });
+        }
+        let server = SocketAddr::V4(SocketAddrV4::new(r.server_ip, r.server_port));
+        let classic = ExchangedSource {
+            id: r.hybrid_id,
+            port: r.port,
+            server: SocketAddrV4::new(r.server_ip, r.server_port),
+            user_hash: r.user_hash,
+            crypt_options: r.connect_options,
+        };
+        (ed2k_peer::ext_sx::has_server_route(r.server_ip, r.server_port) && keep(server))
+            .then(|| Endpoint::from_exchange_as(&classic, |_| true))
+            .flatten()
+    }
+}
+
 /// A source's rating and comment of a download (`SFileRating`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileRating {
@@ -4183,6 +4250,12 @@ impl DownloadQueue {
                     }
                     exchanged.extend(list.iter().filter_map(|x| {
                         Endpoint::from_exchange_as(x, |srv| keep_low.contains(&srv))
+                    }));
+                }
+                Event::ExtSources(list) => {
+                    let filter_lan = self.config.filter_lan;
+                    exchanged.extend(list.iter().filter_map(|r| {
+                        Endpoint::from_ext_record(r, filter_lan, |srv| keep_low.contains(&srv))
                     }));
                 }
                 Event::AichFileHash(root) => {

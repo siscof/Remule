@@ -949,6 +949,20 @@ pub fn assign_tab_forms(
     forms.retain(|id, _| tabs.iter().any(|x| x.id == *id));
 }
 
+/// The most characters a connection field of the status bar shows.
+const STATUS_FIELD_CHARS: usize = 40;
+
+/// A connection field of the status bar, a long one cut with an ellipsis
+/// (aMule-org #2482: a long server name squeezed the log out).
+pub fn status_field(text: &str) -> String {
+    if text.chars().count() <= STATUS_FIELD_CHARS {
+        return text.to_owned();
+    }
+    let mut short: String = text.chars().take(STATUS_FIELD_CHARS - 1).collect();
+    short.push('…');
+    short
+}
+
 /// The log record header's length (`LogRecordHeaderLength`): the time to
 /// the millisecond, its UTC offset and the severity, padded.
 const LOG_HEADER_LEN: usize = 36;
@@ -2147,14 +2161,28 @@ impl App {
                     Color32::from_rgb(60, 170, 80)
                 };
                 // Right-to-left layout: the label first puts the dot before it.
-                let r = ui.label(label);
+                // A long server name ends in an ellipsis, so the log keeps
+                // its room; the tooltip has it whole (aMule-org #2482).
+                let short = status_field(label);
+                let r = ui.label(short.as_str());
                 // How long it has been up, when the daemon tells it.
+                let mut hover = if short == label {
+                    String::new()
+                } else {
+                    label.to_owned()
+                };
                 if let Some(t) = since.filter(|t| on && *t > 0) {
-                    r.on_hover_text(format!(
+                    if !hover.is_empty() {
+                        hover.push('\n');
+                    }
+                    hover += &format!(
                         "Connected since {} UTC ({})",
                         crate::fmt::date(t),
                         crate::details::ago(t, now)
-                    ));
+                    );
+                }
+                if !hover.is_empty() {
+                    r.on_hover_text(hover);
                 }
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
@@ -3176,7 +3204,17 @@ mod search_form_tests {
 
 #[cfg(test)]
 mod search_running_tests {
-    use super::{splash_wait, status_log_line, still_running};
+    use super::{splash_wait, status_field, status_log_line, still_running};
+
+    /// aMule-org #2482: a long server name cut, a short status whole.
+    #[test]
+    fn long_connection_fields_are_cut() {
+        assert_eq!(status_field("eD2k: high ID Srv"), "eD2k: high ID Srv");
+        let long = format!("eD2k: high ID {}", "x".repeat(60));
+        let short = status_field(&long);
+        assert_eq!(short.chars().count(), 40);
+        assert!(short.ends_with('…') && long.starts_with(short.trim_end_matches('…')));
+    }
 
     /// aMule-org #2479: the status bar's time is short, its severity gone.
     #[test]

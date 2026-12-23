@@ -2546,3 +2546,43 @@ fn a_slot_moves_to_the_kept_stream_when_the_other_closes() {
     // Closing the stream that holds it, with no other: nothing to move.
     assert!(accepted_on(&up.closed(6)).is_empty());
 }
+
+/// A callback dialled plain is dialled again, obfuscated, once an `0xAD`
+/// brings the requester's hash, unless the requester is connected by then
+/// (aMule-org #2952).
+#[test]
+fn a_plain_kad_callback_is_dialled_again_with_the_hash() {
+    use crate::download_queue::Action;
+    use ed2k_types::kad::CallbackRequester;
+
+    let dir = TempDir::new("upload-kad-callback-again");
+    let (mut up, d, _, now) = callback_setup(&dir);
+    let file = d.pf.hash();
+    let addr = std::net::SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 9), 4711);
+    // The requester connected meanwhile, with that hash.
+    let p = ed2k_codec::Packet::parse_tcp(
+        &downloader_hello()
+            .to_hello()
+            .unwrap()
+            .to_tcp_bytes()
+            .unwrap(),
+    )
+    .unwrap();
+    let ed2k_peer::PeerPacket::Hello(h) =
+        ed2k_peer::PeerPacket::parse(p, Default::default()).unwrap()
+    else {
+        panic!()
+    };
+    up.accept(1, h, IpAddr::V4(*addr.ip()), now);
+    let known = CallbackRequester::new(0x01, Md4Hash([0x11; 16])).unwrap();
+    assert!(up
+        .answer_callback_again(addr, file, known, now, &mut || 21)
+        .is_empty());
+    // Another node there is dialled, obfuscated.
+    let fields = CallbackRequester::new(0x01, Md4Hash([0x5A; 16])).unwrap();
+    let a = up.answer_callback_again(addr, file, fields, now, &mut || 22);
+    let [Action::Connect { obfuscate_for, .. }] = a[..] else {
+        panic!("{a:?}")
+    };
+    assert_eq!(obfuscate_for, Some(fields.user_hash));
+}

@@ -92,6 +92,57 @@ pub struct Rendezvous {
     pub requester_udp6: Option<SocketAddrV6>,
 }
 
+/// `OP_KADCALLBACK_CRYPT`: the control opcode of a reask that carries a
+/// Kad callback requester's crypt fields, for a buddy that does not relay
+/// them in its `OP_CALLBACK` (aMule-org #2952).
+pub const KADCALLBACK_CRYPT: u8 = 0xAD;
+
+/// A Kad callback requester's crypt fields in a reask (NAT_T_Protocol.md,
+/// Obfuscated Kad buddy callbacks): `<0 16><0xAD><user hash 16><crypt
+/// options 1><file hash 16><0 4><TCP port 2><tail>`, inside an
+/// `OP_REASKCALLBACKUDP` after the buddy ID and an `OP_REASKCALLBACKTCP`
+/// after the requester's endpoint. The zero slot is read past; no tail
+/// element is defined, so none is read or sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KadCallbackCrypt {
+    pub requester: ed2k_types::kad::CallbackRequester,
+    pub file: Md4Hash,
+    /// The requester's TCP port: with the IP the buddy saw, the address
+    /// its `OP_CALLBACK` names.
+    pub tcp_port: u16,
+}
+
+impl KadCallbackCrypt {
+    /// The ping (the bytes after the buddy ID) when it carries the fields;
+    /// a zero hash or port names nobody.
+    pub fn parse(ping: &[u8]) -> Option<KadCallbackCrypt> {
+        if ping.len() < 56 || ping[..16] != [0; 16] || ping[16] != KADCALLBACK_CRYPT {
+            return None;
+        }
+        let d = &ping[17..];
+        let requester =
+            ed2k_types::kad::CallbackRequester::new(d[16], Md4Hash(d[..16].try_into().unwrap()))?;
+        let tcp_port = u16::from_le_bytes([d[37], d[38]]);
+        (tcp_port != 0).then_some(KadCallbackCrypt {
+            requester,
+            file: Md4Hash(d[17..33].try_into().unwrap()),
+            tcp_port,
+        })
+    }
+
+    /// Its ping bytes.
+    pub fn ping(&self) -> Vec<u8> {
+        let mut v = vec![0u8; 16];
+        v.push(KADCALLBACK_CRYPT);
+        v.extend_from_slice(&self.requester.user_hash.0);
+        v.push(self.requester.connect_options);
+        v.extend_from_slice(&self.file.0);
+        v.extend_from_slice(&[0; 4]);
+        v.extend_from_slice(&self.tcp_port.to_le_bytes());
+        v
+    }
+}
+
 /// `kExtRequesterUdp6`: the extension element naming the requester's IPv6
 /// UDP endpoint, `<IPv6 16><port 2>`.
 pub const EXT_REQUESTER_UDP6: u8 = 0x01;
@@ -513,5 +564,39 @@ mod tests {
         let mut reask = vec![3u8; 16];
         reask.extend_from_slice(&[0; 40]);
         assert_eq!(Rendezvous::parse(&reask), None);
+    }
+
+    /// The `0xAD` fields as NAT_T_Protocol.md lays them out: 56 bytes
+    /// after the buddy ID, the zero slot before the port, a tail read past;
+    /// a zero hash or port, a short one or a rendezvous is not one.
+    #[test]
+    fn kad_callback_crypt_fields() {
+        let f = KadCallbackCrypt {
+            requester: ed2k_types::kad::CallbackRequester::new(0x03, Md4Hash([0x5A; 16])).unwrap(),
+            file: Md4Hash([7; 16]),
+            tcp_port: 4662,
+        };
+        let ping = f.ping();
+        assert_eq!(ping.len(), 56);
+        assert_eq!(ping[16], 0xAD);
+        assert_eq!(&ping[17..33], &[0x5A; 16]);
+        assert_eq!(ping[33], 0x03);
+        assert_eq!(&ping[34..50], &[7; 16]);
+        assert_eq!(&ping[50..54], &[0; 4]);
+        assert_eq!(&ping[54..], &4662u16.to_le_bytes());
+        assert_eq!(KadCallbackCrypt::parse(&ping), Some(f));
+        let mut tail = ping.clone();
+        tail.extend_from_slice(&[1, 0]);
+        assert_eq!(KadCallbackCrypt::parse(&tail), Some(f));
+        assert_eq!(KadCallbackCrypt::parse(&ping[..55]), None);
+        let mut no_port = ping.clone();
+        no_port[54..].fill(0);
+        assert_eq!(KadCallbackCrypt::parse(&no_port), None);
+        let mut nobody = ping.clone();
+        nobody[17..33].fill(0);
+        assert_eq!(KadCallbackCrypt::parse(&nobody), None);
+        let mut rendezvous = ping;
+        rendezvous[16] = RENDEZVOUS;
+        assert_eq!(KadCallbackCrypt::parse(&rendezvous), None);
     }
 }

@@ -174,6 +174,14 @@ pub enum ForUploader {
         /// passed them on (aMule-org #2952).
         requester: Option<ed2k_types::kad::CallbackRequester>,
     },
+    /// An `0xAD` brought the crypt fields of a callback we dialled plain
+    /// within [`CALLBACK_CRYPT_FRESH`]: dial `addr` again with them, unless
+    /// the requester is connected by then (aMule-org #2952).
+    CallBackAgain {
+        addr: SocketAddrV4,
+        file: Md4Hash,
+        requester: ed2k_types::kad::CallbackRequester,
+    },
     /// `OP_REASKCALLBACKTCP`: a reask from `from`, answered over UDP there
     /// as an `OP_REASKFILEPING` would be; `datagram` is that ping.
     Reask {
@@ -320,6 +328,43 @@ pub struct Buddies {
     /// Bytes passed on to each served buddy in the minute that started
     /// then.
     relay_minutes: std::collections::HashMap<ConnId, (Instant, u64)>,
+    /// Crypt fields an `0xAD` brought, by the requester's address, for a
+    /// callback that comes without them (aMule-org #2952).
+    crypt_fields: Vec<(SocketAddrV4, ed2k_types::kad::CallbackRequester, Instant)>,
+    /// Callbacks we dialled with no fields: an `0xAD` soon after dials
+    /// again.
+    plain_callbacks: Vec<(SocketAddrV4, Md4Hash, Instant)>,
+}
+
+/// How long an `0xAD`'s fields wait for their callback, and a plain
+/// callback for its `0xAD` (aMule-org #2952).
+pub const CALLBACK_CRYPT_FRESH: Duration = Duration::from_secs(10);
+/// The most of each kept.
+pub const CALLBACK_CRYPT_MAX: usize = 64;
+
+/// Keeps `entry` for its address, the fresh ones and at most
+/// [`CALLBACK_CRYPT_MAX`] (the oldest go).
+fn note_fresh<T>(v: &mut Vec<(SocketAddrV4, T, Instant)>, entry: (SocketAddrV4, T, Instant)) {
+    let now = entry.2;
+    v.retain(|(a, _, t)| {
+        *a != entry.0 && now.saturating_duration_since(*t) <= CALLBACK_CRYPT_FRESH
+    });
+    if v.len() >= CALLBACK_CRYPT_MAX {
+        v.remove(0);
+    }
+    v.push(entry);
+}
+
+/// The fresh entry for `addr`, taken out.
+fn take_fresh<T>(
+    v: &mut Vec<(SocketAddrV4, T, Instant)>,
+    addr: SocketAddrV4,
+    now: Instant,
+) -> Option<T> {
+    let i = v.iter().position(|(a, _, t)| {
+        *a == addr && now.saturating_duration_since(*t) <= CALLBACK_CRYPT_FRESH
+    })?;
+    Some(v.remove(i).1)
 }
 
 impl Buddies {
@@ -337,6 +382,8 @@ impl Buddies {
             failures_sent: Default::default(),
             stats: BuddyStats::default(),
             relay_minutes: Default::default(),
+            crypt_fields: Vec::new(),
+            plain_callbacks: Vec::new(),
         }
     }
 
@@ -665,22 +712,45 @@ impl Buddies {
                     let ours = self.kad_id.map(|id| UInt128::new(u128::MAX) ^ id);
                     if ours.is_some_and(|b| same_buddy_id(c.buddy_id, b)) {
                         self.stats.own_callbacks_received += 1;
+                        let addr = SocketAddrV4::new(c.ip, c.tcp_port);
+                        // Without the fields: those an `0xAD` brought from
+                        // that requester, else dialled plain and noted
+                        // (aMule-org #2952).
+                        let requester = c
+                            .requester
+                            .or_else(|| take_fresh(&mut self.crypt_fields, addr, now));
+                        if requester.is_none() {
+                            note_fresh(&mut self.plain_callbacks, (addr, c.file, now));
+                        }
                         callbacks.push(ForUploader::CallBack {
-                            addr: SocketAddrV4::new(c.ip, c.tcp_port),
+                            addr,
                             file: c.file,
-                            requester: c.requester,
+                            requester,
                         });
                     }
                 }
-                // A rendezvous request is no reask, and a payload with a
-                // zero file hash and no `0xA0` is malformed: neither is
-                // answered `OP_FILENOTFOUND`.
+                // A rendezvous request or a callback's crypt fields
+                // (`0xAD`) is no reask, and a payload with a zero file hash
+                // and neither is malformed: none is answered
+                // `OP_FILENOTFOUND`.
                 Ok(PeerPacket::ReaskCallbackTcp { from, ping })
                     if ping.get(..16).is_some_and(|h| h == [0; 16]) =>
                 {
                     if let Some(request) = ed2k_peer::natt::Rendezvous::parse(&ping) {
                         self.stats.own_rendezvous_received += 1;
                         callbacks.push(ForUploader::Rendezvous { from, request });
+                    } else if let Some(f) = ed2k_peer::natt::KadCallbackCrypt::parse(&ping) {
+                        // The requester's address as its callback names
+                        // it: the IP the buddy saw, its TCP port.
+                        let addr = SocketAddrV4::new(*from.ip(), f.tcp_port);
+                        match take_fresh(&mut self.plain_callbacks, addr, now) {
+                            Some(file) => callbacks.push(ForUploader::CallBackAgain {
+                                addr,
+                                file,
+                                requester: f.requester,
+                            }),
+                            None => note_fresh(&mut self.crypt_fields, (addr, f.requester, now)),
+                        }
                     }
                 }
                 Ok(PeerPacket::ReaskCallbackTcp { from, ping }) => {

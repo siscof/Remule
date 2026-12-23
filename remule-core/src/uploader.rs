@@ -1899,6 +1899,28 @@ impl Uploader {
         }]
     }
 
+    /// [`ForUploader::CallBackAgain`](crate::buddy::ForUploader): the
+    /// callback dialled plain, again with the requester's hash, unless it
+    /// is connected by then (aMule-org #2952).
+    pub fn answer_callback_again(
+        &mut self,
+        addr: SocketAddrV4,
+        file: Md4Hash,
+        requester: ed2k_types::kad::CallbackRequester,
+        now: Instant,
+        new_conn: &mut dyn FnMut() -> ConnId,
+    ) -> Vec<Action> {
+        let ip = IpAddr::V4(*addr.ip());
+        if self
+            .peers
+            .values()
+            .any(|p| p.ip == ip && p.user_hash == requester.user_hash)
+        {
+            return Vec::new();
+        }
+        self.answer_callback(addr, file, Some(requester), now, new_conn)
+    }
+
     /// `OP_DIRECTCALLBACKREQ` (we are firewalled, but take UDP): the peer at
     /// `addr` wants us to connect; do, obfuscated when it supports that,
     /// and serve it as if it had connected.

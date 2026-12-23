@@ -1212,6 +1212,9 @@ pub async fn run_with(
                                 (ForUploader::CallBack { addr, file, requester }, Some(up)) => {
                                     a.extend(up.answer_callback(addr, file, requester, now, &mut || queue.new_conn_id()));
                                 }
+                                (ForUploader::CallBackAgain { addr, file, requester }, Some(up)) => {
+                                    a.extend(up.answer_callback_again(addr, file, requester, now, &mut || queue.new_conn_id()));
+                                }
                                 (ForUploader::Reask { from, datagram }, Some(up)) => {
                                     a.extend(up.udp_reask(from, &datagram, now));
                                 }

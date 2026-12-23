@@ -766,3 +766,87 @@ fn kad_is_told_the_addresses_buddies_hold() {
     let a = b.closed(1, t0);
     assert_eq!(taken(&a), [Vec::new()]);
 }
+
+/// The served node: an `0xAD` our buddy forwards brings the crypt fields
+/// for a callback that comes without them in the next 10 s; one that comes
+/// within 10 s of a callback we dialled plain dials it again with them. A
+/// later one, or for another address, does neither (aMule-org #2952).
+#[test]
+fn an_0xad_brings_the_fields_for_a_kad_callback() {
+    use ed2k_peer::natt::KadCallbackCrypt;
+    use ed2k_peer::packets::reask_callback_tcp;
+    use ed2k_types::kad::CallbackRequester;
+    let t0 = Instant::now();
+    let mut f = Buddies::new(ours());
+    f.set_kad_id(Some(UInt128::new(5)));
+    let buddy = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4662);
+    f.offer(buddy, 4672, Md4Hash([0x22; 16]), 0, 7, t0);
+    let answer = Hello::amule(Md4Hash([0x22; 16]), 0x0700_A8C0, 4662, "buddy");
+    f.packet(7, wire(answer.to_hello_answer().unwrap()), t0);
+    let our_buddy_id = UInt128::new(u128::MAX) ^ UInt128::new(5);
+    let file = Md4Hash([7; 16]);
+    let requester = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 4711);
+    let fields = CallbackRequester::new(0x03, Md4Hash([0x5A; 16])).unwrap();
+    // The buddy saw the requester's UDP port; the fields name its TCP one.
+    let ad = |tcp_port| {
+        let f = KadCallbackCrypt {
+            requester: fields,
+            file,
+            tcp_port,
+        };
+        wire(reask_callback_tcp(
+            SocketAddrV4::new(*requester.ip(), 4672),
+            &f.ping(),
+        ))
+    };
+    let plain = || {
+        wire(callback(&BuddyCallback {
+            buddy_id: our_buddy_id,
+            file,
+            ip: *requester.ip(),
+            tcp_port: requester.port(),
+            requester: None,
+            tail: Vec::new(),
+        }))
+    };
+    let dialled = |requester_fields| {
+        vec![ForUploader::CallBack {
+            addr: requester,
+            file,
+            requester: requester_fields,
+        }]
+    };
+
+    // The `0xAD` first: it is no reask, and the callback takes its fields.
+    let (_, work) = f.packet(7, ad(requester.port()), t0);
+    assert!(work.is_empty());
+    let (_, work) = f.packet(7, plain(), t0 + Duration::from_secs(9));
+    assert_eq!(work, dialled(Some(fields)));
+    assert_eq!(f.view(t0).stats.own_reasks_received, 0);
+    // Used once: the next callback is plain.
+    let t1 = t0 + Duration::from_secs(20);
+    let (_, work) = f.packet(7, plain(), t1);
+    assert_eq!(work, dialled(None));
+    // Its `0xAD` after it: dialled again, with the hash.
+    let (_, work) = f.packet(7, ad(requester.port()), t1 + Duration::from_secs(10));
+    assert_eq!(
+        work,
+        vec![ForUploader::CallBackAgain {
+            addr: requester,
+            file,
+            requester: fields,
+        }]
+    );
+    // Too late for the callback, or another port: kept for a callback.
+    let t2 = t1 + Duration::from_secs(60);
+    f.packet(7, plain(), t2);
+    let (_, work) = f.packet(7, ad(requester.port()), t2 + Duration::from_secs(11));
+    assert!(work.is_empty());
+    // The fields that one brought went stale in 10 s.
+    let t3 = t2 + Duration::from_secs(60);
+    assert_eq!(f.packet(7, plain(), t3).1, dialled(None));
+    let (_, work) = f.packet(7, ad(4712), t3);
+    assert!(work.is_empty());
+    let (_, work) = f.packet(7, plain(), t3 + Duration::from_secs(1));
+    assert_eq!(work, dialled(None));
+}

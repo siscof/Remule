@@ -823,8 +823,9 @@ pub enum Report {
         origin: Origin,
     },
     /// A source found and not taken (`LogDroppedSource`): the file is
-    /// stopped, it is on a dead source list, or its encryption settings
-    /// do not match ours.
+    /// stopped, it is on a dead source list, its encryption settings
+    /// do not match ours, its address is invalid, filtered or ours
+    /// (aMule-org #2314).
     SourceRefused {
         file: Md4Hash,
         addr: SocketAddr,
@@ -2876,11 +2877,19 @@ impl DownloadQueue {
                 self.config.ipv6 && (self.config.ipv6_any_scope || is_global_ipv6(v6))
             }
         };
+        // Each drop logged, as aMule-org #2314 has them.
         if ep.addr.port() == 0 || !good {
-            return false;
+            return refused(
+                if ep.addr.is_ipv6() && ep.addr.port() != 0 {
+                    "an IPv6 address we do not use"
+                } else {
+                    "invalid, or a LAN address while LAN addresses are filtered"
+                },
+                out,
+            );
         }
         if ep.low_id.is_none() && self.refuses(ep.addr.ip(), now) {
-            return false;
+            return refused("IP filtered or banned", out);
         }
         if self
             .config
@@ -2897,7 +2906,7 @@ impl DownloadQueue {
         if (ours && ep.addr.port() == self.config.ours.port)
             || ep.user_hash == Some(self.config.ours.user_hash)
         {
-            return false;
+            return refused("our own address", out);
         }
         // A LowID's address names it only on its server.
         if let Some(s) = self.sources.values_mut().find(|s| {

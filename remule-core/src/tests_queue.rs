@@ -702,22 +702,25 @@ fn bad_and_duplicate_sources_are_refused() {
     let (dir, _d, h, mut q) = setup("q-filter");
     let now = Instant::now();
     let ep = |a: [u8; 4], port| Endpoint::new(SocketAddrV4::new(Ipv4Addr::from(a), port));
-    assert!(q
-        .add_source(h.ed2k, ep([0, 0, 0, 0], 4662), Origin::Kad, now)
-        .is_empty());
-    assert!(q
-        .add_source(h.ed2k, ep([1, 2, 3, 4], 0), Origin::Kad, now)
-        .is_empty());
-    assert!(q
-        .add_source(h.ed2k, ep([224, 0, 0, 1], 4662), Origin::Kad, now)
-        .is_empty());
+    // Each refusal logged with its reason (aMule-org #2314).
+    for bad in [
+        ep([0, 0, 0, 0], 4662),
+        ep([1, 2, 3, 4], 0),
+        ep([224, 0, 0, 1], 4662),
+    ] {
+        assert_eq!(
+            refused(&q.add_source(h.ed2k, bad, Origin::Kad, now)),
+            Some("invalid, or a LAN address while LAN addresses are filtered")
+        );
+    }
     assert!(q
         .add_source(Md4Hash([1; 16]), ep([1, 2, 3, 4], 4662), Origin::Kad, now)
         .is_empty());
     // Ourselves.
-    assert!(q
-        .add_source(h.ed2k, ep([10, 99, 0, 1], 4662), Origin::Kad, now)
-        .is_empty());
+    assert_eq!(
+        refused(&q.add_source(h.ed2k, ep([10, 99, 0, 1], 4662), Origin::Kad, now)),
+        Some("our own address")
+    );
     assert_eq!(
         q.add_source(h.ed2k, ep([1, 2, 3, 4], 4662), Origin::Kad, now)
             .len(),
@@ -733,17 +736,19 @@ fn bad_and_duplicate_sources_are_refused() {
     c.filter_lan = true;
     let mut q = DownloadQueue::new(c);
     q.add_file(PartFile::create(&dir.temp(), "x", Md4Hash([5; 16]), 100).unwrap());
-    assert!(q
-        .add_source(
+    assert_eq!(
+        refused(&q.add_source(
             Md4Hash([5; 16]),
             ep([192, 168, 1, 2], 4662),
             Origin::Kad,
             now
-        )
-        .is_empty());
-    assert!(q
-        .add_source(Md4Hash([5; 16]), ep([127, 0, 0, 1], 4662), Origin::Kad, now)
-        .is_empty());
+        )),
+        Some("invalid, or a LAN address while LAN addresses are filtered")
+    );
+    assert!(
+        refused(&q.add_source(Md4Hash([5; 16]), ep([127, 0, 0, 1], 4662), Origin::Kad, now))
+            .is_some()
+    );
     // `FilterLanIPs` turned off while running: taken from then on.
     q.set_tuning(&crate::downloader::Tuning {
         filter_lan: false,
@@ -818,9 +823,9 @@ fn sources_the_ip_filter_blocks_are_refused() {
     };
     let mut q = filter(true);
     assert!(q.blocks(Ipv4Addr::new(1, 2, 3, 4)));
-    assert!(q
-        .add_source(Md4Hash([5; 16]), ep([1, 2, 3, 4]), Origin::Server, now)
-        .is_empty());
+    assert!(
+        refused(&q.add_source(Md4Hash([5; 16]), ep([1, 2, 3, 4]), Origin::Server, now)).is_some()
+    );
     assert_eq!(
         q.add_source(Md4Hash([5; 16]), ep([5, 6, 7, 8]), Origin::Server, now)
             .len(),
@@ -2559,9 +2564,7 @@ fn banned_peers_are_refused() {
     assert!(q.refuses(ip, now));
     assert!(!q.blocks(ip), "not the IP filter's");
     let ep = Endpoint::new(SocketAddrV4::new(ip, 4662));
-    assert!(q
-        .add_source(Md4Hash([5; 16]), ep, Origin::Server, now)
-        .is_empty());
+    assert!(refused(&q.add_source(Md4Hash([5; 16]), ep, Origin::Server, now)).is_some());
     let later = now + BAN_TIME;
     assert!(!q.refuses(ip, later));
     assert_eq!(
@@ -3517,11 +3520,9 @@ fn ipv6_sources_are_dialled_where_we_take_ipv6() {
         q
     };
     let mut off = queue(false);
-    assert!(off
-        .add_source(file, v6("[2a00:1::5]:4662"), Origin::Kad, now)
-        .is_empty());
+    assert!(refused(&off.add_source(file, v6("[2a00:1::5]:4662"), Origin::Kad, now)).is_some());
     let mut q = queue(true);
-    for refused in [
+    for bad in [
         "[::1]:4662",
         "[fe80::1]:4662",
         "[fd00::1]:4662",
@@ -3533,8 +3534,8 @@ fn ipv6_sources_are_dialled_where_we_take_ipv6() {
         "[2a00:bad::1]:4662",
     ] {
         assert!(
-            q.add_source(file, v6(refused), Origin::Kad, now).is_empty(),
-            "{refused}"
+            refused(&q.add_source(file, v6(bad), Origin::Kad, now)).is_some(),
+            "{bad}"
         );
     }
     let at: SocketAddr = "[2a00:1::5]:4662".parse().unwrap();

@@ -328,6 +328,8 @@ pub fn connection_route_text(packed: u8) -> Option<String> {
         10 => "Answered Kad buddy callback",
         11 => "Answered direct UDP callback",
         12 => "Answered NAT-T callback",
+        13 => "Kad buddy rendezvous",
+        14 => "Answered Kad buddy rendezvous",
         _ => return None,
     };
     let transport = match (packed >> 4) & 3 {
@@ -915,6 +917,11 @@ mod tests {
         let text = |b| connection_route_text(b);
         assert_eq!(text(0x14).unwrap(), "Kad buddy callback (uTP, IPv4)");
         assert_eq!(text(0x41).unwrap(), "Direct (TCP, IPv6)");
+        assert_eq!(text(0x5D).unwrap(), "Kad buddy rendezvous (uTP, IPv6)");
+        assert_eq!(
+            text(0x2E).unwrap(),
+            "Answered Kad buddy rendezvous (QUIC, IPv4)"
+        );
         assert_eq!(text(0x82).unwrap(), "Incoming (TCP, IPv4, proxy)");
         assert_eq!(text(0), None);
         assert_eq!(text(0x0f), None);

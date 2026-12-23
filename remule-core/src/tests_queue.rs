@@ -4303,6 +4303,16 @@ fn a_firewalled_kad_source_is_asked_for_a_rendezvous() {
         panic!("{a:?}")
     };
     assert_eq!((addr, k), (at, Md4Hash([0x66; 16])));
+    // Named a Kad buddy rendezvous (aMule-org #2664).
+    {
+        use crate::download_queue::connection_route as cr;
+        let p = q.source_peers();
+        let p = p
+            .iter()
+            .find(|p| p.user_hash == Some(Md4Hash([0x66; 16])))
+            .unwrap();
+        assert_eq!(p.connection_route, cr::KAD_BUDDY_RENDEZVOUS | cr::UTP);
+    }
     let moved: SocketAddr = "198.51.100.66:40000".parse().unwrap();
     let a = q.dial_kad_source(Md4Hash([0x66; 16]), moved, 0x01, now);
     assert!(

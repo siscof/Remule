@@ -1887,6 +1887,15 @@ impl DownloadQueue {
         s.conn = Some(conn);
         s.state = SourceState::Connecting;
         s.last_asked = Some(now);
+        // The rendezvous we asked its Kad buddy for (aMule-org #2664),
+        // a NAT traversal connection (aMule-org #2957).
+        s.connection = connection_route::KAD_BUDDY_RENDEZVOUS
+            | connection_route::UTP
+            | if udp.is_ipv6() {
+                connection_route::IPV6
+            } else {
+                0
+            };
         self.asked_file.insert(s.endpoint.addr, s.file);
         self.conns.insert(
             conn,
@@ -1991,6 +2000,14 @@ impl DownloadQueue {
         s.state = SourceState::Connecting;
         s.last_asked = Some(now);
         s.punch_rounds = 0;
+        // The redial a server hole punch asked for.
+        s.connection = connection_route::SERVER_HOLE_PUNCH
+            | connection_route::UTP
+            | if udp.is_ipv6() {
+                connection_route::IPV6
+            } else {
+                0
+            };
         self.asked_file.insert(s.endpoint.addr, s.file);
         self.conns.insert(
             conn,

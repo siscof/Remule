@@ -1730,7 +1730,7 @@ pub async fn run(
     // NAT-T control datagrams from IPv6 peers (punches, CAPS).
     let (v6_tx, mut v6_rx) = mpsc::unbounded_channel::<(std::net::SocketAddrV6, Vec<u8>, bool)>();
     // The CAPS a NAT-T dial asks for, to send.
-    let (caps_tx, mut caps_rx) = mpsc::unbounded_channel::<(SocketAddr, Md4Hash)>();
+    let (caps_tx, mut caps_rx) = mpsc::unbounded_channel::<remule_core::downloader::CapsOut>();
     // The client UDP port, Kad's too (`CClientUDPSocket`): reasks come and
     // go there.
     let (ed2k_udp_tx, mut ed2k_udp_rx) = mpsc::unbounded_channel();
@@ -2299,9 +2299,10 @@ pub async fn run(
             // A CAPS a NAT-T dial waits on: obfuscated with the dialled peer's
             // hash, never plain under "require obfuscation".
             d = caps_rx.recv() => {
-                if let (Some((to, peer)), Some(p)) = (d, &udp_port) {
+                if let (Some((to, peer, sent_tx)), Some(p)) = (d, &udp_port) {
                     let now = Instant::now();
                     let opts = caps_options(utp.is_some(), quic.is_some());
+                    let mut sent = false;
                     let req = quic_caps.lock().unwrap_or_else(|e| e.into_inner()).request(to, peer, c.user_hash, opts, now);
                     let f = ed2k_peer::natt::frame(ed2k_peer::natt::frame::CAPS, &req.encode());
                     match to {
@@ -2315,12 +2316,16 @@ pub async fn run(
                                     obfuscate_for: (c.obfuscation.supported() && ip.is_some()).then_some(peer),
                                 };
                                 p.send_ed2k(&out, ip).await;
+                                sent = true;
                             }
                         }
                         SocketAddr::V6(to6) => {
                             let key = c.obfuscation.supported().then_some(peer);
-                            p.send_v6(&f, to6, key, c.obfuscation.required()).await;
+                            sent = p.send_v6(&f, to6, key, c.obfuscation.required()).await;
                         }
+                    }
+                    if let Some(tx) = sent_tx {
+                        let _ = tx.send(sent);
                     }
                 }
             }

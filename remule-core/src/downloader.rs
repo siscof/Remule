@@ -321,12 +321,23 @@ pub enum Command {
     Shutdown,
 }
 
+/// A CAPS to send: the endpoint, the peer's hash, and where to say whether
+/// it could go (none under "require obfuscation" without a key toward the
+/// peer; aMule-org #2943).
+pub type CapsOut = (
+    SocketAddr,
+    Md4Hash,
+    Option<tokio::sync::oneshot::Sender<bool>>,
+);
+
 /// The transport choice's shared state: the EAQC capability cache, and
 /// where to ask for a CAPS to be sent (to an endpoint, the peer of a hash).
 #[derive(Debug, Clone)]
 pub struct NattDial {
     pub caps: Arc<std::sync::Mutex<crate::quic_caps::QuicCaps>>,
-    pub caps_out: mpsc::UnboundedSender<(SocketAddr, Md4Hash)>,
+    /// A CAPS to send to the endpoint for the peer, and where to say
+    /// whether it went out ([`CapsOut`]).
+    pub caps_out: mpsc::UnboundedSender<CapsOut>,
     /// `NatTPreferredTransport` 1: uTP first (read at each dial).
     pub utp_first: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -609,8 +620,20 @@ async fn natt_dial(t: NattTarget) -> Option<(Box<dyn PeerIo>, &'static str)> {
         None => {
             let (d, peer) = (t.dial.as_ref().unwrap(), t.peer.unwrap());
             let started = Instant::now();
+            // `HoldsDialForCapsAnswer` (aMule-org #2943): held only when
+            // the CAPS went out; otherwise on to the next transport at
+            // once, as QUIC's datagrams could not leave either.
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let _ = d.caps_out.send((t.addr, peer, Some(tx)));
+            if !rx.await.unwrap_or(false) {
+                let plan =
+                    order(state(&t.dial), peer_known, false, utp_ok, true).unwrap_or_default();
+                return natt_dial_in_order(&t, plan).await;
+            }
             for i in 0..CAPS_SENDS {
-                let _ = d.caps_out.send((t.addr, peer));
+                if i > 0 {
+                    let _ = d.caps_out.send((t.addr, peer, None));
+                }
                 tokio::time::sleep(CAPS_EVERY).await;
                 if state(&t.dial) != Quic::Unknown || i + 1 == CAPS_SENDS {
                     break;
@@ -704,7 +727,7 @@ async fn natt_dial_utp_first(
         let mut sent = 0;
         loop {
             if sent < CAPS_SENDS {
-                let _ = d.caps_out.send((t.addr, peer));
+                let _ = d.caps_out.send((t.addr, peer, None));
                 sent += 1;
             }
             tokio::time::sleep(if sent < CAPS_SENDS {

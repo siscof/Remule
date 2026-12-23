@@ -174,7 +174,15 @@ pub struct Uploader {
     /// When we last asked each IP for a direct UDP callback: a peer takes
     /// one from us every three minutes (aMule-org #2574).
     direct_asks: HashMap<std::net::Ipv4Addr, Instant>,
+    /// The download side's Kad buddy routes of its sources.
+    buddy_routes: HashMap<Md4Hash, (crate::download_queue::BuddyRoute, Md4Hash)>,
+    /// When we last sent a callback request to each buddy IP: eMule's
+    /// buddies take one from an IP a minute.
+    buddy_asks: HashMap<std::net::Ipv4Addr, Instant>,
 }
+
+/// A Kad callback request to the same buddy IP at most this often.
+const BUDDY_ASK_EVERY: Duration = Duration::from_secs(65);
 
 /// A peer takes one `OP_DIRECTCALLBACKREQ` from an IP every this often.
 const DIRECT_CALLBACK_THROTTLE: Duration = Duration::from_secs(3 * 60);
@@ -255,6 +263,8 @@ impl Uploader {
             see_shares: SEE_SHARES_NOBODY,
             friends: Default::default(),
             direct_asks: HashMap::new(),
+            buddy_routes: HashMap::new(),
+            buddy_asks: HashMap::new(),
         }
     }
 
@@ -306,6 +316,15 @@ impl Uploader {
     /// The peers we download from now, by user hash.
     pub fn set_downloading(&mut self, peers: HashSet<Md4Hash>) {
         self.downloading = peers;
+    }
+
+    /// The download side's Kad buddy routes, by user hash, with the file
+    /// each is a source of ([`crate::DownloadQueue::buddy_routes`]).
+    pub fn set_buddy_routes(
+        &mut self,
+        routes: HashMap<Md4Hash, (crate::download_queue::BuddyRoute, Md4Hash)>,
+    ) {
+        self.buddy_routes = routes;
     }
 
     /// `CheckForAggressive`, then `IsBanned`: an upload request from
@@ -1725,6 +1744,8 @@ impl Uploader {
                     });
                     if let (true, Some(low_id)) = (high_id, low_id) {
                         out.push(Action::Report(Report::CallbackRequest { low_id }));
+                    } else if let Some(a) = self.buddy_callback_ask(user, now) {
+                        out.push(a);
                     }
                 }
             }
@@ -1767,6 +1788,43 @@ impl Uploader {
             to: SocketAddrV4::new(v4, hello.kad_port),
             payload: req.to_datagram(0),
             obfuscate_for: crypt_udp.then_some(user),
+        }))
+    }
+
+    /// `KADEMLIA_CALLBACK_REQ` to a waiting LowID's Kad buddy, when we
+    /// also download from it and so know its buddy (aMule-org #2583): for
+    /// the file it is our source of, which it shares, so it connects to
+    /// us. We must be reachable; one to a buddy IP every 65 s.
+    fn buddy_callback_ask(&mut self, user: Md4Hash, now: Instant) -> Option<Action> {
+        if self.ours.id < 0x0100_0000 {
+            return None;
+        }
+        let (route, file) = *self.buddy_routes.get(&user)?;
+        let ip = *route.kad.ip();
+        self.buddy_asks
+            .retain(|_, t| now.saturating_duration_since(*t) < BUDDY_ASK_EVERY);
+        if self.buddy_asks.contains_key(&ip) {
+            return None;
+        }
+        self.buddy_asks.insert(ip, now);
+        use crate::obfuscation::bits;
+        let m = self.ours.misc2.unwrap_or_default();
+        let bit = |on: bool, b: u8| if on { b } else { 0 };
+        let req = ed2k_kad::packets::KadPacket::CallbackReq {
+            buddy_id: route.id,
+            file: ed2k_types::UInt128::from_be_bytes(file.0),
+            tcp_port: self.ours.port,
+            requester: ed2k_types::kad::CallbackRequester::new(
+                bit(m.supports_crypt, bits::SUPPORTED)
+                    | bit(m.requests_crypt, bits::REQUESTED)
+                    | bit(m.requires_crypt, bits::REQUIRED),
+                self.ours.user_hash,
+            ),
+        };
+        Some(Action::SendUdp(UdpOut {
+            to: route.kad,
+            payload: req.to_datagram(),
+            obfuscate_for: None,
         }))
     }
 

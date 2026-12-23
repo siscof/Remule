@@ -1337,6 +1337,16 @@ impl DownloadQueue {
             .collect()
     }
 
+    /// The Kad buddy route of each firewalled source we know the user hash
+    /// of, and the file it is a source of: how the upload side can have a
+    /// queued LowID call us (aMule-org #2583).
+    pub fn buddy_routes(&self) -> HashMap<Md4Hash, (BuddyRoute, Md4Hash)> {
+        self.sources
+            .values()
+            .filter_map(|s| Some((s.endpoint.user_hash?, (s.endpoint.buddy?, s.file))))
+            .collect()
+    }
+
     pub fn config(&self) -> &QueueConfig {
         &self.config
     }

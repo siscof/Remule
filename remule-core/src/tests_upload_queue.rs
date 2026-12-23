@@ -1001,6 +1001,63 @@ fn a_buddy_callback_with_the_requester_s_hash_is_dialled_obfuscated() {
     }
 }
 
+/// A LowID waiting peer we also download from, with no direct callback and
+/// not on our server, is asked through its Kad buddy when its turn comes,
+/// for the file it is our source of; its buddy IP not again within 65 s
+/// (aMule-org #2583).
+#[test]
+fn a_lowid_waiter_we_download_from_is_called_back_through_its_buddy() {
+    use crate::download_queue::{Action, BuddyRoute};
+    use ed2k_kad::packets::KadPacket;
+
+    let dir = TempDir::new("upload-buddy-callback");
+    let (mut up, mut d, _, now) = callback_setup(&dir);
+    let mut hello = downloader_hello();
+    hello.id = 5;
+    queue_then_go_idle_as(&mut up, &mut d, hello, now);
+    let route = BuddyRoute {
+        kad: std::net::SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4672),
+        id: ed2k_types::UInt128::new(0x0102),
+    };
+    let theirs = Md4Hash([0x44; 16]);
+    up.set_buddy_routes([(Md4Hash([0x11; 16]), (route, theirs))].into());
+    up.queue_mut().ended(&Md4Hash([1; 16]));
+    let asks = |a: &[Action]| {
+        a.iter()
+            .filter_map(|a| match a {
+                Action::SendUdp(u) => match KadPacket::parse(&u.payload) {
+                    Ok(KadPacket::CallbackReq {
+                        buddy_id,
+                        file,
+                        tcp_port,
+                        requester,
+                    }) => Some((
+                        u.to,
+                        buddy_id,
+                        file,
+                        tcp_port,
+                        requester.map(|r| r.user_hash),
+                    )),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let a = up.tick(now + Duration::from_secs(45), &mut || 7);
+    assert_eq!(
+        asks(&a),
+        [(
+            route.kad,
+            route.id,
+            ed2k_types::UInt128::from_be_bytes(theirs.0),
+            4662,
+            Some(Md4Hash([0x22; 16]))
+        )],
+        "{a:?}"
+    );
+}
+
 #[test]
 fn a_waiting_peer_is_called_back_when_a_slot_frees() {
     use crate::download_queue::{Action, Report};

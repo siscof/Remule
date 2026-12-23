@@ -1019,6 +1019,7 @@ pub async fn run_with(
                 let mut a = queue.tick(now);
                 if let Some(up) = uploader.as_mut() {
                     up.set_downloading(queue.downloading_from());
+                    up.set_buddy_routes(queue.buddy_routes());
                     // The downloads' checked parts, given as aMule gives
                     // its part files.
                     let partial = queue.partial_shares();

@@ -4927,11 +4927,38 @@ impl App {
                 .on_hover_text(
                     "Hide the files rated \"Invalid / Corrupt / Fake\", by us or in a Kad note",
                 );
-            if invert.changed() || known.changed() || fake.changed() {
+            // `Result filters` (aMule-org #2993): a Kad search does not
+            // tell complete sources.
+            let complete = ui
+                .add_enabled(
+                    self.search.kind != model::SearchKind::Kad,
+                    egui::Checkbox::new(&mut self.results_complete_only, "Only complete"),
+                )
+                .on_hover_text("Only the files with a complete source");
+            let programs = ui
+                .checkbox(&mut self.results_hide_programs, "Hide programs")
+                .on_hover_text("Hide programs, also when only another name is one");
+            if invert.changed()
+                || known.changed()
+                || fake.changed()
+                || complete.changed()
+                || programs.changed()
+            {
                 self.queued_here.clear();
             }
         });
         ui.separator();
+        // A row a filter hides is not selected: Download takes only what
+        // can be seen (aMule-org #2993).
+        if !self.search_table.selected.is_empty() {
+            let shown: std::collections::BTreeSet<u64> = self
+                .search_results
+                .iter()
+                .filter(|r| self.result_shown(r))
+                .map(|r| u64::from(r.ecid))
+                .collect();
+            self.search_table.selected.retain(|id| shown.contains(id));
+        }
 
         fn sr_id(r: &SearchResult) -> u64 {
             u64::from(r.ecid)
@@ -5313,6 +5340,10 @@ impl App {
         ) && !(self.results_hide_fake
             && !self.queued_here.contains(&r.hash)
             && reported_fake(r, &self.search_results))
+            && !(self.results_complete_only
+                && self.search.kind != model::SearchKind::Kad
+                && root_of(r, &self.search_results).complete_sources == 0)
+            && !(self.results_hide_programs && named_program(r, &self.search_results))
     }
 
     fn download(&mut self, hashes: Vec<model::Hash>) {
@@ -6092,11 +6123,27 @@ fn result_passes(filter: &str, invert: bool, hide_known: bool, r: &SearchResult)
 /// result, so a group is hidden whole) is rated 1, "Invalid / Corrupt /
 /// Fake", or a Kad note on it is.
 fn reported_fake(r: &SearchResult, results: &[SearchResult]) -> bool {
-    let root = r
-        .parent
-        .and_then(|p| results.iter().find(|x| x.ecid == p))
-        .unwrap_or(r);
+    let root = root_of(r, results);
     root.rating == 1 || root.comments.iter().any(|c| c.rating == 1)
+}
+
+/// The result a name is another name of, or the result itself.
+fn root_of<'a>(r: &'a SearchResult, results: &'a [SearchResult]) -> &'a SearchResult {
+    r.parent
+        .and_then(|p| results.iter().find(|x| x.ecid == p))
+        .unwrap_or(r)
+}
+
+/// aMule-org #2993's "Hide programs": the file, or any other name of it,
+/// has a program's suffix.
+fn named_program(r: &SearchResult, results: &[SearchResult]) -> bool {
+    use ed2k_types::tags::FileType;
+    let root = root_of(r, results);
+    let program = |x: &SearchResult| FileType::of_name(&x.name) == Some(FileType::Program);
+    program(root)
+        || results
+            .iter()
+            .any(|x| x.parent == Some(root.ecid) && program(x))
 }
 
 /// A search result's colour, as aMule's search list has it: green for a
@@ -6903,7 +6950,26 @@ mod result_colour_tests {
 
 #[cfg(test)]
 mod result_filter_tests {
-    use super::{reported_fake, result_passes};
+    use super::{named_program, reported_fake, result_passes};
+
+    /// aMule-org #2993: a program hidden by any of its names.
+    #[test]
+    fn programs_hidden_by_any_name() {
+        let r = |ecid, name: &str, parent| SearchResult {
+            ecid,
+            name: name.into(),
+            parent,
+            ..Default::default()
+        };
+        let results = vec![
+            r(1, "movie.mp4", None),
+            r(2, "movie.mp4.exe", Some(1)),
+            r(3, "song.mp3", None),
+        ];
+        assert!(named_program(&results[0], &results), "another name is one");
+        assert!(named_program(&results[1], &results));
+        assert!(!named_program(&results[2], &results));
+    }
     use remule_ec::model::{FileComment, SearchResult};
 
     /// A file rated fake, by us or in a Kad note, is hidden with its

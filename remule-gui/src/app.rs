@@ -755,6 +755,10 @@ pub struct App {
     /// Hide the results reported as fake (aMule-org #2997); kept across
     /// searches.
     pub results_hide_fake: bool,
+    /// Only the results with a complete source (aMule-org #2993).
+    pub results_complete_only: bool,
+    /// Hide the programs, by any of their names (aMule-org #2993).
+    pub results_hide_programs: bool,
     /// The results queued from the list since the filter was last set:
     /// still shown while known files are hidden, as aMule keeps them.
     pub queued_here: std::collections::HashSet<remule_ec::model::Hash>,
@@ -1095,6 +1099,8 @@ impl App {
             results_invert: false,
             results_hide_known: false,
             results_hide_fake: false,
+            results_complete_only: false,
+            results_hide_programs: false,
             queued_here: Default::default(),
             keys_free: true,
             search_category: 0,

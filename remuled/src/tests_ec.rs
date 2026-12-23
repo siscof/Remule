@@ -1587,6 +1587,7 @@ pub(crate) fn buddy_status() -> ec::BuddyStatus {
             requests_refused_full: 14,
             requests_refused_same_ip: 58,
             requests_rate_limited: 15,
+            requests_natt: 61,
             callbacks_rate_limited: 16,
             callback_requests_peak: 17,
             searches: 18,

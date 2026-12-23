@@ -135,6 +135,7 @@ pub fn add_kad_buddy(a: &mut ed2k_kad::node::BuddyStats, b: &ed2k_kad::node::Bud
     a.requests_refused_full += b.requests_refused_full;
     a.requests_refused_same_ip += b.requests_refused_same_ip;
     a.requests_rate_limited += b.requests_rate_limited;
+    a.requests_natt += b.requests_natt;
     a.callbacks_rate_limited += b.callbacks_rate_limited;
     a.callback_requests_peak = a.callback_requests_peak.max(b.callback_requests_peak);
     a.searches += b.searches;

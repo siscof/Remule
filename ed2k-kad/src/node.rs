@@ -294,6 +294,9 @@ pub struct BuddyStats {
     pub requests_refused_same_ip: u64,
     /// Dropped by the flood protection.
     pub requests_rate_limited: u64,
+    /// From a node declaring NAT-T transports, while we are open
+    /// (`requestsNatT`, `IsNatTCapableRequest`).
+    pub requests_natt: u64,
     /// `KADEMLIA_CALLBACK_REQ` dropped by the flood protection.
     pub callbacks_rate_limited: u64,
     /// The most `KADEMLIA_CALLBACK_REQ` from one IP within a minute
@@ -2103,6 +2106,9 @@ impl Kad {
                 if self.is_firewalled(now) || self.udp_firewalled(now) {
                     self.stats.buddy.requests_refused_firewalled += 1;
                     return;
+                }
+                if connect_options.unwrap_or(0) & 0xC0 != 0 {
+                    self.stats.buddy.requests_natt += 1;
                 }
                 if self.serving_buddy {
                     self.stats.buddy.requests_refused_full += 1;

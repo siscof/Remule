@@ -1203,6 +1203,22 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
     diagnostics.children.push(routes);
     root.children.push(diagnostics);
 
+    // `kadBuddyRows`' NAT-T requests, after the refused ones; made after
+    // every node aMule numbered, so their IDs stay aMule's.
+    let natt = ids.node(
+        "Buddy Requests From NAT-T Nodes: %llu",
+        Some("kad_buddies_requests_natt"),
+        vec![value(d.buddy.kad.requests_natt)],
+    );
+    if let Some(serving) = find_node(&mut root, "kad_buddies_serving") {
+        let at = serving
+            .children
+            .iter()
+            .position(|c| c.key == Some("kad_buddies_requests_refused"))
+            .map_or(serving.children.len(), |i| i + 1);
+        serving.children.insert(at, natt);
+    }
+
     ids.number_new(&mut root);
     root.tag(cap.wrapping_sub(1)).expect("the root is visible")
 }

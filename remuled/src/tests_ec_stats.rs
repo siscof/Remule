@@ -106,7 +106,8 @@ fn the_tree_is_amules_nodes_in_amules_order() {
         ]
     );
     assert_eq!(nodes(find(&t, "kad_receiver_keys").unwrap()).len(), 7);
-    assert_eq!(nodes(find(&t, "kad_buddies_serving").unwrap()).len(), 15);
+    // aMule-org's 16, the NAT-T requests among them.
+    assert_eq!(nodes(find(&t, "kad_buddies_serving").unwrap()).len(), 16);
     assert_eq!(nodes(find(&t, "kad_buddies_own").unwrap()).len(), 10);
     // Averages over nothing, and the time since a first transfer that
     // never happened, are hidden.
@@ -581,6 +582,7 @@ fn kad_buddies_are_counted() {
         ("kad_buddies_offers_sent", 12, plain),
         ("kad_buddies_requests_refused", 13 + 14 + 58, plain),
         ("kad_buddies_requests_rate_limited", 15, plain),
+        ("kad_buddies_requests_natt", 61, plain),
         ("kad_buddies_offers_unused", 31 + 32 + 59 + 60, plain),
         ("kad_buddies_served_started", 33, plain),
         ("kad_buddies_served_timed_out", 35, plain),
@@ -609,6 +611,22 @@ fn kad_buddies_are_counted() {
         let v = val(find(&t, key).unwrap());
         assert_eq!((v.as_int(), typ(v)), (want, ty), "{key}");
     }
+    // The NAT-T requests come after the refused ones, as aMule-org's
+    // `kadBuddyRows` has them.
+    let serving = find(&t, "kad_buddies_serving").unwrap();
+    let keys: Vec<String> = nodes(serving)
+        .iter()
+        .take(6)
+        .map(|c| c.child_str(EC_TAG_STAT_NODE_KEY))
+        .collect();
+    assert_eq!(
+        keys[3..],
+        [
+            "kad_buddies_requests_refused",
+            "kad_buddies_requests_natt",
+            "kad_buddies_requests_rate_limited"
+        ]
+    );
 }
 
 /// A stopped Kad node's buddy counts are added to the running one's; the

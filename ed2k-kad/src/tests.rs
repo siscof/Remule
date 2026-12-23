@@ -1536,6 +1536,17 @@ fn a_firewalled_node_finds_a_buddy() {
     let out = net.nodes[5].handle(at, &req(0x44).to_datagram(), net.now);
     assert_eq!(out.send.len(), 1);
     assert_eq!(net.nodes[5].stats.buddy.requests_offered, 2);
+    // One declaring a NAT-T transport is counted as such (`requestsNatT`).
+    assert_eq!(net.nodes[5].stats.buddy.requests_natt, 0);
+    let natt = KadPacket::FindBuddyReq {
+        buddy_id: UInt128::new(5),
+        user_hash: UInt128::from_be_bytes([0x44; 16]),
+        tcp_port: 7,
+        connect_options: Some(0x80),
+    };
+    net.now += 600;
+    net.nodes[5].handle(at, &natt.to_datagram(), net.now);
+    assert_eq!(net.nodes[5].stats.buddy.requests_natt, 1);
 }
 
 /// `KADEMLIA_CALLBACK_REQ` with the requester's fields (aMule-org #2952):

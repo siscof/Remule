@@ -251,14 +251,15 @@ mod tests {
     #[test]
     fn a_real_folder_is_stat_ed() {
         let tmp = std::env::temp_dir();
-        assert_eq!(stamp(&tmp), stamp(&tmp));
         assert!(stamp(&tmp).is_some());
         assert!(stamp(Path::new("/remuled-no-such-folder")).is_none());
-        // A folder made again at its path is another folder.
+        // A folder of our own, which nothing else changes meanwhile.
         let d = tmp.join(format!("remuled-dir-watch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir(&d).unwrap();
         let first = stamp(&d).unwrap();
+        assert_eq!(stamp(&d), Some(first), "the same folder");
+        // A folder made again at its path is another folder.
         std::fs::rename(&d, d.with_extension("old")).unwrap();
         std::fs::create_dir(&d).unwrap();
         let again = stamp(&d).unwrap();

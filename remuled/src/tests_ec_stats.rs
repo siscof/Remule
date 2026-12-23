@@ -354,9 +354,12 @@ fn clients_and_source_origins_are_counted() {
         ],
         found_sources: 4,
         source_origins: vec![(1, 3), (3, 1), (4, 0), (6, 0)],
+        sources_gained_origin: 2,
         ..Default::default()
     };
     let t = tree(&d, 0);
+    // aMule-org #2501: beside Found Sources, not among its children.
+    assert_eq!(val(find(&t, "sources_gained_origin").unwrap()).as_int(), 2);
     let clients = find(&t, "clients").unwrap();
     assert_eq!(
         labels(clients),

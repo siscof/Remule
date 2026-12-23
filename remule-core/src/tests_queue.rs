@@ -5068,4 +5068,8 @@ fn a_source_remembers_every_channel_it_was_seen_on() {
     assert_eq!(p.origin, Origin::Server, "the first channel");
     assert_eq!(p.origins, Origin::Server.bit() | Origin::Kad.bit());
     assert_eq!(p.origins, 0b1010, "bits 1 (local server) and 3 (Kad)");
+    // aMule-org #2501: one source gained another channel, once.
+    assert_eq!(q.stats().gained_origin, 1);
+    q.add_source(h.ed2k, ep, Origin::SourceExchange, now);
+    assert_eq!(q.stats().gained_origin, 2);
 }

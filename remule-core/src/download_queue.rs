@@ -1253,6 +1253,9 @@ pub struct QueueStats {
     /// The sources by where they were found (`AddSourceOrigin`): server,
     /// Kad, source exchange, given by hand (a link), source seeds.
     pub by_origin: [usize; 5],
+    /// Sources this session that turned up on a channel beyond the one
+    /// they were first seen on (aMule-org #2501, `AdoptSourceOrigins`).
+    pub gained_origin: u64,
 }
 
 /// The queue.
@@ -1263,6 +1266,8 @@ pub struct DownloadQueue {
     /// and the connections we asked (aMule-org #2573).
     public_ip_votes: crate::public_ip::PublicIpVotes,
     ip_asked: std::collections::HashSet<ConnId>,
+    /// [`QueueStats::gained_origin`].
+    gained_origin: u64,
     /// When each peer last had its source request answered or refused as
     /// too soon (`GetLastSrcReqTime`).
     src_requests: HashMap<Md4Hash, Instant>,
@@ -1380,6 +1385,7 @@ impl DownloadQueue {
             config,
             public_ip_votes: Default::default(),
             ip_asked: Default::default(),
+            gained_origin: 0,
             crypt_reasks: Vec::new(),
             src_requests: HashMap::new(),
             server_callbacks: Vec::new(),
@@ -2747,6 +2753,7 @@ impl DownloadQueue {
             connections: self.conns.len(),
             sources: self.sources.len(),
             by_origin,
+            gained_origin: self.gained_origin,
         }
     }
 
@@ -2844,8 +2851,12 @@ impl DownloadQueue {
             if s.endpoint.user_hash.is_none() {
                 s.endpoint.user_hash = ep.user_hash;
             }
-            // `AdoptSourceOrigins`: the copy kept was seen here too.
-            s.origins |= origin.bit();
+            // `AdoptSourceOrigins`: the copy kept was seen here too, a
+            // channel beyond its first counted (aMule-org #2501).
+            if s.origins & origin.bit() == 0 {
+                s.origins |= origin.bit();
+                self.gained_origin += 1;
+            }
             s.endpoint.crypt |= ep.crypt;
             // A Kad result is the only source of a buddy route: the copy
             // kept takes what it lacks from it (aMule-org #2462), so a

@@ -68,6 +68,9 @@ pub struct TreeData {
     pub found_sources: u64,
     /// The sources by origin (`SF_*`, count).
     pub source_origins: Vec<(u8, u64)>,
+    /// Sources that turned up on another channel this session
+    /// (aMule-org #2501).
+    pub sources_gained_origin: u64,
     /// Every client's software and version.
     pub clients: Vec<ClientSoft>,
     /// Sources sending us data.
@@ -193,6 +196,14 @@ impl Ids {
             self.number_new(c);
         }
     }
+}
+
+/// The node named `key`, anywhere under `n`.
+fn find_node<'a>(n: &'a mut Node, key: &str) -> Option<&'a mut Node> {
+    if n.key == Some(key) {
+        return Some(n);
+    }
+    n.children.iter_mut().find_map(|c| find_node(c, key))
 }
 
 fn value(v: u64) -> Tag {
@@ -1034,6 +1045,24 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
     buddies.children = vec![serving, own];
     root.children.push(buddies);
 
+    // A server source that a peer's source exchange also lists, a Kad
+    // source our server then offers... (aMule-org #2501): beside Found
+    // Sources, whose children partition its count. Made after every node
+    // aMule has, so their IDs stay aMule's.
+    let gained = ids.node(
+        "Sources That Gained Another Origin: %s",
+        Some("sources_gained_origin"),
+        counter(d.sources_gained_origin),
+    );
+    if let Some(downloads) = find_node(&mut root, "downloads") {
+        let at = downloads
+            .children
+            .iter()
+            .position(|c| c.key == Some("found_sources"))
+            .map_or(downloads.children.len(), |i| i + 1);
+        downloads.children.insert(at, gained);
+    }
+
     ids.number_new(&mut root);
     root.tag(cap.wrapping_sub(1)).expect("the root is visible")
 }
@@ -1123,6 +1152,7 @@ impl TreeTrack {
             upload_time_total: now.upload_sessions.upload_secs,
             found_sources: now.found_sources,
             source_origins: now.source_origins,
+            sources_gained_origin: now.sources_gained_origin,
             clients: now.clients,
             active_downloads: now.active_downloads,
             clients_filtered: now.clients_filtered,
@@ -1188,6 +1218,8 @@ pub struct Moment {
     pub found_sources: u64,
     /// The sources by origin (`SF_*`, count).
     pub source_origins: Vec<(u8, u64)>,
+    /// Sources that turned up on another channel this session.
+    pub sources_gained_origin: u64,
     /// Every client: its software and version (`AddKnownClient`, or
     /// `AddUnknownClient` for `SO_UNKNOWN`).
     pub clients: Vec<ClientSoft>,

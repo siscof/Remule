@@ -248,6 +248,8 @@ pub struct Status {
     pub sources_gained_origin: u64,
     /// The source requests peers sent us (aMule-org #2500).
     pub source_exchange: remule_core::download_queue::SxStats,
+    /// How sources were reached past a failed route (aMule-org #2491).
+    pub source_routes: remule_core::download_queue::RouteStats,
     pub upload_queue: u32,
     pub banned: u32,
     /// The Kad requests that carried the receiver key we gave, and not,

@@ -214,6 +214,7 @@ fn busy() -> Status {
         source_origins: Vec::new(),
         sources_gained_origin: 0,
         source_exchange: Default::default(),
+        source_routes: Default::default(),
         upload_queue: 0,
         banned: 0,
         kad_receiver_keys: Default::default(),

@@ -389,6 +389,10 @@ fn clients_and_source_origins_are_counted() {
     let x = find(&t, "source_exchange").unwrap();
     assert_eq!(labels(x).len(), 10);
     assert_eq!(labels(x)[0], "Requests Received: %s");
+    // aMule-org #2491: and how sources were reached past a failed route.
+    let r = find(&t, "source_routes").unwrap();
+    assert_eq!(labels(r).len(), 4);
+    assert_eq!(labels(r)[0], "Next Route Tried After a Failed One: %s");
     assert_eq!(
         val(find(&t, "source_exchange_too_soon").unwrap()).as_int(),
         0

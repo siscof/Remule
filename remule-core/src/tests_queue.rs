@@ -1870,6 +1870,14 @@ fn a_known_source_takes_the_buddy_of_its_kad_copy() {
     w.tick_until(40, |w| asked(w).len() >= 3);
     let to = asked(&w);
     assert_eq!(&to[..3], [route(7).kad, route(7).kad, route(8).kad]);
+    // aMule-org #2491: one copy added the route, one was kept as a
+    // fallback, and that fallback was the next route tried.
+    let r = w.q.stats().routes;
+    assert_eq!(
+        (r.merge_took_route, r.merge_kept_fallback, r.next_route),
+        (1, 1, 1)
+    );
+    assert_eq!(r.reached_after_failure, 0);
 }
 
 /// No UDP reask without a UDP port of ours, or as a LowID (others cannot

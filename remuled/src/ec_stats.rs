@@ -75,6 +75,8 @@ pub struct TreeData {
     pub source_exchange: remule_core::download_queue::SxStats,
     /// What we published (aMule-org #2500).
     pub publishing: remule_core::publish::PublishStats,
+    /// How sources were reached past a failed route (aMule-org #2491).
+    pub source_routes: remule_core::download_queue::RouteStats,
     /// Every client's software and version.
     pub clients: Vec<ClientSoft>,
     /// Sources sending us data.
@@ -1166,6 +1168,39 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
             .push(ids.node(label, Some(key), counter(n)));
     }
     diagnostics.children.push(exchange);
+    // Source Contact Routes (aMule-org #2491): how sources were reached
+    // when a route failed, and what merged copies brought.
+    let mut routes = ids.node(
+        "Source Contact Routes (Session)",
+        Some("source_routes"),
+        Vec::new(),
+    );
+    let r = &d.source_routes;
+    for (label, key, n) in [
+        (
+            "Next Route Tried After a Failed One: %s",
+            "source_routes_next_route",
+            r.next_route,
+        ),
+        (
+            "Sources Reached After a Failed Route: %s",
+            "source_routes_reached_after_failure",
+            r.reached_after_failure,
+        ),
+        (
+            "Copies That Added a Route: %s",
+            "source_routes_merge_took_route",
+            r.merge_took_route,
+        ),
+        (
+            "Copies Kept Only as a Fallback: %s",
+            "source_routes_merge_kept_fallback",
+            r.merge_kept_fallback,
+        ),
+    ] {
+        routes.children.push(ids.node(label, Some(key), counter(n)));
+    }
+    diagnostics.children.push(routes);
     root.children.push(diagnostics);
 
     ids.number_new(&mut root);
@@ -1260,6 +1295,7 @@ impl TreeTrack {
             sources_gained_origin: now.sources_gained_origin,
             source_exchange: now.source_exchange,
             publishing: now.publishing,
+            source_routes: now.source_routes,
             clients: now.clients,
             active_downloads: now.active_downloads,
             clients_filtered: now.clients_filtered,
@@ -1331,6 +1367,8 @@ pub struct Moment {
     pub source_exchange: remule_core::download_queue::SxStats,
     /// What we published.
     pub publishing: remule_core::publish::PublishStats,
+    /// How sources were reached past a failed route.
+    pub source_routes: remule_core::download_queue::RouteStats,
     /// Every client: its software and version (`AddKnownClient`, or
     /// `AddUnknownClient` for `SO_UNKNOWN`).
     pub clients: Vec<ClientSoft>,

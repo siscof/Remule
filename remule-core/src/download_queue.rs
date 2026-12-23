@@ -1040,6 +1040,9 @@ struct Source {
     /// republish missed keep the old address for hours, so the last result
     /// does not replace a working route.
     fallback_buddy: Option<BuddyRoute>,
+    /// A callback through its route went unanswered since it was last
+    /// reached ([`RouteStats::reached_after_failure`]).
+    route_failed: bool,
     /// Hole punch rounds asked for a LowID source without a connection
     /// (`SourceRetryPolicy::LowToLowRoundDelay`).
     punch_rounds: u32,
@@ -1258,6 +1261,25 @@ pub struct QueueStats {
     pub gained_origin: u64,
     /// The source requests peers sent us this session.
     pub sx: SxStats,
+    /// How sources were reached when a contact route failed, and what
+    /// copies merged in brought (aMule-org #2491).
+    pub routes: RouteStats,
+}
+
+/// The statistics' Source Contact Routes (Session) node (aMule-org #2491).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RouteStats {
+    /// The fallback buddy tried once callbacks through the first went
+    /// unanswered in both layouts.
+    pub next_route: u64,
+    /// Sources that connected after a callback through their route went
+    /// unanswered.
+    pub reached_after_failure: u64,
+    /// Copies of a known source that gave it a route it lacked (a buddy,
+    /// a direct callback, a NAT-T route).
+    pub merge_took_route: u64,
+    /// Copies whose other buddy was kept only as a fallback.
+    pub merge_kept_fallback: u64,
 }
 
 /// The source requests peers sent us, and what they got (aMule-org #2500,
@@ -1297,6 +1319,8 @@ pub struct DownloadQueue {
     gained_origin: u64,
     /// [`QueueStats::sx`].
     sx: SxStats,
+    /// [`QueueStats::routes`].
+    routes: RouteStats,
     /// When each peer last had its source request answered or refused as
     /// too soon (`GetLastSrcReqTime`).
     src_requests: HashMap<Md4Hash, Instant>,
@@ -1416,6 +1440,7 @@ impl DownloadQueue {
             ip_asked: Default::default(),
             gained_origin: 0,
             sx: SxStats::default(),
+            routes: RouteStats::default(),
             crypt_reasks: Vec::new(),
             src_requests: HashMap::new(),
             server_callbacks: Vec::new(),
@@ -2785,6 +2810,7 @@ impl DownloadQueue {
             by_origin,
             gained_origin: self.gained_origin,
             sx: self.sx,
+            routes: self.routes,
         }
     }
 
@@ -2893,17 +2919,29 @@ impl DownloadQueue {
             // kept takes what it lacks from it (aMule-org #2462), so a
             // source known from a server or source exchange keeps its
             // queue place through its buddy.
+            // Counted as the statistics' Source Contact Routes do
+            // (aMule-org #2491).
+            let mut took = false;
             match (s.endpoint.buddy, ep.buddy) {
-                (None, b) => s.endpoint.buddy = b,
-                (Some(kept), Some(b)) if kept.kad != b.kad => s.fallback_buddy = Some(b),
+                (None, Some(b)) => {
+                    s.endpoint.buddy = Some(b);
+                    took = true;
+                }
+                (Some(kept), Some(b)) if kept.kad != b.kad => {
+                    s.fallback_buddy = Some(b);
+                    self.routes.merge_kept_fallback += 1;
+                }
                 _ => {}
             }
-            if s.endpoint.direct_udp.is_none() {
+            if s.endpoint.direct_udp.is_none() && ep.direct_udp.is_some() {
                 s.endpoint.direct_udp = ep.direct_udp;
+                took = true;
             }
-            if s.endpoint.natt.is_none() {
+            if s.endpoint.natt.is_none() && ep.natt.is_some() {
                 s.endpoint.natt = ep.natt;
+                took = true;
             }
+            self.routes.merge_took_route += u64::from(took);
             return false;
         }
         // `IsDeadSource`: known to be dead or useless, for every download
@@ -2944,6 +2982,7 @@ impl DownloadQueue {
                 callback_other_layout: false,
                 callback_round: 0,
                 fallback_buddy: None,
+                route_failed: false,
                 punch_rounds: 0,
                 retry_at: None,
                 file_name: None,
@@ -3761,11 +3800,13 @@ impl DownloadQueue {
                 }
                 let s = self.sources.get_mut(&id).unwrap();
                 if s.callback_unanswered {
+                    s.route_failed = true;
                     s.callback_other_layout = !s.callback_other_layout;
                     // Both layouts tried: the other address, if one came.
                     if !s.callback_other_layout {
                         if let Some(f) = s.fallback_buddy.take() {
                             s.fallback_buddy = s.endpoint.buddy.replace(f);
+                            self.routes.next_route += 1;
                         }
                     }
                 }
@@ -4238,6 +4279,9 @@ impl DownloadQueue {
         s.state = SourceState::Connected;
         s.last_asked = Some(now);
         s.callback_unanswered = false;
+        if std::mem::take(&mut s.route_failed) {
+            self.routes.reached_after_failure += 1;
+        }
         s.callback_round = 0;
         if s.endpoint.buddy.is_some() {
             s.retry_at = None;

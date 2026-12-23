@@ -496,6 +496,8 @@ impl DownloaderConfig {
 #[derive(Debug)]
 enum NetEvent {
     Connected(ConnId),
+    /// A NAT-T dial came up over QUIC, ahead of its `Connected`.
+    OverQuic(ConnId),
     Packet(ConnId, Packet),
     Closed(ConnId),
 }
@@ -807,6 +809,9 @@ async fn conn_task(
         eprintln!("{a} {way}, {kind}, {carrier}");
     }
     if outgoing {
+        if carrier == "QUIC" {
+            let _ = events.send(NetEvent::OverQuic(conn));
+        }
         let _ = events.send(NetEvent::Connected(conn));
     }
     let hex = |p: &Packet| -> String {
@@ -1059,6 +1064,14 @@ pub async fn run_with(
                     }
                 }
                 match ev {
+                    // Its route names the transport that carried it.
+                    NetEvent::OverQuic(c) => {
+                        queue.over_quic(c);
+                        if let Some(up) = uploader.as_mut() {
+                            up.over_quic(c);
+                        }
+                        Vec::new()
+                    }
                     NetEvent::Connected(c) if buddies.owns(c) => buddies.connected(c, now),
                     NetEvent::Connected(c) if udp_checks.owns(c) => udp_checks.connected(c, now),
                     NetEvent::Connected(c) => match uploader.as_mut() {

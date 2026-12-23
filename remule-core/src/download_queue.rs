@@ -4183,6 +4183,18 @@ impl DownloadQueue {
     // ------------------------------------------------------ network in ---
 
     /// An outgoing connection is up: say hello.
+    /// A NAT-T dial of ours came up over QUIC: its connection route says
+    /// so, not uTP.
+    pub fn over_quic(&mut self, conn: ConnId) {
+        let Some(id) = self.conns.get(&conn).and_then(|c| c.source) else {
+            return;
+        };
+        if let Some(s) = self.sources.get_mut(&id) {
+            s.connection =
+                (s.connection & !connection_route::TRANSPORT_MASK) | connection_route::QUIC;
+        }
+    }
+
     pub fn connected(&mut self, conn: ConnId, now: Instant) -> Vec<Action> {
         let mut out = Vec::new();
         let Some(source) = self.conns.get(&conn).and_then(|c| c.source) else {

@@ -4312,6 +4312,14 @@ fn a_firewalled_kad_source_is_asked_for_a_rendezvous() {
             .find(|p| p.user_hash == Some(Md4Hash([0x66; 16])))
             .unwrap();
         assert_eq!(p.connection_route, cr::KAD_BUDDY_RENDEZVOUS | cr::UTP);
+        // Over QUIC when that carried it.
+        q.over_quic(first);
+        let p = q.source_peers();
+        let p = p
+            .iter()
+            .find(|p| p.user_hash == Some(Md4Hash([0x66; 16])))
+            .unwrap();
+        assert_eq!(p.connection_route, cr::KAD_BUDDY_RENDEZVOUS | cr::QUIC);
     }
     let moved: SocketAddr = "198.51.100.66:40000".parse().unwrap();
     let a = q.dial_kad_source(Md4Hash([0x66; 16]), moved, 0x01, now);

@@ -706,6 +706,15 @@ impl Uploader {
         self.peers.contains_key(&conn)
     }
 
+    /// A NAT-T dial of ours came up over QUIC: its connection route says
+    /// so, not uTP.
+    pub fn over_quic(&mut self, conn: ConnId) {
+        use crate::download_queue::connection_route as r;
+        if let Some(p) = self.peers.get_mut(&conn) {
+            p.connection = (p.connection & !r::TRANSPORT_MASK) | r::QUIC;
+        }
+    }
+
     /// The hello of the peer on `conn`, once it said it.
     pub fn peer_hello(&self, conn: ConnId) -> Option<&Hello> {
         self.peers.get(&conn)?.session.peer()

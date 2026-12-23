@@ -614,7 +614,12 @@ fn main() -> ExitCode {
     // ones come back with the arrows, and Tab completes the command word.
     let mut editor = if stdin.is_terminal() {
         rustyline::Editor::<CommandHelper, rustyline::history::MemHistory>::with_history(
-            rustyline::Config::builder().auto_add_history(false).build(),
+            // readline's: the common part of several matches, then
+            // the list at a second Tab.
+            rustyline::Config::builder()
+                .auto_add_history(false)
+                .completion_type(rustyline::CompletionType::List)
+                .build(),
             rustyline::history::MemHistory::new(),
         )
         .ok()

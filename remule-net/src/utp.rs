@@ -34,6 +34,12 @@ pub use librqbit_utp::UtpStream;
 /// gives up after about 21 s: resends at 3, 6 and 12 s).
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(21);
 
+/// A connected stream that hears nothing from its peer this long ends as
+/// a timeout (aMule-org #2942); libutp's 29 s keep-alive keeps a live peer
+/// under it. librqbit-utp's own default, 10 s, ended a quiet download
+/// stream between keep-alives.
+pub const SILENCE_TIMEOUT: Duration = Duration::from_secs(75);
+
 /// How many datagrams wait for the uTP layer before more are dropped (as
 /// a full socket buffer drops them).
 const INBOUND_QUEUE: usize = 1024;
@@ -271,6 +277,7 @@ impl UtpCarrier {
         };
         let opts = SocketOpts {
             link_mtu: std::num::NonZeroUsize::new(MAX_DATAGRAM + headers),
+            remote_inactivity_timeout: Some(SILENCE_TIMEOUT),
             ..Default::default()
         };
         let socket = UtpSocket::new_with_opts(transport, Env::default(), opts)

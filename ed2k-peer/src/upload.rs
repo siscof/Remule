@@ -443,6 +443,16 @@ impl UploadSession {
             && self.pending.contains(block)
     }
 
+    /// The slot moved to another stream of the same peer (aMule-org
+    /// #2686): what this one was asked is dropped, quietly, as the peer
+    /// asks on the other.
+    pub fn detach(&mut self) {
+        if self.state == UploadState::Uploading {
+            self.state = UploadState::Queued;
+        }
+        self.pending.clear();
+    }
+
     /// Take the slot back (`SendOutOfPartReqsAndAddToWaitingQueue`): the
     /// peer goes back to waiting.
     pub fn end_slot(&mut self) -> Packet {

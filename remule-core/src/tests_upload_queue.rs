@@ -2857,3 +2857,34 @@ fn a_connected_peer_is_browsed_over_its_connection() {
     assert!(!done.iter().any(|x| matches!(x, Action::Close { conn: 2 })));
     assert!(us.owns(2));
 }
+
+/// The peer asking on its other stream while the slot runs on ours: the
+/// slot moves there, the transfer on ours ends quietly, and ours closes
+/// a few seconds later unless the peer uses it again (aMule-org #2686).
+#[test]
+fn a_slot_taken_on_the_other_stream_ends_the_first() {
+    use crate::download_queue::Action;
+    let dir = TempDir::new("natt-slot-swap");
+    let (mut up, file, now) = two_streams(&dir);
+    let later = now + Duration::from_millis(500);
+    up.packet(5, ed2k_peer::packets::hash_set_request(file), later);
+    up.queue_mut().ended(&Md4Hash([1; 16]));
+    let a = up.tick(now + Duration::from_secs(1), &mut || 99);
+    assert_eq!(accepted_on(&a), [5], "{a:?}");
+    // It asks on its own stream.
+    let t = now + Duration::from_secs(2);
+    let a = up.packet(6, ed2k_peer::packets::start_upload_req(file), t);
+    assert_eq!(accepted_on(&a), [6], "{a:?}");
+    // Ours stays a moment, then closes.
+    let a = up.tick(t + Duration::from_secs(1), &mut || 99);
+    assert!(
+        !a.iter().any(|x| matches!(x, Action::Close { conn: 5 })),
+        "{a:?}"
+    );
+    let a = up.tick(t + crate::uploader::GIVEN_UP_GRACE, &mut || 99);
+    assert!(
+        a.iter().any(|x| matches!(x, Action::Close { conn: 5 })),
+        "{a:?}"
+    );
+    assert!(up.owns(6) && !up.owns(5));
+}

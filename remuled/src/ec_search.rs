@@ -120,9 +120,11 @@ pub struct SearchFile {
     pub parent: Option<u32>,
     /// Its media metadata, as the hit told it (`FT_MEDIA_*`).
     pub media: Media,
-    /// A Kad result's AICH root candidate and the node that told it
-    /// (`TAG_AICHHASH` on a Kad hit), for a download started from it.
-    pub kad_aich: Option<(ed2k_types::AichHash, std::net::Ipv4Addr)>,
+    /// What it tells of the file's AICH root: the Kad nodes' votes
+    /// (`TAG_AICHHASH` on a Kad hit) and a server's or browsed peer's
+    /// `FT_AICH_HASH`; a parent's holds its children's. Replayed into a
+    /// download started from it (aMule-org #1713, #1738).
+    pub aich: crate::aich_evidence::Evidence,
     /// Others' Kad notes of it (`m_kadNotes`), and those shown
     /// (`GetShownRatingAndComments`: `CommentFilter` applied).
     pub kad_notes: Vec<ed2k_kad::search::NoteResult>,
@@ -259,9 +261,7 @@ impl SearchFile {
                 self.clients.push(*c);
             }
         }
-        if self.kad_aich.is_none() {
-            self.kad_aich = o.kad_aich;
-        }
+        self.aich.merge(&o.aich);
     }
 
     /// `UpdateParent`: the counts of every child, the name of the one with
@@ -408,6 +408,8 @@ pub struct SearchList {
     /// The servers asked over UDP (`m_askedServers`): only their answers
     /// are taken.
     asked: HashSet<Ipv4Addr>,
+    /// The key ranking the Kad AICH witnesses of its results.
+    aich_key: crate::aich_evidence::Key,
 }
 
 /// The UDP sweep of a global search.
@@ -559,6 +561,9 @@ impl SearchList {
         // eD2k part's place.
         let keep_ed2k = plan.kind == Kind::Kad && self.ed2k_running;
         if !keep_ed2k {
+            // `StartNewSearch`: a new sampling key; an All Search's eD2k
+            // and Kad rows share it.
+            self.aich_key = crate::aich_evidence::new_key();
             self.kind = plan.kind;
             self.current = true;
             self.result_type = plan.result_type;
@@ -625,6 +630,8 @@ impl SearchList {
         }
         let parent = &mut self.results[i];
         f.parent = Some(parent.ecid);
+        // The group's evidence is every row's (`AddChild`).
+        parent.aich.merge(&f.aich);
         match parent.children.iter_mut().find(|c| c.name == f.name) {
             Some(c) => c.merge(&f),
             None => parent.children.push(f),
@@ -635,10 +642,16 @@ impl SearchList {
     /// The server's `OP_SEARCHRESULT`, then `LocalSearchEnd`: a local
     /// search ends, a global one goes on to the other servers.
     pub fn server_results(&mut self, results: Vec<SearchResult>) {
+        self.server_results_from(Ipv4Addr::UNSPECIFIED, results);
+    }
+
+    /// [`SearchList::server_results`] from the server at `from`, which
+    /// reported the roots the results carry.
+    pub fn server_results_from(&mut self, from: Ipv4Addr, results: Vec<SearchResult>) {
         if !self.ed2k_running {
             return;
         }
-        self.add_server_results(results);
+        self.add_server_results(from, results);
         if self.answer_due.take().is_some() {
             self.local_end();
         }
@@ -651,7 +664,7 @@ impl SearchList {
         if !self.current || self.kind == Kind::Kad || !self.asked.contains(&from) {
             return false;
         }
-        self.add_server_results(results);
+        self.add_server_results(from, results);
         true
     }
 
@@ -721,7 +734,7 @@ impl SearchList {
         None
     }
 
-    fn add_server_results(&mut self, results: Vec<SearchResult>) {
+    fn add_server_results(&mut self, from: Ipv4Addr, results: Vec<SearchResult>) {
         // `CSearchFile`: a source the server told is kept only when it is
         // a good address (not a LowID); a browse's is its peer, kept.
         let results = results.into_iter().map(|mut r| {
@@ -731,11 +744,12 @@ impl SearchList {
             }
             (String::new(), r)
         });
-        self.add_listed(results.collect());
+        self.add_listed(results.collect(), from);
     }
 
-    /// Results, each with the folder a browsed peer listed it in.
-    fn add_listed(&mut self, results: Vec<(String, SearchResult)>) {
+    /// Results, each with the folder a browsed peer listed it in; `from`
+    /// is the server or peer that told them.
+    fn add_listed(&mut self, results: Vec<(String, SearchResult)>, from: Ipv4Addr) {
         for (directory, r) in results {
             let ecid = self.ecid();
             let ip = Ipv4Addr::from(r.client_id.to_le_bytes());
@@ -769,7 +783,7 @@ impl SearchList {
                 clients,
                 children: Vec::new(),
                 parent: None,
-                kad_aich: None,
+                aich: crate::aich_evidence::Evidence::of_ed2k_tags(&r.tags, from),
                 kad_notes: Vec::new(),
                 notes_shown: Vec::new(),
                 kad_comment_searching: false,
@@ -807,7 +821,11 @@ impl SearchList {
             clients: Vec::new(),
             children: Vec::new(),
             parent: None,
-            kad_aich: k.aich.map(|h| (ed2k_types::AichHash(h), k.from)),
+            aich: crate::aich_evidence::Evidence::of_kad(
+                self.aich_key,
+                k.from,
+                k.aich.map(ed2k_types::AichHash),
+            ),
             kad_notes: Vec::new(),
             notes_shown: Vec::new(),
             kad_comment_searching: false,
@@ -1033,8 +1051,9 @@ pub struct ToDownload {
     pub name: String,
     pub size: u64,
     pub sources: Vec<SocketAddrV4>,
-    /// The Kad AICH root candidate, and the node that told it.
-    pub kad_aich: Option<(ed2k_types::AichHash, std::net::Ipv4Addr)>,
+    /// The AICH evidence of its group (`ApplyAICHEvidence` reads the
+    /// parent's): not the clicked row's alone.
+    pub aich: crate::aich_evidence::Evidence,
     /// The category asked for (`EC_TAG_PARTFILE_CAT`, read by name as
     /// `Get_EC_Response_Search_Results_Download` reads it); 0 the default.
     pub category: u32,
@@ -1222,7 +1241,7 @@ pub(crate) fn downloads(req: &Packet, list: &Searches) -> (Packet, Vec<ToDownloa
                 name: f.name.clone(),
                 size: f.size,
                 sources: f.clients.clone(),
-                kad_aich: f.kad_aich,
+                aich: list.group_of(f).aich.clone(),
                 category,
             }),
             None => all_found = false,
@@ -1332,6 +1351,16 @@ fn restored_result(
         _ => Count { ed2k: n, kad: 0 },
     };
     let ecid = crate::ec_shared::next_ecid();
+    let children: Vec<SearchFile> = r
+        .children
+        .iter()
+        .map(|c| restored_result(c, Some(ecid)))
+        .collect();
+    // Rebuilt from the rows: a parent's holds its children's.
+    let mut aich = crate::aich_evidence::Evidence::of_ed2k_tags(&r.tags, Ipv4Addr::UNSPECIFIED);
+    for c in &children {
+        aich.merge(&c.aich);
+    }
     SearchFile {
         ecid,
         hash: r.hash,
@@ -1345,14 +1374,10 @@ fn restored_result(
             .iter()
             .map(|c| SocketAddrV4::new(Ipv4Addr::from(c.ip.to_le_bytes()), c.port))
             .collect(),
-        children: r
-            .children
-            .iter()
-            .map(|c| restored_result(c, Some(ecid)))
-            .collect(),
+        children,
         parent,
         media: Media::of_tags(&r.tags),
-        kad_aich: None,
+        aich,
         kad_notes: Vec::new(),
         notes_shown: Vec::new(),
         kad_comment_searching: false,
@@ -1373,6 +1398,15 @@ fn stored_result(f: &SearchFile, kind: Kind) -> ed2k_formats::stored_searches::S
     }
     r.rating = f.rating as i8;
     r.tags = f.media.file_tags();
+    // A row's reported root; a parent's comes back from its children.
+    if let (crate::aich_evidence::Ed2kRoot::Set { root, .. }, true) =
+        (f.aich.ed2k, f.children.is_empty())
+    {
+        r.tags.push(ed2k_codec::Tag::string(
+            ed2k_types::tags::FileTag::AichHash as u8,
+            root.to_string().as_str(),
+        ));
+    }
     r.kademlia = kind == Kind::Kad || (f.sources.ed2k == 0 && f.sources.kad != 0);
     r.directory = f.directory.clone();
     if let Some((id, port)) = f.client {
@@ -1526,7 +1560,7 @@ impl Searches {
             f.client_id = u32::from_le_bytes(from.ip().octets());
             f.client_port = from.port();
         }
-        s.list.add_listed(files);
+        s.list.add_listed(files, *from.ip());
     }
 
     /// A browse that got no list.
@@ -1587,9 +1621,14 @@ impl Searches {
 
     /// The server's answer, for the search whose eD2k part waits for it.
     pub fn server_results(&mut self, results: Vec<SearchResult>) {
+        self.server_results_from(Ipv4Addr::UNSPECIFIED, results);
+    }
+
+    /// [`Searches::server_results`] from the server at `from`.
+    pub fn server_results_from(&mut self, from: Ipv4Addr, results: Vec<SearchResult>) {
         self.dirty = true;
         if let Some(l) = self.all_mut().find(|l| l.ed2k_running()) {
-            l.server_results(results);
+            l.server_results_from(from, results);
         }
     }
 
@@ -2038,6 +2077,15 @@ impl Searches {
             }
             _ => (Packet::new(EC_OP_FAILED), None),
         }
+    }
+
+    /// The group a result is in: its parent, or itself.
+    pub(crate) fn group_of<'a>(&'a self, f: &'a SearchFile) -> &'a SearchFile {
+        let Some(p) = f.parent else { return f };
+        std::iter::once(&self.legacy)
+            .chain(self.by_id.iter().map(|s| &s.list))
+            .find_map(|l| l.results.iter().find(|r| r.ecid == p))
+            .unwrap_or(f)
     }
 
     /// `AddFileToDownloadByEcid` / `ByHash` over every search.

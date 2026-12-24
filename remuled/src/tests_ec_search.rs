@@ -186,18 +186,57 @@ fn results_merge_as_add_to_list_merges_them() {
     list.kad_result(8, keyword(6, "x.avi", 1));
     assert_eq!(list.results().len(), 1);
     assert_eq!(list.results()[0].sources.kad, 9);
-    // A Kad hit's AICH candidate is kept with the node that told it, the
-    // first one told.
+    // Each Kad hit's AICH candidate is a vote of the node's /20
+    // (aMule-org #1713); one told by no known node is none.
     let mut with_aich = keyword(5, "film.avi", 1);
     with_aich.aich = Some([3; 20]);
     with_aich.from = Ipv4Addr::new(10, 1, 2, 3);
+    list.kad_result(7, with_aich.clone());
+    with_aich.aich = Some([4; 20]);
+    with_aich.from = Ipv4Addr::new(20, 1, 2, 3);
     list.kad_result(7, with_aich);
     let mut other = keyword(5, "film.avi", 1);
-    other.aich = Some([4; 20]);
+    other.aich = Some([5; 20]);
+    other.from = Ipv4Addr::UNSPECIFIED;
     list.kad_result(7, other);
+    let votes = list.results()[0].aich.kad.votes();
+    assert_eq!(votes.len(), 2);
+    assert!(votes.contains(&(
+        ed2k_hash::aich::signing_key_v4(Ipv4Addr::new(10, 1, 2, 3)),
+        ed2k_types::AichHash([3; 20])
+    )));
+}
+
+/// A server's `FT_AICH_HASH` is the result's reported root; a group's
+/// evidence is every row's, and what a download takes (aMule-org #1738).
+#[test]
+fn a_group_holds_the_aich_evidence_of_every_row() {
+    use crate::aich_evidence::Ed2kRoot;
+    let root = ed2k_types::AichHash([9; 20]);
+    let mut list = SearchList::default();
+    let plan = list
+        .plan(Kind::Local, &SearchParams::new("film"), ED2K)
+        .unwrap();
+    list.begin(&plan, None, Instant::now());
+    let mut a = result(1, "film.avi", 1000, 3, 0);
+    a.tags.push(ed2k_codec::Tag::string(
+        ed2k_types::tags::FileTag::AichHash as u8,
+        root.to_string().as_str(),
+    ));
+    let b = result(1, "film other.avi", 1000, 1, 0);
+    let server = Ipv4Addr::new(1, 2, 3, 4);
+    list.server_results_from(server, vec![b, a]);
+    let p = &list.results()[0];
+    assert_eq!(p.children.len(), 2);
+    assert_eq!(p.aich.ed2k, Ed2kRoot::Set { root, from: server });
+    // The row without the root, clicked: the group's is taken.
+    let child = p.children[0].clone();
+    let mut s = crate::ec_search::Searches::default();
+    s.insert_by_id(1, list);
+    assert_eq!(child.aich.ed2k, Ed2kRoot::None);
     assert_eq!(
-        list.results()[0].kad_aich,
-        Some((ed2k_types::AichHash([3; 20]), Ipv4Addr::new(10, 1, 2, 3)))
+        s.group_of(&child).aich.ed2k,
+        Ed2kRoot::Set { root, from: server }
     );
 }
 

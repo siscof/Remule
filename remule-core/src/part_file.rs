@@ -769,6 +769,23 @@ impl PartFile {
         self.dirty = true;
     }
 
+    /// `SetMasterHash(root, AICH_TRUSTED)`: a root a server or a browsed
+    /// peer reported, which no Kad vote disputes: trusted, not verified,
+    /// and not saved with the download. A verified root is never replaced.
+    pub fn trust_aich_root(&mut self, root: AichHash) {
+        if !matches!(
+            self.aich_status,
+            AichStatus::Empty | AichStatus::Untrusted | AichStatus::Trusted
+        ) {
+            return;
+        }
+        self.aich_status = AichStatus::Trusted;
+        if self.aich_root != Some(root) {
+            self.aich_root = Some(root);
+            self.aich_tree = None;
+        }
+    }
+
     /// `UntrustedHashReceived`: a source reported this AICH root. `key` is
     /// its subnet ([`aich::signing_key_v4`] or [`aich::signing_key_v6`]);
     /// `from_kad` for a root from a Kad search result. A verified root is

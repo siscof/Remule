@@ -1009,7 +1009,7 @@ fn add_link(
             hash: l.hash,
             size: l.size,
             aich: l.aich,
-            kad_aich: None,
+            evidence: Default::default(),
             sources,
             origin: Origin::Manual,
             part_hashes: l.part_hashes.clone(),
@@ -1025,9 +1025,8 @@ struct NewDownload<'a> {
     hash: Md4Hash,
     size: u64,
     aich: Option<ed2k_types::AichHash>,
-    /// A Kad search result's AICH root candidate, and the node that told
-    /// it: one vote for that root, not a verified one.
-    kad_aich: Option<(ed2k_types::AichHash, std::net::Ipv4Addr)>,
+    /// A search result's AICH evidence: votes, not a verified root.
+    evidence: crate::aich_evidence::Evidence,
     sources: Vec<Endpoint>,
     origin: Origin,
     /// A link's part hashes (`p=`), when it had them.
@@ -1354,9 +1353,9 @@ fn new_download(
     }
     if let Some(root) = d.aich {
         f.set_aich_root(root);
-    } else if let Some((root, node)) = d.kad_aich {
-        // `UntrustedHashReceived` from a Kad result, keyed by the node.
-        f.aich_hash_received(root, ed2k_hash::aich::signing_key_v4(node), true);
+    } else {
+        // `ApplyAICHEvidence`, once, as the download is made.
+        d.evidence.apply(&mut f);
     }
     new_download_settings(&mut f, c.new_files_paused, c.new_auto_down);
     if c.alloc_full {
@@ -3518,7 +3517,7 @@ pub async fn run(
             }
             ev = async { match &mut server { Some(s) => s.next_event().await, None => std::future::pending().await } } => {
                 match ev {
-                    Some(ServerEvent::SearchResults { results, .. }) => searches.server_results(results),
+                    Some(ServerEvent::SearchResults { results, .. }) => searches.server_results_from(match server_since { Some((SocketAddr::V4(a), _)) => *a.ip(), _ => std::net::Ipv4Addr::UNSPECIFIED }, results),
                     Some(ServerEvent::Message(m)) => {
                         crate::applog::global().server_message(&m);
                         // `[emDynIP: ...]`: the server's own host name.
@@ -4076,7 +4075,7 @@ pub async fn run(
                         for d in todo {
                             let (hash, category) = (d.hash, d.category);
                             let add = new_download(&c, &wanted, shares.as_ref(), NewDownload {
-                                name: &d.name, hash: d.hash, size: d.size, aich: None, kad_aich: d.kad_aich,
+                                name: &d.name, hash: d.hash, size: d.size, aich: None, evidence: d.aich,
                                 sources: d.sources.into_iter().map(Endpoint::new).collect(),
                                 origin: Origin::Server, part_hashes: Vec::new(), sources_if_downloading: false,
                             });

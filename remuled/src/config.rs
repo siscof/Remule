@@ -575,6 +575,15 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         return Err(format!("{}: not a directory", dir.display()));
     }
     let mut notes = Vec::new();
+    // It holds the EC password verifier: tightened here, not only when
+    // written, so a config made before is covered too; its backups are
+    // full copies (aMule-org #746).
+    if ed2k_formats::amule_conf::restrict_to_owner(&dir.join("amule.conf")) {
+        notes.push("Restricted permissions on amule.conf to owner-only.".to_owned());
+    }
+    for backup in ["amule.conf.bak", "amule.conf.backup"] {
+        ed2k_formats::amule_conf::restrict_to_owner(&dir.join(backup));
+    }
     let conf = match read_opt(&dir.join("amule.conf")) {
         Some(b) => ConfFile::from_bytes(&b),
         None => {
@@ -1065,7 +1074,10 @@ fn save_conf(dir: &Path, conf: &ConfFile) -> Result<(), String> {
     let tmp = dir.join("amule.conf.tmp");
     std::fs::write(&tmp, conf.to_bytes())
         .and_then(|_| std::fs::rename(&tmp, &path))
-        .map_err(|e| format!("{}: {e}", path.display()))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    // A fresh install's first save: owner-only from the start.
+    ed2k_formats::amule_conf::restrict_to_owner(&path);
+    Ok(())
 }
 
 /// What `ECSRP::LoadCredential` makes of the two EC password keys: the

@@ -445,6 +445,9 @@ fn main() -> ExitCode {
 
     let dir = config_dir("remote.conf");
     let config_path = finalize_filename(opts.config_file.as_deref().unwrap_or("remote.conf"), &dir);
+    // It holds the EC password: owner-only, even one written before
+    // (aMule-org #746).
+    ed2k_formats::amule_conf::restrict_to_owner(&config_path);
     let mut conf = std::fs::read(&config_path)
         .map(|b| ConfFile::from_bytes(&b))
         .unwrap_or_default();

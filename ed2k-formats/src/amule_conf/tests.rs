@@ -273,3 +273,22 @@ fn malformed_lines_are_kept_and_reported() {
     assert_eq!(f.to_bytes(), junk);
     let _ = Preferences::read(&f);
 }
+
+/// A config another user could read is made owner-only, once; one that
+/// is already owner-only, or missing, is left alone (aMule-org #746).
+#[cfg(unix)]
+#[test]
+fn a_config_is_restricted_to_its_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = std::env::temp_dir().join(format!("remule-restrict-{}", std::process::id()));
+    std::fs::write(&p, "[EC]\n").unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o664)).unwrap();
+    assert!(restrict_to_owner(&p));
+    assert_eq!(
+        std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(!restrict_to_owner(&p), "already owner-only");
+    std::fs::remove_file(&p).unwrap();
+    assert!(!restrict_to_owner(&p), "missing");
+}

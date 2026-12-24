@@ -20,6 +20,7 @@ pub mod aich;
 pub mod contact;
 pub mod distribution;
 pub mod driver;
+pub mod fast_kad;
 pub mod firewall;
 pub mod index;
 pub mod lookups;

@@ -47,6 +47,11 @@ pub const FINDBUDDY_TOTAL: u32 = 10;
 /// Files per keyword publish, and per packet.
 pub const STORE_KEYWORD_FILES: usize = 150;
 pub const STORE_KEYWORD_PER_PACKET: usize = 50;
+/// How long a publish waits on its requests, and a lookup before the node
+/// sets its estimate.
+pub const STALL_MS: u64 = 3000;
+/// How long a request past its wait is still timed (`PENDING_SAMPLE_GRACE_MS`).
+pub const PENDING_GRACE_MS: u64 = 10_000;
 
 /// What is being looked for.
 #[derive(Debug, Clone, PartialEq)]
@@ -291,7 +296,19 @@ pub struct Search {
     /// Search requests sent.
     pub requests: u32,
     pub created: u64,
-    last_response: u64,
+    /// When the last answer came, in ms.
+    last_response_ms: u64,
+    /// The routing requests not answered yet, by the contact asked: when
+    /// they went, in ms (aMule-org #2987's `m_pendingRequests`).
+    pending: HashMap<UInt128, u64>,
+    /// The node's clock in ms, set before each call; none: `now` seconds.
+    pub clock_ms: Option<u64>,
+    /// How long a lookup waits on its requests before asking the next
+    /// node: [`crate::fast_kad::FastKad`]'s estimate, set by the node; a
+    /// publish always waits 3 s.
+    pub max_pending_ms: u64,
+    /// The last answer's round-trip time, for the estimator: its IP and ms.
+    pub rtt: Option<(u32, u32)>,
     stopping: bool,
     /// The closest node asked for results.
     pub closest_found: Option<UInt128>,
@@ -322,7 +339,11 @@ impl Search {
             answers: 0,
             requests: 0,
             created: now,
-            last_response: 0,
+            last_response_ms: 0,
+            pending: HashMap::new(),
+            clock_ms: None,
+            max_pending_ms: STALL_MS,
+            rtt: None,
             stopping: false,
             closest_found: None,
             keyword: String::new(),
@@ -370,8 +391,17 @@ impl Search {
     }
 
     /// The requests about to be sent, traced (`now` in seconds).
+    /// `now` in ms: the node's clock when it set one.
+    fn now_ms(&self, now: u64) -> u64 {
+        self.clock_ms.unwrap_or(now * 1000)
+    }
+
     fn traced(&mut self, actions: Vec<Action>, now: u64) -> Vec<Action> {
+        let now_ms = self.now_ms(now);
         for a in &actions {
+            if let Action::FindNodes { to, .. } = a {
+                self.pending.insert(to.id, now_ms);
+            }
             let (to, routing) = match a {
                 Action::FindNodes { to, .. } => (to, true),
                 Action::SearchKey { to, .. }
@@ -484,7 +514,11 @@ impl Search {
             .filter_map(|d| self.tried.get(d))
             .find(|c| !self.requested_more.contains(&c.id))?
             .clone();
-        self.find_value(&c, true)
+        let a = self.find_value(&c, true);
+        if let (Some(Action::FindNodes { to, .. }), Some(ms)) = (&a, self.clock_ms) {
+            self.pending.insert(to.id, ms);
+        }
+        a
     }
 
     /// `CanReaskMore`: whether [`Search::request_more`] could still ask.
@@ -559,8 +593,21 @@ impl Search {
     }
 
     /// `JumpStart`
+    ///
+    /// A lookup waits on its requests as long as recent answers suggest
+    /// (aMule-org #2987), a publish 3 s. A request past that is no longer
+    /// waited on, but its record stays [`PENDING_GRACE_MS`] longer: a late
+    /// answer is the sample the estimator needs to grow again.
     fn jump_start(&mut self, now: u64) -> Vec<Action> {
-        if self.last_response + 3 > now {
+        let now_ms = self.now_ms(now);
+        let max = if self.kind.is_store() {
+            STALL_MS
+        } else {
+            self.max_pending_ms
+        };
+        self.pending
+            .retain(|_, sent| now_ms.saturating_sub(*sent) < max + PENDING_GRACE_MS);
+        if self.last_response_ms + max > now_ms {
             return Vec::new();
         }
         if self.possible.is_empty() {
@@ -602,7 +649,7 @@ impl Search {
                 // A seeded publish that just sent enough stores gives their
                 // acknowledgements a full stall period before asking a node
                 // past its seeds.
-                self.last_response = now;
+                self.last_response_ms = now_ms;
                 break;
             }
             if let std::collections::btree_map::Entry::Vacant(e) = self.tried.entry(d) {
@@ -776,13 +823,22 @@ impl Search {
         results: Vec<Contact>,
         now: u64,
     ) -> Vec<Action> {
-        self.last_response = now;
+        let now_ms = self.now_ms(now);
+        self.last_response_ms = now_ms;
         self.trace.reply((from_ip, from_port), now * 1000);
         let from = self
             .tried
             .iter()
             .find(|(_, c)| c.ip == from_ip && c.udp_port == from_port)
             .map(|(d, c)| (*d, c.id));
+        // The answer closes its request, and its round-trip time goes to
+        // the estimator.
+        if let Some(sent) = from.and_then(|(_, id)| self.pending.remove(&id)) {
+            self.rtt = Some((
+                from_ip,
+                u32::try_from(now_ms.saturating_sub(sent)).unwrap_or(u32::MAX),
+            ));
+        }
         let more = from.is_some_and(|(_, id)| self.requested_more.contains(&id));
         let limit = self.kind.request_count() as usize;
         let more_limit = u8::from(FindType::FIND_VALUE_MORE) as usize;
@@ -1168,5 +1224,63 @@ mod more_tests {
         store.tried.insert(c.id, c.clone());
         store.responded.insert(c.id, false);
         assert!(store.request_more().is_none());
+    }
+
+    /// A lookup waits on its requests as long as the estimate says, a
+    /// publish 3 s, and an answer's round trip is timed from its request
+    /// (aMule-org #2987).
+    #[test]
+    fn a_lookup_waits_as_long_as_answers_suggest() {
+        let mut s = Search::new(1, SearchKind::Source { size: 1 }, UInt128::new(0), 100);
+        for n in 1..=4 {
+            let c = contact(n);
+            s.possible.insert(c.id ^ s.target, c);
+        }
+        s.clock_ms = Some(100_000);
+        let asked = s.go(&RoutingTable::new(UInt128::new(9), 100));
+        assert_eq!(asked.len(), 4);
+        // The first answer, 350 ms on: its round trip, and the wait from it.
+        s.clock_ms = Some(100_350);
+        s.process_response(contact(1).ip, 4672, UdpKey::default(), Vec::new(), 100);
+        assert_eq!(s.rtt.take(), Some((contact(1).ip, 350)));
+        // An answer from no one asked is no sample.
+        s.process_response(0x0B00_0001, 4672, UdpKey::default(), Vec::new(), 100);
+        assert_eq!(s.rtt, None);
+        let c = contact(5);
+        s.possible.insert(c.id ^ s.target, c);
+        s.max_pending_ms = 400;
+        s.clock_ms = Some(100_700);
+        assert!(s.jump_start(100).is_empty());
+        s.clock_ms = Some(100_750);
+        // The one that answered is asked for sources; the next node in.
+        assert!(matches!(
+            &s.jump_start(100)[..],
+            [Action::SearchSource { to: a, .. }, Action::FindNodes { to: b, .. }]
+                if a.id == contact(1).id && b.id == contact(5).id
+        ));
+        // Unanswered requests stay timed 10 s past the wait, then go.
+        assert!(s.pending.contains_key(&contact(2).id));
+        s.clock_ms = Some(100_000 + 400 + PENDING_GRACE_MS);
+        s.jump_start(100);
+        assert!(!s.pending.contains_key(&contact(2).id));
+        // A publish waits 3 s whatever the estimate.
+        let mut p = Search::new(
+            2,
+            SearchKind::StoreSource {
+                tags: Vec::new(),
+                size: 1,
+            },
+            UInt128::new(0),
+            100,
+        );
+        p.max_pending_ms = 400;
+        p.clock_ms = Some(200_000);
+        p.last_response_ms = 200_000;
+        let c = contact(6);
+        p.possible.insert(c.id ^ p.target, c);
+        p.clock_ms = Some(202_999);
+        assert!(p.jump_start(202).is_empty());
+        p.clock_ms = Some(203_000);
+        assert!(!p.jump_start(203).is_empty());
     }
 }

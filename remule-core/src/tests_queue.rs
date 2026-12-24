@@ -4115,6 +4115,57 @@ async fn the_downloader_fetches_a_file_over_utp() {
 /// each due round asks for a punch, rounds backing off; the `0x61` for it
 /// dials its UDP endpoint over uTP, keyed with the vouched hash; a HighID
 /// of ours asks for none.
+/// While we are LowID and our server's IPv6 callback is ours, a LowID
+/// source of it is asked to dial our IPv6 first in its round; the hole
+/// punch follows once the 10 s answer window passes, and the next round
+/// starts with the IPv6 callback again. Without the punch the IPv6
+/// callback is the round (aMule-org #2620).
+#[test]
+fn lowid_sources_are_asked_for_the_ipv6_callback_first() {
+    use crate::download_queue::IPV6_CALLBACK_ANSWER;
+    use ed2k_server::packets::Source;
+    for punch in [true, false] {
+        let (dir, _d, h, _q) = setup("q-v6-callback");
+        let src = Source {
+            id: 5,
+            port: 4662,
+            crypt_options: None,
+            user_hash: None,
+            ipv6: None,
+        };
+        let srv: SocketAddr = "198.51.100.50:4661".parse().unwrap();
+        let ep = Endpoint::from_server_as(&src, Some(srv)).unwrap();
+        let mut c = config(&dir);
+        c.ours.id = 77;
+        c.server = Some((srv, punch));
+        c.reask = Duration::from_secs(60);
+        let mut q = DownloadQueue::new(c);
+        q.set_ipv6_callback(true);
+        q.add_file(PartFile::create(&dir.temp(), "x", h.ed2k, SIZE).unwrap());
+        let now = Instant::now();
+        q.add_source(h.ed2k, ep, Origin::Server, now);
+        let asks = |a: &[Action]| -> Vec<&'static str> {
+            a.iter()
+                .filter_map(|a| match a {
+                    Action::Report(Report::Ipv6CallbackRequest { low_id: 5 }) => Some("v6"),
+                    Action::Report(Report::HolePunchRequest { low_id: 5 }) => Some("punch"),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(asks(&q.tick(now)), ["v6"]);
+        assert!(asks(&q.tick(now + Duration::from_secs(5))).is_empty());
+        let after = now + IPV6_CALLBACK_ANSWER + Duration::from_secs(1);
+        let want: &[&str] = if punch { &["punch"] } else { &[] };
+        assert_eq!(asks(&q.tick(after)), want, "punch {punch}");
+        let reask = q.config().reask;
+        assert_eq!(
+            asks(&q.tick(after + reask + Duration::from_secs(1))),
+            ["v6"]
+        );
+    }
+}
+
 #[test]
 fn lowid_sources_are_reached_by_the_servers_hole_punch() {
     use ed2k_server::packets::Source;

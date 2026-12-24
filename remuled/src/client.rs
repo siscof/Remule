@@ -383,6 +383,7 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         | Report::Ipv6Hello { .. }
         | Report::HolePunchRequest { .. }
         | Report::CallbackRequest { .. }
+        | Report::Ipv6CallbackRequest { .. }
         | Report::LowIdConnected { .. }
         | Report::Rendezvous { .. }
         | Report::KadRendezvous { .. }
@@ -1766,6 +1767,7 @@ pub async fn run(
         mpsc::unbounded_channel::<remule_core::download_queue::UdpOut6>();
     // Whether the downloader was told we can send client UDP over IPv6.
     let mut told_udp6 = false;
+    let mut told_v6_callback = false;
     // The server UDP port (TCP + 3): global searches over the other servers.
     let (server_udp_tx, mut server_udp_rx) = mpsc::unbounded_channel();
     let mut server_udp = match crate::server_udp::ServerUdp::bind(
@@ -2979,6 +2981,11 @@ pub async fn run(
                 if let (Report::CallbackRequest { low_id }, Some(s)) = (&r, &server) {
                     let _ = s.send(ed2k_server::packets::callback_request(*low_id)).await;
                 }
+                // `OP_IPV6_CALLBACK_REQUEST`: the LowID dials our IPv6
+                // (aMule-org #2620).
+                if let (Report::Ipv6CallbackRequest { low_id }, Some(s)) = (&r, &server) {
+                    let _ = s.send(ed2k_server::packets::ipv6_callback_request(*low_id)).await;
+                }
                 // Else, on a server whose NAT callback is active, an odd
                 // LowID's `OP_NAT_CALLBACKREQUEST` (even ones cannot answer).
                 if let Report::HolePunchRequest { low_id } = &r {
@@ -3518,7 +3525,18 @@ pub async fn run(
                         // `NatCallback::ShouldKeepLowIdServerSource`: or one whose
                         // NAT callback is active (it sends only LowIDs it can
                         // call back).
+                        // `ShouldKeepLowIdSourceForIPv6Callback`: or while
+                        // its IPv6 callback is ours, or soon may be.
+                        let v6_callback_keeps = our_id != 0
+                            && server.as_ref().is_some_and(|s| {
+                                s.info().ipv6_callback_offered
+                                    && matches!(
+                                        s.ipv6_verdict(),
+                                        Some((_, ed2k_server::session::Ipv6Verdict::Verified | ed2k_server::session::Ipv6Verdict::Probing))
+                                    )
+                            });
                         let keep_low = (our_id >= 0x0100_0000
+                            || v6_callback_keeps
                             || (utp.is_some()
                                 && our_id != 0
                                 && server.as_ref().is_some_and(|s| {
@@ -4823,6 +4841,19 @@ pub async fn run(
                     if udp6 != told_udp6 {
                         told_udp6 = udp6;
                         let _ = cmd.send(Command::SetUdp6(udp6));
+                    }
+                    // `ShouldRequestIPv6Callback`: the server offers it and
+                    // its dial-back verified the IPv6 we advertise
+                    // (aMule-org #2620).
+                    let v6_callback = !proxy
+                        && advertiser.advertised().is_some()
+                        && server.as_ref().is_some_and(|s| {
+                            s.info().ipv6_callback_offered
+                                && matches!(s.ipv6_verdict(), Some((a, ed2k_server::session::Ipv6Verdict::Verified)) if Some(a) == advertiser.advertised())
+                        });
+                    if v6_callback != told_v6_callback {
+                        told_v6_callback = v6_callback;
+                        let _ = cmd.send(Command::SetIpv6Callback(v6_callback));
                     }
                     // `UpdateAdvertisedIPv6`: the server kept at the address
                     // it is to have; the callback opt-in while we can dial.

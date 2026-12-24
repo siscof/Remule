@@ -587,6 +587,10 @@ pub struct QueueConfig {
     /// We can send ed2k client UDP over IPv6: we advertise a global IPv6
     /// and our datagrams leave from it (aMule-org #2804).
     pub udp6: bool,
+    /// Our server takes `OP_IPV6_CALLBACK_REQUEST` and its dial-back
+    /// verified our IPv6: while we are LowID, a LowID source of it is
+    /// asked to dial our IPv6 first (aMule-org #2620).
+    pub ipv6_callback: bool,
 }
 
 impl QueueConfig {
@@ -632,6 +636,7 @@ impl QueueConfig {
             foreign_servers: Default::default(),
             foreign_keyless: Default::default(),
             udp6: false,
+            ipv6_callback: false,
         }
     }
 }
@@ -811,6 +816,12 @@ pub enum Report {
     /// A LowID source of our server is due while we are HighID: ask the
     /// server to have it connect to us (`OP_CALLBACKREQUEST`).
     CallbackRequest {
+        low_id: u32,
+    },
+    /// A LowID source of our server is due while we are LowID and the
+    /// server's IPv6 callback is ours: ask it to have the source dial our
+    /// IPv6 (`OP_IPV6_CALLBACK_REQUEST`, aMule-org #2620).
+    Ipv6CallbackRequest {
         low_id: u32,
     },
     /// A chat message that got through the filters (`ProcessChatMessage`).
@@ -1253,6 +1264,10 @@ pub const SWAP_SUSPENSION: Duration = Duration::from_secs(15 * 60);
 /// A queued source is reasked over UDP this long before its TCP reask is
 /// due, giving UDP a chance to answer first (`CPartFile::Process`).
 pub const UDP_REASK_EARLY: Duration = Duration::from_secs(20);
+
+/// How long an IPv6 server callback has to bring the source before the
+/// IPv4 steps of the round (`kIPv6CallbackAnswerMs`).
+pub const IPV6_CALLBACK_ANSWER: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 struct Conn {
@@ -2178,6 +2193,12 @@ impl DownloadQueue {
     /// ([`QueueConfig::udp6`]).
     pub fn set_udp6(&mut self, on: bool) {
         self.config.udp6 = on;
+    }
+
+    /// Whether our server's IPv6 callback is ours to ask
+    /// ([`QueueConfig::ipv6_callback`]).
+    pub fn set_ipv6_callback(&mut self, on: bool) {
+        self.config.ipv6_callback = on;
     }
 
     /// `CT_MOD_MISCOPTIONS` in our hellos (none: not sent).
@@ -4228,9 +4249,21 @@ impl DownloadQueue {
                     .filter(|srv| on_its_server.is_none() && self.keeps_low_id_of(*srv))
                     .filter(|srv| self.config.foreign_servers.contains(srv))
                     .filter(|_| low_id & 1 == 1);
+                // `ShouldRequestIPv6Callback`: first in a LowID-to-LowID
+                // round, not again when its IPv4 steps come due; not to a
+                // source whose IPv6 is on our network while LAN addresses
+                // are filtered: it would refuse to dial us there (#2867).
+                let on_our_net = self.config.filter_lan
+                    && self.sources[&id]
+                        .hello
+                        .as_ref()
+                        .and_then(|h| h.ipv6)
+                        .zip(self.config.ours.ipv6)
+                        .is_some_and(|(a, b)| a.octets()[..8] == b.octets()[..8]);
+                let v6_callback = we_low && self.config.ipv6_callback && !on_our_net;
                 let s = self.sources.get_mut(&id).unwrap();
                 s.last_asked = Some(now);
-                s.retry_at = None;
+                let steps_due = s.retry_at.take().is_some();
                 if let Some(server) = foreign {
                     out.push(Action::Report(Report::CrossServerRequest {
                         low_id,
@@ -4242,6 +4275,13 @@ impl DownloadQueue {
                     continue;
                 }
                 match on_its_server {
+                    Some((_, punch)) if v6_callback && !steps_due => {
+                        out.push(Action::Report(Report::Ipv6CallbackRequest { low_id }));
+                        s.set_route(contact_route::SERVER_CALLBACK | contact_route::IPV6, now);
+                        if punch {
+                            s.retry_at = Some(now + IPV6_CALLBACK_ANSWER);
+                        }
+                    }
                     Some(_) if ours >= 0x0100_0000 => {
                         out.push(Action::Report(Report::CallbackRequest { low_id }));
                         s.set_route(contact_route::SERVER_CALLBACK, now);

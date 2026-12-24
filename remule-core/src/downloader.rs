@@ -143,6 +143,9 @@ pub enum Command {
     /// Whether IPv6 sources are taken: the listener takes IPv6 and no
     /// proxy is set.
     SetIpv6Sources(bool),
+    /// Whether our server's IPv6 callback is ours to ask
+    /// ([`crate::download_queue::QueueConfig::ipv6_callback`]).
+    SetIpv6Callback(bool),
     /// The dial-back of the hole punch's target: a peer that punched us
     /// and has not connected is dialled over uTP at `udp`, as a callback
     /// answered (the uploader serves it).
@@ -1652,6 +1655,10 @@ pub async fn run_with(
                     }
                     Some(Command::SetUdp6(on)) => {
                         queue.set_udp6(on);
+                        Vec::new()
+                    }
+                    Some(Command::SetIpv6Callback(on)) => {
+                        queue.set_ipv6_callback(on);
                         Vec::new()
                     }
                     Some(Command::Udp6 { from, datagram }) => {

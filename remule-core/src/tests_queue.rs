@@ -260,6 +260,8 @@ struct World {
     unreachable: HashSet<SocketAddr>,
     /// Datagrams sent.
     udp: Vec<UdpOut>,
+    /// Datagrams sent over IPv6.
+    udp6: Vec<crate::download_queue::UdpOut6>,
 }
 
 impl World {
@@ -272,6 +274,7 @@ impl World {
             now: Instant::now(),
             unreachable: HashSet::new(),
             udp: Vec::new(),
+            udp6: Vec::new(),
         }
     }
 
@@ -305,6 +308,7 @@ impl World {
                     self.conns.remove(&conn);
                 }
                 Action::SendUdp(d) => self.udp.push(d),
+                Action::SendUdp6(d) => self.udp6.push(d),
                 Action::Report(r) => self.reports.push(r),
             }
         }
@@ -1711,6 +1715,63 @@ fn a_queued_source_is_reasked_over_udp_first() {
     assert!(w.q.sources_of(&h.ed2k).is_empty());
     assert!(w.reports.iter().any(|r| matches!(r,
         Report::SourceDropped { why, .. } if why.contains("not found"))));
+}
+
+/// An IPv6 source is reasked at its IPv6 only while we reask over IPv6
+/// (our advertised IPv6 is the one we send from), also while we are a
+/// LowID on IPv4; its answer from that IPv6 is taken (aMule-org #2804,
+/// #2830).
+#[test]
+fn an_ipv6_source_is_reasked_over_udp_at_its_ipv6() {
+    let run = |udp6: bool| {
+        let dir = TempDir::new("q-udp6-reask");
+        let d = Arc::new(data(SIZE, 22));
+        let h = Arc::new(hashes(&d));
+        let mut c = config(&dir);
+        c.reask = Duration::from_secs(60);
+        c.ours.udp_port = 4672;
+        c.ours.id = 5; // LowID on IPv4
+        c.ipv6 = true;
+        let mut q = DownloadQueue::new(c);
+        q.set_udp6(udp6);
+        let pf = PartFile::create(&dir.temp(), "v6.bin", h.ed2k, SIZE).unwrap();
+        assert!(q.add_file(pf));
+        let mut w = World::new(q);
+        let mut s = seeder_at(1, &d, &h, PartStatus::Complete);
+        s.queue_first = true;
+        s.hello.udp_port = 4672;
+        let mut ep = s.endpoint();
+        ep.addr = "[2a00:1::5]:4662".parse().unwrap();
+        w.seeders.insert(ep.addr, s.clone());
+        w.add_source(h.ed2k, ep);
+        w.tick();
+        let (&conn, _) = w.conns.iter().next().unwrap();
+        w.conns.remove(&conn);
+        let a = w.q.closed(conn, w.now);
+        w.run(a.into());
+        for _ in 0..45 {
+            w.tick();
+        }
+        assert!(w.udp.is_empty());
+        (w, h, ep)
+    };
+    let (w, ..) = run(false);
+    assert!(w.udp6.is_empty(), "reasked over IPv6 while off");
+    let (mut w, h, ep) = run(true);
+    assert_eq!(w.udp6.len(), 1, "{:?}", w.reports);
+    let to: std::net::SocketAddrV6 = "[2a00:1::5]:4672".parse().unwrap();
+    assert_eq!(w.udp6[0].to, to);
+    let ack = UdpPacket::ReaskAck {
+        parts: Some(PartStatus::Complete),
+        rank: 3,
+    };
+    let a = w.q.udp_packet(to, &ack.to_datagram(4), w.now);
+    w.run(a.into());
+    assert!(w.reports.contains(&Report::Queued {
+        file: h.ed2k,
+        addr: ep.addr,
+        rank: Some(3)
+    }));
 }
 
 /// A source asked for sources that never answers is reasked over UDP, not

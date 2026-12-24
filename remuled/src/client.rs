@@ -1762,6 +1762,10 @@ pub async fn run(
         }
     };
     let (udp_out_tx, mut udp_out_rx) = mpsc::unbounded_channel::<UdpOut>();
+    let (udp6_out_tx, mut udp6_out_rx) =
+        mpsc::unbounded_channel::<remule_core::download_queue::UdpOut6>();
+    // Whether the downloader was told we can send client UDP over IPv6.
+    let mut told_udp6 = false;
     // The server UDP port (TCP + 3): global searches over the other servers.
     let (server_udp_tx, mut server_udp_rx) = mpsc::unbounded_channel();
     let mut server_udp = match crate::server_udp::ServerUdp::bind(
@@ -1852,6 +1856,7 @@ pub async fn run(
     let mut dc = DownloaderConfig::new(Arc::new(Bandwidth::new(c.max_upload, c.max_download)));
     dc.stop_when_done = c.stop_when_done;
     dc.udp = udp_port.as_ref().map(|_| udp_out_tx);
+    dc.udp6 = udp_port.as_ref().map(|_| udp6_out_tx);
     dc.overhead = Some(c.overhead.clone());
     dc.test_ips = c.test_ips.clone();
     dc.egress = c.egress.clone();
@@ -2243,6 +2248,14 @@ pub async fn run(
             }
             // Client UDP out (obfuscated when the peer wants it and our IP
             // is known), and in (to the downloader).
+            // Client UDP to an IPv6 peer: from our advertised IPv6, keyed
+            // with it, never plain under "require obfuscation" (aMule-org
+            // #2804).
+            d = async { match &udp_port { Some(_) => udp6_out_rx.recv().await, None => std::future::pending().await } } => {
+                if let (Some(d), Some(p)) = (d, &udp_port) {
+                    p.send_v6(&d.payload, d.to, d.obfuscate_for, c.obfuscation.required()).await;
+                }
+            }
             d = async { match &udp_port { Some(_) => udp_out_rx.recv().await, None => std::future::pending().await } } => {
                 if let (Some(d), Some(p)) = (d, &udp_port) {
                     key_ips.set_login_ip(public_ip);
@@ -2256,7 +2269,18 @@ pub async fn run(
                 if let (Some((from6, plain, _obfuscated)), Some(p)) = (d, &udp_port) {
                     let now = Instant::now();
                     let from = SocketAddr::V6(from6);
-                    if plain.first() == Some(&(ed2k_types::Protocol::Edonkey as u8)) {
+                    use ed2k_types::ed2k::client_udp::Opcode as U;
+                    let reask = [U::ReaskFilePing, U::ReaskAck, U::FileNotFound, U::QueueFull].map(|o| o as u8);
+                    if plain.first() == Some(&(ed2k_types::Protocol::Emule as u8))
+                        && plain.get(1).is_some_and(|o| reask.contains(o))
+                    {
+                        // A reask, or the answer to ours, from a global IPv6
+                        // (aMule-org #2804): the only client UDP taken over
+                        // IPv6, besides NAT-T.
+                        if remule_core::download_queue::is_global_ipv6(*from6.ip()) {
+                            let _ = cmd.send(Command::Udp6 { from: from6, datagram: plain });
+                        }
+                    } else if plain.first() == Some(&(ed2k_types::Protocol::Edonkey as u8)) {
                         // Our connected server's status over IPv6.
                         let connected = match (&server, server_since) { (Some(_), Some((SocketAddr::V4(a), _))) => Some(a), _ => None };
                         server_stats.ipv6_datagram(from6, &plain, connected, now, &mut server_list);
@@ -4791,6 +4815,15 @@ pub async fn run(
                     let facts = advertiser.facts(Instant::now(), proxy);
                     c.egress.ipv6_source.set(facts.usable_local());
                     c.egress.ipv6_advertised.set(advertiser.advertised());
+                    // Client UDP over IPv6 while we advertise a global IPv6
+                    // our datagrams leave from (aMule-org #2804).
+                    let udp6 = !proxy
+                        && advertiser.advertised().is_some()
+                        && udp_port.as_ref().is_some_and(|p| p.natt_source_v6() == advertiser.advertised());
+                    if udp6 != told_udp6 {
+                        told_udp6 = udp6;
+                        let _ = cmd.send(Command::SetUdp6(udp6));
+                    }
                     // `UpdateAdvertisedIPv6`: the server kept at the address
                     // it is to have; the callback opt-in while we can dial.
                     if let Some(s) = &server {

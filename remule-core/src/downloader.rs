@@ -254,6 +254,16 @@ pub enum Command {
         from: SocketAddrV4,
         datagram: Vec<u8>,
     },
+    /// The same from a global IPv6 peer (aMule-org #2804): a reask for the
+    /// uploader, or an answer to one of ours; nothing else is taken over
+    /// IPv6.
+    Udp6 {
+        from: std::net::SocketAddrV6,
+        datagram: Vec<u8>,
+    },
+    /// Whether we can send ed2k client UDP over IPv6
+    /// ([`crate::download_queue::QueueConfig::udp6`]).
+    SetUdp6(bool),
     /// Kad runs with this ID (buddy callbacks are checked against it).
     SetKadId(Option<ed2k_types::UInt128>),
     /// Kad found a node offering to be our buddy
@@ -474,6 +484,9 @@ pub struct DownloaderConfig {
     /// application owns the UDP port (shared with Kad, as in aMule).
     /// Without it, nothing is sent over UDP.
     pub udp: Option<mpsc::UnboundedSender<UdpOut>>,
+    /// Where client UDP datagrams for IPv6 peers go out
+    /// ([`Action::SendUdp6`]); without it none is sent.
+    pub udp6: Option<mpsc::UnboundedSender<crate::download_queue::UdpOut6>>,
     /// Where the peer packets each way are counted.
     pub overhead: Option<Arc<remule_net::Overhead>>,
     /// Who may connect plain while obfuscation is required.
@@ -503,6 +516,7 @@ impl DownloaderConfig {
             stop_when_done: false,
             max_padding: remule_net::conn::DEFAULT_MAX_PADDING,
             udp: None,
+            udp6: None,
             overhead: None,
             test_ips: Default::default(),
             egress: Default::default(),
@@ -1633,6 +1647,20 @@ pub async fn run_with(
                         queue.set_ipv6_sources(on);
                         Vec::new()
                     }
+                    Some(Command::SetUdp6(on)) => {
+                        queue.set_udp6(on);
+                        Vec::new()
+                    }
+                    Some(Command::Udp6 { from, datagram }) => {
+                        if datagram.get(1) == Some(&(UdpOpcode::ReaskFilePing as u8)) {
+                            match uploader.as_mut() {
+                                Some(up) => up.udp_reask(from, &datagram, now),
+                                None => Vec::new(),
+                            }
+                        } else {
+                            queue.udp_packet(from, &datagram, now)
+                        }
+                    }
                     Some(Command::SetOurIpv6(ipv6)) => {
                         queue.set_our_ipv6(ipv6);
                         if let Some(up) = uploader.as_mut() {
@@ -1965,6 +1993,11 @@ pub async fn run_with(
                 }
                 Action::SendUdp(d) => {
                     if let Some(tx) = &config.udp {
+                        let _ = tx.send(d);
+                    }
+                }
+                Action::SendUdp6(d) => {
+                    if let Some(tx) = &config.udp6 {
                         let _ = tx.send(d);
                     }
                 }

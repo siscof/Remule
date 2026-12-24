@@ -995,21 +995,38 @@ impl Uploader {
     /// file we do not share, `OP_REASKACK` with its rank to a peer waiting
     /// for that file, `OP_QUEUEFULL` to a stranger when the queue nearly is.
     /// Answers to a peer we know go obfuscated when it wants that.
-    pub fn udp_reask(&mut self, from: SocketAddrV4, datagram: &[u8], now: Instant) -> Vec<Action> {
+    pub fn udp_reask(
+        &mut self,
+        from: impl Into<std::net::SocketAddr>,
+        datagram: &[u8],
+        now: Instant,
+    ) -> Vec<Action> {
+        let from: std::net::SocketAddr = from.into();
         let Ok(UdpPacket::ReaskFilePing { file, .. }) = UdpPacket::parse(datagram, None) else {
             return Vec::new();
         };
-        let ip = IpAddr::V4(*from.ip());
+        let ip = from.ip();
+        let required = self.ours.misc2.is_some_and(|m| m.requires_crypt);
         let info = {
             let s = self.shares.lock().unwrap_or_else(|e| e.into_inner());
             s.shared(&file)
         };
-        let send = |packet: UdpPacket, version: u8, crypt: Option<Md4Hash>| {
-            vec![Action::SendUdp(UdpOut {
-                to: from,
+        let send = |packet: UdpPacket, version: u8, crypt: Option<Md4Hash>| match from {
+            std::net::SocketAddr::V4(to) => vec![Action::SendUdp(UdpOut {
+                to,
                 payload: packet.to_datagram(version),
                 obfuscate_for: crypt,
-            })]
+            })],
+            // Over IPv6 the answer is keyed or not sent under "require
+            // obfuscation" (aMule-org #2804).
+            std::net::SocketAddr::V6(_) if crypt.is_none() && required => Vec::new(),
+            std::net::SocketAddr::V6(to) => {
+                vec![Action::SendUdp6(crate::download_queue::UdpOut6 {
+                    to,
+                    payload: packet.to_datagram(version),
+                    obfuscate_for: crypt,
+                })]
+            }
         };
         let Some(info) = info else {
             let crypt = match self.queue.udp_reask(ip, from.port(), file, now) {

@@ -584,6 +584,9 @@ pub struct QueueConfig {
     /// cannot be reached, a firewalled Kad source with a buddy is asked
     /// for a Kad buddy rendezvous over one of them.
     pub natt_transports: u8,
+    /// We can send ed2k client UDP over IPv6: we advertise a global IPv6
+    /// and our datagrams leave from it (aMule-org #2804).
+    pub udp6: bool,
 }
 
 impl QueueConfig {
@@ -628,6 +631,7 @@ impl QueueConfig {
             natt_transports: 0,
             foreign_servers: Default::default(),
             foreign_keyless: Default::default(),
+            udp6: false,
         }
     }
 }
@@ -660,6 +664,9 @@ pub enum Action {
     },
     /// Send a datagram from our client UDP port.
     SendUdp(UdpOut),
+    /// Send an ed2k client datagram to an IPv6 peer, from our advertised
+    /// IPv6 (aMule-org #2804).
+    SendUdp6(UdpOut6),
     Report(Report),
 }
 
@@ -670,6 +677,17 @@ pub struct UdpOut {
     /// The plain datagram, protocol byte first.
     pub payload: Vec<u8>,
     /// Obfuscate it for this user hash (`ShouldReceiveCryptUDPPackets`).
+    pub obfuscate_for: Option<Md4Hash>,
+}
+
+/// An ed2k client datagram for an IPv6 peer (aMule-org #2804): keyed with
+/// the peer's hash and our IPv6 (eMuleQt's 35-byte key) when given, and
+/// never plain under "require obfuscation".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UdpOut6 {
+    pub to: std::net::SocketAddrV6,
+    /// The plain datagram, protocol byte first.
+    pub payload: Vec<u8>,
     pub obfuscate_for: Option<Md4Hash>,
 }
 
@@ -2141,6 +2159,12 @@ impl DownloadQueue {
         self.config.ipv6 = on;
     }
 
+    /// Whether we can send ed2k client UDP over IPv6
+    /// ([`QueueConfig::udp6`]).
+    pub fn set_udp6(&mut self, on: bool) {
+        self.config.udp6 = on;
+    }
+
     /// `CT_MOD_MISCOPTIONS` in our hellos (none: not sent).
     pub fn set_mod_misc_options(&mut self, v: Option<u32>) {
         self.config.ours.mod_misc_options = v;
@@ -3377,15 +3401,21 @@ impl DownloadQueue {
         }
         let high_id = self.config.ours.id >= 0x0100_0000;
         let early = self.config.reask.saturating_sub(UDP_REASK_EARLY);
+        let udp6 = self.config.udp6;
         let ids: Vec<u64> = self
             .sources
             .iter()
             .filter(|(_, s)| {
+                // An IPv6 source is reasked at its IPv6 while we advertise
+                // one, firewalled on IPv4 or not: that address is ours
+                // alone (aMule-org #2804, #2830); never through a buddy.
+                let v6 = s.endpoint.addr.is_ipv6();
                 s.state == SourceState::OnQueue
                     && s.conn.is_none()
                     && !s.udp_pending
                     && s.udp.is_some()
-                    && (high_id || (s.endpoint.buddy.is_some() && self.config.kad_udp_open))
+                    && (!v6 || udp6)
+                    && (v6 || high_id || (s.endpoint.buddy.is_some() && self.config.kad_udp_open))
                     && s.last_asked
                         .is_some_and(|t| now.saturating_duration_since(t) > early)
             })
@@ -3422,6 +3452,22 @@ impl DownloadQueue {
                 complete_sources: Some(complete.min(u16::MAX as usize) as u16),
             };
             let datagram = ping.to_datagram(version);
+            let obfuscate_for = s.endpoint.user_hash.filter(|_| s.crypt_udp);
+            if let IpAddr::V6(v6) = s.endpoint.addr.ip() {
+                // Never plain under "require obfuscation" (aMule-org
+                // #2804).
+                if obfuscate_for.is_none() && self.config.obfuscation.required() {
+                    continue;
+                }
+                out.push(Action::SendUdp6(UdpOut6 {
+                    to: std::net::SocketAddrV6::new(v6, port, 0, 0),
+                    payload: datagram,
+                    obfuscate_for,
+                }));
+                self.asks.entry(peer).or_default().request(now);
+                self.sources.get_mut(&id).unwrap().udp_pending = true;
+                continue;
+            }
             match s.endpoint.buddy {
                 Some(route) => {
                     let relayed = UdpPacket::ReaskCallbackUdp {
@@ -3462,9 +3508,15 @@ impl DownloadQueue {
     /// of ours (`OP_REASKACK`, `OP_QUEUEFULL`, `OP_FILENOTFOUND`): it goes
     /// to the source waiting for an answer at that address
     /// (`GetDownloadClientByIP_UDP`).
-    pub fn udp_packet(&mut self, from: SocketAddrV4, datagram: &[u8], now: Instant) -> Vec<Action> {
+    pub fn udp_packet(
+        &mut self,
+        from: impl Into<SocketAddr>,
+        datagram: &[u8],
+        now: Instant,
+    ) -> Vec<Action> {
+        let from: SocketAddr = from.into();
         let mut out = Vec::new();
-        let ip = IpAddr::V4(*from.ip());
+        let ip = from.ip();
         let exact = self.sources.iter().find(|(_, s)| {
             s.udp_pending
                 && s.endpoint.addr.ip() == ip

@@ -70,7 +70,11 @@ fn servers_and_peers_carry_their_country() {
 /// URL is checked, put in place and its source kept; a file that is not
 /// one is refused and ours left alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// Held across the fetches: a daemon another test starts must not configure
+// GeoIP between this test's settings and its reading of the outcome.
+#[allow(clippy::await_holding_lock)]
 async fn the_database_is_fetched_checked_and_put_in_place() {
+    let _guard = crate::geoip::test_guard();
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();

@@ -586,6 +586,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
     migrate_exec_on_completion(dir, &mut conf);
     bump_max_conn_per_five(dir, &mut conf);
     migrate_udp_disable(dir, &mut conf);
+    migrate_geoip_source(dir, &mut conf);
     drop_unused_keys(dir, &mut conf);
     let conf = conf;
     let prefs = Preferences::read(&conf);
@@ -932,6 +933,62 @@ pub fn drop_unused_keys(dir: &Path, conf: &mut ConfFile) {
     let edit = |c: &mut ConfFile| {
         for k in UNUSED_KEYS {
             c.remove(k);
+        }
+    };
+    edit(conf);
+    if let Err(e) = update_conf(dir, edit) {
+        tracing::warn!("{e}");
+    }
+}
+
+/// `IsLegacyGeoIPDatUrl`: a URL of a libGeoIP `.dat` (aMule 2.3's default
+/// `GeoLiteCountryUpdateUrl` was `.../GeoIP.dat.gz`), through any `.gz`,
+/// `.bz2`, `.zip` or `.tar` wrapper, its query and fragment left out: a
+/// file the MaxMindDB reader can never read.
+pub fn is_legacy_geoip_dat_url(url: &str) -> bool {
+    let mut path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    while let Some(p) = [".gz", ".bz2", ".zip", ".tar"]
+        .iter()
+        .find_map(|w| path.strip_suffix(w))
+    {
+        path = p.to_owned();
+    }
+    path.ends_with(".dat")
+}
+
+/// `LoadPreferences`' GeoIP steps: aMule 2.x's single
+/// `GeoLiteCountryUpdateUrl` becomes the Custom source's URL, once, when
+/// the source was never chosen; and a Custom source whose URL names a
+/// legacy `.dat` goes back to DB-IP, its provenance cleared, so country
+/// flags are not off for good (aMule-org #1085).
+pub fn migrate_geoip_source(dir: &Path, conf: &mut ConfFile) {
+    let get = |c: &ConfFile, k: &str| c.get(k).unwrap_or_default().to_owned();
+    let mut source = conf.get("/eMule/GeoIPSource").unwrap_or("dbip").to_owned();
+    let mut custom = get(conf, "/eMule/GeoIPCustomUrl");
+    let legacy = get(conf, "/eMule/GeoLiteCountryUpdateUrl");
+    let mut changes: Vec<(&str, String)> = Vec::new();
+    if !legacy.is_empty() && source == "dbip" && custom.is_empty() {
+        custom = legacy;
+        source = "custom".into();
+        changes.push(("/eMule/GeoIPCustomUrl", custom.clone()));
+        changes.push(("/eMule/GeoIPSource", source.clone()));
+        changes.push(("/eMule/GeoLiteCountryUpdateUrl", String::new()));
+    }
+    if source == "custom" && is_legacy_geoip_dat_url(&custom) {
+        changes.push(("/eMule/GeoIPCustomUrl", String::new()));
+        changes.push(("/eMule/GeoIPSource", "dbip".into()));
+        changes.push(("/eMule/GeoIPLoadedSource", String::new()));
+    }
+    if changes.is_empty() {
+        return;
+    }
+    let edit = |c: &mut ConfFile| {
+        for (k, v) in &changes {
+            c.set(k, v);
         }
     };
     edit(conf);

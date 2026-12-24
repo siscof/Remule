@@ -204,6 +204,9 @@ pub struct Uploader {
     /// When we last sent a callback request to each buddy IP: eMule's
     /// buddies take one from an IP a minute.
     buddy_asks: HashMap<std::net::Ipv4Addr, Instant>,
+    /// The workers the blocks are read on (aMule-org #2067); without them,
+    /// each is read as it is asked for.
+    reads: Option<crate::read_pool::ReadPool>,
 }
 
 /// A Kad callback request to the same buddy IP at most this often.
@@ -311,7 +314,88 @@ impl Uploader {
             direct_asks: HashMap::new(),
             buddy_routes: HashMap::new(),
             buddy_asks: HashMap::new(),
+            reads: None,
         }
+    }
+
+    /// Read the blocks asked for on a pool of workers, one read per volume
+    /// at a time (aMule-org #2067): what they read comes on the receiver,
+    /// for [`Uploader::block_read`].
+    pub fn start_read_pool(
+        &mut self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<crate::read_pool::Done> {
+        let (pool, rx) = crate::read_pool::ReadPool::start();
+        self.reads = Some(pool);
+        rx
+    }
+
+    /// A block the pool read: sent if its slot still wants it (the session
+    /// is checked again, so a block read for one since ended is dropped);
+    /// a read error ends the slot, as an inline one does.
+    pub fn block_read(&mut self, done: crate::read_pool::Done, now: Instant) -> Vec<Action> {
+        let crate::read_pool::Done { job, data } = done;
+        let conn = job.conn;
+        let Some(p) = self.peers.get(&conn) else {
+            return Vec::new();
+        };
+        if p.user_hash != job.client || !p.session.wants_block(&job.file, &job.range) {
+            return Vec::new();
+        }
+        match data {
+            Ok(d) if d.len() as u64 == job.range.end - job.range.start => {
+                let (packets, _) = self.deliver_block(conn, job.file, job.range, &d, now);
+                if packets.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Action::Send { conn, packets }]
+                }
+            }
+            _ => self.drop_peer(conn, true),
+        }
+    }
+
+    /// The packets of a block read, and what it counts for; true when the
+    /// slot ends with it.
+    fn deliver_block(
+        &mut self,
+        conn: ConnId,
+        hash: Md4Hash,
+        b: std::ops::Range<u64>,
+        data: &[u8],
+        now: Instant,
+    ) -> (Vec<Packet>, bool) {
+        let n = data.len() as u64;
+        let name = {
+            let mut s = self.shares.lock().unwrap_or_else(|e| e.into_inner());
+            s.add_transferred(&hash, n, unix_now());
+            s.get(&hash)
+                .map(|(f, _)| f.name.clone())
+                .or_else(|| s.partial(&hash).map(|p| p.info.name.clone()))
+                .unwrap_or_default()
+        };
+        let Some(p) = self.peers.get_mut(&conn) else {
+            return (Vec::new(), true);
+        };
+        let mut send = p.session.block_packets(b, data, self.rate as u32, &name);
+        self.sent_total += n;
+        self.window.1 += n;
+        let low_ids =
+            self.ours.id < 0x0100_0000 && p.session.peer().is_some_and(|h| h.id < 0x0100_0000);
+        let ipv6 = remule_net::unmap(SocketAddr::new(p.ip, 0)).is_ipv6();
+        self.traffic.add(p.connection, low_ids, ipv6, n);
+        // Credits by the hello's hash (none without one).
+        if let Some(c) = self.credits.as_mut() {
+            let who = p.session.peer().map_or(p.user_hash, |h| h.user_hash);
+            c.add_uploaded(&who, n, unix_now());
+        }
+        if let Some(QueueAction::TakeSlot(_)) = self.queue.sent(&p.user_hash, n, now) {
+            send.push(p.session.end_slot());
+            if let Some(r) = &self.reads {
+                r.cancel(conn);
+            }
+            return (send, true);
+        }
+        (send, false)
     }
 
     /// Check a shared file again every `days` (`SharedFileReverifyDays`, 0
@@ -1226,19 +1310,37 @@ impl Uploader {
                     if let Some(v) = verified {
                         out.extend(self.maybe_reverify(hash, v, now));
                     }
-                    let Some(p) = self.peers.get_mut(&conn) else {
+                    if !self.peers.contains_key(&conn) {
                         break;
-                    };
-                    let shares = self.shares.clone();
-                    let mut s = shares.lock().unwrap_or_else(|e| e.into_inner());
-                    let name = s
-                        .get(&hash)
-                        .map(|(f, _)| f.name.clone())
-                        .or_else(|| s.partial(&hash).map(|p| p.info.name.clone()))
-                        .unwrap_or_default();
+                    }
                     for b in blocks {
-                        let data = match s.read_block(&hash, b.clone()) {
-                            Ok(d) => d,
+                        // With the pool: prepared here, read there
+                        // (aMule-org #2067); the shares are not held
+                        // over a read.
+                        let read = {
+                            let s = self.shares.lock().unwrap_or_else(|e| e.into_inner());
+                            match &self.reads {
+                                Some(_) => s.block_path(&hash, &b).map(Err),
+                                None => s.read_block(&hash, b.clone()).map(Ok),
+                            }
+                        };
+                        let Some(p) = self.peers.get_mut(&conn) else {
+                            break;
+                        };
+                        let data = match read {
+                            Ok(Ok(d)) => d,
+                            Ok(Err(path)) => {
+                                if let Some(r) = &self.reads {
+                                    r.submit(crate::read_pool::Job {
+                                        conn,
+                                        client: p.user_hash,
+                                        file: hash,
+                                        path,
+                                        range: b,
+                                    });
+                                }
+                                continue;
+                            }
                             // A download completing, its parts not yet
                             // shared as the whole file (`SuspendUpload`):
                             // back in the queue until it is. A file gone
@@ -1258,24 +1360,9 @@ impl Uploader {
                                 break;
                             }
                         };
-                        let n = data.len() as u64;
-                        s.add_transferred(&hash, n, unix_now());
-                        send.extend(p.session.block_packets(b, &data, self.rate as u32, &name));
-                        self.sent_total += n;
-                        self.window.1 += n;
-                        let low_ids = self.ours.id < 0x0100_0000
-                            && p.session.peer().is_some_and(|h| h.id < 0x0100_0000);
-                        let ipv6 = remule_net::unmap(SocketAddr::new(p.ip, 0)).is_ipv6();
-                        self.traffic.add(p.connection, low_ids, ipv6, n);
-                        // Credits by the hello's hash (none without one).
-                        if let Some(c) = self.credits.as_mut() {
-                            let who = p.session.peer().map_or(p.user_hash, |h| h.user_hash);
-                            c.add_uploaded(&who, n, unix_now());
-                        }
-                        if let Some(QueueAction::TakeSlot(_)) =
-                            self.queue.sent(&p.user_hash, n, now)
-                        {
-                            send.push(p.session.end_slot());
+                        let (packets, ended) = self.deliver_block(conn, hash, b, &data, now);
+                        send.extend(packets);
+                        if ended {
                             break;
                         }
                     }
@@ -1509,6 +1596,9 @@ impl Uploader {
 
     fn drop_peer(&mut self, conn: ConnId, close: bool) -> Vec<Action> {
         let mut out = Vec::new();
+        if let Some(r) = &self.reads {
+            r.cancel(conn);
+        }
         if let Some(p) = self.peers.remove(&conn) {
             // It may have another connection (it called while we dialled).
             if !self.peers.values().any(|o| o.user_hash == p.user_hash) {

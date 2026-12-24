@@ -22,6 +22,7 @@ ed2k-types = { path = "../ed2k-types" }
 # amuleapi's password records (`amuleapi-passwords`).
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 sha2 = "0.10"
+hmac = "0.12"
 rand = "0.8"
 remule-core = { path = "../remule-core" }
 remule-ec = { path = "../remule-ec" }

@@ -974,7 +974,15 @@ impl SharedFiles {
     /// Read `range` of a shared file, for an upload (`CUploadDiskIOThread`).
     /// Blocking.
     pub fn read_block(&self, hash: &Md4Hash, range: std::ops::Range<u64>) -> io::Result<Vec<u8>> {
-        use std::io::{Read, Seek, SeekFrom};
+        let path = self.block_path(hash, &range)?;
+        crate::read_pool::read_range(&path, range)
+    }
+
+    /// Where `range` of a shared file is to be read from, for an upload
+    /// (the coordinator's preparing of a read), with
+    /// [`SharedFiles::read_block`]'s checks and errors; no disk touched.
+    pub fn block_path(&self, hash: &Md4Hash, range: &std::ops::Range<u64>) -> io::Result<PathBuf> {
+        let range = range.clone();
         let (size, path) = match self.get(hash) {
             Some((f, path)) => (f.size, path.to_owned()),
             // A download: only from parts it has, checked, on disk.
@@ -999,11 +1007,7 @@ impl SharedFiles {
                 "outside the file",
             ));
         }
-        let mut file = fs::File::open(&path)?;
-        file.seek(SeekFrom::Start(range.start))?;
-        let mut buf = vec![0u8; (range.end - range.start) as usize];
-        file.read_exact(&mut buf)?;
-        Ok(buf)
+        Ok(path)
     }
 }
 

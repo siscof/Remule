@@ -1076,8 +1076,28 @@ pub async fn run_with(
         );
     };
 
+    // The uploads' reads, done on the pool (aMule-org #2067).
+    let mut block_reads = uploader.as_mut().map(Uploader::start_read_pool);
+
     loop {
         let actions = tokio::select! {
+            Some(done) = async {
+                match block_reads.as_mut() {
+                    Some(r) => r.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let now = Instant::now();
+                let mut a = Vec::new();
+                if let Some(up) = uploader.as_mut() {
+                    a.extend(up.block_read(done, now));
+                    // Each read sent as soon as it is drained.
+                    while let Some(d) = block_reads.as_mut().and_then(|r| r.try_recv().ok()) {
+                        a.extend(up.block_read(d, now));
+                    }
+                }
+                a
+            }
             _ = ticker.tick() => {
                 let now = Instant::now();
                 // `SendHelloTypePacket`: our buddy in our hellos while we

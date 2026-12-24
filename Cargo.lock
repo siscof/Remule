@@ -4658,6 +4658,7 @@ dependencies = [
  "ed2k-server",
  "ed2k-types",
  "flate2",
+ "hmac",
  "libc",
  "lofty",
  "matroska",

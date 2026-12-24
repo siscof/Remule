@@ -76,6 +76,9 @@ struct Peer {
 struct BrowseState {
     id: u32,
     asked: bool,
+    /// Asked on a connection that was there already (aMule-org #1117):
+    /// left open when the browse is done.
+    reused: bool,
     dirs_left: Option<usize>,
     files: Vec<(String, ed2k_server::SearchResult)>,
 }
@@ -1508,11 +1511,13 @@ impl Uploader {
                         if let Some((asks, done)) = self.browse_step(conn, &pk) {
                             send.extend(asks);
                             if let Some(r) = done {
-                                if let Some(p) = self.peers.get_mut(&conn) {
-                                    p.browse = None;
-                                }
+                                let reused = self
+                                    .peers
+                                    .get_mut(&conn)
+                                    .and_then(|p| p.browse.take())
+                                    .is_some_and(|b| b.reused);
                                 out.push(Action::Report(r));
-                                close = true;
+                                close |= !reused;
                             }
                             continue;
                         }
@@ -1794,6 +1799,46 @@ impl Uploader {
         now: Instant,
         new_conn: &mut dyn FnMut() -> ConnId,
     ) -> Vec<Action> {
+        // Already connected (aMule-org #1117): asked on that connection, not
+        // a new one, which a LowID peer could not take; its ban checked
+        // again, as a ban may have come since it connected.
+        let open = user.and_then(|u| {
+            self.peers
+                .iter()
+                .filter(|(_, p)| p.user_hash == u && p.browse.is_none())
+                .max_by_key(|(_, p)| p.last_seen)
+                .map(|(&c, _)| c)
+        });
+        if let Some(conn) = open {
+            let p = &self.peers[&conn];
+            if self.bans.is_banned(p.ip, now) {
+                return vec![Action::Report(Report::BrowseFailed {
+                    id,
+                    why: "that peer is banned".into(),
+                })];
+            }
+            let p = self.peers.get_mut(&conn).expect("found above");
+            let hello = p.session.peer().cloned();
+            p.browse = Some(BrowseState {
+                id,
+                asked: hello.is_some(),
+                reused: true,
+                dirs_left: None,
+                files: Vec::new(),
+            });
+            // Asked once its hello is in, if it is not yet.
+            return match hello {
+                Some(h) => vec![Action::Send {
+                    conn,
+                    packets: vec![if h.is_emule() {
+                        packets::ask_shared_dirs()
+                    } else {
+                        packets::ask_shared_files()
+                    }],
+                }],
+                None => Vec::new(),
+            };
+        }
         let Ok((session, hello)) = UploadSession::connect_on_request(self.ours.clone()) else {
             return vec![Action::Report(Report::BrowseFailed {
                 id,
@@ -1818,6 +1863,7 @@ impl Uploader {
                 browse: Some(BrowseState {
                     id,
                     asked: false,
+                    reused: false,
                     dirs_left: None,
                     files: Vec::new(),
                 }),

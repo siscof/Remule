@@ -58,9 +58,30 @@ pub enum Link {
     ServerList(String),
 }
 
+/// `CED2KLink::CreateLinkFromUrl`: [`parse_link`], and once more with its
+/// `%7C`s made `|` when it fails as given (aMule-org #876): Chromium will
+/// not hand over an ed2k:// URL with a literal `|`, so links are published
+/// with the delimiters encoded. A link that parses as given is never
+/// touched, so a `%7C` that spells a `|` inside a name stays in the name.
+pub fn parse_any(link: &str) -> Result<Link, String> {
+    parse_link(link).or_else(|e| {
+        let restored = restore_encoded_pipes(link);
+        if restored == link {
+            Err(e)
+        } else {
+            parse_link(&restored)
+        }
+    })
+}
+
+/// `RestoreEncodedPipes`: `%7C` and `%7c` made `|`.
+pub fn restore_encoded_pipes(link: &str) -> String {
+    link.replace("%7C", "|").replace("%7c", "|")
+}
+
 /// `CED2KLink::ParseLink`: a file, server or server-list link, its kind in
 /// any case.
-pub fn parse_any(link: &str) -> Result<Link, String> {
+pub fn parse_link(link: &str) -> Result<Link, String> {
     let t = link.trim();
     let kind = t
         .get(..8)
@@ -378,5 +399,29 @@ mod tests {
             parse_any("ed2k://|file|a.bin|10|0123456789ABCDEF0123456789ABCDEF|/"),
             Ok(Link::File(_))
         ));
+    }
+
+    /// A link with its delimiters percent-encoded parses as the plain one
+    /// (aMule-org #876); a `%7C` inside the name of a link that parses as
+    /// given stays in the name.
+    #[test]
+    fn encoded_pipes_are_restored_only_when_the_link_fails() {
+        let h = "31D6CFE0D16AE931B73C59D7E0C089C0";
+        let plain = parse_any(&format!("ed2k://|file|a.iso|9728000|{h}|/")).unwrap();
+        for encoded in [
+            format!("ed2k://%7Cfile%7Ca.iso%7C9728000%7C{h}%7C/"),
+            format!("ed2k://%7cfile%7ca.iso%7c9728000%7c{h}%7c/"),
+        ] {
+            assert_eq!(parse_any(&encoded).unwrap(), plain, "{encoded}");
+        }
+        let Link::File(f) = parse_any(&format!("ed2k://|file|a%7Cb.iso|1|{h}|/")).unwrap() else {
+            panic!("a file link");
+        };
+        assert_eq!(f.name, "a|b.iso");
+        assert_eq!(
+            parse_any("ed2k://%7Cserver%7C1.2.3.4%7C4661%7C/").unwrap(),
+            Link::Server("1.2.3.4:4661".parse().unwrap())
+        );
+        assert!(parse_any("ed2k://%7Cnothing%7C/").is_err());
     }
 }

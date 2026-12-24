@@ -424,6 +424,12 @@ pub struct Kad {
     big_timer: u64,
     next_consolidate: u64,
     next_jump_start: u64,
+    /// How long lookups wait on a node, from the answers seen (`CFastKad`,
+    /// aMule-org #2987); a new node starts it afresh.
+    pub fast_kad: crate::fast_kad::FastKad,
+    /// The clock in ms the driver sets before each call, for the lookups'
+    /// round trips; none: the seconds given.
+    clock_ms: Option<u64>,
     /// The UDP port others see us at (`KADEMLIA2_PONG`).
     pub external_port: Option<u16>,
     pub stats: Stats,
@@ -528,6 +534,8 @@ impl Kad {
             big_timer: now,
             next_consolidate: now + 45 * 60,
             next_jump_start: now,
+            fast_kad: Default::default(),
+            clock_ms: None,
             external_port: None,
             stats: Stats::default(),
             index: Index::new(kad_id),
@@ -722,6 +730,7 @@ impl Kad {
     pub fn request_more(&mut self, id: u32, now: u64) -> Option<(bool, Vec<Datagram>)> {
         let s = self.searches.get_mut(&id)?;
         let target = s.target;
+        s.clock_ms = self.clock_ms;
         let action = s.request_more();
         let again = s.can_reask_more();
         let out = action
@@ -1330,6 +1339,12 @@ impl Kad {
         }
     }
 
+    /// The clock in ms for what follows: the driver's, so a lookup's
+    /// round trips are timed finer than the seconds given.
+    pub fn set_clock_ms(&mut self, ms: u64) {
+        self.clock_ms = Some(ms);
+    }
+
     /// Send `KADEMLIA2_BOOTSTRAP_REQ` to an address (unobfuscated: its ID is unknown).
     pub fn bootstrap(&mut self, to: SocketAddrV4, now: u64) -> Datagram {
         self.packet(
@@ -1357,6 +1372,7 @@ impl Kad {
         self.next_search += 1;
         let mut s = Search::new(id, kind, target, now);
         s.budgets = Some(self.budgets.clone());
+        s.clock_ms = self.clock_ms;
         self.set_budget_clock(now);
         if matches!(
             s.kind,
@@ -1653,6 +1669,8 @@ impl Kad {
                     continue;
                 };
                 let target = s.target;
+                s.clock_ms = self.clock_ms;
+                s.max_pending_ms = u64::from(self.fast_kad.estimate());
                 let (done, actions) = s.tick(now);
                 if done {
                     let s = self.searches.remove(&id).expect("present");
@@ -2057,7 +2075,12 @@ impl Kad {
                         .get(&target)
                         .and_then(|id| self.searches.get_mut(id))
                     {
+                        s.clock_ms = self.clock_ms;
                         let actions = s.process_response(ip, port, sender_key, Vec::new(), now);
+                        if let Some((ip, ms)) = s.rtt.take() {
+                            let at = self.clock_ms.unwrap_or(now * 1000);
+                            self.fast_kad.add(ip, ms, at);
+                        }
                         for a in actions {
                             let d = self.action(a, target, now);
                             out.send.push(d);
@@ -2114,7 +2137,12 @@ impl Kad {
                 let Some(s) = self.searches.get_mut(&id) else {
                     return;
                 };
+                s.clock_ms = self.clock_ms;
                 let actions = s.process_response(ip, port, sender_key, results, now);
+                if let Some((ip, ms)) = s.rtt.take() {
+                    let at = self.clock_ms.unwrap_or(now * 1000);
+                    self.fast_kad.add(ip, ms, at);
+                }
                 for a in actions {
                     let d = self.action(a, target, now);
                     out.send.push(d);

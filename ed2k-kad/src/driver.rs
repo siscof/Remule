@@ -59,6 +59,14 @@ pub struct IndexFiles {
     pub sources: Vec<u8>,
 }
 
+/// Milliseconds of the Unix clock, for timing the lookups' requests.
+pub fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// Seconds of the Unix clock (the index files keep times in it).
 pub fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -499,6 +507,7 @@ async fn run(
         tokio::select! {
             r = socket.recv() => {
                 let Some((from, datagram)) = r else { return };
+                kad.set_clock_ms(unix_now_ms());
                 let out = kad.handle(from, &datagram, now());
                 socket.send(out.send).await;
                 for e in out.events {
@@ -506,6 +515,7 @@ async fn run(
                 }
             }
             _ = tick.tick() => {
+                kad.set_clock_ms(unix_now_ms());
                 let out = kad.tick(now());
                 socket.send(out.send).await;
                 for e in out.events {
@@ -514,6 +524,7 @@ async fn run(
             }
             c = cmds.recv() => {
                 let Some(c) = c else { return };
+                kad.set_clock_ms(unix_now_ms());
                 let t = now();
                 match c {
                     Command::Keyword(p, tx) => {

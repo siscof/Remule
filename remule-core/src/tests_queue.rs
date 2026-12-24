@@ -4245,6 +4245,68 @@ fn a_highid_has_lowid_sources_call_back_through_the_server() {
     w.tick_until(20, World::completed);
 }
 
+/// A LowID source whose hello advertised an IPv6 is dialled there at its
+/// next ask, before a server callback; unanswered, the callback is asked
+/// at once (aMule-org #1940).
+#[test]
+fn a_lowid_source_is_dialled_at_its_advertised_ipv6_first() {
+    use ed2k_server::packets::Source;
+    let dir = TempDir::new("q-lowid-adv6");
+    let d = Arc::new(data(SIZE, 38));
+    let h = Arc::new(hashes(&d));
+    let srv: SocketAddr = "198.51.100.50:4661".parse().unwrap();
+    let mut c = config(&dir);
+    c.ours.id = 0x0403_0201;
+    c.server = Some((srv, false));
+    c.ipv6 = true;
+    c.reask = Duration::from_secs(60);
+    let mut q = DownloadQueue::new(c);
+    q.add_file(PartFile::create(&dir.temp(), "cb6.bin", h.ed2k, SIZE).unwrap());
+    let src = Source {
+        id: 5,
+        port: 4662,
+        crypt_options: None,
+        user_hash: None,
+        ipv6: None,
+    };
+    let mut w = World::new(q);
+    w.add_source(h.ed2k, Endpoint::from_server_as(&src, Some(srv)).unwrap());
+    w.tick();
+    let asks = |w: &World| {
+        w.reports
+            .iter()
+            .filter(|r| **r == Report::CallbackRequest { low_id: 5 })
+            .count()
+    };
+    assert_eq!(asks(&w), 1);
+    let v6: std::net::Ipv6Addr = "2a00:1::9".parse().unwrap();
+    let mut s = Seeder::new(
+        Ipv4Addr::new(203, 0, 113, 9),
+        4662,
+        d.clone(),
+        h.clone(),
+        PartStatus::Complete,
+    );
+    s.hello.id = 5;
+    s.hello.ipv6 = Some(v6);
+    s.queue_first = true;
+    let addr = s.endpoint().addr;
+    w.add_seeder(s.clone());
+    let conn = w.q.incoming();
+    w.conns.insert(conn, addr);
+    let a = w.q.packet(conn, wire(s.hello.to_hello().unwrap()), w.now);
+    w.run(a.into());
+    w.conns.remove(&conn);
+    let a = w.q.closed(conn, w.now);
+    w.run(a.into());
+    let before = w.dials.len();
+    for _ in 0..70 {
+        w.tick();
+    }
+    assert_eq!(w.dials[before..], [SocketAddr::from((v6, 4662))]);
+    assert_eq!(asks(&w), 2, "the callback right after");
+}
+
 /// `OP_CALLBACK_FAIL` names no request: with one callback out, the source
 /// it was for is given up at once; with two, each waits for its time; one
 /// whose 40 s passed is no longer out (aMule-org #2617).

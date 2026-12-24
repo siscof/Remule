@@ -3881,13 +3881,15 @@ impl DownloadQueue {
     /// advertised (`CT_MOD_IP_V6`), while we dial IPv6 (a usable local
     /// IPv6, no proxy), at its TCP port. Not one that went unanswered, ours,
     /// one on our /64 while LAN addresses are filtered (#2867: it would be
-    /// refused there), one the IP filter or a ban refuses, nor for a uTP or
-    /// LowID route. The source keeps the identity it is known by.
+    /// refused there), one the IP filter or a ban refuses, nor for a uTP
+    /// route. Also a LowID's or firewalled source's, before its callback
+    /// (aMule-org #1940). The source keeps the identity it is known by.
     fn advertised_dial(&self, s: &Source, now: Instant) -> Option<SocketAddr> {
-        if !self.config.ipv6 || s.v6_unanswered || s.endpoint.utp || s.endpoint.low_id.is_some() {
+        if !self.config.ipv6 || s.v6_unanswered || s.endpoint.utp {
             return None;
         }
-        let v6 = s.hello.as_ref()?.ipv6?;
+        let hello = s.hello.as_ref()?;
+        let v6 = hello.ipv6?;
         if !(self.config.ipv6_any_scope || is_global_ipv6(v6))
             || s.endpoint.addr.ip() == IpAddr::V6(v6)
         {
@@ -3901,7 +3903,12 @@ impl DownloadQueue {
         if self.refuses(v6, now) {
             return None;
         }
-        Some(SocketAddr::from((v6, s.endpoint.addr.port())))
+        let port = if hello.port != 0 {
+            hello.port
+        } else {
+            s.endpoint.addr.port()
+        };
+        Some(SocketAddr::from((v6, port)))
     }
 
     /// Whether a source is due to be asked (`SourceRetryPolicy::IsDue`).
@@ -4065,10 +4072,18 @@ impl DownloadQueue {
             }
             busy.push(peer);
             started += 1;
+            // The IPv6 its hello advertised is dialled before any callback
+            // route: a LowID or firewalled source there takes our dial
+            // (aMule-org #1940).
+            let promoted = self.advertised_dial(&self.sources[&id], now);
             // A source that takes UDP only (`SupportsDirectUDPCallback`):
             // ask it to connect to us, if it can (we are reachable, and have
             // a UDP port to ask from). One packet, like a connection try.
-            if let Some(udp) = self.sources[&id].endpoint.direct_udp {
+            if let Some(udp) = self.sources[&id]
+                .endpoint
+                .direct_udp
+                .filter(|_| promoted.is_none())
+            {
                 let ok = self.config.reachable && self.config.ours.udp_port != 0;
                 let ours = &self.config.ours;
                 let req = UdpPacket::DirectCallbackReq {
@@ -4131,7 +4146,7 @@ impl DownloadQueue {
                 .endpoint
                 .low_id
                 .filter(|_| !(s.server_route_failed && s.endpoint.buddy.is_some()));
-            if let Some(low_id) = server_route {
+            if let Some(low_id) = server_route.filter(|_| promoted.is_none()) {
                 let ours = self.config.ours.id;
                 let we_low = ours != 0 && ours < 0x0100_0000;
                 // Only on the server that gave the ID.
@@ -4179,7 +4194,11 @@ impl DownloadQueue {
             }
             // A firewalled source: ask its buddy to have it connect to us
             // (`DS_WAITCALLBACKKAD`), unless we cannot be reached either.
-            if let Some(route) = self.sources[&id].endpoint.buddy {
+            if let Some(route) = self.sources[&id]
+                .endpoint
+                .buddy
+                .filter(|_| promoted.is_none())
+            {
                 let reachable = self.config.reachable;
                 let natt = self.config.natt_transports;
                 let s = self.sources.get_mut(&id).unwrap();
@@ -4311,7 +4330,6 @@ impl DownloadQueue {
                 }));
                 continue;
             }
-            let promoted = self.advertised_dial(&self.sources[&id], now);
             let conn = self.id();
             let s = self.sources.get_mut(&id).unwrap();
             s.conn = Some(conn);

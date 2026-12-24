@@ -30,10 +30,6 @@ struct Args {
     /// amule.conf.backup)
     #[arg(short = 'r', long = "reset-config")]
     reset_config: bool,
-    /// Configure EC (External Connections): asks for a password, saves it
-    /// and turns External Connections on
-    #[arg(short = 'e', long = "ec-config")]
-    ec_config: bool,
     /// Read a new EC password from stdin, save it, turn External
     /// Connections on, and exit
     #[arg(long = "set-ec-pass-stdin")]
@@ -338,26 +334,6 @@ async fn run(args: Args) -> std::process::ExitCode {
     } else {
         None
     };
-    // `--ec-config`: a password asked for and saved, External
-    // Connections on; then the daemon runs.
-    if args.ec_config {
-        info!("EC configuration");
-        let password = loop {
-            match remuled::cmdline::ask_password() {
-                Ok(p) if p.is_empty() => println!("No empty password allowed."),
-                Ok(p) => break p,
-                Err(e) => {
-                    error!("{e}");
-                    return std::process::ExitCode::FAILURE;
-                }
-            }
-        };
-        if let Err(e) = remuled::cmdline::ec_config(&dir, &password) {
-            error!("{e}");
-            return std::process::ExitCode::FAILURE;
-        }
-        info!("Password set and external connections enabled.");
-    }
     if remuled::cmdline::running_as_root() {
         let line = "-".repeat(50);
         eprintln!("\n{line}\n{}\n{line}\n", remuled::cmdline::ROOT_WARNING);

@@ -869,8 +869,7 @@ pub fn remote_fields(ui: &mut Ui, r: &mut RemotePrefs) {
     });
 }
 
-/// The EC password: a new one typed twice, as `amuled --ec-config` asks
-/// for it.
+/// The EC password: a new one, typed twice.
 pub fn ec_password_fields(ui: &mut Ui, new: &mut String, again: &mut String) {
     ui.separator();
     ui.strong("EC password (this link's)");

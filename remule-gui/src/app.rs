@@ -2558,7 +2558,7 @@ impl App {
             });
             ui.add_space(8.0);
             ui.label(
-                RichText::new("Needs aMule 3.3 or later with External Connections enabled (amuled --ec-config).")
+                RichText::new("Needs aMule 3.3 or later with External Connections enabled (amuled --set-ec-pass-stdin).")
                     .weak()
                     .small(),
             );

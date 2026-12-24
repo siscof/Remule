@@ -2,13 +2,18 @@
 //! `remulecmd`: amulecmd ported to Rust. A text client for a running
 //! `amuled` (3.3 or later) or `remuled`, over External Connections.
 //!
-//!     remulecmd [-h HOST] [-p PORT] [-P PASSWORD] [-c COMMAND] ...
+//!     remulecmd [-h HOST] [-p PORT] [--password-stdin] [-c COMMAND] ...
 //!
 //! It reads the same `remote.conf` amulecmd reads (in `~/.aMule`, or
 //! `%APPDATA%\aMule` on Windows), takes the same options and commands and
 //! prints what amulecmd prints, so scripts written for amulecmd keep
 //! working. Not ported: translations (`--locale` is accepted and ignored)
 //! and line editing.
+//!
+//! A password is never taken from the command line (aMule-org #2531): it is
+//! the `[EC]/PasswordMD5` of `remote.conf`, or the first line of stdin with
+//! `--password-stdin` (hidden on a terminal), the rest of stdin still read
+//! as commands.
 
 mod app;
 mod commands;
@@ -29,21 +34,22 @@ const NAME: &str = "remulecmd";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// What amulecmd says it is in its greeting.
 const GREETING: &str = "remule text client";
-/// MD5 of the empty string: no password.
-const EMPTY_MD5: &str = "d41d8cd98f00b204e9800998ecf8427e";
+/// The only password key of `remote.conf` (`ECClientPassword::KEY`).
+const PASSWORD_KEY: &str = "/EC/PasswordMD5";
+/// The key it replaces, moved to it on load.
+const LEGACY_PASSWORD_KEY: &str = "/EC/Password";
 
 const USAGE: &str = "\
-Usage: remulecmd [--help] [-h <str>] [-p <num>] [-P <str>] [-f <str>] [-q] [-v] [-l <str>] [-w] [--create-config-from <str>] [--version] [--force-zlib] [-c <str>] [--space-separated]
+Usage: remulecmd [--help] [-h <str>] [-p <num>] [--password-stdin] [-f <str>] [-q] [-v] [-l <str>] [-w] [--version] [--force-zlib] [-c <str>] [--space-separated]
   --help                      Show this help text.
   -h, --host=<str>            Host where aMule is running. (default: 127.0.0.1)
   -p, --port=<num>            aMule's port for External Connection. (default: 4712)
-  -P, --password=<str>        External Connection password.
+  --password-stdin            Read the External Connection password from the first line of stdin (hidden on a terminal).
   -f, --config-file=<str>     Read configuration from file.
   -q, --quiet                 Do not print any output to stdout.
   -v, --verbose               Be verbose - show also debug messages.
   -l, --locale=<str>          Sets program locale (language).
   -w, --write-config          Write command line options to config file.
-  --create-config-from=<str>  Creates config file based on aMule's config file.
   --version                   Print program version.
   --force-zlib                Force ZLIB compression regardless of dialed-IP locality (useful when the server is reachable over a VPN tunnel that resolves to a LAN IP).
   -c, --command=<str>         Execute <str> and exit.
@@ -56,11 +62,10 @@ struct Options {
     help: bool,
     host: Option<String>,
     port: Option<String>,
-    password: Option<String>,
+    password_stdin: bool,
     config_file: Option<String>,
     quiet: bool,
     write_config: bool,
-    create_config_from: Option<String>,
     version: bool,
     force_zlib: bool,
     command: Option<String>,
@@ -83,7 +88,6 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             let long = match c {
                 "h" => "host",
                 "p" => "port",
-                "P" => "password",
                 "f" => "config-file",
                 "q" => "quiet",
                 "v" => "verbose",
@@ -115,13 +119,12 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "help" => o.help = true,
             "host" => o.host = Some(value()?),
             "port" => o.port = Some(value()?),
-            "password" => o.password = Some(value()?),
+            "password-stdin" => o.password_stdin = true,
             "config-file" => o.config_file = Some(value()?),
             "quiet" => o.quiet = true,
             "verbose" => {}
             "locale" => drop(value()?),
             "write-config" => o.write_config = true,
-            "create-config-from" => o.create_config_from = Some(value()?),
             "version" => o.version = true,
             "force-zlib" => o.force_zlib = true,
             "command" => o.command = Some(value()?),
@@ -201,25 +204,11 @@ impl Settings {
         Settings {
             host: conf.get("/EC/Host").unwrap_or("127.0.0.1").to_string(),
             port: conf.get("/EC/Port").and_then(parse_long).unwrap_or(4712),
-            password: read_hash(conf, "/EC/Password"),
+            password: read_hash(conf, PASSWORD_KEY),
             zlib: conf.get("/EC/ZLIB").and_then(parse_long).unwrap_or(1) != 0,
             force_zlib: conf.get("/EC/ForceZLIB").and_then(parse_long).unwrap_or(0) != 0,
             locale: conf.get("/Locale").unwrap_or("").to_string(),
         }
-    }
-
-    /// `LoadAmuleConfig`: the daemon's own settings, for `--create-config-from`.
-    fn load_amule(&mut self, amule: &ConfFile) {
-        self.host = "127.0.0.1".into();
-        self.port = amule
-            .get("/ExternalConnect/ECPort")
-            .and_then(parse_long)
-            .unwrap_or(4712);
-        // A daemon that keeps only a verifier cannot tell us the password.
-        if amule.get("/ExternalConnect/ECPasswordVerifier").is_none() {
-            self.password = read_hash(amule, "/ExternalConnect/ECPassword");
-        }
-        self.locale = amule.get("/eMule/Language").unwrap_or("").to_string();
     }
 
     /// `SaveConfigFile`.
@@ -227,7 +216,8 @@ impl Settings {
         conf.set("/Locale", &self.locale);
         conf.set("/EC/Host", &self.host);
         conf.set("/EC/Port", &self.port.to_string());
-        conf.set("/EC/Password", &self.password.to_ascii_uppercase());
+        conf.set(PASSWORD_KEY, &self.password.to_ascii_uppercase());
+        conf.remove(LEGACY_PASSWORD_KEY);
         conf.set("/EC/ZLIB", if self.zlib { "1" } else { "0" });
         conf.set("/EC/ForceZLIB", if self.force_zlib { "1" } else { "0" });
         conf.remove("/EC/Encryption");
@@ -250,6 +240,33 @@ fn write_config(path: &Path, conf: &ConfFile) -> bool {
     written
 }
 
+/// What `ECClientPassword::MigrateRemoteConf` did to `remote.conf`.
+#[derive(Debug, PartialEq, Eq)]
+enum Migration {
+    /// No `[EC]/Password`: nothing to do.
+    Unchanged,
+    /// `[EC]/Password` moved to `[EC]/PasswordMD5`; the file needs saving.
+    Moved,
+    /// Both keys hold a password: neither can be known to be the current one.
+    Conflict,
+}
+
+/// `MigrateLegacyKey`: `[EC]/Password` (a digest, as amulecmd saved it)
+/// moved to `[EC]/PasswordMD5`, an empty one just removed.
+fn migrate_password_key(conf: &mut ConfFile) -> Migration {
+    let Some(old) = conf.get(LEGACY_PASSWORD_KEY).map(str::to_owned) else {
+        return Migration::Unchanged;
+    };
+    if !old.is_empty() && !conf.get(PASSWORD_KEY).unwrap_or("").is_empty() {
+        return Migration::Conflict;
+    }
+    if !old.is_empty() {
+        conf.set(PASSWORD_KEY, &old);
+    }
+    conf.remove(LEGACY_PASSWORD_KEY);
+    Migration::Moved
+}
+
 /// Output, unless `--quiet`.
 struct Out {
     quiet: bool,
@@ -265,41 +282,69 @@ impl Out {
     }
 }
 
-/// `GetPassword`: asked for on the terminal.
-fn ask_password() -> String {
-    let mut stdout = std::io::stdout();
-    let _ = write!(stdout, "Enter password for mule connection: ");
-    let _ = stdout.flush();
+/// `mulecommon::ReadPassword`: hidden on a terminal, with the prompt on
+/// stderr; else the first line of stdin, without its line end. Stdin's
+/// buffer is the process's own, so what follows the line is still read as
+/// commands.
+fn read_password(prompt: &str) -> Result<String, String> {
     let mut line = String::new();
-    if std::io::stdin().is_terminal() {
-        hidden_read_line(&mut line);
-        println!();
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        let mut stderr = std::io::stderr();
+        let _ = write!(stderr, "{prompt}");
+        let _ = stderr.flush();
+        let read = hidden_read_line(&mut line);
+        let _ = writeln!(stderr);
+        if !matches!(read, Ok(n) if n > 0) {
+            return Err("password input cancelled or failed".into());
+        }
     } else {
-        let _ = std::io::stdin().lock().read_line(&mut line);
+        match stdin.lock().read_line(&mut line) {
+            Ok(n) if n > 0 => {}
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                return Err("password must be valid UTF-8 without NUL bytes".into())
+            }
+            _ => return Err("cannot read password from stdin (EOF or input error)".into()),
+        }
     }
-    let plain = line.trim_end_matches(['\r', '\n']);
-    srp::password_digest(plain)
+    let line = line.strip_suffix('\n').unwrap_or(&line);
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if line.contains('\0') {
+        return Err("password must be valid UTF-8 without NUL bytes".into());
+    }
+    Ok(line.to_owned())
+}
+
+/// `ReadEcPassword`: the digest of a password read from stdin, or what to
+/// say when there is none.
+fn read_ec_password() -> Result<String, String> {
+    match read_password("EC password: ") {
+        Err(e) => Err(format!("Cannot read the password: {e}\n")),
+        Ok(p) if p.is_empty() => Err("The EC password must not be empty.\n".into()),
+        Ok(p) => Ok(srp::password_digest(&p)),
+    }
 }
 
 /// One line from the terminal without echoing it.
 #[cfg(unix)]
-fn hidden_read_line(line: &mut String) {
+fn hidden_read_line(line: &mut String) -> std::io::Result<usize> {
     let echo_off = std::process::Command::new("stty")
         .arg("-echo")
         .stdin(std::process::Stdio::inherit())
         .status()
         .is_ok_and(|s| s.success());
-    let _ = std::io::stdin().lock().read_line(line);
+    let read = std::io::stdin().lock().read_line(line);
     if echo_off {
         let _ = std::process::Command::new("stty")
             .arg("echo")
             .stdin(std::process::Stdio::inherit())
             .status();
     }
+    read
 }
 
 #[cfg(windows)]
-fn hidden_read_line(line: &mut String) {
+fn hidden_read_line(line: &mut String) -> std::io::Result<usize> {
     type Handle = *mut core::ffi::c_void;
     const STD_INPUT_HANDLE: u32 = -10i32 as u32;
     const ENABLE_ECHO_INPUT: u32 = 0x0004;
@@ -316,16 +361,17 @@ fn hidden_read_line(line: &mut String) {
         if got {
             SetConsoleMode(input, mode & !ENABLE_ECHO_INPUT);
         }
-        let _ = std::io::stdin().lock().read_line(line);
+        let read = std::io::stdin().lock().read_line(line);
         if got {
             SetConsoleMode(input, mode);
         }
+        read
     }
 }
 
 #[cfg(not(any(unix, windows)))]
-fn hidden_read_line(line: &mut String) {
-    let _ = std::io::stdin().lock().read_line(line);
+fn hidden_read_line(line: &mut String) -> std::io::Result<usize> {
+    std::io::stdin().lock().read_line(line)
 }
 
 /// The logged-in client.
@@ -390,41 +436,42 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    // Before the config load, which can refuse or rewrite remote.conf.
+    if opts.help {
+        print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let out = Out { quiet: opts.quiet };
+
     let dir = config_dir("remote.conf");
     let config_path = finalize_filename(opts.config_file.as_deref().unwrap_or("remote.conf"), &dir);
     let mut conf = std::fs::read(&config_path)
         .map(|b| ConfFile::from_bytes(&b))
         .unwrap_or_default();
+    match migrate_password_key(&mut conf) {
+        Migration::Unchanged => {}
+        // The password from stdin replaces both keys when -w saves.
+        Migration::Conflict if opts.password_stdin && opts.write_config => {
+            conf.remove(LEGACY_PASSWORD_KEY);
+        }
+        Migration::Conflict => {
+            out.show(&format!(
+                "{}: [EC]/Password and [EC]/PasswordMD5 cannot both be nonempty; remove one. To replace both, run {NAME} -w --password-stdin.\n",
+                config_path.display()
+            ));
+            return ExitCode::FAILURE;
+        }
+        Migration::Moved => {
+            if !write_config(&config_path, &conf) {
+                out.show(&format!(
+                    "Cannot save {}; using its migrated password for this run only.\n",
+                    config_path.display()
+                ));
+            }
+        }
+    }
     let mut settings = Settings::load(&conf);
 
-    if let Some(amule_conf) = &opts.create_config_from {
-        let path = finalize_filename(amule_conf, &user_config_dir());
-        let Ok(bytes) = std::fs::read(&path) else {
-            eprintln!("FATAL ERROR: File does not exist: {}", path.display());
-            return ExitCode::FAILURE;
-        };
-        settings.load_amule(&ConfFile::from_bytes(&bytes));
-    }
-    if let Some(plain) = &opts.password {
-        settings.password = if plain.is_empty() {
-            String::new()
-        } else {
-            srp::password_digest(plain)
-        };
-    }
-    if opts.create_config_from.is_some() {
-        if settings.password.is_empty() {
-            println!(
-                "The daemon verifier cannot supply a client password. Use -P or the password prompt."
-            );
-        }
-        settings.save(&mut conf);
-        return if write_config(&config_path, &conf) {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        };
-    }
     if let Some(host) = &opts.host {
         settings.host = host.clone();
     }
@@ -440,9 +487,15 @@ fn main() -> ExitCode {
     if opts.force_zlib {
         settings.force_zlib = true;
     }
-    if opts.help {
-        print!("{USAGE}");
-        return ExitCode::SUCCESS;
+    // Last, so a bad option never waits for input.
+    if opts.password_stdin {
+        match read_ec_password() {
+            Ok(digest) => settings.password = digest,
+            Err(e) => {
+                out.show(&e);
+                return ExitCode::FAILURE;
+            }
+        }
     }
     if opts.write_config {
         settings.save(&mut conf);
@@ -453,19 +506,17 @@ fn main() -> ExitCode {
         };
     }
 
-    let out = Out { quiet: opts.quiet };
     let interactive = opts.command.is_none();
     out.show(&format!("This is {NAME} {VERSION}\n"));
 
     if settings.password.is_empty() {
-        settings.password = ask_password();
-        if settings.password == EMPTY_MD5 {
-            settings.password.clear();
+        match read_ec_password() {
+            Ok(digest) => settings.password = digest,
+            Err(e) => {
+                out.show(&e);
+                return ExitCode::FAILURE;
+            }
         }
-    }
-    if settings.password.is_empty() {
-        out.show("Cannot connect with an empty password.\nYou must specify a password either in config file\nor on command-line, or enter one when asked.\n\nExiting...\n");
-        return ExitCode::SUCCESS;
     }
 
     out.show("\nCreating client...\n");

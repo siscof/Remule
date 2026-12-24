@@ -206,8 +206,11 @@ const KNOWN_FOR: Duration = Duration::from_secs(30 * 60);
 /// "At most 8 uTP streams that have not sent data yet (a SYN proves no
 /// address)".
 pub const MAX_PENDING: usize = 8;
-/// How long a stream that sent nothing counts as pending.
-const PENDING_FOR: Duration = Duration::from_secs(30);
+/// How long a stream that sent nothing counts as pending: an honest dialer
+/// sends its hello one round trip after our SYN-ACK, so a half-open stream
+/// older than this holds no slot of [`MAX_PENDING`] (aMule-org #2434 ends
+/// it at 5 s).
+pub const PENDING_FOR: Duration = Duration::from_secs(5);
 /// A frame key without use lasts this long (a learned hash, 120 s).
 const KEY_FOR: Duration = Duration::from_secs(120);
 /// The largest uTP datagram, so that with the NAT-T envelope (2 bytes)
@@ -617,6 +620,13 @@ mod tests {
         assert!(!c.deliver(SocketAddr::new(b.ip(), 7000), &syn(), false));
         assert!(c.deliver(moved, &data, false));
         assert!(c.deliver(SocketAddr::new(b.ip(), 7000), &syn(), false));
+        // A half-open stream holds its slot for 5 s only (aMule-org #2434).
+        assert!(!c.deliver(SocketAddr::new(b.ip(), 7001), &syn(), false));
+        let aged = Instant::now() - PENDING_FOR;
+        if let Some(since) = c.peers().pending.get_mut(&SocketAddr::new(b.ip(), 6001)) {
+            *since = aged;
+        }
+        assert!(c.deliver(SocketAddr::new(b.ip(), 7001), &syn(), false));
         // Open to anyone.
         let other: SocketAddr = "192.0.2.9:4672".parse().unwrap();
         assert!(!c.deliver(other, &syn(), false));

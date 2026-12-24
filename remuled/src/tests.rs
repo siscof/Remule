@@ -289,6 +289,33 @@ fn an_amule_directory_loads() {
     assert!(config::load(&e.0.join("missing")).is_err());
 }
 
+/// aMule-org #2386: a `shareddir.dat` next to the two lists is not read:
+/// deleted, the folders only it listed not shared; one that cannot be
+/// decoded is left in place.
+#[test]
+fn a_leftover_shareddir_dat_is_deleted_unread() {
+    let d = TempDir::new("leftover-shareddir");
+    let (a, b) = (d.0.join("a"), d.0.join("b"));
+    std::fs::write(
+        d.0.join("shareddir-explicit.dat"),
+        format!("{}\n", a.display()),
+    )
+    .unwrap();
+    std::fs::write(
+        d.0.join("shareddir.dat"),
+        format!("{}\n{}\n", a.display(), b.display()),
+    )
+    .unwrap();
+    config::settle_legacy_shared_dirs(&d.0);
+    assert!(!d.0.join("shareddir.dat").exists());
+    let intents = config::shared_dir_intents(&d.0);
+    assert_eq!(intents.explicit, [a.display().to_string()]);
+    // UTF-16 without its BOM's even length: undecodable, kept.
+    std::fs::write(d.0.join("shareddir.dat"), [0xFF, 0xFE, 0x41]).unwrap();
+    config::settle_legacy_shared_dirs(&d.0);
+    assert!(d.0.join("shareddir.dat").exists());
+}
+
 /// The daemon, run from an aMule config directory with a legacy
 /// `shareddir.dat`, serves a file to another remule client on this
 /// machine, then stops and leaves `known.met` and `clients.met` behind.
@@ -331,6 +358,16 @@ async fn the_daemon_shares_from_an_amule_directory() {
 
     let loaded = config::load(&amule).unwrap();
     assert_eq!(loaded.client.share, std::slice::from_ref(&shared));
+    // Migrated, then deleted (aMule-org #2386).
+    assert!(!amule.join("shareddir.dat").exists());
+    assert_eq!(
+        std::fs::read_to_string(amule.join("shareddir-explicit.dat")).unwrap(),
+        format!("{}\n", shared.display())
+    );
+    assert_eq!(
+        config::load(&amule).unwrap().client.share,
+        std::slice::from_ref(&shared)
+    );
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let daemon = tokio::spawn(client::run(loaded.client, Vec::new(), Vec::new(), async {
         let _ = stop_rx.await;

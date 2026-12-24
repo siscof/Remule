@@ -708,8 +708,11 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         user_events: crate::user_events::UserEvents::from_conf(&conf),
         test_ips: Default::default(),
         egress: {
-            let (e, warning) =
-                remule_net::Egress::from_conf(conf.get("/eMule/Address").unwrap_or_default());
+            let bind = conf.get("/eMule/Address").unwrap_or_default();
+            let (e, warning) = remule_net::Egress::from_conf(bind);
+            // `P2PBindAddress`: an address that cannot be bound, an IPv6 one
+            // included, falls back to every IPv4 address, IPv6 off.
+            let unbound = warning.is_some();
             if let Some(w) = warning {
                 tracing::warn!("{w}");
             }
@@ -718,9 +721,14 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
                 .with_proxy(proxy(&conf));
             // `AddressFamilies` 1 (the default): dual-stack; an IPv4 address
             // set keeps us on IPv4 whatever it says.
-            e.dual_stack = conf_int(&conf, "/eMule/AddressFamilies").is_none_or(|v| v == 1);
+            e.dual_stack =
+                conf_int(&conf, "/eMule/AddressFamilies").is_none_or(|v| v == 1) && !unbound;
             if e.dual_stack && e.address.is_some() {
-                tracing::info!("IPv6 is off: \"Bind local address to IP\" is an IPv4 address.");
+                tracing::info!(
+                    "IPv6 is off: \"Bind local address to IP\" is set to {}. Clear it, or use \
+                     \"Bind to network interface\" instead, to use IPv6.",
+                    bind.trim()
+                );
             }
             e
         },

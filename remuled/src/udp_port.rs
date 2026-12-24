@@ -191,7 +191,17 @@ pub type V6In = Arc<Mutex<Option<mpsc::UnboundedSender<(std::net::SocketAddrV6, 
 
 /// The crypt ping in flight to our server's IPv6 (aMule-org #2903): where
 /// it went and its challenge, which keys the answer.
-type V6CryptPing = Arc<Mutex<Option<(std::net::SocketAddrV6, u32)>>>;
+type V6CryptPing = Arc<Mutex<V6Server>>;
+
+/// What opens a server's datagram from its IPv6: the crypt ping to our
+/// server's IPv6, the key pings to other servers' IPv6 and the keys their
+/// cross-server callback answers come with (aMule-org #3049).
+#[derive(Debug, Default)]
+struct V6Server {
+    ping: Option<(std::net::SocketAddrV6, u32)>,
+    key_pings: Vec<(std::net::SocketAddrV6, u32)>,
+    keys: Vec<(std::net::Ipv6Addr, u32)>,
+}
 
 impl Drop for UdpPort {
     fn drop(&mut self) {
@@ -445,7 +455,22 @@ impl UdpPort {
     /// the challenge, is opened and told as an obfuscated `0x97`. `None`
     /// once it is answered, or none is in flight.
     pub fn expect_v6_crypt_answer(&self, ping: Option<(std::net::SocketAddrV6, u32)>) {
-        *self.v6_crypt.lock().unwrap_or_else(|e| e.into_inner()) = ping;
+        self.v6_crypt.lock().unwrap_or_else(|e| e.into_inner()).ping = ping;
+    }
+
+    /// The key pings to other servers' IPv6 waiting for their answer, each
+    /// opened as the crypt ping's (aMule-org #3049).
+    pub fn expect_v6_key_pings(&self, pings: Vec<(std::net::SocketAddrV6, u32)>) {
+        self.v6_crypt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .key_pings = pings;
+    }
+
+    /// The servers whose cross-server callback answers over IPv6 to take,
+    /// by IPv6 and the key for our /64 (aMule-org #3049).
+    pub fn set_server_keys_v6(&self, keys: Vec<(std::net::Ipv6Addr, u32)>) {
+        self.v6_crypt.lock().unwrap_or_else(|e| e.into_inner()).keys = keys;
     }
 
     /// `NatTSourceIPv6`: the IPv6 our NAT-T datagrams leave from and are
@@ -711,14 +736,34 @@ async fn receive(
                     Protocol::Edonkey as u8,
                     u8::from(ed2k_types::ed2k::server_udp::Opcode::GlobServStatRes),
                 ];
-                let crypt_answer = v6_crypt
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .filter(|(to, _)| *to == from6)
-                    .and_then(|(_, c)| udp::decrypt_server(datagram, c))
-                    .filter(|p| p.get(..2) == Some(&status_res[..]));
+                // Another server's answer to our key ping or to our
+                // cross-server callback request over IPv6 (aMule-org #3049).
+                let callback_res = [
+                    Protocol::Edonkey as u8,
+                    u8::from(ed2k_types::ed2k::server_udp::Opcode::NatCallbackRequestedUdp),
+                ];
+                let server_answer = {
+                    let v = v6_crypt.lock().unwrap_or_else(|e| e.into_inner());
+                    v.ping
+                        .iter()
+                        .chain(&v.key_pings)
+                        .filter(|(to, _)| *to == from6)
+                        .find_map(|&(_, c)| {
+                            udp::decrypt_server(datagram, c)
+                                .filter(|p| p.get(..2) == Some(&status_res[..]))
+                        })
+                        .or_else(|| {
+                            v.keys
+                                .iter()
+                                .filter(|(ip, _)| ip == from6.ip())
+                                .find_map(|&(_, k)| {
+                                    udp::decrypt_server(datagram, k)
+                                        .filter(|p| p.get(..2) == Some(&callback_res[..]))
+                                })
+                        })
+                };
                 let (plain, obfuscated) = match datagram.first() {
-                    _ if crypt_answer.is_some() => (crypt_answer.unwrap_or_default(), true),
+                    _ if server_answer.is_some() => (server_answer.unwrap_or_default(), true),
                     Some(&b) if b == natt::PROTOCOL || b == Protocol::Emule as u8 => {
                         (datagram.to_vec(), false)
                     }

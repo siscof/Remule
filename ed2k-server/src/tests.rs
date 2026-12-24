@@ -1018,6 +1018,30 @@ fn server_descriptions() {
         (d.name.as_deref(), d.description.as_deref()),
         (Some("eMule Sunrise"), Some("a server"))
     );
+    assert_eq!((d.ipv6, d.natt_ipv6), (None, 0));
+    // Its IPv6 and `ST_NATT_IPV6` (aMule-org #3049); a non-global one is
+    // not taken.
+    let v6 = |ip: &str| {
+        let mut w = Writer::new();
+        w.u8(0xE3).u8(0xA3).u32(c).u32(2);
+        let a: std::net::Ipv6Addr = ip.parse().unwrap();
+        Tag::new(
+            ServerTag::Ipv6 as u8,
+            ed2k_codec::TagValue::Hash(ed2k_types::Md4Hash(a.octets())),
+        )
+        .write_ed2k(&mut w, ed2k_codec::io::StrEncoding::Utf8)
+        .unwrap();
+        Tag::int(ServerTag::NattIpv6 as u8, 0x06)
+            .write_ed2k(&mut w, ed2k_codec::io::StrEncoding::Utf8)
+            .unwrap();
+        udp::parse_desc_answer(&w.into_bytes(), c).unwrap()
+    };
+    let d = v6("2001:db8::7");
+    assert_eq!(
+        (d.ipv6, d.natt_ipv6),
+        (Some("2001:db8::7".parse().unwrap()), 0x06)
+    );
+    assert_eq!(v6("fe80::7").ipv6, None);
     // Old: two strings, the description first (SetDescription, then
     // SetListName).
     let mut w = Writer::new();

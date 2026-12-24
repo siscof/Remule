@@ -33,6 +33,7 @@ pub mod client;
 pub mod cmdline;
 pub mod config;
 pub mod cross_server;
+pub mod cross_server_v6;
 pub mod daemon;
 pub mod dir_watch;
 pub mod disk;

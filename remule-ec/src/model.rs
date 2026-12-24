@@ -575,13 +575,11 @@ impl SessionTotals {
     /// The averages over the session: kB/s down and up, Kad nodes; None
     /// before a second has passed.
     pub fn averages(&self) -> Option<(f64, f64, f64)> {
-        (self.seconds >= 1.0).then(|| {
-            (
-                self.kb_received as f64 / self.seconds,
-                self.kb_sent as f64 / self.seconds,
-                self.kad_node_seconds as f64 / self.seconds,
-            )
-        })
+        (self.seconds >= 1.0).then_some((
+            self.kb_received as f64 / self.seconds,
+            self.kb_sent as f64 / self.seconds,
+            self.kad_node_seconds as f64 / self.seconds,
+        ))
     }
 }
 

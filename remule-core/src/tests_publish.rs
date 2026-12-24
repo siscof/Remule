@@ -196,6 +196,42 @@ fn corrupt_parts_are_withheld() {
     assert!(!offered[0].complete);
 }
 
+/// Firewalled on IPv4 with no callback route but an advertised IPv6: the
+/// source goes out as type 7 with its `ip6` (aMule-org #1952, #2540).
+#[test]
+fn an_ipv6_only_source_is_published_as_type_7() {
+    use ed2k_codec::{TagName, TagValue};
+    let dir = TempDir::new("publish-type7");
+    let mut s = shares(&dir, &[("alpha.txt", 10)]);
+    let mut p = Publisher::new();
+    p.set_ipv6(Some("2a00:1::5".parse().unwrap()), &mut s);
+    p.update_keywords(&s);
+    let out = p.kad_publish(
+        &mut s,
+        (0, 0),
+        Some(SourceRoute::Ipv6Only),
+        4662,
+        1,
+        1_000_000,
+    );
+    let tags = out
+        .iter()
+        .find_map(|x| match x {
+            KadPublish::Source { tags, .. } => Some(tags.clone()),
+            _ => None,
+        })
+        .expect("a source publish");
+    let by = |n: &[u8]| {
+        tags.iter()
+            .find(|t| t.name == TagName::Str(n.to_vec()))
+            .map(|t| t.value.clone())
+    };
+    use ed2k_types::tags::kad as k;
+    assert_eq!(by(k::SOURCETYPE), Some(TagValue::U8(7)));
+    assert!(by(k::IPV6).is_some(), "{tags:?}");
+    assert!(by(k::BUDDYHASH).is_none());
+}
+
 #[test]
 fn kad_publishes_go_in_turn() {
     let dir = TempDir::new("publish-kad");

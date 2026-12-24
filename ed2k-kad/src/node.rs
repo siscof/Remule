@@ -2537,6 +2537,24 @@ pub fn buddy_source_publish_tags(
     ]
 }
 
+/// `CSearch::StorePacket` for `STOREFILE` with `EKadSourcePublish::IPv6Only`
+/// (aMule-org #1952, #2540): firewalled on IPv4 with neither a direct
+/// callback nor a buddy, reached at the IPv6 the caller's `ip6` tag names:
+/// source type 7, "reach me by a route in my tags", which a receiver that
+/// does not know it drops before it makes a source, rather than a 3 or 5
+/// without the buddy tags those imply.
+pub fn ipv6_only_source_publish_tags(tcp_port: u16, crypt_options: u8) -> Vec<Tag> {
+    use ed2k_types::tags::kad as t;
+    vec![
+        Tag::new(TagName::Str(t::SOURCETYPE.to_vec()), TagValue::U8(7)),
+        int_tag(t::SOURCEPORT, u64::from(tcp_port)),
+        Tag::new(
+            TagName::Str(t::ENCRYPTION.to_vec()),
+            TagValue::U8(crypt_options),
+        ),
+    ]
+}
+
 /// `CSearch::StorePacket` for `STOREFILE` with `EKadSourcePublish::DirectCallback`:
 /// firewalled, but peers may ask us over UDP to connect (source type 6):
 /// our TCP port, our internal Kad port when that is the one others reach,

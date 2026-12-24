@@ -5218,7 +5218,8 @@ pub async fn run(
                         .map(|t| Md4Hash(t.to_be_bytes()))
                         .collect();
                     // `DecideKadSourcePublish`: open, else a direct UDP
-                    // callback, else through our buddy, else nothing.
+                    // callback, else through our buddy, else at the IPv6
+                    // we advertise, else nothing.
                     let route = if reach.reachable() {
                         Some(SourceRoute::Open)
                     } else if let Some(udp_port) = k.handle.direct_callback().await {
@@ -5230,10 +5231,12 @@ pub async fn run(
                         }
                         Some(SourceRoute::DirectCallback { udp_port })
                     } else {
-                        own_buddy.map(|at| SourceRoute::Buddy {
-                            at,
-                            id: ed2k_types::UInt128::new(u128::MAX) ^ k.prefs.kad_id,
-                        })
+                        own_buddy
+                            .map(|at| SourceRoute::Buddy {
+                                at,
+                                id: ed2k_types::UInt128::new(u128::MAX) ^ k.prefs.kad_id,
+                            })
+                            .or(c.egress.ipv6_advertised.get().map(|_| SourceRoute::Ipv6Only))
                     };
                     let notes_running = if route.is_some() {
                         k.handle.store_notes_count().await

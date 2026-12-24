@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddrV4;
 
 use ed2k_kad::node::{
-    buddy_source_publish_tags, direct_callback_source_publish_tags, keyword_publish_tags,
-    source_publish_tags,
+    buddy_source_publish_tags, direct_callback_source_publish_tags, ipv6_only_source_publish_tags,
+    keyword_publish_tags, source_publish_tags,
 };
 
 /// How others get to us, which decides how we publish ourselves as a
@@ -26,6 +26,10 @@ pub enum SourceRoute {
     DirectCallback { udp_port: Option<u16> },
     /// Firewalled with a Kad buddy: they ask it (types 3 and 5).
     Buddy { at: SocketAddrV4, id: UInt128 },
+    /// Firewalled on IPv4 with no callback route, but advertising an
+    /// IPv6: they dial that (type 7, aMule-org #1952, #2540). Not
+    /// published without one.
+    Ipv6Only,
 }
 use ed2k_kad::search::keyword_target;
 use ed2k_server::offer_files::{Advertisement, Publication};
@@ -944,6 +948,10 @@ impl Publisher {
                             SourceRoute::Buddy { at, id } => {
                                 buddy_source_publish_tags(size, tcp_port, crypt_options, at, id)
                             }
+                            SourceRoute::Ipv6Only if self.ipv6.is_some() => {
+                                ipv6_only_source_publish_tags(tcp_port, crypt_options)
+                            }
+                            SourceRoute::Ipv6Only => continue,
                         };
                         // eMuleAI's `ip6`, with every kind of record.
                         if let Some(a) = self.ipv6 {

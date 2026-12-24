@@ -424,7 +424,8 @@ fn buddy_slots_fill_and_free() {
             UInt128::new(n.into()),
             Md4Hash([n; 16]),
             Ipv4Addr::new(192, 0, 2, n),
-            0,
+            // The fourth served takes the slot kept for NAT-T nodes.
+            if n >= 5 { 0x80 } else { 0 },
             at(n),
         )
     };
@@ -458,6 +459,53 @@ fn buddy_slots_fill_and_free() {
     let a = b.closed(2, at(8));
     assert_eq!(full(&a), [false]);
     assert!(full(&b.set_max_served(16)).is_empty());
+}
+
+/// aMule-org #2608: a third of the slots, rounded down, is kept for nodes
+/// that declared a NAT-T transport; another node takes only an open slot,
+/// and Kad is told when those are all taken. A NAT-T node takes any slot.
+#[test]
+fn a_third_of_the_buddy_slots_is_kept_for_natt_nodes() {
+    let t0 = Instant::now();
+    let mut b = Buddies::new(ours());
+    b.set_max_served(6);
+    assert_eq!(b.reserved_natt_slots(), 2);
+    let open_full = |a: &[Action]| {
+        reports(a)
+            .into_iter()
+            .filter_map(|r| match r {
+                Report::BuddyOpenSlotsFull(f) => Some(f),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let hello = |n| Hello::amule(Md4Hash([n; 16]), 1, 4662, "fw");
+    let serve = |b: &mut Buddies, n: u8, transports: u8| {
+        let ip = Ipv4Addr::new(192, 0, 2, n);
+        let mut a = b.expect(UInt128::new(n.into()), Md4Hash([n; 16]), ip, transports, t0);
+        a.extend(b.accept(n.into(), &hello(n), ip, t0));
+        a
+    };
+    // A NAT-T node takes a kept slot first.
+    assert!(open_full(&serve(&mut b, 1, 0x40)).is_empty());
+    for n in 2..=4u8 {
+        assert!(open_full(&serve(&mut b, n, 0)).is_empty(), "{n}");
+        assert!(b.admits(false));
+    }
+    // The fourth open slot is taken.
+    assert_eq!(open_full(&serve(&mut b, 5, 0)), [true]);
+    assert!(!b.admits(false) && b.admits(true) && !b.serving());
+    // Another node is neither offered nor taken.
+    let ip = Ipv4Addr::new(192, 0, 2, 6);
+    b.expect(UInt128::new(6), Md4Hash([6; 16]), ip, 0, t0);
+    assert!(b.accept(6, &hello(6), ip, t0).is_empty());
+    // A NAT-T node fills the last kept slot.
+    // Full, it is Kad's full flag that holds.
+    assert_eq!(open_full(&serve(&mut b, 7, 0xC0)), [false]);
+    assert!(b.serving());
+    // An open slot frees: another node may come again.
+    assert!(open_full(&b.closed(2, t0 + Duration::from_secs(1))).is_empty());
+    assert!(b.admits(false));
 }
 
 /// A reask for the firewalled node we serve (`OP_REASKCALLBACKUDP`, its ID

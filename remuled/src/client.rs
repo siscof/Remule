@@ -375,6 +375,7 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         | Report::KadFirewallAck { .. }
         | Report::UdpCheckEnded { .. }
         | Report::BuddySlotsFull(_)
+        | Report::BuddyOpenSlotsFull(_)
         | Report::BuddyIpsTaken(_)
         | Report::SourcesWanted { .. }
         | Report::PublicIpAgreed(_)
@@ -3368,6 +3369,7 @@ pub async fn run(
                         }
                     }
                     (Report::BuddySlotsFull(full), Some(k)) => k.handle.set_serving_buddy(*full).await,
+                    (Report::BuddyOpenSlotsFull(full), Some(k)) => k.handle.set_buddy_open_slots_full(*full).await,
                     (Report::BuddyIpsTaken(ips), Some(k)) => k.handle.set_buddy_ips(ips.clone()).await,
                     _ => {}
                 }

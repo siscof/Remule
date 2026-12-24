@@ -1586,6 +1586,19 @@ fn a_firewalled_node_finds_a_buddy() {
     net.now += 600;
     net.nodes[5].handle(at, &natt.to_datagram(), net.now);
     assert_eq!(net.nodes[5].stats.buddy.requests_natt, 1);
+    // aMule-org #2608: with the open slots taken, only a request declaring
+    // a NAT-T transport is offered one.
+    net.nodes[5].buddy_open_slots_full = true;
+    net.now += 600;
+    let full = net.nodes[5].stats.buddy.requests_refused_full;
+    let out = net.nodes[5].handle(at, &req(0x44).to_datagram(), net.now);
+    assert!(out.send.is_empty());
+    assert_eq!(net.nodes[5].stats.buddy.requests_refused_full, full + 1);
+    net.now += 600;
+    let offered = net.nodes[5].stats.buddy.requests_offered;
+    let out = net.nodes[5].handle(at, &natt.to_datagram(), net.now);
+    assert_eq!(out.send.len(), 1);
+    assert_eq!(net.nodes[5].stats.buddy.requests_offered, offered + 1);
 }
 
 /// `KADEMLIA_CALLBACK_REQ` with the requester's fields (aMule-org #2952):

@@ -492,10 +492,15 @@ pub enum KeepaliveRoute {
     None,
 }
 
-/// On a wake keepalive server with its UDP key for our IP: obfuscated;
-/// else plain, but never under required obfuscation.
-pub fn keepalive_route(wake: bool, key: bool, required: bool) -> KeepaliveRoute {
-    match (wake && key, required) {
+/// `ShouldObfuscateKeepalive` (aMule-org #2724): obfuscated where the
+/// server reads it so (a wake keepalive server, or a proof), with its UDP
+/// key for our IP, except a proof without required obfuscation, which
+/// stays plain; else plain, but never under required obfuscation: a plain
+/// `0x9F` carries our user hash. One owed for want of the key goes with
+/// the next, once the key came.
+pub fn keepalive_route(wake: bool, proof: bool, key: bool, required: bool) -> KeepaliveRoute {
+    let proof_stays_plain = proof && !required;
+    match (!proof_stays_plain && (wake || proof) && key, required) {
         (true, _) => KeepaliveRoute::Obfuscated,
         (false, true) => KeepaliveRoute::None,
         (false, false) => KeepaliveRoute::Plain,
@@ -2008,18 +2013,47 @@ mod tests {
             ForwardKind::NatCallback,
             "eNode-go"
         );
+        // (wake, proof, key, required)
         assert_eq!(
-            keepalive_route(true, true, true),
+            keepalive_route(true, false, true, true),
             KeepaliveRoute::Obfuscated
         );
-        assert_eq!(keepalive_route(true, false, false), KeepaliveRoute::Plain);
-        assert_eq!(keepalive_route(true, false, true), KeepaliveRoute::None);
         assert_eq!(
-            keepalive_route(false, true, false),
+            keepalive_route(true, false, true, false),
+            KeepaliveRoute::Obfuscated
+        );
+        assert_eq!(
+            keepalive_route(true, false, false, false),
+            KeepaliveRoute::Plain
+        );
+        assert_eq!(
+            keepalive_route(true, false, false, true),
+            KeepaliveRoute::None
+        );
+        assert_eq!(
+            keepalive_route(false, false, true, false),
             KeepaliveRoute::Plain,
             "an older server"
         );
-        assert_eq!(keepalive_route(false, true, true), KeepaliveRoute::None);
+        assert_eq!(
+            keepalive_route(false, false, true, true),
+            KeepaliveRoute::None
+        );
+        // aMule-org #2724: a proof goes obfuscated under "require" once the
+        // key is known, wake keepalive or not; without "require" it stays
+        // plain; under "require" without the key, not at all.
+        assert_eq!(
+            keepalive_route(false, true, true, true),
+            KeepaliveRoute::Obfuscated
+        );
+        assert_eq!(
+            keepalive_route(true, true, true, false),
+            KeepaliveRoute::Plain
+        );
+        assert_eq!(
+            keepalive_route(false, true, false, true),
+            KeepaliveRoute::None
+        );
     }
 
     /// A forward's entry outlasts the 30 s window: its keep-open punches

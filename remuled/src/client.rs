@@ -5781,7 +5781,16 @@ struct NatCallbackCtx<'a> {
 /// for our IP (`IsServerCryptLayerUDPEnabled`, `GetServerKeyUDP`,
 /// `SupportsObfuscationUDP`); none otherwise, and nothing goes.
 fn nat_callback_route(k: &NatCallbackCtx<'_>) -> Option<(SocketAddrV4, u32)> {
-    if !k.server.info().nat_callback_active || !k.c.obfuscation.supported() {
+    if !k.server.info().nat_callback_active {
+        return None;
+    }
+    server_way_route(k)
+}
+
+/// `ServerWayUdpReady`: our server's UDP obfuscation port and its UDP key
+/// for our IP, while we take obfuscation.
+fn server_way_route(k: &NatCallbackCtx<'_>) -> Option<(SocketAddrV4, u32)> {
+    if !k.c.obfuscation.supported() {
         return None;
     }
     let SocketAddr::V4(at) = k.server_addr? else {
@@ -5829,10 +5838,9 @@ fn rendezvous_refused(c: &ClientConfig, a: SocketAddr, now: Instant) -> bool {
     }
 }
 
-/// `OP_NATT_KEEPALIVE` to our server, with the proof when it asked for one
-/// (`ShouldObfuscateKeepalive`): on a wake keepalive server, server-way
-/// obfuscated to its obfuscation port once its key for our IP is known;
-/// else plain to its UDP port, but never under required obfuscation.
+/// `OP_NATT_KEEPALIVE` to our server, with the proof when it asked for one,
+/// routed as [`crate::natt::keepalive_route`] says: server-way obfuscated
+/// to its obfuscation port, or plain to its UDP port, or not at all.
 async fn send_keepalive(k: &NatCallbackCtx<'_>, p: &crate::udp_port::UdpPort, counter: u32) {
     use crate::natt::KeepaliveRoute;
     let info = k.server.info();
@@ -5842,9 +5850,10 @@ async fn send_keepalive(k: &NatCallbackCtx<'_>, p: &crate::udp_port::UdpPort, co
         .filter(|_| info.natt_proof)
         .map(|t| (t, counter));
     let payload = ed2k_server::packets::natt_keepalive(k.c.user_hash, proof);
-    let route = nat_callback_route(k);
+    let route = server_way_route(k);
     let how = crate::natt::keepalive_route(
         wake_keepalive_active(k),
+        proof.is_some(),
         route.is_some(),
         k.c.obfuscation.required(),
     );

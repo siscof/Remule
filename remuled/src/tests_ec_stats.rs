@@ -746,3 +746,52 @@ fn clients_are_counted_by_their_os() {
     let linux = nodes(os)[0];
     assert_eq!(val(linux).as_int(), 2);
 }
+
+/// The session traffic rows (aMule-org #2957): after each way's crypt
+/// overhead, in aMule's order, with their bytes; numbered after aMule's
+/// nodes.
+#[test]
+fn the_session_traffic_rows_follow_the_crypt_overhead() {
+    use remule_core::statistics::SessionTraffic;
+    let d = TreeData {
+        traffic_up: SessionTraffic {
+            low_id_to_low_id: 1,
+            nat_traversal: 2,
+            ipv6: 3,
+        },
+        traffic_down: SessionTraffic {
+            low_id_to_low_id: 4,
+            nat_traversal: 5,
+            ipv6: 6,
+        },
+        ..Default::default()
+    };
+    let t = tree(&d, 0);
+    for (parent, crypt, way, base) in [
+        ("uploads", "upload_crypt_overhead", "upload", 0),
+        ("downloads", "download_crypt_overhead", "download", 3),
+    ] {
+        let p = find(&t, parent).unwrap();
+        let l = labels(p);
+        let at = nodes(p)
+            .iter()
+            .position(|n| find(n, crypt).is_some())
+            .unwrap();
+        assert_eq!(
+            l[at + 1..at + 4],
+            [
+                "LowID to LowID Data (Session): %s",
+                "NAT Traversal Data (Session): %s",
+                "IPv6 Data (Session): %s"
+            ]
+        );
+        for (i, k) in ["lowid_to_lowid", "nat_traversal", "ipv6"]
+            .iter()
+            .enumerate()
+        {
+            let n = find(&t, &format!("{way}_{k}_data")).unwrap();
+            assert_eq!(val(n).as_int(), base + i as u64 + 1);
+            assert!(id(n) > 110, "{k}: numbered after aMule's nodes");
+        }
+    }
+}

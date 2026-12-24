@@ -391,6 +391,7 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         | Report::DirectNatt { .. }
         | Report::DirectNattRequest { .. }
         | Report::UtpConnected { .. }
+        | Report::OwnBuddyPinged
         | Report::ChatCaptcha { .. }
         | Report::ChatCaptchaResult { .. } => return,
         Report::Queued {
@@ -789,6 +790,8 @@ fn ec_status(i: EcInputs<'_>) -> Status {
         sources_gained_origin: q.gained_origin,
         source_exchange: q.sx,
         source_routes: q.routes,
+        traffic_up: q.traffic_up,
+        traffic_down: q.traffic_down,
         // Set by the caller, with the clients (`ClientsView::into_status`).
         upload_queue: 0,
         banned: i.c.bans.count(i.now) as u32,
@@ -1727,7 +1730,7 @@ pub async fn run(
     // NAT-T control datagrams from IPv6 peers (punches, CAPS).
     let (v6_tx, mut v6_rx) = mpsc::unbounded_channel::<(std::net::SocketAddrV6, Vec<u8>, bool)>();
     // The CAPS a NAT-T dial asks for, to send.
-    let (caps_tx, mut caps_rx) = mpsc::unbounded_channel::<(SocketAddr, Md4Hash)>();
+    let (caps_tx, mut caps_rx) = mpsc::unbounded_channel::<remule_core::downloader::CapsOut>();
     // The client UDP port, Kad's too (`CClientUDPSocket`): reasks come and
     // go there.
     let (ed2k_udp_tx, mut ed2k_udp_rx) = mpsc::unbounded_channel();
@@ -2246,10 +2249,37 @@ pub async fn run(
                 if let (Some((from6, plain, _obfuscated)), Some(p)) = (d, &udp_port) {
                     let now = Instant::now();
                     let from = SocketAddr::V6(from6);
-                    if plain == [0xC5, ed2k_types::ed2k::client_udp::Opcode::HolePunch as u8] {
+                    if plain.first() == Some(&(ed2k_types::Protocol::Edonkey as u8)) {
+                        // Our connected server's status over IPv6.
+                        let connected = match (&server, server_since) { (Some(_), Some((SocketAddr::V4(a), _))) => Some(a), _ => None };
+                        server_stats.ipv6_datagram(from6, &plain, connected, now, &mut server_list);
+                    } else if plain == [0xC5, ed2k_types::ed2k::client_udp::Opcode::HolePunch as u8] {
                         natt.punched(from, now);
-                        // Its punch: the handoff's own stop.
-                        natt.handoffs.stop(from);
+                        // Its first punch brings a handoff at once.
+                        natt.handoffs.punched(from, now);
+                    } else if let Some((ed2k_peer::natt::frame::IPV6_HANDOFF, body)) = ed2k_peer::natt::split(&plain) {
+                        // A source's IPv6 handoff, for our Kad rendezvous
+                        // that named our IPv6 (aMule-org #2934): dialled
+                        // from where it came, over a transport it names
+                        // (aMule-org #2962), unless filtered or banned.
+                        let ours = crate::natt::served_natt_transports(utp.is_some(), quic.is_some());
+                        match ed2k_peer::natt::Handoff::parse(body) {
+                            None => debug!("An IPv6 handoff from {from} that does not read"),
+                            Some(_) if rendezvous_refused(&c, from, now) => {
+                                debug!("No NAT-T dial to {from}: the address is filtered or banned");
+                            }
+                            Some(h) if h.transports() & ours == 0 => {
+                                debug!("No NAT-T dial to {from}: the peer names no NAT-T transport we run over IPv6");
+                            }
+                            Some(h) => {
+                                if let Some(crate::kad_rendezvous::Due::Dial { user_hash, udp, crypt }) = natt.kad.handoff(from6, &h.user_hash, now) {
+                                    // A stream it opens is our rendezvous too.
+                                    let route = remule_core::download_queue::connection_route::KAD_BUDDY_RENDEZVOUS;
+                                    let _ = cmd.send(Command::NattRoute { peer: udp.ip(), route });
+                                    let _ = cmd.send(Command::DialKadSource { user_hash, udp, crypt });
+                                }
+                            }
+                        }
                     } else if let Some((ty @ (ed2k_peer::natt::frame::CAPS | ed2k_peer::natt::frame::CAPS_ACK), body)) = ed2k_peer::natt::split(&plain) {
                         let announced = natt.vouched(from).is_some();
                         let refused = rendezvous_refused(&c, from, now);
@@ -2269,9 +2299,10 @@ pub async fn run(
             // A CAPS a NAT-T dial waits on: obfuscated with the dialled peer's
             // hash, never plain under "require obfuscation".
             d = caps_rx.recv() => {
-                if let (Some((to, peer)), Some(p)) = (d, &udp_port) {
+                if let (Some((to, peer, sent_tx)), Some(p)) = (d, &udp_port) {
                     let now = Instant::now();
                     let opts = caps_options(utp.is_some(), quic.is_some());
+                    let mut sent = false;
                     let req = quic_caps.lock().unwrap_or_else(|e| e.into_inner()).request(to, peer, c.user_hash, opts, now);
                     let f = ed2k_peer::natt::frame(ed2k_peer::natt::frame::CAPS, &req.encode());
                     match to {
@@ -2285,12 +2316,16 @@ pub async fn run(
                                     obfuscate_for: (c.obfuscation.supported() && ip.is_some()).then_some(peer),
                                 };
                                 p.send_ed2k(&out, ip).await;
+                                sent = true;
                             }
                         }
                         SocketAddr::V6(to6) => {
                             let key = c.obfuscation.supported().then_some(peer);
-                            p.send_v6(&f, to6, key, c.obfuscation.required()).await;
+                            sent = p.send_v6(&f, to6, key, c.obfuscation.required()).await;
                         }
+                    }
+                    if let Some(tx) = sent_tx {
+                        let _ = tx.send(sent);
                     }
                 }
             }
@@ -2303,7 +2338,9 @@ pub async fn run(
                     key_ips.set_login_ip(public_ip);
                     let key_ip = match to {
                         SocketAddr::V4(a) => key_ips.for_peer(*a.ip(), now),
-                        SocketAddr::V6(_) => public_ip,
+                        // Keyed with our pinned IPv6 source, the IPv4 unused:
+                        // no advertised address needed (aMule-org #2978).
+                        SocketAddr::V6(_) => p.natt_source_v6().map(|_| public_ip.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED)),
                     };
                     if let (Some(k), Some(ip), true) = (key, key_ip, dg.first().is_some_and(|b| b & 0x80 != 0)) {
                         if key_frames.due(to, now) {
@@ -2321,7 +2358,9 @@ pub async fn run(
                     key_ips.set_login_ip(public_ip);
                     let key_ip = match to {
                         SocketAddr::V4(a) => key_ips.for_peer(*a.ip(), now),
-                        SocketAddr::V6(_) => public_ip,
+                        // Keyed with our pinned IPv6 source, the IPv4 unused:
+                        // no advertised address needed (aMule-org #2978).
+                        SocketAddr::V6(_) => p.natt_source_v6().map(|_| public_ip.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED)),
                     };
                     // Our key frame, obfuscated with the peer's hash, ahead
                     // of our SYN or of our answer to a plain SYN, so the
@@ -2344,6 +2383,8 @@ pub async fn run(
                 }
             } => {
                 let now = Instant::now();
+                natt.require = c.obfuscation.required();
+                natt.v4_key_ip = public_ip.is_some();
                 if let Some(p) = &udp_port {
                     for to in natt.punches.due(now) {
                         // Obfuscated with the vouched hash when the peer
@@ -2396,16 +2437,36 @@ pub async fn run(
                             }
                         }
                         crate::kad_rendezvous::Due::Send(t) => {
+                            // Our outside UDP port as Kad's nodes saw it,
+                            // the configured one while unknown
+                            // (`ExternalUdpPortForPeers`, aMule-org #2700).
+                            let named_port = match &kad_node {
+                                Some(k) => k.handle.snapshot().await.and_then(|s| s.peer_udp_port),
+                                None => None,
+                            }
+                            .unwrap_or(c.udp_port);
                             if let Some(p) = &udp_port {
+                                let served = crate::natt::served_natt_transports(utp.is_some(), quic.is_some());
+                                // Our IPv6 NAT-T source, for the source's
+                                // handoff (aMule-org #2934): only when we run
+                                // a transport over it (none through a proxy).
+                                let udp6 = p
+                                    .natt_source_v6()
+                                    .filter(|_| served != 0)
+                                    .map(|ip| std::net::SocketAddrV6::new(ip, c.udp_port, 0, 0));
+                                if udp6.is_some() {
+                                    natt.kad.asked_v6(&t.user_hash);
+                                }
                                 let out = remule_core::buddy::rendezvous_request(
                                     t.buddy,
                                     t.buddy_id,
                                     t.file,
                                     c.user_hash,
                                     c.obfuscation.connect_options(),
-                                    crate::natt::served_natt_transports(utp.is_some(), quic.is_some()),
+                                    served,
                                     public_ip,
-                                    c.udp_port,
+                                    named_port,
+                                    udp6,
                                 );
                                 p.send_ed2k(&out, public_ip).await;
                             }
@@ -2435,7 +2496,10 @@ pub async fn run(
                 if let Some(p) = &udp_port {
                     for (to, key) in natt.handoffs.due(now) {
                         let served = crate::natt::served_natt_transports(utp.is_some(), quic.is_some());
-                        let f = ed2k_peer::natt::handoff_frame(our_id, c.user_hash, served, c.tcp_port, p.natt_source_v6());
+                        // Our crypt bits too, read as the target's crypt
+                        // options by the requester (aMule-org #2962).
+                        let options = served | (c.obfuscation.connect_options() & 0x07);
+                        let f = ed2k_peer::natt::handoff_frame(our_id, c.user_hash, options, c.tcp_port, p.natt_source_v6());
                         p.send_v6(&f, to, key, c.obfuscation.required()).await;
                     }
                 }
@@ -2501,6 +2565,12 @@ pub async fn run(
                         continue;
                     }
                     let _ = cmd.send(Command::HolePunchDialBack { udp: d.udp, hash: d.hash, crypt: d.crypt.unwrap_or(0) });
+                }
+                // A dual-stack `0x61`'s IPv6 endpoint, its IPv4 dial
+                // silent for 2 s (aMule-org #2946): dialled in its place.
+                for f in natt.v6_fallbacks_due(now) {
+                    debug!("[{:>5}s] no stream from {} in 2 s: dialling {} over IPv6", start.elapsed().as_secs(), f.udp4, f.udp6);
+                    let _ = cmd.send(Command::HolePunchRedial { low_id: f.low_id, udp: f.udp6, hash: f.hash, crypt: f.crypt });
                 }
             }
             // A server list fetched: merged, and the list saved.
@@ -2730,6 +2800,40 @@ pub async fn run(
                         debug!("{} does not speak the Kad buddy rendezvous", d.from);
                         continue;
                     }
+                    // Our Kad buddy rendezvous's endpoint hint, from the
+                    // buddy we asked (aMule-org #2663): the endpoint punched
+                    // now and dialled first, unless refused.
+                    if d.payload.get(1) == Some(&(ed2k_types::ed2k::client_udp::Opcode::NattEndpointHint as u8)) {
+                        let now = Instant::now();
+                        if let Some(h) = d.payload.get(2..).and_then(ed2k_peer::natt::EndpointHint::parse) {
+                            let to = SocketAddr::V4(h.udp);
+                            if !rendezvous_refused(&c, to, now) {
+                                if let Some(at) = natt.kad.hint(SocketAddr::V4(d.from), &h, now) {
+                                    let crypt = h.options & 0x07;
+                                    // Its block's IPv6 endpoint, punched from
+                                    // our side too (aMule-org #2989).
+                                    let v6 = d.payload.get(2 + 56..)
+                                        .and_then(|b| ed2k_peer::natt::udp6_of(b, ed2k_peer::natt::EXT_SERVED_UDP6))
+                                        .filter(|a| udp_port.as_ref().is_some_and(|p| p.natt_source_v6().is_some()) && !rendezvous_refused(&c, SocketAddr::V6(*a), now));
+                                    if let Some(a) = v6 {
+                                        natt.expect_kad_v6(a, h.target, crypt, now);
+                                        if let Some(u) = &utp {
+                                            expect_natt(Some(u), quic.as_deref(), SocketAddr::V6(a), Some(h.target));
+                                        }
+                                    }
+                                    natt.expect_kad(SocketAddr::V4(at), h.target, crypt, now);
+                                    if let Some(u) = &utp {
+                                        expect_natt(Some(u), quic.as_deref(), SocketAddr::V4(at), Some(h.target));
+                                        if crypt & 0x01 != 0 {
+                                            u.key(SocketAddr::V4(at), h.target);
+                                        }
+                                    }
+                                    debug!("endpoint hint from {}: {} is at {at}", d.from, h.target);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if d.payload.get(1) == Some(&(ed2k_types::ed2k::client_udp::Opcode::HolePunch as u8)) {
                         natt.punched(SocketAddr::V4(d.from), Instant::now());
                         // A Kad rendezvous's source punched: dialled there.
@@ -2897,6 +3001,8 @@ pub async fn run(
                     let t = crate::kad_rendezvous::Target { user_hash: *user_hash, udp: *udp, crypt: *crypt, buddy: *buddy, buddy_id: *buddy_id, file: *file, direct: None };
                     let to = SocketAddr::V4(*udp);
                     if utp.is_some() && !rendezvous_refused(&c, to, now) && natt.kad.start(t, now) {
+                        let route = remule_core::download_queue::connection_route::KAD_BUDDY_RENDEZVOUS;
+                        let _ = cmd.send(Command::NattRoute { peer: to.ip(), route });
                         natt.expect_kad(to, *user_hash, *crypt, now);
                         if let Some(u) = &utp {
                             expect_natt(Some(u), quic.as_deref(), to, Some(*user_hash));
@@ -2914,6 +3020,8 @@ pub async fn run(
                     let t = crate::kad_rendezvous::Target { user_hash: *user_hash, udp: *udp, crypt: *crypt, buddy: *udp, buddy_id: [0; 16], file: Md4Hash([0; 16]), direct: Some(*transports) };
                     let to = SocketAddr::V4(*udp);
                     if utp.is_some() && !rendezvous_refused(&c, to, now) && natt.kad.start(t, now) {
+                        let route = remule_core::download_queue::connection_route::DIRECT_UDP_CALLBACK;
+                        let _ = cmd.send(Command::NattRoute { peer: to.ip(), route });
                         natt.expect_kad(to, *user_hash, *crypt, now);
                         if let Some(u) = &utp {
                             expect_natt(Some(u), quic.as_deref(), to, Some(*user_hash));
@@ -2954,6 +3062,11 @@ pub async fn run(
                 // is punched and dials us; or told why not.
                 if let Report::Rendezvous { from, request } = &r {
                     let now = Instant::now();
+                    // The IPv4 it names for itself, to key its datagrams
+                    // with when ours fail (aMule-org #2752).
+                    if let Some(p) = &udp_port {
+                        p.note_sender_key_ip(*from.ip(), request.tail.map(|(ip, _, _)| ip));
+                    }
                     let ours = crate::natt::served_natt_transports(utp.is_some(), quic.is_some());
                     let a = natt.serve(
                         SocketAddr::V4(*from),
@@ -2968,6 +3081,15 @@ pub async fn run(
                     let key = (request.connect_options & 0x01 != 0).then_some(request.user_hash);
                     match a {
                         crate::natt::ServedAction::Punch(udp) => {
+                            // A rendezvous we act on: our refresh, so the
+                            // buddy's next hint has our current port.
+                            if let (Some(k), Some(b)) = (&kad_node, own_buddy) {
+                                k.handle.refresh_buddy(b, our_served_block(udp_port.as_ref(), crate::natt::served_natt_transports(utp.is_some(), quic.is_some()), c.udp_port)).await;
+                            }
+                            // Its stream is the rendezvous our buddy
+                            // forwarded (aMule-org #2975).
+                            let route = remule_core::download_queue::connection_route::ANSWERED_KAD_BUDDY_RENDEZVOUS;
+                            let _ = cmd.send(Command::NattRoute { peer: udp.ip(), route });
                             if let Some(u) = &utp {
                                 expect_natt(Some(u), quic.as_deref(), udp, Some(request.user_hash));
                                 if let Some(k) = key {
@@ -2981,6 +3103,8 @@ pub async fn run(
                                 match natt.serve_handoff(request, |a| rendezvous_refused(&c, a, now), own_v6, ours, c.obfuscation.required(), now) {
                                     Err(why) => debug!("no IPv6 handoff: {why}"),
                                     Ok((v6, key)) => {
+                                        let route = remule_core::download_queue::connection_route::ANSWERED_KAD_BUDDY_RENDEZVOUS;
+                                        let _ = cmd.send(Command::NattRoute { peer: std::net::IpAddr::V6(*v6.ip()), route });
                                         let at = SocketAddr::V6(v6);
                                         expect_natt(utp.as_deref(), quic.as_deref(), at, Some(request.user_hash));
                                         if let (Some(u), Some(k)) = (&utp, key) {
@@ -3164,6 +3288,13 @@ pub async fn run(
                 // The buddy links: ours stops the buddy search, one we serve
                 // stops Kad's offers.
                 match (&r, &kad_node) {
+                    // Our refresh to our buddy with each ping (aMule-org
+                    // #2457), keyed as its offer was; Kad keeps the 45 s gap.
+                    (Report::OwnBuddyPinged, Some(k)) => {
+                        if let Some(b) = own_buddy {
+                            k.handle.refresh_buddy(b, our_served_block(udp_port.as_ref(), crate::natt::served_natt_transports(utp.is_some(), quic.is_some()), c.udp_port)).await;
+                        }
+                    }
                     (Report::BuddyLinked { serving: false, addr, kad_port }, _) => {
                         if let std::net::IpAddr::V4(ip) = addr.ip() {
                             own_buddy = Some(SocketAddrV4::new(ip, *kad_port));
@@ -3277,8 +3408,11 @@ pub async fn run(
                             None => key_ips.forget(i.peer_ip),
                         }
                         // An IPv6 endpoint is taken only where we can pin and
-                        // key IPv6 NAT-T and serve QUIC.
-                        natt.v6 = quic.is_some() && udp_port.as_ref().is_some_and(|p| p.natt_source_v6().is_some());
+                        // key IPv6 NAT-T and run a transport over it (uTP
+                        // too since aMule-org #2963).
+                        natt.v6 = (quic.is_some() || utp.is_some()) && udp_port.as_ref().is_some_and(|p| p.natt_source_v6().is_some());
+                        natt.require = c.obfuscation.required();
+                        natt.v4_key_ip = public_ip.is_some();
                         let a = natt.info(&i, |a| rendezvous_refused(&c, a, now), now);
                         debug!("[{:>5}s] hole punch from the server for {}: {a:?}", start.elapsed().as_secs(), i.peer_ip);
                         let (udp, hash, crypt, udp6) = match a {
@@ -3289,6 +3423,12 @@ pub async fn run(
                             crate::natt::InfoAction::Punch { udp, hash, crypt, udp6 } => (udp, hash, crypt, udp6),
                             crate::natt::InfoAction::Drop(_) => continue,
                         };
+                        // A stream either endpoint opens is the hole punch
+                        // (aMule-org #2975).
+                        for at in std::iter::once(udp).chain(udp6) {
+                            let route = remule_core::download_queue::connection_route::SERVER_HOLE_PUNCH;
+                            let _ = cmd.send(Command::NattRoute { peer: at.ip(), route });
+                        }
                         if let Some(u) = &utp {
                             for at in std::iter::once(udp).chain(udp6) {
                                 expect_natt(Some(u), quic.as_deref(), at, Some(hash));
@@ -3501,13 +3641,13 @@ pub async fn run(
                         info!("[{:>5}s] Kad: buddy offer from {tcp}", start.elapsed().as_secs());
                         let _ = cmd.send(Command::BuddyOffer { tcp, kad_port, user_hash, connect_options });
                     }
-                    Some(KadEvent::BuddyRefresh { user_hash, kad, transports }) => {
+                    Some(KadEvent::BuddyRefresh { user_hash, kad, transports, block }) => {
                         debug!("[{:>5}s] Kad: buddy refresh from served node {kad}, NAT-T transports {transports:#04x}", start.elapsed().as_secs());
-                        let _ = cmd.send(Command::BuddyRefresh { user_hash, kad, transports });
+                        let _ = cmd.send(Command::BuddyRefresh { user_hash, kad, transports, block });
                     }
-                    Some(KadEvent::BuddyRequest { buddy_id, user_hash, tcp, transports }) => {
+                    Some(KadEvent::BuddyRequest { buddy_id, user_hash, tcp, transports, udp_port }) => {
                         info!("[{:>5}s] Kad: buddy request from {tcp}, offered", start.elapsed().as_secs());
-                        let _ = cmd.send(Command::BuddyRequest { buddy_id, user_hash, tcp, transports });
+                        let _ = cmd.send(Command::BuddyRequest { buddy_id, user_hash, tcp, transports, udp_port });
                     }
                     // The UDP firewall test: ask this node over TCP.
                     Some(KadEvent::UdpFirewallCheck { tcp }) => {
@@ -4480,6 +4620,8 @@ pub async fn run(
                             sources_gained_origin: view.sources_gained_origin,
                             source_exchange: view.source_exchange,
                             source_routes: view.source_routes,
+                            traffic_up: view.traffic_up,
+                            traffic_down: view.traffic_down,
                             publishing: publisher.stats(server.is_some()),
                             clients: {
                                 // Each peer once (an upload slot or a place in
@@ -4910,6 +5052,17 @@ pub async fn run(
                     );
                     if let Some(o) = o {
                         stats_out(u, o, &mut server_list, &mut connector, server_crypt_ip(&c, public_ip)).await;
+                        // The connected server's IPv6 asked too (aMule-org #2873).
+                        let connected = match server_since { Some((SocketAddr::V4(a), _)) => Some(a), _ => None };
+                        let to = match (&server, &udp_port) {
+                            (Some(s), Some(p)) => ipv6_status_to(&c, s, connected, p),
+                            _ => None,
+                        };
+                        let ask = server_stats.ipv6_request(connected, to, now, &mut rand::thread_rng());
+                        if let (Some((to, packet)), Some(p)) = (ask, &udp_port) {
+                            // Plain, as the IPv4 status ping.
+                            p.send_v6(&packet.to_udp_bytes(), to, None, false).await;
+                        }
                     }
                 }
                 let capable = crypt_capable_servers(c.obfuscate_given_ports, &server_list, connector.servers());
@@ -5083,9 +5236,12 @@ pub async fn run(
                     let _ = cmd.send(Command::SetReachable(reach.reachable()));
                 }
                 // Firewalled with no buddy: look for one when it is time;
-                // not with obfuscation required, as a callback request could
-                // not be answered (`!IsClientCryptLayerRequired`).
-                let may_find_buddy = !c.obfuscation.required();
+                // with obfuscation required only while we serve a NAT-T
+                // transport, whose rendezvous a buddy relays with the
+                // requester's hash (`MaySearchBuddy`, aMule-org #2729): a
+                // classic callback could not be answered.
+                let may_find_buddy = !c.obfuscation.required()
+                    || crate::natt::served_natt_transports(utp.is_some(), quic.is_some()) != 0;
                 if let (Some(k), Some(_), true) = (&kad_node, kad_connected, may_find_buddy) {
                     let shared = shares.as_ref().map_or(0, |s| s.lock().unwrap_or_else(|e| e.into_inner()).shared_count());
                     let sharing = has_shared_file(shared, wanted.len());
@@ -5556,6 +5712,19 @@ fn open_natt(
 }
 
 /// The CAPS options we answer with: what we serve.
+/// Our block after a refresh to our buddy (aMule-org #2989): our IPv6
+/// NAT-T source and UDP port as `0x02`, when we run a transport over it
+/// (none through a proxy, which hides that address).
+fn our_served_block(p: Option<&UdpPort>, served: u8, udp_port: u16) -> Vec<u8> {
+    match p.and_then(|p| p.natt_source_v6()).filter(|_| served != 0) {
+        Some(ip) => ed2k_peer::natt::udp6_element(
+            ed2k_peer::natt::EXT_SERVED_UDP6,
+            std::net::SocketAddrV6::new(ip, udp_port, 0, 0),
+        ),
+        None => Vec::new(),
+    }
+}
+
 fn caps_options(utp: bool, quic: bool) -> u8 {
     use ed2k_peer::natt::caps;
     (if utp { caps::UTP } else { 0 }) | (if quic { caps::QUIC } else { 0 })
@@ -5579,6 +5748,24 @@ fn ipv6_keepalive_to(
         && remule_core::download_queue::is_global_ipv6(v6)
         && !k.c.ip_filter.as_ref().is_some_and(|f| f.blocks_server(v6))
         && !k.c.obfuscation.required()
+        && p.natt_source_v6().is_some();
+    ok.then(|| std::net::SocketAddrV6::new(v6, port.wrapping_add(4), 0, 0))
+}
+
+/// `ShouldPingServerOverIPv6` (aMule-org #2873): where the connected
+/// server's IPv6 status request goes, its `ST_IPV6` at its TCP port + 4,
+/// when that is a global IPv6 the server IP filter lets through and we have
+/// an IPv6 source. Not its `ST_NATT_IPV6`, which is for the proof `0x9F`.
+fn ipv6_status_to(
+    c: &ClientConfig,
+    s: &ServerClient,
+    connected: Option<std::net::SocketAddrV4>,
+    p: &crate::udp_port::UdpPort,
+) -> Option<std::net::SocketAddrV6> {
+    let v6 = s.info().server_ipv6?;
+    let port = connected?.port();
+    let ok = remule_core::download_queue::is_global_ipv6(v6)
+        && !c.ip_filter.as_ref().is_some_and(|f| f.blocks_server(v6))
         && p.natt_source_v6().is_some();
     ok.then(|| std::net::SocketAddrV6::new(v6, port.wrapping_add(4), 0, 0))
 }
@@ -5661,6 +5848,17 @@ async fn nat_callback_forward(
         if let Some(h) = key {
             u.key(udp, h);
         }
+        // How a stream it opens to us came about (aMule-org #2975): the
+        // NAT callback we asked for, or one we answer.
+        use remule_core::download_queue::connection_route as cr;
+        let route = match plan.dial {
+            Some(ForwardDial::Source { .. }) => cr::NATT_CALLBACK,
+            _ => cr::ANSWERED_NATT_CALLBACK,
+        };
+        let _ = k.cmd.send(Command::NattRoute {
+            peer: udp.ip(),
+            route,
+        });
     }
     match plan.dial {
         Some(ForwardDial::Source {

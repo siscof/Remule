@@ -157,6 +157,9 @@ pub enum Event {
         tcp: SocketAddrV4,
         /// The NAT-T transports its request declared (0: none).
         transports: u8,
+        /// The UDP port the request came from: its NAT's outside port, the
+        /// one a buddy's endpoint hint names (aMule-org #2663).
+        udp_port: u16,
     },
     /// A node we serve repeated its `0x51`, keyed so its IP is proven
     /// (`RefreshServedBuddy`, aMule-org #2457): its Kad port and NAT-T
@@ -165,6 +168,8 @@ pub enum Event {
         user_hash: Md4Hash,
         kad: SocketAddrV4,
         transports: u8,
+        /// Its block after the 35 bytes, as received (aMule-org #2989).
+        block: Vec<u8>,
     },
     /// The UDP firewall test wants this node asked, over TCP
     /// (`DoRequestFirewallCheckUDP`): connect, say hello, send
@@ -308,6 +313,8 @@ pub struct BuddyStats {
     pub searches_held: u64,
     /// `KADEMLIA_FINDBUDDY_REQ` sent by them.
     pub requests_sent: u64,
+    /// Refreshes we sent our buddy as a served node (aMule-org #2457).
+    pub refreshes_sent: u64,
     /// Offers for our buddy ID.
     pub offers_received: u64,
     /// Seconds connected and needing a buddy (`NeedsBuddy`), and of those
@@ -380,6 +387,9 @@ impl ReceiverKeyHandler {
     }
 }
 
+/// A served node's refresh waits this long after its last `0x51`.
+pub const BUDDY_REFRESH_GAP: u64 = 45;
+
 /// The node.
 #[derive(Debug)]
 pub struct Kad {
@@ -396,6 +406,12 @@ pub struct Kad {
     pub publish_seeds_changed: bool,
     /// The time of the last tick, seconds: when a lookup stopped ended.
     last_now: u64,
+    /// The keys the buddy offers (`0x5A`) carried, by the offering node's
+    /// Kad endpoint: what our refreshes to the one we link to are keyed
+    /// with (aMule-org #2457).
+    offer_keys: HashMap<SocketAddrV4, UdpKey>,
+    /// When our last `0x51` went out (a buddy search's or a refresh).
+    last_find_buddy: Option<u64>,
     /// What we send each node, kept under its flood limits.
     budgets: crate::send_budget::Shared,
     by_target: HashMap<UInt128, u32>,
@@ -497,6 +513,8 @@ impl Kad {
             publish_seeds: Default::default(),
             publish_seeds_changed: false,
             last_now: 0,
+            offer_keys: HashMap::new(),
+            last_find_buddy: None,
             budgets: Default::default(),
             by_target: HashMap::new(),
             next_search: 1,
@@ -640,6 +658,44 @@ impl Kad {
             out.push(self.packet(&p, SocketAddrV4::new(to, port), 0, None, key, now));
         }
         out
+    }
+
+    /// The key an offer from `kad` carried, as [`Kad::handle`] notes it.
+    #[cfg(test)]
+    pub(crate) fn note_offer_key_for_test(&mut self, kad: SocketAddrV4, key: UdpKey) {
+        self.offer_keys.insert(kad, key);
+    }
+
+    /// The refresh a served node sends its buddy at `kad` (its Kad
+    /// endpoint, as its offer came from; aMule-org #2457): our `0x51`
+    /// again, keyed with the key its `0x5A` carried; none without one, nor
+    /// within [`BUDDY_REFRESH_GAP`] of our last `0x51`.
+    /// `block` follows the 35 bytes (aMule-org #2989: our IPv6 endpoint),
+    /// only here, never in a buddy search's `0x51`, which goes to strangers.
+    pub fn refresh_buddy(
+        &mut self,
+        kad: SocketAddrV4,
+        block: Vec<u8>,
+        now: u64,
+    ) -> Option<Datagram> {
+        let key = *self.offer_keys.get(&kad)?;
+        if self
+            .last_find_buddy
+            .is_some_and(|t| now.saturating_sub(t) < BUDDY_REFRESH_GAP)
+        {
+            return None;
+        }
+        self.last_find_buddy = Some(now);
+        self.stats.buddy.refreshes_sent += 1;
+        let p = KadPacket::FindBuddyReq {
+            buddy_id: self.cfg.kad_id ^ UInt128::new(u128::MAX),
+            user_hash: UInt128::from_be_bytes(self.cfg.user_hash.0),
+            tcp_port: self.cfg.tcp_port,
+            // The options byte always, so a block can follow it.
+            connect_options: Some((self.connect_options & 0x07) | self.natt_transports),
+            block,
+        };
+        Some(self.packet(&p, kad, 0, None, key, now))
     }
 
     /// `CSearchManager::StopSearch`: the lookup `id` ends now; what it
@@ -1233,8 +1289,10 @@ impl Kad {
             }
             Action::FindBuddy { to } => {
                 self.stats.buddy.requests_sent += 1;
+                self.last_find_buddy = Some(now);
                 self.send_to_contact(
                     &KadPacket::FindBuddyReq {
+                        block: Vec::new(),
                         buddy_id: search_target,
                         user_hash: UInt128::from_be_bytes(self.cfg.user_hash.0),
                         tcp_port: self.cfg.tcp_port,
@@ -2084,6 +2142,7 @@ impl Kad {
                 user_hash,
                 tcp_port,
                 connect_options,
+                block,
             } => {
                 // A node we serve repeats its request as a refresh, keyed
                 // so the IP is proven: no slot or firewall rule applies,
@@ -2099,6 +2158,7 @@ impl Kad {
                         user_hash: hash,
                         kad: from,
                         transports: connect_options.unwrap_or(0) & 0xC0,
+                        block,
                     });
                     return;
                 }
@@ -2138,6 +2198,7 @@ impl Kad {
                     user_hash: Md4Hash(user_hash.to_be_bytes()),
                     tcp: SocketAddrV4::new(*from.ip(), tcp_port),
                     transports: connect_options.unwrap_or(0) & 0xC0,
+                    udp_port: from.port(),
                 });
             }
             // `ProcessFindBuddyResponse`: an offer for the ID we searched.
@@ -2155,6 +2216,12 @@ impl Kad {
                     return;
                 }
                 self.stats.buddy.offers_received += 1;
+                if !sender_key.is_empty() {
+                    if self.offer_keys.len() >= 64 {
+                        self.offer_keys.clear();
+                    }
+                    self.offer_keys.insert(from, sender_key);
+                }
                 out.events.push(Event::BuddyOffer {
                     tcp: SocketAddrV4::new(*from.ip(), tcp_port),
                     kad_port: from.port(),

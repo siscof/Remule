@@ -24,7 +24,7 @@
 //! minutes after their last ping (`UDPSERVSTATMINREASKTIME`).
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddrV4, SocketAddrV6};
 use std::time::{Duration, Instant};
 
 use ed2k_codec::Packet;
@@ -107,6 +107,37 @@ pub struct ServerStats {
     /// `IsServerCryptLayerUDPEnabled` off (obfuscation not supported): no
     /// obfuscated pings, and nothing from a server decrypted.
     no_crypt: bool,
+    /// The round [`ServerStats::tick`] last ran, for
+    /// [`ServerStats::ipv6_request`].
+    round: Option<Round>,
+    /// The status request in flight to the connected server's IPv6
+    /// (`m_statusChallengeIPv6`, aMule-org #2873).
+    v6: Option<V6Ask>,
+}
+
+/// Which status round went out, and to whom.
+#[derive(Debug, Clone, Copy)]
+enum Round {
+    /// The obfuscated ping.
+    Crypt(SocketAddrV4),
+    /// The plain ping, with its challenge; `after_crypt` when the
+    /// obfuscated one of this round went unanswered.
+    Plain {
+        server: SocketAddrV4,
+        challenge: u32,
+        after_crypt: bool,
+    },
+}
+
+/// A status request sent to the connected server's IPv6.
+#[derive(Debug, Clone, Copy)]
+struct V6Ask {
+    /// The server's entry, by its IPv4 address.
+    server: SocketAddrV4,
+    /// Where it went: the only source its answer is taken from.
+    to: SocketAddrV6,
+    challenge: u32,
+    sent: Instant,
 }
 
 fn addr_of(s: &ServerInfo) -> Option<SocketAddrV4> {
@@ -195,6 +226,7 @@ impl ServerStats {
                 addr.port().wrapping_add(udp::CRYPT_PING_PORT_OFFSET),
             );
             list.mark_changed();
+            self.round = Some(Round::Crypt(addr));
             return Some(Out::Raw {
                 to,
                 bytes: udp::crypt_ping(c, rng),
@@ -203,9 +235,14 @@ impl ServerStats {
         if st.crypt_pending {
             debug!("CryptPing failed for server {addr}");
         }
-        st.crypt_pending = false;
+        let after_crypt = std::mem::take(&mut st.crypt_pending);
         let c = udp::ping_challenge(rng);
         st.challenge = c;
+        self.round = Some(Round::Plain {
+            server: addr,
+            challenge: c,
+            after_crypt,
+        });
         e.last_ping = unix.saturating_sub(rng.gen_range(0..3600));
         // Only the regular rounds count towards dropping a server.
         if !std::mem::take(&mut st.recovery) {
@@ -231,6 +268,101 @@ impl ServerStats {
         let ping_due = e.last_ping == 0 || unix >= e.last_ping + REASK_SECS;
         let real = st.map_or(0, |s| s.real_pinged);
         !known && (ping_due || unix < real + FIRST_STATUS_WAIT_SECS)
+    }
+
+    /// `PingServerOverIPv6` (aMule-org #2873): after a status round that
+    /// [`ServerStats::tick`] just ran, the one plain `OP_GLOBSERVSTATREQ`
+    /// for the connected server's IPv6, `to` (its `ST_IPV6` at its TCP port
+    /// \+ 4, when it announced a global one the server IP filter lets
+    /// through and we have an IPv6 source; `None` otherwise). The
+    /// obfuscated round asks with a challenge of its own; the plain round
+    /// with its IPv4 challenge, unless the obfuscated round before it
+    /// already asked. A round to another server, or no `to`, leaves no
+    /// challenge armed.
+    pub fn ipv6_request<R: Rng + ?Sized>(
+        &mut self,
+        connected: Option<SocketAddrV4>,
+        to: Option<SocketAddrV6>,
+        now: Instant,
+        rng: &mut R,
+    ) -> Option<(SocketAddrV6, Packet)> {
+        let round = self.round.take()?;
+        let (server, challenge) = match round {
+            Round::Crypt(server) => (server, udp::ping_challenge(rng)),
+            Round::Plain {
+                server,
+                after_crypt: true,
+                ..
+            } if connected == Some(server) && to.is_some() => {
+                // The obfuscated round asked already; a second request
+                // would replace its challenge.
+                return None;
+            }
+            Round::Plain {
+                server, challenge, ..
+            } => (server, challenge),
+        };
+        let Some(to) = to.filter(|_| connected == Some(server)) else {
+            self.v6 = None;
+            return None;
+        };
+        debug!("Sending OP_GLOBSERVSTATREQ over IPv6 to {to}");
+        self.v6 = Some(V6Ask {
+            server,
+            to,
+            challenge,
+            sent: now,
+        });
+        Some((to, udp::ping(challenge)))
+    }
+
+    /// `AcceptsServerStatusReplyOverIPv6` (aMule-org #2873): an IPv6
+    /// datagram on our UDP port that may be the connected server's status
+    /// answer, taken only from where our request went and with its
+    /// challenge, while that server is still the one we are `connected` to.
+    /// It sets the counters and the ping on the server's entry,
+    /// never its UDP key, flags or obfuscation ports (the key is the
+    /// /64's), nor its failures. Whether it was taken.
+    pub fn ipv6_datagram(
+        &mut self,
+        from: SocketAddrV6,
+        plain: &[u8],
+        connected: Option<SocketAddrV4>,
+        now: Instant,
+        list: &mut ServerList,
+    ) -> bool {
+        let Some(ask) = self.v6.filter(|a| a.to == from) else {
+            return false;
+        };
+        if connected != Some(ask.server) {
+            // Disconnected since (`ClearStatusChallengeIPv6`).
+            self.v6 = None;
+            return false;
+        }
+        let Some(s) = udp::parse_ping_answer(plain) else {
+            return false;
+        };
+        if s.challenge != ask.challenge {
+            debug!("Invalid challenge on OP_GLOBSERVSTATRES over IPv6 from {from}");
+            return false;
+        }
+        self.v6 = None;
+        let Some(e) = list
+            .entries_mut()
+            .iter_mut()
+            .find(|e| addr_of(e) == Some(ask.server))
+        else {
+            return false;
+        };
+        e.ping = now.saturating_duration_since(ask.sent).as_millis() as u32;
+        e.users = s.users;
+        e.files = s.files;
+        e.max_users = s.max_users;
+        e.soft_files = s.soft_files;
+        e.hard_files = s.hard_files;
+        e.low_id_users = s.low_id_users;
+        list.mark_changed();
+        true
     }
 
     /// `RecoverServerKeyUDP` (`ServerKeyRecovery::RecoveryLastPingedTime`):
@@ -506,6 +638,78 @@ mod tests {
         }
         w.u32(0x3FB).u32(77).u16(4669).u16(4670).u32(key);
         w.into_bytes()
+    }
+
+    /// aMule-org #2873: the connected server's IPv6 is asked once a round,
+    /// with a challenge of its own in the obfuscated round, none again in
+    /// the plain round after it, the IPv4 challenge in a plain round of its
+    /// own; its answer is taken only from where the request went, with its
+    /// challenge, while still connected, and sets the counters, never the
+    /// key, flags or failures.
+    #[test]
+    fn the_connected_servers_ipv6_is_asked_for_its_status() {
+        let mut rng = rand::thread_rng();
+        let a = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 4661);
+        let mut l = ServerList::new(&[SocketAddr::V4(a)], None);
+        let to6 = SocketAddrV6::new("2001:db8::1".parse().unwrap(), 4665, 0, 0);
+        let mut s = ServerStats::default();
+        let t0 = Instant::now();
+        assert!(matches!(
+            s.tick(t0, UNIX, &mut l, Some(OURS), Some(3), &mut rng),
+            Some(Out::Raw { .. })
+        ));
+        let (to, p) = s
+            .ipv6_request(Some(a), Some(to6), t0, &mut rng)
+            .expect("asked");
+        assert_eq!(to, to6);
+        assert_eq!(p.opcode, u8::from(Opcode::GlobServStatReq));
+        let c6 = u32::from_le_bytes(p.payload[..4].try_into().unwrap());
+        assert_eq!(c6 >> 16, 0x55AA);
+        // Not from elsewhere, nor with another challenge.
+        let elsewhere = SocketAddrV6::new(*to6.ip(), 4666, 0, 0);
+        let t = t0 + Duration::from_millis(40);
+        assert!(!s.ipv6_datagram(elsewhere, &status(c6, 9), Some(a), t, &mut l));
+        assert!(!s.ipv6_datagram(to6, &status(c6 ^ 1, 9), Some(a), t, &mut l));
+        // The plain round after it asks no second time.
+        let t = t0 + STAT_EVERY;
+        assert!(matches!(
+            s.tick(t, UNIX + 20, &mut l, Some(OURS), Some(3), &mut rng),
+            Some(Out::Packet { .. })
+        ));
+        assert!(s.ipv6_request(Some(a), Some(to6), t, &mut rng).is_none());
+        assert!(s.ipv6_datagram(to6, &status(c6, 9), Some(a), t, &mut l));
+        let e = entry(&l, a);
+        assert_eq!((e.users, e.files, e.max_users), (1000, 50_000, 5000));
+        assert_eq!(
+            (e.soft_files, e.hard_files, e.low_id_users),
+            (10_000, 20_000, 77)
+        );
+        assert_eq!((e.udp_flags, e.udp_key, e.obfuscation_port_udp), (0, 0, 0));
+        assert_eq!(e.failed, 1);
+        // Taken once.
+        assert!(!s.ipv6_datagram(to6, &status(c6, 9), Some(a), t, &mut l));
+
+        // A plain round of its own: the IPv4 challenge.
+        let mut s = ServerStats::default();
+        let mut l = ServerList::new(&[SocketAddr::V4(a)], None);
+        let Some(Out::Packet { packet, .. }) = s.tick(t0, UNIX, &mut l, None, Some(3), &mut rng)
+        else {
+            panic!("a plain ping")
+        };
+        let (_, p) = s.ipv6_request(Some(a), Some(to6), t0, &mut rng).unwrap();
+        assert_eq!(p.payload, packet.payload);
+        let c = u32::from_le_bytes(p.payload[..4].try_into().unwrap());
+        // Disconnected since: dropped.
+        assert!(!s.ipv6_datagram(to6, &status(c, 9), None, t0, &mut l));
+        assert!(!s.ipv6_datagram(to6, &status(c, 9), Some(a), t0, &mut l));
+        // A round to a server we are not connected to asks nothing.
+        let mut s = ServerStats::default();
+        s.tick(t0, UNIX, &mut l, None, Some(3), &mut rng);
+        let other = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4661);
+        assert!(s
+            .ipv6_request(Some(other), Some(to6), t0, &mut rng)
+            .is_none());
+        assert!(s.ipv6_request(Some(a), Some(to6), t0, &mut rng).is_none());
     }
 
     /// Pinged in turn every 5 s, obfuscated first; the answer to the

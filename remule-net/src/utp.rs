@@ -34,6 +34,12 @@ pub use librqbit_utp::UtpStream;
 /// gives up after about 21 s: resends at 3, 6 and 12 s).
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(21);
 
+/// A connected stream that hears nothing from its peer this long ends as
+/// a timeout (aMule-org #2942); libutp's 29 s keep-alive keeps a live peer
+/// under it. librqbit-utp's own default, 10 s, ended a quiet download
+/// stream between keep-alives.
+pub const SILENCE_TIMEOUT: Duration = Duration::from_secs(75);
+
 /// How many datagrams wait for the uTP layer before more are dropped (as
 /// a full socket buffer drops them).
 const INBOUND_QUEUE: usize = 1024;
@@ -155,16 +161,23 @@ struct Peers {
     syns: HashMap<SocketAddr, Instant>,
 }
 
-/// uTP over a datagram carrier: dial, accept from expected peers.
+type Socket = Arc<UtpSocket<ChannelTransport, Env>>;
+
+/// uTP over a datagram carrier: dial, accept from expected peers, over
+/// IPv4 and over IPv6 (aMule-org #2959, #2963), one librqbit-utp socket
+/// for each family, sharing the gate, the keys and the streams taken.
 pub struct UtpCarrier {
-    socket: Arc<UtpSocket<ChannelTransport, Env>>,
+    socket: Socket,
+    socket6: Socket,
     /// The streams taken, from a task that alone awaits librqbit-utp's
     /// accept: that future is not cancellation-safe (dropped after the
     /// dispatcher handed it a SYN, the stream is lost and the peer never
     /// gets its SYN-ACK), while a channel's receive is.
     accepted: tokio::sync::Mutex<mpsc::Receiver<UtpStream>>,
     accepter: tokio::task::JoinHandle<()>,
+    accepter6: tokio::task::JoinHandle<()>,
     inbound: mpsc::Sender<(Vec<u8>, SocketAddr)>,
+    inbound6: mpsc::Sender<(Vec<u8>, SocketAddr)>,
     gate: Mutex<Gate>,
     peers: Mutex<Peers>,
 }
@@ -172,6 +185,7 @@ pub struct UtpCarrier {
 impl Drop for UtpCarrier {
     fn drop(&mut self) {
         self.accepter.abort();
+        self.accepter6.abort();
     }
 }
 
@@ -211,42 +225,83 @@ impl UtpCarrier {
     /// tokio runtime.
     pub fn new(port: u16) -> std::io::Result<(UtpCarrier, Outgoing)> {
         let (out_tx, out_rx) = mpsc::unbounded_channel();
-        let (in_tx, in_rx) = mpsc::channel(INBOUND_QUEUE);
-        // IPv4 by its sizes: uTP rides IPv4 only here.
-        let transport = ChannelTransport {
-            local: SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port)),
-            inbound: Mutex::new(in_rx),
-            outbound: out_tx,
-        };
-        let opts = SocketOpts {
-            // The IPv4 and UDP headers (28) on top of the largest datagram.
-            link_mtu: std::num::NonZeroUsize::new(MAX_DATAGRAM + 28),
-            ..Default::default()
-        };
-        let socket = UtpSocket::new_with_opts(transport, Env::default(), opts)
-            .map_err(std::io::Error::other)?;
         let (acc_tx, acc_rx) = mpsc::channel(MAX_PENDING);
-        let accepter = tokio::spawn({
-            let socket = socket.clone();
-            async move {
-                while let Ok(s) = socket.accept().await {
-                    if acc_tx.send(s).await.is_err() {
-                        return;
-                    }
-                }
-            }
-        });
+        // Each family by its sizes: the IP and UDP headers (28 for IPv4,
+        // 48 for IPv6) on top of the largest datagram.
+        let (socket, inbound, accepter) = Self::socket(
+            SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port)),
+            28,
+            out_tx.clone(),
+            acc_tx.clone(),
+        )?;
+        let (socket6, inbound6, accepter6) = Self::socket(
+            SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)),
+            48,
+            out_tx,
+            acc_tx,
+        )?;
         Ok((
             UtpCarrier {
                 socket,
+                socket6,
                 accepted: tokio::sync::Mutex::new(acc_rx),
                 accepter,
-                inbound: in_tx,
+                accepter6,
+                inbound,
+                inbound6,
                 gate: Mutex::default(),
                 peers: Mutex::default(),
             },
             out_rx,
         ))
+    }
+
+    /// One family's socket, what feeds it, and the task that hands its
+    /// streams to `accepted`.
+    #[allow(clippy::type_complexity)]
+    fn socket(
+        local: SocketAddr,
+        headers: usize,
+        outbound: mpsc::UnboundedSender<(Vec<u8>, SocketAddr)>,
+        accepted: mpsc::Sender<UtpStream>,
+    ) -> std::io::Result<(
+        Socket,
+        mpsc::Sender<(Vec<u8>, SocketAddr)>,
+        tokio::task::JoinHandle<()>,
+    )> {
+        let (in_tx, in_rx) = mpsc::channel(INBOUND_QUEUE);
+        let transport = ChannelTransport {
+            local,
+            inbound: Mutex::new(in_rx),
+            outbound,
+        };
+        let opts = SocketOpts {
+            link_mtu: std::num::NonZeroUsize::new(MAX_DATAGRAM + headers),
+            remote_inactivity_timeout: Some(SILENCE_TIMEOUT),
+            ..Default::default()
+        };
+        let socket = UtpSocket::new_with_opts(transport, Env::default(), opts)
+            .map_err(std::io::Error::other)?;
+        let accepter = tokio::spawn({
+            let socket = socket.clone();
+            async move {
+                while let Ok(s) = socket.accept().await {
+                    if accepted.send(s).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        Ok((socket, in_tx, accepter))
+    }
+
+    /// The socket of `peer`'s family.
+    fn socket_for(&self, peer: SocketAddr) -> &Socket {
+        if peer.is_ipv6() {
+            &self.socket6
+        } else {
+            &self.socket
+        }
     }
 
     fn peers(&self) -> std::sync::MutexGuard<'_, Peers> {
@@ -358,7 +413,12 @@ impl UtpCarrier {
                 p.pending.remove(&from);
             }
         }
-        self.inbound.try_send((datagram.to_vec(), from)).is_ok()
+        let inbound = if from.is_ipv6() {
+            &self.inbound6
+        } else {
+            &self.inbound
+        };
+        inbound.try_send((datagram.to_vec(), from)).is_ok()
     }
 
     /// Whether a SYN came from any port of `ip` in the last `within` (the
@@ -374,7 +434,7 @@ impl UtpCarrier {
     /// A stream to `peer`, within [`DIAL_TIMEOUT`].
     pub async fn dial(&self, peer: SocketAddr) -> std::io::Result<UtpStream> {
         self.know(peer);
-        match tokio::time::timeout(DIAL_TIMEOUT, self.socket.connect(peer)).await {
+        match tokio::time::timeout(DIAL_TIMEOUT, self.socket_for(peer).connect(peer)).await {
             Ok(Ok(s)) => Ok(s),
             Ok(Err(e)) => Err(std::io::Error::new(
                 std::io::ErrorKind::ConnectionRefused,
@@ -442,6 +502,42 @@ mod tests {
             "198.51.100.1:4672".parse().unwrap(),
             "203.0.113.2:4672".parse().unwrap(),
         )
+    }
+
+    /// uTP over IPv6 as over IPv4 (aMule-org #2959, #2963): a stream to
+    /// an expected IPv6 peer carries data both ways, its datagrams no
+    /// larger than [`MAX_DATAGRAM`], the IPv6 minimum link with the NAT-T
+    /// envelope and obfuscation.
+    #[tokio::test]
+    async fn a_stream_runs_over_ipv6() {
+        let a: SocketAddr = "[2001:db8::1]:4672".parse().unwrap();
+        let b: SocketAddr = "[2001:db8::2]:4672".parse().unwrap();
+        let (ca, cb) = pair(a, b, 0);
+        cb.expect(a.ip(), Duration::from_secs(60));
+        let accept = tokio::spawn({
+            let cb = cb.clone();
+            async move { cb.accept().await.unwrap() }
+        });
+        let mut s = ca.dial(b).await.unwrap();
+        let (mut r, _) = accept.await.unwrap();
+        assert_eq!(r.remote_addr(), a);
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i * 13) as u8).collect();
+        let sent = data.clone();
+        let w = tokio::spawn(async move {
+            s.write_all(&sent).await.unwrap();
+            s.flush().await.unwrap();
+            let mut back = [0u8; 2];
+            s.read_exact(&mut back).await.unwrap();
+            back
+        });
+        let mut got = vec![0u8; data.len()];
+        tokio::time::timeout(Duration::from_secs(60), r.read_exact(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(got == data);
+        r.write_all(b"ok").await.unwrap();
+        assert_eq!(&w.await.unwrap(), b"ok");
     }
 
     /// A stream opened by an expected peer carries data both ways, a

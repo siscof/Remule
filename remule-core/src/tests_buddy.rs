@@ -540,8 +540,8 @@ fn rendezvous_requests_through_a_buddy() {
         tail: Some((Ipv4Addr::new(203, 0, 113, 9), 4672, 1)),
         requester_udp6: None,
     };
-    // Shared uTP: passed on, rebuilt (the extension block after the tail
-    // is not copied).
+    // Shared uTP: passed on, rebuilt (a `0x01` element that is not an
+    // IPv6 endpoint is dropped).
     let mut b = serving(natt::transport::UTP);
     let mut ping = r(0x81).ping();
     ping.extend_from_slice(&[0x01, 0x02, 0xAA, 0xBB]);
@@ -566,6 +566,16 @@ fn rendezvous_requests_through_a_buddy() {
             from: asker,
             ping: v6.ping()
         }]
+    );
+    // An element of a type we do not know is passed on as received, after
+    // the rebuilt `0x01` (aMule-org #2936).
+    let mut b = serving(natt::transport::UTP);
+    let mut ping = v6.ping();
+    ping.extend_from_slice(&[0x07, 0x02, 0xAA, 0xBB]);
+    let a = b.relay_reask(asker, buddy_id.to_be_bytes(), &ping, t0);
+    assert_eq!(
+        sent(&a),
+        vec![PeerPacket::ReaskCallbackTcp { from: asker, ping }]
     );
     // The served node declared none: passed on as before.
     let mut b = serving(0);
@@ -667,6 +677,7 @@ fn a_rendezvous_request_end_to_end() {
         transport::UTP,
         None,
         4672,
+        None,
     );
     assert_eq!((out.to, out.obfuscate_for), (buddy_addr, None));
     let Ok(UdpPacket::ReaskCallbackUdp { buddy_id: id, ping }) =
@@ -703,7 +714,11 @@ fn a_rendezvous_request_end_to_end() {
         (Md4Hash([0x44; 16]), Md4Hash([0x55; 16]))
     );
     assert_eq!(request.transports(), transport::UTP);
-    assert_eq!(request.connect_options & 0x20, 0, "no endpoint hint asked");
+    assert_eq!(
+        request.connect_options & 0x20,
+        0x20,
+        "an endpoint hint asked"
+    );
     assert_eq!(request.tail, Some((Ipv4Addr::UNSPECIFIED, 4672, 1)));
     let quic = rendezvous_request(
         buddy_addr,
@@ -714,6 +729,7 @@ fn a_rendezvous_request_end_to_end() {
         0xC0,
         None,
         4672,
+        Some("[2001:db8::9]:4672".parse().unwrap()),
     );
     let Ok(UdpPacket::ReaskCallbackUdp { ping: qp, .. }) = UdpPacket::parse(&quic.payload, None)
     else {
@@ -728,6 +744,18 @@ fn a_rendezvous_request_end_to_end() {
         2,
         "QUIC served: named in the tail"
     );
+    assert_eq!(
+        ed2k_peer::natt::Rendezvous::parse(&qp)
+            .unwrap()
+            .requester_udp6,
+        Some("[2001:db8::9]:4672".parse().unwrap()),
+        "our IPv6 source named (aMule-org #2934)"
+    );
+    // An asker the filter refuses gets no failure frame (aMule-org #2943).
+    let mut refused = Buddies::new(ours());
+    assert!(refused
+        .relay_reask_from(me, false, id, &ping, t0)
+        .is_empty());
     // A buddy serving no node with that ID: the same bytes come back.
     let mut none = Buddies::new(ours());
     let a = none.relay_reask(me, id, &ping, t0);
@@ -892,7 +920,7 @@ fn requiring_obfuscation_a_callback_waits_for_its_fields() {
         let mut f = Buddies::new(o.clone());
         f.set_kad_id(Some(UInt128::new(5)));
         let buddy = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4662);
-        f.offer(buddy, 4672, Md4Hash([0x22; 16]), 0, 7, t0);
+        f.offer(buddy, 4672, Md4Hash([0x22; 16]), 0x01, 7, t0);
         let mut answer = Hello::amule(Md4Hash([0x22; 16]), 0x0700_A8C0, 4662, "buddy");
         answer.mod_misc_options =
             relays.then_some(crate::downloader::MOD_MISCOPT_KADCALLBACK_CRYPT);
@@ -985,4 +1013,168 @@ fn relays_for_a_buddy_that_left_are_named() {
     let gone = t0 + crate::buddy::DEPARTED_KEPT;
     b.relay(buddy_id, Md4Hash([5; 16]), asker, None, gone);
     assert_eq!(b.view(gone).stats.relays_for_departed, 14, "forgotten");
+}
+
+/// aMule-org #2663: a rendezvous that asks for an endpoint hint gets one
+/// from our buddy, naming the served node's IPv4 with the port its `0x51`
+/// came from, and a punch; none without the ask, the port or a file, nor
+/// to an asker the filters refuse.
+#[test]
+fn a_buddy_hints_the_served_nodes_endpoint() {
+    use ed2k_peer::natt::{transport, EndpointHint, Rendezvous, ASKS_ENDPOINT_HINT};
+    let t0 = Instant::now();
+    let fw_ip = Ipv4Addr::new(81, 2, 69, 160);
+    let mut fw = Hello::amule(Md4Hash([0x33; 16]), 1234, 4662, "firewalled");
+    fw.misc2 = Some(ed2k_peer::hello::MiscOptions2 {
+        supports_crypt: true,
+        ..Default::default()
+    });
+    let buddy_id = UInt128::new(0x1111_2222_3333_4444);
+    let serving = |port| {
+        let mut b = Buddies::new(ours());
+        b.expect(buddy_id, fw.user_hash, fw_ip, transport::UTP, t0);
+        b.note_request_port(&fw.user_hash, port);
+        b.accept(3, &fw, fw_ip, t0);
+        b
+    };
+    let asker = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 4672);
+    let r = |opts, file| Rendezvous {
+        user_hash: Md4Hash([0x44; 16]),
+        connect_options: opts,
+        file: Md4Hash([file; 16]),
+        tail: Some((Ipv4Addr::new(203, 0, 113, 9), 4672, 1)),
+        requester_udp6: None,
+    };
+    let udps = |a: &[Action]| -> Vec<crate::download_queue::UdpOut> {
+        a.iter()
+            .filter_map(|a| match a {
+                Action::SendUdp(d) => Some(d.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut b = serving(40000);
+    let ask = r(0x81 | ASKS_ENDPOINT_HINT, 0x55);
+    let a = b.relay_reask(asker, buddy_id.to_be_bytes(), &ask.ping(), t0);
+    let u = udps(&a);
+    assert_eq!(u.len(), 2, "{a:?}");
+    assert!(u
+        .iter()
+        .all(|d| d.to == asker && d.obfuscate_for == Some(Md4Hash([0x44; 16]))));
+    assert_eq!(
+        EndpointHint::parse(&u[0].payload[2..]),
+        Some(EndpointHint {
+            target: Md4Hash([0x44; 16]),
+            buddy_id: buddy_id.to_be_bytes(),
+            file: Md4Hash([0x55; 16]),
+            udp: SocketAddrV4::new(fw_ip, 40000),
+            options: 0x01 | transport::UTP,
+        })
+    );
+    assert_eq!(u[1].payload, [0xC5, 0xA1]);
+    // None unasked, without the port, without a file, or refused.
+    let mut b = serving(40000);
+    let a = b.relay_reask(asker, buddy_id.to_be_bytes(), &r(0x81, 0x55).ping(), t0);
+    assert!(udps(&a).is_empty());
+    let mut b = serving(0);
+    assert!(udps(&b.relay_reask(asker, buddy_id.to_be_bytes(), &ask.ping(), t0)).is_empty());
+    let mut b = serving(40000);
+    let no_file = r(0x81 | ASKS_ENDPOINT_HINT, 0);
+    assert!(udps(&b.relay_reask(asker, buddy_id.to_be_bytes(), &no_file.ping(), t0)).is_empty());
+    let mut b = serving(40000);
+    let a = b.relay_reask_from(asker, false, buddy_id.to_be_bytes(), &ask.ping(), t0);
+    assert!(udps(&a).is_empty());
+    assert_eq!(sent(&a).len(), 1, "still relayed");
+    // aMule-org #2709: while we require obfuscation, none to an asker
+    // that cannot take it; obfuscated to one that can.
+    let requiring = || {
+        let mut o = ours();
+        o.misc2 = Some(ed2k_peer::hello::MiscOptions2 {
+            supports_crypt: true,
+            requests_crypt: true,
+            requires_crypt: true,
+            ..Default::default()
+        });
+        let mut b = Buddies::new(o);
+        b.expect(buddy_id, fw.user_hash, fw_ip, transport::UTP, t0);
+        b.note_request_port(&fw.user_hash, 40000);
+        b.accept(3, &fw, fw_ip, t0);
+        b
+    };
+    let plain_ask = r(0x80 | ASKS_ENDPOINT_HINT, 0x55);
+    let a = requiring().relay_reask(asker, buddy_id.to_be_bytes(), &plain_ask.ping(), t0);
+    assert!(udps(&a).is_empty(), "{a:?}");
+    let a = requiring().relay_reask(asker, buddy_id.to_be_bytes(), &ask.ping(), t0);
+    assert_eq!(udps(&a).len(), 2, "{a:?}");
+
+    // aMule-org #2989: the served block after the hint, for a requester
+    // whose request had a 0x03 (its 0x02 only for one that named its own
+    // IPv6); the 0x03 goes no further; a refresh within 3 s that moves
+    // the port hints again.
+    use ed2k_peer::natt::{udp6_element, EXT_READS_HINT_BLOCK, EXT_SERVED_UDP6};
+    let served6: std::net::SocketAddrV6 = "[2001:db8::50]:4672".parse().unwrap();
+    let block = udp6_element(EXT_SERVED_UDP6, served6);
+    let mut b = serving(40000);
+    let kad = SocketAddrV4::new(fw_ip, 40000);
+    assert!(b
+        .refreshed(fw.user_hash, kad, transport::UTP, block.clone(), t0)
+        .is_empty());
+    let v6ask = Rendezvous {
+        requester_udp6: Some("[2001:db8::9]:4672".parse().unwrap()),
+        ..ask
+    };
+    let mut ping = v6ask.ping();
+    ping.extend_from_slice(&[EXT_READS_HINT_BLOCK, 0]);
+    let a = b.relay_reask(asker, buddy_id.to_be_bytes(), &ping, t0);
+    let u = udps(&a);
+    assert_eq!(
+        &u[0].payload[2 + 56..],
+        &block[..],
+        "the 0x02 after the 56 bytes"
+    );
+    let [PeerPacket::ReaskCallbackTcp { ping: relayed, .. }] = &sent(&a)[..] else {
+        panic!()
+    };
+    assert_eq!(*relayed, v6ask.ping(), "no 0x03 passed on");
+    let moved = SocketAddrV4::new(fw_ip, 40001);
+    let t1 = t0 + std::time::Duration::from_secs(2);
+    let again = udps(&b.refreshed(fw.user_hash, moved, transport::UTP, block.clone(), t1));
+    assert_eq!(again.len(), 2);
+    assert_eq!(
+        EndpointHint::parse(&again[0].payload[2..]).unwrap().udp,
+        moved
+    );
+    let t2 = t0 + std::time::Duration::from_secs(4);
+    assert!(
+        b.refreshed(fw.user_hash, kad, transport::UTP, block, t2)
+            .is_empty(),
+        "past 3 s"
+    );
+}
+
+/// aMule-org #2729: while we require obfuscation, a buddy offer from a node
+/// we could reach only plain is not taken; the next, obfuscated one is.
+#[test]
+fn under_require_a_plain_buddy_offer_is_not_taken() {
+    let t0 = Instant::now();
+    let mut o = ours();
+    o.misc2 = Some(ed2k_peer::hello::MiscOptions2 {
+        supports_crypt: true,
+        requests_crypt: true,
+        requires_crypt: true,
+        ..Default::default()
+    });
+    let mut b = Buddies::new(o);
+    let addr = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4662);
+    let theirs = Md4Hash([0x22; 16]);
+    assert!(b.offer(addr, 4672, theirs, 0, 7, t0).is_empty());
+    assert!(!b.has_own());
+    let a = b.offer(addr, 4672, theirs, 0x01, 8, t0);
+    assert!(matches!(
+        &a[..],
+        [Action::Connect { obfuscate_for: Some(h), .. }] if *h == theirs
+    ));
+    // Without "require", a plain offer is taken.
+    let mut b = Buddies::new(ours());
+    assert_eq!(b.offer(addr, 4672, theirs, 0, 9, t0).len(), 1);
 }

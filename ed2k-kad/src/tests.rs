@@ -1335,12 +1335,14 @@ fn buddy_packets_round_trip() {
     let b = UInt128::new(42);
     for p in [
         KadPacket::FindBuddyReq {
+            block: Vec::new(),
             buddy_id: a,
             user_hash: b,
             tcp_port: 4662,
             connect_options: None,
         },
         KadPacket::FindBuddyReq {
+            block: Vec::new(),
             buddy_id: a,
             user_hash: b,
             tcp_port: 4662,
@@ -1371,6 +1373,7 @@ fn buddy_packets_round_trip() {
     }
     assert_eq!(
         KadPacket::FindBuddyReq {
+            block: Vec::new(),
             buddy_id: a,
             user_hash: b,
             tcp_port: 1,
@@ -1478,6 +1481,39 @@ fn a_firewalled_node_finds_a_buddy() {
     assert!(!events
         .iter()
         .any(|(i, e)| *i == 6 && matches!(e, Event::BuddyRequest { .. })));
+    // Our refresh to the buddy that offered (aMule-org #2457): keyed with
+    // its offer's key, never within 45 s of our last 0x51.
+    let later = net.now + crate::node::BUDDY_REFRESH_GAP;
+    assert!(
+        net.nodes[0]
+            .refresh_buddy(net.addrs[5], Vec::new(), later)
+            .is_none(),
+        "an unkeyed offer: none"
+    );
+    net.nodes[0].note_offer_key_for_test(net.addrs[5], crate::contact::UdpKey::new(0x1234, 1));
+    assert!(
+        net.nodes[0]
+            .refresh_buddy(net.addrs[5], Vec::new(), net.now)
+            .is_none(),
+        "within 45 s of the search's 0x51"
+    );
+    let d = net.nodes[0]
+        .refresh_buddy(net.addrs[5], vec![0x02, 1, 7], later)
+        .expect("a refresh");
+    assert_eq!(d.to, net.addrs[5]);
+    // The block rides after the 35 bytes, read back by the buddy.
+    let plain = KadPacket::FindBuddyReq {
+        buddy_id: UInt128::new(1),
+        user_hash: UInt128::new(2),
+        tcp_port: 3,
+        connect_options: Some(0x81),
+        block: vec![0x02, 1, 7],
+    };
+    assert_eq!(KadPacket::parse(&plain.to_datagram()).unwrap(), plain);
+    assert_eq!(net.nodes[0].stats.buddy.refreshes_sent, 1);
+    assert!(net.nodes[0]
+        .refresh_buddy(net.addrs[5], Vec::new(), later + 1)
+        .is_none());
 
     // An offer nobody asked for, or for someone else: ignored.
     let stray = KadPacket::FindBuddyRes {
@@ -1490,6 +1526,7 @@ fn a_firewalled_node_finds_a_buddy() {
     assert!(out.events.is_empty());
     // A firewalled node does not offer.
     let req = KadPacket::FindBuddyReq {
+        block: Vec::new(),
         buddy_id: UInt128::new(5),
         user_hash: UInt128::new(6),
         tcp_port: 7,
@@ -1525,6 +1562,7 @@ fn a_firewalled_node_finds_a_buddy() {
     let at = net.addrs[9];
     net.nodes[5].buddy_ips = vec![(*at.ip(), Md4Hash([0x44; 16]), false)];
     let req = |hash: u8| KadPacket::FindBuddyReq {
+        block: Vec::new(),
         buddy_id: UInt128::new(5),
         user_hash: UInt128::from_be_bytes([hash; 16]),
         tcp_port: 7,
@@ -1539,6 +1577,7 @@ fn a_firewalled_node_finds_a_buddy() {
     // One declaring a NAT-T transport is counted as such (`requestsNatT`).
     assert_eq!(net.nodes[5].stats.buddy.requests_natt, 0);
     let natt = KadPacket::FindBuddyReq {
+        block: Vec::new(),
         buddy_id: UInt128::new(5),
         user_hash: UInt128::from_be_bytes([0x44; 16]),
         tcp_port: 7,
@@ -1619,6 +1658,7 @@ fn callback_requests_reach_the_application() {
     assert_eq!(net.nodes[0].stats.buddy.callbacks_rate_limited, 1);
     // Buddy requests: two a minute; the third is not handled.
     let find = KadPacket::FindBuddyReq {
+        block: Vec::new(),
         buddy_id: UInt128::new(5),
         user_hash: UInt128::new(6),
         tcp_port: 7,
@@ -2075,6 +2115,7 @@ fn receiver_keys_are_counted_per_request() {
     );
 
     let buddy = KadPacket::FindBuddyReq {
+        block: Vec::new(),
         buddy_id: UInt128::new(1),
         user_hash: UInt128::new(2),
         tcp_port: 4662,
@@ -2161,6 +2202,7 @@ fn a_served_node_refreshes_its_buddy_request() {
     );
     let hash = Md4Hash([0x44; 16]);
     let req = KadPacket::FindBuddyReq {
+        block: Vec::new(),
         buddy_id: UInt128::new(1),
         user_hash: UInt128::from_be_bytes(hash.0),
         tcp_port: 4662,
@@ -2181,7 +2223,8 @@ fn a_served_node_refreshes_its_buddy_request() {
         [Event::BuddyRefresh {
             user_hash: hash,
             kad: b,
-            transports: 0x40
+            transports: 0x40,
+            block: Vec::new(),
         }]
     );
     assert_eq!(net.nodes[0].stats.buddy.requests_received, 0);
@@ -2542,4 +2585,26 @@ fn an_outside_port_is_kept_and_followed() {
     assert_eq!(net.nodes[0].extern_port.get(), Some(30000));
     let out = net.nodes[0].tick(at + 15);
     assert_eq!(pings(&net, &out), 1, "measuring: every 15 s");
+}
+
+/// aMule-org #2700: the port our Kad rendezvous names is the outside port
+/// Kad's nodes agree on; none before they do, nor when each saw another.
+#[test]
+fn the_port_for_peers_is_the_agreed_outside_port() {
+    let mut rng = StdRng::seed_from_u64(93);
+    let ids: Vec<UInt128> = (0..1).map(|_| UInt128::new(rng.gen())).collect();
+    let mut net = Net::new(&ids, &mut rng);
+    let t = net.now;
+    let port = |net: &mut Net| crate::driver::snapshot(&mut net.nodes[0], t).peer_udp_port;
+    assert_eq!(port(&mut net), None);
+    net.nodes[0].extern_port.answer(30000, 1, t);
+    assert_eq!(port(&mut net), None, "one answer");
+    net.nodes[0].extern_port.answer(30000, 2, t);
+    assert_eq!(port(&mut net), Some(30000));
+    // A NAT that maps a port per destination: three different ports.
+    let mut net = Net::new(&ids, &mut rng);
+    for (i, p) in [30001u16, 30002, 30003].into_iter().enumerate() {
+        net.nodes[0].extern_port.answer(p, i as u32 + 1, t);
+    }
+    assert_eq!(port(&mut net), None);
 }

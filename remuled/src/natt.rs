@@ -162,7 +162,10 @@ pub fn handoff_refusal(
         _ if !remule_core::download_queue::is_global_ipv6(*at.ip()) => Some("not a global IPv6"),
         _ if refused => Some("the peer is filtered or banned"),
         _ if !own_v6 => Some("no IPv6 of our own to name"),
-        _ if shared & ed2k_peer::natt::transport::QUIC == 0 => Some("QUIC is not shared"),
+        // Either transport will do over IPv6 (aMule-org #2963).
+        _ if shared & (ed2k_peer::natt::transport::QUIC | ed2k_peer::natt::transport::UTP) == 0 => {
+            Some("no transport is shared")
+        }
         _ if required && !keyed => Some("nothing to key it with, which we require"),
         _ => None,
     }
@@ -173,6 +176,8 @@ struct Handoff {
     key: Option<Md4Hash>,
     next: Instant,
     until: Instant,
+    /// The requester's first punch brought one at once.
+    punch_answered: bool,
 }
 
 /// The IPv6 handoffs owed: the first with the punch, then one every 2 s
@@ -201,11 +206,31 @@ impl Handoffs {
                 key,
                 next: now,
                 until: now + HANDOFF_FOR,
+                punch_answered: false,
             },
         );
     }
 
-    /// Its punch came, or its stream: no more.
+    /// The requester's punch (aMule-org #2989): its first brings a handoff
+    /// at once, its firewall open now; a later one ends them.
+    pub fn punched(&mut self, from: SocketAddr, now: Instant) {
+        let SocketAddr::V6(a) = from else {
+            return;
+        };
+        let at = std::net::SocketAddrV6::new(*a.ip(), a.port(), 0, 0);
+        match self.0.get_mut(&at) {
+            Some(h) if !h.punch_answered => {
+                h.punch_answered = true;
+                h.next = now;
+            }
+            Some(_) => {
+                self.0.remove(&at);
+            }
+            None => {}
+        }
+    }
+
+    /// Its stream came: no more.
     pub fn stop(&mut self, from: SocketAddr) {
         if let SocketAddr::V6(a) = from {
             self.0
@@ -602,6 +627,10 @@ pub struct HolePunch {
     echoes: HashMap<(SocketAddr, bool), Instant>,
     /// The peers whose stream came: no dial-back for them.
     connected: HashMap<SocketAddr, Instant>,
+    /// `IPv6FallbackDialSchedule` (aMule-org #2946): the IPv6 endpoint of
+    /// a `0x61` we dial, dialled [`V6_FALLBACK_AFTER`] after its IPv4 one
+    /// unless a stream came from that IPv4 by then.
+    v6_fallbacks: Vec<V6Fallback>,
     counter: u32,
     next_keepalive: Option<Instant>,
     /// Lugdunum's NAT callback, sharing the punches and the action budget.
@@ -615,9 +644,45 @@ pub struct HolePunch {
     /// We can do IPv6 NAT-T (a pinned IPv6 source, QUIC): a `0x61`'s IPv6
     /// endpoint is taken.
     pub v6: bool,
+    /// "Require obfuscation" is on, and whether we have a key IP toward
+    /// IPv4 peers (our public IP): an IPv4 punch schedule starts only when
+    /// its punches can go keyed (`IPv4PunchRefusalOf`, aMule-org #2943).
+    pub require: bool,
+    pub v4_key_ip: bool,
+}
+
+/// The IPv6 dial of a dual-stack `0x61` waits this long on the IPv4 one.
+pub const V6_FALLBACK_AFTER: Duration = Duration::from_secs(2);
+/// At most this many wait at once.
+pub const MAX_V6_FALLBACKS: usize = 32;
+
+/// An IPv6 dial that waits on an IPv4 one ([`HolePunch::v6_fallbacks_due`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct V6Fallback {
+    pub low_id: u32,
+    pub udp4: SocketAddr,
+    pub udp6: SocketAddr,
+    pub hash: Md4Hash,
+    pub crypt: Option<u8>,
+    pub due: Instant,
 }
 
 impl HolePunch {
+    /// The IPv6 dials due: their IPv4 dial brought no stream in
+    /// [`V6_FALLBACK_AFTER`].
+    pub fn v6_fallbacks_due(&mut self, now: Instant) -> Vec<V6Fallback> {
+        let (due, wait) = std::mem::take(&mut self.v6_fallbacks)
+            .into_iter()
+            .partition(|f| now >= f.due);
+        self.v6_fallbacks = wait;
+        due
+    }
+
+    /// When the next one is due.
+    pub fn next_v6_fallback(&self) -> Option<Instant> {
+        self.v6_fallbacks.iter().map(|f| f.due).min()
+    }
+
     /// A new server session: requests, schedules and the keepalive's
     /// counter start again.
     pub fn new_session(&mut self) {
@@ -684,7 +749,7 @@ impl HolePunch {
                     until: now + RENDEZVOUS_FOR,
                 },
             );
-            self.punches.start(udp, Vec::new(), now);
+            self.start_v4_punches(udp, now);
         }
         a
     }
@@ -805,7 +870,7 @@ impl HolePunch {
         if udp.is_ipv6() {
             self.punches.start_burst(udp, now);
         } else {
-            self.punches.start(udp, Vec::new(), now);
+            self.start_v4_punches(udp, now);
         }
         if let Some(a) = udp6 {
             self.expected.insert(
@@ -824,13 +889,31 @@ impl HolePunch {
             self.punches.start_burst(a, now);
         }
         match ours {
-            Some(low_id) => InfoAction::Dial {
-                low_id,
-                udp,
-                hash: i.user_hash,
-                crypt: i.peer_crypt,
-                udp6,
-            },
+            Some(low_id) => {
+                // A dual-stack `0x61`: its IPv6 endpoint dialled 2 s after
+                // the IPv4 one, unless that brings a stream (a newer one
+                // for the hash replaces it).
+                if let (true, Some(udp6)) = (udp.is_ipv4(), udp6) {
+                    self.v6_fallbacks.retain(|f| f.hash != i.user_hash);
+                    if self.v6_fallbacks.len() < MAX_V6_FALLBACKS {
+                        self.v6_fallbacks.push(V6Fallback {
+                            low_id,
+                            udp4: udp,
+                            udp6,
+                            hash: i.user_hash,
+                            crypt: i.peer_crypt,
+                            due: now + V6_FALLBACK_AFTER,
+                        });
+                    }
+                }
+                InfoAction::Dial {
+                    low_id,
+                    udp,
+                    hash: i.user_hash,
+                    crypt: i.peer_crypt,
+                    udp6,
+                }
+            }
             None => InfoAction::Punch {
                 udp,
                 hash: i.user_hash,
@@ -906,6 +989,21 @@ impl HolePunch {
 
     /// What a `0x61` vouched for the endpoint (exact), or the only one at
     /// its address (the peer's NAT may move its port).
+    /// Start the punches to an IPv4 endpoint, unless under "require
+    /// obfuscation" they could not be keyed (no hash that takes
+    /// obfuscation vouched for it, or no key IP): then none, rather than a
+    /// schedule each punch of which is dropped as it goes. Whether it
+    /// started.
+    fn start_v4_punches(&mut self, udp: SocketAddr, now: Instant) -> bool {
+        let keyed = self.v4_key_ip && self.vouched(udp).and_then(|(_, v)| v.key()).is_some();
+        if self.require && udp.is_ipv4() && !keyed {
+            tracing::debug!("No punches to {udp}: they could not go obfuscated");
+            return false;
+        }
+        self.punches.start(udp, Vec::new(), now);
+        true
+    }
+
     pub fn vouched(&self, from: SocketAddr) -> Option<(SocketAddr, Vouched)> {
         if let Some(v) = self.expected.get(&from) {
             return Some((from, *v));
@@ -972,6 +1070,9 @@ impl HolePunch {
     /// more punches.
     pub fn connected(&mut self, from: SocketAddr, now: Instant) {
         self.callback.connected(from);
+        // The IPv4 dial brought its stream (or the IPv6 one came first).
+        self.v6_fallbacks
+            .retain(|f| f.udp4.ip() != from.ip() && f.udp6.ip() != from.ip());
         if let Some((ep, _)) = self.vouched(from) {
             self.dial_backs.remove(&ep);
             self.punches.stop(ep);
@@ -1073,7 +1174,7 @@ impl HolePunch {
                 until: now + RENDEZVOUS_FOR,
             },
         );
-        self.punches.start(udp, Vec::new(), now);
+        self.start_v4_punches(udp, now);
         WakeAction::Punch(udp)
     }
 
@@ -1293,7 +1394,7 @@ impl HolePunch {
                 until: now + RENDEZVOUS_FOR,
             },
         );
-        self.punches.start(udp, Vec::new(), now);
+        self.start_v4_punches(udp, now);
         Some(udp)
     }
 
@@ -1315,7 +1416,7 @@ impl HolePunch {
                 until: now + EXPECTED_FOR,
             },
         );
-        self.punches.start(udp, Vec::new(), now);
+        self.start_v4_punches(udp, now);
     }
 
     /// A forwarded rendezvous the served side took, its IPv6 handoff
@@ -1394,6 +1495,34 @@ impl HolePunch {
             .start_with(udp, Vec::new(), remule_core::natt_punch::Sweep::Kad, now);
     }
 
+    /// The served node's IPv6 endpoint a hint's block named (aMule-org
+    /// #2989): expected and burst-punched, so its next handoff gets
+    /// through our firewall; never dialled from here.
+    pub fn expect_kad_v6(
+        &mut self,
+        at: std::net::SocketAddrV6,
+        hash: Md4Hash,
+        crypt: u8,
+        now: Instant,
+    ) {
+        self.expire(now);
+        let at = SocketAddr::V6(at);
+        self.expected.insert(
+            at,
+            Vouched {
+                hash: Some(hash),
+                crypt: Some(crypt),
+                requester: true,
+                dial_back: false,
+                kad: true,
+                low_id: None,
+                redialled: false,
+                until: now + crate::kad_rendezvous::ATTEMPT_FOR,
+            },
+        );
+        self.punches.start_burst(at, now);
+    }
+
     /// The redials owed ([`Redial`]).
     pub fn take_redials(&mut self) -> Vec<Redial> {
         std::mem::take(&mut self.redials)
@@ -1431,6 +1560,7 @@ impl HolePunch {
             self.kad.next_due(),
             v6,
             self.handoffs.next_due(),
+            self.next_v6_fallback(),
         ]
         .into_iter()
         .flatten()
@@ -1554,6 +1684,35 @@ mod tests {
         assert!(h.dial_backs_due(t + DIAL_BACK_AFTER).is_empty());
         // A punch from nowhere vouched is not taken.
         assert!(!h.punched(SocketAddr::from(([198, 51, 100, 1], 4672)), t));
+    }
+
+    /// aMule-org #2943: under "require obfuscation" an IPv4 punch schedule
+    /// starts only when its punches can go keyed: a peer that takes
+    /// obfuscation, and a key IP of ours.
+    #[test]
+    fn under_require_no_ipv4_punches_that_could_not_be_keyed() {
+        let t = Instant::now();
+        let mut h = HolePunch {
+            require: true,
+            v4_key_ip: true,
+            ..Default::default()
+        };
+        let mut plain = info(1, None, 4001);
+        plain.peer_crypt = Some(0);
+        h.info(&plain, |_| false, t);
+        assert!(
+            !h.punches.runs(at(4001), t),
+            "the peer takes no obfuscation"
+        );
+        h.info(&info(2, None, 4002), |_| false, t);
+        assert!(h.punches.runs(at(4002), t));
+        h.v4_key_ip = false;
+        h.info(&info(3, None, 4003), |_| false, t);
+        assert!(!h.punches.runs(at(4003), t), "no key IP");
+        // Without "require", plain punches as before.
+        let mut h = HolePunch::default();
+        h.info(&plain, |_| false, t);
+        assert!(h.punches.runs(at(4001), t));
     }
 
     #[test]
@@ -2129,6 +2288,29 @@ mod tests {
             at += Duration::from_millis(25);
         }
         assert_eq!(sent.len(), 5, "a burst of five");
+        // Its IPv6 endpoint dialled 2 s on, unless a stream came from the
+        // IPv4 one (aMule-org #2946).
+        assert_eq!(h.next_v6_fallback(), Some(t + V6_FALLBACK_AFTER));
+        assert!(h.v6_fallbacks_due(t + Duration::from_secs(1)).is_empty());
+        let d = h.v6_fallbacks_due(t + V6_FALLBACK_AFTER);
+        assert_eq!(
+            (d.len(), d[0].low_id, d[0].udp6),
+            (1, 5, SocketAddr::V6(v6))
+        );
+        assert!(h.v6_fallbacks_due(t + V6_FALLBACK_AFTER).is_empty(), "once");
+        let mut h2 = HolePunch {
+            v6: true,
+            ..Default::default()
+        };
+        assert!(h2.request(5, t));
+        let InfoAction::Dial { udp: udp4, .. } = h2.info(&i, |_| false, t) else {
+            panic!()
+        };
+        h2.connected(udp4, t + Duration::from_secs(1));
+        assert!(
+            h2.v6_fallbacks_due(t + V6_FALLBACK_AFTER).is_empty(),
+            "the IPv4 stream came"
+        );
         assert!(
             h.vouched("[2001:db8::7]:4673".parse().unwrap()).is_none(),
             "exact endpoint only"
@@ -2192,10 +2374,12 @@ mod tests {
         .is_some());
         assert!(handoff_refusal(at, true, true, QUIC, false, false).is_some());
         assert!(handoff_refusal(at, false, false, QUIC, false, false).is_some());
-        assert!(
-            handoff_refusal(at, false, true, UTP, false, false).is_some(),
+        assert_eq!(
+            handoff_refusal(at, false, true, UTP, false, false),
+            None,
             "uTP alone"
         );
+        assert!(handoff_refusal(at, false, true, 0, false, false).is_some());
         assert!(
             handoff_refusal(at, false, true, QUIC, true, false).is_some(),
             "required, no key"
@@ -2214,7 +2398,19 @@ mod tests {
         h.start(same64, None, t);
         assert_eq!(h.due(t), vec![(same64, None)], "replaced within its /64");
         h.stop(SocketAddr::V6(same64));
-        assert!(h.due(t + HANDOFF_EVERY).is_empty(), "its punch came");
+        assert!(h.due(t + HANDOFF_EVERY).is_empty(), "its stream came");
+        // Its first punch brings one at once, a later one ends them
+        // (aMule-org #2989).
+        h.start(same64, None, t);
+        assert_eq!(h.due(t).len(), 1);
+        let p = t + Duration::from_millis(500);
+        h.punched(SocketAddr::V6(same64), p);
+        assert_eq!(h.due(p), vec![(same64, None)], "at once");
+        h.punched(SocketAddr::V6(same64), p);
+        assert!(
+            h.due(p + HANDOFF_EVERY).is_empty(),
+            "the second punch ends them"
+        );
         for i in 0..10u16 {
             h.start(
                 std::net::SocketAddrV6::new(
@@ -2232,7 +2428,8 @@ mod tests {
 
     /// From a forwarded request's bytes: the requester's IPv6 element
     /// read, the endpoint vouched with its key, five IPv6 punches, the
-    /// handoff owed, its frame; a uTP-only requester gets none.
+    /// handoff owed, its frame naming both transports; a uTP-only requester
+    /// gets one too (aMule-org #2963), one sharing neither none.
     #[test]
     fn a_handoff_from_a_forwarded_request() {
         use ed2k_peer::natt::{handoff_frame, transport, Rendezvous};
@@ -2273,7 +2470,10 @@ mod tests {
         );
         assert_eq!(
             (&f[..4], f[2 + 22]),
-            (&[0xB2u8, 0x11, 1, 0x07][..], transport::QUIC)
+            (
+                &[0xB2u8, 0x11, 1, 0x07][..],
+                transport::QUIC | transport::UTP
+            )
         );
         let utp_only = Rendezvous {
             connect_options: 0x81,
@@ -2283,6 +2483,11 @@ mod tests {
         let mut h = HolePunch::default();
         assert!(h
             .serve_handoff(&utp_only, |_| false, true, served, false, t)
+            .is_ok());
+        let mut h = HolePunch::default();
+        let quic_only = served_natt_transports(false, true);
+        assert!(h
+            .serve_handoff(&utp_only, |_| false, true, quic_only, false, t)
             .is_err());
         assert!(
             h.serve_handoff(&request, |_| false, false, served, false, t)

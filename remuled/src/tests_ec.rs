@@ -215,6 +215,8 @@ fn busy() -> Status {
         sources_gained_origin: 0,
         source_exchange: Default::default(),
         source_routes: Default::default(),
+        traffic_up: Default::default(),
+        traffic_down: Default::default(),
         upload_queue: 0,
         banned: 0,
         kad_receiver_keys: Default::default(),
@@ -1582,6 +1584,7 @@ pub(crate) fn buddy_status() -> ec::BuddyStatus {
     ec::BuddyStatus {
         kad: KadBuddy {
             requests_received: 11,
+            refreshes_sent: 0,
             requests_offered: 12,
             requests_refused_firewalled: 13,
             requests_refused_full: 14,

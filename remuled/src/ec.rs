@@ -251,6 +251,9 @@ pub struct Status {
     pub source_exchange: remule_core::download_queue::SxStats,
     /// How sources were reached past a failed route (aMule-org #2491).
     pub source_routes: remule_core::download_queue::RouteStats,
+    /// The session's payload by connection, each way (aMule-org #2957).
+    pub traffic_up: remule_core::statistics::SessionTraffic,
+    pub traffic_down: remule_core::statistics::SessionTraffic,
     pub upload_queue: u32,
     pub banned: u32,
     /// The Kad requests that carried the receiver key we gave, and not,

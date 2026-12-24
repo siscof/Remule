@@ -949,6 +949,9 @@ pub enum Report {
     /// The addresses we serve as a buddy or have offered to, and the node
     /// at each: Kad offers no other node there (aMule-org #2457).
     BuddyIpsTaken(Vec<(Ipv4Addr, Md4Hash, bool)>),
+    /// We pinged our own buddy (every 10 min): a served node's refresh is
+    /// due with it (aMule-org #2457).
+    OwnBuddyPinged,
     /// A Kad buddy link is up ([`crate::buddy`]): ours (we are firewalled),
     /// or one we serve.
     BuddyLinked {
@@ -1035,9 +1038,33 @@ pub mod connection_route {
     pub const ANSWERED_KAD_CALLBACK: u8 = 10;
     pub const ANSWERED_DIRECT_CALLBACK: u8 = 11;
     pub const ANSWERED_NATT_CALLBACK: u8 = 12;
+    /// A rendezvous we asked the peer's Kad buddy for, whichever side
+    /// dialled; the peer's, which our buddy forwarded.
+    pub const KAD_BUDDY_RENDEZVOUS: u8 = 13;
+    pub const ANSWERED_KAD_BUDDY_RENDEZVOUS: u8 = 14;
     pub const ROUTE_MASK: u8 = 0x0f;
+    /// The transport, bits 4-5: TCP (0), uTP, QUIC.
     pub const UTP: u8 = 1 << 4;
+    pub const QUIC: u8 = 2 << 4;
+    pub const TRANSPORT_MASK: u8 = 0x30;
     pub const IPV6: u8 = 1 << 6;
+
+    /// `IsNatTraversalConnection` (aMule-org #2957): a rendezvous (a
+    /// foreign-server NAT callback, a server hole punch, a NAT callback
+    /// either way, a Kad buddy rendezvous either way), or a direct UDP
+    /// callback over uTP or QUIC.
+    pub fn is_nat_traversal(packed: u8) -> bool {
+        match packed & ROUTE_MASK {
+            FOREIGN_SERVER_CALLBACK
+            | SERVER_HOLE_PUNCH
+            | NATT_CALLBACK
+            | ANSWERED_NATT_CALLBACK
+            | KAD_BUDDY_RENDEZVOUS
+            | ANSWERED_KAD_BUDDY_RENDEZVOUS => true,
+            DIRECT_UDP_CALLBACK | ANSWERED_DIRECT_CALLBACK => packed & TRANSPORT_MASK != 0,
+            _ => false,
+        }
+    }
 
     /// The connection that answers a contact asked on `contact`
     /// ([`super::contact_route`]).
@@ -1392,6 +1419,10 @@ pub struct QueueStats {
     /// How sources were reached when a contact route failed, and what
     /// copies merged in brought (aMule-org #2491).
     pub routes: RouteStats,
+    /// The payload received, by connection ([`crate::statistics::SessionTraffic`]).
+    pub traffic_down: crate::statistics::SessionTraffic,
+    /// And sent: the uploader's, filled in by the downloader (zero here).
+    pub traffic_up: crate::statistics::SessionTraffic,
 }
 
 /// The statistics' Source Contact Routes (Session) node (aMule-org #2491).
@@ -1496,6 +1527,10 @@ pub struct DownloadQueue {
     active_since: Option<Instant>,
     rng: u64,
     received: u64,
+    /// [`QueueStats::traffic_down`].
+    traffic: crate::statistics::SessionTraffic,
+    /// [`DownloadQueue::set_incoming_route`].
+    incoming_routes: HashMap<ConnId, u8>,
     /// The file each peer was last asked for (`m_reqfile`): its sources of
     /// other files are "asked for another file" (A4AF).
     asked_file: HashMap<SocketAddr, Md4Hash>,
@@ -1590,6 +1625,8 @@ impl DownloadQueue {
             active_since: None,
             rng: seed,
             received: 0,
+            traffic: Default::default(),
+            incoming_routes: HashMap::new(),
             asked_file: HashMap::new(),
         }
     }
@@ -1801,7 +1838,16 @@ impl DownloadQueue {
         now: Instant,
     ) -> Vec<Action> {
         let server = self.config.server.map(|(a, _)| a);
-        self.dial_low_id(server, low_id, udp, hash, crypt, false, now)
+        self.dial_low_id(
+            server,
+            low_id,
+            udp,
+            hash,
+            crypt,
+            false,
+            connection_route::SERVER_HOLE_PUNCH,
+            now,
+        )
     }
 
     /// A cross-server callback's answer: the LowID source `low_id` of
@@ -1815,7 +1861,17 @@ impl DownloadQueue {
         crypt: Option<u8>,
         now: Instant,
     ) -> Vec<Action> {
-        self.dial_low_id(Some(server), low_id, udp, hash, crypt, false, now)
+        // Its stream is the cross-server callback's (aMule-org #2975).
+        self.dial_low_id(
+            Some(server),
+            low_id,
+            udp,
+            hash,
+            crypt,
+            false,
+            connection_route::FOREIGN_SERVER_CALLBACK,
+            now,
+        )
     }
 
     /// A firewalled Kad source reached by a NAT-T rendezvous: dialled over
@@ -1856,6 +1912,15 @@ impl DownloadQueue {
         s.conn = Some(conn);
         s.state = SourceState::Connecting;
         s.last_asked = Some(now);
+        // The rendezvous we asked its Kad buddy for (aMule-org #2664),
+        // a NAT traversal connection (aMule-org #2957).
+        s.connection = connection_route::KAD_BUDDY_RENDEZVOUS
+            | connection_route::UTP
+            | if udp.is_ipv6() {
+                connection_route::IPV6
+            } else {
+                0
+            };
         self.asked_file.insert(s.endpoint.addr, s.file);
         self.conns.insert(
             conn,
@@ -1887,6 +1952,27 @@ impl DownloadQueue {
         self.config.foreign_keyless = keyless;
     }
 
+    /// `AwaitsCryptFromCrossServerAnswer` (aMule-org #2732): a LowID source
+    /// from another server's UDP source answer, with no crypt options and
+    /// no user hash yet, that the cross-server callback can reach, now or
+    /// once that server's UDP key exists. Its server's `0xA7` brings both,
+    /// and the server answers only when both sides' crypt settings fit, so
+    /// "require obfuscation" keeps it until then; nothing dials it plain.
+    fn awaits_cross_server_crypt(&self, ep: &Endpoint) -> bool {
+        let ours = self.config.ours.id;
+        let firewalled = (ours != 0 && ours < 0x0100_0000) || !self.config.reachable;
+        ep.user_hash.is_none()
+            && ep.crypt == 0
+            && ep.low_id.is_some_and(|id| id & 1 == 1)
+            && ep.low_server.is_some_and(|srv| {
+                self.config.server.map(|(s, _)| s) != Some(srv)
+                    && firewalled
+                    && self.config.natt_transports != 0
+                    && (self.config.foreign_servers.contains(&srv)
+                        || self.config.foreign_keyless.contains(&srv))
+            })
+    }
+
     /// Whether a LowID source of `server` is kept: we are firewalled with
     /// NAT-T, and the server is ours with a LowID path, or a usable foreign
     /// one.
@@ -1916,7 +2002,16 @@ impl DownloadQueue {
         now: Instant,
     ) -> Vec<Action> {
         let server = self.config.server.map(|(a, _)| a);
-        self.dial_low_id(server, low_id, udp, hash, crypt, true, now)
+        self.dial_low_id(
+            server,
+            low_id,
+            udp,
+            hash,
+            crypt,
+            true,
+            connection_route::SERVER_HOLE_PUNCH,
+            now,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1928,6 +2023,7 @@ impl DownloadQueue {
         hash: Md4Hash,
         crypt: Option<u8>,
         replace: bool,
+        route: u8,
         now: Instant,
     ) -> Vec<Action> {
         let Some(id) = self
@@ -1949,6 +2045,13 @@ impl DownloadQueue {
         else {
             return Vec::new();
         };
+        let supports = crypt.is_none_or(|c| c & crypt::SUPPORTED != 0);
+        let obfuscate_for =
+            (supports && self.config.obfuscation.supported() && hash.0 != [0; 16]).then_some(hash);
+        // Never plain under "require obfuscation" (aMule-org #2732).
+        if obfuscate_for.is_none() && self.config.obfuscation.required() {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         if let Some(old) = self.sources[&id].conn {
             self.conns.remove(&old);
@@ -1960,6 +2063,15 @@ impl DownloadQueue {
         s.state = SourceState::Connecting;
         s.last_asked = Some(now);
         s.punch_rounds = 0;
+        // The redial a server hole punch, or a cross-server callback,
+        // asked for.
+        s.connection = route
+            | connection_route::UTP
+            | if udp.is_ipv6() {
+                connection_route::IPV6
+            } else {
+                0
+            };
         self.asked_file.insert(s.endpoint.addr, s.file);
         self.conns.insert(
             conn,
@@ -1968,8 +2080,6 @@ impl DownloadQueue {
                 session: None,
             },
         );
-        let supports = crypt.is_none_or(|c| c & crypt::SUPPORTED != 0);
-        let obfuscate_for = (supports && self.config.obfuscation.supported()).then_some(hash);
         self.opened_in_interval += 1;
         out.push(Action::ConnectUtp {
             conn,
@@ -2942,6 +3052,8 @@ impl DownloadQueue {
             gained_origin: self.gained_origin,
             sx: self.sx,
             routes: self.routes,
+            traffic_down: self.traffic,
+            traffic_up: Default::default(),
         }
     }
 
@@ -3040,6 +3152,7 @@ impl DownloadQueue {
             .config
             .obfuscation
             .refuses_source(ep.crypt, ep.user_hash.is_some())
+            && !self.awaits_cross_server_crypt(&ep)
         {
             return refused("encryption settings do not match", out);
         }
@@ -4133,6 +4246,29 @@ impl DownloadQueue {
     // ------------------------------------------------------ network in ---
 
     /// An outgoing connection is up: say hello.
+    /// The route an incoming stream came by, for the source or peer its
+    /// hello turns out to be (a rendezvous; else it came unasked).
+    pub fn set_incoming_route(&mut self, conn: ConnId, route: u8) {
+        self.incoming_routes.insert(conn, route);
+    }
+
+    /// And taken, for the uploader.
+    pub fn take_incoming_route(&mut self, conn: ConnId) -> Option<u8> {
+        self.incoming_routes.remove(&conn)
+    }
+
+    /// A NAT-T dial of ours came up over QUIC: its connection route says
+    /// so, not uTP.
+    pub fn over_quic(&mut self, conn: ConnId) {
+        let Some(id) = self.conns.get(&conn).and_then(|c| c.source) else {
+            return;
+        };
+        if let Some(s) = self.sources.get_mut(&id) {
+            s.connection =
+                (s.connection & !connection_route::TRANSPORT_MASK) | connection_route::QUIC;
+        }
+    }
+
     pub fn connected(&mut self, conn: ConnId, now: Instant) -> Vec<Action> {
         let mut out = Vec::new();
         let Some(source) = self.conns.get(&conn).and_then(|c| c.source) else {
@@ -4239,6 +4375,7 @@ impl DownloadQueue {
 
     /// `conn` is gone: it closed, or could not be opened.
     pub fn closed(&mut self, conn: ConnId, now: Instant) -> Vec<Action> {
+        self.incoming_routes.remove(&conn);
         let mut out = Vec::new();
         let Some(c) = self.conns.get(&conn) else {
             return out;
@@ -4483,10 +4620,11 @@ impl DownloadQueue {
         let asked = s.route_at.is_some_and(|t| {
             now.saturating_duration_since(t) < ed2k_types::ed2k::CONNECTION_TIMEOUT
         });
+        let rendezvous = self.incoming_routes.remove(&conn);
         s.connection = if asked {
             connection_route::answering(s.route)
         } else {
-            connection_route::INBOUND
+            rendezvous.unwrap_or(connection_route::INBOUND)
         };
         if std::mem::take(&mut s.route_failed) {
             self.routes.reached_after_failure += 1;
@@ -4774,6 +4912,13 @@ impl DownloadQueue {
                         (r.start / ed2k_types::ed2k::PARTSIZE).min(u16::MAX.into()) as u16;
                     s.received += r.end - r.start;
                     self.received += r.end - r.start;
+                    let low_ids = self.config.ours.id < 0x0100_0000 && s.endpoint.low_id.is_some();
+                    self.traffic.add(
+                        s.connection,
+                        low_ids,
+                        s.endpoint.addr.is_ipv6(),
+                        r.end - r.start,
+                    );
                 }
                 Event::SourcesRequested => {
                     e.last_sources_asked = Some(now);

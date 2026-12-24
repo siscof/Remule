@@ -61,6 +61,80 @@ pub type QuicIn = Arc<Mutex<Option<Arc<remule_net::quic::QuicCarrier>>>>;
 /// ([`Ed2kDatagram::undecoded`]).
 pub type Watched = Arc<Mutex<std::collections::HashSet<Ipv4Addr>>>;
 
+/// `NatSourceEcho::CSenderKeyIps` (aMule-org #2752): the IPv4 a requester
+/// named for itself in the `0xA0` our buddy forwarded, where it differs
+/// from the address the buddy saw it at. A datagram from that address that
+/// no key opens is tried once more with the ed2k key of the named IPv4
+/// (eMuleAI keys with an old public IPv4 until Kad learns its new one). It
+/// is only a key: we still punch and dial the address the buddy saw.
+#[derive(Debug, Default)]
+pub struct SenderKeyIps {
+    /// The named IPv4 by the address seen, and when it last decoded one
+    /// (or was named).
+    ips: std::collections::HashMap<Ipv4Addr, (Ipv4Addr, std::time::Instant)>,
+}
+
+/// An entry ends after this without a datagram it decoded.
+pub const SENDER_KEY_IP_FOR: std::time::Duration = std::time::Duration::from_secs(3600);
+/// At most this many entries; the oldest goes when full.
+pub const MAX_SENDER_KEY_IPS: usize = 256;
+
+impl SenderKeyIps {
+    /// A forwarded rendezvous from `seen` naming `named` (its tail's IPv4,
+    /// none when it names none or an address that is not IPv4): kept when
+    /// it differs from `seen`, else what was kept goes.
+    pub fn named(&mut self, seen: Ipv4Addr, named: Option<Ipv4Addr>, now: std::time::Instant) {
+        match named.filter(|ip| *ip != seen && !ip.is_unspecified()) {
+            Some(ip) => {
+                self.ips
+                    .retain(|_, (_, at)| now.saturating_duration_since(*at) < SENDER_KEY_IP_FOR);
+                if !self.ips.contains_key(&seen) && self.ips.len() >= MAX_SENDER_KEY_IPS {
+                    let oldest = self
+                        .ips
+                        .iter()
+                        .min_by_key(|(_, (_, at))| *at)
+                        .map(|(k, _)| *k);
+                    if let Some(k) = oldest {
+                        self.ips.remove(&k);
+                    }
+                }
+                self.ips.insert(seen, (ip, now));
+            }
+            None => {
+                self.ips.remove(&seen);
+            }
+        }
+    }
+
+    /// The IPv4 to try a datagram from `seen` with, while it lasts.
+    pub fn for_sender(&self, seen: Ipv4Addr, now: std::time::Instant) -> Option<Ipv4Addr> {
+        self.ips
+            .get(&seen)
+            .filter(|(_, at)| now.saturating_duration_since(*at) < SENDER_KEY_IP_FOR)
+            .map(|(ip, _)| *ip)
+    }
+
+    /// A datagram from `seen` was decoded with its named IPv4.
+    fn used(&mut self, seen: Ipv4Addr, now: std::time::Instant) {
+        if let Some((_, at)) = self.ips.get_mut(&seen) {
+            *at = now;
+        }
+    }
+}
+
+/// The shared [`SenderKeyIps`].
+pub type SenderKeys = Arc<Mutex<SenderKeyIps>>;
+
+/// What the receive task shares with the port.
+type ReceiveShared = (
+    Arc<BanList>,
+    Option<Arc<UtpCarrier>>,
+    ServerKey,
+    (Watched, SenderKeys),
+    QuicIn,
+    V6In,
+);
+
 type KadIn = Arc<Mutex<Option<mpsc::Sender<(SocketAddrV4, Vec<u8>)>>>>;
 
 /// The servers whose obfuscated datagrams the client socket takes (each
@@ -101,6 +175,7 @@ pub struct UdpPort {
     overhead: Arc<Overhead>,
     server_key: ServerKey,
     watched: Watched,
+    sender_keys: SenderKeys,
     quic: QuicIn,
     /// Our IPv6 to send IPv6 NAT-T datagrams from, and how.
     egress: remule_net::Egress,
@@ -151,6 +226,16 @@ pub enum Sorted {
 /// Sort one datagram: plain eD2k, Kad or NAT-T by its first byte, else
 /// what our key opens.
 pub fn sort(datagram: &[u8], from: SocketAddrV4, user_hash: Md4Hash) -> Sorted {
+    sort_keyed(datagram, from, *from.ip(), user_hash)
+}
+
+/// [`sort`], the ed2k key built with `sender_ip` as the sender's IPv4.
+fn sort_keyed(
+    datagram: &[u8],
+    from: SocketAddrV4,
+    sender_ip: Ipv4Addr,
+    user_hash: Md4Hash,
+) -> Sorted {
     match datagram.first() {
         Some(&b) if b == Protocol::Emule as u8 => {
             return Sorted::Ed2k(Ed2kDatagram {
@@ -167,7 +252,7 @@ pub fn sort(datagram: &[u8], from: SocketAddrV4, user_hash: Md4Hash) -> Sorted {
     }
     let own = OwnKeys {
         user_hash,
-        sender_ip: (*from.ip()).into(),
+        sender_ip: sender_ip.into(),
         kad_id: None,
         verify_key: None,
     };
@@ -294,6 +379,7 @@ impl UdpPort {
         let kad_in: KadIn = Arc::default();
         let server_key: ServerKey = Arc::default();
         let watched: Watched = Arc::default();
+        let sender_keys: SenderKeys = Arc::default();
         let quic: QuicIn = Arc::default();
         let v6_in: V6In = Arc::default();
         // Pinning the source needs the dual-stack socket.
@@ -314,7 +400,7 @@ impl UdpPort {
                 bans,
                 utp,
                 server_key.clone(),
-                watched.clone(),
+                (watched.clone(), sender_keys.clone()),
                 quic.clone(),
                 v6_in.clone(),
             ),
@@ -330,6 +416,7 @@ impl UdpPort {
             overhead,
             server_key,
             watched,
+            sender_keys,
             quic,
             egress: egress.clone(),
             pin,
@@ -421,6 +508,15 @@ impl UdpPort {
 
     /// The addresses whose undecodable datagrams to tell (peers punched in
     /// the last 30 s).
+    /// A forwarded rendezvous from `seen` named `named` as the requester's
+    /// IPv4 ([`SenderKeyIps::named`]).
+    pub fn note_sender_key_ip(&self, seen: Ipv4Addr, named: Option<Ipv4Addr>) {
+        self.sender_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .named(seen, named, std::time::Instant::now());
+    }
+
     pub fn set_watched(&self, ips: std::collections::HashSet<Ipv4Addr>) {
         *self.watched.lock().unwrap_or_else(|e| e.into_inner()) = ips;
     }
@@ -486,8 +582,17 @@ impl UdpPort {
         public_ip: Option<Ipv4Addr>,
         require: bool,
     ) {
-        let SocketAddr::V4(to) = remule_net::unmap(to) else {
-            return;
+        let to = match remule_net::unmap(to) {
+            SocketAddr::V4(to) => to,
+            // From our pinned IPv6 source, keyed with it (aMule-org #2963,
+            // #2978): no advertised address needed.
+            SocketAddr::V6(to6) => {
+                if datagram.len() <= natt::MAX_PAYLOAD {
+                    let f = natt::frame(natt::frame::UTP, datagram);
+                    self.send_v6(&f, to6, key, require).await;
+                }
+                return;
+            }
         };
         if let Some(bytes) = utp_frame(datagram, key, public_ip, require) {
             send_to((&self.socket, self.ipv6), &self.route, &bytes, to).await;
@@ -559,14 +664,7 @@ async fn receive(
     kad_in: KadIn,
     trace: bool,
     overhead: Arc<Overhead>,
-    (bans, utp, server_key, watched, quic, v6_in): (
-        Arc<BanList>,
-        Option<Arc<UtpCarrier>>,
-        ServerKey,
-        Watched,
-        QuicIn,
-        V6In,
-    ),
+    (bans, utp, server_key, (watched, sender_keys), quic, v6_in): ReceiveShared,
 ) {
     let mut buf = vec![0u8; 16384];
     loop {
@@ -584,14 +682,26 @@ async fn receive(
         };
         let from = match from {
             SocketAddr::V4(from) => from,
-            // IPv6: only NAT-T (QUIC to its carrier; a punch, CAPS and the
-            // like to the client), opened with the 35-byte IPv6 key.
+            // IPv6: only NAT-T (QUIC and uTP to their carriers, a key frame
+            // to uTP's; a punch, CAPS and the like to the client), opened
+            // with the 35-byte IPv6 key.
             SocketAddr::V6(from6) => {
                 if bans.is_banned(std::net::IpAddr::V6(*from6.ip()), std::time::Instant::now()) {
                     continue;
                 }
                 let (plain, obfuscated) = match datagram.first() {
                     Some(&b) if b == natt::PROTOCOL || b == Protocol::Emule as u8 => {
+                        (datagram.to_vec(), false)
+                    }
+                    // The connected server's plain status answer to our
+                    // request over IPv6 (aMule-org #2873).
+                    Some(&b)
+                        if b == Protocol::Edonkey as u8
+                            && datagram.get(1)
+                                == Some(&u8::from(
+                                    ed2k_types::ed2k::server_udp::Opcode::GlobServStatRes,
+                                )) =>
+                    {
                         (datagram.to_vec(), false)
                     }
                     _ => {
@@ -614,8 +724,20 @@ async fn receive(
                             q.deliver(SocketAddr::V6(from6), dg);
                         }
                     }
+                    // uTP over IPv6 as over IPv4 (aMule-org #2959).
+                    Some((natt::frame::UTP, dg)) => {
+                        if let Some(c) = &utp {
+                            c.deliver(SocketAddr::V6(from6), dg, obfuscated);
+                        }
+                    }
+                    Some((natt::frame::KEY, payload)) => {
+                        if let (Some(c), Some(h)) = (&utp, natt::key_frame_hash(payload)) {
+                            c.key_frame(SocketAddr::V6(from6), h);
+                        }
+                    }
                     _ if plain.first() == Some(&natt::PROTOCOL)
-                        || plain.first() == Some(&(Protocol::Emule as u8)) =>
+                        || plain.first() == Some(&(Protocol::Emule as u8))
+                        || plain.first() == Some(&(Protocol::Edonkey as u8)) =>
                     {
                         let tx = v6_in.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         if let Some(tx) = tx {
@@ -642,7 +764,24 @@ async fn receive(
             });
             continue;
         }
-        match sort(datagram, from, user_hash) {
+        let mut sorted = sort(datagram, from, user_hash);
+        // No key opened it: once more with the IPv4 its rendezvous named
+        // (aMule-org #2752); a failed try leaves it as it was.
+        if matches!(sorted, Sorted::Opaque) {
+            let now = std::time::Instant::now();
+            let mut keys = sender_keys.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(named) = keys.for_sender(*from.ip(), now) {
+                let again = sort_keyed(datagram, from, named, user_hash);
+                if matches!(again, Sorted::Ed2k(_) | Sorted::Natt(..)) {
+                    keys.used(*from.ip(), now);
+                    tracing::debug!(
+                        "Decoded a datagram from {from} with the IPv4 {named} its rendezvous named"
+                    );
+                    sorted = again;
+                }
+            }
+        }
+        match sorted {
             // NAT-T: uTP to its carrier; the frames not served are
             // dropped.
             Sorted::Natt(frame, obfuscated) => match (natt::split(&frame), &utp) {
@@ -734,6 +873,59 @@ fn count(o: &Overhead, dir: Dir, payload: &[u8], wire: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// aMule-org #2752: a datagram keyed with the IPv4 a requester named,
+    /// not the one it comes from, opens only with that named IPv4; the
+    /// table keeps a named IPv4 that differs, drops it when the address
+    /// names itself or none, ages it out after an hour and holds 256.
+    #[test]
+    fn a_named_ipv4_keys_the_requesters_datagrams() {
+        let ours = Md4Hash([0x11; 16]);
+        let seen = Ipv4Addr::new(198, 51, 100, 9);
+        let old = Ipv4Addr::new(203, 0, 113, 77);
+        let from = SocketAddrV4::new(seen, 4672);
+        let plain = [0xC5, 0xA1];
+        let wire = udp::encrypt_client(
+            &plain,
+            &ClientKey::Ed2k {
+                receiver: ours,
+                sender_ip: old.into(),
+            },
+            VerifyKeys::default(),
+            &mut rand::thread_rng(),
+        );
+        assert!(matches!(sort(&wire, from, ours), Sorted::Opaque));
+        assert!(matches!(
+            sort_keyed(&wire, from, old, ours),
+            Sorted::Ed2k(d) if d.payload == plain && d.obfuscated
+        ));
+
+        let t0 = std::time::Instant::now();
+        let mut k = SenderKeyIps::default();
+        k.named(seen, Some(old), t0);
+        assert_eq!(k.for_sender(seen, t0), Some(old));
+        k.named(seen, Some(seen), t0);
+        assert_eq!(k.for_sender(seen, t0), None, "names itself");
+        k.named(seen, Some(old), t0);
+        k.named(seen, None, t0);
+        assert_eq!(k.for_sender(seen, t0), None, "names none");
+        k.named(seen, Some(old), t0);
+        let late = t0 + SENDER_KEY_IP_FOR;
+        assert_eq!(k.for_sender(seen, late), None, "an hour unused");
+        k.used(seen, t0 + std::time::Duration::from_secs(60));
+        assert_eq!(k.for_sender(seen, late), Some(old), "used since");
+        let mut k = SenderKeyIps::default();
+        for i in 0..=MAX_SENDER_KEY_IPS as u32 {
+            let at = t0 + std::time::Duration::from_millis(u64::from(i));
+            k.named(Ipv4Addr::from(0x0A00_0000 + i), Some(old), at);
+        }
+        assert_eq!(k.ips.len(), MAX_SENDER_KEY_IPS);
+        assert_eq!(
+            k.for_sender(Ipv4Addr::from(0x0A00_0000), t0),
+            None,
+            "the oldest went"
+        );
+    }
 
     /// With several servers' keys, each server's datagram opens only with
     /// its own key, and only from its own IP.

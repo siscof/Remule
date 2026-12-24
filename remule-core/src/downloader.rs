@@ -173,6 +173,14 @@ pub enum Command {
         hash: Md4Hash,
         crypt: Option<u8>,
     },
+    /// A rendezvous with the peer at `peer` runs (`route`, a
+    /// [`crate::download_queue::connection_route`]): a uTP or QUIC stream
+    /// it opens to us within [`NATT_ROUTE_FOR`] is named by it, not as
+    /// incoming (aMule-org #2975).
+    NattRoute {
+        peer: IpAddr,
+        route: u8,
+    },
     /// A Kad source's rendezvous: it punched from `udp`, or did not in
     /// time; dial it there over uTP.
     DialKadSource {
@@ -274,12 +282,16 @@ pub enum Command {
         tcp: SocketAddrV4,
         /// The NAT-T transports its `0x51` declared.
         transports: u8,
+        /// The UDP port its `0x51` came from.
+        udp_port: u16,
     },
     /// A node we serve refreshed its request (`ed2k_kad::Event::BuddyRefresh`).
     BuddyRefresh {
         user_hash: Md4Hash,
         kad: SocketAddrV4,
         transports: u8,
+        /// Its block after the 35 bytes (aMule-org #2989).
+        block: Vec<u8>,
     },
     /// A callback request for a buddy came over Kad
     /// (`ed2k_kad::Event::CallbackRequest`).
@@ -309,12 +321,23 @@ pub enum Command {
     Shutdown,
 }
 
+/// A CAPS to send: the endpoint, the peer's hash, and where to say whether
+/// it could go (none under "require obfuscation" without a key toward the
+/// peer; aMule-org #2943).
+pub type CapsOut = (
+    SocketAddr,
+    Md4Hash,
+    Option<tokio::sync::oneshot::Sender<bool>>,
+);
+
 /// The transport choice's shared state: the EAQC capability cache, and
 /// where to ask for a CAPS to be sent (to an endpoint, the peer of a hash).
 #[derive(Debug, Clone)]
 pub struct NattDial {
     pub caps: Arc<std::sync::Mutex<crate::quic_caps::QuicCaps>>,
-    pub caps_out: mpsc::UnboundedSender<(SocketAddr, Md4Hash)>,
+    /// A CAPS to send to the endpoint for the peer, and where to say
+    /// whether it went out ([`CapsOut`]).
+    pub caps_out: mpsc::UnboundedSender<CapsOut>,
     /// `NatTPreferredTransport` 1: uTP first (read at each dial).
     pub utp_first: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -496,6 +519,8 @@ impl DownloaderConfig {
 #[derive(Debug)]
 enum NetEvent {
     Connected(ConnId),
+    /// A NAT-T dial came up over QUIC, ahead of its `Connected`.
+    OverQuic(ConnId),
     Packet(ConnId, Packet),
     Closed(ConnId),
 }
@@ -552,6 +577,10 @@ enum How {
     Incoming(Incoming, Handshake),
 }
 
+/// How long a rendezvous names the streams its peer opens to us
+/// (`RendezvousOutcomes` keeps a record 60 s).
+pub const NATT_ROUTE_FOR: Duration = Duration::from_secs(60);
+
 /// A NAT-T dial's target and what it may use.
 struct NattTarget {
     addr: SocketAddr,
@@ -575,11 +604,9 @@ async fn natt_dial(t: NattTarget) -> Option<(Box<dyn PeerIo>, &'static str)> {
             .quic(&p, Instant::now()),
         _ => Quic::Unknown,
     };
-    // uTP rides IPv4 only: an IPv6 dial is QUIC's.
-    let (quic_ok, utp_ok) = (
-        t.quic.is_some() && t.dial.is_some(),
-        t.utp.is_some() && t.addr.is_ipv4(),
-    );
+    // An IPv6 dial follows an IPv4 one's order, uTP included (aMule-org
+    // #2963).
+    let (quic_ok, utp_ok) = (t.quic.is_some() && t.dial.is_some(), t.utp.is_some());
     let peer_known = t.peer.is_some();
     let utp_first = t
         .dial
@@ -593,8 +620,20 @@ async fn natt_dial(t: NattTarget) -> Option<(Box<dyn PeerIo>, &'static str)> {
         None => {
             let (d, peer) = (t.dial.as_ref().unwrap(), t.peer.unwrap());
             let started = Instant::now();
+            // `HoldsDialForCapsAnswer` (aMule-org #2943): held only when
+            // the CAPS went out; otherwise on to the next transport at
+            // once, as QUIC's datagrams could not leave either.
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let _ = d.caps_out.send((t.addr, peer, Some(tx)));
+            if !rx.await.unwrap_or(false) {
+                let plan =
+                    order(state(&t.dial), peer_known, false, utp_ok, true).unwrap_or_default();
+                return natt_dial_in_order(&t, plan).await;
+            }
             for i in 0..CAPS_SENDS {
-                let _ = d.caps_out.send((t.addr, peer));
+                if i > 0 {
+                    let _ = d.caps_out.send((t.addr, peer, None));
+                }
                 tokio::time::sleep(CAPS_EVERY).await;
                 if state(&t.dial) != Quic::Unknown || i + 1 == CAPS_SENDS {
                     break;
@@ -688,7 +727,7 @@ async fn natt_dial_utp_first(
         let mut sent = 0;
         loop {
             if sent < CAPS_SENDS {
-                let _ = d.caps_out.send((t.addr, peer));
+                let _ = d.caps_out.send((t.addr, peer, None));
                 sent += 1;
             }
             tokio::time::sleep(if sent < CAPS_SENDS {
@@ -809,6 +848,9 @@ async fn conn_task(
         eprintln!("{a} {way}, {kind}, {carrier}");
     }
     if outgoing {
+        if carrier == "QUIC" {
+            let _ = events.send(NetEvent::OverQuic(conn));
+        }
         let _ = events.send(NetEvent::Connected(conn));
     }
     let hex = |p: &Packet| -> String {
@@ -930,6 +972,8 @@ pub async fn run_with(
 ) -> (DownloadQueue, Option<Uploader>) {
     // Where each connection goes (or came from).
     let mut peer_addrs: HashMap<ConnId, SocketAddr> = HashMap::new();
+    // The latest rendezvous with each peer ([`Command::NattRoute`]).
+    let mut natt_routes: HashMap<IpAddr, (u8, Instant)> = HashMap::new();
     // Our uTP dials not yet up, to report when they are.
     let mut utp_conns: std::collections::HashSet<ConnId> = Default::default();
     let (net_tx, mut net_rx) = mpsc::unbounded_channel();
@@ -1061,6 +1105,14 @@ pub async fn run_with(
                     }
                 }
                 match ev {
+                    // Its route names the transport that carried it.
+                    NetEvent::OverQuic(c) => {
+                        queue.over_quic(c);
+                        if let Some(up) = uploader.as_mut() {
+                            up.over_quic(c);
+                        }
+                        Vec::new()
+                    }
                     NetEvent::Connected(c) if buddies.owns(c) => buddies.connected(c, now),
                     NetEvent::Connected(c) if udp_checks.owns(c) => udp_checks.connected(c, now),
                     NetEvent::Connected(c) => match uploader.as_mut() {
@@ -1247,11 +1299,16 @@ pub async fn run_with(
                             // source of ours calling back, or someone to serve.
                             match PeerPacket::parse(p.clone(), Default::default()) {
                                 Ok(PeerPacket::Hello(h)) if !queue.wants_incoming(&h) => {
+                                    let route = queue.take_incoming_route(c);
                                     queue.forget(c);
                                     let ip = peer_addrs
                                         .get(&c)
                                         .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |a| a.ip());
-                                    up.accept(c, h, ip, now)
+                                    let a = up.accept(c, h, ip, now);
+                                    if let Some(route) = route {
+                                        up.set_connection(c, route);
+                                    }
+                                    a
                                 }
                                 _ => queue.packet(c, p, now),
                             }
@@ -1294,6 +1351,15 @@ pub async fn run_with(
                     };
                     if let (Incoming::Utp(..) | Incoming::Quic(..), Some(peer)) = (&stream, stream.peer()) {
                         let _ = reports.send(Report::UtpConnected { peer });
+                        use crate::download_queue::connection_route as r;
+                        let now = Instant::now();
+                        natt_routes.retain(|_, (_, at)| now.saturating_duration_since(*at) < NATT_ROUTE_FOR);
+                        let peer = remule_net::unmap(peer);
+                        if let Some(&(route, _)) = natt_routes.get(&peer.ip()) {
+                            let transport = if matches!(stream, Incoming::Quic(..)) { r::QUIC } else { r::UTP };
+                            let family = if peer.is_ipv6() { r::IPV6 } else { 0 };
+                            queue.set_incoming_route(conn, route | transport | family);
+                        }
                     }
                     let hs = match &stream {
                         // A uTP stream runs no obfuscation handshake: its
@@ -1331,7 +1397,9 @@ pub async fn run_with(
                         .flat_map(|ep| queue.add_source(file, ep, origin, now))
                         .collect(),
                     Some(Command::Progress(reply)) => {
-                        let _ = reply.send((queue.progress(), queue.stats()));
+                        let mut stats = queue.stats();
+                        stats.traffic_up = uploader.as_ref().map_or_else(Default::default, |u| u.traffic());
+                        let _ = reply.send((queue.progress(), stats));
                         Vec::new()
                     }
                     Some(Command::Browse { id, addr, user, obfuscate }) => match uploader.as_mut() {
@@ -1532,6 +1600,10 @@ pub async fn run_with(
                     Some(Command::CrossServerDial { server, low_id, udp, hash, crypt }) => {
                         queue.cross_server_dial(server, low_id, udp, hash, crypt, now)
                     }
+                    Some(Command::NattRoute { peer, route }) => {
+                        natt_routes.insert(remule_net::unmap(SocketAddr::new(peer, 0)).ip(), (route, now));
+                        Vec::new()
+                    }
                     Some(Command::DialKadSource { user_hash, udp, crypt }) => {
                         queue.dial_kad_source(user_hash, udp, crypt, now)
                     }
@@ -1657,12 +1729,13 @@ pub async fn run_with(
                         }
                         Vec::new()
                     }
-                    Some(Command::BuddyRequest { buddy_id, user_hash, tcp, transports }) => {
-                        buddies.expect(buddy_id, user_hash, *tcp.ip(), transports, now)
+                    Some(Command::BuddyRequest { buddy_id, user_hash, tcp, transports, udp_port }) => {
+                        let a = buddies.expect(buddy_id, user_hash, *tcp.ip(), transports, now);
+                        buddies.note_request_port(&user_hash, udp_port);
+                        a
                     }
-                    Some(Command::BuddyRefresh { user_hash, kad, transports }) => {
-                        buddies.refresh(user_hash, kad, transports);
-                        Vec::new()
+                    Some(Command::BuddyRefresh { user_hash, kad, transports, block }) => {
+                        buddies.refreshed(user_hash, kad, transports, block, now)
                     }
                     Some(Command::ServerCallback { addr, user_hash, crypt_options }) => {
                         match (uploader.as_mut(), server_callback(&queue, addr, user_hash, crypt_options, now)) {
@@ -1714,7 +1787,9 @@ pub async fn run_with(
                             // For the firewalled node we serve as its buddy.
                             match ed2k_peer::udp::UdpPacket::parse(&datagram, None) {
                                 Ok(ed2k_peer::udp::UdpPacket::ReaskCallbackUdp { buddy_id, ping }) => {
-                                    buddies.relay_reask(from, buddy_id, &ping, now)
+                                    let allowed = !queue.refuses(*from.ip(), now)
+                                        && crate::download_queue::is_good_ip(*from.ip(), queue.config().filter_lan);
+                                    buddies.relay_reask_from(from, allowed, buddy_id, &ping, now)
                                 }
                                 _ => {
                                     buddies.reask_malformed();
@@ -1844,8 +1919,15 @@ pub async fn run_with(
                     peer,
                 } => {
                     // No obfuscation handshake on uTP or QUIC: the datagrams
-                    // are obfuscated with the peer's hash instead.
-                    if config.utp.is_none() && config.quic.is_none() {
+                    // are obfuscated with the peer's hash instead. No uTP
+                    // while a proxy is set: its frames would leave beside it,
+                    // and the transport order must not count on it
+                    // (`CanStartNatTUtpDial`, aMule-org #2937).
+                    let utp = config
+                        .utp
+                        .clone()
+                        .filter(|_| config.egress.proxy.get().is_none());
+                    if utp.is_none() && config.quic.is_none() {
                         // No carrier: the dial fails at once.
                         let _ = net_tx.send(NetEvent::Closed(conn));
                     } else {
@@ -1857,7 +1939,7 @@ pub async fn run_with(
                         let t = NattTarget {
                             addr,
                             peer,
-                            utp: config.utp.clone(),
+                            utp,
                             quic: config.quic.clone(),
                             dial: config.natt_dial.clone(),
                         };

@@ -31,6 +31,11 @@ pub struct Snapshot {
     pub connected: bool,
     pub searches: usize,
     pub external_port: Option<u16>,
+    /// The outside UDP port peers reach us at, as Kad's nodes agree on it
+    /// (`ExternalUdpPortForPeers`, aMule-org #2700); none while unmeasured,
+    /// or when they saw different ports (a NAT that maps a port per
+    /// destination).
+    pub peer_udp_port: Option<u16>,
     /// The TCP firewall check's answer ([`Kad::is_firewalled`]).
     pub firewalled: bool,
     /// Our public IP as nodes tell it (unspecified if unknown).
@@ -90,6 +95,7 @@ enum Command {
     StoreNotesCount(oneshot::Sender<usize>),
     Bootstrap(SocketAddrV4),
     FirewallAck(Ipv4Addr),
+    RefreshBuddy(SocketAddrV4, Vec<u8>),
     FirewalledAck(SocketAddrV4),
     StopSearch(u32),
     /// Whether the lookup may be widened again; None when it is gone.
@@ -372,6 +378,12 @@ impl KadHandle {
         let _ = self.cmd.send(Command::Bootstrap(to)).await;
     }
 
+    /// [`Kad::refresh_buddy`]: our refresh to the buddy at `kad`, `block`
+    /// after it.
+    pub async fn refresh_buddy(&self, kad: SocketAddrV4, block: Vec<u8>) {
+        let _ = self.cmd.send(Command::RefreshBuddy(kad, block)).await;
+    }
+
     /// `OP_KAD_FWTCPCHECK_ACK` came from `ip` over TCP (see [`Kad::firewall_ack`]).
     pub async fn firewall_ack(&self, ip: Ipv4Addr) {
         let _ = self.cmd.send(Command::FirewallAck(ip)).await;
@@ -446,6 +458,7 @@ pub(crate) fn snapshot(kad: &mut Kad, now: u64) -> Snapshot {
         connected: kad.is_connected(now),
         searches: kad.searches().count(),
         external_port: kad.external_port,
+        peer_udp_port: kad.extern_port.get(),
         firewalled: kad.is_firewalled(now),
         public_ip: Ipv4Addr::from(kad.public_ip()),
         udp_firewalled: {
@@ -548,6 +561,11 @@ async fn run(
                     Command::Bootstrap(to) => {
                         let d = kad.bootstrap(to, t);
                         socket.send(vec![d]).await;
+                    }
+                    Command::RefreshBuddy(kad_ep, block) => {
+                        if let Some(d) = kad.refresh_buddy(kad_ep, block, t) {
+                            socket.send(vec![d]).await;
+                        }
                     }
                     Command::FirewallAck(ip) => {
                         kad.firewall_ack(ip, t);

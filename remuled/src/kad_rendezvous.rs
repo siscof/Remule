@@ -15,6 +15,11 @@
 //! does not speak the rendezvous: ended, and never asked again this
 //! session, the source kept.
 //!
+//! A request that named our IPv6 source (`0x01`) may bring the source's
+//! IPv6 handoff (`0x11`) while the attempt runs: its first one is dialled
+//! where it came from, and the stream from there ends the attempt
+//! (aMule-org #2934).
+//!
 //! The direct NAT-T path (Kad type 6) runs as an attempt too
 //! ([`Target::direct`]): its requests (`OP_DIRECTCALLBACKREQ`) go to the
 //! source itself, 2 s apart, its endpoint is dialled after 1 s without a
@@ -80,6 +85,12 @@ struct Attempt {
     next_send: Instant,
     punched: bool,
     dialled: HashSet<SocketAddr>,
+    /// A request named our IPv6 source.
+    asked_v6: bool,
+    /// The IPv6 endpoint its handoff brought, dialled.
+    handoff: Option<SocketAddr>,
+    /// The endpoint the buddy's hint named: the first fallback dial.
+    hinted: Option<SocketAddrV4>,
 }
 
 /// The attempts in flight, and the sources resting.
@@ -129,9 +140,70 @@ impl KadRendezvous {
                 next_send: now,
                 punched: false,
                 dialled: HashSet::new(),
+                asked_v6: false,
+                handoff: None,
+                hinted: None,
             },
         );
         true
+    }
+
+    /// The buddy's endpoint hint (aMule-org #2663): taken from the buddy
+    /// we asked, naming the buddy ID we sent, the target and the file,
+    /// while the target has not punched; it becomes the first fallback
+    /// dial, the record's endpoint the next. The endpoint to punch, when
+    /// taken (a hint naming the same endpoint again changes nothing).
+    pub fn hint(
+        &mut self,
+        from: SocketAddr,
+        h: &ed2k_peer::natt::EndpointHint,
+        now: Instant,
+    ) -> Option<SocketAddrV4> {
+        self.expire(now);
+        let a = self.attempts.get_mut(&h.target)?;
+        let t = &a.target;
+        if a.punched
+            || t.direct.is_some()
+            || from != SocketAddr::V4(t.buddy)
+            || h.buddy_id != t.buddy_id
+            || h.file != t.file
+            || a.hinted == Some(h.udp)
+        {
+            return None;
+        }
+        a.hinted = Some(h.udp);
+        Some(h.udp)
+    }
+
+    /// A request for `user_hash` went out naming our IPv6 source.
+    pub fn asked_v6(&mut self, user_hash: &Md4Hash) {
+        if let Some(a) = self.attempts.get_mut(user_hash) {
+            a.asked_v6 = true;
+        }
+    }
+
+    /// An IPv6 handoff from `from` naming `sender` (the caller checked the
+    /// frame, the filters and the transports): dialled when an attempt for
+    /// that hash runs, asked with our IPv6, and took no handoff yet.
+    pub fn handoff(
+        &mut self,
+        from: std::net::SocketAddrV6,
+        sender: &Md4Hash,
+        now: Instant,
+    ) -> Option<Due> {
+        self.expire(now);
+        let a = self.attempts.get_mut(sender)?;
+        if !a.asked_v6 || a.handoff.is_some() {
+            return None;
+        }
+        let at = SocketAddr::V6(from);
+        a.handoff = Some(at);
+        a.dialled.insert(at);
+        Some(Due::Dial {
+            user_hash: *sender,
+            udp: at,
+            crypt: a.target.crypt,
+        })
     }
 
     /// Whether an attempt runs toward this endpoint's address.
@@ -159,13 +231,25 @@ impl KadRendezvous {
                 a.next_send = now + every;
                 out.push(Due::Send(a.target));
             }
-            let at = SocketAddr::V4(a.target.udp);
-            if !a.punched && now >= a.started + fallback && a.dialled.insert(at) {
-                out.push(Due::Dial {
-                    user_hash: h,
-                    udp: at,
-                    crypt: a.target.crypt,
-                });
+            // The hinted endpoint first, then the record's, a fallback
+            // apart.
+            let record = SocketAddr::V4(a.target.udp);
+            let order: Vec<(SocketAddr, Instant)> = match a.hinted.map(SocketAddr::V4) {
+                Some(hinted) if hinted != record => vec![
+                    (hinted, a.started + fallback),
+                    (record, a.started + fallback + fallback),
+                ],
+                _ => vec![(record, a.started + fallback)],
+            };
+            for (at, when) in order {
+                if !a.punched && now >= when && a.dialled.insert(at) {
+                    out.push(Due::Dial {
+                        user_hash: h,
+                        udp: at,
+                        crypt: a.target.crypt,
+                    });
+                    break;
+                }
             }
         }
         out
@@ -210,7 +294,7 @@ impl KadRendezvous {
         let exact: Vec<Md4Hash> = self
             .attempts
             .iter()
-            .filter(|(_, a)| SocketAddr::V4(a.target.udp) == peer)
+            .filter(|(_, a)| SocketAddr::V4(a.target.udp) == peer || a.handoff == Some(peer))
             .map(|(h, _)| *h)
             .collect();
         let at: Vec<Md4Hash> = self
@@ -296,7 +380,15 @@ impl KadRendezvous {
                     None => FALLBACK_AFTER,
                 };
                 let dial = (!a.punched && !a.dialled.contains(&SocketAddr::V4(a.target.udp)))
-                    .then_some(a.started + fallback);
+                    .then_some(
+                        a.started
+                            + fallback
+                            + if a.hinted.is_some() {
+                                fallback
+                            } else {
+                                Duration::ZERO
+                            },
+                    );
                 [send, dial, Some(a.started + ATTEMPT_FOR)]
             })
             .flatten()
@@ -470,5 +562,94 @@ mod tests {
             k.endpoint_of(&Md4Hash([2; 16])).is_none(),
             "the only one left at the address"
         );
+    }
+
+    /// aMule-org #2934: a handoff is dialled only for an attempt that
+    /// named our IPv6, once, and the stream from there ends the attempt.
+    #[test]
+    fn an_ipv6_handoff_is_dialled_once() {
+        let t = Instant::now();
+        let mut k = KadRendezvous::default();
+        let from: std::net::SocketAddrV6 = "[2001:db8::7]:4672".parse().unwrap();
+        assert!(k.start(target(7), t));
+        assert_eq!(
+            k.handoff(from, &Md4Hash([7; 16]), t),
+            None,
+            "not asked with our IPv6"
+        );
+        k.asked_v6(&Md4Hash([7; 16]));
+        assert_eq!(k.handoff(from, &Md4Hash([8; 16]), t), None, "another hash");
+        assert_eq!(
+            k.handoff(from, &Md4Hash([7; 16]), t),
+            Some(Due::Dial {
+                user_hash: Md4Hash([7; 16]),
+                udp: SocketAddr::V6(from),
+                crypt: 0x01
+            })
+        );
+        assert_eq!(
+            k.handoff(from, &Md4Hash([7; 16]), t),
+            None,
+            "the first only"
+        );
+        k.connected(SocketAddr::V6(from));
+        assert_eq!(k.endpoint_of(&Md4Hash([7; 16])), None, "done");
+    }
+
+    /// aMule-org #2663: a hint from the buddy we asked, naming what we
+    /// sent, is punched and dialled first, the record's endpoint a
+    /// fallback later; a hint from elsewhere, or after the punch, is not.
+    #[test]
+    fn a_buddys_hint_is_the_first_fallback() {
+        use ed2k_peer::natt::EndpointHint;
+        let t = Instant::now();
+        let mut k = KadRendezvous::default();
+        let tg = target(7);
+        assert!(k.start(tg, t));
+        let moved = SocketAddrV4::new(*tg.udp.ip(), 40000);
+        let h = EndpointHint {
+            target: tg.user_hash,
+            buddy_id: tg.buddy_id,
+            file: tg.file,
+            udp: moved,
+            options: 0x81,
+        };
+        let stranger: SocketAddr = "198.51.100.9:4672".parse().unwrap();
+        assert_eq!(k.hint(stranger, &h, t), None, "not our buddy");
+        let wrong = EndpointHint {
+            file: Md4Hash([0; 16]),
+            ..h
+        };
+        assert_eq!(
+            k.hint(SocketAddr::V4(tg.buddy), &wrong, t),
+            None,
+            "another file"
+        );
+        assert_eq!(k.hint(SocketAddr::V4(tg.buddy), &h, t), Some(moved));
+        assert_eq!(
+            k.hint(SocketAddr::V4(tg.buddy), &h, t),
+            None,
+            "the same again"
+        );
+        k.due(t);
+        let dials = |k: &mut KadRendezvous, at| -> Vec<SocketAddr> {
+            k.due(at)
+                .into_iter()
+                .filter_map(|d| match d {
+                    Due::Dial { udp, .. } => Some(udp),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(dials(&mut k, t + FALLBACK_AFTER), [SocketAddr::V4(moved)]);
+        assert_eq!(
+            dials(&mut k, t + FALLBACK_AFTER * 2),
+            [SocketAddr::V4(tg.udp)]
+        );
+        // After the target punched, a hint changes nothing.
+        let mut k = KadRendezvous::default();
+        assert!(k.start(tg, t));
+        k.punched(SocketAddr::V4(tg.udp));
+        assert_eq!(k.hint(SocketAddr::V4(tg.buddy), &h, t), None);
     }
 }

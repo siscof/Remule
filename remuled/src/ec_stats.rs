@@ -77,6 +77,9 @@ pub struct TreeData {
     pub publishing: remule_core::publish::PublishStats,
     /// How sources were reached past a failed route (aMule-org #2491).
     pub source_routes: remule_core::download_queue::RouteStats,
+    /// The session's payload by connection, each way.
+    pub traffic_up: remule_core::statistics::SessionTraffic,
+    pub traffic_down: remule_core::statistics::SessionTraffic,
     /// Every client's software and version.
     pub clients: Vec<ClientSoft>,
     /// Sources sending us data.
@@ -1233,6 +1236,52 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
         own.children.insert(at, held);
     }
 
+    // The session traffic rows (`AddSessionTrafficUpload` /
+    // `AddSessionTrafficDownload`, aMule-org #2957) after each way's crypt
+    // overhead; made after every node aMule numbered, so their IDs stay
+    // aMule's.
+    for (parent, after, t, keys) in [
+        (
+            "uploads",
+            "upload_crypt_overhead",
+            d.traffic_up,
+            [
+                "upload_lowid_to_lowid_data",
+                "upload_nat_traversal_data",
+                "upload_ipv6_data",
+            ],
+        ),
+        (
+            "downloads",
+            "download_crypt_overhead",
+            d.traffic_down,
+            [
+                "download_lowid_to_lowid_data",
+                "download_nat_traversal_data",
+                "download_ipv6_data",
+            ],
+        ),
+    ] {
+        let rows = [
+            (
+                "LowID to LowID Data (Session): %s",
+                keys[0],
+                t.low_id_to_low_id,
+            ),
+            ("NAT Traversal Data (Session): %s", keys[1], t.nat_traversal),
+            ("IPv6 Data (Session): %s", keys[2], t.ipv6),
+        ]
+        .map(|(label, key, v)| ids.node(label, Some(key), vec![typed(v, EC_VALUE_BYTES)]));
+        if let Some(n) = find_node(&mut root, parent) {
+            let at = n
+                .children
+                .iter()
+                .position(|c| c.key == Some(after))
+                .map_or(n.children.len(), |i| i + 1);
+            n.children.splice(at..at, rows);
+        }
+    }
+
     ids.number_new(&mut root);
     root.tag(cap.wrapping_sub(1)).expect("the root is visible")
 }
@@ -1326,6 +1375,8 @@ impl TreeTrack {
             source_exchange: now.source_exchange,
             publishing: now.publishing,
             source_routes: now.source_routes,
+            traffic_up: now.traffic_up,
+            traffic_down: now.traffic_down,
             clients: now.clients,
             active_downloads: now.active_downloads,
             clients_filtered: now.clients_filtered,
@@ -1399,6 +1450,9 @@ pub struct Moment {
     pub publishing: remule_core::publish::PublishStats,
     /// How sources were reached past a failed route.
     pub source_routes: remule_core::download_queue::RouteStats,
+    /// The session's payload by connection, each way.
+    pub traffic_up: remule_core::statistics::SessionTraffic,
+    pub traffic_down: remule_core::statistics::SessionTraffic,
     /// Every client: its software and version (`AddKnownClient`, or
     /// `AddUnknownClient` for `SO_UNKNOWN`).
     pub clients: Vec<ClientSoft>,

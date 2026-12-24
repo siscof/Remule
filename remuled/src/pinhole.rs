@@ -275,6 +275,26 @@ impl Pinholes {
         }
     }
 
+    /// Whether a pinhole of `proto` is granted.
+    pub fn holds(&self, proto: Proto) -> bool {
+        self.holes
+            .iter()
+            .any(|h| h.proto == proto && h.id.is_some())
+    }
+
+    /// `proto`'s pinhole handed to PCP: forgotten without a delete, as
+    /// miniupnpd keeps one entry for both and a delete would end PCP's too
+    /// (aMule-org #2556).
+    pub fn release(&mut self, proto: Proto) {
+        let before = self.holes.len();
+        self.holes.retain(|h| h.proto != proto);
+        if self.holes.len() != before {
+            tracing::debug!(
+                "UPnP: IPv6 pinhole {proto:?} handed over to PCP without DeletePinhole"
+            );
+        }
+    }
+
     /// All held ones to delete (we stop).
     pub fn stop(&mut self) {
         let now = Instant::now();

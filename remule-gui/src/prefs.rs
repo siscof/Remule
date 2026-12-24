@@ -345,14 +345,19 @@ pub fn network_fields(ui: &mut Ui, n: &mut NetworkPrefs, password: &mut String) 
         text(ui, "…or interface", &mut n.bind_interface, "empty: any");
     });
     ui.separator();
-    ui.add_enabled_ui(n.upnp_available, |ui| {
-        ui.checkbox(&mut n.upnp, "Forward the ports with UPnP");
+    // aMule-org #2687: one switch for UPnP and PCP.
+    ui.add_enabled_ui(n.upnp_available || n.pcp_available, |ui| {
+        ui.checkbox(&mut n.upnp, "Open ports on the router (UPnP, PCP)")
+            .on_hover_text(
+                "Asks the router to forward the IPv4 ports with UPnP, and to open the TCP and \
+                 UDP ports in its IPv6 firewall with UPnP or PCP. Other peers can then connect to you.",
+            );
         egui::Grid::new("prefs_upnp").num_columns(3).show(ui, |ui| {
             port(ui, "Gateway's TCP port", &mut n.upnp_tcp_port, "");
         });
     });
-    if !n.upnp_available {
-        ui.label(egui::RichText::new("The daemon was built without UPnP.").weak());
+    if !n.upnp_available && !n.pcp_available {
+        ui.label(egui::RichText::new("The daemon was built without UPnP or PCP.").weak());
     }
     // IPv6, where the daemon has it (`EC_TAG_CONN_ADDRESS_FAMILIES`).
     if let Some(v6) = &mut n.ipv6 {

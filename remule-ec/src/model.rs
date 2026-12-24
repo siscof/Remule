@@ -1412,6 +1412,8 @@ pub struct NetworkPrefs {
     pub upnp: bool,
     pub upnp_tcp_port: u16,
     pub upnp_available: bool,
+    /// The daemon opens IPv6 pinholes through PCP (absent: it cannot).
+    pub pcp_available: bool,
     pub proxy: bool,
     /// [`PROXY_TYPES`]' index.
     pub proxy_type: u32,
@@ -1482,6 +1484,9 @@ impl NetworkPrefs {
             upnp_available: page_of(p, EC_TAG_PREFS_GENERAL)
                 .and_then(|g| g.child(EC_TAG_GENERAL_UPNP_AVAILABLE))
                 .is_none_or(|t| t.as_int() != 0),
+            pcp_available: page_of(p, EC_TAG_PREFS_GENERAL)
+                .and_then(|g| g.child(EC_TAG_GENERAL_PCP_AVAILABLE))
+                .is_some_and(|t| t.as_int() != 0),
             proxy: int(EC_TAG_PROXY_ENABLE) != 0,
             proxy_type: int(EC_TAG_PROXY_TYPE) as u32,
             proxy_host: text(EC_TAG_PROXY_HOST),

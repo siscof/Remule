@@ -468,6 +468,9 @@ pub const EC_TAG_GENERAL_VERSION_CHECK_LATEST: u16 = 0x1206;
 pub const EC_TAG_GENERAL_VERSION_CHECK_OUTDATED: u16 = 0x1207;
 pub const EC_TAG_GENERAL_VERSION_CHECK_TIMESTAMP: u16 = 0x1208;
 pub const EC_TAG_GENERAL_UPNP_AVAILABLE: u16 = 0x1209;
+/// `ECForwardingCapabilities`: the core opens IPv6 pinholes through PCP
+/// (aMule-org #2556); absent from an older core, which has none.
+pub const EC_TAG_GENERAL_PCP_AVAILABLE: u16 = 0x120A;
 /// `ECNatTCapabilities`: the core can dial NAT-T over uTP, over QUIC.
 pub const EC_TAG_GENERAL_NATT_UTP_AVAILABLE: u16 = 0x120B;
 pub const EC_TAG_GENERAL_NATT_QUIC_AVAILABLE: u16 = 0x120C;

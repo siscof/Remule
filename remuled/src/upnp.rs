@@ -402,6 +402,12 @@ pub struct Upnp {
     /// pass ([`crate::pinhole::keep`]).
     holes: crate::pinhole::Shared,
     holes_task: tokio::task::JoinHandle<()>,
+    /// The same pinholes through PCP, TCP then UDP (aMule-org #2556), and
+    /// what was last seen of their leases.
+    pcp: [crate::pcp::Pcp; 2],
+    pcp_seen: std::sync::Mutex<[bool; 2]>,
+    /// TCP leases granted: the server's dial-back tests that port only.
+    pcp_grants: std::sync::atomic::AtomicU64,
 }
 
 impl Upnp {
@@ -418,21 +424,50 @@ impl Upnp {
             at,
             holes,
             holes_task,
+            pcp: [
+                crate::pcp::Pcp::start(crate::pinhole::Proto::Tcp),
+                crate::pcp::Pcp::start(crate::pinhole::Proto::Udp),
+            ],
+            pcp_seen: Default::default(),
+            pcp_grants: Default::default(),
         }
     }
 
     /// The IPv6 pinholes wanted: our TCP listen and client UDP ports
     /// (`udp` 0: none) to `ip`, the address we advertise; none without it.
+    ///
+    /// Each goes to PCP or IGD2 as [`crate::pcp::route`] decides: PCP
+    /// first, IGD2 once PCP failed, and the one holding it keeps it.
     pub fn set_pinholes(&self, ip: Option<std::net::Ipv6Addr>, tcp: u16, udp: u16) {
+        use crate::pcp::{Route, Want};
         use crate::pinhole::Proto;
-        let mut ports = vec![(Proto::Tcp, tcp)];
-        if udp != 0 {
-            ports.push((Proto::Udp, udp));
+        let mut holes = self.holes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = self.pcp_seen.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ports = Vec::new();
+        for (i, (proto, port)) in [(Proto::Tcp, tcp), (Proto::Udp, udp)]
+            .into_iter()
+            .enumerate()
+        {
+            let target = ip.filter(|a| port != 0 && !a.is_unspecified() && !a.is_multicast());
+            let lease = self.pcp[i].snapshot();
+            if lease.active && !seen[i] && proto == Proto::Tcp {
+                self.pcp_grants
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            seen[i] = lease.active;
+            let route = crate::pcp::route(target.is_some(), lease, true, holes.holds(proto));
+            self.pcp[i].set(match (route, target) {
+                (Route::Igd2, _) => Want::StandBy,
+                (Route::Pcp | Route::Igd2Fallback, Some(a)) => Want::Target(a, port),
+                _ => Want::Close,
+            });
+            match route {
+                Route::Pcp => holes.release(proto),
+                Route::Igd2 | Route::Igd2Fallback => ports.push((proto, port)),
+                Route::Close => {}
+            }
         }
-        self.holes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .set_target(ip, &ports, std::time::Instant::now());
+        holes.set_target(ip, &ports, std::time::Instant::now());
     }
 
     /// Every pinhole renewed at the next pass (a server login: aMule-org
@@ -447,7 +482,8 @@ impl Upnp {
     /// Pinholes granted and lost so far.
     pub fn pinhole_counts(&self) -> (u64, u64) {
         let h = self.holes.lock().unwrap_or_else(|e| e.into_inner());
-        (h.grants, h.losses)
+        let pcp = self.pcp_grants.load(std::sync::atomic::Ordering::Relaxed);
+        (h.grants + pcp, h.losses)
     }
 
     /// `RebindP2PSockets`' UPnP part: the gateway found is kept (no
@@ -485,6 +521,9 @@ impl Upnp {
             at: self.at,
             holes: self.holes,
             holes_task: self.holes_task,
+            pcp: self.pcp,
+            pcp_seen: self.pcp_seen,
+            pcp_grants: self.pcp_grants,
         }
     }
 
@@ -494,6 +533,8 @@ impl Upnp {
         self.task.abort();
         self.holes_task.abort();
         self.holes.lock().unwrap_or_else(|e| e.into_inner()).stop();
+        let [tcp, udp] = self.pcp;
+        tokio::join!(tcp.stop(), udp.stop());
         let gw = self
             .current
             .lock()

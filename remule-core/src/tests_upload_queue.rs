@@ -1298,6 +1298,49 @@ fn the_credit_history_carries_the_metadata_block() {
     assert_eq!((h[1].0.downloaded, h[1].1.is_none()), (20, true));
 }
 
+/// A reask from the IPv6 a waiting peer advertised in its own hello is
+/// its, at its UDP port, when only one waiting peer advertised that IPv6
+/// (aMule-org #2827, #3026).
+#[test]
+fn a_udp_reask_from_an_advertised_ipv6_is_matched() {
+    let t0 = Instant::now();
+    let mut q = UploadQueue::new(UploadConfig {
+        max_upload_kbps: 20,
+        queue_size: 100,
+        ..Default::default()
+    });
+    let v6: std::net::Ipv6Addr = "2a00:1::3".parse().unwrap();
+    let with_v6 = |n| {
+        let mut a = asker(n);
+        let mut h = downloader_hello();
+        h.ipv6 = Some(v6);
+        a.hello = Some(h);
+        a
+    };
+    for n in 1..=3 {
+        ask(
+            &mut q,
+            with_v6(n).clone(),
+            t0 + Duration::from_secs(u64::from(n) * 2),
+        );
+    }
+    assert_eq!(q.waiting_count(), 1);
+    let t = t0 + Duration::from_secs(60);
+    let from = IpAddr::V6(v6);
+    assert!(matches!(
+        q.udp_reask(from, 4672, FILE, t),
+        UdpReask::Waiting { user, .. } if user == Md4Hash([3; 16])
+    ));
+    // Another port: not its.
+    assert!(matches!(
+        q.udp_reask(from, 5000, FILE, t),
+        UdpReask::Unknown { .. }
+    ));
+    // Two waiting peers advertised it: neither.
+    ask(&mut q, with_v6(4), t0 + Duration::from_secs(10));
+    assert_eq!(q.udp_reask(from, 4672, FILE, t), UdpReask::Ambiguous);
+}
+
 /// `OP_REASKFILEPING` as `CClientUDPSocket::ProcessPacket` takes it: the
 /// waiting peer found by IP and UDP port (or IP alone when it is the only
 /// one there), its place kept and its rank given; another file gets no

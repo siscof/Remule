@@ -698,9 +698,23 @@ impl UploadQueue {
                 let same_ip: Vec<usize> = (0..self.waiting.len())
                     .filter(|&i| self.waiting[i].asker.ip == ip)
                     .collect();
-                match same_ip[..] {
-                    [i] => i,
-                    [] => {
+                // `MatchUdpSource` (aMule-org #2827, #3026): else the
+                // IPv6 a waiting peer advertised in its own hello, at its
+                // UDP port, when only one did.
+                let alias: Vec<usize> = (0..self.waiting.len())
+                    .filter(|&i| {
+                        let a = &self.waiting[i].asker;
+                        a.udp_port == port
+                            && a.hello
+                                .as_ref()
+                                .and_then(|h| h.ipv6)
+                                .is_some_and(|v6| IpAddr::V6(v6) == ip)
+                    })
+                    .collect();
+                match (&same_ip[..], &alias[..]) {
+                    ([i], _) => *i,
+                    ([], [i]) => *i,
+                    ([], []) => {
                         return UdpReask::Unknown {
                             queue_full: self.waiting.len() + 50 > self.config.queue_size,
                         }
@@ -709,6 +723,8 @@ impl UploadQueue {
                 }
             }
         };
+        // At its alias the port it asks from is the one we know already.
+        let by_alias = self.waiting[i].asker.ip != ip;
         let w = &mut self.waiting[i];
         if w.file != file {
             return UdpReask::OtherFile {
@@ -717,7 +733,9 @@ impl UploadQueue {
             };
         }
         // `SetUDPPort`, `SetLastUpRequest`.
-        w.asker.udp_port = port;
+        if !by_alias {
+            w.asker.udp_port = port;
+        }
         w.last_request = now;
         w.asked_to_connect = false;
         let (user, udp_version, crypt_udp) =

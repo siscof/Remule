@@ -4307,6 +4307,83 @@ fn a_lowid_source_is_dialled_at_its_advertised_ipv6_first() {
     assert_eq!(asks(&w), 2, "the callback right after");
 }
 
+/// A LowID of our server is known by no IPv4 of its own: it is reasked
+/// over UDP only at the IPv6 its hello advertised, while we reask over
+/// IPv6, and its answer from there is taken (aMule-org #2827).
+#[test]
+fn a_lowid_source_is_reasked_at_its_ipv6_alias() {
+    use ed2k_server::packets::Source;
+    let run = |udp6: bool| {
+        let dir = TempDir::new("q-lowid-alias");
+        let d = Arc::new(data(SIZE, 39));
+        let h = Arc::new(hashes(&d));
+        let srv: SocketAddr = "198.51.100.50:4661".parse().unwrap();
+        let mut c = config(&dir);
+        c.ours.id = 0x0403_0201;
+        c.ours.udp_port = 4672;
+        c.server = Some((srv, false));
+        c.reask = Duration::from_secs(60);
+        // Enough sources: none asked for more over TCP.
+        c.max_sources_per_file = 1;
+        let mut q = DownloadQueue::new(c);
+        q.set_udp6(udp6);
+        q.add_file(PartFile::create(&dir.temp(), "al.bin", h.ed2k, SIZE).unwrap());
+        let src = Source {
+            id: 5,
+            port: 4662,
+            crypt_options: None,
+            user_hash: None,
+            ipv6: None,
+        };
+        let mut w = World::new(q);
+        w.add_source(h.ed2k, Endpoint::from_server_as(&src, Some(srv)).unwrap());
+        w.tick();
+        let mut s = Seeder::new(
+            Ipv4Addr::new(203, 0, 113, 9),
+            4662,
+            d.clone(),
+            h.clone(),
+            PartStatus::Complete,
+        );
+        s.hello.id = 5;
+        s.hello.udp_port = 4672;
+        s.hello.ipv6 = Some("2a00:1::9".parse().unwrap());
+        s.queue_first = true;
+        let addr = s.endpoint().addr;
+        w.add_seeder(s.clone());
+        let conn = w.q.incoming();
+        w.conns.insert(conn, addr);
+        let a = w.q.packet(conn, wire(s.hello.to_hello().unwrap()), w.now);
+        w.run(a.into());
+        w.conns.remove(&conn);
+        let a = w.q.closed(conn, w.now);
+        w.run(a.into());
+        for _ in 0..45 {
+            w.tick();
+        }
+        (w, h)
+    };
+    let (w, _) = run(false);
+    assert!(w.udp.is_empty() && w.udp6.is_empty(), "{:?}", w.udp);
+    let (mut w, h) = run(true);
+    assert!(w.udp.is_empty(), "{:?}", w.udp);
+    let to: std::net::SocketAddrV6 = "[2a00:1::9]:4672".parse().unwrap();
+    assert_eq!(w.udp6.iter().map(|d| d.to).collect::<Vec<_>>(), [to]);
+    let ack = UdpPacket::ReaskAck {
+        parts: Some(PartStatus::Complete),
+        rank: 4,
+    };
+    let a = w.q.udp_packet(to, &ack.to_datagram(4), w.now);
+    w.run(a.into());
+    assert!(
+        w.reports
+            .iter()
+            .any(|r| matches!(r, Report::Queued { file, rank: Some(4), .. } if *file == h.ed2k)),
+        "{:?}",
+        w.reports
+    );
+}
+
 /// `OP_CALLBACK_FAIL` names no request: with one callback out, the source
 /// it was for is given up at once; with two, each waits for its time; one
 /// whose 40 s passed is no longer out (aMule-org #2617).

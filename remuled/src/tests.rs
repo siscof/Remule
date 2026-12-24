@@ -316,6 +316,61 @@ fn a_leftover_shareddir_dat_is_deleted_unread() {
     assert!(d.0.join("shareddir.dat").exists());
 }
 
+/// aMule 2.x's `GeoLiteCountryUpdateUrl` becomes the Custom source, and a
+/// Custom source naming a libGeoIP `.dat` goes back to DB-IP, also in a
+/// profile 3.0.1 migrated already (aMule-org #1085).
+#[test]
+fn a_legacy_geoip_dat_source_goes_back_to_dbip() {
+    use ed2k_formats::amule_conf::ConfFile;
+    for (url, dat) in [
+        (
+            "http://geolite.maxmind.com/GeoLiteCountry/GeoIP.dat.gz",
+            true,
+        ),
+        ("https://x.org/GeoIP.DAT.tar.gz?key=1#f", true),
+        ("https://x.org/geo.mmdb.gz", false),
+        ("https://x.org/data?file=a.dat", false),
+    ] {
+        assert_eq!(config::is_legacy_geoip_dat_url(url), dat, "{url}");
+    }
+    let d = TempDir::new("geoip-legacy");
+    let saved =
+        |d: &TempDir| ConfFile::parse(&std::fs::read_to_string(d.0.join("amule.conf")).unwrap());
+    // 2.x's URL, unread by any 3.x: kept as the Custom source when it can
+    // be read, sent back to DB-IP when it is a .dat.
+    for (url, source, custom) in [
+        (
+            "https://x.org/geo.mmdb.gz",
+            "custom",
+            "https://x.org/geo.mmdb.gz",
+        ),
+        ("http://x.org/GeoIP.dat.gz", "dbip", ""),
+    ] {
+        let text = format!("[eMule]\nGeoLiteCountryUpdateUrl={url}\n");
+        std::fs::write(d.0.join("amule.conf"), &text).unwrap();
+        let mut conf = ConfFile::parse(&text);
+        config::migrate_geoip_source(&d.0, &mut conf);
+        for c in [conf, saved(&d)] {
+            assert_eq!(c.get("/eMule/GeoIPSource"), Some(source), "{url}");
+            assert_eq!(c.get("/eMule/GeoIPCustomUrl"), Some(custom), "{url}");
+            assert_eq!(c.get("/eMule/GeoLiteCountryUpdateUrl"), Some(""), "{url}");
+        }
+    }
+    // Migrated by 3.0.1 already.
+    let text = "[eMule]\nGeoIPSource=custom\nGeoIPCustomUrl=http://x.org/GeoIP.dat.gz\nGeoIPLoadedSource=custom\n";
+    std::fs::write(d.0.join("amule.conf"), text).unwrap();
+    let mut conf = ConfFile::parse(text);
+    config::migrate_geoip_source(&d.0, &mut conf);
+    assert_eq!(conf.get("/eMule/GeoIPSource"), Some("dbip"));
+    assert_eq!(conf.get("/eMule/GeoIPLoadedSource"), Some(""));
+    // A source the user chose is left alone.
+    let text = "[eMule]\nGeoIPSource=maxmind\nGeoLiteCountryUpdateUrl=http://x.org/a.mmdb\n";
+    let mut conf = ConfFile::parse(text);
+    config::migrate_geoip_source(&d.0, &mut conf);
+    assert_eq!(conf.get("/eMule/GeoIPSource"), Some("maxmind"));
+    assert_eq!(conf.get("/eMule/GeoIPCustomUrl"), None);
+}
+
 /// The daemon, run from an aMule config directory with a legacy
 /// `shareddir.dat`, serves a file to another remule client on this
 /// machine, then stops and leaves `known.met` and `clients.met` behind.

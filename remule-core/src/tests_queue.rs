@@ -2727,6 +2727,7 @@ fn source_peers_tell_their_hello_state_rank_and_parts() {
                 user,
                 meta,
                 count_session,
+                ..
             } if *user == hash => Some((meta, *count_session)),
             _ => None,
         })

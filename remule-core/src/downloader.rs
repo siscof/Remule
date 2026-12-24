@@ -1935,6 +1935,8 @@ pub async fn run_with(
             }
         };
         // A source request the upload side took: answered from ours.
+        // Our obfuscation settings, for the histories the hellos settle.
+        let ours = queue.config().obfuscation;
         let actions = actions.into_iter().filter_map(|a| match a {
             Action::Report(r @ Report::SourcesWanted { .. }) => {
                 let Report::SourcesWanted { conn, .. } = r else {
@@ -2039,9 +2041,14 @@ pub async fn run_with(
                 // credits (`UpdateClientMeta`).
                 Action::Report(Report::PeerMet {
                     user,
-                    meta,
+                    mut meta,
                     count_session,
+                    conn,
                 }) => {
+                    let live = conns
+                        .get(&conn)
+                        .is_some_and(|h| h.obfuscated.load(std::sync::atomic::Ordering::Relaxed));
+                    meta.settle_obfuscation(&ours, live);
                     if let Some(c) = uploader.as_mut().and_then(|u| u.credits_mut()) {
                         c.update_meta(&user, &meta, crate::uploader::unix_now(), count_session);
                     }

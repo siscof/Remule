@@ -46,7 +46,12 @@ pub struct MetaUpdate {
     pub client_soft: u8,
     pub mod_version: String,
     pub source_from: u8,
+    /// `GetObfuscationStatus` (`OBST_*`): as far as the hello tells, until
+    /// [`MetaUpdate::settle_obfuscation`] knows our settings and the
+    /// connection.
     pub obfuscation: u8,
+    /// The hello asked for obfuscation (`RequestsCryptLayer`).
+    pub requests_crypt: bool,
 }
 
 impl MetaUpdate {
@@ -61,8 +66,8 @@ impl MetaUpdate {
         };
         // `GetObfuscationStatus` as far as the hello tells.
         let obfuscation = match hello.misc2 {
-            Some(m) if m.supports_crypt => 2,
-            _ => 3,
+            Some(m) if m.supports_crypt => OBST_SUPPORTED,
+            _ => OBST_NOT_SUPPORTED,
         };
         MetaUpdate {
             name: hello.name.clone().unwrap_or_default(),
@@ -74,9 +79,32 @@ impl MetaUpdate {
             mod_version: hello.mod_version.clone().unwrap_or_default(),
             source_from,
             obfuscation,
+            requests_crypt: hello.misc2.is_some_and(|m| m.requests_crypt),
         }
     }
+
+    /// `GetObfuscationStatus` with our settings, `ours`, and whether the
+    /// connection the hello came on is obfuscated, `live`: read from the
+    /// connection when the hello is, not left from the last one, so a dial
+    /// is not always saved as only supported (aMule-org #1961).
+    pub fn settle_obfuscation(&mut self, ours: &crate::obfuscation::Obfuscation, live: bool) {
+        self.obfuscation = if !ours.supported {
+            OBST_DISABLED
+        } else if self.obfuscation != OBST_SUPPORTED {
+            OBST_NOT_SUPPORTED
+        } else if (self.requests_crypt || ours.requested) && live {
+            OBST_ENABLED
+        } else {
+            OBST_SUPPORTED
+        };
+    }
 }
+
+/// `OBST_*`: a peer's obfuscation, as `clients.met` keeps it.
+pub const OBST_ENABLED: u8 = 1;
+pub const OBST_SUPPORTED: u8 = 2;
+pub const OBST_NOT_SUPPORTED: u8 = 3;
+pub const OBST_DISABLED: u8 = 4;
 
 impl Credits {
     /// Load `clients.met` from the config directory `dir`, dropping

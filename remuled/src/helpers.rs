@@ -251,128 +251,6 @@ impl Restart {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn settings_are_read_with_amules_defaults() {
-        let conf = ed2k_formats::amule_conf::ConfFile::parse(
-            "[AmuleApi]\nEnabled=1\nHttpPort=8080\n[WebServer]\nPath=/opt/aMule/amuleweb\n",
-        );
-        let s = HelperSettings::load(&conf);
-        assert!(s.api_enabled && !s.web_enabled);
-        assert_eq!((s.api_port, s.api_bind.as_str()), (8080, "127.0.0.1"));
-        assert_eq!(s.web_path, "/opt/aMule/amuleweb");
-        assert_eq!(s.api_path, "amuleapi");
-        assert_eq!(
-            HelperSettings::load(&ed2k_formats::amule_conf::ConfFile::new()),
-            HelperSettings::default()
-        );
-    }
-
-    #[test]
-    fn helpers_are_found_as_amule_finds_them() {
-        let d = std::env::temp_dir().join(format!("remuled-helpers-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        let me = d.join("remuled");
-        // A path with a folder: as it is.
-        assert_eq!(
-            resolve("/usr/local/bin/amuleapi", &me, ""),
-            Some(PathBuf::from("/usr/local/bin/amuleapi"))
-        );
-        assert_eq!(resolve("", &me, ""), None);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // Not beside us: the bare name, for PATH.
-            assert_eq!(
-                resolve("amuleapi", &me, ""),
-                Some(PathBuf::from("amuleapi"))
-            );
-            let sib = d.join("amuleapi");
-            std::fs::write(&sib, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(&sib, std::fs::Permissions::from_mode(0o755)).unwrap();
-            assert_eq!(resolve("amuleapi", &me, ""), Some(sib));
-        }
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn amuleapi_is_told_where_the_core_listens() {
-        let a = amuleapi_args(
-            Path::new("/home/u/.aMule"),
-            "0.0.0.0",
-            4713,
-            Some("0.0.0.0:4712".parse().unwrap()),
-        );
-        assert_eq!(
-            a,
-            [
-                "--config-dir=/home/u/.aMule",
-                "--bind=0.0.0.0",
-                "--http-port=4713",
-                "--host=127.0.0.1",
-                "--port=4712"
-            ]
-        );
-        assert_eq!(
-            amuleapi_args(Path::new("/c"), "127.0.0.1", 1, None).len(),
-            3
-        );
-        assert_eq!(
-            amuleweb_args(Path::new("/c")),
-            [format!(
-                "--amule-config-file={}",
-                Path::new("/c").join("amule.conf").display()
-            )]
-        );
-    }
-
-    #[test]
-    fn tokens_are_fresh_and_kept_private() {
-        let t = new_token();
-        assert_eq!(t.len(), 32);
-        assert!(t
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
-        assert_ne!(t, new_token());
-        assert!(remule_ec::srp::is_password_digest(&t));
-        let p = std::env::temp_dir().join(format!("remuled-token-{}", std::process::id()));
-        write_token(&p, &t).unwrap();
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), format!("{t}\n"));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
-        std::fs::remove_file(&p).unwrap();
-    }
-
-    #[test]
-    fn restarts_back_off_as_amules() {
-        let t = Instant::now();
-        let mut r = Restart::default();
-        r.started(t);
-        let mut delays = Vec::new();
-        for i in 0..6 {
-            r.failed(t + Duration::from_secs(i));
-            delays.push(r.delay().as_secs());
-        }
-        assert_eq!(delays, [5, 10, 20, 40, 60, 60]);
-        // A minute of stable running: back to 5 s.
-        r.started(t + Duration::from_secs(100));
-        r.failed(t + Duration::from_secs(200));
-        assert_eq!(r.delay(), Duration::from_secs(5));
-        r.cancel();
-        assert_eq!(r.due(), None);
-    }
-}
-
 /// Where a token goes, and what is set in the credentials for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Which {
@@ -832,5 +710,127 @@ while true; do sleep 0.05; done
         );
         assert!(!d.join(API_TOKEN_FILE).exists());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_are_read_with_amules_defaults() {
+        let conf = ed2k_formats::amule_conf::ConfFile::parse(
+            "[AmuleApi]\nEnabled=1\nHttpPort=8080\n[WebServer]\nPath=/opt/aMule/amuleweb\n",
+        );
+        let s = HelperSettings::load(&conf);
+        assert!(s.api_enabled && !s.web_enabled);
+        assert_eq!((s.api_port, s.api_bind.as_str()), (8080, "127.0.0.1"));
+        assert_eq!(s.web_path, "/opt/aMule/amuleweb");
+        assert_eq!(s.api_path, "amuleapi");
+        assert_eq!(
+            HelperSettings::load(&ed2k_formats::amule_conf::ConfFile::new()),
+            HelperSettings::default()
+        );
+    }
+
+    #[test]
+    fn helpers_are_found_as_amule_finds_them() {
+        let d = std::env::temp_dir().join(format!("remuled-helpers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let me = d.join("remuled");
+        // A path with a folder: as it is.
+        assert_eq!(
+            resolve("/usr/local/bin/amuleapi", &me, ""),
+            Some(PathBuf::from("/usr/local/bin/amuleapi"))
+        );
+        assert_eq!(resolve("", &me, ""), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Not beside us: the bare name, for PATH.
+            assert_eq!(
+                resolve("amuleapi", &me, ""),
+                Some(PathBuf::from("amuleapi"))
+            );
+            let sib = d.join("amuleapi");
+            std::fs::write(&sib, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&sib, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(resolve("amuleapi", &me, ""), Some(sib));
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn amuleapi_is_told_where_the_core_listens() {
+        let a = amuleapi_args(
+            Path::new("/home/u/.aMule"),
+            "0.0.0.0",
+            4713,
+            Some("0.0.0.0:4712".parse().unwrap()),
+        );
+        assert_eq!(
+            a,
+            [
+                "--config-dir=/home/u/.aMule",
+                "--bind=0.0.0.0",
+                "--http-port=4713",
+                "--host=127.0.0.1",
+                "--port=4712"
+            ]
+        );
+        assert_eq!(
+            amuleapi_args(Path::new("/c"), "127.0.0.1", 1, None).len(),
+            3
+        );
+        assert_eq!(
+            amuleweb_args(Path::new("/c")),
+            [format!(
+                "--amule-config-file={}",
+                Path::new("/c").join("amule.conf").display()
+            )]
+        );
+    }
+
+    #[test]
+    fn tokens_are_fresh_and_kept_private() {
+        let t = new_token();
+        assert_eq!(t.len(), 32);
+        assert!(t
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_ne!(t, new_token());
+        assert!(remule_ec::srp::is_password_digest(&t));
+        let p = std::env::temp_dir().join(format!("remuled-token-{}", std::process::id()));
+        write_token(&p, &t).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), format!("{t}\n"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn restarts_back_off_as_amules() {
+        let t = Instant::now();
+        let mut r = Restart::default();
+        r.started(t);
+        let mut delays = Vec::new();
+        for i in 0..6 {
+            r.failed(t + Duration::from_secs(i));
+            delays.push(r.delay().as_secs());
+        }
+        assert_eq!(delays, [5, 10, 20, 40, 60, 60]);
+        // A minute of stable running: back to 5 s.
+        r.started(t + Duration::from_secs(100));
+        r.failed(t + Duration::from_secs(200));
+        assert_eq!(r.delay(), Duration::from_secs(5));
+        r.cancel();
+        assert_eq!(r.due(), None);
     }
 }

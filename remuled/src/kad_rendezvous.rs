@@ -24,6 +24,9 @@
 //! ([`Target::direct`]): its requests (`OP_DIRECTCALLBACKREQ`) go to the
 //! source itself, 2 s apart, its endpoint is dialled after 1 s without a
 //! punch, and any failure frame ends it at once.
+//!
+//! Each path counts its attempts' outcomes ([`KadRendezvous::stats`],
+//! aMule-org #2765).
 
 use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, SocketAddrV4};
@@ -93,6 +96,22 @@ struct Attempt {
     hinted: Option<SocketAddrV4>,
 }
 
+/// The attempts' outcomes, of the buddy rendezvous and the direct path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestedStats {
+    pub kad: crate::natt_stats::Requested,
+    pub direct: crate::natt_stats::Requested,
+}
+
+impl RequestedStats {
+    fn of(&mut self, t: &Target) -> &mut crate::natt_stats::Requested {
+        match t.direct {
+            Some(_) => &mut self.direct,
+            None => &mut self.kad,
+        }
+    }
+}
+
 /// The attempts in flight, and the sources resting.
 #[derive(Debug, Default)]
 pub struct KadRendezvous {
@@ -100,6 +119,7 @@ pub struct KadRendezvous {
     cooldown: HashMap<Md4Hash, Instant>,
     /// Sources that answered `OP_FILENOTFOUND`: they do not speak it.
     no_rendezvous: HashSet<Md4Hash>,
+    pub stats: RequestedStats,
 }
 
 impl KadRendezvous {
@@ -113,7 +133,9 @@ impl KadRendezvous {
             .map(|(h, _)| *h)
             .collect();
         for h in over {
-            self.attempts.remove(&h);
+            if let Some(a) = self.attempts.remove(&h) {
+                self.stats.of(&a.target).timed_out += 1;
+            }
             self.cooldown.insert(h, now);
         }
     }
@@ -131,6 +153,7 @@ impl KadRendezvous {
         {
             return false;
         }
+        self.stats.of(&t).started += 1;
         self.attempts.insert(
             h,
             Attempt {
@@ -229,6 +252,7 @@ impl KadRendezvous {
             if !a.punched && a.sends < SENDS && now >= a.next_send {
                 a.sends += 1;
                 a.next_send = now + every;
+                self.stats.of(&a.target).sent += 1;
                 out.push(Due::Send(a.target));
             }
             // The hinted endpoint first, then the record's, a fallback
@@ -243,6 +267,7 @@ impl KadRendezvous {
             };
             for (at, when) in order {
                 if !a.punched && now >= when && a.dialled.insert(at) {
+                    self.stats.of(&a.target).fallback_dials += 1;
                     out.push(Due::Dial {
                         user_hash: h,
                         udp: at,
@@ -271,13 +296,16 @@ impl KadRendezvous {
                     .attempts
                     .values_mut()
                     .find(|a| SocketAddr::V4(a.target.udp) == from)
-                    .and_then(|a| Self::dial_punch(a, from));
+                    .and_then(|a| Self::dial_punch(a, from, &mut self.stats));
             }
         };
-        Self::dial_punch(a, from)
+        Self::dial_punch(a, from, &mut self.stats)
     }
 
-    fn dial_punch(a: &mut Attempt, from: SocketAddr) -> Option<Due> {
+    fn dial_punch(a: &mut Attempt, from: SocketAddr, stats: &mut RequestedStats) -> Option<Due> {
+        if !a.punched {
+            stats.of(&a.target).punched += 1;
+        }
         a.punched = true;
         a.dialled.insert(from).then_some(Due::Dial {
             user_hash: a.target.user_hash,
@@ -311,7 +339,9 @@ impl KadRendezvous {
             Vec::new()
         };
         for h in done {
-            self.attempts.remove(&h);
+            if let Some(a) = self.attempts.remove(&h) {
+                self.stats.of(&a.target).connected += 1;
+            }
         }
     }
 
@@ -343,7 +373,9 @@ impl KadRendezvous {
         {
             return true;
         }
-        self.attempts.remove(&h);
+        if let Some(a) = self.attempts.remove(&h) {
+            self.stats.of(&a.target).failed += 1;
+        }
         self.cooldown.insert(h, now);
         true
     }
@@ -359,7 +391,9 @@ impl KadRendezvous {
             .iter()
             .find(|(_, a)| SocketAddr::V4(a.target.udp) == from)
             .map(|(h, _)| *h)?;
-        self.attempts.remove(&h);
+        if let Some(a) = self.attempts.remove(&h) {
+            self.stats.of(&a.target).no_rendezvous += 1;
+        }
         self.no_rendezvous.insert(h);
         Some(h)
     }
@@ -438,6 +472,15 @@ mod tests {
         assert_eq!(k.due(t + DIRECT_SEND_EVERY), vec![Due::Send(d)]);
         assert!(k.failure(ep, d.user_hash.0, failure::REFUSED_FOR_NOW, t));
         assert!(k.endpoint_of(&d.user_hash).is_none(), "ended at once");
+        // Counted as the direct path's, not the buddy rendezvous's.
+        let want = crate::natt_stats::Requested {
+            started: 1,
+            sent: 2,
+            fallback_dials: 1,
+            failed: 1,
+            ..Default::default()
+        };
+        assert_eq!((k.stats.direct, k.stats.kad), (want, Default::default()));
     }
 
     /// Three requests 5 s apart; the fallback dial at 3 s; over at 45 s,
@@ -465,6 +508,16 @@ mod tests {
         assert!(k.due(t + ATTEMPT_FOR).is_empty());
         assert!(!k.start(target(1), t + ATTEMPT_FOR), "resting");
         assert!(k.start(target(1), t + ATTEMPT_FOR + COOLDOWN));
+        assert_eq!(
+            k.stats.kad,
+            crate::natt_stats::Requested {
+                started: 2,
+                sent: 3,
+                fallback_dials: 1,
+                timed_out: 1,
+                ..Default::default()
+            }
+        );
         let mut k = KadRendezvous::default();
         for h in 1..=40u8 {
             k.start(target(h), t);
@@ -499,6 +552,16 @@ mod tests {
         assert!(
             k.start(target(1), t + Duration::from_secs(1)),
             "done, not resting"
+        );
+        assert_eq!(
+            k.stats.kad,
+            crate::natt_stats::Requested {
+                started: 2,
+                sent: 1,
+                punched: 1,
+                connected: 1,
+                ..Default::default()
+            }
         );
     }
 
@@ -542,6 +605,17 @@ mod tests {
         assert_eq!(k.file_not_found("192.0.2.3:1".parse().unwrap()), None);
         assert_eq!(k.file_not_found(ep3), Some(Md4Hash([3; 16])));
         assert!(!k.start(target(3), t + COOLDOWN * 2), "never this session");
+        assert_eq!(
+            k.stats.kad,
+            crate::natt_stats::Requested {
+                started: 3,
+                sent: 3,
+                fallback_dials: 1,
+                failed: 2,
+                no_rendezvous: 1,
+                ..Default::default()
+            }
+        );
     }
 
     /// A stream from one source behind a shared address ends its attempt

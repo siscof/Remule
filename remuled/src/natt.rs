@@ -641,6 +641,8 @@ pub struct HolePunch {
     pub cross: crate::cross_server::CrossServer,
     /// The IPv6 handoffs we owe Kad rendezvous requesters.
     pub handoffs: Handoffs,
+    /// The session's attempts and successes (aMule-org #2228, #2765).
+    pub stats: crate::natt_stats::NattStats,
     /// We can do IPv6 NAT-T (a pinned IPv6 source, QUIC): a `0x61`'s IPv6
     /// endpoint is taken.
     pub v6: bool,

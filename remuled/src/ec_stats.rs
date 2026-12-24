@@ -1323,6 +1323,194 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
         }
     }
 
+    // `kadRendezvousRows` (aMule-org #2765) after the other rows of our
+    // own buddy, and `NAT Traversal (Session)` (aMule-org #2228) before
+    // IPv6 in Diagnostics, its direct NAT-T nodes after its counters;
+    // made after every node aMule numbered, so their IDs stay aMule's.
+    let (l, n) = (&d.buddy.links.stats, &d.buddy.natt);
+    let rendezvous = [
+        (
+            "kad_buddies_own_rendezvous_received",
+            "Rendezvous Received: %llu",
+            l.own_rendezvous_received,
+        ),
+        (
+            "kad_buddies_own_rendezvous_malformed",
+            "Rendezvous Malformed: %llu",
+            l.own_rendezvous_malformed,
+        ),
+        (
+            "kad_buddies_own_rendezvous_no_shared_transport",
+            "Rendezvous Without Shared Transport: %llu",
+            n.kad_served.no_shared_transport,
+        ),
+        (
+            "kad_buddies_own_rendezvous_accepted",
+            "Rendezvous Accepted: %llu",
+            n.kad_served.accepted,
+        ),
+        (
+            "kad_buddies_own_rendezvous_connected",
+            "Rendezvous Connected: %llu",
+            n.kad_served.connected,
+        ),
+        (
+            "kad_buddies_own_requested_rendezvous_started",
+            "Requested Rendezvous Started: %llu",
+            n.kad_requested.started,
+        ),
+        (
+            "kad_buddies_own_requested_rendezvous_sent",
+            "Requested Rendezvous Sent: %llu",
+            n.kad_requested.sent,
+        ),
+        (
+            "kad_buddies_own_requested_rendezvous_punched",
+            "Requested Rendezvous Punched Back: %llu",
+            n.kad_requested.punched,
+        ),
+        (
+            "kad_buddies_own_requested_rendezvous_fallback_dials",
+            "Requested Rendezvous Fallback Dials: %llu",
+            n.kad_requested.fallback_dials,
+        ),
+        (
+            "kad_buddies_own_requested_rendezvous_connected",
+            "Requested Rendezvous Connected: %llu",
+            n.kad_requested.connected,
+        ),
+        (
+            "kad_buddies_own_requested_rendezvous_timed_out",
+            "Requested Rendezvous Timed Out: %llu",
+            n.kad_requested.timed_out,
+        ),
+        (
+            "kad_buddies_own_requested_rendezvous_no_rendezvous",
+            "Requested Rendezvous Refused, File Not Found: %llu",
+            n.kad_requested.no_rendezvous,
+        ),
+        (
+            "kad_buddies_own_requested_rendezvous_failed",
+            "Requested Rendezvous Failed: %llu",
+            n.kad_requested.failed,
+        ),
+    ]
+    .map(|(key, label, v)| ids.node(label, Some(key), vec![value(v)]));
+    if let Some(own) = find_node(&mut root, "kad_buddies_own") {
+        own.children.extend(rendezvous);
+    }
+    let mut natt = ids.node("NAT Traversal (Session)", Some("nat_traversal"), Vec::new());
+    for (label, key, v) in [
+        (
+            "Server Hole Punches: %s",
+            "natt_server_punch_attempts",
+            n.server_punch_attempts,
+        ),
+        (
+            "Successful Server Hole Punches: %s",
+            "natt_server_punch_successes",
+            n.server_punch_successes,
+        ),
+        (
+            "NAT Callbacks: %s",
+            "natt_callback_attempts",
+            n.nat_callback_attempts,
+        ),
+        (
+            "Successful NAT Callbacks: %s",
+            "natt_callback_successes",
+            n.nat_callback_successes,
+        ),
+    ] {
+        natt.children.push(ids.node(label, Some(key), counter(v)));
+    }
+    // One node per role: both have a "Requests Connected" row.
+    let mut served = ids.node(
+        "Direct NAT-T, Served",
+        Some("natt_direct_served"),
+        Vec::new(),
+    );
+    let s = &n.direct_served;
+    for (key, label, v) in [
+        (
+            "natt_direct_served_received",
+            "Requests Received: %llu",
+            s.received,
+        ),
+        (
+            "natt_direct_served_no_shared_transport",
+            "Requests Without Shared Transport: %llu",
+            s.no_shared_transport,
+        ),
+        (
+            "natt_direct_served_accepted",
+            "Requests Accepted: %llu",
+            s.accepted,
+        ),
+        (
+            "natt_direct_served_connected",
+            "Requests Connected: %llu",
+            s.connected,
+        ),
+    ] {
+        served
+            .children
+            .push(ids.node(label, Some(key), vec![value(v)]));
+    }
+    let mut requested = ids.node(
+        "Direct NAT-T, Requested",
+        Some("natt_direct_requested"),
+        Vec::new(),
+    );
+    let r = &n.direct_requested;
+    for (key, label, v) in [
+        (
+            "natt_direct_requested_started",
+            "Requests Started: %llu",
+            r.started,
+        ),
+        ("natt_direct_requested_sent", "Requests Sent: %llu", r.sent),
+        (
+            "natt_direct_requested_punched",
+            "Punched Back: %llu",
+            r.punched,
+        ),
+        (
+            "natt_direct_requested_fallback_dials",
+            "Fallback Dials: %llu",
+            r.fallback_dials,
+        ),
+        (
+            "natt_direct_requested_connected",
+            "Requests Connected: %llu",
+            r.connected,
+        ),
+        (
+            "natt_direct_requested_timed_out",
+            "Requests Timed Out: %llu",
+            r.timed_out,
+        ),
+        (
+            "natt_direct_requested_failed",
+            "Requests Failed: %llu",
+            r.failed,
+        ),
+    ] {
+        requested
+            .children
+            .push(ids.node(label, Some(key), vec![value(v)]));
+    }
+    natt.children.push(served);
+    natt.children.push(requested);
+    if let Some(diagnostics) = find_node(&mut root, "diagnostics") {
+        let at = diagnostics
+            .children
+            .iter()
+            .position(|c| c.key == Some("ipv6"))
+            .unwrap_or(diagnostics.children.len());
+        diagnostics.children.insert(at, natt);
+    }
+
     ids.number_new(&mut root);
     root.tag(cap.wrapping_sub(1)).expect("the root is visible")
 }

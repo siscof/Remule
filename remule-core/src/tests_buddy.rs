@@ -701,7 +701,15 @@ fn our_buddy_forwards_a_rendezvous() {
     let (_, work) = f.packet(7, wire(reask_callback_tcp(asker, &zero)), t0);
     assert!(work.is_empty());
     let s = f.view(t0).stats;
-    assert_eq!((s.own_rendezvous_received, s.own_reasks_received), (1, 0));
+    // The zero file hash without one is a malformed rendezvous.
+    assert_eq!(
+        (
+            s.own_rendezvous_received,
+            s.own_rendezvous_malformed,
+            s.own_reasks_received
+        ),
+        (2, 1, 0)
+    );
 }
 
 /// The request the requester builds, through a buddy that serves its

@@ -4857,6 +4857,13 @@ fn the_direct_natt_path() {
         direct_callback_kind(false, false, 0x41, 0x80),
         DirectCallback::DialBack
     );
+    // That one declared NAT-T bits we do not serve: counted as such; a
+    // stock request, or one we share a bit with, is not.
+    use crate::downloader::natt_without_shared_transport as unshared;
+    assert!(unshared(0x41, 0x80));
+    assert!(unshared(0x81, 0));
+    assert!(!unshared(0x01, 0x80));
+    assert!(!unshared(0xC1, 0x80));
     assert_eq!(
         direct_callback_kind(false, false, 0x81, 0),
         DirectCallback::DialBack

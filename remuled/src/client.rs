@@ -392,6 +392,7 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         | Report::CrossServerRequest { .. }
         | Report::DirectNatt { .. }
         | Report::DirectNattRequest { .. }
+        | Report::DirectNattNoSharedTransport
         | Report::UtpConnected { .. }
         | Report::OwnBuddyPinged
         | Report::ChatCaptcha { .. }
@@ -663,6 +664,8 @@ struct EcInputs<'a> {
     kad_carried: crate::ec::KadCarried,
     /// The buddies' links and counters.
     buddies: remule_core::buddy::BuddyView,
+    /// The NAT traversal counts.
+    natt: crate::natt_stats::NattCounts,
     /// The links' overhead (Kad's comes with its counts).
     overhead: remule_net::overhead::Totals,
 }
@@ -722,6 +725,7 @@ fn ec_status(i: EcInputs<'_>) -> Status {
     let buddy = crate::ec::BuddyStatus {
         kad: carried.buddy,
         links: i.buddies,
+        natt: i.natt,
     };
     let kad = i.kad.map(|(snap, id, since)| match snap {
         Some(snap) => KadStatus {
@@ -2609,6 +2613,7 @@ pub async fn run(
                     }
                     if let Some(route) = route {
                         for t in copies.into_iter().chain(reverses) {
+                            natt.stats.attempt(crate::natt_stats::Path::NatCallback, crate::natt_stats::Peer::LowId(t), now);
                             send_nat_callback_request(p, route, t, our_id, utp.as_deref(), quic.as_deref()).await;
                         }
                     }
@@ -3043,6 +3048,7 @@ pub async fn run(
                             let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), quic: quic.as_deref(), cmd: &cmd };
                             match nat_callback_route(&k) {
                                 Some(route) if natt.callback.request(*low_id, Instant::now()) => {
+                                    natt.stats.attempt(crate::natt_stats::Path::NatCallback, crate::natt_stats::Peer::LowId(*low_id), Instant::now());
                                     send_nat_callback_request(p, route, *low_id, our_id, utp.as_deref(), quic.as_deref()).await;
                                     true
                                 }
@@ -3099,6 +3105,10 @@ pub async fn run(
                     let now = Instant::now();
                     let a = natt.serve_direct(SocketAddr::V4(*from), *user_hash, *connect_options, |a| rendezvous_refused(&c, a, now), now);
                     debug!("[{:>5}s] direct NAT-T request from {from}: {a:?}", start.elapsed().as_secs());
+                    natt.stats.received(crate::natt_stats::Path::DirectServed);
+                    if let crate::natt::ServedAction::Punch(udp) = a {
+                        natt.stats.attempt(crate::natt_stats::Path::DirectServed, crate::natt_stats::Peer::Ip(udp.ip()), now);
+                    }
                     let key = (connect_options & 0x01 != 0).then_some(*user_hash);
                     match a {
                         crate::natt::ServedAction::Punch(udp) => {
@@ -3120,6 +3130,11 @@ pub async fn run(
                         crate::natt::ServedAction::Drop(_) => {}
                     }
                 }
+                // A direct request whose NAT-T bits we do not serve.
+                if let Report::DirectNattNoSharedTransport = &r {
+                    natt.stats.received(crate::natt_stats::Path::DirectServed);
+                    natt.stats.no_shared_transport(crate::natt_stats::Path::DirectServed);
+                }
                 // A Kad buddy rendezvous our buddy forwarded: the requester
                 // is punched and dials us; or told why not.
                 if let Report::Rendezvous { from, request } = &r {
@@ -3140,6 +3155,15 @@ pub async fn run(
                         now,
                     );
                     debug!("[{:>5}s] Kad buddy rendezvous from {from}: {a:?}", start.elapsed().as_secs());
+                    match a {
+                        crate::natt::ServedAction::Punch(udp) => {
+                            natt.stats.attempt(crate::natt_stats::Path::KadServed, crate::natt_stats::Peer::Ip(udp.ip()), now);
+                        }
+                        crate::natt::ServedAction::Fail(ed2k_peer::natt::failure::NO_SHARED_TRANSPORT) => {
+                            natt.stats.no_shared_transport(crate::natt_stats::Path::KadServed);
+                        }
+                        _ => {}
+                    }
                     let key = (request.connect_options & 0x01 != 0).then_some(request.user_hash);
                     match a {
                         crate::natt::ServedAction::Punch(udp) => {
@@ -3165,6 +3189,7 @@ pub async fn run(
                                 match natt.serve_handoff(request, |a| rendezvous_refused(&c, a, now), own_v6, ours, c.obfuscation.required(), now) {
                                     Err(why) => debug!("no IPv6 handoff: {why}"),
                                     Ok((v6, key)) => {
+                                        natt.stats.alias(crate::natt_stats::Peer::Ip(udp.ip()), crate::natt_stats::Peer::Ip(std::net::IpAddr::V6(*v6.ip())), now);
                                         let route = remule_core::download_queue::connection_route::ANSWERED_KAD_BUDDY_RENDEZVOUS;
                                         let _ = cmd.send(Command::NattRoute { peer: std::net::IpAddr::V6(*v6.ip()), route });
                                         let at = SocketAddr::V6(v6);
@@ -3216,6 +3241,9 @@ pub async fn run(
                                 open_natt(Some(u), quic.as_deref(), crate::natt::OPEN_AFTER_CALLBACK_REQUEST);
                             }
                             p.send_raw(&bytes, SocketAddrV4::new(*at.ip(), port)).await;
+                            // As a NAT callback request: its success the source's hello.
+                            let peer = user_hash.map_or(crate::natt_stats::Peer::LowId(*low_id), crate::natt_stats::Peer::User);
+                            natt.stats.attempt(crate::natt_stats::Path::NatCallback, peer, now);
                             debug!("[{:>5}s] cross-server callback asked of {at} for {low_id}", start.elapsed().as_secs());
                         }
                         // Paced or capped: asked again in 30 s.
@@ -3234,6 +3262,7 @@ pub async fn run(
                 // copies of the request.
                 if let Report::LowIdConnected { low_id } = &r {
                     natt.callback.answered(*low_id);
+                    natt.stats.low_id_connected(*low_id, Instant::now());
                 }
                 // A uTP stream up: its punches and dial-back are over.
                 if let Report::UtpConnected { peer } = &r {
@@ -3294,6 +3323,10 @@ pub async fn run(
                 // (Friends are kept by IPv4, as aMule's emfriends.met holds them.)
                 if let Report::Ipv6Hello { peer, inbound, your_ip } = &r {
                     advertiser.on_hello(*peer, *inbound, *your_ip, Instant::now());
+                }
+                // A NAT traversal attempt's peer said hello: it succeeded.
+                if let Report::PeerHello { user, ip, .. } = &r {
+                    natt.stats.hello(*ip, *user, Instant::now());
                 }
                 if let Report::PeerHello { user, name, ip: std::net::IpAddr::V4(ip), port } = &r {
                     if friends.seen(*user, name, *ip, *port, unix_now()) {
@@ -3489,6 +3522,15 @@ pub async fn run(
                             crate::natt::InfoAction::Punch { udp, hash, crypt, udp6 } => (udp, hash, crypt, udp6),
                             crate::natt::InfoAction::Drop(_) => continue,
                         };
+                        // A `0x61` we act on: the server punch's attempt.
+                        {
+                            use crate::natt_stats::{Path, Peer};
+                            let first = Peer::Ip(udp.ip());
+                            natt.stats.attempt(Path::ServerPunch, first, now);
+                            if let Some(v6) = udp6 {
+                                natt.stats.alias(first, Peer::Ip(v6.ip()), now);
+                            }
+                        }
                         // A stream either endpoint opens is the hole punch
                         // (aMule-org #2975).
                         for at in std::iter::once(udp).chain(udp6) {
@@ -3528,6 +3570,10 @@ pub async fn run(
                                 let keyed = f.user_hash.is_some() && f.crypt.is_some_and(|c| c & 0x01 != 0);
                                 let a = natt.wake(&f, |a| rendezvous_refused(&c, a, now), now);
                                 debug!("[{:>5}s] woken by the server for {}: {a:?}", start.elapsed().as_secs(), f.ip);
+                                // The extension's wake counts as the server punch.
+                                if let crate::natt::WakeAction::Punch(udp) = a {
+                                    natt.stats.attempt(crate::natt_stats::Path::ServerPunch, crate::natt_stats::Peer::Ip(udp.ip()), now);
+                                }
                                 if let (crate::natt::WakeAction::Punch(udp), Some(u)) = (a, &utp) {
                                     expect_natt(Some(u), quic.as_deref(), udp, f.user_hash);
                                     if let (Some(h), true) = (f.user_hash, keyed) {
@@ -5058,6 +5104,12 @@ pub async fn run(
                                         Err(_) => Default::default(),
                                     }
                                 },
+                                natt: {
+                                    let mut n = natt.stats.counts;
+                                    n.kad_requested = natt.kad.stats.kad;
+                                    n.direct_requested = natt.kad.stats.direct;
+                                    n
+                                },
                                 overhead: c.overhead.totals(),
                             });
                             status.overhead_rate = overhead_rate.sample(&status.overhead);
@@ -6078,8 +6130,29 @@ async fn nat_callback_forward(
         }
         None => {}
     }
+    // A forward we dial is the NAT callback's attempt; the source of our
+    // own `0xA6` dialled back is the attempt that request made.
+    {
+        use crate::natt_stats::{Path, Peer};
+        match plan.dial {
+            Some(ForwardDial::Back { udp, .. }) => {
+                natt.stats
+                    .attempt(Path::NatCallback, Peer::Ip(udp.ip()), now);
+            }
+            Some(ForwardDial::Source { low_id, udp, .. }) => {
+                natt.stats
+                    .alias(Peer::LowId(low_id), Peer::Ip(udp.ip()), now);
+            }
+            None => {}
+        }
+    }
     if let (Some(id), Some(route)) = (plan.reverse, nat_callback_route(k)) {
         if natt.callback.reverse(id, now) {
+            natt.stats.attempt(
+                crate::natt_stats::Path::NatCallback,
+                crate::natt_stats::Peer::LowId(id),
+                now,
+            );
             send_nat_callback_request(p, route, id, k.our_id, k.utp, k.quic).await;
         }
     }

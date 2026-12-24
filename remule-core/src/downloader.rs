@@ -1832,7 +1832,11 @@ pub async fn run_with(
                                 {
                                     direct_callbacks.insert(*from.ip(), now);
                                     let addr = SocketAddrV4::new(*from.ip(), tcp_port);
-                                    up.answer_direct_callback(addr.into(), user_hash, connect_options, now, &mut || queue.new_conn_id(), false, crate::download_queue::connection_route::ANSWERED_DIRECT_CALLBACK)
+                                    let mut a = up.answer_direct_callback(addr.into(), user_hash, connect_options, now, &mut || queue.new_conn_id(), false, crate::download_queue::connection_route::ANSWERED_DIRECT_CALLBACK);
+                                    if natt_without_shared_transport(connect_options, queue.config().natt_transports) {
+                                        a.push(Action::Report(Report::DirectNattNoSharedTransport));
+                                    }
+                                    a
                                 }
                                 _ => Vec::new(),
                             }
@@ -2162,6 +2166,14 @@ pub fn direct_callback_kind(
         _ if options & natt & ed2k_peer::natt::transport::MASK != 0 => DirectCallback::Natt,
         _ => DirectCallback::DialBack,
     }
+}
+
+/// `EDirectCallback::NoSharedTransport` (aMule-org #2765): a direct
+/// callback request that declares NAT-T bits, none of them one we serve
+/// (`natt`); answered as the stock one, and counted.
+pub fn natt_without_shared_transport(options: u8, natt: u8) -> bool {
+    let declared = options & ed2k_peer::natt::transport::MASK;
+    declared != 0 && declared & natt == 0
 }
 
 /// [`Command::ServerCallback`]: whether to dial `addr` (an IPv4 one a good

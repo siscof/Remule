@@ -151,7 +151,7 @@ pub fn lookup_type(kind: &SearchKind) -> u32 {
         SearchKind::Source { .. } => 2,
         SearchKind::Keyword { .. } => 3,
         SearchKind::Notes { .. } => 4,
-        SearchKind::StoreSource { .. } => 5,
+        SearchKind::StoreSource { .. } | SearchKind::StorePointer { .. } => 5,
         SearchKind::StoreKeyword { .. } => 6,
         SearchKind::StoreNotes { .. } => 7,
         SearchKind::FindBuddy => 8,

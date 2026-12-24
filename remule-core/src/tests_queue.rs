@@ -106,6 +106,7 @@ impl Seeder {
             utp: false,
             low_id: None,
             low_server: None,
+            kad_pointer: None,
         }
     }
 
@@ -2342,6 +2343,199 @@ fn an_unanswered_buddy_callback_is_retried_within_the_round() {
     assert!(at[3] - at[2] >= 65 && at[3] - at[2] <= 67, "{at:?}");
 }
 
+/// A source whose Kad record carried the buddy pointer route (aMule-org
+/// #2568): its buddy is asked in its one layout; once that goes
+/// unanswered, its pointer is looked up, and the buddy a record from the
+/// same source IP names is asked at once. A record from another IP is
+/// refused; once the lookup ends with nothing more, the round is over.
+#[test]
+fn a_marked_source_asks_the_buddy_its_pointer_names() {
+    use crate::download_queue::BuddyRoute;
+    use crate::kad_pointer::Verdict;
+    use ed2k_kad::packets::KadPacket;
+    use ed2k_kad::search::SourceResult;
+    use ed2k_types::UInt128;
+    let dir = TempDir::new("q-buddy-pointer");
+    let d = Arc::new(data(SIZE, 21));
+    let h = Arc::new(hashes(&d));
+    let mut c = config(&dir);
+    c.reask = Duration::from_secs(30 * 60);
+    c.reachable = true;
+    let mut q = DownloadQueue::new(c);
+    assert!(q.add_file(PartFile::create(&dir.temp(), "f.bin", h.ed2k, SIZE).unwrap()));
+    let mut w = World::new(q);
+    let s = seeder_at(1, &d, &h, PartStatus::Complete);
+    let a = BuddyRoute {
+        kad: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4672),
+        id: UInt128::new(0x0102),
+    };
+    let record_ip = Ipv4Addr::new(203, 0, 113, 50);
+    let user = s.hello.user_hash;
+    let mut ep = s.endpoint();
+    ep.buddy = Some(a);
+    ep.kad_pointer = Some(record_ip);
+    w.add_source(h.ed2k, ep);
+    let start = w.now;
+    let mut sent = Vec::new();
+    let mut looked = None;
+    let pointer = |ip: Ipv4Addr, buddy: u8| SourceResult {
+        user_hash: user,
+        source_type: 3,
+        ip,
+        tcp_port: 4662,
+        udp_port: 0,
+        buddy_ip: Ipv4Addr::new(198, 51, 100, buddy),
+        buddy_port: 4672,
+        buddy_id: Some(UInt128::new(u128::from(buddy))),
+        crypt_options: 0,
+        ipv6: None,
+        pointer: true,
+    };
+    for _ in 0..400 {
+        w.tick();
+        for u in w.udp.drain(..) {
+            if let Ok(KadPacket::CallbackReq { buddy_id, .. }) = KadPacket::parse(&u.payload) {
+                sent.push(((w.now - start).as_secs(), u.to, buddy_id));
+            }
+        }
+        let asks = w
+            .reports
+            .iter()
+            .filter(|r| **r == Report::FindKadPointer { user_hash: user })
+            .count();
+        if asks == 1 && looked.is_none() {
+            looked = Some((w.now - start).as_secs());
+            assert!(w.q.kad_pointer_running(user));
+            let now = w.now;
+            assert_eq!(
+                w.q.kad_pointer_record(user, &pointer(Ipv4Addr::new(203, 0, 113, 51), 9), now),
+                Verdict::OtherSourceIp
+            );
+            assert_eq!(
+                w.q.kad_pointer_record(user, &pointer(record_ip, 8), now),
+                Verdict::Accepted
+            );
+        }
+        if looked.is_some_and(|t| (w.now - start).as_secs() == t + 100) {
+            let now = w.now;
+            assert!(w
+                .q
+                .kad_pointer_done(user, now)
+                .is_some_and(|o| o.buddies == 1));
+        }
+        assert!(asks <= 1, "one lookup a round");
+    }
+    let to: Vec<(SocketAddrV4, UInt128)> = sent.iter().map(|s| (s.1, s.2)).collect();
+    let b = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 8), 4672);
+    assert_eq!(to, [(a.kad, a.id), (b, UInt128::new(8))], "{sent:?}");
+    let looked = looked.expect("its pointer is looked up");
+    assert!(
+        (65..=67).contains(&(looked - sent[0].0)),
+        "{sent:?} {looked}"
+    );
+    assert!(
+        sent[1].0 - looked <= 2,
+        "the pointer's buddy at once: {sent:?}"
+    );
+}
+
+/// A type 7 record with only the pointer route (aMule-org #2582): a
+/// source with no buddy, never dialled. Its pointer is looked up before
+/// any callback, and the buddy it names is asked. A lookup that gives no
+/// buddy keeps it for 4 reasks; then it goes.
+#[test]
+fn a_type_7_with_the_pointer_route_is_reached_through_its_pointer() {
+    use ed2k_kad::packets::KadPacket;
+    use ed2k_kad::search::SourceResult;
+    use ed2k_types::UInt128;
+    let dir = TempDir::new("q-pointer-only");
+    let d = Arc::new(data(SIZE, 21));
+    let h = Arc::new(hashes(&d));
+    let mut c = config(&dir);
+    c.reask = Duration::from_secs(10 * 60);
+    c.reachable = true;
+    let mut q = DownloadQueue::new(c);
+    assert!(q.add_file(PartFile::create(&dir.temp(), "f.bin", h.ed2k, SIZE).unwrap()));
+    let mut w = World::new(q);
+    let ip = Ipv4Addr::new(203, 0, 113, 50);
+    let rec = |user: u8, source_type: u8, pointer: bool, buddy: u8| SourceResult {
+        user_hash: Md4Hash([user; 16]),
+        source_type,
+        ip,
+        tcp_port: 4662,
+        udp_port: 0,
+        buddy_ip: Ipv4Addr::new(198, 51, 100, buddy),
+        buddy_port: if buddy == 0 { 0 } else { 4672 },
+        buddy_id: (buddy != 0).then(|| UInt128::new(u128::from(buddy))),
+        crypt_options: 0,
+        ipv6: None,
+        pointer,
+    };
+    assert!(Endpoint::from_kad(&rec(1, 7, false, 0)).is_none());
+    let ep = Endpoint::from_kad(&rec(1, 7, true, 0)).unwrap();
+    assert_eq!((ep.buddy, ep.kad_pointer), (None, Some(ip)));
+    w.add_source(h.ed2k, ep);
+    let ep = Endpoint::from_kad(&rec(2, 7, true, 0)).unwrap();
+    w.add_source(
+        h.ed2k,
+        Endpoint {
+            addr: SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 51), 4662).into(),
+            kad_pointer: Some(Ipv4Addr::new(203, 0, 113, 51)),
+            ..ep
+        },
+    );
+    let looks = |w: &World, u: u8| {
+        w.reports
+            .iter()
+            .filter(|r| {
+                **r == Report::FindKadPointer {
+                    user_hash: Md4Hash([u; 16]),
+                }
+            })
+            .count()
+    };
+    w.tick_until(5, |w| looks(w, 1) == 1 && looks(w, 2) == 1);
+    assert_eq!((looks(&w, 1), looks(&w, 2)), (1, 1));
+    // The first one's pointer names a buddy; the second's gives none.
+    let now = w.now;
+    w.q.kad_pointer_record(Md4Hash([1; 16]), &rec(1, 3, true, 8), now);
+    let mut sent = Vec::new();
+    for _ in 0..3 {
+        w.tick();
+        for u in w.udp.drain(..) {
+            if let Ok(KadPacket::CallbackReq { buddy_id, .. }) = KadPacket::parse(&u.payload) {
+                sent.push((u.to, buddy_id));
+            }
+        }
+    }
+    let b = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 8), 4672);
+    assert_eq!(sent, [(b, UInt128::new(8))]);
+    let now = w.now;
+    assert!(w
+        .q
+        .kad_pointer_done(Md4Hash([2; 16]), now)
+        .is_some_and(|o| o.buddies == 0));
+    let dropped = |w: &World| {
+        w.reports.iter().any(
+            |r| matches!(r, Report::SourceDropped { why, .. } if why.contains("buddy pointer")),
+        )
+    };
+    // Each reask looks again once the miss has expired: 4 in all.
+    for _ in 0..(5 * 600) {
+        w.tick();
+        let now = w.now;
+        if w.q.kad_pointer_running(Md4Hash([2; 16])) {
+            w.q.kad_pointer_done(Md4Hash([2; 16]), now);
+        }
+        if dropped(&w) {
+            break;
+        }
+    }
+    assert!(dropped(&w));
+    assert_eq!(looks(&w, 2), 4);
+    assert!(w.dials.is_empty(), "never dialled: {:?}", w.dials);
+}
+
 /// With no public IP while on a server, each IPv4 source is asked which
 /// IP it sees us at (`OP_PUBLICIP_REQ`); the answers of two /16s agreeing
 /// make it ours (aMule-org #2573), and then nobody is asked.
@@ -2409,6 +2603,7 @@ fn a_udp_only_source_is_asked_to_call_back() {
         buddy_id: None,
         crypt_options: crypt,
         ipv6: None,
+        pointer: false,
     };
     assert!(Endpoint::from_kad(&kad(0x01)).is_none());
     let ep = Endpoint::from_kad(&kad(0x09)).unwrap();
@@ -2464,6 +2659,7 @@ fn a_udp_only_source_gets_the_request() {
         buddy_id: None,
         crypt_options: 0x09,
         ipv6: None,
+        pointer: false,
     })
     .unwrap();
     w.add_source(h.ed2k, ep);
@@ -3974,6 +4170,7 @@ fn kad_sources_firewalled_on_ipv4_are_dialled_at_their_ipv6() {
         buddy_id: buddy.then(|| ed2k_types::UInt128::new(7)),
         crypt_options: 0x01,
         ipv6: Some(v6),
+        pointer: false,
     };
     let at = SocketAddr::from((v6, 4662));
     let high = 0x0403_0201;
@@ -4802,6 +4999,7 @@ fn a_firewalled_kad_source_is_asked_for_a_rendezvous() {
         buddy_id: Some(UInt128::new(0x77)),
         crypt_options: crypt,
         ipv6: None,
+        pointer: false,
     };
     let asks = |crypt, natt| {
         let (dir, _d, h, _q) = setup("q-kad-rendezvous");
@@ -4947,6 +5145,7 @@ fn the_direct_natt_path() {
         buddy_id: None,
         crypt_options: crypt,
         ipv6: None,
+        pointer: false,
     };
     let asks = |crypt| {
         let (dir, _d, h, _q) = setup("q-direct-natt");
@@ -5006,6 +5205,7 @@ fn a_stray_file_not_found_keeps_a_natt_source() {
         buddy_id: Some(UInt128::new(0x77)),
         crypt_options: 0x81,
         ipv6: None,
+        pointer: false,
     };
     q.add_source(h.ed2k, Endpoint::from_kad(&src).unwrap(), Origin::Kad, now);
     q.tick(now);

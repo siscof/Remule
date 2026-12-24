@@ -91,8 +91,10 @@ enum Command {
         Md4Hash,
         u64,
         Vec<Tag>,
+        bool,
         oneshot::Sender<Result<u32, SearchError>>,
     ),
+    StorePointer(Vec<Tag>, oneshot::Sender<Result<u32, SearchError>>),
     StoreNotes(
         Md4Hash,
         u64,
@@ -269,6 +271,14 @@ impl KadHandle {
             .unwrap_or(Err(SearchError::AlreadySearching))
     }
 
+    /// `FINDPOINTER` (aMule-org #2568): look up a source's buddy pointer,
+    /// a source search of size 0 at [`crate::node::pointer_key`] of its
+    /// user hash. Its records come as [`crate::search::Found::Source`].
+    pub async fn find_pointer(&self, user_hash: Md4Hash) -> Result<u32, SearchError> {
+        let key = crate::node::pointer_key(user_hash).to_be_bytes();
+        self.search_sources(Md4Hash(key), 0).await
+    }
+
     /// Publish files under a keyword (see [`Kad::store_keyword`]).
     pub async fn store_keyword(
         &self,
@@ -287,7 +297,27 @@ impl KadHandle {
         size: u64,
         tags: Vec<Tag>,
     ) -> Result<u32, SearchError> {
-        self.ask(|tx| Command::StoreSource(hash, size, tags, tx))
+        self.ask(|tx| Command::StoreSource(hash, size, tags, false, tx))
+            .await
+            .unwrap_or(Err(SearchError::AlreadySearching))
+    }
+
+    /// [`KadHandle::store_source`] with the buddy pointer marker for keyed
+    /// storers (see [`Kad::store_source_marked`]).
+    pub async fn store_source_marked(
+        &self,
+        hash: Md4Hash,
+        size: u64,
+        tags: Vec<Tag>,
+    ) -> Result<u32, SearchError> {
+        self.ask(|tx| Command::StoreSource(hash, size, tags, true, tx))
+            .await
+            .unwrap_or(Err(SearchError::AlreadySearching))
+    }
+
+    /// Publish our buddy pointer (see [`Kad::store_pointer`]).
+    pub async fn store_pointer(&self, tags: Vec<Tag>) -> Result<u32, SearchError> {
+        self.ask(|tx| Command::StorePointer(tags, tx))
             .await
             .unwrap_or(Err(SearchError::AlreadySearching))
     }
@@ -585,7 +615,18 @@ async fn run(
                         }
                         Err(e) => { let _ = tx.send(Err(e)); }
                     },
-                    Command::StoreSource(h, size, tags, tx) => match kad.store_source(h, size, tags, t) {
+                    Command::StorePointer(tags, tx) => match kad.store_pointer(tags, t) {
+                        Ok((id, out)) => {
+                            socket.send(out).await;
+                            let _ = tx.send(Ok(id));
+                        }
+                        Err(e) => { let _ = tx.send(Err(e)); }
+                    },
+                    Command::StoreSource(h, size, tags, marked, tx) => match if marked {
+                        kad.store_source_marked(h, size, tags, t)
+                    } else {
+                        kad.store_source(h, size, tags, t)
+                    } {
                         Ok((id, out)) => {
                             socket.send(out).await;
                             let _ = tx.send(Ok(id));

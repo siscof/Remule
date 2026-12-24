@@ -808,6 +808,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         },
         kad_strict_aich: conf_int(&conf, "/eMule/KadStrictAichPublishers").is_some_and(|v| v != 0),
         kad_node_protection: conf_int(&conf, "/eMule/KadNodeProtection").is_none_or(|v| v != 0),
+        kad_buddy_pointer: conf_int(&conf, "/eMule/KadBuddyPointer").is_none_or(|v| v != 0),
         remember_searches: conf_int(&conf, "/eMule/SearchHistoryEnabled").is_none_or(|v| v != 0),
         sleep_mode: crate::power::SleepMode::load(&conf),
         kad_udp_key: kad_udp_key(dir, &conf),

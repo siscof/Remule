@@ -70,7 +70,17 @@ pub enum SearchKind {
     StoreKeyword { files: Vec<(UInt128, Vec<Tag>)> },
     /// `STOREFILE`: publish ourselves as a source of the file. `tags` are
     /// the source tags; the file size is added for nodes of version 2 on.
-    StoreSource { tags: Vec<Tag>, size: u64 },
+    /// `marked`: the buddy pointer marker (`bpv`) goes too, to storers
+    /// whose receiver key we hold (aMule-org #2565).
+    StoreSource {
+        tags: Vec<Tag>,
+        size: u64,
+        marked: bool,
+    },
+    /// `STOREPOINTER` (aMule-org #2565): our buddy pointer, stored at our
+    /// user hash with every bit flipped, only to storers whose receiver
+    /// key we hold (others drop it); no size, as it names no file.
+    StorePointer { tags: Vec<Tag> },
     /// `STORENOTES`: publish our comment and rating of a file. `tags` are
     /// the note's tags; the file size is added for nodes of version 2 on.
     StoreNotes { tags: Vec<Tag>, size: u64 },
@@ -93,6 +103,7 @@ impl SearchKind {
             }
             SearchKind::StoreKeyword { .. }
             | SearchKind::StoreSource { .. }
+            | SearchKind::StorePointer { .. }
             | SearchKind::StoreNotes { .. }
             | SearchKind::FindBuddy => FindType::Store.into(),
         }
@@ -103,6 +114,7 @@ impl SearchKind {
             self,
             SearchKind::StoreKeyword { .. }
                 | SearchKind::StoreSource { .. }
+                | SearchKind::StorePointer { .. }
                 | SearchKind::StoreNotes { .. }
         )
     }
@@ -192,6 +204,10 @@ pub struct SourceResult {
     /// eMuleAI's `ip6`: the source's own IPv6 (`DecodeIPv6HexTag`: exactly
     /// 32 hex characters, or none).
     pub ipv6: Option<std::net::Ipv6Addr>,
+    /// The record carried `bpv` = [`POINTER_VERSION`] (aMule-org #2568,
+    /// the first `bpv` only, as a storer reads it): a pointer at
+    /// [`crate::node::pointer_key`] of the source names its current buddy.
+    pub pointer: bool,
 }
 
 /// `ConvertBuddyIdLayout`: eMule (and emule-qt, eMuleAI) write a buddy ID
@@ -569,6 +585,7 @@ impl Search {
             }
             SearchKind::StoreKeyword { .. }
             | SearchKind::StoreSource { .. }
+            | SearchKind::StorePointer { .. }
             | SearchKind::StoreNotes { .. } => {
                 if age_end < now {
                     return (true, Vec::new());
@@ -739,7 +756,9 @@ impl Search {
                         .min(STORE_KEYWORD_FILES)
                         .div_ceil(STORE_KEYWORD_PER_PACKET),
                 ),
-                SearchKind::StoreSource { .. } => b.source_stores.take(from.ip, now, 1),
+                SearchKind::StoreSource { .. } | SearchKind::StorePointer { .. } => {
+                    b.source_stores.take(from.ip, now, 1)
+                }
                 _ => true,
             };
             if !ok {
@@ -762,7 +781,7 @@ impl Search {
                     files,
                 }
             }
-            SearchKind::StoreSource { tags, size } => {
+            SearchKind::StoreSource { tags, size, marked } => {
                 let mut tags = tags.clone();
                 if from.version >= 2 {
                     tags.push(Tag::new(
@@ -770,9 +789,26 @@ impl Search {
                         TagValue::int(*size),
                     ));
                 }
+                // `SendsKadPointer`: a storer without our key drops it. A
+                // type 7 with no route but the pointer goes to none of
+                // those (aMule-org #2582).
+                if *marked && !from.udp_key.is_empty() {
+                    tags.push(pointer_tag());
+                } else if *marked && pointer_only(&tags) {
+                    return None;
+                }
                 Action::PublishSource {
                     to: from.clone(),
                     tags,
+                }
+            }
+            SearchKind::StorePointer { tags } => {
+                if from.udp_key.is_empty() {
+                    return None;
+                }
+                Action::PublishSource {
+                    to: from.clone(),
+                    tags: tags.clone(),
                 }
             }
             SearchKind::StoreNotes { tags, size } => {
@@ -1043,12 +1079,19 @@ pub fn source_result(answer: UInt128, tags: &[Tag]) -> Option<SourceResult> {
         buddy_id: None,
         crypt_options: 0,
         ipv6: None,
+        pointer: false,
     };
     let mut ip_seen = false;
+    let mut pointer_seen = false;
     for t in tags {
         let n = &t.name;
         let int = t.as_int().unwrap_or(0);
-        if n.is(tag::SOURCETYPE) {
+        if n.is(tag::BUDDYPOINTER) {
+            if !pointer_seen {
+                r.pointer = t.as_int() == Some(u64::from(POINTER_VERSION));
+            }
+            pointer_seen = true;
+        } else if n.is(tag::SOURCETYPE) {
             r.source_type = int as u8;
         } else if n.is(tag::SOURCEIP) {
             // The storer writes one, from the packet's address: another is
@@ -1086,10 +1129,11 @@ pub fn source_result(answer: UInt128, tags: &[Tag]) -> Option<SourceResult> {
             }
         }
     }
-    // Type 7: "reach me by the routes in my tags", here `ip6`.
+    // Type 7: "reach me by the routes in my tags", here `ip6` or the
+    // buddy pointer route (aMule-org #2582).
     match r.source_type {
         1 | 3 | 4 | 5 | 6 => Some(r),
-        7 if r.ipv6.is_some() && r.tcp_port != 0 => Some(r),
+        7 if (r.ipv6.is_some() || r.pointer) && r.tcp_port != 0 => Some(r),
         _ => None,
     }
 }
@@ -1100,9 +1144,67 @@ pub fn keyword_target(word: &str) -> UInt128 {
     UInt128::from_be_bytes(Md4::digest(word.as_bytes()).into())
 }
 
+/// A type 7 record with no `ip6`: the buddy pointer is its only route
+/// (`EKadSourcePublish::PointerOnly`, aMule-org #2582).
+fn pointer_only(tags: &[Tag]) -> bool {
+    let type7 = tags
+        .iter()
+        .any(|t| t.name.is(tag::SOURCETYPE) && t.as_int() == Some(7));
+    type7 && !tags.iter().any(|t| t.name.is(tag::IPV6))
+}
+
+/// `KAD_POINTER_VERSION`
+pub const POINTER_VERSION: u8 = 1;
+
+/// `TAG_BUDDYPOINTER`, our version.
+pub fn pointer_tag() -> Tag {
+    Tag::new(
+        TagName::Str(ed2k_types::tags::kad::BUDDYPOINTER.to_vec()),
+        TagValue::U8(POINTER_VERSION),
+    )
+}
+
 #[cfg(test)]
 mod more_tests {
     use super::*;
+
+    /// A record with `bpv` = 1 is marked (aMule-org #2568); only the first
+    /// `bpv` counts, as for a storer. Our pointer reads back as a type 3
+    /// record naming our buddy.
+    #[test]
+    fn a_buddy_pointer_marks_its_record() {
+        let buddy = std::net::SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4672);
+        let id = UInt128::new(0x0102_0304);
+        let mut tags = crate::node::pointer_publish_tags(4662, 0x01, buddy, id);
+        tags.push(Tag::new(
+            TagName::Str(tag::SOURCEIP.to_vec()),
+            TagValue::U32(0xCB00_7132),
+        ));
+        let user = UInt128::new(9);
+        let r = source_result(user, &tags).unwrap();
+        assert!(r.pointer);
+        assert_eq!(r.source_type, 3);
+        assert_eq!(r.ip, Ipv4Addr::new(203, 0, 113, 50));
+        assert_eq!(
+            (r.buddy_ip, r.buddy_port, r.buddy_id),
+            (*buddy.ip(), 4672, Some(id))
+        );
+        let bpv = |v| Tag::new(TagName::Str(tag::BUDDYPOINTER.to_vec()), TagValue::U8(v));
+        let mut other = tags.clone();
+        other.retain(|t| !t.name.is(tag::BUDDYPOINTER));
+        assert!(!source_result(user, &other).unwrap().pointer);
+        other.insert(0, bpv(2));
+        other.push(bpv(1));
+        assert!(
+            !source_result(user, &other).unwrap().pointer,
+            "the first bpv counts"
+        );
+        // A type 7 with no `ip6` is kept for its pointer route (#2582).
+        let mut t7 = crate::node::ipv6_only_source_publish_tags(4662, 0);
+        assert!(source_result(user, &t7).is_none());
+        t7.push(pointer_tag());
+        assert!(source_result(user, &t7).is_some_and(|r| r.pointer && r.source_type == 7));
+    }
 
     fn contact(n: u8) -> Contact {
         Contact::new(
@@ -1115,6 +1217,69 @@ mod more_tests {
             true,
             0,
         )
+    }
+
+    /// Our buddy pointer, and the marker on our records, go only to
+    /// storers whose receiver key we hold (aMule-org #2565).
+    #[test]
+    fn the_pointer_and_its_marker_go_only_to_keyed_storers() {
+        let mut keyed = contact(2);
+        keyed.udp_key = UdpKey::new(0x1234, 0x0A00_0001);
+        let plain = contact(3);
+        let tags_of = |a: Option<Action>| match a {
+            Some(Action::PublishSource { tags, .. }) => Some(tags),
+            _ => None,
+        };
+        let has_bpv = |t: &[Tag]| {
+            t.iter()
+                .any(|x| x.name.is(ed2k_types::tags::kad::BUDDYPOINTER))
+        };
+        let mut p = Search::new(
+            1,
+            SearchKind::StorePointer {
+                tags: vec![pointer_tag()],
+            },
+            UInt128::new(0),
+            0,
+        );
+        assert!(tags_of(p.store_to(&keyed)).is_some());
+        assert!(tags_of(p.store_to(&plain)).is_none());
+        let mut s = Search::new(
+            2,
+            SearchKind::StoreSource {
+                tags: Vec::new(),
+                size: 10,
+                marked: true,
+            },
+            UInt128::new(0),
+            0,
+        );
+        assert!(has_bpv(&tags_of(s.store_to(&keyed)).unwrap()));
+        assert!(!has_bpv(&tags_of(s.store_to(&plain)).unwrap()));
+        // A type 7 with only the pointer route goes to keyed storers only;
+        // with our `ip6`, to every storer, `bpv` to the keyed (#2582).
+        let type7 = |ip6: bool| {
+            let mut t = crate::node::ipv6_only_source_publish_tags(4662, 0);
+            if ip6 {
+                t.push(crate::node::ipv6_tag("2a00:1::5".parse().unwrap()));
+            }
+            Search::new(
+                3,
+                SearchKind::StoreSource {
+                    tags: t,
+                    size: 10,
+                    marked: true,
+                },
+                UInt128::new(0),
+                0,
+            )
+        };
+        let mut alone = type7(false);
+        assert!(has_bpv(&tags_of(alone.store_to(&keyed)).unwrap()));
+        assert!(tags_of(alone.store_to(&plain)).is_none());
+        let mut v6 = type7(true);
+        assert!(has_bpv(&tags_of(v6.store_to(&keyed)).unwrap()));
+        assert!(!has_bpv(&tags_of(v6.store_to(&plain)).unwrap()));
     }
 
     /// The buddy hunt passes over a node whose buddy connection failed in
@@ -1164,6 +1329,7 @@ mod more_tests {
         let kind = SearchKind::StoreSource {
             tags: Vec::new(),
             size: 1,
+            marked: false,
         };
         let mut s = Search::new(1, kind, UInt128::new(0), 0);
         s.add_seeds(&routing, (1..=12).map(contact));
@@ -1269,6 +1435,7 @@ mod more_tests {
             SearchKind::StoreSource {
                 tags: Vec::new(),
                 size: 1,
+                marked: false,
             },
             UInt128::new(0),
             100,

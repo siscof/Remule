@@ -30,6 +30,14 @@ pub enum SourceRoute {
     /// IPv6: they dial that (type 7, aMule-org #1952, #2540). Not
     /// published without one.
     Ipv6Only,
+    /// Firewalled with no buddy and no IPv6, the buddy pointer on
+    /// (`EKadSourcePublish::PointerOnly`, aMule-org #2582): type 7 with
+    /// only the pointer route, `bpv`, to storers whose key we hold. A
+    /// downloader that reads it looks up our pointer, which names our next
+    /// buddy as soon as we have one. It only fills files with no live
+    /// record that has the pointer route; keywords and notes are not
+    /// published on it.
+    PointerOnly,
 }
 use ed2k_kad::search::keyword_target;
 use ed2k_server::offer_files::{Advertisement, Publication};
@@ -208,12 +216,16 @@ pub enum KadPublish {
         target: UInt128,
         files: Vec<(UInt128, Vec<Tag>)>,
     },
-    /// Publish ourselves as a source of the file.
+    /// Publish ourselves as a source of the file; `marked`: with the
+    /// buddy pointer marker for keyed storers (aMule-org #2565).
     Source {
         hash: Md4Hash,
         size: u64,
         tags: Vec<Tag>,
+        marked: bool,
     },
+    /// Publish our buddy pointer (`STOREPOINTER`, aMule-org #2565).
+    Pointer { tags: Vec<Tag> },
     /// Publish our comment and rating of the file.
     Notes {
         hash: Md4Hash,
@@ -276,6 +288,16 @@ pub struct Publisher {
     /// The buddy each acknowledged publish named (`m_kadSrcAckBuddyIP`):
     /// not saved, so none after a restart.
     ack_buddy: HashMap<Md4Hash, Option<std::net::SocketAddrV4>>,
+    /// When each file's last acknowledged publish carrying `bpv` started
+    /// (`m_kadSrcAckMarked`, aMule-org #2582): not saved either.
+    ack_marked: HashMap<Md4Hash, u64>,
+    /// `/eMule/KadBuddyPointer` (on by default): our buddy pointer, and
+    /// the marker on our buddy records.
+    pub buddy_pointer: bool,
+    pointer: PointerState,
+    /// The pointer publish running, by Kad search ID.
+    pointer_store: Option<u32>,
+    pointer_started_at: u64,
     /// Offered to the server on this connection (`GetPublishedED2K`).
     offered: HashSet<Md4Hash>,
     /// Of those, the ones offered as incomplete (a download's parts): when
@@ -343,6 +365,18 @@ pub struct PublishStats {
     pub kad_published_well: u64,
 }
 
+/// `KAD_POINTER_RETRY_SECONDS`: a pointer no storer took is tried again
+/// this soon.
+pub const POINTER_RETRY: u64 = 600;
+
+/// Our buddy pointer's schedule (`SKadPointerState`): the buddy it names
+/// and when it is due again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PointerState {
+    pub buddy: Option<std::net::SocketAddrV4>,
+    pub next_due: u64,
+}
+
 /// A source publish running: its file, when it started, and the buddy
 /// its records named.
 #[derive(Debug, Clone, Copy)]
@@ -350,6 +384,8 @@ struct SourceStore {
     file: Md4Hash,
     started: u64,
     buddy: Option<std::net::SocketAddrV4>,
+    /// It carried `bpv` to the storers whose key we hold.
+    marked: bool,
 }
 
 /// The buddy a source record names on `route`, if any.
@@ -386,6 +422,7 @@ impl Publisher {
         Publisher {
             max_source_slots: SOURCE_SLOTS.1,
             max_keyword_slots: KEYWORD_SLOTS.1,
+            buddy_pointer: true,
             ..Default::default()
         }
     }
@@ -443,19 +480,30 @@ impl Publisher {
         }
     }
 
+    /// The pointer publish started as search `id`.
+    pub fn kad_pointer_started(&mut self, id: u32) {
+        self.pointer_store = Some(id);
+    }
+
+    /// Our buddy pointer's schedule.
+    pub fn pointer_state(&self) -> PointerState {
+        self.pointer
+    }
+
     /// How we publish ourselves as a source now (`CurrentKadSourceRoute`).
     pub fn set_route(&mut self, route: Option<SourceRoute>) {
         self.route_now = route;
     }
 
     /// The Kad source publish of `file` started as search `id`.
-    pub fn kad_store_started(&mut self, id: u32, file: Md4Hash, now: u64) {
+    pub fn kad_store_started(&mut self, id: u32, file: Md4Hash, marked: bool, now: u64) {
         self.source_stores.insert(
             id,
             SourceStore {
                 file,
                 started: now,
                 buddy: route_buddy(self.route_now),
+                marked,
             },
         );
     }
@@ -471,6 +519,15 @@ impl Publisher {
         acked: u32,
         shared: &mut SharedFiles,
     ) -> bool {
+        if self.pointer_store == Some(id) {
+            // `KadPointerFinished`: none took it, again soon.
+            self.pointer_store = None;
+            if acked == 0 {
+                let soon = self.pointer_started_at + POINTER_RETRY;
+                self.pointer.next_due = self.pointer.next_due.min(soon);
+            }
+            return true;
+        }
         let Some(s) = self.source_stores.remove(&id) else {
             return false;
         };
@@ -481,6 +538,11 @@ impl Publisher {
                 f.kad_src_ack_time = s.started as u32;
                 f.kad_src_ack_nodes = acked;
                 self.ack_buddy.insert(s.file, s.buddy);
+            }
+            if s.marked {
+                self.ack_marked.insert(s.file, s.started);
+            } else {
+                self.ack_marked.remove(&s.file);
             }
         }
         true
@@ -925,6 +987,13 @@ impl Publisher {
             self.max_keyword_slots,
         );
         let kw_starts = starts_now(kw_slots, running.0, KEYWORD_SLOTS_PER_START);
+        // `PublishesKadKeywords`: not on the pointer alone, which only
+        // keeps our source records from going stale (aMule-org #2582).
+        let kw_starts = if route == SourceRoute::PointerOnly {
+            0
+        } else {
+            kw_starts
+        };
         if kw_starts > 0 && now >= self.next_keyword_time {
             self.next_keyword_time = now + PUBLISH_INTERVAL;
             for _ in 0..kw_starts {
@@ -1002,11 +1071,53 @@ impl Publisher {
                 let t = times.get(h).copied().unwrap_or(0);
                 t.max(p.partial_next_source.get(h).copied().unwrap_or(0))
             };
+            let mut src_starts = src_starts;
+            // `IsKadPointerDue`: through a buddy, at once when it is not
+            // the one the pointer names, else every 5 hours; in a source
+            // slot, ahead of the next file. Without a buddy nothing goes
+            // and the last pointer expires on its storers.
+            if let SourceRoute::Buddy { at, id } = route {
+                if self.buddy_pointer
+                    && (self.pointer.buddy != Some(at) || now >= self.pointer.next_due)
+                {
+                    self.pointer = PointerState {
+                        buddy: Some(at),
+                        next_due: now + SOURCE_REPUBLISH,
+                    };
+                    self.pointer_started_at = now;
+                    out.push(KadPublish::Pointer {
+                        tags: ed2k_kad::node::pointer_publish_tags(tcp_port, crypt_options, at, id),
+                    });
+                    src_starts -= 1;
+                }
+            }
             for _ in 0..src_starts {
                 let Some(hash) = self.pick_source(&set, &time, now) else {
                     break;
                 };
                 let first = time(self, &hash) == 0;
+                // `IsKadSourceFillDue` (aMule-org #2582): without a buddy,
+                // type 7 only fills. A file whose record with the pointer
+                // route is still live leads to us through it: it is not
+                // republished before that record expires.
+                let marked_until = self
+                    .ack_marked
+                    .get(&hash)
+                    .map(|&t| t + SOURCE_REPUBLISH)
+                    .filter(|&until| route == SourceRoute::PointerOnly && now < until);
+                if let Some(until) = marked_until {
+                    match shared.get_mut(&hash) {
+                        Some(f) => {
+                            f.kad_last_publish_src = f.kad_last_publish_src.max(until as u32);
+                        }
+                        None => {
+                            let next = self.partial_next_source.entry(hash).or_insert(0);
+                            *next = (*next).max(until);
+                        }
+                    }
+                    self.source_due.add(until, hash);
+                    continue;
+                }
                 let due = match shared.get_mut(&hash) {
                     // `PublishSrc` / `CanPublishSource`.
                     Some(f) if u64::from(f.kad_last_publish_src) <= now => {
@@ -1049,6 +1160,10 @@ impl Publisher {
                                 ipv6_only_source_publish_tags(tcp_port, crypt_options)
                             }
                             SourceRoute::Ipv6Only => continue,
+                            SourceRoute::PointerOnly if self.buddy_pointer => {
+                                ipv6_only_source_publish_tags(tcp_port, crypt_options)
+                            }
+                            SourceRoute::PointerOnly => continue,
                         };
                         // eMuleAI's `ip6`, with every kind of record.
                         if let Some(a) = self.ipv6 {
@@ -1056,7 +1171,21 @@ impl Publisher {
                         }
                         // `DecideKadSourcePublish`: firewalled, as reached
                         // through our buddy.
-                        out.push(KadPublish::Source { hash, size, tags });
+                        // `Type7CarriesKadPointer`: the pointer route on
+                        // type 7 too, with our IPv6 or alone (#2582).
+                        let marked = self.buddy_pointer
+                            && matches!(
+                                route,
+                                SourceRoute::Buddy { .. }
+                                    | SourceRoute::Ipv6Only
+                                    | SourceRoute::PointerOnly
+                            );
+                        out.push(KadPublish::Source {
+                            hash,
+                            size,
+                            tags,
+                            marked,
+                        });
                     }
                 }
             }

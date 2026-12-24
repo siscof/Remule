@@ -65,6 +65,7 @@ pub mod natt_stats;
 /// `ED2KLinks`, read by the client (kept here under its old path).
 pub use ed2k_formats::links_file;
 pub mod onlinesig;
+pub mod pcp;
 pub mod pinhole;
 pub mod power;
 pub mod prefs;

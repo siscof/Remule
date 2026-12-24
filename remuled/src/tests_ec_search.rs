@@ -1608,7 +1608,7 @@ async fn remule_gui_s_preferences_against_a_running_daemon() {
         let net = c.network_prefs().unwrap();
         assert!(net.bind_address.is_empty() && !net.proxy);
         assert_eq!((net.proxy_port, net.upnp_tcp_port), (1080, 50000));
-        assert!(net.upnp_available);
+        assert!(net.upnp_available && net.pcp_available);
         let mut net2 = net.clone();
         net2.proxy = true;
         net2.proxy_type = 2;

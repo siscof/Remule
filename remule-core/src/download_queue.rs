@@ -960,6 +960,10 @@ pub enum Report {
     /// free again: Kad makes buddy offers only while one is
     /// ([`crate::buddy`], aMule-org #2457).
     BuddySlotsFull(bool),
+    /// Every buddy slot not kept for NAT-T nodes is taken (`true`), or one
+    /// is free again: Kad offers then only to a node whose request declares
+    /// a NAT-T transport (aMule-org #2608).
+    BuddyOpenSlotsFull(bool),
     /// A peer we upload to asked for other sources of `file` (SX1 when
     /// `version` is 0): [`DownloadQueue::answer_sources`] answers it.
     SourcesWanted {

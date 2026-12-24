@@ -467,6 +467,9 @@ pub struct Kad {
     /// We are some firewalled node's buddy (`GetBuddyStatus() ==
     /// Connected`): no more offers. The application keeps it.
     pub serving_buddy: bool,
+    /// Every buddy slot not kept for NAT-T nodes is taken: only a request
+    /// declaring a NAT-T transport is offered one (aMule-org #2608).
+    pub buddy_open_slots_full: bool,
     /// The addresses we serve as a buddy or have offered to, the node at
     /// each (`EIncomingBuddy::SameIP`), and whether we serve it (a keyed
     /// `0x51` of a served node is a refresh). The application keeps it.
@@ -546,6 +549,7 @@ impl Kad {
             wire: Vec::new(),
             challenges: Vec::new(),
             serving_buddy: false,
+            buddy_open_slots_full: false,
             buddy_ips: Vec::new(),
             // The first buddy search waits five minutes, so that a
             // firewalled answer is not a false one.
@@ -2170,7 +2174,8 @@ impl Kad {
                 if connect_options.unwrap_or(0) & 0xC0 != 0 {
                     self.stats.buddy.requests_natt += 1;
                 }
-                if self.serving_buddy {
+                let natt = connect_options.unwrap_or(0) & 0xC0 != 0;
+                if self.serving_buddy || (self.buddy_open_slots_full && !natt) {
                     self.stats.buddy.requests_refused_full += 1;
                     return;
                 }

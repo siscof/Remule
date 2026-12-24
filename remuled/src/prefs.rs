@@ -2310,6 +2310,17 @@ impl PrefStore {
                         Val::I(DEFAULT_TCP_PORT.into())
                     }
                     (EC_TAG_CONN_SLOT_ALLOCATION, Val::I(n)) => Val::I(n.max(1)),
+                    // `IsIPv6BindAddress` (aMule-org #2776): the setting
+                    // takes an IPv4 address or a host name.
+                    (EC_TAG_CONN_BIND_ADDRESS, Val::S(a))
+                        if remule_net::egress::is_ipv6_bind_address(&a) =>
+                    {
+                        warn!(
+                            "Ignoring {a} for \"Bind local address to IP\": it takes an IPv4 \
+                             address or a host name, not an IPv6 address."
+                        );
+                        continue;
+                    }
                     // `SetSourceReaskTime`, `SetKadSourceReaskTime`: whole
                     // minutes within their ranges.
                     (EC_TAG_CORETW_SOURCE_REASK_MS, Val::I(ms)) => {

@@ -94,13 +94,22 @@ impl PartialEq for ProxySetting {
 
 impl Eq for ProxySetting {}
 
+/// `IsIPv6BindAddress` (aMule-org #2776): whether a "Bind local address to
+/// IP" value is an IPv6 address, which the setting cannot hold. Every IPv6
+/// address has a colon, and no IPv4 address or host name does.
+pub fn is_ipv6_bind_address(text: &str) -> bool {
+    text.contains(':')
+}
+
 /// A bind to the interface failed since the last that worked: warn once.
 static BIND_FAILING: AtomicBool = AtomicBool::new(false);
 
 impl Egress {
     /// `/eMule/Address` as `amule.conf` has it: empty for every address;
     /// one that is not an IPv4 address is taken as none, with the warning
-    /// aMule gives (`Could not bind ports to the specified address`).
+    /// aMule gives (`Could not bind ports to the specified address`), or for
+    /// an IPv6 address ([`is_ipv6_bind_address`]) that the setting takes
+    /// IPv4 only (aMule-org #2776). Either keeps IPv6 off (`P2PBindAddress`).
     pub fn from_conf(address: &str) -> (Egress, Option<String>) {
         let a = address.trim();
         if a.is_empty() {
@@ -113,6 +122,13 @@ impl Egress {
                     ..Egress::default()
                 },
                 None,
+            ),
+            _ if is_ipv6_bind_address(a) => (
+                Egress::default(),
+                Some(format!(
+                    "Could not bind ports to {a}: \"Bind local address to IP\" takes an IPv4 \
+                     address only. Listening on all IPv4 addresses, without IPv6."
+                )),
             ),
             _ => (
                 Egress::default(),
@@ -713,6 +729,11 @@ mod tests {
 
     #[test]
     fn the_address_is_read_as_amule_reads_it() {
+        // aMule-org #2776: an IPv6 address is named as one.
+        let (e, warn) = Egress::from_conf("2001:db8::10");
+        assert_eq!(e, Egress::default());
+        assert!(warn.unwrap().contains("takes an IPv4 address only"));
+        assert!(is_ipv6_bind_address("[::1]") && !is_ipv6_bind_address("host.example"));
         assert_eq!(Egress::from_conf(""), (Egress::default(), None));
         assert_eq!(Egress::from_conf("  "), (Egress::default(), None));
         let (e, warn) = Egress::from_conf("127.0.0.1");

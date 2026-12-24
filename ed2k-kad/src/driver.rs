@@ -101,6 +101,7 @@ enum Command {
     /// Whether the lookup may be widened again; None when it is gone.
     RequestMore(u32, oneshot::Sender<Option<bool>>),
     ServingBuddy(bool),
+    BuddyOpenSlotsFull(bool),
     BuddyIps(Vec<(Ipv4Addr, Md4Hash, bool)>),
     BuddyFailed(Ipv4Addr),
     FilterLan(bool),
@@ -326,6 +327,13 @@ impl KadHandle {
     /// We serve a buddy (or no longer): Kad offers no more while we do.
     pub async fn set_serving_buddy(&self, serving: bool) {
         let _ = self.cmd.send(Command::ServingBuddy(serving)).await;
+    }
+
+    /// Every buddy slot not kept for NAT-T nodes is taken (or one is free
+    /// again): Kad offers only to a node declaring a NAT-T transport while
+    /// they are (aMule-org #2608).
+    pub async fn set_buddy_open_slots_full(&self, full: bool) {
+        let _ = self.cmd.send(Command::BuddyOpenSlotsFull(full)).await;
     }
 
     /// The addresses we serve as a buddy or have offered to, and the node
@@ -588,6 +596,7 @@ async fn run(
                         socket.send(vec![d]).await;
                     }
                     Command::ServingBuddy(serving) => kad.serving_buddy = serving,
+                    Command::BuddyOpenSlotsFull(full) => kad.buddy_open_slots_full = full,
                     Command::BuddyIps(ips) => kad.buddy_ips = ips,
                     Command::BuddyFailed(ip) => kad.buddy_failed(ip, t),
                     Command::FilterLan(on) => kad.routing.filter_lan = on,

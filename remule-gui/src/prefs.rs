@@ -333,7 +333,15 @@ fn text(ui: &mut Ui, label: &str, v: &mut String, hint: &str) {
 /// The Network page's fields: binding, UPnP, the proxy.
 pub fn network_fields(ui: &mut Ui, n: &mut NetworkPrefs, password: &mut String) {
     egui::Grid::new("prefs_bind").num_columns(3).show(ui, |ui| {
-        text(ui, "Bind to address", &mut n.bind_address, "empty: all");
+        text(
+            ui,
+            "Bind to address",
+            &mut n.bind_address,
+            "IPv4 or host name; empty: all",
+        );
+        // aMule-org #2776: an IPv4 address or a host name, never an IPv6
+        // one, so no colon or bracket is taken, typed or pasted.
+        n.bind_address.retain(|c| !matches!(c, ':' | '[' | ']'));
         text(ui, "…or interface", &mut n.bind_interface, "empty: any");
     });
     ui.separator();

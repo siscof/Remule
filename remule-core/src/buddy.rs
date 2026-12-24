@@ -393,6 +393,8 @@ pub struct Buddies {
     max_served: usize,
     /// What Kad was last told: no more offers.
     reported_full: bool,
+    /// What [`Report::BuddyOpenSlotsFull`] last said.
+    reported_open_full: bool,
     /// What Kad was last told: the addresses served or offered to.
     reported_ips: Vec<(Ipv4Addr, Md4Hash, bool)>,
     /// When each sender last had a callback request passed on to each
@@ -488,6 +490,7 @@ impl Buddies {
             served: Vec::new(),
             max_served: DEFAULT_MAX_SERVED,
             reported_full: false,
+            reported_open_full: false,
             reported_ips: Vec::new(),
             callback_asks: Default::default(),
             expected: Vec::new(),
@@ -609,6 +612,34 @@ impl Buddies {
         self.served.len() >= self.max_served
     }
 
+    /// `ReservedNatTSlots` (aMule-org #2608): a third of the slots, rounded
+    /// down, kept for nodes that declared a NAT-T transport in their buddy
+    /// request, since we relay the Kad rendezvous they need.
+    pub fn reserved_natt_slots(&self) -> usize {
+        self.max_served / 3
+    }
+
+    /// `AdmitsServedBuddy` (aMule-org #2608): whether one more node fits, a
+    /// NAT-T one (`natt`) in any free slot, another only in a free slot
+    /// that is not kept for NAT-T nodes. No node we serve is dropped for it.
+    pub fn admits(&self, natt: bool) -> bool {
+        let (served, limit) = (self.served.len(), self.max_served);
+        if served >= limit {
+            return false;
+        }
+        if natt {
+            return true;
+        }
+        let reserved = self.reserved_natt_slots().min(limit);
+        let natt_served = self
+            .served
+            .iter()
+            .filter(|(l, _)| l.transports & ed2k_peer::natt::transport::MASK != 0)
+            .count();
+        let open_used = (served - natt_served) + natt_served.saturating_sub(reserved);
+        open_used < limit - reserved
+    }
+
     /// How many firewalled nodes we serve at once, at least one
     /// ([`effective_served_limit`]). Links past a lowered limit stay until
     /// they end.
@@ -624,6 +655,11 @@ impl Buddies {
         if full != self.reported_full {
             self.reported_full = full;
             out.push(Action::Report(Report::BuddySlotsFull(full)));
+        }
+        let open_full = !full && !self.admits(false);
+        if open_full != self.reported_open_full {
+            self.reported_open_full = open_full;
+            out.push(Action::Report(Report::BuddyOpenSlotsFull(open_full)));
         }
         let ips = self.taken_ips();
         if ips != self.reported_ips {
@@ -725,7 +761,7 @@ impl Buddies {
         self.expected.retain(|e| e.user_hash != user_hash);
         let ip_taken = self.served.iter().any(|(l, _)| *l.addr.ip() == ip)
             || self.expected.iter().any(|e| e.ip == ip);
-        if !ip_taken && !self.serving() {
+        if !ip_taken && self.admits(transports & ed2k_peer::natt::transport::MASK != 0) {
             // Capped, as a forged request costs one UDP packet: the
             // oldest goes (`EvictOldestBuddyOffer`).
             if self.expected.len() >= self.max_served {
@@ -823,12 +859,13 @@ impl Buddies {
     /// (aMule-org #2457): it is served as any other peer.
     pub fn wants_incoming(&self, hello: &Hello, ip: Ipv4Addr, now: Instant) -> bool {
         hello.id < 0x0100_0000
-            && self.served.len() < self.max_served
             && !self.served.iter().any(|(l, _)| *l.addr.ip() == ip)
-            && self
-                .expected
-                .iter()
-                .any(|e| e.user_hash == hello.user_hash && e.ip == ip && e.until > now)
+            && self.expected.iter().any(|e| {
+                e.user_hash == hello.user_hash
+                    && e.ip == ip
+                    && e.until > now
+                    && self.admits(e.transports & ed2k_peer::natt::transport::MASK != 0)
+            })
     }
 
     /// The node we expected connected (`KS_INCOMING_BUDDY` to

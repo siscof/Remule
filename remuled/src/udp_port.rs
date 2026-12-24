@@ -132,7 +132,7 @@ type ReceiveShared = (
     ServerKey,
     (Watched, SenderKeys),
     QuicIn,
-    V6In,
+    (V6In, V6CryptPing),
 );
 
 type KadIn = Arc<Mutex<Option<mpsc::Sender<(SocketAddrV4, Vec<u8>)>>>>;
@@ -181,12 +181,17 @@ pub struct UdpPort {
     egress: remule_net::Egress,
     pin: Option<remule_net::udp6::PinnedSend>,
     v6_in: V6In,
+    v6_crypt: V6CryptPing,
     pub port: u16,
 }
 
 /// Where the NAT-T datagrams that come from IPv6 peers (a punch, CAPS, a
 /// failure frame), opened, go: (sender, the datagram, whether obfuscated).
 pub type V6In = Arc<Mutex<Option<mpsc::UnboundedSender<(std::net::SocketAddrV6, Vec<u8>, bool)>>>>;
+
+/// The crypt ping in flight to our server's IPv6 (aMule-org #2903): where
+/// it went and its challenge, which keys the answer.
+type V6CryptPing = Arc<Mutex<Option<(std::net::SocketAddrV6, u32)>>>;
 
 impl Drop for UdpPort {
     fn drop(&mut self) {
@@ -382,6 +387,7 @@ impl UdpPort {
         let sender_keys: SenderKeys = Arc::default();
         let quic: QuicIn = Arc::default();
         let v6_in: V6In = Arc::default();
+        let v6_crypt: V6CryptPing = Arc::default();
         // Pinning the source needs the dual-stack socket.
         let pin = if ipv6 {
             remule_net::udp6::PinnedSend::new(&socket).ok()
@@ -402,7 +408,7 @@ impl UdpPort {
                 server_key.clone(),
                 (watched.clone(), sender_keys.clone()),
                 quic.clone(),
-                v6_in.clone(),
+                (v6_in.clone(), v6_crypt.clone()),
             ),
         ));
         Ok(UdpPort {
@@ -421,6 +427,7 @@ impl UdpPort {
             egress: egress.clone(),
             pin,
             v6_in,
+            v6_crypt,
             port,
         })
     }
@@ -431,6 +438,14 @@ impl UdpPort {
         tx: Option<mpsc::UnboundedSender<(std::net::SocketAddrV6, Vec<u8>, bool)>>,
     ) {
         *self.v6_in.lock().unwrap_or_else(|e| e.into_inner()) = tx;
+    }
+
+    /// The crypt ping to our server's IPv6 that went to `to` with
+    /// `challenge` (aMule-org #2903): its answer, from there and keyed with
+    /// the challenge, is opened and told as an obfuscated `0x97`. `None`
+    /// once it is answered, or none is in flight.
+    pub fn expect_v6_crypt_answer(&self, ping: Option<(std::net::SocketAddrV6, u32)>) {
+        *self.v6_crypt.lock().unwrap_or_else(|e| e.into_inner()) = ping;
     }
 
     /// `NatTSourceIPv6`: the IPv6 our NAT-T datagrams leave from and are
@@ -664,7 +679,7 @@ async fn receive(
     kad_in: KadIn,
     trace: bool,
     overhead: Arc<Overhead>,
-    (bans, utp, server_key, (watched, sender_keys), quic, v6_in): ReceiveShared,
+    (bans, utp, server_key, (watched, sender_keys), quic, (v6_in, v6_crypt)): ReceiveShared,
 ) {
     let mut buf = vec![0u8; 16384];
     loop {
@@ -689,7 +704,21 @@ async fn receive(
                 if bans.is_banned(std::net::IpAddr::V6(*from6.ip()), std::time::Instant::now()) {
                     continue;
                 }
+                // `AcceptsObfuscatedStatusSourceOverIPv6` (aMule-org #2903):
+                // our server's answer to the crypt ping, from where it went,
+                // keyed with its challenge.
+                let status_res = [
+                    Protocol::Edonkey as u8,
+                    u8::from(ed2k_types::ed2k::server_udp::Opcode::GlobServStatRes),
+                ];
+                let crypt_answer = v6_crypt
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .filter(|(to, _)| *to == from6)
+                    .and_then(|(_, c)| udp::decrypt_server(datagram, c))
+                    .filter(|p| p.get(..2) == Some(&status_res[..]));
                 let (plain, obfuscated) = match datagram.first() {
+                    _ if crypt_answer.is_some() => (crypt_answer.unwrap_or_default(), true),
                     Some(&b) if b == natt::PROTOCOL || b == Protocol::Emule as u8 => {
                         (datagram.to_vec(), false)
                     }

@@ -4610,8 +4610,8 @@ fn a_refused_server_callback_gives_up_its_source() {
 
 /// `ProcessCallbackRequested`: a HighID's `OP_CALLBACKREQUESTED` is dialled
 /// with the hash and crypt options it came with, plainly without a hash,
-/// and not at all to a port 0, a banned IP, or plainly while obfuscation
-/// is required.
+/// and not at all to a port 0, a banned IP, an address no source could
+/// have, or plainly while obfuscation is required.
 #[test]
 fn a_servers_callback_request_is_dialled() {
     use crate::downloader::server_callback;
@@ -4629,6 +4629,29 @@ fn a_servers_callback_request_is_dialled() {
     );
     let zero: SocketAddr = "203.0.113.4:0".parse().unwrap();
     assert_eq!(server_callback(&q, zero, Some(hash), 0x03, now), None);
+    // aMule-org #1864: no address a source could not have, loopback and
+    // LAN ones while those are filtered.
+    let mut c = config(&dir);
+    c.filter_lan = true;
+    let q = DownloadQueue::new(c);
+    for bad in [
+        "127.0.0.1:4662",
+        "192.168.1.5:4662",
+        "0.1.2.3:4662",
+        "224.0.0.9:4662",
+    ] {
+        let bad: SocketAddr = bad.parse().unwrap();
+        assert_eq!(
+            server_callback(&q, bad, Some(hash), 0x03, now),
+            None,
+            "{bad}"
+        );
+    }
+    let mut c = config(&dir);
+    c.filter_lan = false;
+    let lan = DownloadQueue::new(c);
+    let home: SocketAddr = "192.168.1.5:4662".parse().unwrap();
+    assert!(server_callback(&lan, home, Some(hash), 0x03, now).is_some());
     let mut c = config(&dir);
     c.obfuscation.required = true;
     let q = DownloadQueue::new(c);

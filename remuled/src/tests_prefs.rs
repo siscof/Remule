@@ -1559,6 +1559,26 @@ fn the_ipv6_preferences() {
     assert_eq!(conn(&s).child_int(EC_TAG_CONN_ADDRESS_FAMILIES), 0);
     set1(&mut s, Tag::int(EC_TAG_CONN_ADDRESS_FAMILIES, 4));
     assert_eq!(conn(&s).child_int(EC_TAG_CONN_ADDRESS_FAMILIES), 0);
+    // aMule-org #2776: an IPv6 bind address is not stored; an IPv4 one or a
+    // host name is.
+    set1(&mut s, Tag::string(EC_TAG_CONN_BIND_ADDRESS, "192.0.2.7"));
+    set1(
+        &mut s,
+        Tag::string(EC_TAG_CONN_BIND_ADDRESS, "2001:db8::10"),
+    );
+    assert_eq!(
+        conn(&s)
+            .child(EC_TAG_CONN_BIND_ADDRESS)
+            .map(Tag::as_str)
+            .as_deref(),
+        Some("192.0.2.7")
+    );
+    assert_eq!(conf(&d.0).get("/eMule/Address"), Some("192.0.2.7"));
+    set1(
+        &mut s,
+        Tag::string(EC_TAG_CONN_BIND_ADDRESS, "host.example"),
+    );
+    assert_eq!(conf(&d.0).get("/eMule/Address"), Some("host.example"));
     // The old switch, read as Always.
     let old = store(&d.0, "[eMule]\nAdvertiseIPv6=1\n");
     assert_eq!(conn(&old).child_int(EC_TAG_CONN_ADVERTISE_IPV6_MODE), 1);

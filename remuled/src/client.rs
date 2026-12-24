@@ -375,6 +375,7 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         | Report::KadFirewallAck { .. }
         | Report::UdpCheckEnded { .. }
         | Report::BuddySlotsFull(_)
+        | Report::BuddyOpenSlotsFull(_)
         | Report::BuddyIpsTaken(_)
         | Report::SourcesWanted { .. }
         | Report::PublicIpAgreed(_)
@@ -2211,6 +2212,12 @@ pub async fn run(
                         our_id = li.id;
                         tree_track.logins += 1;
                         server_since = connector.connected().map(|a| (a.addr, unix_now()));
+                        // No IPv6 status request in flight; the /64 key may
+                        // be asked for at once.
+                        server_stats.ipv6_login();
+                        if let Some(p) = &udp_port {
+                            p.expect_v6_crypt_answer(None);
+                        }
                         // `OnlineSig` at each login.
                         last_sig = None;
                         // `GetPublicIP`: a HighID is our IP.
@@ -2269,7 +2276,7 @@ pub async fn run(
             // uTP's datagrams, framed and keyed for their peer.
             // An IPv6 peer's NAT-T control datagram: its punch, or CAPS.
             d = v6_rx.recv() => {
-                if let (Some((from6, plain, _obfuscated)), Some(p)) = (d, &udp_port) {
+                if let (Some((from6, plain, obfuscated)), Some(p)) = (d, &udp_port) {
                     let now = Instant::now();
                     let from = SocketAddr::V6(from6);
                     use ed2k_types::ed2k::client_udp::Opcode as U;
@@ -2286,7 +2293,9 @@ pub async fn run(
                     } else if plain.first() == Some(&(ed2k_types::Protocol::Edonkey as u8)) {
                         // Our connected server's status over IPv6.
                         let connected = match (&server, server_since) { (Some(_), Some((SocketAddr::V4(a), _))) => Some(a), _ => None };
-                        server_stats.ipv6_datagram(from6, &plain, connected, now, &mut server_list);
+                        if server_stats.ipv6_datagram(from6, &plain, obfuscated, connected, p.natt_source_v6(), now, &mut server_list) {
+                            p.expect_v6_crypt_answer(server_stats.v6_crypt_in_flight());
+                        }
                     } else if plain == [0xC5, ed2k_types::ed2k::client_udp::Opcode::HolePunch as u8] {
                         natt.punched(from, now);
                         // Its first punch brings a handoff at once.
@@ -2513,15 +2522,29 @@ pub async fn run(
                 // The IPv6 proof `0x9F`, its gap after the IPv4 one passed.
                 if let (Some(s), Some(p)) = (&server, &udp_port) {
                     let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), quic: quic.as_deref(), cmd: &cmd };
-                    match ipv6_keepalive_to(&k, p) {
-                        // Withdrawn (the bit, the address, our source): what
-                        // was owed is not sent.
-                        None => natt.v6_keepalive_cancel(),
-                        Some(to) => if let Some(n) = natt.v6_keepalive_due(now) {
+                    let key64 = match k.server_addr { Some(SocketAddr::V4(a)) => server_stats.key64(a, p.natt_source_v6()), _ => None };
+                    match ipv6_keepalive_route(&k, p, key64) {
+                        // Withdrawn (the bit, the address, our source, the
+                        // key): what was owed is not sent.
+                        None | Some(V6Keepalive::AwaitsKey) => natt.v6_keepalive_cancel(),
+                        Some(route) => if let Some(n) = natt.v6_keepalive_due(now) {
                             let info = s.info();
                             if let Some(token) = info.natt_token.as_ref() {
                                 let payload = ed2k_server::packets::natt_keepalive(c.user_hash, Some((token, n)));
-                                p.send_v6(&payload, to, None, c.obfuscation.required()).await;
+                                match route {
+                                    V6Keepalive::Plain(to) => {
+                                        p.send_v6(&payload, to, None, c.obfuscation.required()).await;
+                                    }
+                                    // Keyed with the /64 key, to the answer's
+                                    // UDP obfuscation port (aMule-org #2898).
+                                    V6Keepalive::Obfuscated(to, key) => {
+                                        let bytes = {
+                                            ed2k_crypto::udp::encrypt_server(&payload, key, &mut rand::thread_rng())
+                                        };
+                                        p.send_v6(&bytes, to, None, false).await;
+                                    }
+                                    V6Keepalive::AwaitsKey => {}
+                                }
                             }
                         }
                     }
@@ -3346,6 +3369,7 @@ pub async fn run(
                         }
                     }
                     (Report::BuddySlotsFull(full), Some(k)) => k.handle.set_serving_buddy(*full).await,
+                    (Report::BuddyOpenSlotsFull(full), Some(k)) => k.handle.set_buddy_open_slots_full(*full).await,
                     (Report::BuddyIpsTaken(ips), Some(k)) => k.handle.set_buddy_ips(ips.clone()).await,
                     _ => {}
                 }
@@ -4812,8 +4836,20 @@ pub async fn run(
                             let k = NatCallbackCtx { c: &c, server_list: &server_list, server: s, server_addr: server_since.map(|(a, _)| a), public_ip, our_id, utp: utp.as_deref(), quic: quic.as_deref(), cmd: &cmd };
                             send_keepalive(&k, p, counter).await;
                             // `ShouldSendIPv6Keepalive`: one more proof over
-                            // IPv6, for the server's IPv6 slot.
-                            let v6 = ipv6_keepalive_to(&k, p).is_some();
+                            // IPv6, for the server's IPv6 slot; obfuscated,
+                            // once the /64 key is known, asked for while it
+                            // is not (`ShouldReaskIPv6ServerStatus`).
+                            let connected = match k.server_addr { Some(SocketAddr::V4(a)) => Some(a), _ => None };
+                            let key64 = connected.and_then(|a| server_stats.key64(a, p.natt_source_v6()));
+                            let route = ipv6_keepalive_route(&k, p, key64);
+                            if let (Some(V6Keepalive::AwaitsKey), Some(a), Some(to)) = (&route, connected, ipv6_status_to(&c, s, connected, p)) {
+                                let crypt = s.info().natt_ipv6 & 0x02 != 0;
+                                let ask = server_stats.ipv6_reask(a, to, crypt, Instant::now(), &mut rand::thread_rng());
+                                if let Some(ask) = ask {
+                                    send_v6_status(p, &server_stats, ask).await;
+                                }
+                            }
+                            let v6 = matches!(route, Some(V6Keepalive::Plain(_) | V6Keepalive::Obfuscated(..)));
                             natt.v4_keepalive_sent(v6, Instant::now());
                         }
                     }
@@ -5167,11 +5203,22 @@ pub async fn run(
                             (Some(s), Some(p)) => ipv6_status_to(&c, s, connected, p),
                             _ => None,
                         };
-                        let ask = server_stats.ipv6_request(connected, to, now, &mut rand::thread_rng());
-                        if let (Some((to, packet)), Some(p)) = (ask, &udp_port) {
-                            // Plain, as the IPv4 status ping.
-                            p.send_v6(&packet.to_udp_bytes(), to, None, false).await;
+                        let crypt = server.as_ref().is_some_and(|s| s.info().natt_ipv6 & 0x02 != 0);
+                        let ask = server_stats.ipv6_request(connected, to, crypt, now, &mut rand::thread_rng());
+                        if let (Some(ask), Some(p)) = (ask, &udp_port) {
+                            send_v6_status(p, &server_stats, ask).await;
                         }
+                    }
+                }
+                // `ShouldSendIPv6PlainFallback` (aMule-org #2903): a crypt
+                // ping over IPv6 unanswered past its window, one plain
+                // request after it.
+                if let (Some(s), Some(p)) = (&server, &udp_port) {
+                    let connected = match server_since { Some((SocketAddr::V4(a), _)) => Some(a), _ => None };
+                    let to = ipv6_status_to(&c, s, connected, p);
+                    let ask = server_stats.ipv6_fallback(connected, to, now, &mut rand::thread_rng());
+                    if let Some(ask) = ask {
+                        send_v6_status(p, &server_stats, ask).await;
                     }
                 }
                 let capable = crypt_capable_servers(c.obfuscate_given_ports, &server_list, connector.servers());
@@ -5842,26 +5889,66 @@ fn caps_options(utp: bool, quic: bool) -> u8 {
     (if utp { caps::UTP } else { 0 }) | (if quic { caps::QUIC } else { 0 })
 }
 
-/// Where the IPv6 proof `0x9F` goes: `[ST_IPV6]` at the server's TCP port
-/// + 4, while the server takes it (`ST_NATT_IPV6` bit 0x01), names a global
-///   IPv6 the server IP filter allows, asks for proofs, and we have a
-///   pinned IPv6 source; plain, so never under "require obfuscation" (the
-///   obfuscated variant, bit 0x02, is not ported).
-fn ipv6_keepalive_to(
+/// How the IPv6 proof `0x9F` goes (`ShouldSendIPv6Keepalive`,
+/// `ShouldSendObfuscatedIPv6Keepalive`).
+enum V6Keepalive {
+    /// Plain, to `[ST_IPV6]` at the server's TCP port + 4.
+    Plain(std::net::SocketAddrV6),
+    /// Under "require obfuscation", keyed with the /64 key to the UDP
+    /// obfuscation port of the IPv6 status answer (aMule-org #2898).
+    Obfuscated(std::net::SocketAddrV6, u32),
+    /// Obfuscated, but the /64 key or its port is not known yet.
+    AwaitsKey,
+}
+
+/// How the IPv6 proof `0x9F` goes, given `key64`, the key and UDP
+/// obfuscation port of the server's IPv6 status answer for our /64: while
+/// the server asks for proofs and names a global IPv6 the server IP filter
+/// allows, and we have a pinned IPv6 source; plain with its `ST_NATT_IPV6`
+/// bit 0x01 unless obfuscation is required, obfuscated with its bit 0x02
+/// when it is (the two exclude each other; a missing bit sends nothing).
+fn ipv6_keepalive_route(
     k: &NatCallbackCtx<'_>,
     p: &crate::udp_port::UdpPort,
-) -> Option<std::net::SocketAddrV6> {
+    key64: Option<(u32, u16)>,
+) -> Option<V6Keepalive> {
     let info = k.server.info();
     let v6 = info.server_ipv6?;
     let port = k.server_addr?.port();
-    let ok = info.natt_ipv6 & 0x01 != 0
-        && info.natt_proof
+    let ok = info.natt_proof
         && info.natt_token.is_some()
         && remule_core::download_queue::is_global_ipv6(v6)
         && !k.c.ip_filter.as_ref().is_some_and(|f| f.blocks_server(v6))
-        && !k.c.obfuscation.required()
         && p.natt_source_v6().is_some();
-    ok.then(|| std::net::SocketAddrV6::new(v6, port.wrapping_add(4), 0, 0))
+    if !ok {
+        return None;
+    }
+    if !k.c.obfuscation.required() {
+        return (info.natt_ipv6 & 0x01 != 0).then(|| {
+            V6Keepalive::Plain(std::net::SocketAddrV6::new(v6, port.wrapping_add(4), 0, 0))
+        });
+    }
+    if info.natt_ipv6 & 0x02 == 0 {
+        return None;
+    }
+    Some(match key64 {
+        Some((key, udp)) => {
+            V6Keepalive::Obfuscated(std::net::SocketAddrV6::new(v6, udp, 0, 0), key)
+        }
+        None => V6Keepalive::AwaitsKey,
+    })
+}
+
+/// A status request to our server's IPv6 (aMule-org #2873, #2903), from
+/// our pinned IPv6 source, as it is (the plain `0x96` or the raw crypt
+/// ping); the socket told which crypt ping's answer to open.
+async fn send_v6_status(
+    p: &crate::udp_port::UdpPort,
+    stats: &crate::server_stats::ServerStats,
+    (to, bytes): crate::server_stats::V6Request,
+) {
+    p.expect_v6_crypt_answer(stats.v6_crypt_in_flight());
+    p.send_v6(&bytes, to, None, false).await;
 }
 
 /// `ShouldPingServerOverIPv6` (aMule-org #2873): where the connected

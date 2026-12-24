@@ -391,6 +391,7 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         | Report::LowIdConnected { .. }
         | Report::Rendezvous { .. }
         | Report::KadRendezvous { .. }
+        | Report::FindKadPointer { .. }
         | Report::ServerKeyWanted { .. }
         | Report::CrossServerRequest { .. }
         | Report::DirectNatt { .. }
@@ -1906,6 +1907,7 @@ pub async fn run(
     qc.identity = c.sec_ident.then(|| c.identity.clone());
     qc.filter_lan = !c.allow_lan;
     qc.reask = c.reask;
+    qc.kad_buddy_pointer = c.kad_buddy_pointer;
     qc.ip_filter = c.ip_filter.clone();
     // IPv6 sources while our listener takes IPv6, a local IPv6 is usable
     // and no proxy is set (it carries IPv4 only).
@@ -2220,6 +2222,8 @@ pub async fn run(
     let mut kad_connected: Option<Instant> = None;
     let mut next_kad_ask: Option<Instant> = None;
     let mut kad_searches: HashMap<u32, Md4Hash> = HashMap::new();
+    // Buddy pointer lookups: the source, and the records returned.
+    let mut pointer_searches: HashMap<u32, (Md4Hash, u32)> = HashMap::new();
     // Kad notes searches running, by search: the file, and whether it is
     // a download (`Some(true)`), a shared file (`Some(false)`) or only
     // search results (`None`); search results with its hash get the notes
@@ -3172,6 +3176,22 @@ pub async fn run(
                         debug!("[{:>5}s] Kad buddy rendezvous with {udp} through {buddy}", start.elapsed().as_secs());
                     }
                 }
+                // A marked source's buddies left a callback unanswered: its
+                // buddy pointer is looked up (aMule-org #2568).
+                if let (Report::FindKadPointer { user_hash }, Some(k), Some(_)) = (&r, &kad_node, kad_connected) {
+                    match k.handle.find_pointer(*user_hash).await {
+                        Ok(id) => {
+                            pointer_searches.insert(id, (*user_hash, 0u32));
+                            debug!("[{:>5}s] Kad buddy: looking up the buddy pointer of {user_hash}", start.elapsed().as_secs());
+                        }
+                        Err(e) => {
+                            debug!("Kad buddy pointer of {user_hash}: {e}");
+                            let _ = cmd.send(Command::KadPointerDone { user: *user_hash });
+                        }
+                    }
+                } else if let Report::FindKadPointer { user_hash } = &r {
+                    let _ = cmd.send(Command::KadPointerDone { user: *user_hash });
+                }
                 // A type 6 source to ask directly: an attempt like the buddy
                 // rendezvous's, its requests to the source itself.
                 if let Report::DirectNatt { user_hash, udp, crypt, transports } = &r {
@@ -3795,6 +3815,18 @@ pub async fn run(
                                 }
                                 Err(e) => warn!("Kad: {e}"),
                             }
+                        }
+                    }
+                    Some(KadEvent::Found { search, found: Found::Source(s) }) if pointer_searches.contains_key(&search) => {
+                        if let Some((user, n)) = pointer_searches.get_mut(&search) {
+                            *n += 1;
+                            let _ = cmd.send(Command::KadPointerRecord { user: *user, record: s });
+                        }
+                    }
+                    Some(KadEvent::SearchDone { search, .. }) if pointer_searches.contains_key(&search) => {
+                        if let Some((user, n)) = pointer_searches.remove(&search) {
+                            debug!("[{:>5}s] Kad buddy: the buddy pointer lookup of {user} ended with {n} records", start.elapsed().as_secs());
+                            let _ = cmd.send(Command::KadPointerDone { user });
                         }
                     }
                     Some(KadEvent::Found { search, found: Found::Source(s) }) => {

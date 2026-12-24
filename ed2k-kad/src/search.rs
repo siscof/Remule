@@ -204,6 +204,10 @@ pub struct SourceResult {
     /// eMuleAI's `ip6`: the source's own IPv6 (`DecodeIPv6HexTag`: exactly
     /// 32 hex characters, or none).
     pub ipv6: Option<std::net::Ipv6Addr>,
+    /// The record carried `bpv` = [`POINTER_VERSION`] (aMule-org #2568,
+    /// the first `bpv` only, as a storer reads it): a pointer at
+    /// [`crate::node::pointer_key`] of the source names its current buddy.
+    pub pointer: bool,
 }
 
 /// `ConvertBuddyIdLayout`: eMule (and emule-qt, eMuleAI) write a buddy ID
@@ -1071,12 +1075,19 @@ pub fn source_result(answer: UInt128, tags: &[Tag]) -> Option<SourceResult> {
         buddy_id: None,
         crypt_options: 0,
         ipv6: None,
+        pointer: false,
     };
     let mut ip_seen = false;
+    let mut pointer_seen = false;
     for t in tags {
         let n = &t.name;
         let int = t.as_int().unwrap_or(0);
-        if n.is(tag::SOURCETYPE) {
+        if n.is(tag::BUDDYPOINTER) {
+            if !pointer_seen {
+                r.pointer = t.as_int() == Some(u64::from(POINTER_VERSION));
+            }
+            pointer_seen = true;
+        } else if n.is(tag::SOURCETYPE) {
             r.source_type = int as u8;
         } else if n.is(tag::SOURCEIP) {
             // The storer writes one, from the packet's address: another is
@@ -1142,6 +1153,39 @@ pub fn pointer_tag() -> Tag {
 #[cfg(test)]
 mod more_tests {
     use super::*;
+
+    /// A record with `bpv` = 1 is marked (aMule-org #2568); only the first
+    /// `bpv` counts, as for a storer. Our pointer reads back as a type 3
+    /// record naming our buddy.
+    #[test]
+    fn a_buddy_pointer_marks_its_record() {
+        let buddy = std::net::SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4672);
+        let id = UInt128::new(0x0102_0304);
+        let mut tags = crate::node::pointer_publish_tags(4662, 0x01, buddy, id);
+        tags.push(Tag::new(
+            TagName::Str(tag::SOURCEIP.to_vec()),
+            TagValue::U32(0xCB00_7132),
+        ));
+        let user = UInt128::new(9);
+        let r = source_result(user, &tags).unwrap();
+        assert!(r.pointer);
+        assert_eq!(r.source_type, 3);
+        assert_eq!(r.ip, Ipv4Addr::new(203, 0, 113, 50));
+        assert_eq!(
+            (r.buddy_ip, r.buddy_port, r.buddy_id),
+            (*buddy.ip(), 4672, Some(id))
+        );
+        let bpv = |v| Tag::new(TagName::Str(tag::BUDDYPOINTER.to_vec()), TagValue::U8(v));
+        let mut other = tags.clone();
+        other.retain(|t| !t.name.is(tag::BUDDYPOINTER));
+        assert!(!source_result(user, &other).unwrap().pointer);
+        other.insert(0, bpv(2));
+        other.push(bpv(1));
+        assert!(
+            !source_result(user, &other).unwrap().pointer,
+            "the first bpv counts"
+        );
+    }
 
     fn contact(n: u8) -> Contact {
         Contact::new(

@@ -111,6 +111,12 @@ pub struct Endpoint {
     /// The server that gave [`Endpoint::low_id`]: the ID means something
     /// only there.
     pub low_server: Option<SocketAddr>,
+    /// Its Kad record carried the buddy pointer route (`bpv`, aMule-org
+    /// #2568), with this source IP as the storer recorded it: once its
+    /// buddies leave a callback unanswered, the pointer at
+    /// [`ed2k_kad::node::pointer_key`] of its user hash names the current
+    /// one, accepted only from the same IP.
+    pub kad_pointer: Option<Ipv4Addr>,
 }
 
 /// A firewalled source's Kad buddy (source types 3 and 5).
@@ -165,6 +171,7 @@ impl Endpoint {
             utp: false,
             low_id: None,
             low_server: None,
+            kad_pointer: None,
         }
     }
 
@@ -205,6 +212,7 @@ impl Endpoint {
             utp: false,
             low_id,
             low_server: low_id.and(keep_low_id),
+            kad_pointer: None,
         })
     }
 
@@ -248,6 +256,7 @@ impl Endpoint {
                     utp: false,
                     low_id: None,
                     low_server: None,
+                    kad_pointer: None,
                 });
             }
         }
@@ -284,6 +293,7 @@ impl Endpoint {
             utp: false,
             low_id: None,
             low_server: None,
+            kad_pointer: (buddy.is_some() && s.pointer).then_some(s.ip),
         })
     }
 
@@ -310,6 +320,7 @@ impl Endpoint {
                 utp: false,
                 low_id: Some(s.id),
                 low_server: Some(SocketAddr::V4(s.server)),
+                kad_pointer: None,
             });
         }
         Some(Endpoint {
@@ -322,6 +333,7 @@ impl Endpoint {
             utp: false,
             low_id: None,
             low_server: None,
+            kad_pointer: None,
         })
     }
 }
@@ -353,6 +365,7 @@ impl Endpoint {
             utp: false,
             low_id: None,
             low_server: None,
+            kad_pointer: None,
         };
         if r.port == 0 {
             return None;
@@ -591,6 +604,10 @@ pub struct QueueConfig {
     /// verified our IPv6: while we are LowID, a LowID source of it is
     /// asked to dial our IPv6 first (aMule-org #2620).
     pub ipv6_callback: bool,
+    /// `/eMule/KadBuddyPointer`: a source whose record carried the pointer
+    /// route has its pointer looked up once its buddies fail (aMule-org
+    /// #2568).
+    pub kad_buddy_pointer: bool,
 }
 
 impl QueueConfig {
@@ -637,6 +654,7 @@ impl QueueConfig {
             foreign_keyless: Default::default(),
             udp6: false,
             ipv6_callback: false,
+            kad_buddy_pointer: true,
         }
     }
 }
@@ -773,6 +791,13 @@ pub enum Report {
         buddy: SocketAddrV4,
         buddy_id: [u8; 16],
         file: Md4Hash,
+    },
+    /// Look up the Kad buddy pointer of this source (`FINDPOINTER`,
+    /// aMule-org #2568): its buddies left a callback unanswered. Each
+    /// record the lookup returns goes to [`DownloadQueue::kad_pointer_record`],
+    /// its end to [`DownloadQueue::kad_pointer_done`].
+    FindKadPointer {
+        user_hash: Md4Hash,
     },
     /// A LowID source of another listed server is due: ask that server
     /// for a cross-server callback (`OP_NAT_CALLBACKREQUEST`, requester ID
@@ -1219,6 +1244,10 @@ struct Source {
     punch_rounds: u32,
     /// A round held back is due again then, whatever the reask.
     retry_at: Option<Instant>,
+    /// It waits for its buddy pointer lookup (aMule-org #2568), and where
+    /// it is in the buddies the pointer names this round.
+    pointer_waiting: bool,
+    pointer_next: u8,
     /// A hole punch round went out for it while both sides are LowID and
     /// it has a Kad buddy: once its answer window is over, the round goes
     /// on to the Kad rendezvous (aMule-org #2656).
@@ -1575,6 +1604,8 @@ pub struct DownloadQueue {
     sx: SxStats,
     /// IPv6 dials, hellos and server sources this session.
     pub ipv6_stats: Ipv6Stats,
+    /// Buddy pointer lookups by source (aMule-org #2568).
+    pointers: crate::kad_pointer::PointerCache,
     /// [`QueueStats::routes`].
     routes: RouteStats,
     /// When each peer last had its source request answered or refused as
@@ -1704,6 +1735,7 @@ impl DownloadQueue {
             gained_origin: 0,
             sx: SxStats::default(),
             ipv6_stats: Ipv6Stats::default(),
+            pointers: Default::default(),
             routes: RouteStats::default(),
             crypt_reasks: Vec::new(),
             src_requests: HashMap::new(),
@@ -1803,6 +1835,49 @@ impl DownloadQueue {
     /// See [`QueueConfig::kad_udp_open`].
     pub fn set_kad_udp_open(&mut self, open: bool) {
         self.config.kad_udp_open = open;
+    }
+
+    /// A record a buddy pointer lookup of `user` returned
+    /// ([`Report::FindKadPointer`]). A buddy not listed before wakes the
+    /// sources waiting for it, which ask it at once. The verdict, for the
+    /// log.
+    pub fn kad_pointer_record(
+        &mut self,
+        user: Md4Hash,
+        r: &ed2k_kad::search::SourceResult,
+        now: Instant,
+    ) -> crate::kad_pointer::Verdict {
+        let (verdict, new) = self.pointers.add(user, r);
+        if new {
+            self.wake_pointer_waiters(user, now);
+        }
+        verdict
+    }
+
+    /// The buddy pointer lookup of `user` ended: a miss is kept for the
+    /// reask interval. Its sources go on with what it found.
+    pub fn kad_pointer_done(
+        &mut self,
+        user: Md4Hash,
+        now: Instant,
+    ) -> Option<crate::kad_pointer::Outcome> {
+        let o = self.pointers.finished(user, now, self.config.reask);
+        self.pointers.prune(now);
+        self.wake_pointer_waiters(user, now);
+        o
+    }
+
+    /// Whether a buddy pointer lookup of `user` runs.
+    pub fn kad_pointer_running(&self, user: Md4Hash) -> bool {
+        self.pointers.is_running(user)
+    }
+
+    fn wake_pointer_waiters(&mut self, user: Md4Hash, now: Instant) {
+        for s in self.sources.values_mut() {
+            if s.pointer_waiting && s.endpoint.user_hash == Some(user) {
+                s.retry_at = Some(now);
+            }
+        }
     }
 
     pub fn set_reachable(&mut self, reachable: bool) {
@@ -3334,6 +3409,11 @@ impl DownloadQueue {
                 self.gained_origin += 1;
             }
             s.endpoint.crypt |= ep.crypt;
+            // A copy from another channel takes the pointer mark when the
+            // Kad copy merges into it (aMule-org #2568).
+            if s.endpoint.kad_pointer.is_none() {
+                s.endpoint.kad_pointer = ep.kad_pointer;
+            }
             // A Kad result is the only source of a buddy route: the copy
             // kept takes what it lacks from it (aMule-org #2462), so a
             // source known from a server or source exchange keeps its
@@ -3409,6 +3489,8 @@ impl DownloadQueue {
                 connection: connection_route::NONE,
                 punch_rounds: 0,
                 retry_at: None,
+                pointer_waiting: false,
+                pointer_next: 0,
                 rendezvous_after_punch: false,
                 file_name: None,
                 rating: 0,
@@ -4486,14 +4568,32 @@ impl DownloadQueue {
                 // to its uploader; a retry within one comes by `retry_at`.
                 if s.retry_at.take().is_none() {
                     s.callback_round = 0;
+                    s.pointer_next = 0;
+                    s.pointer_waiting = false;
                     self.asks.entry(addr).or_default().request(now);
                 }
                 let s = self.sources.get_mut(&id).unwrap();
+                // A marked record (aMule-org #2568): its buddy is asked in
+                // its one layout, then the fallback, then the buddies its
+                // pointer names.
+                let pointer = s
+                    .endpoint
+                    .kad_pointer
+                    .zip(s.endpoint.user_hash)
+                    .filter(|_| self.config.kad_buddy_pointer);
+                let base = 1 + u8::from(s.fallback_buddy.is_some());
+                if pointer.is_some() {
+                    s.callback_other_layout = false;
+                }
                 if s.callback_unanswered {
                     s.route_failed = true;
-                    s.callback_other_layout = !s.callback_other_layout;
+                    if pointer.is_none() {
+                        s.callback_other_layout = !s.callback_other_layout;
+                    }
                     // Both layouts tried: the other address, if one came.
-                    if !s.callback_other_layout {
+                    if !s.callback_other_layout
+                        && (pointer.is_none() || s.callback_round > 0 && s.callback_round < base)
+                    {
                         if let Some(f) = s.fallback_buddy.take() {
                             s.fallback_buddy = s.endpoint.buddy.replace(f);
                             s.on_fallback = !s.on_fallback;
@@ -4501,6 +4601,40 @@ impl DownloadQueue {
                         }
                     }
                 }
+                if let (Some((record_ip, user)), true) =
+                    (pointer, s.callback_unanswered && s.callback_round >= base)
+                {
+                    use crate::kad_pointer::Step;
+                    let asked = s.endpoint.buddy.unwrap_or(route).kad;
+                    let step = self.pointers.next(user, s.pointer_next, asked, now);
+                    let s = self.sources.get_mut(&id).unwrap();
+                    match step {
+                        Step::Look if self.pointers.can_start(now) => {
+                            self.pointers.started(user, record_ip, now);
+                            out.push(Action::Report(Report::FindKadPointer { user_hash: user }));
+                            s.pointer_waiting = true;
+                            s.retry_at = Some(now + crate::kad_pointer::LOOKUP);
+                            continue;
+                        }
+                        Step::Wait => {
+                            s.pointer_waiting = true;
+                            s.retry_at = Some(now + crate::kad_pointer::LOOKUP);
+                            continue;
+                        }
+                        Step::Use { buddy, next } => {
+                            s.pointer_waiting = false;
+                            s.pointer_next = next;
+                            s.endpoint.buddy = Some(buddy);
+                            self.routes.next_route += 1;
+                        }
+                        // Nothing more this round: at its next reask.
+                        Step::Look | Step::Exhausted => {
+                            s.pointer_waiting = false;
+                            continue;
+                        }
+                    }
+                }
+                let s = self.sources.get_mut(&id).unwrap();
                 s.callback_unanswered = true;
                 s.set_route(contact_route::KAD_BUDDY, now);
                 let route = s.endpoint.buddy.unwrap_or(route);
@@ -4526,9 +4660,20 @@ impl DownloadQueue {
                 // reask: the other layout, then the fallback's. eMule takes
                 // one callback request from an IP a minute, so one to the
                 // same buddy waits 65 s; another buddy is asked at once.
-                s.callback_round += 1;
+                s.callback_round = s.callback_round.saturating_add(1);
                 let tries = if s.fallback_buddy.is_some() { 4 } else { 2 };
-                if s.callback_round < tries {
+                if pointer.is_some() {
+                    // The fallback at once when it is elsewhere; the
+                    // pointer once the last buddy had its time to answer.
+                    let fallback_now = s.callback_round < base
+                        && s.fallback_buddy
+                            .is_some_and(|f| f.kad.ip() != route.kad.ip());
+                    s.retry_at = Some(if fallback_now {
+                        now
+                    } else {
+                        now + CALLBACK_RETRY_SAME_IP
+                    });
+                } else if s.callback_round < tries {
                     let next_same_ip = !s.callback_other_layout || s.fallback_buddy.is_none();
                     let next_same_ip = next_same_ip
                         || s.fallback_buddy
@@ -5035,6 +5180,8 @@ impl DownloadQueue {
             self.routes.reached_after_failure += 1;
         }
         s.callback_round = 0;
+        s.pointer_next = 0;
+        s.pointer_waiting = false;
         if s.endpoint.buddy.is_some() {
             s.retry_at = None;
             s.rendezvous_after_punch = false;

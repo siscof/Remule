@@ -94,6 +94,16 @@ pub enum Command {
         text: String,
         reply: tokio::sync::oneshot::Sender<bool>,
     },
+    /// A record the buddy pointer lookup of `user` returned (aMule-org
+    /// #2568, [`crate::download_queue::Report::FindKadPointer`]).
+    KadPointerRecord {
+        user: Md4Hash,
+        record: ed2k_kad::search::SourceResult,
+    },
+    /// That lookup ended.
+    KadPointerDone {
+        user: Md4Hash,
+    },
     /// `AddNote`: a Kad note of a download.
     KadNote {
         file: Md4Hash,
@@ -1490,6 +1500,14 @@ pub async fn run_with(
                             let _ = reply.send(sent.is_some());
                             sent.unwrap_or_default()
                         }
+                    }
+                    Some(Command::KadPointerRecord { user, record }) => {
+                        queue.kad_pointer_record(user, &record, now);
+                        Vec::new()
+                    }
+                    Some(Command::KadPointerDone { user }) => {
+                        queue.kad_pointer_done(user, now);
+                        Vec::new()
                     }
                     Some(Command::KadNote { file, note }) => {
                         queue.add_kad_note(file, note);

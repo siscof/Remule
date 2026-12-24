@@ -176,6 +176,57 @@ pub fn shared_dir_intents(dir: &Path) -> shareddir_dat::SharedDirs {
     )
 }
 
+/// `shareddir.dat` (aMule-org #2386): read only to migrate a config that has
+/// neither `shareddir-explicit.dat` nor `shareddir-recursive.dat` (its
+/// folders become the explicit ones), then deleted. One that turns up next
+/// to them is deleted too: with a warning naming the folders only it lists,
+/// else an info line, as aMule 3.0 to 3.2 leave it. One that cannot be
+/// decoded is left in place, with a warning.
+pub fn settle_legacy_shared_dirs(dir: &Path) {
+    use shareddir_dat::{EXPLICIT_FILE_NAME, LEGACY_FILE_NAME, RECURSIVE_FILE_NAME};
+    let legacy_path = dir.join(LEGACY_FILE_NAME);
+    let Some(bytes) = read_opt(&legacy_path) else {
+        return;
+    };
+    let Some(folders) = shareddir_dat::read(&bytes) else {
+        tracing::warn!("{LEGACY_FILE_NAME} cannot be decoded; it is left in place and not read");
+        return;
+    };
+    let d = shared_dir_intents(dir);
+    if d.legacy {
+        let text: String = d.explicit.iter().map(|f| format!("{f}\n")).collect();
+        if let Err(e) = std::fs::write(dir.join(EXPLICIT_FILE_NAME), text) {
+            tracing::warn!("{EXPLICIT_FILE_NAME}: {e}; {LEGACY_FILE_NAME} is kept");
+            return;
+        }
+        tracing::info!(
+            "Shared folders moved from {LEGACY_FILE_NAME} to {EXPLICIT_FILE_NAME}; {LEGACY_FILE_NAME} deleted"
+        );
+    } else {
+        let listed = |f: &String| {
+            d.explicit
+                .iter()
+                .chain(&d.recursive)
+                .any(|g| crate::prefs::same_dir(g, f))
+        };
+        let only: Vec<&String> = folders.iter().filter(|f| !listed(f)).collect();
+        if only.is_empty() {
+            tracing::info!(
+                "{LEGACY_FILE_NAME} repeats {EXPLICIT_FILE_NAME} and {RECURSIVE_FILE_NAME}; deleted"
+            );
+        } else {
+            let names: Vec<&str> = only.iter().map(|s| s.as_str()).collect();
+            tracing::warn!(
+                "{LEGACY_FILE_NAME} is no longer read and is deleted; these folders only it listed are not shared: {}",
+                names.join(", ")
+            );
+        }
+    }
+    if let Err(e) = std::fs::remove_file(&legacy_path) {
+        tracing::warn!("{LEGACY_FILE_NAME}: {e}");
+    }
+}
+
 /// The servers of a `server.met`, high priority first, then normal, then
 /// low, each in file order. Servers known only by name are left out.
 pub fn servers(met: &ServerMet) -> Vec<std::net::SocketAddr> {
@@ -586,6 +637,7 @@ pub fn load(dir: &Path) -> Result<Loaded, String> {
         None
     };
 
+    settle_legacy_shared_dirs(dir);
     let share_exclude = share_exclude(&conf);
     let mut client = ClientConfig {
         temp: conf_path(dir, prefs.temp_dir.as_deref(), "Temp"),

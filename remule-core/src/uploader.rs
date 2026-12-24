@@ -345,13 +345,17 @@ impl Uploader {
         self.reverify_days = days;
     }
 
-    /// `UpdateClientMeta(true)`: what a peer's hello tells, into its
-    /// credits' metadata (its history), a session counted.
-    fn record_meta(&mut self, hello: &Hello, ip: IpAddr) {
-        if let Some(c) = self.credits.as_mut() {
-            let u = crate::credits::MetaUpdate::from_hello(hello, ip, 0);
-            c.update_meta(&hello.user_hash, &u, unix_now(), true);
-        }
+    /// `UpdateClientMeta(true)`: what a peer's hello on `conn` tells, for
+    /// its credits' metadata (its history), a session counted; the
+    /// downloader, which knows whether `conn` is obfuscated, records it.
+    fn record_meta(&self, conn: ConnId, hello: &Hello, ip: IpAddr) -> Option<Action> {
+        self.credits.as_ref()?;
+        Some(Action::Report(Report::PeerMet {
+            user: hello.user_hash,
+            meta: crate::credits::MetaUpdate::from_hello(hello, ip, 0),
+            count_session: true,
+            conn,
+        }))
     }
 
     /// Share the client's ban list.
@@ -859,7 +863,7 @@ impl Uploader {
         let mut send = output.send;
         if let Some(peer) = session.peer().cloned() {
             self.remember_callback(&peer, ip);
-            self.record_meta(&peer, ip);
+            out.extend(self.record_meta(conn, &peer, ip));
             // `AddServersFromClient`: the server it says it is on.
             if let Some(server) = peer.server {
                 out.push(Action::Report(Report::PeerServer(server)));
@@ -1369,7 +1373,7 @@ impl Uploader {
                         p.user_hash = Self::queue_key(&h, ip);
                         self.remember_callback(&h, ip);
                     }
-                    self.record_meta(&h, ip);
+                    out.extend(self.record_meta(conn, &h, ip));
                     if let Some(server) = h.server {
                         out.push(Action::Report(Report::PeerServer(server)));
                     }

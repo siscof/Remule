@@ -2735,3 +2735,46 @@ fn a_plain_kad_callback_is_dialled_again_with_the_hash() {
     };
     assert_eq!(obfuscate_for, Some(fields.user_hash));
 }
+
+/// `GetObfuscationStatus` for a peer's history (aMule-org #1961): enabled
+/// only on an obfuscated connection that one side asked for, else what
+/// the peer and our settings allow.
+#[test]
+fn a_history_records_the_live_obfuscation() {
+    use crate::credits::{
+        MetaUpdate, OBST_DISABLED, OBST_ENABLED, OBST_NOT_SUPPORTED, OBST_SUPPORTED,
+    };
+    use crate::obfuscation::Obfuscation;
+    let ours = Obfuscation::default();
+    let quiet = Obfuscation {
+        requested: false,
+        ..ours
+    };
+    let off = Obfuscation {
+        supported: false,
+        requested: false,
+        required: false,
+    };
+    let peer = |obfuscation, requests_crypt| MetaUpdate {
+        obfuscation,
+        requests_crypt,
+        ..Default::default()
+    };
+    for (meta, ours, live, want) in [
+        (peer(OBST_SUPPORTED, false), ours, true, OBST_ENABLED),
+        (peer(OBST_SUPPORTED, false), ours, false, OBST_SUPPORTED),
+        (peer(OBST_SUPPORTED, true), quiet, true, OBST_ENABLED),
+        (peer(OBST_SUPPORTED, false), quiet, true, OBST_SUPPORTED),
+        (
+            peer(OBST_NOT_SUPPORTED, false),
+            ours,
+            false,
+            OBST_NOT_SUPPORTED,
+        ),
+        (peer(OBST_SUPPORTED, true), off, true, OBST_DISABLED),
+    ] {
+        let mut m = meta.clone();
+        m.settle_obfuscation(&ours, live);
+        assert_eq!(m.obfuscation, want, "{meta:?} {ours:?} live {live}");
+    }
+}

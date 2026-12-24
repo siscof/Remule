@@ -714,6 +714,9 @@ pub enum Report {
         user: Md4Hash,
         meta: crate::credits::MetaUpdate,
         count_session: bool,
+        /// The connection the hello came on: its obfuscation settles
+        /// `meta`'s.
+        conn: ConnId,
     },
     /// The server a source's hello says it is connected to, for the
     /// server list (`AddServersFromClient`).
@@ -5255,6 +5258,7 @@ impl DownloadQueue {
                             s.origin.source_from(),
                         ),
                         count_session: !s.meta_counted,
+                        conn,
                     }));
                     if let Some(server) = h.server {
                         out.push(Action::Report(Report::PeerServer(server)));

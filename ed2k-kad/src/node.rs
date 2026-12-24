@@ -2319,6 +2319,21 @@ impl Kad {
                 }
             }
             KadPacket::PublishSourceReq { file, source, tags } => {
+                // A type 7 record without a valid receiver key is dropped
+                // (aMule-org #2540, `KadReceiverKeyPolicy`): its routes are
+                // only what its tags claim.
+                let type7 = tags.iter().any(|t| {
+                    let mut n = t.tag.name.clone();
+                    if let TagName::Str(b) = &mut n {
+                        if let Some(i) = b.iter().position(|&c| c == 0) {
+                            b.truncate(i);
+                        }
+                    }
+                    n.is(tag::SOURCETYPE) && t.tag.as_int() == Some(7)
+                });
+                if type7 && !valid_key {
+                    return;
+                }
                 if let Some(load) = self.publish_source(file, source, tags, ip, port, now) {
                     self.publish_res(file, load, from, sender_key, now, out);
                 }

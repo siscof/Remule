@@ -262,6 +262,8 @@ struct World {
     udp: Vec<UdpOut>,
     /// Datagrams sent over IPv6.
     udp6: Vec<crate::download_queue::UdpOut6>,
+    /// Every address dialled.
+    dials: Vec<SocketAddr>,
 }
 
 impl World {
@@ -275,6 +277,7 @@ impl World {
             unreachable: HashSet::new(),
             udp: Vec::new(),
             udp6: Vec::new(),
+            dials: Vec::new(),
         }
     }
 
@@ -286,6 +289,7 @@ impl World {
         while let Some(a) = work.pop_front() {
             match a {
                 Action::Connect { conn, addr, .. } | Action::ConnectUtp { conn, addr, .. } => {
+                    self.dials.push(addr);
                     if self.unreachable.contains(&addr) || !self.seeders.contains_key(&addr) {
                         work.extend(self.q.closed(conn, self.now));
                     } else {
@@ -1772,6 +1776,77 @@ fn an_ipv6_source_is_reasked_over_udp_at_its_ipv6() {
         addr: ep.addr,
         rank: Some(3)
     }));
+}
+
+/// A source known by IPv4 whose hello advertised a global IPv6 is dialled
+/// there next while we dial IPv6, keeping its IPv4 identity; once that
+/// IPv6 brings no hello it is dialled at its IPv4 at once and from then on.
+/// Not on our /64 while LAN addresses are filtered, nor while we dial no
+/// IPv6 (aMule-org #1872, #1938, #2867).
+#[test]
+fn a_source_is_dialled_at_the_ipv6_its_hello_advertised() {
+    let v6: std::net::Ipv6Addr = "2a00:1::5".parse().unwrap();
+    let run = |ipv6: bool, ours: &str, answers: bool| {
+        let dir = TempDir::new("q-adv6");
+        let d = Arc::new(data(SIZE, 23));
+        let h = Arc::new(hashes(&d));
+        let mut c = config(&dir);
+        c.reask = Duration::from_secs(60);
+        c.ipv6 = ipv6;
+        c.filter_lan = true;
+        c.ours.ipv6 = Some(ours.parse().unwrap());
+        let mut q = DownloadQueue::new(c);
+        let pf = PartFile::create(&dir.temp(), "adv6.bin", h.ed2k, SIZE).unwrap();
+        assert!(q.add_file(pf));
+        let mut w = World::new(q);
+        let mut s = Seeder::new(
+            Ipv4Addr::new(198, 51, 100, 9),
+            4662,
+            d.clone(),
+            h.clone(),
+            PartStatus::Complete,
+        );
+        s.queue_first = true;
+        s.hello.ipv6 = Some(v6);
+        let ep = s.endpoint();
+        w.add_seeder(s.clone());
+        let at6 = SocketAddr::from((v6, 4662));
+        if answers {
+            w.seeders.insert(at6, s);
+        }
+        w.add_source(h.ed2k, ep);
+        w.tick();
+        // The first dial goes to its IPv4: no hello yet.
+        let (&conn, &addr) = w.conns.iter().next().unwrap();
+        assert_eq!(addr, ep.addr);
+        w.conns.remove(&conn);
+        let a = w.q.closed(conn, w.now);
+        w.run(a.into());
+        for _ in 0..140 {
+            w.tick();
+            for &conn in w.conns.clone().keys() {
+                w.conns.remove(&conn);
+                let a = w.q.closed(conn, w.now);
+                w.run(a.into());
+            }
+        }
+        let dialled = w.dials[1..].to_vec();
+        (dialled, ep, at6, w)
+    };
+    // Unanswered at its IPv6: its IPv4 at once, the source kept.
+    let (dialled, ep, _, w) = run(true, "2a00:2::1", false);
+    let at6 = SocketAddr::from((v6, 4662));
+    assert_eq!(dialled, vec![at6, ep.addr, ep.addr], "{:?}", w.reports);
+    assert_eq!(w.q.source_peers().len(), 1);
+    // Answered there: dialled at its IPv6, still its IPv4 identity.
+    let (dialled, ep, at6, w) = run(true, "2a00:2::1", true);
+    assert_eq!(dialled, vec![at6, at6]);
+    assert_eq!(w.q.source_peers()[0].addr, ep.addr);
+    // On our /64, or while we dial no IPv6: its IPv4.
+    for (ipv6, ours) in [(true, "2a00:1::77"), (false, "2a00:2::1")] {
+        let (dialled, ep, ..) = run(ipv6, ours, true);
+        assert_eq!(dialled, vec![ep.addr, ep.addr], "{ipv6} {ours}");
+    }
 }
 
 /// A source asked for sources that never answers is reasked over UDP, not

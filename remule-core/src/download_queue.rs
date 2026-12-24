@@ -1199,6 +1199,12 @@ struct Source {
     retry_at: Option<Instant>,
     /// A UDP reask went out unanswered (`m_bUDPPending`).
     udp_pending: bool,
+    /// The connection in flight dials the IPv6 its hello advertised, not
+    /// the address it is known by ([`DownloadQueue::advertised_dial`]).
+    v6_dial: bool,
+    /// Such a dial never brought a hello: it is dialled at the address it
+    /// is known by from now on (aMule-org #1872).
+    v6_unanswered: bool,
     /// It said its queue is full (`IsRemoteQueueFull`).
     remote_queue_full: bool,
     /// What it calls the file (`GetClientFilename`, from its file name
@@ -3285,6 +3291,8 @@ impl DownloadQueue {
                 rating: 0,
                 comment: String::new(),
                 udp_pending: false,
+                v6_dial: false,
+                v6_unanswered: false,
                 remote_queue_full: false,
                 hello: None,
                 remote_rank: None,
@@ -3842,6 +3850,34 @@ impl DownloadQueue {
         Some(budget.map_or(due, |b| due.max(b)))
     }
 
+    /// The IPv6 a source is dialled at instead of the address it is known
+    /// by (`GetDialAddress`, aMule-org #1872, #1938): the one its hello
+    /// advertised (`CT_MOD_IP_V6`), while we dial IPv6 (a usable local
+    /// IPv6, no proxy), at its TCP port. Not one that went unanswered, ours,
+    /// one on our /64 while LAN addresses are filtered (#2867: it would be
+    /// refused there), one the IP filter or a ban refuses, nor for a uTP or
+    /// LowID route. The source keeps the identity it is known by.
+    fn advertised_dial(&self, s: &Source, now: Instant) -> Option<SocketAddr> {
+        if !self.config.ipv6 || s.v6_unanswered || s.endpoint.utp || s.endpoint.low_id.is_some() {
+            return None;
+        }
+        let v6 = s.hello.as_ref()?.ipv6?;
+        if !(self.config.ipv6_any_scope || is_global_ipv6(v6))
+            || s.endpoint.addr.ip() == IpAddr::V6(v6)
+        {
+            return None;
+        }
+        if let Some(our) = self.config.ours.ipv6 {
+            if our == v6 || (self.config.filter_lan && our.octets()[..8] == v6.octets()[..8]) {
+                return None;
+            }
+        }
+        if self.refuses(v6, now) {
+            return None;
+        }
+        Some(SocketAddr::from((v6, s.endpoint.addr.port())))
+    }
+
     /// Whether a source is due to be asked (`SourceRetryPolicy::IsDue`).
     fn due(&self, s: &Source, now: Instant) -> bool {
         if s.conn.is_some() {
@@ -4249,18 +4285,21 @@ impl DownloadQueue {
                 }));
                 continue;
             }
+            let promoted = self.advertised_dial(&self.sources[&id], now);
             let conn = self.id();
             let s = self.sources.get_mut(&id).unwrap();
             s.conn = Some(conn);
+            s.v6_dial = promoted.is_some();
             self.asked_file.insert(s.endpoint.addr, s.file);
             s.state = SourceState::Connecting;
             s.last_asked = Some(now);
             s.udp_pending = false;
             s.set_route(contact_route::DIAL, now);
             let ep = s.endpoint;
+            let dial_at = promoted.unwrap_or(ep.addr);
             s.connection = connection_route::DIAL
                 | if ep.utp { connection_route::UTP } else { 0 }
-                | if ep.addr.is_ipv6() {
+                | if dial_at.is_ipv6() {
                     connection_route::IPV6
                 } else {
                     0
@@ -4285,7 +4324,7 @@ impl DownloadQueue {
             } else {
                 Action::Connect {
                     conn,
-                    addr: ep.addr,
+                    addr: dial_at,
                     obfuscate_for,
                 }
             });
@@ -4880,6 +4919,7 @@ impl DownloadQueue {
                         _ => s.endpoint.buddy = None,
                     }
                     s.endpoint.user_hash.get_or_insert(h.user_hash);
+                    s.v6_dial = false;
                     s.hello = Some(h.clone());
                     start_ident = self.config.identity.is_some();
                     // No public IP from our ID, the server or Kad: an IPv4
@@ -5200,6 +5240,20 @@ impl DownloadQueue {
             }
         }
         let never_connected = s.state == SourceState::Connecting;
+        // Its advertised IPv6 never brought a hello: the source is kept
+        // and dialled at once at the address it is known by, and there
+        // from now on (aMule-org #1872, #1938).
+        if std::mem::take(&mut s.v6_dial)
+            && !matches!(
+                reason,
+                Some(CloseReason::NoSuchFile | CloseReason::Protocol(_))
+            )
+        {
+            s.v6_unanswered = true;
+            s.state = SourceState::Idle;
+            s.retry_at = Some(now);
+            return;
+        }
         match reason {
             Some(CloseReason::NoSuchFile) => {
                 self.drop_source(id, "does not have the file", Dead::File, now, out)

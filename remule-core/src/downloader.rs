@@ -2164,8 +2164,8 @@ pub fn direct_callback_kind(
     }
 }
 
-/// [`Command::ServerCallback`]: whether to dial `addr`, and with which
-/// user hash and crypt options (no hash, no key: a plain dial, which is
+/// [`Command::ServerCallback`]: whether to dial `addr` (an IPv4 one a good
+/// address, as a source's is), and with which user hash and crypt options (no hash, no key: a plain dial, which is
 /// not made while obfuscation is required).
 pub fn server_callback(
     queue: &DownloadQueue,
@@ -2181,7 +2181,10 @@ pub fn server_callback(
                 && (cfg.ipv6_any_scope || crate::download_queue::is_global_ipv6(v6))
                 && cfg.ours.ipv6 != Some(v6)
         }
-        IpAddr::V4(v4) => !v4.is_unspecified(),
+        // `ProcessCallbackRequested` (aMule-org #1864): a server names
+        // no address a source could not have, loopback or LAN under
+        // "Filter LAN IPs" among them.
+        IpAddr::V4(v4) => crate::download_queue::is_good_ip(v4, cfg.filter_lan),
     };
     let crypt = if user_hash.is_some() {
         crypt_options

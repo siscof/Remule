@@ -4,7 +4,7 @@
 //! A server listens for UDP on its TCP port + 4. `OP_GLOBSERVSTATREQ`
 //! carries a challenge, `0x55AA0000` plus 16 random bits, which the answer
 //! `OP_GLOBSERVSTATRES` repeats, followed by as many counters as the server
-//! knows. (The obfuscated ping, to port + 12, is not done yet.)
+//! knows. The obfuscated ping goes to port + 12 instead ([`crypt_ping`]).
 
 use ed2k_codec::{Packet, Reader};
 use ed2k_types::ed2k::server_udp::Opcode;

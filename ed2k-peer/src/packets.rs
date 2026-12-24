@@ -294,6 +294,9 @@ pub enum PeerPacket {
     /// `OP_PUBLICIP_ANSWER`: the IP the peer sees us at; `None` when the
     /// answer is not four bytes (`ProcessPublicIPAnswer` takes nothing).
     PublicIpAnswer(Option<std::net::Ipv4Addr>),
+    /// `OP_CHANGE_CLIENT_IP` (eMuleAI): the peer's new public IPv6, in
+    /// network order; `None` when the payload is not 16 bytes.
+    ChangeClientIp(Option<std::net::Ipv6Addr>),
     /// Anything else, for the caller to handle or ignore.
     Other(Packet),
 }
@@ -338,6 +341,12 @@ fn edonkey(op: Standard, payload: Vec<u8>) -> Packet {
 
 fn emule(op: Extended, payload: Vec<u8>) -> Packet {
     Packet::new(Protocol::Emule, op, payload)
+}
+
+/// `OP_CHANGE_CLIENT_IP`: our new public IPv6, to a peer that said hello
+/// with one (eMuleAI, aMule-org #1901).
+pub fn change_client_ip(ip: std::net::Ipv6Addr) -> Packet {
+    edonkey(Standard::ChangeClientIp, ip.octets().to_vec())
 }
 
 /// `OP_REASKCALLBACKTCP` (the buddy passing on a reask it got over UDP).
@@ -1090,6 +1099,9 @@ impl PeerPacket {
         Ok(match op {
             Standard::Hello => PeerPacket::Hello(Hello::parse_hello(p)?),
             Standard::HelloAnswer => PeerPacket::HelloAnswer(Hello::parse_hello_answer(p)?),
+            Standard::ChangeClientIp => PeerPacket::ChangeClientIp(
+                <[u8; 16]>::try_from(p).ok().map(std::net::Ipv6Addr::from),
+            ),
             Standard::RequestFilename => {
                 let io = BadPacket::io("file name request");
                 let hash = r.hash().map_err(&io)?;

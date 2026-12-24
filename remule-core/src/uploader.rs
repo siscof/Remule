@@ -150,6 +150,8 @@ pub struct Uploader {
     queue: UploadQueue,
     credits: Option<Credits>,
     peers: HashMap<ConnId, Peer>,
+    /// The last IPv6 of ours told with `OP_CHANGE_CLIENT_IP`.
+    ipv6_told: Option<std::net::Ipv6Addr>,
     /// HighID peers by user hash, for calling them back.
     callbacks: HashMap<Md4Hash, Callback>,
     /// A connection with no slot and nothing heard for this long is
@@ -272,6 +274,7 @@ impl Uploader {
             queue,
             credits,
             peers: HashMap::new(),
+            ipv6_told: None,
             callbacks: HashMap::new(),
             idle_timeout: CONNECTION_TIMEOUT,
             sent_total: 0,
@@ -465,9 +468,23 @@ impl Uploader {
         self.ours.mod_misc_options = v;
     }
 
-    /// The IPv6 our hellos carry; none withdraws it.
-    pub fn set_our_ipv6(&mut self, ipv6: Option<std::net::Ipv6Addr>) {
+    /// The IPv6 our hellos carry; none withdraws it. A new one is told
+    /// (`OP_CHANGE_CLIENT_IP`) to each peer connected now that said hello
+    /// with an IPv6, once per address (aMule-org #1901).
+    pub fn set_our_ipv6(&mut self, ipv6: Option<std::net::Ipv6Addr>) -> Vec<Action> {
         self.ours.ipv6 = ipv6;
+        let Some(a) = ipv6.filter(|a| self.ipv6_told != Some(*a)) else {
+            return Vec::new();
+        };
+        self.ipv6_told = Some(a);
+        self.peers
+            .iter()
+            .filter(|(_, p)| p.session.peer().is_some_and(|h| h.ipv6.is_some()))
+            .map(|(&conn, _)| Action::Send {
+                conn,
+                packets: vec![ed2k_peer::packets::change_client_ip(a)],
+            })
+            .collect()
     }
 
     /// Our Kad UDP port in our hellos (0: Kad not connected).

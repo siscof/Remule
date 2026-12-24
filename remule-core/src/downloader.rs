@@ -1662,13 +1662,13 @@ pub async fn run_with(
                         }
                     }
                     Some(Command::SetOurIpv6(ipv6)) => {
-                        queue.set_our_ipv6(ipv6);
+                        let mut a = queue.set_our_ipv6(ipv6);
                         if let Some(up) = uploader.as_mut() {
-                            up.set_our_ipv6(ipv6);
+                            a.extend(up.set_our_ipv6(ipv6));
                         }
                         buddies.set_ours(queue.config().ours.clone());
                         udp_checks.set_ours(queue.config().ours.clone());
-                        Vec::new()
+                        a
                     }
                     Some(Command::SetListener { listener: l, port }) => {
                         listener = l;

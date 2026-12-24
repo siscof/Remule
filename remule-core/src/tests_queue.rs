@@ -1849,6 +1849,56 @@ fn a_source_is_dialled_at_the_ipv6_its_hello_advertised() {
     }
 }
 
+/// A new IPv6 of ours is told to a connected source that said hello with
+/// one, once per address (aMule-org #1901); its own new IPv6 replaces the
+/// one its hello advertised, an address that is not global does not
+/// (aMule-org #1851).
+#[test]
+fn ipv6_changes_are_told_and_taken() {
+    let dir = TempDir::new("q-ipv6-change");
+    let d = Arc::new(data(SIZE, 24));
+    let h = Arc::new(hashes(&d));
+    let mut q = DownloadQueue::new(config(&dir));
+    let pf = PartFile::create(&dir.temp(), "chg.bin", h.ed2k, SIZE).unwrap();
+    assert!(q.add_file(pf));
+    let mut w = World::new(q);
+    let mut s = seeder_at(1, &d, &h, PartStatus::Complete);
+    s.queue_first = true;
+    s.hello.ipv6 = Some("2a00:1::5".parse().unwrap());
+    let ep = s.endpoint();
+    w.add_seeder(s);
+    w.add_source(h.ed2k, ep);
+    w.tick();
+    let (&conn, _) = w.conns.iter().next().unwrap();
+    let ours: std::net::Ipv6Addr = "2a00:2::1".parse().unwrap();
+    let told = |a: &[Action]| -> Vec<std::net::Ipv6Addr> {
+        a.iter()
+            .filter_map(|a| match a {
+                Action::Send { conn: c, packets } if *c == conn => Some(packets),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|p| match PeerPacket::parse(p.clone(), Default::default()) {
+                Ok(PeerPacket::ChangeClientIp(ip)) => ip,
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(told(&w.q.set_our_ipv6(Some(ours))), vec![ours]);
+    assert!(told(&w.q.set_our_ipv6(None)).is_empty());
+    assert!(told(&w.q.set_our_ipv6(Some(ours))).is_empty());
+    let next: std::net::Ipv6Addr = "2a00:2::2".parse().unwrap();
+    assert_eq!(told(&w.q.set_our_ipv6(Some(next))), vec![next]);
+
+    for (ip, want) in [("fe80::1", "2a00:1::5"), ("2a00:1::6", "2a00:1::6")] {
+        let ip: std::net::Ipv6Addr = ip.parse().unwrap();
+        let p = wire(ed2k_peer::packets::change_client_ip(ip));
+        w.q.packet(conn, p, w.now);
+        let got = w.q.source_peers()[0].hello.as_ref().and_then(|h| h.ipv6);
+        assert_eq!(got, Some(want.parse().unwrap()));
+    }
+}
+
 /// A source asked for sources that never answers is reasked over UDP, not
 /// asked for sources again over TCP each time: the 40 minutes count from the
 /// request (aMule-org #3026).

@@ -1497,6 +1497,8 @@ pub struct DownloadQueue {
     /// Peers' answers to `OP_PUBLICIP_REQ`, while we know no public IP,
     /// and the connections we asked (aMule-org #2573).
     public_ip_votes: crate::public_ip::PublicIpVotes,
+    /// The last IPv6 of ours told with `OP_CHANGE_CLIENT_IP`.
+    ipv6_told: Option<std::net::Ipv6Addr>,
     ip_asked: std::collections::HashSet<ConnId>,
     /// [`QueueStats::gained_origin`].
     gained_origin: u64,
@@ -1624,6 +1626,7 @@ impl DownloadQueue {
         DownloadQueue {
             config,
             public_ip_votes: Default::default(),
+            ipv6_told: None,
             ip_asked: Default::default(),
             gained_origin: 0,
             sx: SxStats::default(),
@@ -2176,9 +2179,32 @@ impl DownloadQueue {
         self.config.ours.mod_misc_options = v;
     }
 
-    /// The IPv6 our hellos carry (`CT_MOD_IP_V6`); none withdraws it.
-    pub fn set_our_ipv6(&mut self, ipv6: Option<std::net::Ipv6Addr>) {
+    /// The IPv6 our hellos carry (`CT_MOD_IP_V6`); none withdraws it. A
+    /// new one is told (`OP_CHANGE_CLIENT_IP`) to each source connected now
+    /// that said hello with an IPv6, once per address, not again after a
+    /// lapse (aMule-org #1901).
+    pub fn set_our_ipv6(&mut self, ipv6: Option<std::net::Ipv6Addr>) -> Vec<Action> {
         self.config.ours.ipv6 = ipv6;
+        let mut out = Vec::new();
+        let Some(a) = ipv6.filter(|a| self.ipv6_told != Some(*a)) else {
+            return out;
+        };
+        self.ipv6_told = Some(a);
+        for (&conn, c) in &self.conns {
+            let told = c.session.is_some()
+                && c.source
+                    .and_then(|id| self.sources.get(&id))
+                    .is_some_and(|s| {
+                        s.conn == Some(conn) && s.hello.as_ref().is_some_and(|h| h.ipv6.is_some())
+                    });
+            if told {
+                out.push(Action::Send {
+                    conn,
+                    packets: vec![ed2k_peer::packets::change_client_ip(a)],
+                });
+            }
+        }
+        out
     }
 
     /// The address of the source a connection is to.
@@ -4444,6 +4470,20 @@ impl DownloadQueue {
                     if let Some(agreed) = self.public_ip_votes.add(from, ip, self.config.ours.id) {
                         self.config.our_public_ip = Some(agreed);
                         out.push(Action::Report(Report::PublicIpAgreed(agreed)));
+                    }
+                }
+            }
+            // `OP_CHANGE_CLIENT_IP` (aMule-org #1851): a new global IPv6
+            // replaces the one its hello advertised; anything else leaves
+            // it.
+            Ok(PeerPacket::ChangeClientIp(ip)) => {
+                let any = self.config.ipv6_any_scope;
+                let v6 = ip.filter(|v6| any || is_global_ipv6(*v6));
+                if let (Some(v6), Some(id)) = (v6, self.source_of(conn)) {
+                    let s = self.sources.get_mut(&id).unwrap();
+                    if let Some(h) = s.hello.as_mut().filter(|h| h.ipv6 != Some(v6)) {
+                        h.ipv6 = Some(v6);
+                        s.v6_unanswered = false;
                     }
                 }
             }

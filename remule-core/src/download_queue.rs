@@ -1216,6 +1216,10 @@ struct Source {
     punch_rounds: u32,
     /// A round held back is due again then, whatever the reask.
     retry_at: Option<Instant>,
+    /// A hole punch round went out for it while both sides are LowID and
+    /// it has a Kad buddy: once its answer window is over, the round goes
+    /// on to the Kad rendezvous (aMule-org #2656).
+    rendezvous_after_punch: bool,
     /// A UDP reask went out unanswered (`m_bUDPPending`).
     udp_pending: bool,
     /// The connection in flight dials the IPv6 its hello advertised, not
@@ -1276,6 +1280,11 @@ pub const UDP_REASK_EARLY: Duration = Duration::from_secs(20);
 /// How long an IPv6 server callback has to bring the source before the
 /// IPv4 steps of the round (`kIPv6CallbackAnswerMs`).
 pub const IPV6_CALLBACK_ANSWER: Duration = Duration::from_secs(10);
+
+/// How long a hole punch round of a LowID source with a Kad buddy has to
+/// bring it before its buddy is asked for the rendezvous
+/// (`MayRetryKadRendezvous`, the punch's answer window, aMule-org #2656).
+pub const PUNCH_ANSWER_WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 struct Conn {
@@ -2189,11 +2198,15 @@ impl DownloadQueue {
     }
 
     /// The request for `low_id`'s round did not leave (held back by its
-    /// limits): the round does not count.
+    /// limits): the round does not count, nor does it lead to the Kad
+    /// rendezvous, which waits for a punch that went out (aMule-org #2656).
     pub fn hole_punch_held(&mut self, low_id: u32) {
         for s in self.sources.values_mut() {
             if s.endpoint.low_id == Some(low_id) {
                 s.punch_rounds = s.punch_rounds.saturating_sub(1);
+                if std::mem::take(&mut s.rendezvous_after_punch) {
+                    s.retry_at = None;
+                }
             }
         }
     }
@@ -3393,6 +3406,7 @@ impl DownloadQueue {
                 connection: connection_route::NONE,
                 punch_rounds: 0,
                 retry_at: None,
+                rendezvous_after_punch: false,
                 file_name: None,
                 rating: 0,
                 comment: String::new(),
@@ -4331,11 +4345,23 @@ impl DownloadQueue {
             // (`TrySendLowIdHolePunchRequest`).
             // Its server refused the last callback: on to its buddy
             // (aMule-org #2469).
+            // A punch round's answer window is over and nothing came: this
+            // retry asks its buddy for the rendezvous; the next round
+            // starts with the server again (aMule-org #2656).
+            let s = self.sources.get_mut(&id).unwrap();
+            let rendezvous_now = s.rendezvous_after_punch
+                && s.retry_at.is_some_and(|t| now >= t)
+                && s.endpoint.buddy.is_some();
+            if rendezvous_now {
+                s.rendezvous_after_punch = false;
+                s.retry_at = None;
+            }
             let s = &self.sources[&id];
             let server_route = s
                 .endpoint
                 .low_id
-                .filter(|_| !(s.server_route_failed && s.endpoint.buddy.is_some()));
+                .filter(|_| !(s.server_route_failed && s.endpoint.buddy.is_some()))
+                .filter(|_| !rendezvous_now);
             if let Some(low_id) = server_route.filter(|_| promoted.is_none()) {
                 let ours = self.config.ours.id;
                 let we_low = ours != 0 && ours < 0x0100_0000;
@@ -4400,6 +4426,20 @@ impl DownloadQueue {
                         s.punch_rounds = s.punch_rounds.saturating_add(1).min(16);
                         out.push(Action::Report(Report::HolePunchRequest { low_id }));
                         s.set_route(contact_route::SERVER_HOLE_PUNCH, now);
+                        // A source a Kad rendezvous can reach as well: its
+                        // buddy is asked once the punch can no longer answer.
+                        let natt = self.config.natt_transports;
+                        let rendezvous_can = !self.config.reachable
+                            && natt != 0
+                            && s.endpoint.buddy.is_some()
+                            && s.endpoint.user_hash.is_some()
+                            && s.endpoint
+                                .natt
+                                .is_some_and(|(_, bits)| bits == 0 || bits & natt != 0);
+                        if rendezvous_can && !steps_due {
+                            s.rendezvous_after_punch = true;
+                            s.retry_at = Some(now + PUNCH_ANSWER_WINDOW);
+                        }
                     }
                     _ => {}
                 }
@@ -4994,6 +5034,7 @@ impl DownloadQueue {
         s.callback_round = 0;
         if s.endpoint.buddy.is_some() {
             s.retry_at = None;
+            s.rendezvous_after_punch = false;
         }
         s.endpoint.user_hash.get_or_insert(hello.user_hash);
         note_udp(s, &hello, &self.config.obfuscation);

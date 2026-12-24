@@ -4248,6 +4248,65 @@ fn ipv6_callback_refusals_are_acted_on() {
     }
 }
 
+/// aMule-org #2656: while both are LowID, a source of our server that a
+/// Kad rendezvous can reach as well gets its server punch first; once the
+/// punch's 60 s answer window is over without a stream, that round asks
+/// its buddy, and the next round starts with the server again. A punch
+/// held back leads to no rendezvous.
+#[test]
+fn a_punch_round_goes_on_to_the_kad_rendezvous() {
+    use crate::download_queue::{BuddyRoute, PUNCH_ANSWER_WINDOW};
+    use ed2k_server::packets::Source;
+    let (dir, _d, h, _q) = setup("q-punch-rendezvous");
+    let src = Source {
+        id: 5,
+        port: 4662,
+        crypt_options: None,
+        user_hash: None,
+        ipv6: None,
+    };
+    let srv: SocketAddr = "198.51.100.50:4661".parse().unwrap();
+    let mut ep = Endpoint::from_server_as(&src, Some(srv)).unwrap();
+    ep.buddy = Some(BuddyRoute {
+        kad: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4672),
+        id: ed2k_types::UInt128::new(0x0102),
+    });
+    ep.user_hash = Some(Md4Hash([0x5A; 16]));
+    ep.natt = Some((4672, 0));
+    let mut c = config(&dir);
+    c.ours.id = 77;
+    c.server = Some((srv, true));
+    c.reachable = false;
+    c.natt_transports = 0x80;
+    // aMule's reask, longer than the punch's answer window.
+    c.reask = Duration::from_secs(29 * 60);
+    let mut q = DownloadQueue::new(c);
+    q.add_file(PartFile::create(&dir.temp(), "x", h.ed2k, SIZE).unwrap());
+    let now = Instant::now();
+    q.add_source(h.ed2k, ep, Origin::Server, now);
+    let steps = |a: &[Action]| -> Vec<&'static str> {
+        a.iter()
+            .filter_map(|a| match a {
+                Action::Report(Report::HolePunchRequest { low_id: 5 }) => Some("punch"),
+                Action::Report(Report::KadRendezvous { .. }) => Some("rendezvous"),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(steps(&q.tick(now)), ["punch"], "the server first");
+    let s = Duration::from_secs(1);
+    assert!(steps(&q.tick(now + PUNCH_ANSWER_WINDOW - s)).is_empty());
+    assert_eq!(steps(&q.tick(now + PUNCH_ANSWER_WINDOW)), ["rendezvous"]);
+    assert!(steps(&q.tick(now + PUNCH_ANSWER_WINDOW + s)).is_empty());
+    let reask = q.config().reask;
+    // Counted from the rendezvous, its last ask.
+    let t2 = now + PUNCH_ANSWER_WINDOW + reask + s;
+    assert_eq!(steps(&q.tick(t2)), ["punch"], "the next round");
+    // That punch was held back: no rendezvous comes of it.
+    q.hole_punch_held(5);
+    assert!(steps(&q.tick(t2 + PUNCH_ANSWER_WINDOW)).is_empty());
+}
+
 #[test]
 fn lowid_sources_are_reached_by_the_servers_hole_punch() {
     use ed2k_server::packets::Source;

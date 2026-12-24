@@ -53,11 +53,23 @@ fn the_tree_is_amules_nodes_in_amules_order() {
             "Transfer",
             "Connection",
             "Clients",
-            "Kad receiver keys",
             "Servers",
             "Shared Files",
-            "Kad Buddies",
             "Diagnostics"
+        ]
+    );
+    // The developer counters, under one branch (aMule-org #2475).
+    let diagnostics = find(&t, "diagnostics").unwrap();
+    assert_eq!(
+        labels(diagnostics),
+        [
+            "Kad Buddies",
+            "Kad Receiver Keys",
+            "NAT Traversal (Session)",
+            "IPv6 (Session)",
+            "Source Contact Routes (Session)",
+            "Publishing",
+            "Source Exchange (Session)"
         ]
     );
     // Transfer's children by their sort IDs, highest first.
@@ -80,14 +92,15 @@ fn the_tree_is_amules_nodes_in_amules_order() {
         ("peak_connections", 40),
         ("clients", 41),
         ("clients_banned", 44),
-        ("kad_receiver_keys", 45),
-        ("kad_recv_key_callback_missing", 66),
-        ("clients_total", 67),
-        ("servers", 68),
-        ("servers_occupation", 78),
-        ("shared_size", 81),
-        ("kad_buddies", 83),
-        ("kad_buddies_own_reasks", 110),
+        ("clients_total", 45),
+        ("servers", 46),
+        ("servers_occupation", 56),
+        ("shared_size", 59),
+        ("diagnostics", 61),
+        ("kad_buddies", 62),
+        ("kad_buddies_own_reasks", 89),
+        ("kad_receiver_keys", 90),
+        ("kad_recv_key_callback_missing", 111),
     ] {
         assert_eq!(
             id(find(&t, key).unwrap_or_else(|| panic!("{key}"))),
@@ -689,7 +702,7 @@ fn nat_traversal_is_counted() {
     ] {
         let n = find(&t, key).unwrap_or_else(|| panic!("{key}"));
         assert_eq!(val(n).as_int(), want, "{key}");
-        assert!(id(n) > 110, "{key}: numbered after aMule's nodes");
+        assert!(id(n) > 111, "{key}: numbered after aMule's nodes");
     }
     let own = find(&t, "kad_buddies_own").unwrap();
     assert_eq!(
@@ -869,7 +882,7 @@ fn the_session_traffic_rows_follow_the_crypt_overhead() {
         {
             let n = find(&t, &format!("{way}_{k}_data")).unwrap();
             assert_eq!(val(n).as_int(), base + i as u64 + 1);
-            assert!(id(n) > 110, "{k}: numbered after aMule's nodes");
+            assert!(id(n) > 111, "{k}: numbered after aMule's nodes");
         }
     }
 }

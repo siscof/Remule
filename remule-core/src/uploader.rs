@@ -510,7 +510,7 @@ impl Uploader {
     }
 
     /// Whether we dial IPv6: a peer's advertised IPv6 is dialled then
-    /// ([`Uploader::advertised_dial`]).
+    /// (`GetDialAddress`, aMule-org #1872, #1940).
     pub fn set_dial_ipv6(&mut self, on: bool) {
         self.dial_v6 = on;
     }

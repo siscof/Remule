@@ -67,7 +67,14 @@ struct Peer {
     connection: u8,
     /// We dialled the IPv6 its hello advertised ([`Uploader::advertised_dial`]).
     v6_dial: bool,
+    /// Its slot moved to another stream of the peer then (aMule-org
+    /// #2686): closed [`GIVEN_UP_GRACE`] later unless heard from again.
+    given_up: Option<Instant>,
 }
+
+/// How long a stream the slot moved away from stays open: the peer moves
+/// off it about a round trip after it asked on the other.
+pub const GIVEN_UP_GRACE: Duration = Duration::from_secs(5);
 
 /// A browse of ours: its ID; whether the list was asked for yet; when the
 /// peer shares by folder, the folders whose files are still to come; and
@@ -76,6 +83,9 @@ struct Peer {
 struct BrowseState {
     id: u32,
     asked: bool,
+    /// Asked on a connection that was there already (aMule-org #1117):
+    /// left open when the browse is done.
+    reused: bool,
     dirs_left: Option<usize>,
     files: Vec<(String, ed2k_server::SearchResult)>,
 }
@@ -978,6 +988,7 @@ impl Uploader {
                 browse: None,
                 chat_out: Vec::new(),
                 v6_dial: false,
+                given_up: None,
                 connection: crate::download_queue::connection_route::INBOUND,
             },
         );
@@ -1289,6 +1300,25 @@ impl Uploader {
                     match answer {
                         Answer::Slot => {
                             send.push(p.session.accept());
+                            p.given_up = None;
+                            // Its other streams' transfers end: the peer
+                            // asks on this one now.
+                            let user = p.user_hash;
+                            for (&c, o) in self.peers.iter_mut() {
+                                if c != conn
+                                    && o.user_hash == user
+                                    && o.session.state() == UploadState::Uploading
+                                {
+                                    o.session.detach();
+                                    o.given_up = Some(now);
+                                    if let Some(r) = &self.reads {
+                                        r.cancel(c);
+                                    }
+                                }
+                            }
+                            let Some(p) = self.peers.get_mut(&conn) else {
+                                break;
+                            };
                             out.push(Action::Report(Report::UploadStarted {
                                 user: p.user_hash,
                                 file,
@@ -1508,11 +1538,13 @@ impl Uploader {
                         if let Some((asks, done)) = self.browse_step(conn, &pk) {
                             send.extend(asks);
                             if let Some(r) = done {
-                                if let Some(p) = self.peers.get_mut(&conn) {
-                                    p.browse = None;
-                                }
+                                let reused = self
+                                    .peers
+                                    .get_mut(&conn)
+                                    .and_then(|p| p.browse.take())
+                                    .is_some_and(|b| b.reused);
                                 out.push(Action::Report(r));
-                                close = true;
+                                close |= !reused;
                             }
                             continue;
                         }
@@ -1771,6 +1803,7 @@ impl Uploader {
                 browse: None,
                 chat_out: vec![text.to_owned()],
                 v6_dial: false,
+                given_up: None,
                 connection: crate::download_queue::connection_route::DIAL,
             },
         );
@@ -1794,6 +1827,46 @@ impl Uploader {
         now: Instant,
         new_conn: &mut dyn FnMut() -> ConnId,
     ) -> Vec<Action> {
+        // Already connected (aMule-org #1117): asked on that connection, not
+        // a new one, which a LowID peer could not take; its ban checked
+        // again, as a ban may have come since it connected.
+        let open = user.and_then(|u| {
+            self.peers
+                .iter()
+                .filter(|(_, p)| p.user_hash == u && p.browse.is_none())
+                .max_by_key(|(_, p)| p.last_seen)
+                .map(|(&c, _)| c)
+        });
+        if let Some(conn) = open {
+            let p = &self.peers[&conn];
+            if self.bans.is_banned(p.ip, now) {
+                return vec![Action::Report(Report::BrowseFailed {
+                    id,
+                    why: "that peer is banned".into(),
+                })];
+            }
+            let p = self.peers.get_mut(&conn).expect("found above");
+            let hello = p.session.peer().cloned();
+            p.browse = Some(BrowseState {
+                id,
+                asked: hello.is_some(),
+                reused: true,
+                dirs_left: None,
+                files: Vec::new(),
+            });
+            // Asked once its hello is in, if it is not yet.
+            return match hello {
+                Some(h) => vec![Action::Send {
+                    conn,
+                    packets: vec![if h.is_emule() {
+                        packets::ask_shared_dirs()
+                    } else {
+                        packets::ask_shared_files()
+                    }],
+                }],
+                None => Vec::new(),
+            };
+        }
         let Ok((session, hello)) = UploadSession::connect_on_request(self.ours.clone()) else {
             return vec![Action::Report(Report::BrowseFailed {
                 id,
@@ -1818,11 +1891,13 @@ impl Uploader {
                 browse: Some(BrowseState {
                     id,
                     asked: false,
+                    reused: false,
                     dirs_left: None,
                     files: Vec::new(),
                 }),
                 chat_out: Vec::new(),
                 v6_dial: false,
+                given_up: None,
                 connection: crate::download_queue::connection_route::DIAL,
             },
         );
@@ -1918,6 +1993,20 @@ impl Uploader {
     /// free slots filled, calling back waiting peers that are not
     /// connected. `new_conn` names a new connection.
     pub fn tick(&mut self, now: Instant, new_conn: &mut dyn FnMut() -> ConnId) -> Vec<Action> {
+        let mut given_up_out: Vec<Action> = Vec::new();
+        let given_up: Vec<ConnId> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| {
+                p.given_up.is_some_and(|t| {
+                    p.last_seen <= t && now.saturating_duration_since(t) >= GIVEN_UP_GRACE
+                })
+            })
+            .map(|(&c, _)| c)
+            .collect();
+        for c in given_up {
+            given_up_out.extend(self.drop_peer(c, true));
+        }
         let secs = now.saturating_duration_since(self.window.0).as_secs_f64();
         if secs >= 10.0 {
             self.rate = (self.window.1 as f64 / secs) as u64;
@@ -1950,7 +2039,7 @@ impl Uploader {
             a.last_request()
                 .is_some_and(|t| now.saturating_duration_since(t) < crate::bans::BAN_TIME)
         });
-        let mut out = Vec::new();
+        let mut out = given_up_out;
         let idle: Vec<ConnId> = self
             .peers
             .iter()
@@ -2184,6 +2273,7 @@ impl Uploader {
                 browse: None,
                 chat_out: Vec::new(),
                 v6_dial: false,
+                given_up: None,
                 connection: crate::download_queue::connection_route::ANSWERED_KAD_CALLBACK,
             },
         );
@@ -2255,6 +2345,7 @@ impl Uploader {
                 browse: None,
                 chat_out: Vec::new(),
                 v6_dial: false,
+                given_up: None,
                 connection: route
                     | if utp {
                         crate::download_queue::connection_route::UTP
@@ -2318,6 +2409,7 @@ impl Uploader {
                 browse: None,
                 chat_out: Vec::new(),
                 v6_dial: promoted.is_some(),
+                given_up: None,
                 connection: dial_route(addr),
             },
         );
@@ -2362,6 +2454,7 @@ impl Uploader {
                 browse: None,
                 chat_out: Vec::new(),
                 v6_dial: true,
+                given_up: None,
                 connection: dial_route(addr),
             },
         );

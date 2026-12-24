@@ -264,6 +264,10 @@ pub struct KnownFile {
     pub aich_hash: Option<String>,
     pub kad_last_publish_src: u32,
     pub kad_last_publish_notes: u32,
+    /// When nodes last acknowledged our Kad source entry, and how many
+    /// (aMule-org #2500); 0 for never.
+    pub kad_src_ack_time: u32,
+    pub kad_src_ack_nodes: u32,
     /// When the file was last seen on disk; records from before this tag
     /// fall back to [`KnownFile::date`].
     pub last_seen: u32,
@@ -416,6 +420,8 @@ impl KnownFile {
                 }
                 FileTag::KadLastPublishSrc => f.kad_last_publish_src = int32()?,
                 FileTag::KadLastPublishNotes => f.kad_last_publish_notes = int32()?,
+                FileTag::KadSrcAckTime => f.kad_src_ack_time = int32()?,
+                FileTag::KadSrcAckCount => f.kad_src_ack_nodes = int32()?,
                 FileTag::LastSeen => f.last_seen = int32()?,
                 FileTag::LastUploaded => f.last_uploaded = int32()?,
                 FileTag::SharedSince => f.shared_since = int32()?,
@@ -483,6 +489,10 @@ impl KnownFile {
             if v != 0 {
                 tags.push(u32t(t, v));
             }
+        }
+        if self.kad_src_ack_time != 0 {
+            tags.push(u32t(FileTag::KadSrcAckTime, self.kad_src_ack_time));
+            tags.push(u32t(FileTag::KadSrcAckCount, self.kad_src_ack_nodes));
         }
         if self.verify_date != 0 {
             tags.push(u32t(FileTag::VerifyDate, self.verify_date));

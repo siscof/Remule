@@ -190,6 +190,11 @@ wire_enum! {
         VerifyCorruptMd4 = 0x59,
         /// `FT_VERIFY_CORRUPTAICH`: string, "p:b.b;p:b" corrupt AICH blocks per part
         VerifyCorruptAich = 0x5A,
+        /// `FT_KADSRCACKTIME`: uint32, when a node last acknowledged our Kad
+        /// source entry (aMule-org #2500)
+        KadSrcAckTime = 0x5B,
+        /// `FT_KADSRCACKCOUNT`: uint32, how many nodes acknowledged it
+        KadSrcAckCount = 0x5C,
         /// `FT_MEDIA_ARTIST`: string
         MediaArtist = 0xD0,
         /// `FT_MEDIA_ALBUM`: string

@@ -55,6 +55,8 @@ fn sample(name: &str, size: u64) -> KnownFile {
         aich_hash: Some("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".into()),
         kad_last_publish_src: 1_700_000_100,
         kad_last_publish_notes: 0,
+        kad_src_ack_time: 1_700_000_150,
+        kad_src_ack_nodes: 6,
         last_seen: 1_700_000_200,
         last_uploaded: 1_700_000_300,
         shared_since: 1_600_000_000,

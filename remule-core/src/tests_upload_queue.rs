@@ -2778,3 +2778,113 @@ fn a_history_records_the_live_obfuscation() {
         assert_eq!(m.obfuscation, want, "{meta:?} {ours:?} live {live}");
     }
 }
+
+/// A peer already connected is browsed over that connection, not a new
+/// one a LowID could not take, which stays open after (aMule-org #1117).
+#[test]
+fn a_connected_peer_is_browsed_over_its_connection() {
+    use crate::download_queue::{Action, Report};
+    use crate::uploader::SEE_SHARES_EVERYBODY;
+    use ed2k_codec::Packet;
+    use std::net::SocketAddrV4;
+
+    let sends = |a: &[Action]| -> Vec<Packet> {
+        a.iter()
+            .filter_map(|a| match a {
+                Action::Send { packets, .. } => Some(packets.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    };
+    let dir_a = TempDir::new("browse-open-us");
+    let dir_b = TempDir::new("browse-open-them");
+    let (mut us, _, _, now) = callback_setup(&dir_a);
+    let (mut them, _, _, _) = callback_setup(&dir_b);
+    them.set_see_shares(SEE_SHARES_EVERYBODY);
+    let at = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 7), 4662);
+    // It connects to us (here to browse us; its ask is not let through).
+    them.browse(
+        1,
+        SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 4662),
+        None,
+        false,
+        now,
+        &mut || 1,
+    );
+    let hello = sends(&them.connected(1, now)).remove(0);
+    let ed2k_peer::PeerPacket::Hello(h) =
+        ed2k_peer::PeerPacket::parse(hello, Default::default()).unwrap()
+    else {
+        panic!()
+    };
+    let their_hash = h.user_hash;
+    let exchange = |us: &mut crate::uploader::Uploader,
+                    them: &mut crate::uploader::Uploader,
+                    mut to_them: Vec<Packet>| {
+        let mut done = Vec::new();
+        while !to_them.is_empty() {
+            let mut to_us = Vec::new();
+            for p in to_them.drain(..) {
+                to_us.extend(sends(&them.packet(1, p, now)));
+            }
+            for p in to_us {
+                let a = us.packet(2, p, now);
+                to_them.extend(sends(&a));
+                done.extend(a);
+            }
+        }
+        done
+    };
+    for p in sends(&us.accept(2, h, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7)), now)) {
+        them.packet(1, p, now);
+    }
+    assert!(us.owns(2));
+
+    let a = us.browse(7, at, Some(their_hash), false, now, &mut || 99);
+    assert!(
+        !a.iter().any(|x| matches!(x, Action::Connect { .. })),
+        "{a:?}"
+    );
+    let asks = sends(&a);
+    assert_eq!(asks.len(), 1, "{a:?}");
+    let done = exchange(&mut us, &mut them, asks);
+    assert!(
+        done.iter()
+            .any(|x| matches!(x, Action::Report(Report::Browsed { id: 7, .. }))),
+        "{done:?}"
+    );
+    assert!(!done.iter().any(|x| matches!(x, Action::Close { conn: 2 })));
+    assert!(us.owns(2));
+}
+
+/// The peer asking on its other stream while the slot runs on ours: the
+/// slot moves there, the transfer on ours ends quietly, and ours closes
+/// a few seconds later unless the peer uses it again (aMule-org #2686).
+#[test]
+fn a_slot_taken_on_the_other_stream_ends_the_first() {
+    use crate::download_queue::Action;
+    let dir = TempDir::new("natt-slot-swap");
+    let (mut up, file, now) = two_streams(&dir);
+    let later = now + Duration::from_millis(500);
+    up.packet(5, ed2k_peer::packets::hash_set_request(file), later);
+    up.queue_mut().ended(&Md4Hash([1; 16]));
+    let a = up.tick(now + Duration::from_secs(1), &mut || 99);
+    assert_eq!(accepted_on(&a), [5], "{a:?}");
+    // It asks on its own stream.
+    let t = now + Duration::from_secs(2);
+    let a = up.packet(6, ed2k_peer::packets::start_upload_req(file), t);
+    assert_eq!(accepted_on(&a), [6], "{a:?}");
+    // Ours stays a moment, then closes.
+    let a = up.tick(t + Duration::from_secs(1), &mut || 99);
+    assert!(
+        !a.iter().any(|x| matches!(x, Action::Close { conn: 5 })),
+        "{a:?}"
+    );
+    let a = up.tick(t + crate::uploader::GIVEN_UP_GRACE, &mut || 99);
+    assert!(
+        a.iter().any(|x| matches!(x, Action::Close { conn: 5 })),
+        "{a:?}"
+    );
+    assert!(up.owns(6) && !up.owns(5));
+}

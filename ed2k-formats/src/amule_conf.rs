@@ -741,5 +741,28 @@ impl Preferences {
     }
 }
 
+/// `RestrictToOwner`: a config file that holds an EC credential made
+/// readable and writable by its owner only, when its group or others had
+/// any access; whether that changed anything. Nothing on Windows, where
+/// the profile directory's ACL guards it.
+pub fn restrict_to_owner(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(m) = std::fs::metadata(path) else {
+            return false;
+        };
+        if !m.is_file() || m.permissions().mode() & 0o077 == 0 {
+            return false;
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests;

@@ -208,12 +208,16 @@ pub enum KadPublish {
         target: UInt128,
         files: Vec<(UInt128, Vec<Tag>)>,
     },
-    /// Publish ourselves as a source of the file.
+    /// Publish ourselves as a source of the file; `marked`: with the
+    /// buddy pointer marker for keyed storers (aMule-org #2565).
     Source {
         hash: Md4Hash,
         size: u64,
         tags: Vec<Tag>,
+        marked: bool,
     },
+    /// Publish our buddy pointer (`STOREPOINTER`, aMule-org #2565).
+    Pointer { tags: Vec<Tag> },
     /// Publish our comment and rating of the file.
     Notes {
         hash: Md4Hash,
@@ -276,6 +280,13 @@ pub struct Publisher {
     /// The buddy each acknowledged publish named (`m_kadSrcAckBuddyIP`):
     /// not saved, so none after a restart.
     ack_buddy: HashMap<Md4Hash, Option<std::net::SocketAddrV4>>,
+    /// `/eMule/KadBuddyPointer` (on by default): our buddy pointer, and
+    /// the marker on our buddy records.
+    pub buddy_pointer: bool,
+    pointer: PointerState,
+    /// The pointer publish running, by Kad search ID.
+    pointer_store: Option<u32>,
+    pointer_started_at: u64,
     /// Offered to the server on this connection (`GetPublishedED2K`).
     offered: HashSet<Md4Hash>,
     /// Of those, the ones offered as incomplete (a download's parts): when
@@ -343,6 +354,18 @@ pub struct PublishStats {
     pub kad_published_well: u64,
 }
 
+/// `KAD_POINTER_RETRY_SECONDS`: a pointer no storer took is tried again
+/// this soon.
+pub const POINTER_RETRY: u64 = 600;
+
+/// Our buddy pointer's schedule (`SKadPointerState`): the buddy it names
+/// and when it is due again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PointerState {
+    pub buddy: Option<std::net::SocketAddrV4>,
+    pub next_due: u64,
+}
+
 /// A source publish running: its file, when it started, and the buddy
 /// its records named.
 #[derive(Debug, Clone, Copy)]
@@ -386,6 +409,7 @@ impl Publisher {
         Publisher {
             max_source_slots: SOURCE_SLOTS.1,
             max_keyword_slots: KEYWORD_SLOTS.1,
+            buddy_pointer: true,
             ..Default::default()
         }
     }
@@ -443,6 +467,16 @@ impl Publisher {
         }
     }
 
+    /// The pointer publish started as search `id`.
+    pub fn kad_pointer_started(&mut self, id: u32) {
+        self.pointer_store = Some(id);
+    }
+
+    /// Our buddy pointer's schedule.
+    pub fn pointer_state(&self) -> PointerState {
+        self.pointer
+    }
+
     /// How we publish ourselves as a source now (`CurrentKadSourceRoute`).
     pub fn set_route(&mut self, route: Option<SourceRoute>) {
         self.route_now = route;
@@ -471,6 +505,15 @@ impl Publisher {
         acked: u32,
         shared: &mut SharedFiles,
     ) -> bool {
+        if self.pointer_store == Some(id) {
+            // `KadPointerFinished`: none took it, again soon.
+            self.pointer_store = None;
+            if acked == 0 {
+                let soon = self.pointer_started_at + POINTER_RETRY;
+                self.pointer.next_due = self.pointer.next_due.min(soon);
+            }
+            return true;
+        }
         let Some(s) = self.source_stores.remove(&id) else {
             return false;
         };
@@ -1002,6 +1045,26 @@ impl Publisher {
                 let t = times.get(h).copied().unwrap_or(0);
                 t.max(p.partial_next_source.get(h).copied().unwrap_or(0))
             };
+            let mut src_starts = src_starts;
+            // `IsKadPointerDue`: through a buddy, at once when it is not
+            // the one the pointer names, else every 5 hours; in a source
+            // slot, ahead of the next file. Without a buddy nothing goes
+            // and the last pointer expires on its storers.
+            if let SourceRoute::Buddy { at, id } = route {
+                if self.buddy_pointer
+                    && (self.pointer.buddy != Some(at) || now >= self.pointer.next_due)
+                {
+                    self.pointer = PointerState {
+                        buddy: Some(at),
+                        next_due: now + SOURCE_REPUBLISH,
+                    };
+                    self.pointer_started_at = now;
+                    out.push(KadPublish::Pointer {
+                        tags: ed2k_kad::node::pointer_publish_tags(tcp_port, crypt_options, at, id),
+                    });
+                    src_starts -= 1;
+                }
+            }
             for _ in 0..src_starts {
                 let Some(hash) = self.pick_source(&set, &time, now) else {
                     break;
@@ -1056,7 +1119,14 @@ impl Publisher {
                         }
                         // `DecideKadSourcePublish`: firewalled, as reached
                         // through our buddy.
-                        out.push(KadPublish::Source { hash, size, tags });
+                        let marked =
+                            self.buddy_pointer && matches!(route, SourceRoute::Buddy { .. });
+                        out.push(KadPublish::Source {
+                            hash,
+                            size,
+                            tags,
+                            marked,
+                        });
                     }
                 }
             }

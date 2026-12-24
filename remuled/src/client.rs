@@ -226,6 +226,9 @@ pub struct ClientConfig {
     /// `KadNodeProtection` (aMule-org #2987): nodes that keep changing
     /// their Kad ID are refused, then banned from Kad.
     pub kad_node_protection: bool,
+    /// `/eMule/KadBuddyPointer` (aMule-org #2565, on by default, no
+    /// widget): our buddy pointer, and its marker on our buddy records.
+    pub kad_buddy_pointer: bool,
     /// `ED2KAcceleratedPublication`: servers asked how fast they take our
     /// files, and offered them at that pace.
     pub accelerated_publication: bool,
@@ -1982,6 +1985,7 @@ pub async fn run(
     ));
     let mut publisher = Publisher::new();
     (publisher.max_source_slots, publisher.max_keyword_slots) = c.kad_max_publishes;
+    publisher.buddy_pointer = c.kad_buddy_pointer;
     // `LoadPublishTimes`: when each keyword is due again, kept across
     // restarts (aMule-org #2510).
     let keyword_times = c.config.join(remule_core::publish::KEYWORD_TIMES_FILE);
@@ -5516,7 +5520,15 @@ pub async fn run(
                                 info!("[{:>5}s] Kad: publishing {} files under {word:?}", t.as_secs(), files.len());
                                 k.handle.store_keyword(target, files).await
                             }
-                            KadPublish::Source { hash, size, tags } => {
+                            KadPublish::Pointer { tags } => {
+                                let r = k.handle.store_pointer(tags).await;
+                                if let Ok(id) = r {
+                                    publisher.kad_pointer_started(id);
+                                    info!("[{:>5}s] Kad: publishing our buddy pointer", t.as_secs());
+                                }
+                                r
+                            }
+                            KadPublish::Source { hash, size, tags, marked } => {
                                 publisher.kad_lookup_started();
                                 // A download's time kept in its met, as aMule
                                 // keeps `m_lastPublishTimeKadSrc`.
@@ -5528,7 +5540,11 @@ pub async fn run(
                                     let next = unix_now().saturating_add(remule_core::publish::SOURCE_REPUBLISH as u32);
                                     let _ = cmd.send(Command::KadSourcePublished { file: hash, next });
                                 }
-                                let r = k.handle.store_source(hash, size, tags).await;
+                                let r = if marked {
+                                    k.handle.store_source_marked(hash, size, tags).await
+                                } else {
+                                    k.handle.store_source(hash, size, tags).await
+                                };
                                 if let Ok(id) = r {
                                     publisher.kad_store_started(id, hash, unix_now().into());
                                 }

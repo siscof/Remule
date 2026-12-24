@@ -70,7 +70,17 @@ pub enum SearchKind {
     StoreKeyword { files: Vec<(UInt128, Vec<Tag>)> },
     /// `STOREFILE`: publish ourselves as a source of the file. `tags` are
     /// the source tags; the file size is added for nodes of version 2 on.
-    StoreSource { tags: Vec<Tag>, size: u64 },
+    /// `marked`: the buddy pointer marker (`bpv`) goes too, to storers
+    /// whose receiver key we hold (aMule-org #2565).
+    StoreSource {
+        tags: Vec<Tag>,
+        size: u64,
+        marked: bool,
+    },
+    /// `STOREPOINTER` (aMule-org #2565): our buddy pointer, stored at our
+    /// user hash with every bit flipped, only to storers whose receiver
+    /// key we hold (others drop it); no size, as it names no file.
+    StorePointer { tags: Vec<Tag> },
     /// `STORENOTES`: publish our comment and rating of a file. `tags` are
     /// the note's tags; the file size is added for nodes of version 2 on.
     StoreNotes { tags: Vec<Tag>, size: u64 },
@@ -93,6 +103,7 @@ impl SearchKind {
             }
             SearchKind::StoreKeyword { .. }
             | SearchKind::StoreSource { .. }
+            | SearchKind::StorePointer { .. }
             | SearchKind::StoreNotes { .. }
             | SearchKind::FindBuddy => FindType::Store.into(),
         }
@@ -103,6 +114,7 @@ impl SearchKind {
             self,
             SearchKind::StoreKeyword { .. }
                 | SearchKind::StoreSource { .. }
+                | SearchKind::StorePointer { .. }
                 | SearchKind::StoreNotes { .. }
         )
     }
@@ -569,6 +581,7 @@ impl Search {
             }
             SearchKind::StoreKeyword { .. }
             | SearchKind::StoreSource { .. }
+            | SearchKind::StorePointer { .. }
             | SearchKind::StoreNotes { .. } => {
                 if age_end < now {
                     return (true, Vec::new());
@@ -739,7 +752,9 @@ impl Search {
                         .min(STORE_KEYWORD_FILES)
                         .div_ceil(STORE_KEYWORD_PER_PACKET),
                 ),
-                SearchKind::StoreSource { .. } => b.source_stores.take(from.ip, now, 1),
+                SearchKind::StoreSource { .. } | SearchKind::StorePointer { .. } => {
+                    b.source_stores.take(from.ip, now, 1)
+                }
                 _ => true,
             };
             if !ok {
@@ -762,7 +777,7 @@ impl Search {
                     files,
                 }
             }
-            SearchKind::StoreSource { tags, size } => {
+            SearchKind::StoreSource { tags, size, marked } => {
                 let mut tags = tags.clone();
                 if from.version >= 2 {
                     tags.push(Tag::new(
@@ -770,9 +785,22 @@ impl Search {
                         TagValue::int(*size),
                     ));
                 }
+                // `SendsKadPointer`: a storer without our key drops it.
+                if *marked && !from.udp_key.is_empty() {
+                    tags.push(pointer_tag());
+                }
                 Action::PublishSource {
                     to: from.clone(),
                     tags,
+                }
+            }
+            SearchKind::StorePointer { tags } => {
+                if from.udp_key.is_empty() {
+                    return None;
+                }
+                Action::PublishSource {
+                    to: from.clone(),
+                    tags: tags.clone(),
                 }
             }
             SearchKind::StoreNotes { tags, size } => {
@@ -1100,6 +1128,17 @@ pub fn keyword_target(word: &str) -> UInt128 {
     UInt128::from_be_bytes(Md4::digest(word.as_bytes()).into())
 }
 
+/// `KAD_POINTER_VERSION`
+pub const POINTER_VERSION: u8 = 1;
+
+/// `TAG_BUDDYPOINTER`, our version.
+pub fn pointer_tag() -> Tag {
+    Tag::new(
+        TagName::Str(ed2k_types::tags::kad::BUDDYPOINTER.to_vec()),
+        TagValue::U8(POINTER_VERSION),
+    )
+}
+
 #[cfg(test)]
 mod more_tests {
     use super::*;
@@ -1115,6 +1154,45 @@ mod more_tests {
             true,
             0,
         )
+    }
+
+    /// Our buddy pointer, and the marker on our records, go only to
+    /// storers whose receiver key we hold (aMule-org #2565).
+    #[test]
+    fn the_pointer_and_its_marker_go_only_to_keyed_storers() {
+        let mut keyed = contact(2);
+        keyed.udp_key = UdpKey::new(0x1234, 0x0A00_0001);
+        let plain = contact(3);
+        let tags_of = |a: Option<Action>| match a {
+            Some(Action::PublishSource { tags, .. }) => Some(tags),
+            _ => None,
+        };
+        let has_bpv = |t: &[Tag]| {
+            t.iter()
+                .any(|x| x.name.is(ed2k_types::tags::kad::BUDDYPOINTER))
+        };
+        let mut p = Search::new(
+            1,
+            SearchKind::StorePointer {
+                tags: vec![pointer_tag()],
+            },
+            UInt128::new(0),
+            0,
+        );
+        assert!(tags_of(p.store_to(&keyed)).is_some());
+        assert!(tags_of(p.store_to(&plain)).is_none());
+        let mut s = Search::new(
+            2,
+            SearchKind::StoreSource {
+                tags: Vec::new(),
+                size: 10,
+                marked: true,
+            },
+            UInt128::new(0),
+            0,
+        );
+        assert!(has_bpv(&tags_of(s.store_to(&keyed)).unwrap()));
+        assert!(!has_bpv(&tags_of(s.store_to(&plain)).unwrap()));
     }
 
     /// The buddy hunt passes over a node whose buddy connection failed in
@@ -1164,6 +1242,7 @@ mod more_tests {
         let kind = SearchKind::StoreSource {
             tags: Vec::new(),
             size: 1,
+            marked: false,
         };
         let mut s = Search::new(1, kind, UInt128::new(0), 0);
         s.add_seeds(&routing, (1..=12).map(contact));
@@ -1269,6 +1348,7 @@ mod more_tests {
             SearchKind::StoreSource {
                 tags: Vec::new(),
                 size: 1,
+                marked: false,
             },
             UInt128::new(0),
             100,

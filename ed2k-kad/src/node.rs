@@ -1547,7 +1547,50 @@ impl Kad {
         now: u64,
     ) -> Result<(u32, Vec<Datagram>), SearchError> {
         let target = UInt128::from_be_bytes(hash.0);
-        self.start(SearchKind::StoreSource { tags, size }, target, now)
+        self.start(
+            SearchKind::StoreSource {
+                tags,
+                size,
+                marked: false,
+            },
+            target,
+            now,
+        )
+        .ok_or(SearchError::AlreadySearching)
+    }
+
+    /// [`Kad::store_source`] with the buddy pointer marker for keyed
+    /// storers (aMule-org #2565).
+    pub fn store_source_marked(
+        &mut self,
+        hash: Md4Hash,
+        size: u64,
+        tags: Vec<Tag>,
+        now: u64,
+    ) -> Result<(u32, Vec<Datagram>), SearchError> {
+        let target = UInt128::from_be_bytes(hash.0);
+        self.start(
+            SearchKind::StoreSource {
+                tags,
+                size,
+                marked: true,
+            },
+            target,
+            now,
+        )
+        .ok_or(SearchError::AlreadySearching)
+    }
+
+    /// `STOREPOINTER` (aMule-org #2565): our buddy pointer, at our user
+    /// hash with every bit flipped ([`pointer_key`]), with these tags
+    /// ([`pointer_publish_tags`]).
+    pub fn store_pointer(
+        &mut self,
+        tags: Vec<Tag>,
+        now: u64,
+    ) -> Result<(u32, Vec<Datagram>), SearchError> {
+        let target = pointer_key(self.cfg.user_hash);
+        self.start(SearchKind::StorePointer { tags }, target, now)
             .ok_or(SearchError::AlreadySearching)
     }
 
@@ -1574,7 +1617,8 @@ impl Kad {
         for s in self.searches.values().filter(|s| !s.is_stopping()) {
             match s.kind {
                 SearchKind::StoreKeyword { .. } => k.0 += 1,
-                SearchKind::StoreSource { .. } => k.1 += 1,
+                // The pointer goes in a source publish slot.
+                SearchKind::StoreSource { .. } | SearchKind::StorePointer { .. } => k.1 += 1,
                 _ => {}
             }
         }
@@ -2570,6 +2614,28 @@ pub fn source_publish_tags(size: u64, tcp_port: u16, crypt_options: u8) -> Vec<T
 /// 4 GB), the buddy's IP (network order) and Kad port, and the buddy ID
 /// that callbacks for us go by, as hex in eMule's layout as everyone
 /// publishes it.
+/// `KadPointerKey`: where a client's buddy pointer is stored, its user
+/// hash with every bit flipped (the same in any byte order).
+pub fn pointer_key(user_hash: Md4Hash) -> UInt128 {
+    UInt128::from_be_bytes(user_hash.0.map(|b| !b))
+}
+
+/// `AddKadPointerRecordTags` (emule-qt ipv6-spec 5.6.1): our pointer, a
+/// type 3 record with the buddy route and `bpv`, read like a file record;
+/// no size, as it names no file.
+pub fn pointer_publish_tags(
+    tcp_port: u16,
+    crypt_options: u8,
+    buddy: SocketAddrV4,
+    buddy_id: UInt128,
+) -> Vec<Tag> {
+    let mut tags = buddy_source_publish_tags(0, tcp_port, crypt_options, buddy, buddy_id);
+    let enc = tags.pop();
+    tags.push(crate::search::pointer_tag());
+    tags.extend(enc);
+    tags
+}
+
 pub fn buddy_source_publish_tags(
     size: u64,
     tcp_port: u16,

@@ -316,6 +316,8 @@ fn a_firewalled_client_with_a_buddy_publishes_through_it() {
     let dir = TempDir::new("publish-buddy");
     let mut s = shares(&dir, &[("alpha.txt", 10)]);
     let mut p = Publisher::new();
+    // The pointer would take the first source slot (see below).
+    p.buddy_pointer = false;
     p.update_keywords(&s);
     let buddy = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(198, 51, 100, 7), 4672);
     let id = UInt128::new(0xABCD);
@@ -888,4 +890,71 @@ fn acknowledged_source_publishes_count_as_published() {
     // The time and node count are the file's, kept in known.met.
     let f = s.get(&hashes[0]).unwrap().0;
     assert_eq!((f.kad_src_ack_time, f.kad_src_ack_nodes), (t0 as u32, 6));
+}
+
+/// Through a buddy, our buddy pointer goes out first, in a source slot: a
+/// type 3 record with the route, `bpv` and no size; again when the buddy
+/// changes, every 5 hours, or 10 minutes after none took it. Our records
+/// carry the marker (aMule-org #2565).
+#[test]
+fn the_buddy_pointer_goes_out_through_a_buddy() {
+    use ed2k_types::tags::kad as t;
+    use ed2k_types::UInt128;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    let dir = TempDir::new("publish-pointer");
+    let mut s = shares(&dir, &[("alpha.txt", 10), ("beta.txt", 20)]);
+    let mut p = Publisher::new();
+    let route = |port| SourceRoute::Buddy {
+        at: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), port),
+        id: UInt128::new(5),
+    };
+    let pointers = |out: &[KadPublish]| -> Vec<Vec<ed2k_codec::Tag>> {
+        out.iter()
+            .filter_map(|x| match x {
+                KadPublish::Pointer { tags } => Some(tags.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let t0 = 1_000_000;
+    let out = p.kad_publish(&mut s, (0, 0), Some(route(4672)), 4662, 3, t0);
+    let ptr = pointers(&out);
+    assert_eq!(ptr.len(), 1, "{out:?}");
+    let get = |n: &[u8]| {
+        ptr[0]
+            .iter()
+            .find(|x| x.name.is(n))
+            .and_then(|x| x.as_int())
+    };
+    assert_eq!(get(t::SOURCETYPE), Some(3));
+    assert_eq!(get(t::BUDDYPOINTER), Some(1));
+    assert_eq!(get(t::SERVERPORT), Some(4672));
+    assert!(!ptr[0].iter().any(|x| x.name.is(t::FILESIZE)));
+    p.kad_pointer_started(9);
+    // Not again while it holds.
+    let later = t0 + 60;
+    let out = p.kad_publish(&mut s, (0, 0), Some(route(4672)), 4662, 3, later);
+    assert!(pointers(&out).is_empty());
+    assert!(out
+        .iter()
+        .all(|x| !matches!(x, KadPublish::Source { marked: false, .. })));
+    // None took it: 10 minutes after it started.
+    assert!(p.kad_store_done(9, 4, 0, &mut s));
+    assert_eq!(
+        p.pointer_state().next_due,
+        t0 + crate::publish::POINTER_RETRY
+    );
+    let due = t0 + crate::publish::POINTER_RETRY;
+    let out = p.kad_publish(&mut s, (0, 0), Some(route(4672)), 4662, 3, due + 2);
+    assert_eq!(pointers(&out).len(), 1);
+    // Another buddy: at once.
+    let out = p.kad_publish(&mut s, (0, 0), Some(route(4673)), 4662, 3, due + 4);
+    assert_eq!(pointers(&out).len(), 1);
+    // Without a buddy, or turned off: none.
+    let mut q = Publisher::new();
+    q.buddy_pointer = false;
+    let out = q.kad_publish(&mut s, (0, 0), Some(route(4672)), 4662, 3, t0);
+    assert!(pointers(&out).is_empty());
+    let out = Publisher::new().kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 3, t0);
+    assert!(pointers(&out).is_empty());
 }

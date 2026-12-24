@@ -2542,6 +2542,7 @@ fn keyword_store_answers_count_nodes() {
         SearchKind::StoreSource {
             tags: Vec::new(),
             size: 1,
+            marked: false,
         },
         UInt128::new(1),
         0,

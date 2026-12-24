@@ -325,6 +325,7 @@ async fn the_daemon_runs_the_kad_firewall_check() {
         share_exclude: Default::default(),
         kad_strict_aich: false,
         kad_node_protection: true,
+        kad_buddy_pointer: true,
         accelerated_publication: false,
         remember_searches: false,
         sleep_mode: Default::default(),

@@ -311,6 +311,9 @@ pub mod kad {
     pub const SOURCEPORT: &[u8] = b"\xFD";
     /// `TAG_SOURCEIP`: uint32
     pub const SOURCEIP: &[u8] = b"\xFE";
+    /// `TAG_BUDDYPOINTER` (`bpv`): uint8, the buddy pointer route's version
+    /// (emule-qt ipv6-spec 5.6.1, aMule-org #2565).
+    pub const BUDDYPOINTER: &[u8] = b"bpv";
     /// `TAG_SOURCETYPE`: uint8
     pub const SOURCETYPE: &[u8] = b"\xFF";
     /// `TAG_IPV6`: string, an unfirewalled IPv6 address as exactly 32 hex

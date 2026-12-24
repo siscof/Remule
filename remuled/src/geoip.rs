@@ -151,6 +151,15 @@ static DOWNLOADING: AtomicBool = AtomicBool::new(false);
 static LAST_RESULT: Mutex<String> = Mutex::new(String::new());
 /// `GeoIPLoadedSource`: the source the file in place came from.
 static LOADED_SOURCE: Mutex<String> = Mutex::new(String::new());
+
+/// The settings and source above are the process's, and every daemon a
+/// test starts configures them: a test that reads them back holds this,
+/// and so does a daemon's start in tests.
+#[cfg(test)]
+pub fn test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static GUARD: Mutex<()> = Mutex::new(());
+    GUARD.lock().unwrap_or_else(|e| e.into_inner())
+}
 static LAST_ATTEMPT: Mutex<Option<SystemTime>> = Mutex::new(None);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

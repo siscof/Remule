@@ -1706,6 +1706,8 @@ pub async fn run(
                     .map(str::to_owned)
             })
             .unwrap_or_default();
+        #[cfg(test)]
+        let _guard = crate::geoip::test_guard();
         crate::geoip::configure(&c.config, e.prefs.geoip_settings(), loaded_source, true);
     }
     crate::applog::set_verbose_logfile(c.verbose_logfile);

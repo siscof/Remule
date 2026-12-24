@@ -1653,6 +1653,8 @@ pub async fn run(
             .filter(|e| e.prefs.upnp().0)
             .zip(upnp_maps.clone())
             .map(|(_, maps)| crate::upnp::Upnp::start(crate::upnp::SSDP.into(), maps));
+    // The pinholes granted and lost that were looked at.
+    let mut pinhole_seen = (0u64, 0u64);
     let listener = match c.egress.listen_p2p(c.tcp_port).await {
         Ok((l, v6)) => {
             info!(
@@ -2224,6 +2226,11 @@ pub async fn run(
                         natt.new_session();
                         if let Some((a, _)) = server_since {
                             natt.cross.forget_server(a);
+                        }
+                        // Each login renews our IPv6 pinholes at once
+                        // (aMule-org #2722).
+                        if let Some(u) = &upnp {
+                            u.renew_pinholes();
                         }
                         server = Some(s);
                     }
@@ -4545,6 +4552,7 @@ pub async fn run(
                         (true, None, Some(maps)) => {
                             info!("UPnP enabled: forwarding our ports");
                             upnp = Some(crate::upnp::Upnp::start(crate::upnp::SSDP.into(), maps.clone()));
+                            pinhole_seen = (0, 0);
                         }
                         (false, Some(u), _) => {
                             info!("UPnP disabled: removing our port forwards");
@@ -4788,6 +4796,38 @@ pub async fn run(
                     if let Some(s) = &server {
                         let can_dial = facts.family_permitted && !proxy && facts.usable_local().is_some();
                         let _ = s.set_ipv6(facts.for_server(), can_dial).await;
+                    }
+                    // Our IPv6 pinholes at the gateway (aMule-org #2466,
+                    // #2829): to the address the server is to test, else
+                    // the one we advertise; none behind a proxy.
+                    if let Some(u) = &upnp {
+                        let ip = facts.for_server().or(advertiser.advertised()).filter(|_| !proxy);
+                        u.set_pinholes(ip, c.tcp_port, c.udp_port);
+                        let counts = u.pinhole_counts();
+                        if counts != pinhole_seen {
+                            let (granted, lost) = (counts.0 > pinhole_seen.0, counts.1 > pinhole_seen.1);
+                            pinhole_seen = counts;
+                            if lost {
+                                advertiser.pinhole_lost();
+                            }
+                            use ed2k_server::session::Ipv6Verdict;
+                            if let Some(s) = &server {
+                                match s.ipv6_verdict() {
+                                    // Lost while verified: withdrawn and sent
+                                    // again, so the server tests it anew
+                                    // (aMule-org #2722).
+                                    Some((_, Ipv6Verdict::Verified)) if lost => {
+                                        let _ = s.reprobe_ipv6(true).await;
+                                    }
+                                    // Opened after a failed dial-back: the
+                                    // server dials again (aMule-org #2559).
+                                    Some((_, Ipv6Verdict::Failed)) if granted => {
+                                        let _ = s.reprobe_ipv6(false).await;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                     }
                 }
                 if c.remember_searches && c.ec.is_some() && Instant::now() >= next_store_searches {

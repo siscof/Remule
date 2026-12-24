@@ -279,6 +279,33 @@ impl Session {
         out
     }
 
+    /// The server tests our address anew (aMule-org #2559, #2722): with
+    /// `withdraw`, it is withdrawn (`OP_IPV6_UPDATE` of zeros) and sent
+    /// again, as after a pinhole we lost while the server held it
+    /// verified; else the same address goes once more, which ed2k-server
+    /// takes as a request to dial again after a failed dial-back. Nothing
+    /// unless connected, the server takes updates and has an address from
+    /// us.
+    pub fn reprobe_ipv6(&mut self, withdraw: bool) -> Vec<Packet> {
+        let mut out = Vec::new();
+        if !matches!(self.state, State::Connected { .. }) || !self.accepts_ipv6_updates() {
+            return out;
+        }
+        let Some(a) = self.ipv6_sent else {
+            return out;
+        };
+        if withdraw {
+            out.push(packets::ipv6_update(None));
+        }
+        out.push(packets::ipv6_update(Some(a)));
+        self.info.ipv6_status = None;
+        if withdraw {
+            self.ipv6_opted_in = false;
+            self.ipv6_follow(&mut out);
+        }
+        out
+    }
+
     fn ipv6_follow(&mut self, out: &mut Vec<Packet>) {
         if !matches!(self.state, State::Connected { .. }) {
             return;

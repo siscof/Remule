@@ -260,6 +260,10 @@ struct World {
     unreachable: HashSet<SocketAddr>,
     /// Datagrams sent.
     udp: Vec<UdpOut>,
+    /// Datagrams sent over IPv6.
+    udp6: Vec<crate::download_queue::UdpOut6>,
+    /// Every address dialled.
+    dials: Vec<SocketAddr>,
 }
 
 impl World {
@@ -272,6 +276,8 @@ impl World {
             now: Instant::now(),
             unreachable: HashSet::new(),
             udp: Vec::new(),
+            udp6: Vec::new(),
+            dials: Vec::new(),
         }
     }
 
@@ -283,6 +289,7 @@ impl World {
         while let Some(a) = work.pop_front() {
             match a {
                 Action::Connect { conn, addr, .. } | Action::ConnectUtp { conn, addr, .. } => {
+                    self.dials.push(addr);
                     if self.unreachable.contains(&addr) || !self.seeders.contains_key(&addr) {
                         work.extend(self.q.closed(conn, self.now));
                     } else {
@@ -305,6 +312,7 @@ impl World {
                     self.conns.remove(&conn);
                 }
                 Action::SendUdp(d) => self.udp.push(d),
+                Action::SendUdp6(d) => self.udp6.push(d),
                 Action::Report(r) => self.reports.push(r),
             }
         }
@@ -1711,6 +1719,184 @@ fn a_queued_source_is_reasked_over_udp_first() {
     assert!(w.q.sources_of(&h.ed2k).is_empty());
     assert!(w.reports.iter().any(|r| matches!(r,
         Report::SourceDropped { why, .. } if why.contains("not found"))));
+}
+
+/// An IPv6 source is reasked at its IPv6 only while we reask over IPv6
+/// (our advertised IPv6 is the one we send from), also while we are a
+/// LowID on IPv4; its answer from that IPv6 is taken (aMule-org #2804,
+/// #2830).
+#[test]
+fn an_ipv6_source_is_reasked_over_udp_at_its_ipv6() {
+    let run = |udp6: bool| {
+        let dir = TempDir::new("q-udp6-reask");
+        let d = Arc::new(data(SIZE, 22));
+        let h = Arc::new(hashes(&d));
+        let mut c = config(&dir);
+        c.reask = Duration::from_secs(60);
+        c.ours.udp_port = 4672;
+        c.ours.id = 5; // LowID on IPv4
+        c.ipv6 = true;
+        let mut q = DownloadQueue::new(c);
+        q.set_udp6(udp6);
+        let pf = PartFile::create(&dir.temp(), "v6.bin", h.ed2k, SIZE).unwrap();
+        assert!(q.add_file(pf));
+        let mut w = World::new(q);
+        let mut s = seeder_at(1, &d, &h, PartStatus::Complete);
+        s.queue_first = true;
+        s.hello.udp_port = 4672;
+        let mut ep = s.endpoint();
+        ep.addr = "[2a00:1::5]:4662".parse().unwrap();
+        w.seeders.insert(ep.addr, s.clone());
+        w.add_source(h.ed2k, ep);
+        w.tick();
+        let (&conn, _) = w.conns.iter().next().unwrap();
+        w.conns.remove(&conn);
+        let a = w.q.closed(conn, w.now);
+        w.run(a.into());
+        for _ in 0..45 {
+            w.tick();
+        }
+        assert!(w.udp.is_empty());
+        (w, h, ep)
+    };
+    let (w, ..) = run(false);
+    assert!(w.udp6.is_empty(), "reasked over IPv6 while off");
+    let (mut w, h, ep) = run(true);
+    assert_eq!(w.udp6.len(), 1, "{:?}", w.reports);
+    let to: std::net::SocketAddrV6 = "[2a00:1::5]:4672".parse().unwrap();
+    assert_eq!(w.udp6[0].to, to);
+    let ack = UdpPacket::ReaskAck {
+        parts: Some(PartStatus::Complete),
+        rank: 3,
+    };
+    let a = w.q.udp_packet(to, &ack.to_datagram(4), w.now);
+    w.run(a.into());
+    assert!(w.reports.contains(&Report::Queued {
+        file: h.ed2k,
+        addr: ep.addr,
+        rank: Some(3)
+    }));
+}
+
+/// A source known by IPv4 whose hello advertised a global IPv6 is dialled
+/// there next while we dial IPv6, keeping its IPv4 identity; once that
+/// IPv6 brings no hello it is dialled at its IPv4 at once and from then on.
+/// Not on our /64 while LAN addresses are filtered, nor while we dial no
+/// IPv6 (aMule-org #1872, #1938, #2867).
+#[test]
+fn a_source_is_dialled_at_the_ipv6_its_hello_advertised() {
+    let v6: std::net::Ipv6Addr = "2a00:1::5".parse().unwrap();
+    let run = |ipv6: bool, ours: &str, answers: bool| {
+        let dir = TempDir::new("q-adv6");
+        let d = Arc::new(data(SIZE, 23));
+        let h = Arc::new(hashes(&d));
+        let mut c = config(&dir);
+        c.reask = Duration::from_secs(60);
+        c.ipv6 = ipv6;
+        c.filter_lan = true;
+        c.ours.ipv6 = Some(ours.parse().unwrap());
+        let mut q = DownloadQueue::new(c);
+        let pf = PartFile::create(&dir.temp(), "adv6.bin", h.ed2k, SIZE).unwrap();
+        assert!(q.add_file(pf));
+        let mut w = World::new(q);
+        let mut s = Seeder::new(
+            Ipv4Addr::new(198, 51, 100, 9),
+            4662,
+            d.clone(),
+            h.clone(),
+            PartStatus::Complete,
+        );
+        s.queue_first = true;
+        s.hello.ipv6 = Some(v6);
+        let ep = s.endpoint();
+        w.add_seeder(s.clone());
+        let at6 = SocketAddr::from((v6, 4662));
+        if answers {
+            w.seeders.insert(at6, s);
+        }
+        w.add_source(h.ed2k, ep);
+        w.tick();
+        // The first dial goes to its IPv4: no hello yet.
+        let (&conn, &addr) = w.conns.iter().next().unwrap();
+        assert_eq!(addr, ep.addr);
+        w.conns.remove(&conn);
+        let a = w.q.closed(conn, w.now);
+        w.run(a.into());
+        for _ in 0..140 {
+            w.tick();
+            for &conn in w.conns.clone().keys() {
+                w.conns.remove(&conn);
+                let a = w.q.closed(conn, w.now);
+                w.run(a.into());
+            }
+        }
+        let dialled = w.dials[1..].to_vec();
+        (dialled, ep, at6, w)
+    };
+    // Unanswered at its IPv6: its IPv4 at once, the source kept.
+    let (dialled, ep, _, w) = run(true, "2a00:2::1", false);
+    let at6 = SocketAddr::from((v6, 4662));
+    assert_eq!(dialled, vec![at6, ep.addr, ep.addr], "{:?}", w.reports);
+    assert_eq!(w.q.source_peers().len(), 1);
+    // Answered there: dialled at its IPv6, still its IPv4 identity.
+    let (dialled, ep, at6, w) = run(true, "2a00:2::1", true);
+    assert_eq!(dialled, vec![at6, at6]);
+    assert_eq!(w.q.source_peers()[0].addr, ep.addr);
+    // On our /64, or while we dial no IPv6: its IPv4.
+    for (ipv6, ours) in [(true, "2a00:1::77"), (false, "2a00:2::1")] {
+        let (dialled, ep, ..) = run(ipv6, ours, true);
+        assert_eq!(dialled, vec![ep.addr, ep.addr], "{ipv6} {ours}");
+    }
+}
+
+/// A new IPv6 of ours is told to a connected source that said hello with
+/// one, once per address (aMule-org #1901); its own new IPv6 replaces the
+/// one its hello advertised, an address that is not global does not
+/// (aMule-org #1851).
+#[test]
+fn ipv6_changes_are_told_and_taken() {
+    let dir = TempDir::new("q-ipv6-change");
+    let d = Arc::new(data(SIZE, 24));
+    let h = Arc::new(hashes(&d));
+    let mut q = DownloadQueue::new(config(&dir));
+    let pf = PartFile::create(&dir.temp(), "chg.bin", h.ed2k, SIZE).unwrap();
+    assert!(q.add_file(pf));
+    let mut w = World::new(q);
+    let mut s = seeder_at(1, &d, &h, PartStatus::Complete);
+    s.queue_first = true;
+    s.hello.ipv6 = Some("2a00:1::5".parse().unwrap());
+    let ep = s.endpoint();
+    w.add_seeder(s);
+    w.add_source(h.ed2k, ep);
+    w.tick();
+    let (&conn, _) = w.conns.iter().next().unwrap();
+    let ours: std::net::Ipv6Addr = "2a00:2::1".parse().unwrap();
+    let told = |a: &[Action]| -> Vec<std::net::Ipv6Addr> {
+        a.iter()
+            .filter_map(|a| match a {
+                Action::Send { conn: c, packets } if *c == conn => Some(packets),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|p| match PeerPacket::parse(p.clone(), Default::default()) {
+                Ok(PeerPacket::ChangeClientIp(ip)) => ip,
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(told(&w.q.set_our_ipv6(Some(ours))), vec![ours]);
+    assert!(told(&w.q.set_our_ipv6(None)).is_empty());
+    assert!(told(&w.q.set_our_ipv6(Some(ours))).is_empty());
+    let next: std::net::Ipv6Addr = "2a00:2::2".parse().unwrap();
+    assert_eq!(told(&w.q.set_our_ipv6(Some(next))), vec![next]);
+
+    for (ip, want) in [("fe80::1", "2a00:1::5"), ("2a00:1::6", "2a00:1::6")] {
+        let ip: std::net::Ipv6Addr = ip.parse().unwrap();
+        let p = wire(ed2k_peer::packets::change_client_ip(ip));
+        w.q.packet(conn, p, w.now);
+        let got = w.q.source_peers()[0].hello.as_ref().and_then(|h| h.ipv6);
+        assert_eq!(got, Some(want.parse().unwrap()));
+    }
 }
 
 /// A source asked for sources that never answers is reasked over UDP, not
@@ -3594,6 +3780,28 @@ fn ipv6_sources_are_dialled_where_we_take_ipv6() {
     );
 }
 
+/// IPv6 source records from servers are counted as taken or ignored
+/// (aMule-org #2477).
+#[test]
+fn ipv6_server_sources_are_counted() {
+    let dir = TempDir::new("q-ipv6-count");
+    let file = Md4Hash([6; 16]);
+    let mut c = config(&dir);
+    c.ipv6 = true;
+    let mut q = DownloadQueue::new(c);
+    q.add_file(PartFile::create(&dir.temp(), "x", file, 100).unwrap());
+    let now = Instant::now();
+    let v6 = |s: &str| Endpoint::new(s.parse::<SocketAddr>().unwrap());
+    q.add_source(file, v6("[2a00:1::5]:4662"), Origin::Server, now);
+    q.add_source(file, v6("[fe80::1]:4662"), Origin::Server, now);
+    q.add_source(file, v6("[2a00:1::6]:4662"), Origin::Kad, now);
+    let s = q.stats().ipv6;
+    assert_eq!(
+        (s.server_sources_accepted, s.server_sources_ignored),
+        (1, 1)
+    );
+}
+
 #[test]
 fn globally_routable_ipv6() {
     use crate::download_queue::is_global_ipv6;
@@ -3929,6 +4137,117 @@ async fn the_downloader_fetches_a_file_over_utp() {
 /// each due round asks for a punch, rounds backing off; the `0x61` for it
 /// dials its UDP endpoint over uTP, keyed with the vouched hash; a HighID
 /// of ours asks for none.
+/// While we are LowID and our server's IPv6 callback is ours, a LowID
+/// source of it is asked to dial our IPv6 first in its round; the hole
+/// punch follows once the 10 s answer window passes, and the next round
+/// starts with the IPv6 callback again. Without the punch the IPv6
+/// callback is the round (aMule-org #2620).
+#[test]
+fn lowid_sources_are_asked_for_the_ipv6_callback_first() {
+    use crate::download_queue::IPV6_CALLBACK_ANSWER;
+    use ed2k_server::packets::Source;
+    for punch in [true, false] {
+        let (dir, _d, h, _q) = setup("q-v6-callback");
+        let src = Source {
+            id: 5,
+            port: 4662,
+            crypt_options: None,
+            user_hash: None,
+            ipv6: None,
+        };
+        let srv: SocketAddr = "198.51.100.50:4661".parse().unwrap();
+        let ep = Endpoint::from_server_as(&src, Some(srv)).unwrap();
+        let mut c = config(&dir);
+        c.ours.id = 77;
+        c.server = Some((srv, punch));
+        c.reask = Duration::from_secs(60);
+        let mut q = DownloadQueue::new(c);
+        q.set_ipv6_callback(true);
+        q.add_file(PartFile::create(&dir.temp(), "x", h.ed2k, SIZE).unwrap());
+        let now = Instant::now();
+        q.add_source(h.ed2k, ep, Origin::Server, now);
+        let asks = |a: &[Action]| -> Vec<&'static str> {
+            a.iter()
+                .filter_map(|a| match a {
+                    Action::Report(Report::Ipv6CallbackRequest { low_id: 5 }) => Some("v6"),
+                    Action::Report(Report::HolePunchRequest { low_id: 5 }) => Some("punch"),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(asks(&q.tick(now)), ["v6"]);
+        assert!(asks(&q.tick(now + Duration::from_secs(5))).is_empty());
+        let after = now + IPV6_CALLBACK_ANSWER + Duration::from_secs(1);
+        let want: &[&str] = if punch { &["punch"] } else { &[] };
+        assert_eq!(asks(&q.tick(after)), want, "punch {punch}");
+        let reask = q.config().reask;
+        assert_eq!(
+            asks(&q.tick(after + reask + Duration::from_secs(1))),
+            ["v6"]
+        );
+    }
+}
+
+/// A named refusal of our IPv6 callback: the source's hole punch goes at
+/// once; one that has not opted in is asked no IPv6 callback again, and
+/// "not offered" ends them all for the server session (aMule-org #2620,
+/// #2652).
+#[test]
+fn ipv6_callback_refusals_are_acted_on() {
+    use ed2k_server::packets::Source;
+    for reason in [6u8, 1, 5] {
+        let (dir, _d, h, _q) = setup("q-v6-refused");
+        let srv: SocketAddr = "198.51.100.50:4661".parse().unwrap();
+        let mut c = config(&dir);
+        c.ours.id = 77;
+        c.server = Some((srv, true));
+        c.reask = Duration::from_secs(60);
+        let mut q = DownloadQueue::new(c);
+        q.set_ipv6_callback(true);
+        q.add_file(PartFile::create(&dir.temp(), "x", h.ed2k, SIZE).unwrap());
+        let now = Instant::now();
+        for id in [5, 7] {
+            let src = Source {
+                id,
+                port: 4662,
+                crypt_options: None,
+                user_hash: None,
+                ipv6: None,
+            };
+            q.add_source(
+                h.ed2k,
+                Endpoint::from_server_as(&src, Some(srv)).unwrap(),
+                Origin::Server,
+                now,
+            );
+        }
+        let asks = |a: &[Action]| -> Vec<(u32, &'static str)> {
+            let mut v: Vec<_> = a
+                .iter()
+                .filter_map(|a| match a {
+                    Action::Report(Report::Ipv6CallbackRequest { low_id }) => Some((*low_id, "v6")),
+                    Action::Report(Report::HolePunchRequest { low_id }) => Some((*low_id, "punch")),
+                    _ => None,
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(asks(&q.tick(now)), [(5, "v6"), (7, "v6")]);
+        q.server_callback_refused(5, reason, now + Duration::from_secs(1));
+        assert_eq!(asks(&q.tick(now + Duration::from_secs(2))), [(5, "punch")]);
+        let next = now + Duration::from_secs(80);
+        let want: Vec<(u32, &str)> = match reason {
+            6 => vec![(5, "punch"), (7, "v6")],
+            1 => vec![(5, "punch"), (7, "punch")],
+            _ => vec![(5, "v6"), (7, "v6")],
+        };
+        // 7's IPv4 steps after its answer window; then the next round.
+        assert_eq!(asks(&q.tick(now + Duration::from_secs(12))), [(7, "punch")]);
+        assert_eq!(asks(&q.tick(next)), want, "reason {reason}");
+    }
+}
+
 #[test]
 fn lowid_sources_are_reached_by_the_servers_hole_punch() {
     use ed2k_server::packets::Source;
@@ -4057,6 +4376,145 @@ fn a_highid_has_lowid_sources_call_back_through_the_server() {
     w.run(a.into());
     assert!(w.reports.contains(&Report::LowIdConnected { low_id: 5 }));
     w.tick_until(20, World::completed);
+}
+
+/// A LowID source whose hello advertised an IPv6 is dialled there at its
+/// next ask, before a server callback; unanswered, the callback is asked
+/// at once (aMule-org #1940).
+#[test]
+fn a_lowid_source_is_dialled_at_its_advertised_ipv6_first() {
+    use ed2k_server::packets::Source;
+    let dir = TempDir::new("q-lowid-adv6");
+    let d = Arc::new(data(SIZE, 38));
+    let h = Arc::new(hashes(&d));
+    let srv: SocketAddr = "198.51.100.50:4661".parse().unwrap();
+    let mut c = config(&dir);
+    c.ours.id = 0x0403_0201;
+    c.server = Some((srv, false));
+    c.ipv6 = true;
+    c.reask = Duration::from_secs(60);
+    let mut q = DownloadQueue::new(c);
+    q.add_file(PartFile::create(&dir.temp(), "cb6.bin", h.ed2k, SIZE).unwrap());
+    let src = Source {
+        id: 5,
+        port: 4662,
+        crypt_options: None,
+        user_hash: None,
+        ipv6: None,
+    };
+    let mut w = World::new(q);
+    w.add_source(h.ed2k, Endpoint::from_server_as(&src, Some(srv)).unwrap());
+    w.tick();
+    let asks = |w: &World| {
+        w.reports
+            .iter()
+            .filter(|r| **r == Report::CallbackRequest { low_id: 5 })
+            .count()
+    };
+    assert_eq!(asks(&w), 1);
+    let v6: std::net::Ipv6Addr = "2a00:1::9".parse().unwrap();
+    let mut s = Seeder::new(
+        Ipv4Addr::new(203, 0, 113, 9),
+        4662,
+        d.clone(),
+        h.clone(),
+        PartStatus::Complete,
+    );
+    s.hello.id = 5;
+    s.hello.ipv6 = Some(v6);
+    s.queue_first = true;
+    let addr = s.endpoint().addr;
+    w.add_seeder(s.clone());
+    let conn = w.q.incoming();
+    w.conns.insert(conn, addr);
+    let a = w.q.packet(conn, wire(s.hello.to_hello().unwrap()), w.now);
+    w.run(a.into());
+    w.conns.remove(&conn);
+    let a = w.q.closed(conn, w.now);
+    w.run(a.into());
+    let before = w.dials.len();
+    for _ in 0..70 {
+        w.tick();
+    }
+    assert_eq!(w.dials[before..], [SocketAddr::from((v6, 4662))]);
+    assert_eq!(asks(&w), 2, "the callback right after");
+}
+
+/// A LowID of our server is known by no IPv4 of its own: it is reasked
+/// over UDP only at the IPv6 its hello advertised, while we reask over
+/// IPv6, and its answer from there is taken (aMule-org #2827).
+#[test]
+fn a_lowid_source_is_reasked_at_its_ipv6_alias() {
+    use ed2k_server::packets::Source;
+    let run = |udp6: bool| {
+        let dir = TempDir::new("q-lowid-alias");
+        let d = Arc::new(data(SIZE, 39));
+        let h = Arc::new(hashes(&d));
+        let srv: SocketAddr = "198.51.100.50:4661".parse().unwrap();
+        let mut c = config(&dir);
+        c.ours.id = 0x0403_0201;
+        c.ours.udp_port = 4672;
+        c.server = Some((srv, false));
+        c.reask = Duration::from_secs(60);
+        // Enough sources: none asked for more over TCP.
+        c.max_sources_per_file = 1;
+        let mut q = DownloadQueue::new(c);
+        q.set_udp6(udp6);
+        q.add_file(PartFile::create(&dir.temp(), "al.bin", h.ed2k, SIZE).unwrap());
+        let src = Source {
+            id: 5,
+            port: 4662,
+            crypt_options: None,
+            user_hash: None,
+            ipv6: None,
+        };
+        let mut w = World::new(q);
+        w.add_source(h.ed2k, Endpoint::from_server_as(&src, Some(srv)).unwrap());
+        w.tick();
+        let mut s = Seeder::new(
+            Ipv4Addr::new(203, 0, 113, 9),
+            4662,
+            d.clone(),
+            h.clone(),
+            PartStatus::Complete,
+        );
+        s.hello.id = 5;
+        s.hello.udp_port = 4672;
+        s.hello.ipv6 = Some("2a00:1::9".parse().unwrap());
+        s.queue_first = true;
+        let addr = s.endpoint().addr;
+        w.add_seeder(s.clone());
+        let conn = w.q.incoming();
+        w.conns.insert(conn, addr);
+        let a = w.q.packet(conn, wire(s.hello.to_hello().unwrap()), w.now);
+        w.run(a.into());
+        w.conns.remove(&conn);
+        let a = w.q.closed(conn, w.now);
+        w.run(a.into());
+        for _ in 0..45 {
+            w.tick();
+        }
+        (w, h)
+    };
+    let (w, _) = run(false);
+    assert!(w.udp.is_empty() && w.udp6.is_empty(), "{:?}", w.udp);
+    let (mut w, h) = run(true);
+    assert!(w.udp.is_empty(), "{:?}", w.udp);
+    let to: std::net::SocketAddrV6 = "[2a00:1::9]:4672".parse().unwrap();
+    assert_eq!(w.udp6.iter().map(|d| d.to).collect::<Vec<_>>(), [to]);
+    let ack = UdpPacket::ReaskAck {
+        parts: Some(PartStatus::Complete),
+        rank: 4,
+    };
+    let a = w.q.udp_packet(to, &ack.to_datagram(4), w.now);
+    w.run(a.into());
+    assert!(
+        w.reports
+            .iter()
+            .any(|r| matches!(r, Report::Queued { file, rank: Some(4), .. } if *file == h.ed2k)),
+        "{:?}",
+        w.reports
+    );
 }
 
 /// `OP_CALLBACK_FAIL` names no request: with one callback out, the source

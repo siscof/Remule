@@ -1278,6 +1278,18 @@ fn the_session_keeps_the_server_at_our_ipv6() {
     let out = s.handle(status(0x05, true));
     assert!(out.send.is_empty());
     assert_eq!(s.ipv6_verdict(), Some((b, Ipv6Verdict::Failed)));
+    // aMule-org #2559: a pinhole opened since, the same address once more;
+    // #2722: one lost, withdrawn and sent again, opted in anew.
+    assert_eq!(s.reprobe_ipv6(false), [packets::ipv6_update(Some(b))]);
+    assert_eq!(s.ipv6_verdict(), None);
+    assert_eq!(
+        s.reprobe_ipv6(true),
+        [
+            packets::ipv6_update(None),
+            packets::ipv6_update(Some(b)),
+            packets::ipv6_callback_optin()
+        ]
+    );
     // The offer gone: nothing; one that cannot dial IPv6 does not opt in.
     let mut s2 = session();
     s2.start().unwrap();

@@ -288,6 +288,15 @@ impl ServerClient {
         Ok(())
     }
 
+    /// Have the server test our IPv6 anew ([`Session::reprobe_ipv6`]).
+    pub async fn reprobe_ipv6(&self, withdraw: bool) -> Result<(), ClientError> {
+        let send = lock(&self.session).reprobe_ipv6(withdraw);
+        for p in send {
+            self.send(p).await?;
+        }
+        Ok(())
+    }
+
     /// The offer-files advertisement, and the clock it goes by
     /// ([`Session::offer_policy`], [`Session::now_ms`]).
     pub fn offer_policy(&self) -> (crate::offer_files::ConnectionPolicy, u64) {

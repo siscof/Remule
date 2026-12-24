@@ -72,6 +72,10 @@ pub struct Gateway {
     /// Our address on the LAN, as the gateway sees us
     /// (`UpnpGetServerIpAddress`).
     pub local_ip: Ipv4Addr,
+    /// Its IGD2 firewall service (`WANIPv6FirewallControl`), for IPv6
+    /// pinholes (aMule-org #2466): from its IPv4 description, and from an
+    /// IPv6 one when the gateway answers SSDP over IPv6 too.
+    pub firewall: Option<crate::pinhole::Firewall>,
 }
 
 /// The first `LOCATION:` an SSDP answer gives, from whom it came.
@@ -117,6 +121,12 @@ fn element<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
 /// The WAN connection service of a device description, and its control
 /// URL made absolute against `location` (or the description's `URLBase`).
 pub fn wan_service(description: &str, location: &str) -> Option<(String, String)> {
+    service(description, location, &WAN_SERVICES)
+}
+
+/// The first service of `types` in a device description, and its control
+/// URL made absolute.
+pub fn service(description: &str, location: &str, types: &[&str]) -> Option<(String, String)> {
     let mut rest = description;
     while let Some(i) = rest.find("<service>") {
         let block_end = rest[i..].find("</service>").map_or(rest.len(), |j| i + j);
@@ -125,7 +135,7 @@ pub fn wan_service(description: &str, location: &str) -> Option<(String, String)
         let Some(ty) = element(block, "serviceType") else {
             continue;
         };
-        if !WAN_SERVICES.iter().any(|w| ty.starts_with(w)) {
+        if !types.iter().any(|w| ty.starts_with(w)) {
             continue;
         }
         let control = element(block, "controlURL")?;
@@ -153,12 +163,60 @@ fn absolute(base: &str, rel: &str) -> String {
 }
 
 fn client() -> Option<reqwest::Client> {
+    client_from(None)
+}
+
+/// An HTTP client for the gateway, its requests leaving from `local` when
+/// given.
+fn client_from(local: Option<std::net::IpAddr>) -> Option<reqwest::Client> {
     // The gateway is on the LAN: never through a proxy.
     reqwest::Client::builder()
         .no_proxy()
+        .local_address(local)
         .timeout(Duration::from_secs(10))
         .build()
         .ok()
+}
+
+/// A device description at `location`.
+pub(crate) async fn description(location: &str) -> Result<String, String> {
+    client()
+        .ok_or("UPnP: no HTTP client")?
+        .get(location)
+        .send()
+        .await
+        .map_err(|e| format!("UPnP: {location}: {e}"))?
+        .text()
+        .await
+        .map_err(|e| format!("UPnP: {location}: {e}"))
+}
+
+/// A SOAP action at `url`, from `local` when given: the answer's body, or
+/// why it failed (an HTTP error is a refusal, as a SOAP fault is).
+pub async fn soap(
+    url: &str,
+    service_type: &str,
+    action: &str,
+    args: &[(&str, String)],
+    local: Option<std::net::IpAddr>,
+) -> Result<String, String> {
+    let body = soap_body(service_type, action, args);
+    let r = client_from(local)
+        .ok_or("no HTTP client")?
+        .post(url)
+        .header("Content-Type", "text/xml; charset=\"utf-8\"")
+        .header("SOAPAction", format!("\"{service_type}#{action}\""))
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = r.status();
+    let text = r.text().await.unwrap_or_default();
+    if status.is_success() {
+        Ok(text)
+    } else {
+        Err(format!("HTTP {status}"))
+    }
 }
 
 /// Find the gateway: SSDP at `at`, then its description.
@@ -166,17 +224,10 @@ pub async fn find_gateway(at: SocketAddr) -> Result<Gateway, String> {
     let (location, from) = discover(at, Duration::from_secs(3))
         .await
         .ok_or("UPnP: no Internet gateway answered")?;
-    let description = client()
-        .ok_or("UPnP: no HTTP client")?
-        .get(&location)
-        .send()
-        .await
-        .map_err(|e| format!("UPnP: {location}: {e}"))?
-        .text()
-        .await
-        .map_err(|e| format!("UPnP: {location}: {e}"))?;
+    let description = description(&location).await?;
     let (service_type, control_url) = wan_service(&description, &location)
         .ok_or("UPnP: the gateway has no WAN connection service")?;
+    let firewall = crate::pinhole::Firewall::find(&description, &location).await;
     // Our address towards the gateway.
     let probe = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| e.to_string())?;
     probe.connect(from).map_err(|e| e.to_string())?;
@@ -188,6 +239,7 @@ pub async fn find_gateway(at: SocketAddr) -> Result<Gateway, String> {
         control_url,
         service_type,
         local_ip,
+        firewall,
     })
 }
 
@@ -212,21 +264,9 @@ pub fn soap_body(service_type: &str, action: &str, args: &[(&str, String)]) -> S
 
 impl Gateway {
     async fn call(&self, action: &str, args: &[(&str, String)]) -> Result<(), String> {
-        let body = soap_body(&self.service_type, action, args);
-        let r = client()
-            .ok_or("no HTTP client")?
-            .post(&self.control_url)
-            .header("Content-Type", "text/xml; charset=\"utf-8\"")
-            .header("SOAPAction", format!("\"{}#{action}\"", self.service_type))
-            .body(body)
-            .send()
+        soap(&self.control_url, &self.service_type, action, args, None)
             .await
-            .map_err(|e| e.to_string())?;
-        if r.status().is_success() {
-            Ok(())
-        } else {
-            Err(format!("HTTP {}", r.status()))
-        }
+            .map(|_| ())
     }
 
     /// `AddPortMapping`: forever (lease 0), to us on the same port.
@@ -358,6 +398,10 @@ pub struct Upnp {
     current: Current,
     /// Where SSDP is asked.
     at: SocketAddr,
+    /// Our IPv6 pinholes at the gateway's firewall service, and their
+    /// pass ([`crate::pinhole::keep`]).
+    holes: crate::pinhole::Shared,
+    holes_task: tokio::task::JoinHandle<()>,
 }
 
 impl Upnp {
@@ -365,12 +409,45 @@ impl Upnp {
     pub fn start(at: SocketAddr, maps: Vec<Mapping>) -> Upnp {
         let current = Current::default();
         let task = tokio::spawn(keep(at, maps.clone(), current.clone(), RETRY, REFRESH));
+        let holes = crate::pinhole::Shared::default();
+        let holes_task = tokio::spawn(crate::pinhole::keep(current.clone(), holes.clone()));
         Upnp {
             task,
             maps,
             current,
             at,
+            holes,
+            holes_task,
         }
+    }
+
+    /// The IPv6 pinholes wanted: our TCP listen and client UDP ports
+    /// (`udp` 0: none) to `ip`, the address we advertise; none without it.
+    pub fn set_pinholes(&self, ip: Option<std::net::Ipv6Addr>, tcp: u16, udp: u16) {
+        use crate::pinhole::Proto;
+        let mut ports = vec![(Proto::Tcp, tcp)];
+        if udp != 0 {
+            ports.push((Proto::Udp, udp));
+        }
+        self.holes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_target(ip, &ports, std::time::Instant::now());
+    }
+
+    /// Every pinhole renewed at the next pass (a server login: aMule-org
+    /// #2722).
+    pub fn renew_pinholes(&self) {
+        self.holes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .renew_now(std::time::Instant::now());
+    }
+
+    /// Pinholes granted and lost so far.
+    pub fn pinhole_counts(&self) -> (u64, u64) {
+        let h = self.holes.lock().unwrap_or_else(|e| e.into_inner());
+        (h.grants, h.losses)
     }
 
     /// `RebindP2PSockets`' UPnP part: the gateway found is kept (no
@@ -406,6 +483,8 @@ impl Upnp {
             maps,
             current: self.current,
             at: self.at,
+            holes: self.holes,
+            holes_task: self.holes_task,
         }
     }
 
@@ -413,13 +492,22 @@ impl Upnp {
     /// gateway in use (within 10 s).
     pub async fn stop(self) {
         self.task.abort();
+        self.holes_task.abort();
+        self.holes.lock().unwrap_or_else(|e| e.into_inner()).stop();
         let gw = self
             .current
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
         if let Some(gw) = gw {
-            let _ = tokio::time::timeout(Duration::from_secs(10), stop(&gw, &self.maps)).await;
+            let holes = self.holes.clone();
+            let _ = tokio::time::timeout(Duration::from_secs(10), async {
+                if let Some(fw) = &gw.firewall {
+                    crate::pinhole::pass(fw, &holes).await;
+                }
+                stop(&gw, &self.maps).await;
+            })
+            .await;
         }
     }
 }

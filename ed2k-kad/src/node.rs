@@ -2319,6 +2319,21 @@ impl Kad {
                 }
             }
             KadPacket::PublishSourceReq { file, source, tags } => {
+                // A type 7 record without a valid receiver key is dropped
+                // (aMule-org #2540, `KadReceiverKeyPolicy`): its routes are
+                // only what its tags claim.
+                let type7 = tags.iter().any(|t| {
+                    let mut n = t.tag.name.clone();
+                    if let TagName::Str(b) = &mut n {
+                        if let Some(i) = b.iter().position(|&c| c == 0) {
+                            b.truncate(i);
+                        }
+                    }
+                    n.is(tag::SOURCETYPE) && t.tag.as_int() == Some(7)
+                });
+                if type7 && !valid_key {
+                    return;
+                }
                 if let Some(load) = self.publish_source(file, source, tags, ip, port, now) {
                     self.publish_res(file, load, from, sender_key, now, out);
                 }
@@ -2529,6 +2544,24 @@ pub fn buddy_source_publish_tags(
         ),
         int_tag(t::SERVERPORT, u64::from(buddy.port())),
         Tag::new(TagName::Str(t::BUDDYHASH.to_vec()), TagValue::String(hash)),
+        int_tag(t::SOURCEPORT, u64::from(tcp_port)),
+        Tag::new(
+            TagName::Str(t::ENCRYPTION.to_vec()),
+            TagValue::U8(crypt_options),
+        ),
+    ]
+}
+
+/// `CSearch::StorePacket` for `STOREFILE` with `EKadSourcePublish::IPv6Only`
+/// (aMule-org #1952, #2540): firewalled on IPv4 with neither a direct
+/// callback nor a buddy, reached at the IPv6 the caller's `ip6` tag names:
+/// source type 7, "reach me by a route in my tags", which a receiver that
+/// does not know it drops before it makes a source, rather than a 3 or 5
+/// without the buddy tags those imply.
+pub fn ipv6_only_source_publish_tags(tcp_port: u16, crypt_options: u8) -> Vec<Tag> {
+    use ed2k_types::tags::kad as t;
+    vec![
+        Tag::new(TagName::Str(t::SOURCETYPE.to_vec()), TagValue::U8(7)),
         int_tag(t::SOURCEPORT, u64::from(tcp_port)),
         Tag::new(
             TagName::Str(t::ENCRYPTION.to_vec()),

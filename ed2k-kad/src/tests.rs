@@ -1731,6 +1731,47 @@ fn a_source_publish_keeps_one_of_each_tag_and_our_ip() {
     assert!(source_result(UInt128::new(1), &twice).is_none());
 }
 
+/// A type 7 source publish is stored only with a valid receiver key
+/// (aMule-org #2540).
+#[test]
+fn a_type_7_publish_needs_a_receiver_key() {
+    use crate::node::ipv6_only_source_publish_tags;
+    use crate::packets::SizedTag;
+    let mut rng = StdRng::seed_from_u64(29);
+    let ids = [UInt128::new(rng.gen()), UInt128::new(rng.gen())];
+    let mut net = Net::new(&ids, &mut rng);
+    let (a, b) = (net.addrs[0], net.addrs[1]);
+    let file = ids[0];
+    let mut tags: Vec<SizedTag> = ipv6_only_source_publish_tags(4662, 3)
+        .into_iter()
+        .map(SizedTag::new)
+        .collect();
+    tags.push(SizedTag::new(crate::node::ipv6_tag(
+        "2a00:1::5".parse().unwrap(),
+    )));
+    let req = KadPacket::PublishSourceReq {
+        file,
+        source: ids[1],
+        tags,
+    };
+    let d = net.nodes[1].send_to_test(&req, a, 9, Some(ids[0]), net.now);
+    net.nodes[0].handle(b, &d.bytes, net.now);
+    assert!(net.nodes[0]
+        .index
+        .source_results(file, 0, 0, net.now)
+        .is_empty());
+    let key = UdpKey::new(
+        net.nodes[0].verify_key(u32::from(*b.ip())),
+        net.nodes[1].public_ip(),
+    );
+    let d = net.nodes[1].packet_for_test(&req, a, 9, Some(ids[0]), key, net.now);
+    net.nodes[0].handle(b, &d.bytes, net.now);
+    assert_eq!(
+        net.nodes[0].index.source_results(file, 0, 0, net.now).len(),
+        1
+    );
+}
+
 /// A firewalled source published through its buddy (`TAG_SOURCETYPE` 3,
 /// `TAG_SERVERIP`/`PORT`, `TAG_BUDDYHASH`) reads back as published: the
 /// buddy's IP in network order, the ID in aMule's layout though written

@@ -975,6 +975,55 @@ fn a_kad_only_lowid_waiter_is_asked_for_a_direct_callback() {
     );
 }
 
+/// A LowID waiting peer whose hello advertised an IPv6 is dialled there
+/// when its turn comes, while we dial IPv6; when that brings no hello it is
+/// asked to call back at the next tick, and dialled there no more
+/// (aMule-org #1940).
+#[test]
+fn a_lowid_waiter_is_dialled_at_its_advertised_ipv6() {
+    use crate::download_queue::Action;
+    use ed2k_peer::udp::UdpPacket;
+
+    let dir = TempDir::new("upload-adv6");
+    let (mut up, mut d, _, now) = callback_setup(&dir);
+    up.set_ports(None, Some(4672));
+    up.set_dial_ipv6(true);
+    let mut hello = downloader_hello();
+    hello.id = 5;
+    hello.kad_port = 4673;
+    hello.misc2.as_mut().unwrap().direct_udp_callback = true;
+    let v6: std::net::Ipv6Addr = "2a00:1::7".parse().unwrap();
+    hello.ipv6 = Some(v6);
+    let port = hello.port;
+    queue_then_go_idle_as(&mut up, &mut d, hello, now);
+    up.queue_mut().ended(&Md4Hash([1; 16]));
+    let a = up.tick(now + Duration::from_secs(45), &mut || 7);
+    let dials: Vec<_> = a
+        .iter()
+        .filter_map(|a| match a {
+            Action::Connect { conn, addr, .. } => Some((*conn, *addr)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        dials,
+        [(7, std::net::SocketAddr::from((v6, port)))],
+        "{a:?}"
+    );
+    assert!(!a.iter().any(|a| matches!(a, Action::SendUdp(_))), "{a:?}");
+    up.closed(7);
+    let a = up.tick(now + Duration::from_secs(46), &mut || 8);
+    assert!(
+        a.iter().any(|a| matches!(a, Action::SendUdp(u)
+            if matches!(UdpPacket::parse(&u.payload, None), Ok(UdpPacket::DirectCallbackReq { .. })))),
+        "{a:?}"
+    );
+    assert!(
+        !a.iter().any(|a| matches!(a, Action::Connect { .. })),
+        "{a:?}"
+    );
+}
+
 /// A Kad buddy callback is dialled plain, unless our buddy passed on the
 /// requester's user hash and its connect options take obfuscation
 /// (aMule-org #2952).
@@ -1249,6 +1298,49 @@ fn the_credit_history_carries_the_metadata_block() {
     assert_eq!((h[1].0.downloaded, h[1].1.is_none()), (20, true));
 }
 
+/// A reask from the IPv6 a waiting peer advertised in its own hello is
+/// its, at its UDP port, when only one waiting peer advertised that IPv6
+/// (aMule-org #2827, #3026).
+#[test]
+fn a_udp_reask_from_an_advertised_ipv6_is_matched() {
+    let t0 = Instant::now();
+    let mut q = UploadQueue::new(UploadConfig {
+        max_upload_kbps: 20,
+        queue_size: 100,
+        ..Default::default()
+    });
+    let v6: std::net::Ipv6Addr = "2a00:1::3".parse().unwrap();
+    let with_v6 = |n| {
+        let mut a = asker(n);
+        let mut h = downloader_hello();
+        h.ipv6 = Some(v6);
+        a.hello = Some(h);
+        a
+    };
+    for n in 1..=3 {
+        ask(
+            &mut q,
+            with_v6(n).clone(),
+            t0 + Duration::from_secs(u64::from(n) * 2),
+        );
+    }
+    assert_eq!(q.waiting_count(), 1);
+    let t = t0 + Duration::from_secs(60);
+    let from = IpAddr::V6(v6);
+    assert!(matches!(
+        q.udp_reask(from, 4672, FILE, t),
+        UdpReask::Waiting { user, .. } if user == Md4Hash([3; 16])
+    ));
+    // Another port: not its.
+    assert!(matches!(
+        q.udp_reask(from, 5000, FILE, t),
+        UdpReask::Unknown { .. }
+    ));
+    // Two waiting peers advertised it: neither.
+    ask(&mut q, with_v6(4), t0 + Duration::from_secs(10));
+    assert_eq!(q.udp_reask(from, 4672, FILE, t), UdpReask::Ambiguous);
+}
+
 /// `OP_REASKFILEPING` as `CClientUDPSocket::ProcessPacket` takes it: the
 /// waiting peer found by IP and UDP port (or IP alone when it is the only
 /// one there), its place kept and its rank given; another file gets no
@@ -1421,6 +1513,51 @@ fn an_aggressive_peer_is_banned() {
         let at = at + Duration::from_secs(1_000);
         assert!(up.udp_reask(from, &ping, at).is_empty());
     }
+}
+
+/// A ban on the IPv6 a peer advertised in its own hello holds when it asks
+/// over IPv4; lifting its IPv4 ban lifts that one too (aMule-org #2589).
+#[test]
+fn a_ban_holds_under_the_advertised_ipv6() {
+    use std::net::SocketAddrV4;
+    use std::sync::Arc;
+
+    use ed2k_peer::udp::UdpPacket;
+
+    use crate::bans::BanList;
+
+    let dir = TempDir::new("upload-ban-v6");
+    let (mut up, mut d, _, now) = callback_setup(&dir);
+    let bans = Arc::new(BanList::default());
+    up.set_bans(bans.clone());
+    let v6: std::net::Ipv6Addr = "2a00:1::9".parse().unwrap();
+    let mut hello = downloader_hello();
+    hello.ipv6 = Some(v6);
+    queue_then_go_idle_as(&mut up, &mut d, hello, now);
+    let user = Md4Hash([0x11; 16]);
+    let v = up
+        .queue()
+        .hello_of(&user)
+        .and_then(|h| h.misc1)
+        .map_or(0, |m| m.udp_version);
+    let ping = UdpPacket::ReaskFilePing {
+        file: d.pf.hash(),
+        parts: None,
+        complete_sources: None,
+    }
+    .to_datagram(v);
+    let ip = Ipv4Addr::new(10, 0, 0, 9);
+    let from = SocketAddrV4::new(ip, 4672);
+    let at = now + Duration::from_secs(60);
+    assert_eq!(up.udp_reask(from, &ping, at).len(), 1);
+    bans.ban(v6, at);
+    bans.ban(ip, at);
+    assert!(up.unban(ip));
+    assert!(!bans.is_banned(v6, at), "lifted under its IPv6 too");
+    bans.ban(v6, at);
+    let at = at + Duration::from_secs(60);
+    assert!(up.udp_reask(from, &ping, at).is_empty());
+    assert_eq!(up.queue().waiting_count(), 0);
 }
 
 /// `OP_AICHREQUEST` counts as aggressive too: each answer reads a hash set

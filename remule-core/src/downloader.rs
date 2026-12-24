@@ -143,6 +143,9 @@ pub enum Command {
     /// Whether IPv6 sources are taken: the listener takes IPv6 and no
     /// proxy is set.
     SetIpv6Sources(bool),
+    /// Whether our server's IPv6 callback is ours to ask
+    /// ([`crate::download_queue::QueueConfig::ipv6_callback`]).
+    SetIpv6Callback(bool),
     /// The dial-back of the hole punch's target: a peer that punched us
     /// and has not connected is dialled over uTP at `udp`, as a callback
     /// answered (the uploader serves it).
@@ -254,6 +257,16 @@ pub enum Command {
         from: SocketAddrV4,
         datagram: Vec<u8>,
     },
+    /// The same from a global IPv6 peer (aMule-org #2804): a reask for the
+    /// uploader, or an answer to one of ours; nothing else is taken over
+    /// IPv6.
+    Udp6 {
+        from: std::net::SocketAddrV6,
+        datagram: Vec<u8>,
+    },
+    /// Whether we can send ed2k client UDP over IPv6
+    /// ([`crate::download_queue::QueueConfig::udp6`]).
+    SetUdp6(bool),
     /// Kad runs with this ID (buddy callbacks are checked against it).
     SetKadId(Option<ed2k_types::UInt128>),
     /// Kad found a node offering to be our buddy
@@ -317,6 +330,11 @@ pub enum Command {
     },
     /// `OP_CALLBACK_FAIL`: see [`DownloadQueue::server_callback_failed`].
     ServerCallbackFailed,
+    /// `OP_CALLBACK_FAIL` naming the LowID refused and why.
+    ServerCallbackRefused {
+        low_id: u32,
+        reason: u8,
+    },
     /// Hang up, save the files, and return the queue.
     Shutdown,
 }
@@ -474,6 +492,9 @@ pub struct DownloaderConfig {
     /// application owns the UDP port (shared with Kad, as in aMule).
     /// Without it, nothing is sent over UDP.
     pub udp: Option<mpsc::UnboundedSender<UdpOut>>,
+    /// Where client UDP datagrams for IPv6 peers go out
+    /// ([`Action::SendUdp6`]); without it none is sent.
+    pub udp6: Option<mpsc::UnboundedSender<crate::download_queue::UdpOut6>>,
     /// Where the peer packets each way are counted.
     pub overhead: Option<Arc<remule_net::Overhead>>,
     /// Who may connect plain while obfuscation is required.
@@ -503,6 +524,7 @@ impl DownloaderConfig {
             stop_when_done: false,
             max_padding: remule_net::conn::DEFAULT_MAX_PADDING,
             udp: None,
+            udp6: None,
             overhead: None,
             test_ips: Default::default(),
             egress: Default::default(),
@@ -976,6 +998,8 @@ pub async fn run_with(
     let mut natt_routes: HashMap<IpAddr, (u8, Instant)> = HashMap::new();
     // Our uTP dials not yet up, to report when they are.
     let mut utp_conns: std::collections::HashSet<ConnId> = Default::default();
+    // Our TCP dials to an IPv6 address whose hellos are not done yet.
+    let mut v6_dialing: std::collections::HashSet<ConnId> = Default::default();
     let (net_tx, mut net_rx) = mpsc::unbounded_channel();
     let mut conns: HashMap<ConnId, ConnHandle> = HashMap::new();
     let mut conn_cfg = ConnConfig::new(config.bandwidth.clone());
@@ -1095,11 +1119,16 @@ pub async fn run_with(
                     }
                     NetEvent::Closed(c) => {
                         utp_conns.remove(c);
+                        if v6_dialing.remove(c) {
+                            queue.ipv6_stats.dials_unanswered += 1;
+                        }
                     }
                     _ => {}
                 }
                 if let NetEvent::Packet(c, p) = &ev {
                     let peer = peer_addrs.get(c).copied().or_else(|| queue.conn_peer(*c));
+                    let our = queue.config().ours.ipv6;
+                    count_ipv6_hello(&mut queue.ipv6_stats, p, peer, our, v6_dialing.remove(c));
                     if let Some(r) = ipv6_hello(p, peer) {
                         let _ = reports.send(r);
                     }
@@ -1626,21 +1655,45 @@ pub async fn run_with(
                         Vec::new()
                     }
                     Some(Command::ServerCallbackFailed) => queue.server_callback_failed(now),
+                    Some(Command::ServerCallbackRefused { low_id, reason }) => {
+                        queue.server_callback_refused(low_id, reason, now)
+                    }
                     Some(Command::HolePunchInfo { low_id, udp, hash, crypt }) => {
                         queue.hole_punch_info(low_id, udp, hash, crypt, now)
                     }
                     Some(Command::SetIpv6Sources(on)) => {
                         queue.set_ipv6_sources(on);
+                        if let Some(up) = uploader.as_mut() {
+                            up.set_dial_ipv6(on);
+                        }
                         Vec::new()
                     }
+                    Some(Command::SetUdp6(on)) => {
+                        queue.set_udp6(on);
+                        Vec::new()
+                    }
+                    Some(Command::SetIpv6Callback(on)) => {
+                        queue.set_ipv6_callback(on);
+                        Vec::new()
+                    }
+                    Some(Command::Udp6 { from, datagram }) => {
+                        if datagram.get(1) == Some(&(UdpOpcode::ReaskFilePing as u8)) {
+                            match uploader.as_mut() {
+                                Some(up) => up.udp_reask(from, &datagram, now),
+                                None => Vec::new(),
+                            }
+                        } else {
+                            queue.udp_packet(from, &datagram, now)
+                        }
+                    }
                     Some(Command::SetOurIpv6(ipv6)) => {
-                        queue.set_our_ipv6(ipv6);
+                        let mut a = queue.set_our_ipv6(ipv6);
                         if let Some(up) = uploader.as_mut() {
-                            up.set_our_ipv6(ipv6);
+                            a.extend(up.set_our_ipv6(ipv6));
                         }
                         buddies.set_ours(queue.config().ours.clone());
                         udp_checks.set_ours(queue.config().ours.clone());
-                        Vec::new()
+                        a
                     }
                     Some(Command::SetListener { listener: l, port }) => {
                         listener = l;
@@ -1891,6 +1944,7 @@ pub async fn run_with(
             }
             a => Some(a),
         });
+        let mut v6_dials = 0;
         for a in actions {
             match a {
                 Action::Connect {
@@ -1906,6 +1960,10 @@ pub async fn run_with(
                         None => Handshake::Plain,
                     };
                     peer_addrs.insert(conn, addr);
+                    if addr.is_ipv6() {
+                        v6_dials += 1;
+                        v6_dialing.insert(conn);
+                    }
                     spawn(
                         conn,
                         How::Outgoing(addr, hs, config.egress.clone()),
@@ -1968,6 +2026,11 @@ pub async fn run_with(
                         let _ = tx.send(d);
                     }
                 }
+                Action::SendUdp6(d) => {
+                    if let Some(tx) = &config.udp6 {
+                        let _ = tx.send(d);
+                    }
+                }
                 // A source's hello goes into its history, kept with the
                 // credits (`UpdateClientMeta`).
                 Action::Report(Report::PeerMet {
@@ -1988,6 +2051,7 @@ pub async fn run_with(
                 }
             }
         }
+        queue.ipv6_stats.dials += v6_dials;
         if uploader.is_none()
             && config.stop_when_done
             && queue.files().next().is_some()
@@ -2207,6 +2271,41 @@ pub fn mod_misc_options(our_id: u32, reachable: bool, natt: u8) -> Option<u32> {
         0
     });
     (bits != 0 && our_id < 0x0100_0000 && (low || !reachable)).then_some(bits)
+}
+
+/// Count a hello in the IPv6 figures (aMule-org #2477): one with an IPv6
+/// address (`CT_MOD_IP_V6`), an inbound one over IPv6 from outside our
+/// /48, and the hello answer to an IPv6 dial of ours (`dialled`).
+fn count_ipv6_hello(
+    stats: &mut crate::download_queue::Ipv6Stats,
+    p: &Packet,
+    from: Option<SocketAddr>,
+    our: Option<std::net::Ipv6Addr>,
+    dialled: bool,
+) {
+    let is_hello = p.protocol == u8::from(Protocol::Edonkey)
+        && (p.opcode == u8::from(ed2k_types::ed2k::client_tcp::Standard::Hello)
+            || p.opcode == u8::from(ed2k_types::ed2k::client_tcp::Standard::HelloAnswer));
+    if !is_hello {
+        return;
+    }
+    let (h, inbound) = match PeerPacket::parse(p.clone(), Default::default()) {
+        Ok(PeerPacket::Hello(h)) => (h, true),
+        Ok(PeerPacket::HelloAnswer(h)) => (h, false),
+        _ => return,
+    };
+    if h.ipv6.is_some() {
+        stats.hellos_with_address += 1;
+    }
+    if dialled && !inbound {
+        stats.dials_answered += 1;
+    }
+    if let (true, Some(SocketAddr::V6(a))) = (inbound, from) {
+        let outside = our.is_none_or(|o| o.octets()[..6] != a.ip().octets()[..6]);
+        if a.ip().to_ipv4_mapped().is_none() && outside {
+            stats.inbound_hellos += 1;
+        }
+    }
 }
 
 /// [`Report::Ipv6Hello`] for a hello (inbound) or a hello answer (to our

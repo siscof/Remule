@@ -383,6 +383,7 @@ fn log_report(t: Duration, r: &Report, names: &HashMap<Md4Hash, String>) {
         | Report::Ipv6Hello { .. }
         | Report::HolePunchRequest { .. }
         | Report::CallbackRequest { .. }
+        | Report::Ipv6CallbackRequest { .. }
         | Report::LowIdConnected { .. }
         | Report::Rendezvous { .. }
         | Report::KadRendezvous { .. }
@@ -789,6 +790,7 @@ fn ec_status(i: EcInputs<'_>) -> Status {
             .collect(),
         sources_gained_origin: q.gained_origin,
         source_exchange: q.sx,
+        ipv6_stats: q.ipv6,
         source_routes: q.routes,
         traffic_up: q.traffic_up,
         traffic_down: q.traffic_down,
@@ -1653,6 +1655,8 @@ pub async fn run(
             .filter(|e| e.prefs.upnp().0)
             .zip(upnp_maps.clone())
             .map(|(_, maps)| crate::upnp::Upnp::start(crate::upnp::SSDP.into(), maps));
+    // The pinholes granted and lost that were looked at.
+    let mut pinhole_seen = (0u64, 0u64);
     let listener = match c.egress.listen_p2p(c.tcp_port).await {
         Ok((l, v6)) => {
             info!(
@@ -1760,6 +1764,11 @@ pub async fn run(
         }
     };
     let (udp_out_tx, mut udp_out_rx) = mpsc::unbounded_channel::<UdpOut>();
+    let (udp6_out_tx, mut udp6_out_rx) =
+        mpsc::unbounded_channel::<remule_core::download_queue::UdpOut6>();
+    // Whether the downloader was told we can send client UDP over IPv6.
+    let mut told_udp6 = false;
+    let mut told_v6_callback = false;
     // The server UDP port (TCP + 3): global searches over the other servers.
     let (server_udp_tx, mut server_udp_rx) = mpsc::unbounded_channel();
     let mut server_udp = match crate::server_udp::ServerUdp::bind(
@@ -1850,6 +1859,7 @@ pub async fn run(
     let mut dc = DownloaderConfig::new(Arc::new(Bandwidth::new(c.max_upload, c.max_download)));
     dc.stop_when_done = c.stop_when_done;
     dc.udp = udp_port.as_ref().map(|_| udp_out_tx);
+    dc.udp6 = udp_port.as_ref().map(|_| udp6_out_tx);
     dc.overhead = Some(c.overhead.clone());
     dc.test_ips = c.test_ips.clone();
     dc.egress = c.egress.clone();
@@ -2225,6 +2235,11 @@ pub async fn run(
                         if let Some((a, _)) = server_since {
                             natt.cross.forget_server(a);
                         }
+                        // Each login renews our IPv6 pinholes at once
+                        // (aMule-org #2722).
+                        if let Some(u) = &upnp {
+                            u.renew_pinholes();
+                        }
                         server = Some(s);
                     }
                     Err((e, _)) => {
@@ -2236,6 +2251,14 @@ pub async fn run(
             }
             // Client UDP out (obfuscated when the peer wants it and our IP
             // is known), and in (to the downloader).
+            // Client UDP to an IPv6 peer: from our advertised IPv6, keyed
+            // with it, never plain under "require obfuscation" (aMule-org
+            // #2804).
+            d = async { match &udp_port { Some(_) => udp6_out_rx.recv().await, None => std::future::pending().await } } => {
+                if let (Some(d), Some(p)) = (d, &udp_port) {
+                    p.send_v6(&d.payload, d.to, d.obfuscate_for, c.obfuscation.required()).await;
+                }
+            }
             d = async { match &udp_port { Some(_) => udp_out_rx.recv().await, None => std::future::pending().await } } => {
                 if let (Some(d), Some(p)) = (d, &udp_port) {
                     key_ips.set_login_ip(public_ip);
@@ -2249,7 +2272,18 @@ pub async fn run(
                 if let (Some((from6, plain, _obfuscated)), Some(p)) = (d, &udp_port) {
                     let now = Instant::now();
                     let from = SocketAddr::V6(from6);
-                    if plain.first() == Some(&(ed2k_types::Protocol::Edonkey as u8)) {
+                    use ed2k_types::ed2k::client_udp::Opcode as U;
+                    let reask = [U::ReaskFilePing, U::ReaskAck, U::FileNotFound, U::QueueFull].map(|o| o as u8);
+                    if plain.first() == Some(&(ed2k_types::Protocol::Emule as u8))
+                        && plain.get(1).is_some_and(|o| reask.contains(o))
+                    {
+                        // A reask, or the answer to ours, from a global IPv6
+                        // (aMule-org #2804): the only client UDP taken over
+                        // IPv6, besides NAT-T.
+                        if remule_core::download_queue::is_global_ipv6(*from6.ip()) {
+                            let _ = cmd.send(Command::Udp6 { from: from6, datagram: plain });
+                        }
+                    } else if plain.first() == Some(&(ed2k_types::Protocol::Edonkey as u8)) {
                         // Our connected server's status over IPv6.
                         let connected = match (&server, server_since) { (Some(_), Some((SocketAddr::V4(a), _))) => Some(a), _ => None };
                         server_stats.ipv6_datagram(from6, &plain, connected, now, &mut server_list);
@@ -2948,6 +2982,11 @@ pub async fn run(
                 if let (Report::CallbackRequest { low_id }, Some(s)) = (&r, &server) {
                     let _ = s.send(ed2k_server::packets::callback_request(*low_id)).await;
                 }
+                // `OP_IPV6_CALLBACK_REQUEST`: the LowID dials our IPv6
+                // (aMule-org #2620).
+                if let (Report::Ipv6CallbackRequest { low_id }, Some(s)) = (&r, &server) {
+                    let _ = s.send(ed2k_server::packets::ipv6_callback_request(*low_id)).await;
+                }
                 // Else, on a server whose NAT callback is active, an odd
                 // LowID's `OP_NAT_CALLBACKREQUEST` (even ones cannot answer).
                 if let Report::HolePunchRequest { low_id } = &r {
@@ -3391,9 +3430,12 @@ pub async fn run(
                             crypt_options: crypt_options.unwrap_or(0),
                         });
                     }
-                    Some(ServerEvent::CallbackFail) => {
-                        debug!("[{:>5}s] server: a callback we asked for was refused", start.elapsed().as_secs());
-                        let _ = cmd.send(Command::ServerCallbackFailed);
+                    Some(ServerEvent::CallbackFail(named)) => {
+                        debug!("[{:>5}s] server: a callback we asked for was refused {named:?}", start.elapsed().as_secs());
+                        let _ = cmd.send(match named {
+                            Some((low_id, reason)) => Command::ServerCallbackRefused { low_id, reason },
+                            None => Command::ServerCallbackFailed,
+                        });
                     }
                     // `HandleLowIdHolePunchInfo`: dial our source, or punch
                     // and wait for its dial; either way the peer's IP may
@@ -3487,7 +3529,18 @@ pub async fn run(
                         // `NatCallback::ShouldKeepLowIdServerSource`: or one whose
                         // NAT callback is active (it sends only LowIDs it can
                         // call back).
+                        // `ShouldKeepLowIdSourceForIPv6Callback`: or while
+                        // its IPv6 callback is ours, or soon may be.
+                        let v6_callback_keeps = our_id != 0
+                            && server.as_ref().is_some_and(|s| {
+                                s.info().ipv6_callback_offered
+                                    && matches!(
+                                        s.ipv6_verdict(),
+                                        Some((_, ed2k_server::session::Ipv6Verdict::Verified | ed2k_server::session::Ipv6Verdict::Probing))
+                                    )
+                            });
                         let keep_low = (our_id >= 0x0100_0000
+                            || v6_callback_keeps
                             || (utp.is_some()
                                 && our_id != 0
                                 && server.as_ref().is_some_and(|s| {
@@ -4545,6 +4598,7 @@ pub async fn run(
                         (true, None, Some(maps)) => {
                             info!("UPnP enabled: forwarding our ports");
                             upnp = Some(crate::upnp::Upnp::start(crate::upnp::SSDP.into(), maps.clone()));
+                            pinhole_seen = (0, 0);
                         }
                         (false, Some(u), _) => {
                             info!("UPnP disabled: removing our port forwards");
@@ -4619,6 +4673,7 @@ pub async fn run(
                             source_origins: view.source_origins.clone(),
                             sources_gained_origin: view.sources_gained_origin,
                             source_exchange: view.source_exchange,
+                            ipv6_stats: view.ipv6_stats,
                             source_routes: view.source_routes,
                             traffic_up: view.traffic_up,
                             traffic_down: view.traffic_down,
@@ -4783,11 +4838,65 @@ pub async fn run(
                     let facts = advertiser.facts(Instant::now(), proxy);
                     c.egress.ipv6_source.set(facts.usable_local());
                     c.egress.ipv6_advertised.set(advertiser.advertised());
+                    // Client UDP over IPv6 while we advertise a global IPv6
+                    // our datagrams leave from (aMule-org #2804).
+                    let udp6 = !proxy
+                        && advertiser.advertised().is_some()
+                        && udp_port.as_ref().is_some_and(|p| p.natt_source_v6() == advertiser.advertised());
+                    if udp6 != told_udp6 {
+                        told_udp6 = udp6;
+                        let _ = cmd.send(Command::SetUdp6(udp6));
+                    }
+                    // `ShouldRequestIPv6Callback`: the server offers it and
+                    // its dial-back verified the IPv6 we advertise
+                    // (aMule-org #2620).
+                    let v6_callback = !proxy
+                        && advertiser.advertised().is_some()
+                        && server.as_ref().is_some_and(|s| {
+                            s.info().ipv6_callback_offered
+                                && matches!(s.ipv6_verdict(), Some((a, ed2k_server::session::Ipv6Verdict::Verified)) if Some(a) == advertiser.advertised())
+                        });
+                    if v6_callback != told_v6_callback {
+                        told_v6_callback = v6_callback;
+                        let _ = cmd.send(Command::SetIpv6Callback(v6_callback));
+                    }
                     // `UpdateAdvertisedIPv6`: the server kept at the address
                     // it is to have; the callback opt-in while we can dial.
                     if let Some(s) = &server {
                         let can_dial = facts.family_permitted && !proxy && facts.usable_local().is_some();
                         let _ = s.set_ipv6(facts.for_server(), can_dial).await;
+                    }
+                    // Our IPv6 pinholes at the gateway (aMule-org #2466,
+                    // #2829): to the address the server is to test, else
+                    // the one we advertise; none behind a proxy.
+                    if let Some(u) = &upnp {
+                        let ip = facts.for_server().or(advertiser.advertised()).filter(|_| !proxy);
+                        u.set_pinholes(ip, c.tcp_port, c.udp_port);
+                        let counts = u.pinhole_counts();
+                        if counts != pinhole_seen {
+                            let (granted, lost) = (counts.0 > pinhole_seen.0, counts.1 > pinhole_seen.1);
+                            pinhole_seen = counts;
+                            if lost {
+                                advertiser.pinhole_lost();
+                            }
+                            use ed2k_server::session::Ipv6Verdict;
+                            if let Some(s) = &server {
+                                match s.ipv6_verdict() {
+                                    // Lost while verified: withdrawn and sent
+                                    // again, so the server tests it anew
+                                    // (aMule-org #2722).
+                                    Some((_, Ipv6Verdict::Verified)) if lost => {
+                                        let _ = s.reprobe_ipv6(true).await;
+                                    }
+                                    // Opened after a failed dial-back: the
+                                    // server dials again (aMule-org #2559).
+                                    Some((_, Ipv6Verdict::Failed)) if granted => {
+                                        let _ = s.reprobe_ipv6(false).await;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                     }
                 }
                 if c.remember_searches && c.ec.is_some() && Instant::now() >= next_store_searches {
@@ -5109,7 +5218,8 @@ pub async fn run(
                         .map(|t| Md4Hash(t.to_be_bytes()))
                         .collect();
                     // `DecideKadSourcePublish`: open, else a direct UDP
-                    // callback, else through our buddy, else nothing.
+                    // callback, else through our buddy, else at the IPv6
+                    // we advertise, else nothing.
                     let route = if reach.reachable() {
                         Some(SourceRoute::Open)
                     } else if let Some(udp_port) = k.handle.direct_callback().await {
@@ -5121,10 +5231,12 @@ pub async fn run(
                         }
                         Some(SourceRoute::DirectCallback { udp_port })
                     } else {
-                        own_buddy.map(|at| SourceRoute::Buddy {
-                            at,
-                            id: ed2k_types::UInt128::new(u128::MAX) ^ k.prefs.kad_id,
-                        })
+                        own_buddy
+                            .map(|at| SourceRoute::Buddy {
+                                at,
+                                id: ed2k_types::UInt128::new(u128::MAX) ^ k.prefs.kad_id,
+                            })
+                            .or(c.egress.ipv6_advertised.get().map(|_| SourceRoute::Ipv6Only))
                     };
                     let notes_running = if route.is_some() {
                         k.handle.store_notes_count().await

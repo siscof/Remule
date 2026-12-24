@@ -169,6 +169,12 @@ impl Advertiser {
         Some(new)
     }
 
+    /// Our IPv6 pinhole was lost (aMule-org #2722): what an inbound hello
+    /// proved is proved no more.
+    pub fn pinhole_lost(&mut self) {
+        self.proof.clear();
+    }
+
     /// What our hellos carry now.
     pub fn advertised(&self) -> Option<Ipv6Addr> {
         self.advertised

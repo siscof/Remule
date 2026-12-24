@@ -18,7 +18,7 @@
 //! first ([`Action::SendUdp`], [`DownloadQueue::udp_packet`]).
 
 use ed2k_kad::search::NoteResult;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -584,6 +584,13 @@ pub struct QueueConfig {
     /// cannot be reached, a firewalled Kad source with a buddy is asked
     /// for a Kad buddy rendezvous over one of them.
     pub natt_transports: u8,
+    /// We can send ed2k client UDP over IPv6: we advertise a global IPv6
+    /// and our datagrams leave from it (aMule-org #2804).
+    pub udp6: bool,
+    /// Our server takes `OP_IPV6_CALLBACK_REQUEST` and its dial-back
+    /// verified our IPv6: while we are LowID, a LowID source of it is
+    /// asked to dial our IPv6 first (aMule-org #2620).
+    pub ipv6_callback: bool,
 }
 
 impl QueueConfig {
@@ -628,6 +635,8 @@ impl QueueConfig {
             natt_transports: 0,
             foreign_servers: Default::default(),
             foreign_keyless: Default::default(),
+            udp6: false,
+            ipv6_callback: false,
         }
     }
 }
@@ -660,6 +669,9 @@ pub enum Action {
     },
     /// Send a datagram from our client UDP port.
     SendUdp(UdpOut),
+    /// Send an ed2k client datagram to an IPv6 peer, from our advertised
+    /// IPv6 (aMule-org #2804).
+    SendUdp6(UdpOut6),
     Report(Report),
 }
 
@@ -670,6 +682,17 @@ pub struct UdpOut {
     /// The plain datagram, protocol byte first.
     pub payload: Vec<u8>,
     /// Obfuscate it for this user hash (`ShouldReceiveCryptUDPPackets`).
+    pub obfuscate_for: Option<Md4Hash>,
+}
+
+/// An ed2k client datagram for an IPv6 peer (aMule-org #2804): keyed with
+/// the peer's hash and our IPv6 (eMuleQt's 35-byte key) when given, and
+/// never plain under "require obfuscation".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UdpOut6 {
+    pub to: std::net::SocketAddrV6,
+    /// The plain datagram, protocol byte first.
+    pub payload: Vec<u8>,
     pub obfuscate_for: Option<Md4Hash>,
 }
 
@@ -793,6 +816,12 @@ pub enum Report {
     /// A LowID source of our server is due while we are HighID: ask the
     /// server to have it connect to us (`OP_CALLBACKREQUEST`).
     CallbackRequest {
+        low_id: u32,
+    },
+    /// A LowID source of our server is due while we are LowID and the
+    /// server's IPv6 callback is ours: ask it to have the source dial our
+    /// IPv6 (`OP_IPV6_CALLBACK_REQUEST`, aMule-org #2620).
+    Ipv6CallbackRequest {
         low_id: u32,
     },
     /// A chat message that got through the filters (`ProcessChatMessage`).
@@ -1181,6 +1210,18 @@ struct Source {
     retry_at: Option<Instant>,
     /// A UDP reask went out unanswered (`m_bUDPPending`).
     udp_pending: bool,
+    /// The connection in flight dials the IPv6 its hello advertised, not
+    /// the address it is known by ([`DownloadQueue::advertised_dial`]).
+    v6_dial: bool,
+    /// Such a dial never brought a hello: it is dialled at the address it
+    /// is known by from now on (aMule-org #1872).
+    v6_unanswered: bool,
+    /// The UDP reask in flight went to the IPv6 its hello advertised
+    /// ([`DownloadQueue::reask_alias`]).
+    reask_alias: bool,
+    /// One there went unanswered: the next goes the other way, if there is
+    /// one (aMule-org #2827).
+    alias_missed: bool,
     /// It said its queue is full (`IsRemoteQueueFull`).
     remote_queue_full: bool,
     /// What it calls the file (`GetClientFilename`, from its file name
@@ -1223,6 +1264,10 @@ pub const SWAP_SUSPENSION: Duration = Duration::from_secs(15 * 60);
 /// A queued source is reasked over UDP this long before its TCP reask is
 /// due, giving UDP a chance to answer first (`CPartFile::Process`).
 pub const UDP_REASK_EARLY: Duration = Duration::from_secs(20);
+
+/// How long an IPv6 server callback has to bring the source before the
+/// IPv4 steps of the round (`kIPv6CallbackAnswerMs`).
+pub const IPV6_CALLBACK_ANSWER: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 struct Conn {
@@ -1416,6 +1461,8 @@ pub struct QueueStats {
     pub gained_origin: u64,
     /// The source requests peers sent us this session.
     pub sx: SxStats,
+    /// IPv6 dials, hellos and server sources (aMule-org #2477).
+    pub ipv6: Ipv6Stats,
     /// How sources were reached when a contact route failed, and what
     /// copies merged in brought (aMule-org #2491).
     pub routes: RouteStats,
@@ -1439,6 +1486,27 @@ pub struct RouteStats {
     pub merge_took_route: u64,
     /// Copies whose other buddy was kept only as a fallback.
     pub merge_kept_fallback: u64,
+}
+
+/// The session's IPv6 figures under Diagnostics, `IPv6 (Session)`
+/// (aMule-org #2477).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Ipv6Stats {
+    /// TCP dials to a peer's IPv6 address.
+    pub dials: u64,
+    /// Of those, the ones whose hellos completed.
+    pub dials_answered: u64,
+    /// And the ones that closed before.
+    pub dials_unanswered: u64,
+    /// Inbound hellos over IPv6 from outside our /48: the proof we are
+    /// reachable.
+    pub inbound_hellos: u64,
+    /// Hellos with an IPv6 address (`CT_MOD_IP_V6`).
+    pub hellos_with_address: u64,
+    /// IPv6 source records from servers taken, and dropped as unusable or
+    /// IP-filtered.
+    pub server_sources_accepted: u64,
+    pub server_sources_ignored: u64,
 }
 
 /// The source requests peers sent us, and what they got (aMule-org #2500,
@@ -1473,11 +1541,20 @@ pub struct DownloadQueue {
     /// Peers' answers to `OP_PUBLICIP_REQ`, while we know no public IP,
     /// and the connections we asked (aMule-org #2573).
     public_ip_votes: crate::public_ip::PublicIpVotes,
+    /// The last IPv6 of ours told with `OP_CHANGE_CLIENT_IP`.
+    ipv6_told: Option<std::net::Ipv6Addr>,
+    /// Our server refused our IPv6 callbacks this session (not offered,
+    /// we are HighID, our IPv6 not verified).
+    v6_callback_refused: bool,
+    /// LowIDs of our server that take no IPv6 callback this session.
+    v6_callback_declined: HashSet<u32>,
     ip_asked: std::collections::HashSet<ConnId>,
     /// [`QueueStats::gained_origin`].
     gained_origin: u64,
     /// [`QueueStats::sx`].
     sx: SxStats,
+    /// IPv6 dials, hellos and server sources this session.
+    pub ipv6_stats: Ipv6Stats,
     /// [`QueueStats::routes`].
     routes: RouteStats,
     /// When each peer last had its source request answered or refused as
@@ -1600,9 +1677,13 @@ impl DownloadQueue {
         DownloadQueue {
             config,
             public_ip_votes: Default::default(),
+            ipv6_told: None,
+            v6_callback_refused: false,
+            v6_callback_declined: HashSet::new(),
             ip_asked: Default::default(),
             gained_origin: 0,
             sx: SxStats::default(),
+            ipv6_stats: Ipv6Stats::default(),
             routes: RouteStats::default(),
             crypt_reasks: Vec::new(),
             src_requests: HashMap::new(),
@@ -2092,6 +2173,10 @@ impl DownloadQueue {
 
     /// The server we are on, and whether it runs the hole punch.
     pub fn set_server(&mut self, server: Option<(SocketAddr, bool)>) {
+        if server != self.config.server {
+            self.v6_callback_refused = false;
+            self.v6_callback_declined.clear();
+        }
         self.config.server = server;
     }
 
@@ -2141,14 +2226,49 @@ impl DownloadQueue {
         self.config.ipv6 = on;
     }
 
+    /// Whether we can send ed2k client UDP over IPv6
+    /// ([`QueueConfig::udp6`]).
+    pub fn set_udp6(&mut self, on: bool) {
+        self.config.udp6 = on;
+    }
+
+    /// Whether our server's IPv6 callback is ours to ask
+    /// ([`QueueConfig::ipv6_callback`]).
+    pub fn set_ipv6_callback(&mut self, on: bool) {
+        self.config.ipv6_callback = on;
+    }
+
     /// `CT_MOD_MISCOPTIONS` in our hellos (none: not sent).
     pub fn set_mod_misc_options(&mut self, v: Option<u32>) {
         self.config.ours.mod_misc_options = v;
     }
 
-    /// The IPv6 our hellos carry (`CT_MOD_IP_V6`); none withdraws it.
-    pub fn set_our_ipv6(&mut self, ipv6: Option<std::net::Ipv6Addr>) {
+    /// The IPv6 our hellos carry (`CT_MOD_IP_V6`); none withdraws it. A
+    /// new one is told (`OP_CHANGE_CLIENT_IP`) to each source connected now
+    /// that said hello with an IPv6, once per address, not again after a
+    /// lapse (aMule-org #1901).
+    pub fn set_our_ipv6(&mut self, ipv6: Option<std::net::Ipv6Addr>) -> Vec<Action> {
         self.config.ours.ipv6 = ipv6;
+        let mut out = Vec::new();
+        let Some(a) = ipv6.filter(|a| self.ipv6_told != Some(*a)) else {
+            return out;
+        };
+        self.ipv6_told = Some(a);
+        for (&conn, c) in &self.conns {
+            let told = c.session.is_some()
+                && c.source
+                    .and_then(|id| self.sources.get(&id))
+                    .is_some_and(|s| {
+                        s.conn == Some(conn) && s.hello.as_ref().is_some_and(|h| h.ipv6.is_some())
+                    });
+            if told {
+                out.push(Action::Send {
+                    conn,
+                    packets: vec![ed2k_peer::packets::change_client_ip(a)],
+                });
+            }
+        }
+        out
     }
 
     /// The address of the source a connection is to.
@@ -3051,6 +3171,7 @@ impl DownloadQueue {
             by_origin,
             gained_origin: self.gained_origin,
             sx: self.sx,
+            ipv6: self.ipv6_stats,
             routes: self.routes,
             traffic_down: self.traffic,
             traffic_up: Default::default(),
@@ -3085,7 +3206,14 @@ impl DownloadQueue {
         now: Instant,
     ) -> Vec<Action> {
         let mut out = Vec::new();
-        self.add_source_into(file, ep, origin, now, &mut out);
+        let taken = self.add_source_into(file, ep, origin, now, &mut out);
+        if origin == Origin::Server && ep.addr.is_ipv6() {
+            if taken {
+                self.ipv6_stats.server_sources_accepted += 1;
+            } else {
+                self.ipv6_stats.server_sources_ignored += 1;
+            }
+        }
         out
     }
 
@@ -3261,6 +3389,10 @@ impl DownloadQueue {
                 rating: 0,
                 comment: String::new(),
                 udp_pending: false,
+                v6_dial: false,
+                v6_unanswered: false,
+                reask_alias: false,
+                alias_missed: false,
                 remote_queue_full: false,
                 hello: None,
                 remote_rank: None,
@@ -3276,6 +3408,56 @@ impl DownloadQueue {
             origin,
         }));
         true
+    }
+
+    /// `OP_CALLBACK_FAIL` naming the LowID it refuses and why (aMule-org
+    /// #2652): while we ask IPv6 callbacks, `ActOnIPv6CallbackRefusal`
+    /// (#2620): reasons 1-3 end them for this server session, 6 for that
+    /// source; its IPv4 steps go now. Otherwise the refusal of that
+    /// source's classic callback.
+    pub fn server_callback_refused(
+        &mut self,
+        low_id: u32,
+        reason: u8,
+        now: Instant,
+    ) -> Vec<Action> {
+        let we_low = self.config.ours.id != 0 && self.config.ours.id < 0x0100_0000;
+        if we_low && self.config.ipv6_callback {
+            match reason {
+                1..=3 => self.v6_callback_refused = true,
+                6 => {
+                    self.v6_callback_declined.insert(low_id);
+                }
+                _ => {}
+            }
+            let server = self.config.server;
+            for s in self.sources.values_mut().filter(|s| {
+                s.endpoint.low_id == Some(low_id)
+                    && server.is_some_and(|(a, _)| s.endpoint.low_server == Some(a))
+                    && s.conn.is_none()
+            }) {
+                if server.is_some_and(|(_, punch)| punch) {
+                    s.retry_at = Some(now);
+                }
+            }
+            return Vec::new();
+        }
+        // The callback out for that LowID is the refused one.
+        let named = self.server_callbacks.iter().position(|(id, _)| {
+            self.sources
+                .get(id)
+                .is_some_and(|s| s.endpoint.low_id == Some(low_id))
+        });
+        match named {
+            Some(i) => {
+                let entry = self.server_callbacks.remove(i);
+                let others = std::mem::replace(&mut self.server_callbacks, vec![entry]);
+                let out = self.server_callback_failed(now);
+                self.server_callbacks.extend(others);
+                out
+            }
+            None => self.server_callback_failed(now),
+        }
     }
 
     /// `OP_CALLBACK_FAIL`: our server could not pass a callback request on
@@ -3371,21 +3553,48 @@ impl DownloadQueue {
     /// through the buddy instead (`OP_REASKCALLBACKUDP`), unobfuscated;
     /// it answers us directly: as a LowID, only while Kad found our UDP
     /// open, or the answer does not get in (aMule-org #2849).
+    /// The IPv6 a LowID source is reasked at over UDP (`UdpReaskTarget`,
+    /// aMule-org #2827): the one its hello advertised, while we reask over
+    /// IPv6. Its IPv4 NAT usually drops a reask; a HighID keeps its IPv4
+    /// reask.
+    fn reask_alias(&self, s: &Source) -> Option<std::net::Ipv6Addr> {
+        if !self.config.udp6 || s.endpoint.addr.is_ipv6() {
+            return None;
+        }
+        let h = s.hello.as_ref()?;
+        if s.endpoint.low_id.is_none() && !(h.id != 0 && h.id < 0x0100_0000) {
+            return None;
+        }
+        h.ipv6
+            .filter(|v6| self.config.ipv6_any_scope || is_global_ipv6(*v6))
+            .filter(|v6| self.config.ours.ipv6 != Some(*v6))
+    }
+
     fn udp_reasks(&mut self, now: Instant, out: &mut Vec<Action>) {
         if self.config.ours.udp_port == 0 {
             return;
         }
         let high_id = self.config.ours.id >= 0x0100_0000;
         let early = self.config.reask.saturating_sub(UDP_REASK_EARLY);
+        let udp6 = self.config.udp6;
         let ids: Vec<u64> = self
             .sources
             .iter()
             .filter(|(_, s)| {
+                // An IPv6 source is reasked at its IPv6 while we advertise
+                // one, firewalled on IPv4 or not: that address is ours
+                // alone (aMule-org #2804, #2830); never through a buddy.
+                // A LowID of a server is known by no IPv4 of its own:
+                // reasked only through its buddy or at its IPv6 alias.
+                let v6 = s.endpoint.addr.is_ipv6();
+                let relay = s.endpoint.buddy.is_some() && self.config.kad_udp_open;
+                let alias = self.reask_alias(s).is_some();
                 s.state == SourceState::OnQueue
                     && s.conn.is_none()
                     && !s.udp_pending
                     && s.udp.is_some()
-                    && (high_id || (s.endpoint.buddy.is_some() && self.config.kad_udp_open))
+                    && (!v6 || udp6)
+                    && (v6 || alias || relay || (high_id && s.endpoint.low_id.is_none()))
                     && s.last_asked
                         .is_some_and(|t| now.saturating_duration_since(t) > early)
             })
@@ -3422,6 +3631,39 @@ impl DownloadQueue {
                 complete_sources: Some(complete.min(u16::MAX as usize) as u16),
             };
             let datagram = ping.to_datagram(version);
+            let obfuscate_for = s.endpoint.user_hash.filter(|_| s.crypt_udp);
+            // After an unanswered reask at its alias, the other family, if
+            // it has a way there: its IPv6 may take TCP through a pinhole
+            // but drop UDP (aMule-org #2827).
+            let other = (s.endpoint.buddy.is_some() && self.config.kad_udp_open)
+                || (high_id && s.endpoint.low_id.is_none());
+            let alias = self.reask_alias(s).filter(|_| !(s.alias_missed && other));
+            let at = match (alias, s.endpoint.addr.ip()) {
+                (Some(a), _) => Some(a),
+                (None, IpAddr::V6(v6)) => Some(v6),
+                _ => None,
+            };
+            {
+                let s = self.sources.get_mut(&id).unwrap();
+                s.reask_alias = alias.is_some();
+                s.alias_missed = false;
+            }
+            let s = &self.sources[&id];
+            if let Some(v6) = at {
+                // Never plain under "require obfuscation" (aMule-org
+                // #2804).
+                if obfuscate_for.is_none() && self.config.obfuscation.required() {
+                    continue;
+                }
+                out.push(Action::SendUdp6(UdpOut6 {
+                    to: std::net::SocketAddrV6::new(v6, port, 0, 0),
+                    payload: datagram,
+                    obfuscate_for,
+                }));
+                self.asks.entry(peer).or_default().request(now);
+                self.sources.get_mut(&id).unwrap().udp_pending = true;
+                continue;
+            }
             match s.endpoint.buddy {
                 Some(route) => {
                     let relayed = UdpPacket::ReaskCallbackUdp {
@@ -3462,13 +3704,24 @@ impl DownloadQueue {
     /// of ours (`OP_REASKACK`, `OP_QUEUEFULL`, `OP_FILENOTFOUND`): it goes
     /// to the source waiting for an answer at that address
     /// (`GetDownloadClientByIP_UDP`).
-    pub fn udp_packet(&mut self, from: SocketAddrV4, datagram: &[u8], now: Instant) -> Vec<Action> {
+    pub fn udp_packet(
+        &mut self,
+        from: impl Into<SocketAddr>,
+        datagram: &[u8],
+        now: Instant,
+    ) -> Vec<Action> {
+        let from: SocketAddr = from.into();
         let mut out = Vec::new();
-        let ip = IpAddr::V4(*from.ip());
+        let ip = from.ip();
+        // `MatchUdpSource`: the address it is known by, then the IPv6 alias
+        // a reask of ours went to (aMule-org #2827).
+        let names = |s: &Source| {
+            s.endpoint.addr.ip() == ip
+                || (s.reask_alias
+                    && s.hello.as_ref().and_then(|h| h.ipv6).map(IpAddr::V6) == Some(ip))
+        };
         let exact = self.sources.iter().find(|(_, s)| {
-            s.udp_pending
-                && s.endpoint.addr.ip() == ip
-                && s.udp.is_some_and(|(p, _)| p == from.port())
+            s.udp_pending && names(s) && s.udp.is_some_and(|(p, _)| p == from.port())
         });
         // From another port when no other source has the IP: a LowID behind
         // a NAT that changes ports answers a relayed reask from a new one
@@ -3476,10 +3729,7 @@ impl DownloadQueue {
         let (id, exact) = match exact {
             Some((&id, _)) => (id, true),
             None => {
-                let mut at_ip = self
-                    .sources
-                    .iter()
-                    .filter(|(_, s)| s.endpoint.addr.ip() == ip);
+                let mut at_ip = self.sources.iter().filter(|(_, s)| names(s));
                 match (at_ip.next(), at_ip.next()) {
                     (Some((&id, s)), None) if s.udp_pending => (id, false),
                     _ => return out,
@@ -3489,6 +3739,7 @@ impl DownloadQueue {
         let s = &self.sources[&id];
         let version = s.udp.map(|(_, v)| v);
         let (file, addr) = (s.file, s.endpoint.addr);
+        let via_alias = ip.is_ipv6() && addr.is_ipv4();
         // From a source our crypt fields (`0xAD`) went to: a target without
         // the extension answers them `OP_FILENOTFOUND`, which keeps the
         // source (aMule-org #2952).
@@ -3517,6 +3768,14 @@ impl DownloadQueue {
             // the queue full too; one that has us queued sends it to a
             // reask it could not match, and the TCP ask follows (aMule-org
             // #2832).
+            // At its alias, neither answer nor miss: only an uploader that
+            // could not match the reask sends it, and the TCP ask that
+            // follows goes over IPv6 (aMule-org #2827).
+            Ok(UdpPacket::QueueFull) if via_alias => {
+                let s = self.sources.get_mut(&id).unwrap();
+                s.udp_pending = false;
+                s.reask_alias = false;
+            }
             Ok(UdpPacket::QueueFull) => {
                 let s = self.sources.get_mut(&id).unwrap();
                 if s.remote_queue_full {
@@ -3790,6 +4049,41 @@ impl DownloadQueue {
         Some(budget.map_or(due, |b| due.max(b)))
     }
 
+    /// The IPv6 a source is dialled at instead of the address it is known
+    /// by (`GetDialAddress`, aMule-org #1872, #1938): the one its hello
+    /// advertised (`CT_MOD_IP_V6`), while we dial IPv6 (a usable local
+    /// IPv6, no proxy), at its TCP port. Not one that went unanswered, ours,
+    /// one on our /64 while LAN addresses are filtered (#2867: it would be
+    /// refused there), one the IP filter or a ban refuses, nor for a uTP
+    /// route. Also a LowID's or firewalled source's, before its callback
+    /// (aMule-org #1940). The source keeps the identity it is known by.
+    fn advertised_dial(&self, s: &Source, now: Instant) -> Option<SocketAddr> {
+        if !self.config.ipv6 || s.v6_unanswered || s.endpoint.utp {
+            return None;
+        }
+        let hello = s.hello.as_ref()?;
+        let v6 = hello.ipv6?;
+        if !(self.config.ipv6_any_scope || is_global_ipv6(v6))
+            || s.endpoint.addr.ip() == IpAddr::V6(v6)
+        {
+            return None;
+        }
+        if let Some(our) = self.config.ours.ipv6 {
+            if our == v6 || (self.config.filter_lan && our.octets()[..8] == v6.octets()[..8]) {
+                return None;
+            }
+        }
+        if self.refuses(v6, now) {
+            return None;
+        }
+        let port = if hello.port != 0 {
+            hello.port
+        } else {
+            s.endpoint.addr.port()
+        };
+        Some(SocketAddr::from((v6, port)))
+    }
+
     /// Whether a source is due to be asked (`SourceRetryPolicy::IsDue`).
     fn due(&self, s: &Source, now: Instant) -> bool {
         if s.conn.is_some() {
@@ -3951,10 +4245,27 @@ impl DownloadQueue {
             }
             busy.push(peer);
             started += 1;
+            // The IPv6 its hello advertised is dialled before any callback
+            // route: a LowID or firewalled source there takes our dial
+            // (aMule-org #1940).
+            let promoted = self.advertised_dial(&self.sources[&id], now);
+            // `AskForDownload`: a UDP reask still pending at the TCP ask
+            // went unanswered; one at its IPv6 alias is a miss there
+            // (aMule-org #2827).
+            {
+                let s = self.sources.get_mut(&id).unwrap();
+                if std::mem::take(&mut s.udp_pending) && s.reask_alias {
+                    s.alias_missed = true;
+                }
+            }
             // A source that takes UDP only (`SupportsDirectUDPCallback`):
             // ask it to connect to us, if it can (we are reachable, and have
             // a UDP port to ask from). One packet, like a connection try.
-            if let Some(udp) = self.sources[&id].endpoint.direct_udp {
+            if let Some(udp) = self.sources[&id]
+                .endpoint
+                .direct_udp
+                .filter(|_| promoted.is_none())
+            {
                 let ok = self.config.reachable && self.config.ours.udp_port != 0;
                 let ours = &self.config.ours;
                 let req = UdpPacket::DirectCallbackReq {
@@ -4017,7 +4328,7 @@ impl DownloadQueue {
                 .endpoint
                 .low_id
                 .filter(|_| !(s.server_route_failed && s.endpoint.buddy.is_some()));
-            if let Some(low_id) = server_route {
+            if let Some(low_id) = server_route.filter(|_| promoted.is_none()) {
                 let ours = self.config.ours.id;
                 let we_low = ours != 0 && ours < 0x0100_0000;
                 // Only on the server that gave the ID.
@@ -4033,9 +4344,25 @@ impl DownloadQueue {
                     .filter(|srv| on_its_server.is_none() && self.keeps_low_id_of(*srv))
                     .filter(|srv| self.config.foreign_servers.contains(srv))
                     .filter(|_| low_id & 1 == 1);
+                // `ShouldRequestIPv6Callback`: first in a LowID-to-LowID
+                // round, not again when its IPv4 steps come due; not to a
+                // source whose IPv6 is on our network while LAN addresses
+                // are filtered: it would refuse to dial us there (#2867).
+                let on_our_net = self.config.filter_lan
+                    && self.sources[&id]
+                        .hello
+                        .as_ref()
+                        .and_then(|h| h.ipv6)
+                        .zip(self.config.ours.ipv6)
+                        .is_some_and(|(a, b)| a.octets()[..8] == b.octets()[..8]);
+                let v6_callback = we_low
+                    && self.config.ipv6_callback
+                    && !self.v6_callback_refused
+                    && !self.v6_callback_declined.contains(&low_id)
+                    && !on_our_net;
                 let s = self.sources.get_mut(&id).unwrap();
                 s.last_asked = Some(now);
-                s.retry_at = None;
+                let steps_due = s.retry_at.take().is_some();
                 if let Some(server) = foreign {
                     out.push(Action::Report(Report::CrossServerRequest {
                         low_id,
@@ -4047,6 +4374,13 @@ impl DownloadQueue {
                     continue;
                 }
                 match on_its_server {
+                    Some((_, punch)) if v6_callback && !steps_due => {
+                        out.push(Action::Report(Report::Ipv6CallbackRequest { low_id }));
+                        s.set_route(contact_route::SERVER_CALLBACK | contact_route::IPV6, now);
+                        if punch {
+                            s.retry_at = Some(now + IPV6_CALLBACK_ANSWER);
+                        }
+                    }
                     Some(_) if ours >= 0x0100_0000 => {
                         out.push(Action::Report(Report::CallbackRequest { low_id }));
                         s.set_route(contact_route::SERVER_CALLBACK, now);
@@ -4065,7 +4399,11 @@ impl DownloadQueue {
             }
             // A firewalled source: ask its buddy to have it connect to us
             // (`DS_WAITCALLBACKKAD`), unless we cannot be reached either.
-            if let Some(route) = self.sources[&id].endpoint.buddy {
+            if let Some(route) = self.sources[&id]
+                .endpoint
+                .buddy
+                .filter(|_| promoted.is_none())
+            {
                 let reachable = self.config.reachable;
                 let natt = self.config.natt_transports;
                 let s = self.sources.get_mut(&id).unwrap();
@@ -4200,15 +4538,17 @@ impl DownloadQueue {
             let conn = self.id();
             let s = self.sources.get_mut(&id).unwrap();
             s.conn = Some(conn);
+            s.v6_dial = promoted.is_some();
             self.asked_file.insert(s.endpoint.addr, s.file);
             s.state = SourceState::Connecting;
             s.last_asked = Some(now);
             s.udp_pending = false;
             s.set_route(contact_route::DIAL, now);
             let ep = s.endpoint;
+            let dial_at = promoted.unwrap_or(ep.addr);
             s.connection = connection_route::DIAL
                 | if ep.utp { connection_route::UTP } else { 0 }
-                | if ep.addr.is_ipv6() {
+                | if dial_at.is_ipv6() {
                     connection_route::IPV6
                 } else {
                     0
@@ -4233,7 +4573,7 @@ impl DownloadQueue {
             } else {
                 Action::Connect {
                     conn,
-                    addr: ep.addr,
+                    addr: dial_at,
                     obfuscate_for,
                 }
             });
@@ -4353,6 +4693,20 @@ impl DownloadQueue {
                     if let Some(agreed) = self.public_ip_votes.add(from, ip, self.config.ours.id) {
                         self.config.our_public_ip = Some(agreed);
                         out.push(Action::Report(Report::PublicIpAgreed(agreed)));
+                    }
+                }
+            }
+            // `OP_CHANGE_CLIENT_IP` (aMule-org #1851): a new global IPv6
+            // replaces the one its hello advertised; anything else leaves
+            // it.
+            Ok(PeerPacket::ChangeClientIp(ip)) => {
+                let any = self.config.ipv6_any_scope;
+                let v6 = ip.filter(|v6| any || is_global_ipv6(*v6));
+                if let (Some(v6), Some(id)) = (v6, self.source_of(conn)) {
+                    let s = self.sources.get_mut(&id).unwrap();
+                    if let Some(h) = s.hello.as_mut().filter(|h| h.ipv6 != Some(v6)) {
+                        h.ipv6 = Some(v6);
+                        s.v6_unanswered = false;
                     }
                 }
             }
@@ -4828,6 +5182,7 @@ impl DownloadQueue {
                         _ => s.endpoint.buddy = None,
                     }
                     s.endpoint.user_hash.get_or_insert(h.user_hash);
+                    s.v6_dial = false;
                     s.hello = Some(h.clone());
                     start_ident = self.config.identity.is_some();
                     // No public IP from our ID, the server or Kad: an IPv4
@@ -5148,6 +5503,20 @@ impl DownloadQueue {
             }
         }
         let never_connected = s.state == SourceState::Connecting;
+        // Its advertised IPv6 never brought a hello: the source is kept
+        // and dialled at once at the address it is known by, and there
+        // from now on (aMule-org #1872, #1938).
+        if std::mem::take(&mut s.v6_dial)
+            && !matches!(
+                reason,
+                Some(CloseReason::NoSuchFile | CloseReason::Protocol(_))
+            )
+        {
+            s.v6_unanswered = true;
+            s.state = SourceState::Idle;
+            s.retry_at = Some(now);
+            return;
+        }
         match reason {
             Some(CloseReason::NoSuchFile) => {
                 self.drop_source(id, "does not have the file", Dead::File, now, out)

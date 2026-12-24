@@ -299,7 +299,18 @@ pub struct ServerDescription {
     pub description: Option<String>,
     pub dyn_ip: Option<String>,
     pub version: Option<String>,
+    /// `ST_IPV6`: the server's own IPv6, a global unicast address only
+    /// (aMule-org #3049: the only answer that names it to clients of
+    /// other servers).
+    pub ipv6: Option<std::net::Ipv6Addr>,
+    /// `ST_NATT_IPV6`'s bits (0 when absent); `0x04` the server takes a
+    /// cross-server NAT callback over IPv6 (`NATT_IPV6_FOREIGN`).
+    pub natt_ipv6: u8,
 }
+
+/// `NATT_IPV6_FOREIGN`: `ST_NATT_IPV6`'s bit for a cross-server NAT
+/// callback over IPv6 (ed2k-server 0.9.92).
+pub const NATT_IPV6_FOREIGN: u8 = 0x04;
 
 /// `OP_SERVER_DESC_RES` (decrypted), old (two strings, read as aMule and
 /// eMule read them: the description, then the name) or new
@@ -334,6 +345,10 @@ pub fn parse_desc_answer(datagram: &[u8], challenge: u32) -> Option<ServerDescri
                 Some(ServerTag::Version) => {
                     d.version =
                         text.or_else(|| t.as_int().map(|v| format!("{}.{}", v >> 16, v & 0xFFFF)))
+                }
+                Some(ServerTag::NattIpv6) => d.natt_ipv6 = t.as_int().unwrap_or(0) as u8,
+                Some(ServerTag::Ipv6) => {
+                    d.ipv6 = crate::packets::ident_ipv6(std::slice::from_ref(&t)).server_ipv6
                 }
                 _ => {}
             }

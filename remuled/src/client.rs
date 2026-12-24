@@ -1392,6 +1392,67 @@ fn server_crypt_ip(
     public_ip.filter(|_| c.obfuscation.supported())
 }
 
+/// A step of a cross-server callback over IPv6 (aMule-org #3049), done:
+/// the description asked for, the key ping sent, or the request, keyed
+/// with the server's key for our /64, to its IPv6 obfuscation port.
+#[allow(clippy::too_many_arguments)]
+async fn cross_v6_step(
+    step: crate::cross_server_v6::Step,
+    c: &ClientConfig,
+    p: &crate::udp_port::UdpPort,
+    stats: &mut crate::server_stats::ServerStats,
+    list: &ServerList,
+    server_udp: Option<&crate::server_udp::ServerUdp>,
+    natt: &mut crate::natt::HolePunch,
+    (utp, quic): (
+        Option<&remule_net::utp::UtpCarrier>,
+        Option<&remule_net::quic::QuicCarrier>,
+    ),
+    public_ip: Option<std::net::Ipv4Addr>,
+    now: Instant,
+) {
+    use crate::cross_server_v6::Step;
+    match step {
+        Step::Describe(server) => {
+            let o = stats.ask_description(server, now, list, &mut rand::thread_rng());
+            if let (Some(crate::server_stats::Out::Packet { server, packet }), Some(u)) =
+                (o, server_udp)
+            {
+                u.send(&packet, &server, server_crypt_ip(c, public_ip))
+                    .await;
+            }
+        }
+        Step::KeyPing { to, bytes, .. } => {
+            debug!("Asking {to} for its key for our /64");
+            p.send_v6(&bytes, to, None, false).await;
+        }
+        Step::Request {
+            server,
+            low_id,
+            hash,
+            to,
+            key,
+        } => {
+            // The same bytes, always with our user hash: the server
+            // refuses the request without.
+            let ours = c.obfuscation.connect_options();
+            let plain = crate::cross_server::request_bytes(low_id, ours & 0x07, Some(c.user_hash));
+            let bytes = ed2k_crypto::udp::encrypt_server(&plain, key, &mut rand::thread_rng());
+            open_natt(utp, quic, crate::natt::OPEN_AFTER_CALLBACK_REQUEST);
+            if p.send_v6(&bytes, to, None, false).await {
+                // Its own attempt, beside the IPv4 one's.
+                let peer = hash.map_or(
+                    crate::natt_stats::Peer::LowId(low_id),
+                    crate::natt_stats::Peer::User,
+                );
+                natt.stats
+                    .attempt(crate::natt_stats::Path::NatCallback, peer, now);
+                debug!("cross-server callback over IPv6 asked of {server} at {to} for {low_id}");
+            }
+        }
+    }
+}
+
 /// What the status pings want done: sent, or a dead server dropped.
 async fn stats_out(
     u: &crate::server_udp::ServerUdp,
@@ -2245,6 +2306,9 @@ pub async fn run(
                         natt.new_session();
                         if let Some((a, _)) = server_since {
                             natt.cross.forget_server(a);
+                            if let SocketAddr::V4(a) = a {
+                                natt.cross_v6.forget_server(a);
+                            }
                         }
                         // Each login renews our IPv6 pinholes at once
                         // (aMule-org #2722).
@@ -2294,11 +2358,33 @@ pub async fn run(
                         if remule_core::download_queue::is_global_ipv6(*from6.ip()) {
                             let _ = cmd.send(Command::Udp6 { from: from6, datagram: plain });
                         }
+                    } else if obfuscated && plain.get(..2) == Some(&[ed2k_types::Protocol::Edonkey as u8, ed2k_types::ed2k::server_udp::Opcode::NatCallbackRequestedUdp as u8][..]) {
+                        // Another server's answer to our cross-server
+                        // callback request over IPv6 (aMule-org #3049).
+                        match natt.cross_v6_answer(from6, &plain[2..], now) {
+                            Some(a) if !rendezvous_refused(&c, a.udp, now) => {
+                                debug!("[{:>5}s] cross-server callback over IPv6 from {}: {} at {}", start.elapsed().as_secs(), a.server, a.low_id, a.udp);
+                                natt.expect_cross(a.udp, a.hash, a.crypt, now);
+                                if let Some(u) = &utp {
+                                    expect_natt(Some(u), quic.as_deref(), a.udp, Some(a.hash));
+                                    if a.crypt & 0x01 != 0 {
+                                        u.key(a.udp, a.hash);
+                                    }
+                                }
+                                let _ = cmd.send(Command::CrossServerDial { server: a.server, low_id: a.low_id, udp: a.udp, hash: a.hash, crypt: Some(a.crypt) });
+                            }
+                            Some(a) => debug!("cross-server callback over IPv6 to {}: refused address", a.udp),
+                            None => {}
+                        }
                     } else if plain.first() == Some(&(ed2k_types::Protocol::Edonkey as u8)) {
                         // Our connected server's status over IPv6.
                         let connected = match (&server, server_since) { (Some(_), Some((SocketAddr::V4(a), _))) => Some(a), _ => None };
                         if server_stats.ipv6_datagram(from6, &plain, obfuscated, connected, p.natt_source_v6(), now, &mut server_list) {
                             p.expect_v6_crypt_answer(server_stats.v6_crypt_in_flight());
+                        } else if obfuscated && natt.cross_v6.key_answer(from6, &plain, p.natt_source_v6(), now) {
+                            // Another server's key for our /64.
+                            p.expect_v6_key_pings(natt.cross_v6.pings());
+                            p.set_server_keys_v6(natt.cross_v6.answer_keys());
                         }
                     } else if plain == [0xC5, ed2k_types::ed2k::client_udp::Opcode::HolePunch as u8] {
                         natt.punched(from, now);
@@ -3249,6 +3335,11 @@ pub async fn run(
                             let peer = user_hash.map_or(crate::natt_stats::Peer::LowId(*low_id), crate::natt_stats::Peer::User);
                             natt.stats.attempt(crate::natt_stats::Path::NatCallback, peer, now);
                             debug!("[{:>5}s] cross-server callback asked of {at} for {low_id}", start.elapsed().as_secs());
+                            // LowID to LowID: over IPv6 too if this brings no
+                            // stream (aMule-org #3049).
+                            if our_id != 0 && our_id < 0x0100_0000 {
+                                natt.cross_v6.ipv4_sent(*at, *low_id, *user_hash, now);
+                            }
                         }
                         // Paced or capped: asked again in 30 s.
                         Some(_) if crate::cross_server::crypt_allows(ours, theirs) => {
@@ -3266,6 +3357,7 @@ pub async fn run(
                 // copies of the request.
                 if let Report::LowIdConnected { low_id } = &r {
                     natt.callback.answered(*low_id);
+                    natt.cross_v6.connected(*low_id);
                     natt.stats.low_id_connected(*low_id, Instant::now());
                 }
                 // A uTP stream up: its punches and dial-back are over.
@@ -3506,10 +3598,14 @@ pub async fn run(
                         // `ExpectNatTPeer`: the address the server saw our UDP
                         // at keys datagrams to this peer (none: no fresh view).
                         key_ips.set_login_ip(public_ip);
-                        match i.own_udp {
-                            Some(own) => key_ips.learn(i.peer_ip, *own.ip(), now),
-                            None => key_ips.forget(i.peer_ip),
+                        match crate::natt::own_view(&i) {
+                            crate::natt::OwnView::Learn(own) => key_ips.learn(i.peer_ip, own, now),
+                            crate::natt::OwnView::Keep => {}
+                            crate::natt::OwnView::Forget => key_ips.forget(i.peer_ip),
                         }
+                        // A wake for a client of another server over IPv6:
+                        // a cross-server NAT callback, not a hole punch.
+                        let wake = i.peer_id == Some(crate::natt::FOREIGN_WAKE_PEER_ID);
                         // An IPv6 endpoint is taken only where we can pin and
                         // key IPv6 NAT-T and run a transport over it (uTP
                         // too since aMule-org #2963).
@@ -3530,15 +3626,17 @@ pub async fn run(
                         {
                             use crate::natt_stats::{Path, Peer};
                             let first = Peer::Ip(udp.ip());
-                            natt.stats.attempt(Path::ServerPunch, first, now);
+                            natt.stats.attempt(if wake { Path::NatCallback } else { Path::ServerPunch }, first, now);
                             if let Some(v6) = udp6 {
                                 natt.stats.alias(first, Peer::Ip(v6.ip()), now);
                             }
                         }
                         // A stream either endpoint opens is the hole punch
-                        // (aMule-org #2975).
+                        // (aMule-org #2975), or the cross-server callback
+                        // that woke us.
                         for at in std::iter::once(udp).chain(udp6) {
-                            let route = remule_core::download_queue::connection_route::SERVER_HOLE_PUNCH;
+                            use remule_core::download_queue::connection_route as cr;
+                            let route = if wake { cr::FOREIGN_SERVER_CALLBACK } else { cr::SERVER_HOLE_PUNCH };
                             let _ = cmd.send(Command::NattRoute { peer: at.ip(), route });
                         }
                         if let Some(u) = &utp {
@@ -5276,6 +5374,21 @@ pub async fn run(
                     if let Some(ask) = ask {
                         send_v6_status(p, &server_stats, ask).await;
                     }
+                }
+                // The cross-server callbacks over IPv6 due (aMule-org #3049).
+                if let Some(p) = &udp_port {
+                    let steps = natt.cross_v6.steps(
+                        now,
+                        |a| server_stats.v6_offer(a),
+                        p.natt_source_v6(),
+                        |ip| !c.ip_filter.as_ref().is_some_and(|f| f.blocks_server(ip)),
+                        &mut rand::thread_rng(),
+                    );
+                    for step in steps {
+                        cross_v6_step(step, &c, p, &mut server_stats, &server_list, server_udp.as_ref(), &mut natt, (utp.as_deref(), quic.as_deref()), public_ip, now).await;
+                    }
+                    p.expect_v6_key_pings(natt.cross_v6.pings());
+                    p.set_server_keys_v6(natt.cross_v6.answer_keys());
                 }
                 let capable = crypt_capable_servers(c.obfuscate_given_ports, &server_list, connector.servers());
                 connector.set_crypt_capable(capable);

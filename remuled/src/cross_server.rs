@@ -150,7 +150,31 @@ impl CrossServer {
         let (Some(udp), Some(hash), Some(crypt)) = (f.endpoint(), f.user_hash, f.crypt) else {
             return None;
         };
-        let k = (server, f.requester_id);
+        self.take(
+            server,
+            f.requester_id,
+            hash,
+            crypt,
+            SocketAddr::V4(udp),
+            action,
+            now,
+        )
+    }
+
+    /// An answer's checks past its form: pending, with the hash source
+    /// exchange gave; the target then rests.
+    #[allow(clippy::too_many_arguments)]
+    pub fn take(
+        &mut self,
+        server: SocketAddr,
+        low_id: u32,
+        hash: Md4Hash,
+        crypt: u8,
+        udp: SocketAddr,
+        action: impl FnOnce() -> bool,
+        now: Instant,
+    ) -> Option<Answer> {
+        let k = (server, low_id);
         let p = self.pending.get(&k)?;
         if p.hash.is_some_and(|h| h != hash) || !action() {
             return None;
@@ -159,8 +183,8 @@ impl CrossServer {
         self.cooldown.insert(k, now);
         Some(Answer {
             server,
-            low_id: f.requester_id,
-            udp: SocketAddr::V4(udp),
+            low_id,
+            udp,
             hash,
             crypt,
         })

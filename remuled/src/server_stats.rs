@@ -119,7 +119,19 @@ pub struct ServerStats {
     /// When the IPv6 status was last asked for the /64 key, and of which
     /// server (`m_lastIPv6StatusReaskMs`).
     v6_reasked: Option<(SocketAddrV4, Instant)>,
+    /// What each server's last description offered for a cross-server NAT
+    /// callback over IPv6 (aMule-org #3049): its `ST_IPV6` and
+    /// `ST_NATT_IPV6`, kept until the next description, never written to
+    /// `server.met`.
+    v6_offers: HashMap<SocketAddrV4, (std::net::Ipv6Addr, u8)>,
+    /// When a description was last asked of a server for that
+    /// (`ServerUDPIPv6::NextDescriptionStep`).
+    desc_asked: HashMap<SocketAddrV4, Instant>,
 }
+
+/// A server is asked for its description for an IPv6 offer at most this
+/// often.
+pub const DESC_ASK_EVERY: Duration = Duration::from_secs(10 * 60);
 
 /// `kIPv6ObfuscatedRoundWindowMs`: the crypt ping over IPv6 gets the IPv4
 /// one's 20 s before the plain request follows.
@@ -778,7 +790,50 @@ impl ServerStats {
         if let Some(t) = d.version {
             e.version = t;
         }
+        match d.ipv6 {
+            Some(ip) => {
+                self.v6_offers.insert(addr, (ip, d.natt_ipv6));
+            }
+            None => {
+                self.v6_offers.remove(&addr);
+            }
+        }
         list.mark_changed();
+    }
+
+    /// The IPv6 `server`'s last description named, with its `ST_NATT_IPV6`
+    /// bits (aMule-org #3049).
+    pub fn v6_offer(&self, server: SocketAddrV4) -> Option<(std::net::Ipv6Addr, u8)> {
+        self.v6_offers.get(&server).copied()
+    }
+
+    /// `NextDescriptionStep` (aMule-org #3049): a source of `server` needs
+    /// its IPv6 offer and no description named one yet, so it is asked for
+    /// its description now, at most every [`DESC_ASK_EVERY`]; a status
+    /// answer may be hours away after a restart.
+    pub fn ask_description<R: Rng + ?Sized>(
+        &mut self,
+        server: SocketAddrV4,
+        now: Instant,
+        list: &ServerList,
+        rng: &mut R,
+    ) -> Option<Out> {
+        if self
+            .desc_asked
+            .get(&server)
+            .is_some_and(|t| now.saturating_duration_since(*t) < DESC_ASK_EVERY)
+        {
+            return None;
+        }
+        let e = list.entries().iter().find(|e| addr_of(e) == Some(server))?;
+        self.desc_asked.insert(server, now);
+        let c = udp::desc_challenge(rng);
+        self.state.entry(server).or_default().desc_challenge = c;
+        debug!("Asking {server} for its description, for its IPv6 offer");
+        Some(Out::Packet {
+            server: e.clone(),
+            packet: udp::desc_request(c),
+        })
     }
 }
 

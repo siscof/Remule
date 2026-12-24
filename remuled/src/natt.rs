@@ -644,6 +644,9 @@ pub struct HolePunch {
     pub kad: crate::kad_rendezvous::KadRendezvous,
     /// Our cross-server callback requests, to servers other than ours.
     pub cross: crate::cross_server::CrossServer,
+    /// The same requests over IPv6, when the IPv4 one brings no stream
+    /// (aMule-org #3049).
+    pub cross_v6: crate::cross_server_v6::CrossServerV6,
     /// The IPv6 handoffs we owe Kad rendezvous requesters.
     pub handoffs: Handoffs,
     /// The session's attempts and successes (aMule-org #2228, #2765).
@@ -656,6 +659,32 @@ pub struct HolePunch {
     /// its punches can go keyed (`IPv4PunchRefusalOf`, aMule-org #2943).
     pub require: bool,
     pub v4_key_ip: bool,
+}
+
+/// `NatServerHolePunch::kForeignWakePeerId`: the peer ID of a `0x61` that
+/// wakes us for a cross-server NAT callback over IPv6, which no client has
+/// (aMule-org #3049).
+pub const FOREIGN_WAKE_PEER_ID: u32 = 0xFFFF_FFFF;
+
+/// What a `0x61` says of the address the server saw our UDP at, which keys
+/// datagrams to its peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnView {
+    Learn(std::net::Ipv4Addr),
+    /// An IPv6-only frame with zeros for our endpoint: it says nothing
+    /// about our IPv4, so the one we know stays (aMule-org #3049).
+    Keep,
+    /// No fresh view of it.
+    Forget,
+}
+
+/// [`OwnView`] of a `0x61`.
+pub fn own_view(i: &HolePunchInfo) -> OwnView {
+    match i.own_udp {
+        Some(own) if !own.ip().is_unspecified() => OwnView::Learn(*own.ip()),
+        _ if i.peer_udp().is_none() && i.peer_udp6.is_some() => OwnView::Keep,
+        _ => OwnView::Forget,
+    }
 }
 
 /// The IPv6 dial of a dual-stack `0x61` waits this long on the IPv4 one.
@@ -712,6 +741,7 @@ impl HolePunch {
             direct_minute: std::mem::take(&mut self.direct_minute),
             kad: std::mem::take(&mut self.kad),
             cross: std::mem::take(&mut self.cross),
+            cross_v6: std::mem::take(&mut self.cross_v6),
             handoffs: std::mem::take(&mut self.handoffs),
             v6: self.v6,
             ..HolePunch::default()
@@ -1365,6 +1395,20 @@ impl HolePunch {
         )
     }
 
+    /// A cross-server answer over IPv6
+    /// ([`crate::cross_server_v6::CrossServerV6::answer`]), spending a
+    /// server action only once it would be taken.
+    pub fn cross_v6_answer(
+        &mut self,
+        from: std::net::SocketAddrV6,
+        d: &[u8],
+        now: Instant,
+    ) -> Option<crate::cross_server::Answer> {
+        let actions = &mut self.actions;
+        self.cross_v6
+            .answer(from, d, || actions.take(ACTIONS_PER_MINUTE, now), now)
+    }
+
     /// The cross-server callback's target (NAT_T_Protocol.md, target): a
     /// client of another server will dial us; its endpoint is punched,
     /// keyed with the wake's hash when it carries one, plain otherwise,
@@ -1611,6 +1655,31 @@ mod tests {
             own_udp: None,
             peer_udp6: None,
         }
+    }
+
+    /// Our endpoint as the server saw it: learnt, forgotten without a fresh
+    /// view, and left alone by an IPv6-only frame with zeros for it, which
+    /// says nothing about our IPv4 (aMule-org #3049).
+    #[test]
+    fn an_ipv6_only_frame_keeps_our_ipv4_view() {
+        let zero = Some(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+        let ours = Ipv4Addr::new(203, 0, 113, 4);
+        let mut i = info(1, Some(9), 4672);
+        i.own_udp = Some(SocketAddrV4::new(ours, 4672));
+        assert_eq!(own_view(&i), OwnView::Learn(ours));
+        i.own_udp = None;
+        assert_eq!(own_view(&i), OwnView::Forget);
+        i.own_udp = zero;
+        assert_eq!(
+            own_view(&i),
+            OwnView::Forget,
+            "an IPv4 peer without our endpoint"
+        );
+        let mut wake = info(1, Some(FOREIGN_WAKE_PEER_ID), 0);
+        wake.peer_ip = Ipv4Addr::UNSPECIFIED;
+        wake.own_udp = zero;
+        wake.peer_udp6 = Some("[2a00:db8::5]:4672".parse().unwrap());
+        assert_eq!(own_view(&wake), OwnView::Keep);
     }
 
     fn at(port: u16) -> SocketAddr {

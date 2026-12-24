@@ -282,9 +282,17 @@ impl rustls::client::danger::ServerCertVerifier for NoChain {
     }
 }
 
+/// The stream and connection flow-control windows, and the data sent
+/// unacknowledged: aMule-org #2606 lets ngtcp2 grow them to 8 MiB, so one
+/// stream is not held to 256 KiB a round trip.
+pub const FLOW_WINDOW: u32 = 8 * 1024 * 1024;
+
 fn transport() -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
-    t.max_concurrent_bidi_streams(1u32.into())
+    t.stream_receive_window(FLOW_WINDOW.into())
+        .receive_window(FLOW_WINDOW.into())
+        .send_window(u64::from(FLOW_WINDOW))
+        .max_concurrent_bidi_streams(1u32.into())
         .max_concurrent_uni_streams(0u32.into())
         .max_idle_timeout(Some(IDLE_TIMEOUT.try_into().expect("small")))
         .keep_alive_interval(Some(KEEP_ALIVE))
@@ -705,6 +713,11 @@ impl QuicCarrier {
     /// A stream to the peer `peer` at `at`: the handshake within 10 s, then
     /// its proof, which must name `peer`.
     pub async fn dial(&self, at: SocketAddr, peer: Md4Hash) -> std::io::Result<QuicStream> {
+        // A full table refuses the dial before it takes a slot, which an
+        // accept would need (aMule-org #2204).
+        if self.endpoint.open_connections() >= MAX_CONNECTIONS {
+            return Err(std::io::Error::other("the QUIC connection table is full"));
+        }
         self.know(at.ip());
         // Resent while unanswered, the resends ended however the
         // handshake does, a dropped dial included.

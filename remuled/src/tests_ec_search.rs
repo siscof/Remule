@@ -2535,3 +2535,30 @@ fn a_search_result_keeps_a_category_past_255() {
     assert_eq!(todo.len(), 1);
     assert_eq!(todo[0].category, 257);
 }
+
+/// A search by ID that was started and stopped is finished, not idle,
+/// even with no results kept (aMule-org #1112); one never started is
+/// idle; the ID-less, legacy reply keeps the scalar state.
+#[test]
+fn a_stopped_search_by_id_is_finished_whatever_it_kept() {
+    let t0 = Instant::now();
+    let fresh = SearchList::default();
+    assert_eq!(fresh.lifecycle_by_id(), Lifecycle::Idle);
+    assert_eq!(fresh.percent_by_id(t0), 0);
+    let mut list = SearchList::default();
+    local(&mut list, t0);
+    list.stop();
+    assert!(list.results().is_empty());
+    assert_eq!(list.lifecycle(), Lifecycle::Idle);
+    assert_eq!(list.lifecycle_by_id(), Lifecycle::Finished);
+    assert_eq!(list.percent_by_id(t0), 100);
+    assert_eq!(list.bar_status_by_id(t0), 0xffff);
+    let mut kad = SearchList::default();
+    let plan = kad
+        .plan(Kind::Kad, &SearchParams::new("film"), KAD)
+        .unwrap();
+    kad.begin(&plan, Some(3), t0);
+    kad.stop();
+    assert_eq!(kad.lifecycle_by_id(), Lifecycle::Finished);
+    assert_eq!(kad.bar_status_by_id(t0), 0xfffe);
+}

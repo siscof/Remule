@@ -391,6 +391,11 @@ fn clients_and_source_origins_are_counted() {
     let x = find(&t, "source_exchange").unwrap();
     assert_eq!(labels(x).len(), 10);
     assert_eq!(labels(x)[0], "Requests Received: %s");
+    // aMule-org #2477: the IPv6 figures.
+    let v6 = find(&t, "ipv6").unwrap();
+    assert_eq!(labels(v6).len(), 7);
+    assert_eq!(labels(v6)[0], "Connections Dialled: %s");
+    assert_eq!(val(find(&t, "ipv6_dials").unwrap()).as_int(), 0);
     // aMule-org #2491: and how sources were reached past a failed route.
     let r = find(&t, "source_routes").unwrap();
     assert_eq!(labels(r).len(), 4);

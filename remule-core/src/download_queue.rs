@@ -1461,6 +1461,8 @@ pub struct QueueStats {
     pub gained_origin: u64,
     /// The source requests peers sent us this session.
     pub sx: SxStats,
+    /// IPv6 dials, hellos and server sources (aMule-org #2477).
+    pub ipv6: Ipv6Stats,
     /// How sources were reached when a contact route failed, and what
     /// copies merged in brought (aMule-org #2491).
     pub routes: RouteStats,
@@ -1484,6 +1486,27 @@ pub struct RouteStats {
     pub merge_took_route: u64,
     /// Copies whose other buddy was kept only as a fallback.
     pub merge_kept_fallback: u64,
+}
+
+/// The session's IPv6 figures under Diagnostics, `IPv6 (Session)`
+/// (aMule-org #2477).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Ipv6Stats {
+    /// TCP dials to a peer's IPv6 address.
+    pub dials: u64,
+    /// Of those, the ones whose hellos completed.
+    pub dials_answered: u64,
+    /// And the ones that closed before.
+    pub dials_unanswered: u64,
+    /// Inbound hellos over IPv6 from outside our /48: the proof we are
+    /// reachable.
+    pub inbound_hellos: u64,
+    /// Hellos with an IPv6 address (`CT_MOD_IP_V6`).
+    pub hellos_with_address: u64,
+    /// IPv6 source records from servers taken, and dropped as unusable or
+    /// IP-filtered.
+    pub server_sources_accepted: u64,
+    pub server_sources_ignored: u64,
 }
 
 /// The source requests peers sent us, and what they got (aMule-org #2500,
@@ -1530,6 +1553,8 @@ pub struct DownloadQueue {
     gained_origin: u64,
     /// [`QueueStats::sx`].
     sx: SxStats,
+    /// IPv6 dials, hellos and server sources this session.
+    pub ipv6_stats: Ipv6Stats,
     /// [`QueueStats::routes`].
     routes: RouteStats,
     /// When each peer last had its source request answered or refused as
@@ -1658,6 +1683,7 @@ impl DownloadQueue {
             ip_asked: Default::default(),
             gained_origin: 0,
             sx: SxStats::default(),
+            ipv6_stats: Ipv6Stats::default(),
             routes: RouteStats::default(),
             crypt_reasks: Vec::new(),
             src_requests: HashMap::new(),
@@ -3145,6 +3171,7 @@ impl DownloadQueue {
             by_origin,
             gained_origin: self.gained_origin,
             sx: self.sx,
+            ipv6: self.ipv6_stats,
             routes: self.routes,
             traffic_down: self.traffic,
             traffic_up: Default::default(),
@@ -3179,7 +3206,14 @@ impl DownloadQueue {
         now: Instant,
     ) -> Vec<Action> {
         let mut out = Vec::new();
-        self.add_source_into(file, ep, origin, now, &mut out);
+        let taken = self.add_source_into(file, ep, origin, now, &mut out);
+        if origin == Origin::Server && ep.addr.is_ipv6() {
+            if taken {
+                self.ipv6_stats.server_sources_accepted += 1;
+            } else {
+                self.ipv6_stats.server_sources_ignored += 1;
+            }
+        }
         out
     }
 

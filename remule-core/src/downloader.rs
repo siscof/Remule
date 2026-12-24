@@ -998,6 +998,8 @@ pub async fn run_with(
     let mut natt_routes: HashMap<IpAddr, (u8, Instant)> = HashMap::new();
     // Our uTP dials not yet up, to report when they are.
     let mut utp_conns: std::collections::HashSet<ConnId> = Default::default();
+    // Our TCP dials to an IPv6 address whose hellos are not done yet.
+    let mut v6_dialing: std::collections::HashSet<ConnId> = Default::default();
     let (net_tx, mut net_rx) = mpsc::unbounded_channel();
     let mut conns: HashMap<ConnId, ConnHandle> = HashMap::new();
     let mut conn_cfg = ConnConfig::new(config.bandwidth.clone());
@@ -1117,11 +1119,16 @@ pub async fn run_with(
                     }
                     NetEvent::Closed(c) => {
                         utp_conns.remove(c);
+                        if v6_dialing.remove(c) {
+                            queue.ipv6_stats.dials_unanswered += 1;
+                        }
                     }
                     _ => {}
                 }
                 if let NetEvent::Packet(c, p) = &ev {
                     let peer = peer_addrs.get(c).copied().or_else(|| queue.conn_peer(*c));
+                    let our = queue.config().ours.ipv6;
+                    count_ipv6_hello(&mut queue.ipv6_stats, p, peer, our, v6_dialing.remove(c));
                     if let Some(r) = ipv6_hello(p, peer) {
                         let _ = reports.send(r);
                     }
@@ -1937,6 +1944,7 @@ pub async fn run_with(
             }
             a => Some(a),
         });
+        let mut v6_dials = 0;
         for a in actions {
             match a {
                 Action::Connect {
@@ -1952,6 +1960,10 @@ pub async fn run_with(
                         None => Handshake::Plain,
                     };
                     peer_addrs.insert(conn, addr);
+                    if addr.is_ipv6() {
+                        v6_dials += 1;
+                        v6_dialing.insert(conn);
+                    }
                     spawn(
                         conn,
                         How::Outgoing(addr, hs, config.egress.clone()),
@@ -2039,6 +2051,7 @@ pub async fn run_with(
                 }
             }
         }
+        queue.ipv6_stats.dials += v6_dials;
         if uploader.is_none()
             && config.stop_when_done
             && queue.files().next().is_some()
@@ -2258,6 +2271,41 @@ pub fn mod_misc_options(our_id: u32, reachable: bool, natt: u8) -> Option<u32> {
         0
     });
     (bits != 0 && our_id < 0x0100_0000 && (low || !reachable)).then_some(bits)
+}
+
+/// Count a hello in the IPv6 figures (aMule-org #2477): one with an IPv6
+/// address (`CT_MOD_IP_V6`), an inbound one over IPv6 from outside our
+/// /48, and the hello answer to an IPv6 dial of ours (`dialled`).
+fn count_ipv6_hello(
+    stats: &mut crate::download_queue::Ipv6Stats,
+    p: &Packet,
+    from: Option<SocketAddr>,
+    our: Option<std::net::Ipv6Addr>,
+    dialled: bool,
+) {
+    let is_hello = p.protocol == u8::from(Protocol::Edonkey)
+        && (p.opcode == u8::from(ed2k_types::ed2k::client_tcp::Standard::Hello)
+            || p.opcode == u8::from(ed2k_types::ed2k::client_tcp::Standard::HelloAnswer));
+    if !is_hello {
+        return;
+    }
+    let (h, inbound) = match PeerPacket::parse(p.clone(), Default::default()) {
+        Ok(PeerPacket::Hello(h)) => (h, true),
+        Ok(PeerPacket::HelloAnswer(h)) => (h, false),
+        _ => return,
+    };
+    if h.ipv6.is_some() {
+        stats.hellos_with_address += 1;
+    }
+    if dialled && !inbound {
+        stats.dials_answered += 1;
+    }
+    if let (true, Some(SocketAddr::V6(a))) = (inbound, from) {
+        let outside = our.is_none_or(|o| o.octets()[..6] != a.ip().octets()[..6]);
+        if a.ip().to_ipv4_mapped().is_none() && outside {
+            stats.inbound_hellos += 1;
+        }
+    }
 }
 
 /// [`Report::Ipv6Hello`] for a hello (inbound) or a hello answer (to our

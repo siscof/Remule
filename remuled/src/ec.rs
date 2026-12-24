@@ -249,6 +249,8 @@ pub struct Status {
     pub sources_gained_origin: u64,
     /// The source requests peers sent us (aMule-org #2500).
     pub source_exchange: remule_core::download_queue::SxStats,
+    /// IPv6 dials, hellos and server sources (aMule-org #2477).
+    pub ipv6_stats: remule_core::download_queue::Ipv6Stats,
     /// How sources were reached past a failed route (aMule-org #2491).
     pub source_routes: remule_core::download_queue::RouteStats,
     /// The session's payload by connection, each way (aMule-org #2957).

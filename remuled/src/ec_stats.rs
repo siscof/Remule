@@ -73,6 +73,8 @@ pub struct TreeData {
     pub sources_gained_origin: u64,
     /// The source requests peers sent us (aMule-org #2500).
     pub source_exchange: remule_core::download_queue::SxStats,
+    /// IPv6 dials, hellos and server sources (aMule-org #2477).
+    pub ipv6_stats: remule_core::download_queue::Ipv6Stats,
     /// What we published (aMule-org #2500).
     pub publishing: remule_core::publish::PublishStats,
     /// How sources were reached past a failed route (aMule-org #2491).
@@ -1204,6 +1206,45 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
         routes.children.push(ids.node(label, Some(key), counter(n)));
     }
     diagnostics.children.push(routes);
+    // `IPv6 (Session)` (aMule-org #2477), English only like the rest.
+    let mut ipv6 = ids.node("IPv6 (Session)", Some("ipv6"), Vec::new());
+    let v = &d.ipv6_stats;
+    for (label, key, n) in [
+        ("Connections Dialled: %s", "ipv6_dials", v.dials),
+        (
+            "Dials Answered: %s",
+            "ipv6_dials_answered",
+            v.dials_answered,
+        ),
+        (
+            "Dials Not Answered: %s",
+            "ipv6_dials_unanswered",
+            v.dials_unanswered,
+        ),
+        (
+            "Inbound Hellos From Outside Our /48: %s",
+            "ipv6_inbound_hellos",
+            v.inbound_hellos,
+        ),
+        (
+            "Hellos With an IPv6 Address: %s",
+            "ipv6_hellos_with_address",
+            v.hellos_with_address,
+        ),
+        (
+            "Server Sources Accepted: %s",
+            "ipv6_server_sources_accepted",
+            v.server_sources_accepted,
+        ),
+        (
+            "Server Sources Ignored: %s",
+            "ipv6_server_sources_ignored",
+            v.server_sources_ignored,
+        ),
+    ] {
+        ipv6.children.push(ids.node(label, Some(key), counter(n)));
+    }
+    diagnostics.children.push(ipv6);
     root.children.push(diagnostics);
 
     // `kadBuddyRows`' NAT-T requests, after the refused ones; made after
@@ -1373,6 +1414,7 @@ impl TreeTrack {
             source_origins: now.source_origins,
             sources_gained_origin: now.sources_gained_origin,
             source_exchange: now.source_exchange,
+            ipv6_stats: now.ipv6_stats,
             publishing: now.publishing,
             source_routes: now.source_routes,
             traffic_up: now.traffic_up,
@@ -1446,6 +1488,8 @@ pub struct Moment {
     pub sources_gained_origin: u64,
     /// The source requests peers sent us.
     pub source_exchange: remule_core::download_queue::SxStats,
+    /// IPv6 dials, hellos and server sources (aMule-org #2477).
+    pub ipv6_stats: remule_core::download_queue::Ipv6Stats,
     /// What we published.
     pub publishing: remule_core::publish::PublishStats,
     /// How sources were reached past a failed route.

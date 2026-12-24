@@ -3780,6 +3780,28 @@ fn ipv6_sources_are_dialled_where_we_take_ipv6() {
     );
 }
 
+/// IPv6 source records from servers are counted as taken or ignored
+/// (aMule-org #2477).
+#[test]
+fn ipv6_server_sources_are_counted() {
+    let dir = TempDir::new("q-ipv6-count");
+    let file = Md4Hash([6; 16]);
+    let mut c = config(&dir);
+    c.ipv6 = true;
+    let mut q = DownloadQueue::new(c);
+    q.add_file(PartFile::create(&dir.temp(), "x", file, 100).unwrap());
+    let now = Instant::now();
+    let v6 = |s: &str| Endpoint::new(s.parse::<SocketAddr>().unwrap());
+    q.add_source(file, v6("[2a00:1::5]:4662"), Origin::Server, now);
+    q.add_source(file, v6("[fe80::1]:4662"), Origin::Server, now);
+    q.add_source(file, v6("[2a00:1::6]:4662"), Origin::Kad, now);
+    let s = q.stats().ipv6;
+    assert_eq!(
+        (s.server_sources_accepted, s.server_sources_ignored),
+        (1, 1)
+    );
+}
+
 #[test]
 fn globally_routable_ipv6() {
     use crate::download_queue::is_global_ipv6;

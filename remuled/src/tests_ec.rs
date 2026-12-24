@@ -214,6 +214,7 @@ fn busy() -> Status {
         source_origins: Vec::new(),
         sources_gained_origin: 0,
         source_exchange: Default::default(),
+        ipv6_stats: Default::default(),
         source_routes: Default::default(),
         traffic_up: Default::default(),
         traffic_down: Default::default(),

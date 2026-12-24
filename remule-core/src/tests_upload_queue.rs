@@ -975,6 +975,55 @@ fn a_kad_only_lowid_waiter_is_asked_for_a_direct_callback() {
     );
 }
 
+/// A LowID waiting peer whose hello advertised an IPv6 is dialled there
+/// when its turn comes, while we dial IPv6; when that brings no hello it is
+/// asked to call back at the next tick, and dialled there no more
+/// (aMule-org #1940).
+#[test]
+fn a_lowid_waiter_is_dialled_at_its_advertised_ipv6() {
+    use crate::download_queue::Action;
+    use ed2k_peer::udp::UdpPacket;
+
+    let dir = TempDir::new("upload-adv6");
+    let (mut up, mut d, _, now) = callback_setup(&dir);
+    up.set_ports(None, Some(4672));
+    up.set_dial_ipv6(true);
+    let mut hello = downloader_hello();
+    hello.id = 5;
+    hello.kad_port = 4673;
+    hello.misc2.as_mut().unwrap().direct_udp_callback = true;
+    let v6: std::net::Ipv6Addr = "2a00:1::7".parse().unwrap();
+    hello.ipv6 = Some(v6);
+    let port = hello.port;
+    queue_then_go_idle_as(&mut up, &mut d, hello, now);
+    up.queue_mut().ended(&Md4Hash([1; 16]));
+    let a = up.tick(now + Duration::from_secs(45), &mut || 7);
+    let dials: Vec<_> = a
+        .iter()
+        .filter_map(|a| match a {
+            Action::Connect { conn, addr, .. } => Some((*conn, *addr)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        dials,
+        [(7, std::net::SocketAddr::from((v6, port)))],
+        "{a:?}"
+    );
+    assert!(!a.iter().any(|a| matches!(a, Action::SendUdp(_))), "{a:?}");
+    up.closed(7);
+    let a = up.tick(now + Duration::from_secs(46), &mut || 8);
+    assert!(
+        a.iter().any(|a| matches!(a, Action::SendUdp(u)
+            if matches!(UdpPacket::parse(&u.payload, None), Ok(UdpPacket::DirectCallbackReq { .. })))),
+        "{a:?}"
+    );
+    assert!(
+        !a.iter().any(|a| matches!(a, Action::Connect { .. })),
+        "{a:?}"
+    );
+}
+
 /// A Kad buddy callback is dialled plain, unless our buddy passed on the
 /// requester's user hash and its connect options take obfuscation
 /// (aMule-org #2952).

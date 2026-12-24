@@ -65,6 +65,8 @@ struct Peer {
     /// How its connection came about
     /// ([`crate::download_queue::connection_route`], aMule-org #2561).
     connection: u8,
+    /// We dialled the IPv6 its hello advertised ([`Uploader::advertised_dial`]).
+    v6_dial: bool,
 }
 
 /// A browse of ours: its ID; whether the list was asked for yet; when the
@@ -83,6 +85,12 @@ struct BrowseState {
 struct Callback {
     addr: SocketAddr,
     obfuscate: bool,
+}
+
+/// The connection route of a dial of ours to `addr`.
+fn dial_route(addr: SocketAddr) -> u8 {
+    use crate::download_queue::connection_route as r;
+    r::DIAL | if addr.is_ipv6() { r::IPV6 } else { 0 }
 }
 
 /// A secure ident challenge: anything but zero.
@@ -152,6 +160,13 @@ pub struct Uploader {
     peers: HashMap<ConnId, Peer>,
     /// The last IPv6 of ours told with `OP_CHANGE_CLIENT_IP`.
     ipv6_told: Option<std::net::Ipv6Addr>,
+    /// We dial IPv6 (a usable local IPv6, no proxy).
+    dial_v6: bool,
+    /// Peers whose advertised IPv6 brought no hello: reached the other
+    /// way from then on (aMule-org #1872).
+    v6_unanswered: HashSet<Md4Hash>,
+    /// Peers to reach again the other way at the next tick.
+    redial: Vec<Md4Hash>,
     /// HighID peers by user hash, for calling them back.
     callbacks: HashMap<Md4Hash, Callback>,
     /// A connection with no slot and nothing heard for this long is
@@ -275,6 +290,9 @@ impl Uploader {
             credits,
             peers: HashMap::new(),
             ipv6_told: None,
+            dial_v6: false,
+            v6_unanswered: HashSet::new(),
+            redial: Vec::new(),
             callbacks: HashMap::new(),
             idle_timeout: CONNECTION_TIMEOUT,
             sent_total: 0,
@@ -485,6 +503,36 @@ impl Uploader {
                 packets: vec![ed2k_peer::packets::change_client_ip(a)],
             })
             .collect()
+    }
+
+    /// Whether we dial IPv6: a peer's advertised IPv6 is dialled then
+    /// ([`Uploader::advertised_dial`]).
+    pub fn set_dial_ipv6(&mut self, on: bool) {
+        self.dial_v6 = on;
+    }
+
+    /// The IPv6 a waiting or called-back peer is dialled at
+    /// (`GetDialAddress`, aMule-org #1872, #1940): the global one its hello
+    /// advertised (`CT_MOD_IP_V6`), at its TCP port, while we dial IPv6;
+    /// not ours, not on our /64, not one that went unanswered. A LowID with
+    /// one is dialled there when its turn comes, not asked to call.
+    fn advertised_dial(&self, user: &Md4Hash) -> Option<SocketAddr> {
+        if !self.dial_v6 || self.v6_unanswered.contains(user) {
+            return None;
+        }
+        let h = self.queue.hello_of(user)?;
+        let v6 = h
+            .ipv6
+            .filter(|v6| crate::download_queue::is_global_ipv6(*v6))?;
+        if h.port == 0
+            || self
+                .ours
+                .ipv6
+                .is_some_and(|our| our.octets()[..8] == v6.octets()[..8])
+        {
+            return None;
+        }
+        Some(SocketAddr::from((v6, h.port)))
     }
 
     /// Our Kad UDP port in our hellos (0: Kad not connected).
@@ -835,6 +883,7 @@ impl Uploader {
                 up_complete_sources: 0,
                 browse: None,
                 chat_out: Vec::new(),
+                v6_dial: false,
                 connection: crate::download_queue::connection_route::INBOUND,
             },
         );
@@ -1304,6 +1353,12 @@ impl Uploader {
                 // A peer we connected to on request: now we know who it is.
                 Event::Handshake(h) => {
                     let ip = p.ip;
+                    // A LowID we dialled at its IPv6 for its turn: the
+                    // queue gives it the slot now.
+                    if p.v6_dial {
+                        let user = p.user_hash;
+                        self.queue.set_connected(&user, true);
+                    }
                     if p.user_hash == Md4Hash([0; 16]) {
                         p.user_hash = Self::queue_key(&h, ip);
                         self.remember_callback(&h, ip);
@@ -1515,6 +1570,16 @@ impl Uploader {
 
     /// The connection went (or never came): a browse still waiting fails.
     pub fn closed(&mut self, conn: ConnId) -> Vec<Action> {
+        // Its advertised IPv6 brought no hello: reached the other way, at
+        // the next tick, and from then on (aMule-org #1872, #1940).
+        if let Some(p) = self
+            .peers
+            .get(&conn)
+            .filter(|p| p.v6_dial && p.session.peer().is_none())
+        {
+            self.v6_unanswered.insert(p.user_hash);
+            self.redial.push(p.user_hash);
+        }
         // A slot held on a stream the peer gave up (both dialled in a NAT
         // callback, the peer keeping the other): moved to the one it kept,
         // the slot told again there, or the peer, waiting for it on that
@@ -1601,6 +1666,7 @@ impl Uploader {
                 up_complete_sources: 0,
                 browse: None,
                 chat_out: vec![text.to_owned()],
+                v6_dial: false,
                 connection: crate::download_queue::connection_route::DIAL,
             },
         );
@@ -1652,6 +1718,7 @@ impl Uploader {
                     files: Vec::new(),
                 }),
                 chat_out: Vec::new(),
+                v6_dial: false,
                 connection: crate::download_queue::connection_route::DIAL,
             },
         );
@@ -1792,6 +1859,13 @@ impl Uploader {
         for conn in idle {
             out.extend(self.drop_peer(conn, true));
         }
+        for user in std::mem::take(&mut self.redial) {
+            if self.callbacks.contains_key(&user) && self.queue.slot_file(&user).is_some() {
+                out.extend(self.call_back(user, now, new_conn));
+            } else if self.queue.hello_of(&user).is_some() {
+                out.extend(self.ask_to_connect(user, now));
+            }
+        }
         let bans = self.bans.clone();
         let banned = move |ip: &IpAddr| match ip {
             IpAddr::V4(v4) => bans.is_banned(*v4, now),
@@ -1849,12 +1923,33 @@ impl Uploader {
                 // asks the server a LowID waiting peer is on, ours, to have
                 // it connect; it gets the slot it waits for when it does.
                 QueueAction::AskToConnect(user) => {
+                    // Its advertised IPv6 is dialled first (aMule-org
+                    // #1940); the queue gives it the slot once it says
+                    // hello.
+                    if let Some(addr) = self.advertised_dial(&user) {
+                        out.extend(self.dial_v6_for_slot(user, addr, now, new_conn));
+                        continue;
+                    }
+                    out.extend(self.ask_to_connect(user, now));
+                }
+            }
+        }
+        out
+    }
+
+    /// Ask a LowID whose turn came to connect: by a direct UDP callback,
+    /// our server, or its Kad buddy.
+    fn ask_to_connect(&mut self, user: Md4Hash, now: Instant) -> Vec<Action> {
+        let mut out = Vec::new();
+        {
+            {
+                {
                     let high_id = self.ours.id >= 0x0100_0000;
                     // `TryToContact`: a direct UDP callback first, which
                     // needs no server (aMule-org #2574).
                     if let Some(a) = self.direct_callback_ask(user, now) {
                         out.push(a);
-                        continue;
+                        return out;
                     }
                     let low_id = self.queue.hello_of(&user).and_then(|h| {
                         let ours = h.server.map(SocketAddr::V4) == self.server;
@@ -1987,6 +2082,7 @@ impl Uploader {
                 up_complete_sources: 0,
                 browse: None,
                 chat_out: Vec::new(),
+                v6_dial: false,
                 connection: crate::download_queue::connection_route::ANSWERED_KAD_CALLBACK,
             },
         );
@@ -2057,6 +2153,7 @@ impl Uploader {
                 up_complete_sources: 0,
                 browse: None,
                 chat_out: Vec::new(),
+                v6_dial: false,
                 connection: route
                     | if utp {
                         crate::download_queue::connection_route::UTP
@@ -2099,6 +2196,10 @@ impl Uploader {
             self.queue.ended(&user);
             return Vec::new();
         };
+        // At the IPv6 its hello advertised, while that answers (aMule-org
+        // #1872).
+        let promoted = self.advertised_dial(&user);
+        let addr = promoted.unwrap_or(cb.addr);
         let conn = new_conn();
         self.peers.insert(
             conn,
@@ -2115,13 +2216,58 @@ impl Uploader {
                 up_complete_sources: 0,
                 browse: None,
                 chat_out: Vec::new(),
-                connection: crate::download_queue::connection_route::DIAL,
+                v6_dial: promoted.is_some(),
+                connection: dial_route(addr),
             },
         );
         vec![Action::Connect {
             conn,
-            addr: cb.addr,
+            addr,
             obfuscate_for: cb.obfuscate.then_some(user),
+        }]
+    }
+
+    /// Dial a LowID whose turn came at the IPv6 its hello advertised
+    /// (aMule-org #1940): it is connected once it says hello, and the
+    /// queue gives it the slot it waits for.
+    fn dial_v6_for_slot(
+        &mut self,
+        user: Md4Hash,
+        addr: SocketAddr,
+        now: Instant,
+        new_conn: &mut dyn FnMut() -> ConnId,
+    ) -> Vec<Action> {
+        let Some((ip, _, hello)) = self.queue.asker_of(&user) else {
+            return Vec::new();
+        };
+        let obfuscate = self.obfuscate_for(&hello);
+        let Ok((session, ours)) = UploadSession::connect_on_request(self.ours.clone()) else {
+            return Vec::new();
+        };
+        let conn = new_conn();
+        self.peers.insert(
+            conn,
+            Peer {
+                session,
+                user_hash: user,
+                ip,
+                ident: IdentState::NotAvailable,
+                ident_due: false,
+                browse_waiting: Vec::new(),
+                last_seen: now,
+                hello: Some(ours),
+                up_parts: None,
+                up_complete_sources: 0,
+                browse: None,
+                chat_out: Vec::new(),
+                v6_dial: true,
+                connection: dial_route(addr),
+            },
+        );
+        vec![Action::Connect {
+            conn,
+            addr,
+            obfuscate_for: obfuscate.then_some(user),
         }]
     }
 

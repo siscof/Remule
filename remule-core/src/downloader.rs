@@ -1645,6 +1645,9 @@ pub async fn run_with(
                     }
                     Some(Command::SetIpv6Sources(on)) => {
                         queue.set_ipv6_sources(on);
+                        if let Some(up) = uploader.as_mut() {
+                            up.set_dial_ipv6(on);
+                        }
                         Vec::new()
                     }
                     Some(Command::SetUdp6(on)) => {

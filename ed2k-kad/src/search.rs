@@ -789,9 +789,13 @@ impl Search {
                         TagValue::int(*size),
                     ));
                 }
-                // `SendsKadPointer`: a storer without our key drops it.
+                // `SendsKadPointer`: a storer without our key drops it. A
+                // type 7 with no route but the pointer goes to none of
+                // those (aMule-org #2582).
                 if *marked && !from.udp_key.is_empty() {
                     tags.push(pointer_tag());
+                } else if *marked && pointer_only(&tags) {
+                    return None;
                 }
                 Action::PublishSource {
                     to: from.clone(),
@@ -1125,10 +1129,11 @@ pub fn source_result(answer: UInt128, tags: &[Tag]) -> Option<SourceResult> {
             }
         }
     }
-    // Type 7: "reach me by the routes in my tags", here `ip6`.
+    // Type 7: "reach me by the routes in my tags", here `ip6` or the
+    // buddy pointer route (aMule-org #2582).
     match r.source_type {
         1 | 3 | 4 | 5 | 6 => Some(r),
-        7 if r.ipv6.is_some() && r.tcp_port != 0 => Some(r),
+        7 if (r.ipv6.is_some() || r.pointer) && r.tcp_port != 0 => Some(r),
         _ => None,
     }
 }
@@ -1137,6 +1142,15 @@ pub fn source_result(answer: UInt128, tags: &[Tag]) -> Option<SourceResult> {
 pub fn keyword_target(word: &str) -> UInt128 {
     use md4::{Digest, Md4};
     UInt128::from_be_bytes(Md4::digest(word.as_bytes()).into())
+}
+
+/// A type 7 record with no `ip6`: the buddy pointer is its only route
+/// (`EKadSourcePublish::PointerOnly`, aMule-org #2582).
+fn pointer_only(tags: &[Tag]) -> bool {
+    let type7 = tags
+        .iter()
+        .any(|t| t.name.is(tag::SOURCETYPE) && t.as_int() == Some(7));
+    type7 && !tags.iter().any(|t| t.name.is(tag::IPV6))
 }
 
 /// `KAD_POINTER_VERSION`
@@ -1185,6 +1199,11 @@ mod more_tests {
             !source_result(user, &other).unwrap().pointer,
             "the first bpv counts"
         );
+        // A type 7 with no `ip6` is kept for its pointer route (#2582).
+        let mut t7 = crate::node::ipv6_only_source_publish_tags(4662, 0);
+        assert!(source_result(user, &t7).is_none());
+        t7.push(pointer_tag());
+        assert!(source_result(user, &t7).is_some_and(|r| r.pointer && r.source_type == 7));
     }
 
     fn contact(n: u8) -> Contact {
@@ -1237,6 +1256,30 @@ mod more_tests {
         );
         assert!(has_bpv(&tags_of(s.store_to(&keyed)).unwrap()));
         assert!(!has_bpv(&tags_of(s.store_to(&plain)).unwrap()));
+        // A type 7 with only the pointer route goes to keyed storers only;
+        // with our `ip6`, to every storer, `bpv` to the keyed (#2582).
+        let type7 = |ip6: bool| {
+            let mut t = crate::node::ipv6_only_source_publish_tags(4662, 0);
+            if ip6 {
+                t.push(crate::node::ipv6_tag("2a00:1::5".parse().unwrap()));
+            }
+            Search::new(
+                3,
+                SearchKind::StoreSource {
+                    tags: t,
+                    size: 10,
+                    marked: true,
+                },
+                UInt128::new(0),
+                0,
+            )
+        };
+        let mut alone = type7(false);
+        assert!(has_bpv(&tags_of(alone.store_to(&keyed)).unwrap()));
+        assert!(tags_of(alone.store_to(&plain)).is_none());
+        let mut v6 = type7(true);
+        assert!(has_bpv(&tags_of(v6.store_to(&keyed)).unwrap()));
+        assert!(!has_bpv(&tags_of(v6.store_to(&plain)).unwrap()));
     }
 
     /// The buddy hunt passes over a node whose buddy connection failed in

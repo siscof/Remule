@@ -869,8 +869,8 @@ fn acknowledged_source_publishes_count_as_published() {
         id: Default::default(),
     };
     p.set_route(Some(buddy(4672)));
-    p.kad_store_started(1, hashes[0], t0);
-    p.kad_store_started(2, hashes[1], t0);
+    p.kad_store_started(1, hashes[0], false, t0);
+    p.kad_store_started(2, hashes[1], false, t0);
     assert!(p.kad_store_done(1, 10, 6, &mut s));
     assert!(p.kad_store_done(2, 10, 0, &mut s));
     assert!(!p.kad_store_done(3, 1, 1, &mut s), "not a source publish");
@@ -957,4 +957,67 @@ fn the_buddy_pointer_goes_out_through_a_buddy() {
     assert!(pointers(&out).is_empty());
     let out = Publisher::new().kad_publish(&mut s, (0, 0), Some(SourceRoute::Open), 4662, 3, t0);
     assert!(pointers(&out).is_empty());
+}
+
+/// A LowID with no buddy and no IPv6 publishes its sources as type 7 with
+/// only the pointer route, marked, and no keywords (aMule-org #2582). A
+/// file whose marked record a node took is not republished before it
+/// expires; the other file goes.
+#[test]
+fn without_a_buddy_sources_go_out_with_the_pointer_route_alone() {
+    use ed2k_types::tags::kad as t;
+    let dir = TempDir::new("publish-pointer-only");
+    let mut s = shares(&dir, &[("alpha.txt", 10), ("beta.txt", 20)]);
+    let mut p = Publisher::new();
+    p.update_keywords(&s);
+    let t0 = 1_000_000;
+    let route = Some(SourceRoute::PointerOnly);
+    let out = p.kad_publish(&mut s, (0, 0), route, 4662, 3, t0);
+    assert!(
+        out.iter().all(|x| !matches!(x, KadPublish::Keyword { .. })),
+        "{out:?}"
+    );
+    let sources: Vec<_> = out
+        .iter()
+        .filter_map(|x| match x {
+            KadPublish::Source {
+                hash, tags, marked, ..
+            } => Some((*hash, tags.clone(), *marked)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sources.len(), 1, "one start per tick: {out:?}");
+    let (first, tags, marked) = &sources[0];
+    assert!(marked);
+    let get = |n: &[u8]| tags.iter().find(|x| x.name.is(n)).and_then(|x| x.as_int());
+    assert_eq!(get(t::SOURCETYPE), Some(7));
+    assert!(!tags
+        .iter()
+        .any(|x| x.name.is(t::IPV6) || x.name.is(t::BUDDYHASH)));
+    p.kad_store_started(4, *first, true, t0);
+    assert!(p.kad_store_done(4, 10, 6, &mut s));
+    // The file it took waits for its record to expire.
+    let expired = t0 + crate::publish::SOURCE_REPUBLISH;
+    if let Some(f) = s.get_mut(first) {
+        f.kad_last_publish_src = 0;
+    }
+    let mut again = Vec::new();
+    for dt in (2..60).step_by(2) {
+        for x in p.kad_publish(&mut s, (0, 0), route, 4662, 3, t0 + dt) {
+            if let KadPublish::Source { hash, .. } = x {
+                again.push(hash);
+            }
+        }
+    }
+    assert!(!again.contains(first), "{again:?}");
+    assert_eq!(again.len(), 1, "the other file: {again:?}");
+    assert!(s.get(first).unwrap().0.kad_last_publish_src as u64 >= expired);
+    // Off: nothing goes this way.
+    let mut q = Publisher::new();
+    q.buddy_pointer = false;
+    let out = q.kad_publish(&mut s, (0, 0), route, 4662, 3, t0);
+    assert!(
+        out.iter().all(|x| !matches!(x, KadPublish::Source { .. })),
+        "{out:?}"
+    );
 }

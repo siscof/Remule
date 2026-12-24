@@ -5499,9 +5499,14 @@ pub async fn run(
                                 id: ed2k_types::UInt128::new(u128::MAX) ^ k.prefs.kad_id,
                             })
                             .or(c.egress.ipv6_advertised.get().map(|_| SourceRoute::Ipv6Only))
+                            // No buddy yet: our pointer will name it
+                            // (aMule-org #2582).
+                            .or(c.kad_buddy_pointer.then_some(SourceRoute::PointerOnly))
                     };
                     publisher.set_route(route);
-                    let notes_running = if route.is_some() {
+                    // `PublishesKadKeywords`: no notes on the pointer alone.
+                    let notes_route = route.filter(|r| *r != SourceRoute::PointerOnly);
+                    let notes_running = if notes_route.is_some() {
                         k.handle.store_notes_count().await
                     } else {
                         usize::MAX
@@ -5536,7 +5541,7 @@ pub async fn run(
                             unix_now().into(),
                         );
                         // `PublishNotes`: our comments and ratings.
-                        if route.is_some() {
+                        if notes_route.is_some() {
                             p.extend(publisher.kad_publish_notes(
                                 &mut sh,
                                 notes_running,
@@ -5578,7 +5583,7 @@ pub async fn run(
                                     k.handle.store_source(hash, size, tags).await
                                 };
                                 if let Ok(id) = r {
-                                    publisher.kad_store_started(id, hash, unix_now().into());
+                                    publisher.kad_store_started(id, hash, marked, unix_now().into());
                                 }
                                 r
                             }

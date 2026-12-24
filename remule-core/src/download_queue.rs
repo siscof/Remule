@@ -281,8 +281,13 @@ impl Endpoint {
                 }),
                 _ => return None,
             },
+            // A type 7 with only the pointer route (aMule-org #2582): its
+            // address is never dialled; its pointer names the buddy to ask
+            // once it has one.
+            7 if s.pointer => None,
             _ => return None,
         };
+        let pointer_only = s.source_type == 7;
         Some(Endpoint {
             addr: SocketAddrV4::new(s.ip, s.tcp_port).into(),
             user_hash: Some(s.user_hash),
@@ -293,7 +298,7 @@ impl Endpoint {
             utp: false,
             low_id: None,
             low_server: None,
-            kad_pointer: (buddy.is_some() && s.pointer).then_some(s.ip),
+            kad_pointer: ((buddy.is_some() || pointer_only) && s.pointer).then_some(s.ip),
         })
     }
 
@@ -1248,6 +1253,9 @@ struct Source {
     /// it is in the buddies the pointer names this round.
     pointer_waiting: bool,
     pointer_next: u8,
+    /// Lookups in a row its pointer gave no buddy, for a source with no
+    /// route but its pointer (aMule-org #2582).
+    pointer_misses: u8,
     /// A hole punch round went out for it while both sides are LowID and
     /// it has a Kad buddy: once its answer window is over, the round goes
     /// on to the Kad rendezvous (aMule-org #2656).
@@ -3409,11 +3417,6 @@ impl DownloadQueue {
                 self.gained_origin += 1;
             }
             s.endpoint.crypt |= ep.crypt;
-            // A copy from another channel takes the pointer mark when the
-            // Kad copy merges into it (aMule-org #2568).
-            if s.endpoint.kad_pointer.is_none() {
-                s.endpoint.kad_pointer = ep.kad_pointer;
-            }
             // A Kad result is the only source of a buddy route: the copy
             // kept takes what it lacks from it (aMule-org #2462), so a
             // source known from a server or source exchange keeps its
@@ -3431,6 +3434,16 @@ impl DownloadQueue {
                     self.routes.merge_kept_fallback += 1;
                 }
                 _ => {}
+            }
+            // A copy from another channel takes the pointer mark when the
+            // Kad copy merges into it (aMule-org #2568), when it has a
+            // buddy: one with no route but its pointer (a type 7) never
+            // keeps a copy that is dialled from being dialled, and a
+            // dialled copy ends the wait for its pointer (#2582).
+            if s.endpoint.buddy.is_some() {
+                s.endpoint.kad_pointer = s.endpoint.kad_pointer.or(ep.kad_pointer);
+            } else if ep.kad_pointer.is_none() && ep.low_id.is_none() {
+                s.endpoint.kad_pointer = None;
             }
             if s.endpoint.direct_udp.is_none() && ep.direct_udp.is_some() {
                 s.endpoint.direct_udp = ep.direct_udp;
@@ -3491,6 +3504,7 @@ impl DownloadQueue {
                 retry_at: None,
                 pointer_waiting: false,
                 pointer_next: 0,
+                pointer_misses: 0,
                 rendezvous_after_punch: false,
                 file_name: None,
                 rating: 0,
@@ -4530,6 +4544,65 @@ impl DownloadQueue {
                 }
                 continue;
             }
+            // A source with no route but its buddy pointer (a type 7 with
+            // `bpv`, aMule-org #2582): the pointer is looked up before any
+            // callback; once it names a buddy, that is asked. A lookup that
+            // gives none keeps it for 4 reasks.
+            let s = &self.sources[&id];
+            if let (None, Some(record_ip), Some(user), None) = (
+                s.endpoint.buddy,
+                s.endpoint.kad_pointer,
+                s.endpoint.user_hash,
+                promoted,
+            ) {
+                use crate::kad_pointer::Step;
+                let enabled = self.config.kad_buddy_pointer;
+                let s = self.sources.get_mut(&id).unwrap();
+                s.last_asked = Some(now);
+                if s.retry_at.take().is_none() {
+                    s.pointer_next = 0;
+                }
+                let next = s.pointer_next;
+                let any = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
+                let step = if enabled {
+                    self.pointers.next(user, next, any, now)
+                } else {
+                    Step::Exhausted
+                };
+                let s = self.sources.get_mut(&id).unwrap();
+                s.pointer_waiting = step == Step::Wait;
+                match step {
+                    Step::Look if self.pointers.can_start(now) => {
+                        self.pointers.started(user, record_ip, now);
+                        out.push(Action::Report(Report::FindKadPointer { user_hash: user }));
+                        s.pointer_waiting = true;
+                        s.retry_at = Some(now + crate::kad_pointer::LOOKUP);
+                    }
+                    Step::Look | Step::Wait => {
+                        s.retry_at = Some(now + crate::kad_pointer::LOOKUP);
+                    }
+                    // Asked at the next tick, as a source with a buddy.
+                    Step::Use { buddy, next } => {
+                        s.endpoint.buddy = Some(buddy);
+                        s.pointer_next = next;
+                        s.pointer_misses = 0;
+                        s.retry_at = Some(now);
+                    }
+                    Step::Exhausted => {
+                        s.pointer_misses = s.pointer_misses.saturating_add(1);
+                        if !enabled || s.pointer_misses >= crate::kad_pointer::MAX_MISSES {
+                            self.drop_source(
+                                id,
+                                "its buddy pointer named no buddy",
+                                Dead::No,
+                                now,
+                                &mut out,
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
             // A firewalled source: ask its buddy to have it connect to us
             // (`DS_WAITCALLBACKKAD`), unless we cannot be reached either.
             if let Some(route) = self.sources[&id]
@@ -4616,8 +4689,10 @@ impl DownloadQueue {
                             s.retry_at = Some(now + crate::kad_pointer::LOOKUP);
                             continue;
                         }
-                        Step::Wait => {
-                            s.pointer_waiting = true;
+                        // Five run already: tried again once one may have
+                        // ended.
+                        Step::Look | Step::Wait => {
+                            s.pointer_waiting = step == Step::Wait;
                             s.retry_at = Some(now + crate::kad_pointer::LOOKUP);
                             continue;
                         }
@@ -4627,9 +4702,12 @@ impl DownloadQueue {
                             s.endpoint.buddy = Some(buddy);
                             self.routes.next_route += 1;
                         }
-                        // Nothing more this round: at its next reask.
-                        Step::Look | Step::Exhausted => {
+                        // Nothing more this round: at its next reask, when
+                        // a pointer whose buddies all failed is looked up
+                        // again (`Spent`, aMule-org #2582).
+                        Step::Exhausted => {
                             s.pointer_waiting = false;
+                            self.pointers.spent(user, now);
                             continue;
                         }
                     }

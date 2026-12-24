@@ -25,6 +25,11 @@ pub const LOOKUP: Duration = Duration::from_secs(45);
 pub const HIT: Duration = Duration::from_secs(3600);
 /// `KAD_POINTER_MAX_RUNNING`: lookups at once at most, as eMuleQt does.
 pub const MAX_RUNNING: usize = 5;
+/// `KAD_POINTER_MAX_MISSES` (aMule-org #2582): lookups in a row a source
+/// with no route but its pointer is kept for when they give no buddy,
+/// about an hour at the default reask: the median time a LowID spends
+/// without a buddy.
+pub const MAX_MISSES: u8 = 4;
 
 /// `EKadPointerVerdict`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,6 +206,21 @@ impl PointerCache {
         })
     }
 
+    /// `Spent` (aMule-org #2582): a source asked every buddy a found
+    /// pointer names and none passed on its callback. The pointer is stale,
+    /// as when the publisher has a new buddy since: the hit ends now, so
+    /// the next reask of any copy of the source looks it up again. Whether
+    /// a hit was ended.
+    pub fn spent(&mut self, user: Md4Hash, now: Instant) -> bool {
+        match self.entries.get_mut(&user) {
+            Some(e) if !e.running && !e.buddies.is_empty() && now < e.expires => {
+                e.expires = now;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// `Prune`: drops what has expired.
     pub fn prune(&mut self, now: Instant) {
         self.entries.retain(|_, e| now < e.expires);
@@ -300,6 +320,17 @@ mod tests {
         let o = c.finished(user, t, Duration::from_secs(900)).unwrap();
         assert_eq!((o.buddies, o.accepted, o.refused), (3, 6, 0));
         assert_eq!(c.next(user, 3, at(3), t), Step::Exhausted);
+        // A hit whose buddies all failed is looked up again (#2582).
+        let mut spent = PointerCache::default();
+        spent.started(user, ip, t);
+        assert!(!spent.spent(user, t), "a running lookup");
+        spent.add(user, &record(user, ip, 1));
+        spent.finished(user, t, Duration::from_secs(900));
+        assert!(spent.spent(user, t + Duration::from_secs(5)));
+        assert_eq!(
+            spent.next(user, 0, at(1), t + Duration::from_secs(5)),
+            Step::Look
+        );
         assert!(matches!(
             c.next(user, 0, at(9), t + HIT - Duration::from_secs(1)),
             Step::Use { .. }

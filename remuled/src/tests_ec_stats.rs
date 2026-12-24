@@ -108,8 +108,9 @@ fn the_tree_is_amules_nodes_in_amules_order() {
     assert_eq!(nodes(find(&t, "kad_receiver_keys").unwrap()).len(), 7);
     // aMule-org's 16, the NAT-T requests among them.
     assert_eq!(nodes(find(&t, "kad_buddies_serving").unwrap()).len(), 16);
-    // aMule-org's 11, the searches held among them.
-    assert_eq!(nodes(find(&t, "kad_buddies_own").unwrap()).len(), 11);
+    // aMule-org's 11, the searches held among them, and its 13 rendezvous
+    // rows (aMule-org #2765).
+    assert_eq!(nodes(find(&t, "kad_buddies_own").unwrap()).len(), 11 + 13);
     // Averages over nothing, and the time since a first transfer that
     // never happened, are hidden.
     for hidden in ["upload_avg_time", "since_first_transfer", "shared_avg_size"] {
@@ -644,6 +645,78 @@ fn kad_buddies_are_counted() {
         keys,
         ["kad_buddies_own_searches", "kad_buddies_own_searches_held"]
     );
+}
+
+/// The NAT traversal counters (aMule-org #2228, #2765): the rendezvous
+/// rows after our own buddy's others, and `NAT Traversal (Session)` before
+/// IPv6 in Diagnostics, its direct NAT-T nodes after its four counters.
+#[test]
+fn nat_traversal_is_counted() {
+    let d = TreeTrack::default().data(Moment {
+        buddy: crate::tests_ec::buddy_status(),
+        ..Default::default()
+    });
+    let t = tree(&d, 0);
+    for (key, want) in [
+        ("kad_buddies_own_rendezvous_received", 62),
+        ("kad_buddies_own_rendezvous_malformed", 63),
+        ("kad_buddies_own_rendezvous_no_shared_transport", 101),
+        ("kad_buddies_own_rendezvous_accepted", 102),
+        ("kad_buddies_own_rendezvous_connected", 103),
+        ("kad_buddies_own_requested_rendezvous_started", 110),
+        ("kad_buddies_own_requested_rendezvous_sent", 111),
+        ("kad_buddies_own_requested_rendezvous_punched", 112),
+        ("kad_buddies_own_requested_rendezvous_fallback_dials", 113),
+        ("kad_buddies_own_requested_rendezvous_connected", 114),
+        ("kad_buddies_own_requested_rendezvous_timed_out", 115),
+        ("kad_buddies_own_requested_rendezvous_no_rendezvous", 116),
+        ("kad_buddies_own_requested_rendezvous_failed", 117),
+        ("natt_server_punch_attempts", 1),
+        ("natt_server_punch_successes", 2),
+        ("natt_callback_attempts", 3),
+        ("natt_callback_successes", 4),
+        ("natt_direct_served_received", 120),
+        ("natt_direct_served_no_shared_transport", 121),
+        ("natt_direct_served_accepted", 122),
+        ("natt_direct_served_connected", 123),
+        ("natt_direct_requested_started", 130),
+        ("natt_direct_requested_sent", 131),
+        ("natt_direct_requested_punched", 132),
+        ("natt_direct_requested_fallback_dials", 133),
+        ("natt_direct_requested_connected", 134),
+        ("natt_direct_requested_timed_out", 135),
+        ("natt_direct_requested_failed", 137),
+    ] {
+        let n = find(&t, key).unwrap_or_else(|| panic!("{key}"));
+        assert_eq!(val(n).as_int(), want, "{key}");
+        assert!(id(n) > 110, "{key}: numbered after aMule's nodes");
+    }
+    let own = find(&t, "kad_buddies_own").unwrap();
+    assert_eq!(
+        labels(own).last().map(String::as_str),
+        Some("Requested Rendezvous Failed: %llu")
+    );
+    let diagnostics = find(&t, "diagnostics").unwrap();
+    let keys: Vec<String> = nodes(diagnostics)
+        .iter()
+        .map(|c| c.child_str(EC_TAG_STAT_NODE_KEY))
+        .collect();
+    let at = keys.iter().position(|k| k == "nat_traversal").unwrap();
+    assert_eq!(keys[at + 1], "ipv6");
+    let natt = find(&t, "nat_traversal").unwrap();
+    assert_eq!(
+        labels(natt),
+        [
+            "Server Hole Punches: %s",
+            "Successful Server Hole Punches: %s",
+            "NAT Callbacks: %s",
+            "Successful NAT Callbacks: %s",
+            "Direct NAT-T, Served",
+            "Direct NAT-T, Requested"
+        ]
+    );
+    assert_eq!(labels(find(&t, "natt_direct_served").unwrap()).len(), 4);
+    assert_eq!(labels(find(&t, "natt_direct_requested").unwrap()).len(), 7);
 }
 
 /// A stopped Kad node's buddy counts are added to the running one's; the

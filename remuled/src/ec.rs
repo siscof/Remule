@@ -210,6 +210,9 @@ impl OverheadRate {
 pub struct BuddyStatus {
     pub kad: ed2k_kad::node::BuddyStats,
     pub links: remule_core::buddy::BuddyView,
+    /// The NAT traversal counts: the rendezvous, served and requested,
+    /// the direct NAT-T path, the server punch and the NAT callback.
+    pub natt: crate::natt_stats::NattCounts,
 }
 
 /// What the client is doing, as the EC replies need it.
@@ -1165,7 +1168,7 @@ pub fn stats_reply(s: &Status, detail: u8) -> Packet {
 /// knows (conflict), duplicate offers, releasing an extra buddy, skipping
 /// a node that failed us.
 pub fn kad_buddy_tag(b: &BuddyStatus) -> Tag {
-    let (k, l, v) = (&b.kad, &b.links.stats, &b.links);
+    let (k, l, v, n) = (&b.kad, &b.links.stats, &b.links, &b.natt);
     let mut t = Tag::empty(EC_TAG_KAD_BUDDY);
     t.children = [
         (EC_TAG_KAD_BUDDY_PENDING, v.pending.into()),
@@ -1270,6 +1273,103 @@ pub fn kad_buddy_tag(b: &BuddyStatus) -> Tag {
         (EC_TAG_KAD_BUDDY_OWN_REASKS, l.own_reasks_received),
         (EC_TAG_KAD_BUDDY_OWN_NEEDED_SECONDS, k.needed_secs),
         (EC_TAG_KAD_BUDDY_OWN_MISSING_SECONDS, k.without_buddy_secs),
+        // The rendezvous and the direct NAT-T path (aMule-org #2765).
+        (
+            EC_TAG_KAD_BUDDY_OWN_RENDEZVOUS_RECEIVED,
+            l.own_rendezvous_received,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_OWN_RENDEZVOUS_MALFORMED,
+            l.own_rendezvous_malformed,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_OWN_RENDEZVOUS_NO_SHARED_TRANSPORT,
+            n.kad_served.no_shared_transport,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_OWN_RENDEZVOUS_ACCEPTED,
+            n.kad_served.accepted,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_OWN_RENDEZVOUS_CONNECTED,
+            n.kad_served.connected,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_OWN_REQUESTED_RENDEZVOUS_STARTED,
+            n.kad_requested.started,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_OWN_REQUESTED_RENDEZVOUS_SENT,
+            n.kad_requested.sent,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_OWN_REQUESTED_RENDEZVOUS_PUNCHED,
+            n.kad_requested.punched,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_OWN_REQUESTED_RENDEZVOUS_FALLBACK_DIALS,
+            n.kad_requested.fallback_dials,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_OWN_REQUESTED_RENDEZVOUS_CONNECTED,
+            n.kad_requested.connected,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_OWN_REQUESTED_RENDEZVOUS_TIMED_OUT,
+            n.kad_requested.timed_out,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_OWN_REQUESTED_RENDEZVOUS_NO_RENDEZVOUS,
+            n.kad_requested.no_rendezvous,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_OWN_REQUESTED_RENDEZVOUS_FAILED,
+            n.kad_requested.failed,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_NATT_DIRECT_SERVED_RECEIVED,
+            n.direct_served.received,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_NATT_DIRECT_SERVED_NO_SHARED_TRANSPORT,
+            n.direct_served.no_shared_transport,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_NATT_DIRECT_SERVED_ACCEPTED,
+            n.direct_served.accepted,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_NATT_DIRECT_SERVED_CONNECTED,
+            n.direct_served.connected,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_NATT_DIRECT_REQUESTED_STARTED,
+            n.direct_requested.started,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_NATT_DIRECT_REQUESTED_SENT,
+            n.direct_requested.sent,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_NATT_DIRECT_REQUESTED_PUNCHED,
+            n.direct_requested.punched,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_NATT_DIRECT_REQUESTED_FALLBACK_DIALS,
+            n.direct_requested.fallback_dials,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_NATT_DIRECT_REQUESTED_CONNECTED,
+            n.direct_requested.connected,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_NATT_DIRECT_REQUESTED_TIMED_OUT,
+            n.direct_requested.timed_out,
+        ),
+        (
+            EC_TAG_KAD_BUDDY_NATT_DIRECT_REQUESTED_FAILED,
+            n.direct_requested.failed,
+        ),
     ]
     .into_iter()
     .map(|(n, v)| Tag::int(n, v))

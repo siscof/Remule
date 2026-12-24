@@ -802,6 +802,10 @@ pub enum Report {
         user_hash: Md4Hash,
         connect_options: u8,
     },
+    /// A direct callback request (`OP_DIRECTCALLBACKREQ`) declared NAT-T
+    /// bits, none of them one we serve: answered as the stock one, and
+    /// counted (`EDirectCallback::NoSharedTransport`, aMule-org #2765).
+    DirectNattNoSharedTransport,
     /// Our Kad buddy forwarded a rendezvous request: the requester at
     /// `from` will dial us over a NAT-T transport.
     Rendezvous {

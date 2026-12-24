@@ -60,6 +60,7 @@ pub mod media_parse;
 pub mod media_probe;
 pub mod nat_callback;
 pub mod natt;
+pub mod natt_stats;
 /// `ED2KLinks`, read by the client (kept here under its old path).
 pub use ed2k_formats::links_file;
 pub mod onlinesig;

@@ -296,8 +296,11 @@ pub struct BuddyStats {
     pub own_callbacks_without_fields: u64,
     /// `OP_REASKCALLBACKUDP` not passed on: no buddy, another, too short.
     pub reasks_no_buddy: u64,
-    /// Rendezvous requests our buddy forwarded to us.
+    /// Rendezvous requests our buddy forwarded to us, and of those the
+    /// malformed ones: a zero file hash, neither a rendezvous request nor
+    /// a callback's crypt fields (aMule-org #2765).
     pub own_rendezvous_received: u64,
+    pub own_rendezvous_malformed: u64,
     /// Rendezvous requests passed on to the node we serve.
     pub rendezvous_relayed: u64,
     /// Rendezvous requests dropped: no NAT-T transport shared.
@@ -1020,6 +1023,9 @@ impl Buddies {
                         } else {
                             note_fresh(&mut self.crypt_fields, (addr, f.requester, now));
                         }
+                    } else {
+                        self.stats.own_rendezvous_received += 1;
+                        self.stats.own_rendezvous_malformed += 1;
                     }
                 }
                 Ok(PeerPacket::ReaskCallbackTcp { from, ping }) => {

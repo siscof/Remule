@@ -514,7 +514,8 @@ async fn requests_are_answered_as_process_request2_does() {
         false,
     )
     .await;
-    assert_eq!(r.tag(EC_TAG_KAD_BUDDY).unwrap().children.len(), 46);
+    // With the rendezvous and direct NAT-T counters (aMule-org #2765).
+    assert_eq!(r.tag(EC_TAG_KAD_BUDDY).unwrap().children.len(), 46 + 24);
     // The contact distribution, only when asked for: empty before the
     // routing table is told, then as encoded.
     assert!(r.tag(EC_TAG_STATS_KAD_DISTRIBUTION).is_none());
@@ -1622,7 +1623,8 @@ pub(crate) fn buddy_status() -> ec::BuddyStatus {
                 reask_bytes: 42,
                 reasks_no_buddy: 43,
                 rendezvous_relayed: 0,
-                own_rendezvous_received: 0,
+                own_rendezvous_received: 62,
+                own_rendezvous_malformed: 63,
                 rendezvous_no_shared_transport: 0,
                 reasks_mismatched: 44,
                 reasks_malformed: 45,
@@ -1646,13 +1648,42 @@ pub(crate) fn buddy_status() -> ec::BuddyStatus {
             status: 2,
             buddy: Some((Ipv4Addr::new(192, 0, 2, 50), 4672)),
         },
+        natt: {
+            use crate::natt_stats::{NattCounts, Requested, Served};
+            let served = |b| Served {
+                received: b,
+                no_shared_transport: b + 1,
+                accepted: b + 2,
+                connected: b + 3,
+            };
+            let requested = |b| Requested {
+                started: b,
+                sent: b + 1,
+                punched: b + 2,
+                fallback_dials: b + 3,
+                connected: b + 4,
+                timed_out: b + 5,
+                no_rendezvous: b + 6,
+                failed: b + 7,
+            };
+            NattCounts {
+                server_punch_attempts: 1,
+                server_punch_successes: 2,
+                nat_callback_attempts: 3,
+                nat_callback_successes: 4,
+                kad_served: served(100),
+                kad_requested: requested(110),
+                direct_served: served(120),
+                direct_requested: requested(130),
+            }
+        },
     }
 }
 
 #[test]
 fn the_kad_buddy_tag_carries_the_counters() {
     let t = ec::kad_buddy_tag(&buddy_status());
-    assert_eq!(t.children.len(), 46);
+    assert_eq!(t.children.len(), 46 + 24);
     for (name, want) in [
         (EC_TAG_KAD_BUDDY_PENDING, 2),
         (EC_TAG_KAD_BUDDY_SERVING_REQUESTS, 11),
@@ -1702,6 +1733,34 @@ fn the_kad_buddy_tag_carries_the_counters() {
         (EC_TAG_KAD_BUDDY_OWN_REASKS, 54),
         (EC_TAG_KAD_BUDDY_OWN_NEEDED_SECONDS, 21),
         (EC_TAG_KAD_BUDDY_OWN_MISSING_SECONDS, 22),
+        // The rendezvous and the direct NAT-T path (aMule-org #2765).
+        (EC_TAG_KAD_BUDDY_OWN_RENDEZVOUS_RECEIVED, 62),
+        (EC_TAG_KAD_BUDDY_OWN_RENDEZVOUS_MALFORMED, 63),
+        (EC_TAG_KAD_BUDDY_OWN_RENDEZVOUS_NO_SHARED_TRANSPORT, 101),
+        (EC_TAG_KAD_BUDDY_OWN_RENDEZVOUS_ACCEPTED, 102),
+        (EC_TAG_KAD_BUDDY_OWN_RENDEZVOUS_CONNECTED, 103),
+        (EC_TAG_KAD_BUDDY_OWN_REQUESTED_RENDEZVOUS_STARTED, 110),
+        (EC_TAG_KAD_BUDDY_OWN_REQUESTED_RENDEZVOUS_SENT, 111),
+        (EC_TAG_KAD_BUDDY_OWN_REQUESTED_RENDEZVOUS_PUNCHED, 112),
+        (
+            EC_TAG_KAD_BUDDY_OWN_REQUESTED_RENDEZVOUS_FALLBACK_DIALS,
+            113,
+        ),
+        (EC_TAG_KAD_BUDDY_OWN_REQUESTED_RENDEZVOUS_CONNECTED, 114),
+        (EC_TAG_KAD_BUDDY_OWN_REQUESTED_RENDEZVOUS_TIMED_OUT, 115),
+        (EC_TAG_KAD_BUDDY_OWN_REQUESTED_RENDEZVOUS_NO_RENDEZVOUS, 116),
+        (EC_TAG_KAD_BUDDY_OWN_REQUESTED_RENDEZVOUS_FAILED, 117),
+        (EC_TAG_KAD_BUDDY_NATT_DIRECT_SERVED_RECEIVED, 120),
+        (EC_TAG_KAD_BUDDY_NATT_DIRECT_SERVED_NO_SHARED_TRANSPORT, 121),
+        (EC_TAG_KAD_BUDDY_NATT_DIRECT_SERVED_ACCEPTED, 122),
+        (EC_TAG_KAD_BUDDY_NATT_DIRECT_SERVED_CONNECTED, 123),
+        (EC_TAG_KAD_BUDDY_NATT_DIRECT_REQUESTED_STARTED, 130),
+        (EC_TAG_KAD_BUDDY_NATT_DIRECT_REQUESTED_SENT, 131),
+        (EC_TAG_KAD_BUDDY_NATT_DIRECT_REQUESTED_PUNCHED, 132),
+        (EC_TAG_KAD_BUDDY_NATT_DIRECT_REQUESTED_FALLBACK_DIALS, 133),
+        (EC_TAG_KAD_BUDDY_NATT_DIRECT_REQUESTED_CONNECTED, 134),
+        (EC_TAG_KAD_BUDDY_NATT_DIRECT_REQUESTED_TIMED_OUT, 135),
+        (EC_TAG_KAD_BUDDY_NATT_DIRECT_REQUESTED_FAILED, 137),
     ] {
         assert_eq!(t.child_int(name), want, "{name:#x}");
     }

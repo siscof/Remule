@@ -435,6 +435,10 @@ pub struct Kad {
     pub stats: Stats,
     /// What others published to us.
     pub index: Index,
+    /// The saved index is still being read (aMule-org #1742): until
+    /// [`Kad::adopt_index`], publishes are not taken or acknowledged and
+    /// no indexed results are served, so no publish is falsely confirmed.
+    pub index_loading: bool,
     tracker: InTracker,
     banned: HashMap<u32, u64>,
     rng: StdRng,
@@ -539,6 +543,7 @@ impl Kad {
             external_port: None,
             stats: Stats::default(),
             index: Index::new(kad_id),
+            index_loading: false,
             tracker: InTracker::default(),
             banned: HashMap::new(),
             rng: StdRng::from_entropy(),
@@ -1882,6 +1887,19 @@ impl Kad {
     ) {
         let ip = ip_of(&from);
         let mut port = from.port();
+        if self.index_loading
+            && matches!(
+                packet,
+                KadPacket::SearchKeyReq { .. }
+                    | KadPacket::SearchSourceReq { .. }
+                    | KadPacket::SearchNotesReq { .. }
+                    | KadPacket::PublishKeyReq { .. }
+                    | KadPacket::PublishSourceReq { .. }
+                    | KadPacket::PublishNotesReq { .. }
+            )
+        {
+            return;
+        }
         match packet {
             KadPacket::BootstrapReq => {
                 let rng = &mut self.rng;
@@ -2700,6 +2718,16 @@ impl Kad {
     pub fn set_protocol10(&mut self, on: bool) {
         self.protocol10 = on;
         self.index.legacy = !on;
+    }
+
+    /// Take the index read in the background (aMule-org #1742), keeping
+    /// how it is written and answered, and the publish delays recorded
+    /// meanwhile (#1808).
+    pub fn adopt_index(&mut self, mut index: Index, now: u64) {
+        index.legacy = self.index.legacy;
+        index.merge_loads(&self.index, now);
+        self.index = index;
+        self.index_loading = false;
     }
 
     pub fn protocol10(&self) -> bool {

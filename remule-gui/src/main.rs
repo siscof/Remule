@@ -5,13 +5,16 @@
 //! `amulegui` does, so it works with an existing daemon today and with
 //! `remuled` once that speaks EC (MIGRATION_PLAN.md, Phase 11).
 //!
-//!     remule-gui [-h|--host HOST] [-p|--port PORT] [-P|--password PASSWORD] [--page PAGE]
-//!                [--prefs PREFS_PAGE] [LINK...]
+//!     remule-gui [-h|--host HOST] [-p|--port PORT] [-P|--password PASSWORD] [--password-stdin]
+//!                [--page PAGE] [--prefs PREFS_PAGE] [LINK...]
 //!
 //! Each ed2k:// or magnet: LINK is added once logged in, as amulegui adds
 //! the links it is given (a browser's link handler).
 //! The options are the ones aMule's EC tools take (ExternalConnector.cpp).
-//! Given a password, the GUI connects straight away. With `--prefs`, the
+//! Given a password, the GUI connects straight away. `--password-stdin`
+//! reads it from the first line of stdin, as remulecmd does, so it is not
+//! on the command line where other users of the machine can see it; the
+//! launcher hands it over that way. With `--prefs`, the
 //! preferences dialog opens on that page once logged in, and says on
 //! stderr when it has read the settings.
 
@@ -42,6 +45,8 @@ pub struct Args {
     pub host: Option<String>,
     pub port: Option<u16>,
     pub password: Option<String>,
+    /// `--password-stdin`: the password is the first line of stdin.
+    pub password_stdin: bool,
     pub page: Option<worker::Page>,
     pub prefs: Option<prefs::PrefsPage>,
     /// Links to add once logged in.
@@ -87,7 +92,25 @@ fn percent_decoded(s: &str) -> String {
 }
 
 fn parse_args() -> Result<Args, String> {
-    parse_from(std::env::args().skip(1))
+    let mut a = parse_from(std::env::args().skip(1))?;
+    // Last, so a bad option never waits for input.
+    if a.password_stdin {
+        a.password = Some(first_line(std::io::stdin().lock())?);
+    }
+    Ok(a)
+}
+
+/// The first line of `r`, its line end left out: the password given on
+/// stdin.
+fn first_line(mut r: impl std::io::BufRead) -> Result<String, String> {
+    let mut line = String::new();
+    r.read_line(&mut line)
+        .map_err(|e| format!("could not read the password from stdin: {e}"))?;
+    let line = line.trim_end_matches(['\r', '\n']);
+    if line.is_empty() {
+        return Err("--password-stdin: no password on stdin".into());
+    }
+    Ok(line.to_owned())
 }
 
 /// The options given, the program's name left out.
@@ -130,6 +153,7 @@ fn parse_from(args: impl Iterator<Item = String>) -> Result<Args, String> {
                 )
             }
             "-P" | "--password" => a.password = Some(value()?),
+            "--password-stdin" => a.password_stdin = true,
             "-s" | "--skip" => a.skip = true,
             "--configure-protocols" => {
                 let v = value()?;
@@ -179,7 +203,7 @@ fn parse_from(args: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "--help" => {
                 return Err(
-                    "usage: remule-gui [-h HOST] [-p PORT] [-P PASSWORD] [-s] [--geometry WxH+X+Y] [--configure-protocols on|off] [--configure-file-assoc on|off] [--configure-autostart on|off] [--page PAGE] [--prefs PREFS_PAGE]"
+                    "usage: remule-gui [-h HOST] [-p PORT] [-P PASSWORD] [--password-stdin] [-s] [--geometry WxH+X+Y] [--configure-protocols on|off] [--configure-file-assoc on|off] [--configure-autostart on|off] [--page PAGE] [--prefs PREFS_PAGE]"
                         .into(),
                 )
             }
@@ -231,6 +255,19 @@ fn main() -> eframe::Result {
 mod tests {
     fn parse(args: &[&str]) -> Result<super::Args, String> {
         super::parse_from(args.iter().map(|s| s.to_string()))
+    }
+
+    /// `--password-stdin` takes the first line of stdin, its line end left
+    /// out, and asks for nothing on the command line.
+    #[test]
+    fn the_password_can_come_from_stdin() {
+        let a = parse(&["-p", "4712", "--password-stdin"]).unwrap();
+        assert!(a.password_stdin && a.password.is_none());
+        let line = |s: &str| super::first_line(std::io::Cursor::new(s.as_bytes().to_vec()));
+        assert_eq!(line("s3cret\r\nrest\n").unwrap(), "s3cret");
+        assert_eq!(line("s3cret").unwrap(), "s3cret");
+        assert!(line("").is_err());
+        assert!(line("\n").is_err());
     }
 
     /// A collection handed over as a path or a file:// URL gives its

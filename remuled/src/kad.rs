@@ -64,6 +64,70 @@ pub struct KadNode {
     pub prefs: KadPrefs,
     /// Where its state is kept.
     pub dir: PathBuf,
+    /// The saved index being read in the background (aMule-org #1742).
+    pub index_load: std::sync::Arc<IndexLoad>,
+}
+
+/// How the background read of the index files went.
+#[derive(Debug, Default)]
+pub struct IndexLoad {
+    /// Set when the node stops before the index is adopted: the read ends
+    /// and the saved files are left as they are.
+    cancel: std::sync::atomic::AtomicBool,
+    /// Damaged files that could not be renamed to `.bad`: never
+    /// overwritten, so what they held is not lost.
+    keep: std::sync::Mutex<Vec<&'static str>>,
+}
+
+/// What [`read_index`] found: the index, and the damaged files that could
+/// not be put aside.
+#[derive(Debug)]
+pub struct IndexRead {
+    pub index: ed2k_kad::index::Index,
+    pub keep: Vec<&'static str>,
+}
+
+/// `CIndexed`'s background load (aMule-org #1742): read the index files in
+/// `dir`, each on its own, so a damaged, truncated or unsupported one
+/// loses only its own entries. A damaged file is renamed to `.bad`; one
+/// that cannot be is named in `keep`. `None` when `cancel` is set.
+pub fn read_index(
+    dir: &std::path::Path,
+    kad_id: UInt128,
+    now: u64,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<IndexRead> {
+    use std::sync::atomic::Ordering;
+    let mut index = ed2k_kad::index::Index::new(kad_id);
+    let mut keep = Vec::new();
+    for (i, name) in INDEX_FILES.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let path = dir.join(name);
+        let Ok(b) = std::fs::read(&path) else {
+            continue;
+        };
+        let before = index.clone();
+        let r = match i {
+            0 => index.read_load_file(&b, now),
+            1 => index.read_keyword_file(&b, now),
+            _ => index.read_source_file(&b, now),
+        };
+        if let Err(e) = r {
+            index = before;
+            let mut bad = path.as_os_str().to_owned();
+            bad.push(".bad");
+            match std::fs::rename(&path, &bad) {
+                Ok(()) => info!("{name}: {e}; put aside as {name}.bad"),
+                Err(re) => {
+                    info!("{name}: {e}; could not be put aside ({re}): it is not overwritten");
+                    keep.push(*name);
+                }
+            }
+        }
+    }
+    (!cancel.load(Ordering::Relaxed)).then_some(IndexRead { index, keep })
 }
 
 /// How to start a Kad node.
@@ -132,10 +196,32 @@ async fn finish(a: &KadStart, prefs: KadPrefs, handle: KadHandle) -> Result<KadN
     for b in &a.bootstrap {
         handle.bootstrap(*b).await;
     }
+    let index_load = std::sync::Arc::new(IndexLoad::default());
+    let (load, h, dir) = (index_load.clone(), handle.index_adopter(), a.dir.clone());
+    let kad_id = prefs.kad_id;
+    tokio::spawn(async move {
+        let l = load.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            read_index(&dir, kad_id, driver::unix_now(), &l.cancel)
+        })
+        .await;
+        let Ok(Some(r)) = read else {
+            return;
+        };
+        *load.keep.lock().unwrap() = r.keep;
+        let st = r.index.stats();
+        if h.adopt(r.index).await && st.keywords + st.sources + st.loads > 0 {
+            info!(
+                "index: {} keyword entries, {} sources, {} loads",
+                st.keywords, st.sources, st.loads
+            );
+        }
+    });
     Ok(KadNode {
         handle,
         prefs,
         dir: a.dir.clone(),
+        index_load,
     })
 }
 
@@ -184,19 +270,8 @@ fn load(a: &KadStart) -> Result<(Kad, KadPrefs), String> {
     kad.connect_options = a.connect_options;
     kad.natt_transports = a.natt_transports;
     kad.test_ips = Some(a.test_ips.clone());
-    for (i, name) in INDEX_FILES.iter().enumerate() {
-        let Ok(b) = std::fs::read(a.dir.join(name)) else {
-            continue;
-        };
-        let r = match i {
-            0 => kad.index.read_load_file(&b, now),
-            1 => kad.index.read_keyword_file(&b, now),
-            _ => kad.index.read_source_file(&b, now),
-        };
-        if let Err(e) = r {
-            info!("{name}: {e} (ignored)");
-        }
-    }
+    // Read in the background by `finish` (aMule-org #1742).
+    kad.index_loading = true;
     // `LoadPublishSeeds`
     let seeds_path = a.dir.join(ed2k_kad::publish_seeds::FILE_NAME);
     if let Ok(b) = std::fs::read(&seeds_path) {
@@ -206,13 +281,6 @@ fn load(a: &KadStart) -> Result<(Kad, KadPrefs), String> {
                 seeds_path.display()
             );
         }
-    }
-    let st = kad.index.stats();
-    if st.keywords + st.sources + st.loads > 0 {
-        info!(
-            "index: {} keyword entries, {} sources, {} loads",
-            st.keywords, st.sources, st.loads
-        );
     }
     if let Some(n) = &nodes {
         let taken = kad.load_nodes(n, now);
@@ -235,6 +303,26 @@ fn load(a: &KadStart) -> Result<(Kad, KadPrefs), String> {
     Ok((kad, prefs))
 }
 
+/// Write `path` through `path.new`: flushed and closed before it replaces
+/// the previous copy; removed if anything fails.
+fn write_staged(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".new");
+    let tmp = PathBuf::from(tmp);
+    let r = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
 impl KadNode {
     /// Save what was learned, as aMule does on exit.
     pub async fn save(&self) -> Result<(), String> {
@@ -246,10 +334,26 @@ impl KadNode {
             }
             None => info!("fewer than 25 contacts: nodes.dat not written"),
         }
+        // Before the index is adopted, its files stay as they are.
+        self.index_load
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(f) = self.handle.index_files().await {
+            let keep = self.index_load.keep.lock().unwrap().clone();
+            // Each through its own staging file, so one failing leaves the
+            // others and its previous copy (aMule-org #1742).
+            let mut failed = None;
             for (name, bytes) in INDEX_FILES.iter().zip([f.load, f.keywords, f.sources]) {
+                if keep.contains(name) {
+                    continue;
+                }
                 let path = self.dir.join(name);
-                std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+                if let Err(e) = write_staged(&path, &bytes) {
+                    failed.get_or_insert(format!("{}: {e}", path.display()));
+                }
+            }
+            if let Some(e) = failed {
+                return Err(e);
             }
         }
         if let Some(b) = self.handle.publish_seeds().await {
@@ -272,6 +376,37 @@ impl KadNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The index files are read on their own (aMule-org #1742): a damaged
+    /// one is put aside as `.bad` and loses only its own entries.
+    #[test]
+    fn a_damaged_index_file_is_put_aside_and_the_others_kept() {
+        let dir = std::env::temp_dir().join(format!("remuled-kadindex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = driver::unix_now();
+        let id = UInt128::new(9);
+        let mut index = ed2k_kad::index::Index::new(id);
+        index.add_load(UInt128::new(1), now as u32 + 3600, now);
+        std::fs::write(dir.join("load_index.dat"), index.write_load_file(now)).unwrap();
+        // A truncated source file.
+        std::fs::write(dir.join("src_index.dat"), [1u8, 0, 0]).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let r = read_index(&dir, id, now, &cancel).unwrap();
+        assert_eq!(r.index.stats().loads, 1);
+        assert!(r.keep.is_empty());
+        assert!(!dir.join("src_index.dat").exists());
+        assert!(dir.join("src_index.dat.bad").exists());
+        assert!(dir.join("load_index.dat").exists());
+        // Stopped first: nothing is adopted.
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(read_index(&dir, id, now, &cancel).is_none());
+        // Saved through a staging file, which does not stay.
+        write_staged(&dir.join("load_index.dat"), b"x").unwrap();
+        assert_eq!(std::fs::read(dir.join("load_index.dat")).unwrap(), b"x");
+        assert!(!dir.join("load_index.dat.new").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use ed2k_kad::publish_seeds::{self, Entry, Seed};
 
     /// The seeds of the last publishes are read back at start, and not

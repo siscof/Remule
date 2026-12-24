@@ -291,6 +291,7 @@ pub async fn run(a: KadArgs) -> Result<(), String> {
         handle: h,
         prefs: node.prefs,
         dir: node.dir,
+        index_load: node.index_load,
     }
     .save()
     .await

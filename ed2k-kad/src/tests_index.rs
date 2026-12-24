@@ -1143,3 +1143,40 @@ fn a_full_keyword_index_takes_refreshes_only() {
     let load = node.publish_keys(key, vec![(kept, tags())], from.0, from.1, now + 2);
     assert!(load.is_some_and(|l| l < 100), "a refresh alone");
 }
+
+/// While the saved index is read in the background (aMule-org #1742), a
+/// publish is neither taken nor acknowledged; once the index is adopted,
+/// it is.
+#[test]
+fn publishes_wait_for_the_index_to_be_adopted() {
+    let mut rng = StdRng::seed_from_u64(3);
+    let target = keyword_target("remule");
+    let ids = vec![UInt128::new(rng.gen()), target ^ UInt128::new(5)];
+    let mut net = Net::new(&ids, &mut rng);
+    net.nodes[1].index_loading = true;
+    let publish = KadPacket::PublishKeyReq {
+        key: target,
+        files: vec![(
+            UInt128::from_be_bytes([0x42; 16]),
+            vec![
+                SizedTag::new(s(tag::FILENAME, "remule.tar.gz")),
+                SizedTag::new(i(tag::FILESIZE, 1000)),
+            ],
+        )],
+    };
+    let now = net.now;
+    let to1 = net.addrs[1];
+    let d = net.nodes[0].send_to_test(&publish, to1, 8, Some(ids[1]), now);
+    net.post(0, vec![d]);
+    net.deliver();
+    assert_eq!(net.nodes[1].stats.publishes_stored, 0);
+    assert_eq!(net.nodes[1].index.stats().keywords, 0);
+
+    net.nodes[1].adopt_index(crate::index::Index::new(ids[1]), now);
+    assert!(!net.nodes[1].index_loading);
+    let d = net.nodes[0].send_to_test(&publish, to1, 8, Some(ids[1]), now);
+    net.post(0, vec![d]);
+    net.deliver();
+    assert_eq!(net.nodes[1].stats.publishes_stored, 1);
+    assert_eq!(net.nodes[1].index.stats().keywords, 1);
+}

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! What amuled's command line does before it runs (`CamuleAppCommon::
-//! InitCommon`, `CamuleApp::OnInit`): `--reset-config`, `--ec-config`,
-//! and links given to it.
+//! InitCommon`, `CamuleApp::OnInit`): `--reset-config`,
+//! `--set-ec-pass-stdin`, and links given to it. There is no `--ec-config`:
+//! a password is entered one way only, from stdin (aMule-org #2531).
 
 use std::path::Path;
 
@@ -140,16 +141,15 @@ pub fn first_run_of(dir: &Path, version: &str) -> std::io::Result<bool> {
     Ok(first)
 }
 
-/// `GetPassword(false)`: the MD5 digest of a password, `None` for the
-/// empty one ("No empty password allowed.").
+/// The MD5 digest of a password, `None` for the empty one.
 pub fn digest(password: &str) -> Option<String> {
     (!password.is_empty()).then(|| password_digest(password))
 }
 
-/// `--ec-config` with the password asked: its verifier saved (the older
-/// `ECPassword` dropped) and External Connections switched on.
-pub fn ec_config(dir: &Path, password: &str) -> Result<(), String> {
-    let digest = digest(password).ok_or("No empty password allowed.")?;
+/// A new EC password saved: its verifier (the older `ECPassword`
+/// dropped), and External Connections switched on.
+pub fn save_ec_password(dir: &Path, password: &str) -> Result<(), String> {
+    let digest = digest(password).ok_or("The EC password must not be empty.")?;
     let v = Verifier::create_random(&digest)
         .map_err(|_| "Could not generate ECPasswordVerifier.".to_owned())?;
     crate::config::update_conf(dir, |c| {
@@ -172,16 +172,12 @@ pub fn set_ec_pass(
     if password.is_empty() {
         return Err("The EC password must not be empty.".into());
     }
-    ec_config(dir, &password)
+    save_ec_password(dir, &password)
 }
 
-/// `getpass("Enter password for mule connection: ")`: read from the
-/// terminal without echo where it can be turned off.
-pub fn ask_password() -> std::io::Result<String> {
-    ask_password_as("Enter password for mule connection: ")
-}
-
-/// [`ask_password`], asked with `prompt`.
+/// `mulecommon::ReadPassword`: a password asked with `prompt`, read from
+/// the terminal without echo where it can be turned off, or one line from
+/// a redirected stdin.
 pub fn ask_password_as(prompt: &str) -> std::io::Result<String> {
     use std::io::Write;
     print!("{prompt}");
@@ -322,15 +318,15 @@ mod tests {
     }
 
     #[test]
-    fn ec_config_saves_a_verifier_and_turns_ec_on() {
+    fn save_ec_password_saves_a_verifier_and_turns_ec_on() {
         let d = temp("ecconfig");
         std::fs::write(
             d.join("amule.conf"),
             "[ExternalConnect]\nAcceptExternalConnections=0\nECPassword=5ebe2294ecd0e0f08eab7690d2a6ee69\n",
         )
         .unwrap();
-        assert!(ec_config(&d, "").is_err(), "no empty password");
-        ec_config(&d, "hunter2").unwrap();
+        assert!(save_ec_password(&d, "").is_err(), "no empty password");
+        save_ec_password(&d, "hunter2").unwrap();
         let saved = std::fs::read_to_string(d.join("amule.conf")).unwrap();
         assert!(saved.contains("AcceptExternalConnections=1"), "{saved}");
         assert!(!saved.contains("ECPassword="), "{saved}");

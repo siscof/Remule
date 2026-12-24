@@ -1028,7 +1028,7 @@ pub fn ec_credential(
     if !legacy.is_empty() && !is_password_digest(&legacy) {
         return Err(concat!(
             "ECPassword contains an invalid or empty-password digest. ",
-            "Run amuled --ec-config to set a new EC password."
+            "Run remuled --set-ec-pass-stdin to set a new EC password."
         )
         .into());
     }

@@ -103,10 +103,16 @@ grep -q "TCP socket (ECServer) listening" "$WORK/remuled.log" || fail "remuled n
 # --- running both --------------------------------------------------------------
 
 # One command with one client; its output on stdout.
+# The password goes on stdin to a client that takes --password-stdin
+# (remulecmd, and amulecmd since aMule-org #2531), else as -P.
 run() {
 	local client=$1
 	shift
-	"$client" -h 127.0.0.1 -p "$EC_PORT" -P "$EC_PASS" "$@" 2>&1 || true
+	if "$client" --help 2>&1 | grep -q -- --password-stdin; then
+		printf '%s\n' "$EC_PASS" | "$client" -h 127.0.0.1 -p "$EC_PORT" --password-stdin "$@" 2>&1 || true
+	else
+		"$client" -h 127.0.0.1 -p "$EC_PORT" -P "$EC_PASS" "$@" 2>&1 || true
+	fi
 }
 
 # What may differ: the program's name and version, and search IDs.

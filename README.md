@@ -78,7 +78,7 @@ A native (egui) port of `amulegui`. It connects to an aMule daemon over External
 
     cargo run --release -p remule-gui -- [-h HOST] [-p PORT] [-P PASSWORD]
 
-Without options it opens a connect dialog (default `localhost:4712`). The daemon needs External Connections enabled and a password set (`amuled --ec-config`).
+Without options it opens a connect dialog (default `localhost:4712`). The daemon needs External Connections enabled and a password set (`amuled --set-ec-pass-stdin`, or `remuled --set-ec-pass-stdin`).
 
 To try it without a daemon, run the scripted stand-in, which speaks the real EC login and serves made-up downloads, servers and search results:
 

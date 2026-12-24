@@ -708,54 +708,6 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
         counter(d.clients_filtered),
     );
     let banned = ids.node("Banned: %s", Some("clients_banned"), counter(d.banned));
-    let mut keys = ids.node("Kad receiver keys", Some("kad_receiver_keys"), Vec::new());
-    for ((name, valid, missing), count) in [
-        (
-            "Keyword publish",
-            "kad_recv_key_keyword_publish_valid",
-            "kad_recv_key_keyword_publish_missing",
-        ),
-        (
-            "Source publish",
-            "kad_recv_key_source_publish_valid",
-            "kad_recv_key_source_publish_missing",
-        ),
-        (
-            "Notes publish",
-            "kad_recv_key_notes_publish_valid",
-            "kad_recv_key_notes_publish_missing",
-        ),
-        (
-            "Firewall check",
-            "kad_recv_key_firewall_check_valid",
-            "kad_recv_key_firewall_check_missing",
-        ),
-        (
-            "Firewall check 2",
-            "kad_recv_key_firewall_check2_valid",
-            "kad_recv_key_firewall_check2_missing",
-        ),
-        (
-            "Find buddy",
-            "kad_recv_key_find_buddy_valid",
-            "kad_recv_key_find_buddy_missing",
-        ),
-        (
-            "Callback",
-            "kad_recv_key_callback_valid",
-            "kad_recv_key_callback_missing",
-        ),
-    ]
-    .into_iter()
-    .zip(d.kad_receiver_keys)
-    {
-        let mut h = ids.node(name, None, Vec::new());
-        h.children
-            .push(ids.node("Keys valid: %s", Some(valid), counter(count.valid)));
-        h.children
-            .push(ids.node("Keys missing: %s", Some(missing), counter(count.missing)));
-        keys.children.push(h);
-    }
     // CStatTreeItemTotalClients: known and unknown, then known.
     let total = ids.node(
         "Total: %i Known: %i",
@@ -773,7 +725,6 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
     fixed.extend(software_nodes(&d.clients));
     clients.children = value_sort(fixed);
     root.children.push(clients);
-    root.children.push(keys);
 
     let mut servers = ids.node("Servers", Some("servers"), Vec::new());
     let s = [
@@ -853,6 +804,10 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
     shared.children.push(avg);
     root.children.push(shared);
 
+    // `Diagnostics` (aMule-org #2500, #2475): counters for bug reports,
+    // English only: Kad Buddies, Kad Receiver Keys, NAT Traversal, IPv6,
+    // the source contact routes, publishing and source exchange.
+    let mut diagnostics = ids.node("Diagnostics", Some("diagnostics"), Vec::new());
     let mut buddies = ids.node("Kad Buddies", Some("kad_buddies"), Vec::new());
     let mut serving = ids.node(
         "Serving Firewalled Nodes",
@@ -1054,29 +1009,130 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
         }
     }
     buddies.children = vec![serving, own];
-    root.children.push(buddies);
-
-    // A server source that a peer's source exchange also lists, a Kad
-    // source our server then offers... (aMule-org #2501): beside Found
-    // Sources, whose children partition its count. Made after every node
-    // aMule has, so their IDs stay aMule's.
-    let gained = ids.node(
-        "Sources That Gained Another Origin: %s",
-        Some("sources_gained_origin"),
-        counter(d.sources_gained_origin),
-    );
-    if let Some(downloads) = find_node(&mut root, "downloads") {
-        let at = downloads
-            .children
-            .iter()
-            .position(|c| c.key == Some("found_sources"))
-            .map_or(downloads.children.len(), |i| i + 1);
-        downloads.children.insert(at, gained);
+    diagnostics.children.push(buddies);
+    // What each Kad request handler learned about receiver keys.
+    let mut keys = ids.node("Kad Receiver Keys", Some("kad_receiver_keys"), Vec::new());
+    for ((name, valid, missing), count) in [
+        (
+            "Keyword publish",
+            "kad_recv_key_keyword_publish_valid",
+            "kad_recv_key_keyword_publish_missing",
+        ),
+        (
+            "Source publish",
+            "kad_recv_key_source_publish_valid",
+            "kad_recv_key_source_publish_missing",
+        ),
+        (
+            "Notes publish",
+            "kad_recv_key_notes_publish_valid",
+            "kad_recv_key_notes_publish_missing",
+        ),
+        (
+            "Firewall check",
+            "kad_recv_key_firewall_check_valid",
+            "kad_recv_key_firewall_check_missing",
+        ),
+        (
+            "Firewall check 2",
+            "kad_recv_key_firewall_check2_valid",
+            "kad_recv_key_firewall_check2_missing",
+        ),
+        (
+            "Find buddy",
+            "kad_recv_key_find_buddy_valid",
+            "kad_recv_key_find_buddy_missing",
+        ),
+        (
+            "Callback",
+            "kad_recv_key_callback_valid",
+            "kad_recv_key_callback_missing",
+        ),
+    ]
+    .into_iter()
+    .zip(d.kad_receiver_keys)
+    {
+        let mut h = ids.node(name, None, Vec::new());
+        h.children
+            .push(ids.node("Keys valid: %s", Some(valid), counter(count.valid)));
+        h.children
+            .push(ids.node("Keys missing: %s", Some(missing), counter(count.missing)));
+        keys.children.push(h);
     }
+    diagnostics.children.push(keys);
 
-    // `Diagnostics` (aMule-org #2500): the source requests peers sent us
-    // and what they got.
-    let mut diagnostics = ids.node("Diagnostics", Some("diagnostics"), Vec::new());
+    // `IPv6 (Session)` (aMule-org #2477), English only like the rest.
+    let mut ipv6 = ids.node("IPv6 (Session)", Some("ipv6"), Vec::new());
+    let v = &d.ipv6_stats;
+    for (label, key, n) in [
+        ("Connections Dialled: %s", "ipv6_dials", v.dials),
+        (
+            "Dials Answered: %s",
+            "ipv6_dials_answered",
+            v.dials_answered,
+        ),
+        (
+            "Dials Not Answered: %s",
+            "ipv6_dials_unanswered",
+            v.dials_unanswered,
+        ),
+        (
+            "Inbound Hellos From Outside Our /48: %s",
+            "ipv6_inbound_hellos",
+            v.inbound_hellos,
+        ),
+        (
+            "Hellos With an IPv6 Address: %s",
+            "ipv6_hellos_with_address",
+            v.hellos_with_address,
+        ),
+        (
+            "Server Sources Accepted: %s",
+            "ipv6_server_sources_accepted",
+            v.server_sources_accepted,
+        ),
+        (
+            "Server Sources Ignored: %s",
+            "ipv6_server_sources_ignored",
+            v.server_sources_ignored,
+        ),
+    ] {
+        ipv6.children.push(ids.node(label, Some(key), counter(n)));
+    }
+    diagnostics.children.push(ipv6);
+    // Source Contact Routes (aMule-org #2491): how sources were reached
+    // when a route failed, and what merged copies brought.
+    let mut routes = ids.node(
+        "Source Contact Routes (Session)",
+        Some("source_routes"),
+        Vec::new(),
+    );
+    let r = &d.source_routes;
+    for (label, key, n) in [
+        (
+            "Next Route Tried After a Failed One: %s",
+            "source_routes_next_route",
+            r.next_route,
+        ),
+        (
+            "Sources Reached After a Failed Route: %s",
+            "source_routes_reached_after_failure",
+            r.reached_after_failure,
+        ),
+        (
+            "Copies That Added a Route: %s",
+            "source_routes_merge_took_route",
+            r.merge_took_route,
+        ),
+        (
+            "Copies Kept Only as a Fallback: %s",
+            "source_routes_merge_kept_fallback",
+            r.merge_kept_fallback,
+        ),
+    ] {
+        routes.children.push(ids.node(label, Some(key), counter(n)));
+    }
+    diagnostics.children.push(routes);
     // Publishing: the eD2k server's offers, and the Kad source lookups.
     let mut publishing = ids.node("Publishing", Some("publishing"), Vec::new());
     let mut kad = ids.node("Kad Sources", Some("publishing_kad"), Vec::new());
@@ -1173,79 +1229,25 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
             .push(ids.node(label, Some(key), counter(n)));
     }
     diagnostics.children.push(exchange);
-    // Source Contact Routes (aMule-org #2491): how sources were reached
-    // when a route failed, and what merged copies brought.
-    let mut routes = ids.node(
-        "Source Contact Routes (Session)",
-        Some("source_routes"),
-        Vec::new(),
-    );
-    let r = &d.source_routes;
-    for (label, key, n) in [
-        (
-            "Next Route Tried After a Failed One: %s",
-            "source_routes_next_route",
-            r.next_route,
-        ),
-        (
-            "Sources Reached After a Failed Route: %s",
-            "source_routes_reached_after_failure",
-            r.reached_after_failure,
-        ),
-        (
-            "Copies That Added a Route: %s",
-            "source_routes_merge_took_route",
-            r.merge_took_route,
-        ),
-        (
-            "Copies Kept Only as a Fallback: %s",
-            "source_routes_merge_kept_fallback",
-            r.merge_kept_fallback,
-        ),
-    ] {
-        routes.children.push(ids.node(label, Some(key), counter(n)));
-    }
-    diagnostics.children.push(routes);
-    // `IPv6 (Session)` (aMule-org #2477), English only like the rest.
-    let mut ipv6 = ids.node("IPv6 (Session)", Some("ipv6"), Vec::new());
-    let v = &d.ipv6_stats;
-    for (label, key, n) in [
-        ("Connections Dialled: %s", "ipv6_dials", v.dials),
-        (
-            "Dials Answered: %s",
-            "ipv6_dials_answered",
-            v.dials_answered,
-        ),
-        (
-            "Dials Not Answered: %s",
-            "ipv6_dials_unanswered",
-            v.dials_unanswered,
-        ),
-        (
-            "Inbound Hellos From Outside Our /48: %s",
-            "ipv6_inbound_hellos",
-            v.inbound_hellos,
-        ),
-        (
-            "Hellos With an IPv6 Address: %s",
-            "ipv6_hellos_with_address",
-            v.hellos_with_address,
-        ),
-        (
-            "Server Sources Accepted: %s",
-            "ipv6_server_sources_accepted",
-            v.server_sources_accepted,
-        ),
-        (
-            "Server Sources Ignored: %s",
-            "ipv6_server_sources_ignored",
-            v.server_sources_ignored,
-        ),
-    ] {
-        ipv6.children.push(ids.node(label, Some(key), counter(n)));
-    }
-    diagnostics.children.push(ipv6);
     root.children.push(diagnostics);
+
+    // A server source that a peer's source exchange also lists, a Kad
+    // source our server then offers... (aMule-org #2501): beside Found
+    // Sources, whose children partition its count. Made after every node
+    // aMule has, so their IDs stay aMule's.
+    let gained = ids.node(
+        "Sources That Gained Another Origin: %s",
+        Some("sources_gained_origin"),
+        counter(d.sources_gained_origin),
+    );
+    if let Some(downloads) = find_node(&mut root, "downloads") {
+        let at = downloads
+            .children
+            .iter()
+            .position(|c| c.key == Some("found_sources"))
+            .map_or(downloads.children.len(), |i| i + 1);
+        downloads.children.insert(at, gained);
+    }
 
     // `kadBuddyRows`' NAT-T requests, after the refused ones; made after
     // every node aMule numbered, so their IDs stay aMule's.

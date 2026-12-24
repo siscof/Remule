@@ -472,10 +472,20 @@ impl SearchList {
     /// `GetSearchBarStatusById`: a finished search 0xfffe with a Kad part,
     /// else 0xffff; a running one its percent.
     pub fn bar_status(&self, now: Instant) -> u32 {
-        match self.lifecycle() {
+        self.bar_status_as(self.lifecycle(), now)
+    }
+
+    /// [`SearchList::bar_status`] for the search with this ID
+    /// ([`SearchList::lifecycle_by_id`]).
+    pub fn bar_status_by_id(&self, now: Instant) -> u32 {
+        self.bar_status_as(self.lifecycle_by_id(), now)
+    }
+
+    fn bar_status_as(&self, l: Lifecycle, now: Instant) -> u32 {
+        match l {
             Lifecycle::Finished if matches!(self.kind, Kind::Kad | Kind::All) => 0xfffe,
             Lifecycle::Finished => 0xffff,
-            _ => self.percent(now).into(),
+            _ => self.percent_as(l, now).into(),
         }
     }
 
@@ -921,9 +931,30 @@ impl SearchList {
         }
     }
 
+    /// `GetSearchLifecycleStateById` for this search: what
+    /// [`SearchList::lifecycle`] says, but a search that was started and
+    /// is current no more is finished, not idle, whatever it kept
+    /// (aMule-org #1112: one that kept no results stayed idle, read as
+    /// running at 0%). The ID-less, legacy reply keeps the scalar state.
+    pub fn lifecycle_by_id(&self) -> Lifecycle {
+        match self.lifecycle() {
+            Lifecycle::Idle if self.started.is_some() => Lifecycle::Finished,
+            l => l,
+        }
+    }
+
+    /// `GetSearchLifecyclePercentById`.
+    pub fn percent_by_id(&self, now: Instant) -> u8 {
+        self.percent_as(self.lifecycle_by_id(), now)
+    }
+
     /// `GetSearchLifecyclePercent`.
     pub fn percent(&self, now: Instant) -> u8 {
-        match self.lifecycle() {
+        self.percent_as(self.lifecycle(), now)
+    }
+
+    fn percent_as(&self, l: Lifecycle, now: Instant) -> u8 {
+        match l {
             Lifecycle::Idle => 0,
             Lifecycle::Finished => 100,
             Lifecycle::Running => match self.kind {
@@ -1258,9 +1289,9 @@ impl ByIdSearch {
             Some(_) => (KIND_BROWSE, Lifecycle::Finished as u64, 100, 0xffff),
             None => (
                 self.list.kind() as u64,
-                self.list.lifecycle() as u64,
-                self.list.percent(now),
-                self.list.bar_status(now),
+                self.list.lifecycle_by_id() as u64,
+                self.list.percent_by_id(now),
+                self.list.bar_status_by_id(now),
             ),
         }
     }
@@ -1401,7 +1432,7 @@ impl Searches {
         self.by_id
             .iter()
             .find(|s| s.id == id)
-            .map(|s| s.list.lifecycle())
+            .map(|s| s.list.lifecycle_by_id())
     }
 
     /// The ID the next search would take, for tests.
@@ -1756,13 +1787,13 @@ impl Searches {
             return;
         }
         out.extend([
-            Tag::int(EC_TAG_SEARCH_STATUS, l.bar_status(now).into()),
+            Tag::int(EC_TAG_SEARCH_STATUS, l.bar_status_by_id(now).into()),
             Tag::int(EC_TAG_SEARCH_ID, s.id.into()),
             Tag::string(EC_TAG_SEARCH_NAME, &s.name),
-            Tag::int(EC_TAG_SEARCH_LIFECYCLE_STATE, l.lifecycle() as u64),
+            Tag::int(EC_TAG_SEARCH_LIFECYCLE_STATE, l.lifecycle_by_id() as u64),
             Tag::int(EC_TAG_SEARCH_LIFECYCLE_KIND, l.kind() as u64),
             Tag::int(EC_TAG_SEARCH_RESULT_COUNT, l.results().len() as u64),
-            Tag::int(EC_TAG_SEARCH_LIFECYCLE_PERCENT, l.percent(now).into()),
+            Tag::int(EC_TAG_SEARCH_LIFECYCLE_PERCENT, l.percent_by_id(now).into()),
             Tag::int(EC_TAG_SEARCH_ED2K_ACTIVE, l.ed2k_running().into()),
             Tag::int(EC_TAG_SEARCH_KAD_ACTIVE, l.kad_running().into()),
         ]);

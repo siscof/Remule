@@ -376,9 +376,13 @@ impl Uploader {
     /// `CheckForAggressive`, then `IsBanned`: an upload request from
     /// `user` at `ip`. `true` when it is (now) banned: it is not answered,
     /// and leaves the queue.
+    /// An IPv6 sender is banned by its address too (aMule-org #2430), and
+    /// a ban is read under the IPv6 the peer advertised in its own hello
+    /// as well (#2589); only the live address is ever banned.
     fn banned_for_asking(&mut self, user: Md4Hash, ip: IpAddr, now: Instant) -> bool {
-        let IpAddr::V4(v4) = ip else { return false };
-        let banned = self.bans.is_banned(v4, now);
+        let advertised = self.queue.hello_of(&user).and_then(|h| h.ipv6);
+        let banned = self.bans.is_banned(ip, now)
+            || advertised.is_some_and(|v6| self.bans.is_banned(v6, now));
         let evil = self.aggressive.entry(user).or_default().request(now);
         // Spared when we download from it, known by its hello's hash (the
         // queue's key is its address for a peer with no hash).
@@ -389,7 +393,7 @@ impl Uploader {
             .and_then(|p| p.session.peer())
             .map_or(user, |h| h.user_hash);
         if evil && !banned && !self.downloading.contains(&real) {
-            self.bans.ban(v4, now);
+            self.bans.ban(ip, now);
             self.queue.remove(&user);
             return true;
         }
@@ -649,10 +653,12 @@ impl Uploader {
             return None;
         }
         let p = self.peers.get(&conn)?;
-        if let IpAddr::V4(v4) = p.ip {
-            if self.bans.is_banned(v4, Instant::now()) {
-                return Some(None);
-            }
+        let now = Instant::now();
+        let advertised = p.session.peer().and_then(|h| h.ipv6);
+        if self.bans.is_banned(p.ip, now)
+            || advertised.is_some_and(|v6| self.bans.is_banned(v6, now))
+        {
+            return Some(None);
         }
         let hello = p.session.peer()?;
         let unicode = hello.misc1.is_some_and(|m| m.unicode);
@@ -1564,6 +1570,10 @@ impl Uploader {
             if let Some(a) = self.aggressive.get_mut(&user) {
                 a.reset();
             }
+            // Lifted under the IPv6 it advertised as well (aMule-org #2589).
+            if let Some(v6) = self.queue.hello_of(&user).and_then(|h| h.ipv6) {
+                self.bans.unban(v6);
+            }
         }
         true
     }
@@ -1867,10 +1877,7 @@ impl Uploader {
             }
         }
         let bans = self.bans.clone();
-        let banned = move |ip: &IpAddr| match ip {
-            IpAddr::V4(v4) => bans.is_banned(*v4, now),
-            IpAddr::V6(_) => false,
-        };
+        let banned = move |ip: &IpAddr| bans.is_banned(*ip, now);
         for a in self.queue.process_skipping(self.rate, now, &banned) {
             match a {
                 QueueAction::GiveSlot(user) => {

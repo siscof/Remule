@@ -1515,6 +1515,51 @@ fn an_aggressive_peer_is_banned() {
     }
 }
 
+/// A ban on the IPv6 a peer advertised in its own hello holds when it asks
+/// over IPv4; lifting its IPv4 ban lifts that one too (aMule-org #2589).
+#[test]
+fn a_ban_holds_under_the_advertised_ipv6() {
+    use std::net::SocketAddrV4;
+    use std::sync::Arc;
+
+    use ed2k_peer::udp::UdpPacket;
+
+    use crate::bans::BanList;
+
+    let dir = TempDir::new("upload-ban-v6");
+    let (mut up, mut d, _, now) = callback_setup(&dir);
+    let bans = Arc::new(BanList::default());
+    up.set_bans(bans.clone());
+    let v6: std::net::Ipv6Addr = "2a00:1::9".parse().unwrap();
+    let mut hello = downloader_hello();
+    hello.ipv6 = Some(v6);
+    queue_then_go_idle_as(&mut up, &mut d, hello, now);
+    let user = Md4Hash([0x11; 16]);
+    let v = up
+        .queue()
+        .hello_of(&user)
+        .and_then(|h| h.misc1)
+        .map_or(0, |m| m.udp_version);
+    let ping = UdpPacket::ReaskFilePing {
+        file: d.pf.hash(),
+        parts: None,
+        complete_sources: None,
+    }
+    .to_datagram(v);
+    let ip = Ipv4Addr::new(10, 0, 0, 9);
+    let from = SocketAddrV4::new(ip, 4672);
+    let at = now + Duration::from_secs(60);
+    assert_eq!(up.udp_reask(from, &ping, at).len(), 1);
+    bans.ban(v6, at);
+    bans.ban(ip, at);
+    assert!(up.unban(ip));
+    assert!(!bans.is_banned(v6, at), "lifted under its IPv6 too");
+    bans.ban(v6, at);
+    let at = at + Duration::from_secs(60);
+    assert!(up.udp_reask(from, &ping, at).is_empty());
+    assert_eq!(up.queue().waiting_count(), 0);
+}
+
 /// `OP_AICHREQUEST` counts as aggressive too: each answer reads a hash set
 /// from disk. A peer that has asked for an upload and then sends four
 /// AICH requests in quick succession (3, 6, 9, 12) is banned at the fourth,

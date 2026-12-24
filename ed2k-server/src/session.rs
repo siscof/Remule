@@ -134,7 +134,8 @@ pub enum Event {
         crypt_options: Option<u8>,
         user_hash: Option<Md4Hash>,
     },
-    CallbackFail,
+    /// `OP_CALLBACK_FAIL`: the LowID refused and why, when named.
+    CallbackFail(Option<(u32, u8)>),
     /// `OP_LOWID_HOLEPUNCH_INFO`, from a server that runs the hole punch.
     HolePunchInfo(packets::HolePunchInfo),
     /// `OP_NAT_CALLBACKREQUESTED`, after our opt-in.
@@ -478,7 +479,7 @@ impl Session {
                 crypt_options,
                 user_hash,
             }),
-            ServerPacket::CallbackFail(_) => out.events.push(Event::CallbackFail),
+            ServerPacket::CallbackFail(named) => out.events.push(Event::CallbackFail(named)),
             ServerPacket::Ipv6CallbackRequested {
                 ip,
                 port,

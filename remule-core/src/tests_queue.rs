@@ -4166,6 +4166,66 @@ fn lowid_sources_are_asked_for_the_ipv6_callback_first() {
     }
 }
 
+/// A named refusal of our IPv6 callback: the source's hole punch goes at
+/// once; one that has not opted in is asked no IPv6 callback again, and
+/// "not offered" ends them all for the server session (aMule-org #2620,
+/// #2652).
+#[test]
+fn ipv6_callback_refusals_are_acted_on() {
+    use ed2k_server::packets::Source;
+    for reason in [6u8, 1, 5] {
+        let (dir, _d, h, _q) = setup("q-v6-refused");
+        let srv: SocketAddr = "198.51.100.50:4661".parse().unwrap();
+        let mut c = config(&dir);
+        c.ours.id = 77;
+        c.server = Some((srv, true));
+        c.reask = Duration::from_secs(60);
+        let mut q = DownloadQueue::new(c);
+        q.set_ipv6_callback(true);
+        q.add_file(PartFile::create(&dir.temp(), "x", h.ed2k, SIZE).unwrap());
+        let now = Instant::now();
+        for id in [5, 7] {
+            let src = Source {
+                id,
+                port: 4662,
+                crypt_options: None,
+                user_hash: None,
+                ipv6: None,
+            };
+            q.add_source(
+                h.ed2k,
+                Endpoint::from_server_as(&src, Some(srv)).unwrap(),
+                Origin::Server,
+                now,
+            );
+        }
+        let asks = |a: &[Action]| -> Vec<(u32, &'static str)> {
+            let mut v: Vec<_> = a
+                .iter()
+                .filter_map(|a| match a {
+                    Action::Report(Report::Ipv6CallbackRequest { low_id }) => Some((*low_id, "v6")),
+                    Action::Report(Report::HolePunchRequest { low_id }) => Some((*low_id, "punch")),
+                    _ => None,
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(asks(&q.tick(now)), [(5, "v6"), (7, "v6")]);
+        q.server_callback_refused(5, reason, now + Duration::from_secs(1));
+        assert_eq!(asks(&q.tick(now + Duration::from_secs(2))), [(5, "punch")]);
+        let next = now + Duration::from_secs(80);
+        let want: Vec<(u32, &str)> = match reason {
+            6 => vec![(5, "punch"), (7, "v6")],
+            1 => vec![(5, "punch"), (7, "punch")],
+            _ => vec![(5, "v6"), (7, "v6")],
+        };
+        // 7's IPv4 steps after its answer window; then the next round.
+        assert_eq!(asks(&q.tick(now + Duration::from_secs(12))), [(7, "punch")]);
+        assert_eq!(asks(&q.tick(next)), want, "reason {reason}");
+    }
+}
+
 #[test]
 fn lowid_sources_are_reached_by_the_servers_hole_punch() {
     use ed2k_server::packets::Source;

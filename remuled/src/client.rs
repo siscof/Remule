@@ -3429,9 +3429,12 @@ pub async fn run(
                             crypt_options: crypt_options.unwrap_or(0),
                         });
                     }
-                    Some(ServerEvent::CallbackFail) => {
-                        debug!("[{:>5}s] server: a callback we asked for was refused", start.elapsed().as_secs());
-                        let _ = cmd.send(Command::ServerCallbackFailed);
+                    Some(ServerEvent::CallbackFail(named)) => {
+                        debug!("[{:>5}s] server: a callback we asked for was refused {named:?}", start.elapsed().as_secs());
+                        let _ = cmd.send(match named {
+                            Some((low_id, reason)) => Command::ServerCallbackRefused { low_id, reason },
+                            None => Command::ServerCallbackFailed,
+                        });
                     }
                     // `HandleLowIdHolePunchInfo`: dial our source, or punch
                     // and wait for its dial; either way the peer's IP may

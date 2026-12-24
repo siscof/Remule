@@ -18,7 +18,7 @@
 //! first ([`Action::SendUdp`], [`DownloadQueue::udp_packet`]).
 
 use ed2k_kad::search::NoteResult;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1520,6 +1520,11 @@ pub struct DownloadQueue {
     public_ip_votes: crate::public_ip::PublicIpVotes,
     /// The last IPv6 of ours told with `OP_CHANGE_CLIENT_IP`.
     ipv6_told: Option<std::net::Ipv6Addr>,
+    /// Our server refused our IPv6 callbacks this session (not offered,
+    /// we are HighID, our IPv6 not verified).
+    v6_callback_refused: bool,
+    /// LowIDs of our server that take no IPv6 callback this session.
+    v6_callback_declined: HashSet<u32>,
     ip_asked: std::collections::HashSet<ConnId>,
     /// [`QueueStats::gained_origin`].
     gained_origin: u64,
@@ -1648,6 +1653,8 @@ impl DownloadQueue {
             config,
             public_ip_votes: Default::default(),
             ipv6_told: None,
+            v6_callback_refused: false,
+            v6_callback_declined: HashSet::new(),
             ip_asked: Default::default(),
             gained_origin: 0,
             sx: SxStats::default(),
@@ -2140,6 +2147,10 @@ impl DownloadQueue {
 
     /// The server we are on, and whether it runs the hole punch.
     pub fn set_server(&mut self, server: Option<(SocketAddr, bool)>) {
+        if server != self.config.server {
+            self.v6_callback_refused = false;
+            self.v6_callback_declined.clear();
+        }
         self.config.server = server;
     }
 
@@ -3365,6 +3376,56 @@ impl DownloadQueue {
         true
     }
 
+    /// `OP_CALLBACK_FAIL` naming the LowID it refuses and why (aMule-org
+    /// #2652): while we ask IPv6 callbacks, `ActOnIPv6CallbackRefusal`
+    /// (#2620): reasons 1-3 end them for this server session, 6 for that
+    /// source; its IPv4 steps go now. Otherwise the refusal of that
+    /// source's classic callback.
+    pub fn server_callback_refused(
+        &mut self,
+        low_id: u32,
+        reason: u8,
+        now: Instant,
+    ) -> Vec<Action> {
+        let we_low = self.config.ours.id != 0 && self.config.ours.id < 0x0100_0000;
+        if we_low && self.config.ipv6_callback {
+            match reason {
+                1..=3 => self.v6_callback_refused = true,
+                6 => {
+                    self.v6_callback_declined.insert(low_id);
+                }
+                _ => {}
+            }
+            let server = self.config.server;
+            for s in self.sources.values_mut().filter(|s| {
+                s.endpoint.low_id == Some(low_id)
+                    && server.is_some_and(|(a, _)| s.endpoint.low_server == Some(a))
+                    && s.conn.is_none()
+            }) {
+                if server.is_some_and(|(_, punch)| punch) {
+                    s.retry_at = Some(now);
+                }
+            }
+            return Vec::new();
+        }
+        // The callback out for that LowID is the refused one.
+        let named = self.server_callbacks.iter().position(|(id, _)| {
+            self.sources
+                .get(id)
+                .is_some_and(|s| s.endpoint.low_id == Some(low_id))
+        });
+        match named {
+            Some(i) => {
+                let entry = self.server_callbacks.remove(i);
+                let others = std::mem::replace(&mut self.server_callbacks, vec![entry]);
+                let out = self.server_callback_failed(now);
+                self.server_callbacks.extend(others);
+                out
+            }
+            None => self.server_callback_failed(now),
+        }
+    }
+
     /// `OP_CALLBACK_FAIL`: our server could not pass a callback request on
     /// (the source left it, say). The answer names no request: with one
     /// out, the refusal is its, and that source is given up at once rather
@@ -4260,7 +4321,11 @@ impl DownloadQueue {
                         .and_then(|h| h.ipv6)
                         .zip(self.config.ours.ipv6)
                         .is_some_and(|(a, b)| a.octets()[..8] == b.octets()[..8]);
-                let v6_callback = we_low && self.config.ipv6_callback && !on_our_net;
+                let v6_callback = we_low
+                    && self.config.ipv6_callback
+                    && !self.v6_callback_refused
+                    && !self.v6_callback_declined.contains(&low_id)
+                    && !on_our_net;
                 let s = self.sources.get_mut(&id).unwrap();
                 s.last_asked = Some(now);
                 let steps_due = s.retry_at.take().is_some();

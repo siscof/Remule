@@ -724,6 +724,15 @@ impl Index {
         true
     }
 
+    /// The publish delays of `other` taken too, the later one kept where
+    /// both have one (aMule-org #1808: those recorded while the saved
+    /// index loaded are not lost on adoption).
+    pub fn merge_loads(&mut self, other: &Index, now: u64) {
+        for (&k, &t) in &other.loads {
+            self.add_load(k, t, now);
+        }
+    }
+
     /// `SendStoreRequest`: may we publish to `key` again?
     pub fn may_store(&mut self, key: UInt128, now: u64) -> bool {
         match self.loads.get(&key) {

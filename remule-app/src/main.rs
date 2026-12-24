@@ -231,17 +231,32 @@ fn run() -> Result<(), String> {
     } else {
         Some(start_daemon(&daemon, &dir, launch.port)?)
     };
-    let status = Command::new(&gui)
-        .args(["-h", "127.0.0.1", "-p"])
-        .arg(launch.port.to_string())
-        .arg("-P")
-        .arg(&launch.password)
-        .status()
-        .map_err(|e| format!("could not start {}: {e}", gui.display()));
+    let status = run_gui(&gui, &launch);
     if let Some(c) = child {
         stop_daemon(c, &launch);
     }
     status.map(|_| ())
+}
+
+/// Start remule-gui on the daemon and wait for it to close. The password
+/// goes through its stdin, never the command line, where other users of
+/// the machine could read it.
+fn run_gui(gui: &Path, launch: &Launch) -> Result<std::process::ExitStatus, String> {
+    use std::io::Write;
+    let mut child = Command::new(gui)
+        .args(["-h", "127.0.0.1", "-p"])
+        .arg(launch.port.to_string())
+        .arg("--password-stdin")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not start {}: {e}", gui.display()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // Dropped after: the GUI sees the end of its input.
+        let _ = writeln!(stdin, "{}", launch.password);
+    }
+    child
+        .wait()
+        .map_err(|e| format!("could not wait for {}: {e}", gui.display()))
 }
 
 #[cfg(windows)]

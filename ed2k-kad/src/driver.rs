@@ -131,9 +131,31 @@ enum Command {
     Snapshot(oneshot::Sender<Snapshot>),
     Lookups(oneshot::Sender<Vec<crate::lookups::LookupReport>>),
     Nodes(oneshot::Sender<Option<NodesDat>>),
-    Index(oneshot::Sender<IndexFiles>),
+    Index(oneshot::Sender<Option<IndexFiles>>),
+    AdoptIndex(Box<crate::index::Index>, oneshot::Sender<()>),
     PublishSeeds(oneshot::Sender<Option<Vec<u8>>>),
     PublishSeedsBusy(oneshot::Sender<Vec<UInt128>>),
+}
+
+/// Hands a running node the index read in the background.
+#[derive(Debug, Clone)]
+pub struct IndexAdopter(mpsc::Sender<Command>);
+
+impl IndexAdopter {
+    /// Hand the node the index; until then it neither takes publishes nor
+    /// answers from it (aMule-org #1742). `false` once the node stopped.
+    pub async fn adopt(&self, index: crate::index::Index) -> bool {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .0
+            .send(Command::AdoptIndex(Box::new(index), tx))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.is_ok()
+    }
 }
 
 /// The application's side.
@@ -432,9 +454,15 @@ impl KadHandle {
         self.ask(Command::Lookups).await
     }
 
-    /// The index files to save.
+    /// The index files to save: `None` while the saved ones are still
+    /// being read, so they are left as they are (aMule-org #1742).
     pub async fn index_files(&self) -> Option<IndexFiles> {
-        self.ask(Command::Index).await
+        self.ask(Command::Index).await.flatten()
+    }
+
+    /// What hands the node the index read in the background.
+    pub fn index_adopter(&self) -> IndexAdopter {
+        IndexAdopter(self.cmd.clone())
     }
 
     /// The `kadseeds.dat` to save (`SavePublishSeeds`): `None` with nothing
@@ -655,11 +683,15 @@ async fn run(
                         let _ = tx.send(kad.publish_seeds_busy(t));
                     }
                     Command::Index(tx) => {
-                        let _ = tx.send(IndexFiles {
+                        let _ = tx.send((!kad.index_loading).then(|| IndexFiles {
                             load: kad.index.write_load_file(t),
                             keywords: kad.index.write_keyword_file(t),
                             sources: kad.index.write_source_file(t),
-                        });
+                        }));
+                    }
+                    Command::AdoptIndex(index, tx) => {
+                        kad.adopt_index(*index, t);
+                        let _ = tx.send(());
                     }
                 }
             }

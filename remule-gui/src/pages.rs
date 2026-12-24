@@ -5013,7 +5013,7 @@ impl App {
                 .on_hover_text("Show the results the filter does not match");
             let known = ui
                 .checkbox(&mut self.results_hide_known, "Hide known files")
-                .on_hover_text("Hide the files already downloaded, downloading or cancelled");
+                .on_hover_text("Hide the files already downloaded or downloading");
             let fake = ui
                 .checkbox(&mut self.results_hide_fake, "Hide files reported as fake")
                 .on_hover_text(
@@ -5440,7 +5440,9 @@ impl App {
                 && self.search.kind != model::SearchKind::Kad
                 && root_of(r, &self.search_results).complete_sources == 0)
             && !(self.results_hide_programs && named_program(r, &self.search_results))
-            && !(self.results_hide_cancelled && !self.queued_here.contains(&r.hash) && cancelled(r))
+            && !(self.results_hide_cancelled
+                && !self.queued_here.contains(&r.hash)
+                && cancelled(r, &self.search_results))
     }
 
     fn download(&mut self, hashes: Vec<model::Hash>) {
@@ -6213,7 +6215,9 @@ pub fn result_link(r: &SearchResult) -> String {
 /// `hide_known` the file is new to us.
 fn result_passes(filter: &str, invert: bool, hide_known: bool, r: &SearchResult) -> bool {
     let matched = filter.trim().is_empty() || table::matches(filter, &r.name) != invert;
-    matched && (!hide_known || r.status == 0)
+    // A cancelled file is not known: "Hide canceled files" hides it, so
+    // both on leave only new files (aMule-org #3047). One queued again is.
+    matched && (!hide_known || matches!(r.status, 0 | 3))
 }
 
 /// aMule's `SearchRatingFilter::HidesGroup`: the file (judged by its parent
@@ -6225,9 +6229,11 @@ fn reported_fake(r: &SearchResult, results: &[SearchResult]) -> bool {
 }
 
 /// aMule-org #3006's "Hide canceled files": only a download cancelled
-/// (`CANCELED`), not one queued again after it (`QUEUEDCANCELED`).
-fn cancelled(r: &SearchResult) -> bool {
-    r.status == 3
+/// (`CANCELED`), not one queued again after it (`QUEUEDCANCELED`), judged
+/// by its parent result so a group is hidden whole (aMule-org #3047's
+/// `SearchCanceledFilter::HidesGroup`).
+fn cancelled(r: &SearchResult, results: &[SearchResult]) -> bool {
+    root_of(r, results).status == 3
 }
 
 /// The result a name is another name of, or the result itself.
@@ -7074,9 +7080,9 @@ mod result_filter_tests {
             status,
             ..Default::default()
         };
-        assert!(cancelled(&r(3)));
-        assert!(!cancelled(&r(4)), "queued again");
-        assert!(!cancelled(&r(0)) && !cancelled(&r(1)) && !cancelled(&r(2)));
+        assert!(cancelled(&r(3), &[]));
+        assert!(!cancelled(&r(4), &[]), "queued again");
+        assert!(!cancelled(&r(0), &[]) && !cancelled(&r(1), &[]) && !cancelled(&r(2), &[]));
     }
 
     /// aMule-org #2993: a program hidden by any of its names.
@@ -7147,6 +7153,9 @@ mod result_filter_tests {
         assert!(result_passes("debian", false, false, &known));
         assert!(!result_passes("debian", false, true, &known));
         assert!(result_passes("debian", false, true, &iso));
+        // Cancelled: left to "Hide canceled files"; queued again: known.
+        assert!(result_passes("debian", false, true, &r("Debian 10.iso", 3)));
+        assert!(!result_passes("debian", false, true, &r("Debian 9.iso", 4)));
     }
 }
 

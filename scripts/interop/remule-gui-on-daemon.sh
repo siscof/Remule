@@ -83,7 +83,7 @@ fail() {
 }
 
 cmd() {
-	"$REMULECMD" -h 127.0.0.1 -p "$EC_PORT" -P "$EC_PASS" -c "$*"
+	printf '%s\n' "$EC_PASS" | "$REMULECMD" -h 127.0.0.1 -p "$EC_PORT" --password-stdin -c "$*"
 }
 
 # --- the daemon, as in amulecmd-drives-remuled.sh ----------------------------

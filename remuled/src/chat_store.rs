@@ -44,6 +44,9 @@ pub struct Message {
     pub captcha_image: String,
     /// A result: 0 solved, 1 wrong, 2 wrong and no more tries.
     pub captcha_status: u8,
+    /// `legacy_route`: the GUI_ID of the conversation it belongs to for a
+    /// client without peer hashes (0: none).
+    pub route: u64,
 }
 
 /// `CChatSessionStore::Session`.
@@ -73,6 +76,42 @@ impl Session {
     pub fn last_msg_id(&self) -> u32 {
         self.messages.back().map_or(0, |m| m.id)
     }
+
+    /// `LegacyRoutes`: the routes its messages were on, newest first; with
+    /// no messages, its route if any.
+    pub fn legacy_routes(&self) -> Vec<u64> {
+        let mut out = Vec::new();
+        for m in self.messages.iter().rev() {
+            if m.route != 0 && !out.contains(&m.route) {
+                out.push(m.route);
+            }
+        }
+        if self.messages.is_empty() && self.gui_id() != 0 {
+            out.push(self.gui_id());
+        }
+        out
+    }
+
+    /// `HasLegacyRoute`.
+    pub fn has_legacy_route(&self, id: u64) -> bool {
+        id != 0
+            && if self.messages.is_empty() {
+                self.gui_id() == id
+            } else {
+                self.messages.iter().any(|m| m.route == id)
+            }
+    }
+}
+
+/// `CChatSessionStore::LegacyClose`: what closing a route's conversation did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyClose {
+    /// No session holds that route alone.
+    None,
+    /// That route's messages went; the session stays for its others.
+    View,
+    /// The session went with its last route.
+    Session,
 }
 
 /// `GUI_ID`.
@@ -155,7 +194,20 @@ impl Store {
         text: &str,
         now: u32,
     ) -> u32 {
-        self.add(hash, "", addr, DIR_OUT, text, now)
+        self.add_outgoing_on(hash, addr, text, now, 0)
+    }
+
+    /// `AddOutgoing` with a `legacyRoute`: filed under the conversation a
+    /// client without peer hashes wrote in (0: the session's route).
+    pub fn add_outgoing_on(
+        &mut self,
+        hash: Option<Md4Hash>,
+        addr: Option<SocketAddrV4>,
+        text: &str,
+        now: u32,
+        route: u64,
+    ) -> u32 {
+        self.add_on(hash, "", addr, DIR_OUT, text, now, route)
     }
 
     fn add(
@@ -166,6 +218,20 @@ impl Store {
         direction: u8,
         text: &str,
         now: u32,
+    ) -> u32 {
+        self.add_on(hash, name, addr, direction, text, now, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_on(
+        &mut self,
+        hash: Option<Md4Hash>,
+        name: &str,
+        addr: Option<SocketAddrV4>,
+        direction: u8,
+        text: &str,
+        now: u32,
+        route: u64,
     ) -> u32 {
         // `Touch`: found or made, moved to the front.
         let mut s = match self.position(hash, addr) {
@@ -199,6 +265,7 @@ impl Store {
             kind: TEXT,
             captcha_image: String::new(),
             captcha_status: 0,
+            route: if route != 0 { route } else { s.gui_id() },
         });
         while s.messages.len() > MAX_MESSAGES_PER_SESSION {
             s.messages.pop_front();
@@ -264,6 +331,54 @@ impl Store {
         i.and_then(|i| self.sessions.remove(i)).is_some()
     }
 
+    /// `FindLegacy`: the one session holding that route; none when more
+    /// than one does (never an arbitrary peer).
+    fn position_legacy(&self, id: u64) -> Option<usize> {
+        let mut found = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.has_legacy_route(id))
+            .map(|(i, _)| i);
+        let first = found.next()?;
+        found.next().is_none().then_some(first)
+    }
+
+    /// `FindLegacy`.
+    pub fn find_legacy(&self, id: u64) -> Option<&Session> {
+        self.position_legacy(id).map(|i| &self.sessions[i])
+    }
+
+    /// `LegacySessions`: each session's conversation per route, the routes
+    /// only that session holds.
+    pub fn legacy_views(&self) -> Vec<(&Session, u64)> {
+        let mut out = Vec::new();
+        for (i, s) in self.sessions.iter().enumerate() {
+            for r in s.legacy_routes() {
+                if self.position_legacy(r) == Some(i) {
+                    out.push((s, r));
+                }
+            }
+        }
+        out
+    }
+
+    /// `CloseLegacy`: that route's conversation gone, and the session with
+    /// it when no other route holds messages.
+    pub fn close_legacy(&mut self, id: u64) -> LegacyClose {
+        let Some(i) = self.position_legacy(id) else {
+            return LegacyClose::None;
+        };
+        let s = &mut self.sessions[i];
+        s.messages.retain(|m| m.route != id);
+        if s.messages.is_empty() {
+            self.sessions.remove(i);
+            LegacyClose::Session
+        } else {
+            LegacyClose::View
+        }
+    }
+
     /// The index of the session a GUI_ID names.
     fn position_gui_id(&self, id: u64) -> Option<usize> {
         self.sessions
@@ -280,18 +395,35 @@ pub struct Links {
     pub friend: Option<u32>,
 }
 
-/// `EncodeChatSession`: the session, and its messages newer than `cursor`.
+/// `EncodeChatSession`: the session, and its messages newer than `cursor`;
+/// with a non-zero `view`, only what a client without peer hashes holds
+/// under that GUI_ID.
 pub fn encode_session(
     s: &Session,
     cursor: u32,
     hash_cap: bool,
     links: Links,
     known_captchas: &[u64],
+    view: u64,
 ) -> Tag {
     let int = |name, v: u64| Tag::int(name, v);
-    let mut t = Tag::int(EC_TAG_CHAT_SESSION, s.gui_id())
-        .with(Tag::string(EC_TAG_CHAT_PEER_NAME, &s.name))
-        .with(int(EC_TAG_CHAT_MSG_ID, s.last_msg_id().into()));
+    let in_view = |m: &&Message| view == 0 || m.route == view;
+    let last = s.messages.iter().rfind(in_view).map_or(0, |m| m.id);
+    let mut t = Tag::int(
+        EC_TAG_CHAT_SESSION,
+        if view != 0 { view } else { s.gui_id() },
+    )
+    .with(Tag::string(EC_TAG_CHAT_PEER_NAME, &s.name))
+    .with(int(EC_TAG_CHAT_MSG_ID, last.into()));
+    // A route the peer has left keeps its transcript, not the live link.
+    let links = if view == 0 || view == s.gui_id() {
+        links
+    } else {
+        Links {
+            client: None,
+            ..links
+        }
+    };
     // Not while provisional: a route is no identity to address it by.
     if let Some(h) = s.hash.filter(|_| hash_cap) {
         t = t.with(Tag::hash(EC_TAG_CHAT_PEER_HASH, h.0));
@@ -321,7 +453,7 @@ pub fn encode_session(
     if let Some(f) = links.friend {
         t = t.with(int(EC_TAG_FRIEND, f.into()));
     }
-    for m in s.messages.iter().filter(|m| m.id > cursor) {
+    for m in s.messages.iter().filter(in_view).filter(|m| m.id > cursor) {
         let mut mt = Tag::string(EC_TAG_CHAT_MESSAGE, &m.text)
             .with(int(EC_TAG_CHAT_MSG_ID, m.id.into()))
             .with(int(EC_TAG_CHAT_DIRECTION, m.direction.into()))
@@ -395,6 +527,14 @@ pub fn sessions_reply(
     let known = known_captchas(req);
     let mut p = Packet::new(EC_OP_CHAT_SESSIONS)
         .with(Tag::int(EC_TAG_CHAT_MSG_ID, store.last_msg_id().into()));
+    if !hash_cap {
+        // Keyed by GUI_ID, as 3.1.0 did: one conversation per route, so a
+        // peer that changes route keeps its old one and gets a new one.
+        for (s, view) in store.legacy_views() {
+            p = p.with(encode_session(s, c, false, links(s.hash), &known, view));
+        }
+        return p;
+    }
     for s in store.sessions() {
         // One a client without hashes cannot tell apart from another on the
         // same route is not shown to it.
@@ -403,7 +543,7 @@ pub fn sessions_reply(
         {
             continue;
         }
-        p = p.with(encode_session(s, c, hash_cap, links(s.hash), &known));
+        p = p.with(encode_session(s, c, hash_cap, links(s.hash), &known, 0));
     }
     p
 }
@@ -418,7 +558,15 @@ pub fn messages_reply(
     if req.tag(EC_TAG_CHAT_PEER_HASH).is_none() && req.tag(EC_TAG_CHAT_CLIENT_ID).is_none() {
         return failed("Missing chat session id");
     }
-    match session_target(store, req) {
+    // A client without hashes reads the conversation it holds under that
+    // GUI_ID, not the peer's whole transcript.
+    let view = if hash_cap { 0 } else { target_gui_id(req) };
+    let s = if view != 0 {
+        store.find_legacy(view)
+    } else {
+        session_target(store, req)
+    };
+    match s {
         Some(s) => Packet::new(EC_OP_CHAT_MESSAGES)
             .with(Tag::int(EC_TAG_CHAT_MSG_ID, store.last_msg_id().into()))
             .with(encode_session(
@@ -427,15 +575,25 @@ pub fn messages_reply(
                 hash_cap,
                 links(s.hash),
                 &known_captchas(req),
+                view,
             )),
         None => failed("No such chat session"),
     }
 }
 
 /// `EC_OP_CHAT_CLOSE_SESSION`.
-pub fn close_reply(store: &mut Store, req: &Packet) -> Packet {
+/// A client without hashes closes the conversation it holds under the
+/// GUI_ID; the session stays while other routes hold messages.
+pub fn close_reply(store: &mut Store, req: &Packet, hash_cap: bool) -> Packet {
     if req.tag(EC_TAG_CHAT_PEER_HASH).is_none() && req.tag(EC_TAG_CHAT_CLIENT_ID).is_none() {
         return failed("Missing chat session id");
+    }
+    let view = if hash_cap { 0 } else { target_gui_id(req) };
+    if view != 0 {
+        return match store.close_legacy(view) {
+            LegacyClose::None => failed("No such chat session"),
+            _ => Packet::new(EC_OP_NOOP),
+        };
     }
     let i = match target_hash(req) {
         Some(h) => store.position(Some(h), None),
@@ -458,6 +616,9 @@ pub struct Send {
     pub text: String,
     /// The answer to the captcha pending in the peer's session.
     pub answer: bool,
+    /// The GUI_ID the request named (0: none), the conversation a client
+    /// without hashes files the message under.
+    pub route: u64,
 }
 
 /// `EC_OP_CHAT_SEND`'s request read (`ResolveChatSendTarget`): a hash,
@@ -482,6 +643,7 @@ pub fn send_target(
                 addr: s.addr,
                 text: text.to_owned(),
                 answer: true,
+                route: target_gui_id(req),
             }),
             _ => Err(failed("CAPTCHA challenge is no longer pending")),
         };
@@ -503,6 +665,7 @@ pub fn send_target(
         addr,
         text: text.to_owned(),
         answer: false,
+        route: gui,
     })
 }
 
@@ -512,7 +675,10 @@ pub fn sent(store: &mut Store, s: &Send, went: bool, hash_cap: bool, now: u32) -
     if !went {
         return failed("Chat unavailable: peer identity or route is not available");
     }
-    store.add_outgoing(s.hash, s.addr, &s.text, now);
+    // A client without hashes files it under the conversation it wrote in,
+    // even when the peer has since moved to another route.
+    let route = if hash_cap { 0 } else { s.route };
+    store.add_outgoing_on(s.hash, s.addr, &s.text, now, route);
     // Answered: no longer pending (the result comes as a message).
     if s.answer {
         if let Some(x) = store
@@ -522,10 +688,14 @@ pub fn sent(store: &mut Store, s: &Send, went: bool, hash_cap: bool, now: u32) -
             x.captcha_id = 0;
         }
     }
-    let id = store
-        .position(s.hash, s.addr)
-        .and_then(|i| store.sessions.get(i))
-        .map_or(0, Session::gui_id);
+    let id = if route != 0 {
+        route
+    } else {
+        store
+            .position(s.hash, s.addr)
+            .and_then(|i| store.sessions.get(i))
+            .map_or(0, Session::gui_id)
+    };
     let mut p = Packet::new(EC_OP_NOOP).with(Tag::int(EC_TAG_CHAT_CLIENT_ID, id));
     if let Some(h) = s.hash.filter(|_| hash_cap) {
         p = p.with(Tag::hash(EC_TAG_CHAT_PEER_HASH, h.0));
@@ -589,6 +759,7 @@ mod tests {
             addr: Some(at(9)),
             text: "hello".into(),
             answer: false,
+            route: 0,
         };
         let p = sent(&mut s, &to, true, true, 5);
         assert_eq!(
@@ -618,7 +789,7 @@ mod tests {
         );
         let close = Packet::new(EC_OP_CHAT_CLOSE_SESSION)
             .with(Tag::int(EC_TAG_CHAT_CLIENT_ID, gui_id(at(9))));
-        assert_eq!(close_reply(&mut s, &close).opcode, EC_OP_NOOP);
+        assert_eq!(close_reply(&mut s, &close, true).opcode, EC_OP_NOOP);
         assert_eq!(s.sessions().count(), 0);
     }
 
@@ -731,10 +902,10 @@ mod tests {
 
         let close = |t: Tag| Packet::new(EC_OP_CHAT_CLOSE_SESSION).with(t);
         assert_eq!(
-            close_reply(&mut s, &close(Tag::hash(EC_TAG_CHAT_PEER_HASH, B.0))).opcode,
+            close_reply(&mut s, &close(Tag::hash(EC_TAG_CHAT_PEER_HASH, B.0)), true).opcode,
             EC_OP_NOOP
         );
-        let p = close_reply(&mut s, &close(Tag::hash(EC_TAG_CHAT_PEER_HASH, B.0)));
+        let p = close_reply(&mut s, &close(Tag::hash(EC_TAG_CHAT_PEER_HASH, B.0)), true);
         assert_eq!(
             p.tag(EC_TAG_STRING).unwrap().as_str(),
             "No such chat session"
@@ -801,6 +972,113 @@ mod tests {
             .unwrap();
         assert_eq!(m.child_int(EC_TAG_CHAT_CAPTCHA_STATUS), 1);
         assert!(m.as_str().contains("send another message"));
+    }
+
+    /// A client without peer hashes sees one conversation per route a
+    /// session used, each with that route's messages; it reads, writes and
+    /// closes them by GUI_ID. One with hashes sees the merged session.
+    #[test]
+    fn a_legacy_client_sees_one_chat_per_route() {
+        let mut s = Store::default();
+        s.add_incoming(Some(A), "alice", Some(at(1)), "on one", 1);
+        s.add_incoming(Some(A), "alice", Some(at(2)), "on two", 2);
+        assert_eq!(
+            s.find(A).unwrap().legacy_routes(),
+            [gui_id(at(2)), gui_id(at(1))]
+        );
+        let links = |_| Links {
+            client: Some((7, true)),
+            friend: None,
+        };
+        let req = Packet::new(EC_OP_GET_CHAT_SESSIONS);
+        let p = sessions_reply(&s, &req, false, &links);
+        let views: Vec<_> = p
+            .tags
+            .iter()
+            .filter(|t| t.name == EC_TAG_CHAT_SESSION)
+            .collect();
+        assert_eq!(views.len(), 2);
+        let texts = |t: &Tag| -> Vec<String> {
+            t.children
+                .iter()
+                .filter(|m| m.name == EC_TAG_CHAT_MESSAGE)
+                .map(|m| m.as_str().to_string())
+                .collect()
+        };
+        assert_eq!(views[0].as_int(), gui_id(at(2)));
+        assert_eq!(texts(views[0]), ["on two"]);
+        assert_eq!(views[0].child_int(EC_TAG_CHAT_MSG_ID), 2);
+        assert!(
+            views[0].child(EC_TAG_CLIENT).is_some(),
+            "the current route is live"
+        );
+        assert_eq!(views[1].as_int(), gui_id(at(1)));
+        assert_eq!(texts(views[1]), ["on one"]);
+        assert_eq!(views[1].child_int(EC_TAG_CHAT_MSG_ID), 1);
+        assert!(
+            views[1].child(EC_TAG_CLIENT).is_none(),
+            "a route it left is not"
+        );
+        let p = sessions_reply(&s, &req, true, &links);
+        assert_eq!(
+            p.tags
+                .iter()
+                .filter(|t| t.name == EC_TAG_CHAT_SESSION)
+                .count(),
+            1
+        );
+
+        let get = Packet::new(EC_OP_GET_CHAT_MESSAGES)
+            .with(Tag::int(EC_TAG_CHAT_CLIENT_ID, gui_id(at(1))));
+        let p = messages_reply(&s, &get, false, &none);
+        assert_eq!(texts(p.tag(EC_TAG_CHAT_SESSION).unwrap()), ["on one"]);
+        assert_eq!(messages_reply(&s, &get, true, &none).opcode, EC_OP_FAILED);
+
+        // Written in the old conversation: filed there, and told so.
+        let to = Send {
+            hash: Some(A),
+            addr: Some(at(2)),
+            text: "back".into(),
+            answer: false,
+            route: gui_id(at(1)),
+        };
+        let p = sent(&mut s, &to, true, false, 3);
+        assert_eq!(
+            p.tag(EC_TAG_CHAT_CLIENT_ID).unwrap().as_int(),
+            gui_id(at(1))
+        );
+        let p = messages_reply(&s, &get, false, &none);
+        assert_eq!(
+            texts(p.tag(EC_TAG_CHAT_SESSION).unwrap()),
+            ["on one", "back"]
+        );
+
+        let close =
+            |id| Packet::new(EC_OP_CHAT_CLOSE_SESSION).with(Tag::int(EC_TAG_CHAT_CLIENT_ID, id));
+        assert_eq!(
+            close_reply(&mut s, &close(gui_id(at(1))), false).opcode,
+            EC_OP_NOOP
+        );
+        assert_eq!(
+            s.find(A).unwrap().messages.len(),
+            1,
+            "the other route stays"
+        );
+        assert_eq!(
+            close_reply(&mut s, &close(gui_id(at(1))), false).opcode,
+            EC_OP_FAILED
+        );
+        assert_eq!(
+            close_reply(&mut s, &close(gui_id(at(2))), false).opcode,
+            EC_OP_NOOP
+        );
+        assert_eq!(s.sessions().count(), 0);
+
+        // A route two sessions hold names neither.
+        s.add_incoming(Some(A), "alice", Some(at(1)), "a", 4);
+        s.add_incoming(Some(B), "bob", Some(at(1)), "b", 5);
+        assert!(s.find_legacy(gui_id(at(1))).is_none());
+        assert!(s.legacy_views().is_empty());
     }
 
     /// An answer goes only to the captcha pending, once.

@@ -4117,7 +4117,7 @@ pub async fn run(
                                 let _ = reply.send(crate::chat_store::messages_reply(&store, &req, hash_cap, &links));
                             }
                             remule_ec::codes::EC_OP_CHAT_CLOSE_SESSION => {
-                                let _ = reply.send(crate::chat_store::close_reply(&mut store, &req));
+                                let _ = reply.send(crate::chat_store::close_reply(&mut store, &req, hash_cap));
                             }
                             _ => {
                                 let client_at = |a: std::net::SocketAddrV4| {

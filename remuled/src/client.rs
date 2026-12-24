@@ -3112,6 +3112,10 @@ pub async fn run(
                     let key = (connect_options & 0x01 != 0).then_some(*user_hash);
                     match a {
                         crate::natt::ServedAction::Punch(udp) => {
+                            // Its stream answers the direct callback it asked
+                            // for (aMule-org #2679), not an unasked one.
+                            let route = remule_core::download_queue::connection_route::ANSWERED_DIRECT_CALLBACK;
+                            let _ = cmd.send(Command::NattRoute { peer: udp.ip(), route });
                             if let Some(u) = &utp {
                                 expect_natt(Some(u), quic.as_deref(), udp, Some(*user_hash));
                                 if let Some(k) = key {

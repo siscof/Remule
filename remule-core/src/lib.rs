@@ -48,6 +48,7 @@ pub mod part_file;
 pub mod public_ip;
 pub mod publish;
 pub mod quic_caps;
+pub mod read_pool;
 pub mod share_exclude;
 pub mod shared;
 pub mod source_seeds;

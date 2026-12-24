@@ -435,6 +435,14 @@ impl UploadSession {
         packets::accept_upload_req()
     }
 
+    /// A block read for this session is still to be sent (`IsSameSession`):
+    /// the slot runs, on this file, and the block is asked for and not sent.
+    pub fn wants_block(&self, hash: &Md4Hash, block: &Range<u64>) -> bool {
+        self.state == UploadState::Uploading
+            && self.file.as_ref() == Some(hash)
+            && self.pending.contains(block)
+    }
+
     /// Take the slot back (`SendOutOfPartReqsAndAddToWaitingQueue`): the
     /// peer goes back to waiting.
     pub fn end_slot(&mut self) -> Packet {

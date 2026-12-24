@@ -25,7 +25,9 @@
 //! address is proved with a Retry first (its token good for 10 s), then at
 //! most 256 connections, 16 per address scope and one new one per scope a
 //! second; the handshake must end within 10 s, and the proof within 20 s
-//! of the first datagram.
+//! of the first datagram. A dial sends its last handshake datagram again
+//! every 250 ms, twelve times, until a datagram from the peer comes, as
+//! eMuleAI and eMuleQt do (aMule-org #2796).
 
 use std::collections::HashMap;
 use std::io::IoSliceMut;
@@ -120,6 +122,43 @@ impl Gate {
     }
 }
 
+/// `kQuicDialResendMs`, `kQuicDialResendCount` (aMule-org #2796): a dial's
+/// last handshake datagram goes again this often, this many times.
+pub const DIAL_RESEND_EVERY: Duration = Duration::from_millis(250);
+pub const DIAL_RESENDS: u8 = 12;
+
+/// The dials no datagram from the peer has answered yet, each with the run
+/// of resends of its last long-header datagram (aMule-org #2796): its first
+/// Initial can reach the peer's NAT before the peer's punch opens it, and
+/// quinn's own probe timer waits too long for a NAT's mapping.
+#[derive(Debug, Default)]
+struct Resends(HashMap<SocketAddr, Option<Run>>);
+
+#[derive(Debug)]
+struct Run {
+    datagram: Vec<u8>,
+    left: u8,
+    next: Instant,
+}
+
+impl Resends {
+    /// What is due at `now`, each counted.
+    fn due(&mut self, now: Instant) -> Vec<(Vec<u8>, SocketAddr)> {
+        let mut out = Vec::new();
+        for (to, run) in self.0.iter_mut() {
+            if let Some(r) = run.as_mut().filter(|r| r.next <= now) {
+                out.push((r.datagram.clone(), *to));
+                r.left -= 1;
+                r.next = now + DIAL_RESEND_EVERY;
+                if r.left == 0 {
+                    *run = None;
+                }
+            }
+        }
+        out
+    }
+}
+
 /// The datagram socket quinn runs on: datagrams in from a channel, out to
 /// one, one datagram per transmit.
 #[derive(Debug)]
@@ -127,6 +166,7 @@ struct FrameSocket {
     local: SocketAddr,
     inbound: Mutex<mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
     outbound: mpsc::UnboundedSender<(Vec<u8>, SocketAddr)>,
+    resends: Arc<Mutex<Resends>>,
 }
 
 #[derive(Debug)]
@@ -145,9 +185,19 @@ impl AsyncUdpSocket for FrameSocket {
 
     fn try_send(&self, t: &Transmit) -> std::io::Result<()> {
         // One datagram per transmit (max_transmit_segments is 1).
-        let _ = self
-            .outbound
-            .send((t.contents.to_vec(), from_quinn(t.destination)));
+        let to = from_quinn(t.destination);
+        // A dial's long-header datagram starts a new run of resends.
+        if t.contents.first().is_some_and(|b| b & 0x80 != 0) {
+            let mut r = self.resends.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(run) = r.0.get_mut(&to) {
+                *run = Some(Run {
+                    datagram: t.contents.to_vec(),
+                    left: DIAL_RESENDS,
+                    next: Instant::now() + DIAL_RESEND_EVERY,
+                });
+            }
+        }
+        let _ = self.outbound.send((t.contents.to_vec(), to));
         Ok(())
     }
 
@@ -500,11 +550,14 @@ pub struct QuicCarrier {
     ours: Md4Hash,
     accepted: tokio::sync::Mutex<mpsc::Receiver<QuicStream>>,
     accepter: tokio::task::JoinHandle<()>,
+    resends: Arc<Mutex<Resends>>,
+    resender: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for QuicCarrier {
     fn drop(&mut self) {
         self.accepter.abort();
+        self.resender.abort();
         self.endpoint.close(0u32.into(), b"");
     }
 }
@@ -521,10 +574,30 @@ impl QuicCarrier {
     pub fn new(port: u16, ours: Md4Hash) -> std::io::Result<(QuicCarrier, Outgoing)> {
         let (out_tx, out_rx) = mpsc::unbounded_channel();
         let (in_tx, in_rx) = mpsc::channel(INBOUND_QUEUE);
+        let resends: Arc<Mutex<Resends>> = Arc::default();
+        let resender = {
+            let (resends, out) = (resends.clone(), out_tx.clone());
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_millis(25));
+                loop {
+                    tick.tick().await;
+                    let due = resends
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .due(Instant::now());
+                    for d in due {
+                        if out.send(d).is_err() {
+                            return;
+                        }
+                    }
+                }
+            })
+        };
         let socket = Arc::new(FrameSocket {
             local: SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)),
             inbound: Mutex::new(in_rx),
             outbound: out_tx,
+            resends: resends.clone(),
         });
         let (server, client) = configs()?;
         let mut ec = quinn::EndpointConfig::default();
@@ -556,6 +629,8 @@ impl QuicCarrier {
                 ours,
                 accepted: tokio::sync::Mutex::new(acc_rx),
                 accepter,
+                resends,
+                resender,
             },
             out_rx,
         ))
@@ -603,6 +678,12 @@ impl QuicCarrier {
                 g.initials.insert(from.ip(), now);
             }
         }
+        // The peer's first datagram ends our dial's resends.
+        self.resends
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .remove(&from);
         self.inbound.try_send((datagram.to_vec(), from)).is_ok()
     }
 
@@ -625,6 +706,24 @@ impl QuicCarrier {
     /// its proof, which must name `peer`.
     pub async fn dial(&self, at: SocketAddr, peer: Md4Hash) -> std::io::Result<QuicStream> {
         self.know(at.ip());
+        // Resent while unanswered, the resends ended however the
+        // handshake does, a dropped dial included.
+        struct Dialling<'a>(&'a Mutex<Resends>, SocketAddr);
+        impl Drop for Dialling<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+                    .remove(&self.1);
+            }
+        }
+        self.resends
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .insert(at, None);
+        let dialling = Dialling(&self.resends, at);
         let connecting = self
             .endpoint
             .connect_with(self.client.clone(), to_quinn(at), "amule")
@@ -633,6 +732,7 @@ impl QuicCarrier {
             .await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "no QUIC answer"))?
             .map_err(std::io::Error::other)?;
+        drop(dialling);
         tokio::time::timeout(PROOF_TIMEOUT, streams(conn, self.ours, Some(peer)))
             .await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "no EAQN1 proof"))?
@@ -853,6 +953,50 @@ mod tests {
         assert!(c.deliver("192.0.2.11:1".parse().unwrap(), &initial));
     }
 
+    /// aMule-org #2796: a dial nobody answers sends its Initial again every
+    /// 250 ms, twelve times at most; the peer's first datagram ends it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dial_resends_its_handshake_until_the_peer_answers() {
+        let b: SocketAddr = B.parse().unwrap();
+        let (ca, mut out) = QuicCarrier::new(4672, Md4Hash([0xA1; 16])).unwrap();
+        let ca = Arc::new(ca);
+        let dial = {
+            let ca = ca.clone();
+            tokio::spawn(async move { ca.dial(b, Md4Hash([0xB2; 16])).await })
+        };
+        let (first, to) = out.recv().await.unwrap();
+        assert_eq!(to, b);
+        assert!(first[0] & 0x80 != 0, "a long header");
+        let t0 = Instant::now();
+        let mut copies = 0;
+        while t0.elapsed() < Duration::from_millis(900) {
+            if let Ok(Some((d, _))) =
+                tokio::time::timeout(Duration::from_millis(50), out.recv()).await
+            {
+                copies += usize::from(d == first);
+            }
+        }
+        assert!((2..=4).contains(&copies), "{copies} copies in 900 ms");
+        // An answer (any datagram the gate lets through) ends the run.
+        ca.deliver(b, &[0x40, 1, 2, 3]);
+        assert!(!ca.resends.lock().unwrap().0.contains_key(&b));
+        while tokio::time::timeout(Duration::from_millis(10), out.recv())
+            .await
+            .is_ok()
+        {}
+        let mut after = 0;
+        let t1 = Instant::now();
+        while t1.elapsed() < Duration::from_millis(600) {
+            if let Ok(Some((d, _))) =
+                tokio::time::timeout(Duration::from_millis(50), out.recv()).await
+            {
+                after += usize::from(d == first);
+            }
+        }
+        assert_eq!(after, 0);
+        dial.abort();
+    }
+
     /// A peer that opens no stream of its own and answers on ours (aMule
     /// 3.2.0): its proof and data are read there.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -867,6 +1011,7 @@ mod tests {
             local: b,
             inbound: Mutex::new(in_rx),
             outbound: out_tx,
+            resends: Arc::default(),
         });
         let (server, _) = configs().unwrap();
         let mut ec = quinn::EndpointConfig::default();

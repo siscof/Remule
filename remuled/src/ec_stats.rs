@@ -1138,17 +1138,46 @@ pub fn tree(d: &TreeData, cap: u32) -> Tag {
     let mut kad = ids.node("Kad Sources", Some("publishing_kad"), Vec::new());
     let mut ed2k = ids.node("eD2k Server", Some("publishing_ed2k"), Vec::new());
     let p = &d.publishing;
+    let shared = d.shared_count.max(1) as f64;
     kad.children.push(ids.node(
-        "Lookups Started (Session): %s",
-        Some("publishing_kad_lookups"),
-        counter(p.kad_lookups),
+        "Files Published Now: %s",
+        Some("publishing_kad_published"),
+        counter(p.kad_published_now),
     ));
+    kad.children.push(ids.node(
+        "Shared Files Published Now: %.1f%%",
+        Some("publishing_kad_published_share"),
+        vec![double(100.0 * p.kad_published_now as f64 / shared)],
+    ));
+    kad.children.push(ids.node(
+        "Files Acknowledged by 5 or More Nodes: %s",
+        Some("publishing_kad_published_5_nodes"),
+        counter(p.kad_published_well),
+    ));
+    for (label, key, n) in [
+        (
+            "Lookups Started (Session): %s",
+            "publishing_kad_lookups",
+            p.kad_lookups,
+        ),
+        (
+            "Stores Sent (Session): %s",
+            "publishing_kad_stores_sent",
+            p.kad_stores_sent,
+        ),
+        (
+            "Stores Acknowledged (Session): %s",
+            "publishing_kad_stores_acknowledged",
+            p.kad_stores_acked,
+        ),
+    ] {
+        kad.children.push(ids.node(label, Some(key), counter(n)));
+    }
     ed2k.children.push(ids.node(
         "Files Offered to the Connected Server: %s",
         Some("publishing_ed2k_offered"),
         counter(p.offered_now),
     ));
-    let shared = d.shared_count.max(1) as f64;
     ed2k.children.push(ids.node(
         "Shared Files Offered: %.1f%%",
         Some("publishing_ed2k_offered_share"),

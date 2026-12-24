@@ -385,16 +385,25 @@ fn clients_and_source_origins_are_counted() {
             offer_lists: 2,
             files_offered: 5,
             kad_lookups: 7,
+            kad_stores_sent: 11,
+            kad_stores_acked: 9,
+            kad_published_now: 3,
+            kad_published_well: 1,
         },
         ..Default::default()
     };
     let t2 = tree(&d2, 0);
     let p = find(&t2, "publishing").unwrap();
     assert_eq!(labels(p), ["Kad Sources", "eD2k Server"]);
-    assert_eq!(
-        val(find(&t2, "publishing_kad_lookups").unwrap()).as_int(),
-        7
-    );
+    for (key, n) in [
+        ("publishing_kad_lookups", 7),
+        ("publishing_kad_stores_sent", 11),
+        ("publishing_kad_stores_acknowledged", 9),
+        ("publishing_kad_published", 3),
+        ("publishing_kad_published_5_nodes", 1),
+    ] {
+        assert_eq!(val(find(&t2, key).unwrap()).as_int(), n, "{key}");
+    }
     assert_eq!(
         val(find(&t2, "publishing_ed2k_files_offered").unwrap()).as_int(),
         5

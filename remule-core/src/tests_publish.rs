@@ -76,22 +76,22 @@ fn server_offers_go_in_batches_within_the_limits() {
     assert_eq!(rest[0].name, "big.mkv");
     // aMule-org #2500: two lists, three files offered; none offered
     // without a server.
-    let st = p.stats(true);
+    let st = p.stats(true, None, 0);
     assert_eq!(
         (st.offer_lists, st.files_offered, st.offered_now),
         (2, 3, 3)
     );
-    assert_eq!(p.stats(false).offered_now, 0);
+    assert_eq!(p.stats(false, None, 0).offered_now, 0);
     // A new connection: everything again.
     p.server_connected();
-    assert_eq!(p.stats(true).offered_now, 0);
+    assert_eq!(p.stats(true, None, 0).offered_now, 0);
     assert_eq!(
         p.server_offer(&s, flags::LARGEFILES, OfferLimits::legacy(0, 0), false)
             .len(),
         3
     );
     p.kad_lookup_started();
-    let st = p.stats(true);
+    let st = p.stats(true, None, 0);
     assert_eq!(
         (
             st.offer_lists,
@@ -848,4 +848,44 @@ fn a_source_whose_seeds_are_busy_waits() {
     assert!(src(&mut p, t + 2).is_empty());
     let over = t + crate::publish::MAX_SOURCE_DEFERRAL;
     assert_eq!(src(&mut p, over), [most], "five minutes at most");
+}
+
+/// A source publish the nodes took counts as published for 5 hours, with
+/// the buddy it named; the stores and acknowledgements are counted
+/// (aMule-org #2500).
+#[test]
+fn acknowledged_source_publishes_count_as_published() {
+    use crate::publish::SourceRoute;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    let dir = TempDir::new("publish-acks");
+    let mut s = shares(&dir, &[("a.iso", 1000), ("b.iso", 2000)]);
+    let hashes: Vec<_> = s.files().iter().map(|(f, _)| f.hash).collect();
+    let mut p = Publisher::new();
+    let t0 = 1_000_000u64;
+    let buddy = |port| SourceRoute::Buddy {
+        at: SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), port),
+        id: Default::default(),
+    };
+    p.set_route(Some(buddy(4672)));
+    p.kad_store_started(1, hashes[0], t0);
+    p.kad_store_started(2, hashes[1], t0);
+    assert!(p.kad_store_done(1, 10, 6, &mut s));
+    assert!(p.kad_store_done(2, 10, 0, &mut s));
+    assert!(!p.kad_store_done(3, 1, 1, &mut s), "not a source publish");
+    let st = p.stats(true, Some(&s), t0 + 60);
+    assert_eq!((st.kad_stores_sent, st.kad_stores_acked), (20, 6));
+    assert_eq!((st.kad_published_now, st.kad_published_well), (1, 1));
+    // Another buddy: what nodes hold names the old one.
+    p.set_route(Some(buddy(4673)));
+    assert_eq!(p.stats(true, Some(&s), t0 + 60).kad_published_now, 0);
+    p.set_route(Some(buddy(4672)));
+    // Kept by nodes 5 hours.
+    let late = t0 + crate::publish::SOURCE_REPUBLISH;
+    assert_eq!(p.stats(true, Some(&s), late).kad_published_now, 0);
+    // Not publishing at all: nothing.
+    p.set_route(None);
+    assert_eq!(p.stats(true, Some(&s), t0 + 60).kad_published_now, 0);
+    // The time and node count are the file's, kept in known.met.
+    let f = s.get(&hashes[0]).unwrap().0;
+    assert_eq!((f.kad_src_ack_time, f.kad_src_ack_nodes), (t0 as u32, 6));
 }

@@ -269,6 +269,13 @@ impl OfferLimits {
 pub struct Publisher {
     /// What was published this session (aMule-org #2500).
     counts: PublishStats,
+    /// How we publish ourselves as a source now.
+    route_now: Option<SourceRoute>,
+    /// Source publishes running, by Kad search ID.
+    source_stores: HashMap<u32, SourceStore>,
+    /// The buddy each acknowledged publish named (`m_kadSrcAckBuddyIP`):
+    /// not saved, so none after a restart.
+    ack_buddy: HashMap<Md4Hash, Option<std::net::SocketAddrV4>>,
     /// Offered to the server on this connection (`GetPublishedED2K`).
     offered: HashSet<Md4Hash>,
     /// Of those, the ones offered as incomplete (a download's parts): when
@@ -326,6 +333,31 @@ pub struct PublishStats {
     pub offer_lists: u64,
     pub files_offered: u64,
     pub kad_lookups: u64,
+    /// Kad source stores sent, and nodes that took them, this session.
+    pub kad_stores_sent: u64,
+    pub kad_stores_acked: u64,
+    /// Shared files some node holds our source entry of now (acknowledged
+    /// within [`SOURCE_REPUBLISH`], naming the route we have now), and
+    /// those 5 or more nodes acknowledged.
+    pub kad_published_now: u64,
+    pub kad_published_well: u64,
+}
+
+/// A source publish running: its file, when it started, and the buddy
+/// its records named.
+#[derive(Debug, Clone, Copy)]
+struct SourceStore {
+    file: Md4Hash,
+    started: u64,
+    buddy: Option<std::net::SocketAddrV4>,
+}
+
+/// The buddy a source record names on `route`, if any.
+fn route_buddy(route: Option<SourceRoute>) -> Option<std::net::SocketAddrV4> {
+    match route {
+        Some(SourceRoute::Buddy { at, .. }) => Some(at),
+        _ => None,
+    }
 }
 
 /// `MaxKadSourceDeferral`: a due file waits for its last storing nodes at
@@ -378,15 +410,80 @@ impl Publisher {
 
     /// What was published, the files offered now counted only while
     /// `connected` to a server (the offered flags outlive a disconnection).
-    pub fn stats(&self, connected: bool) -> PublishStats {
+    pub fn stats(&self, connected: bool, shared: Option<&SharedFiles>, now: u64) -> PublishStats {
+        let (mut live, mut well) = (0, 0);
+        // `KadSourceEntriesLive`: published at all now, acknowledged within
+        // the time nodes keep an entry (not ahead of the clock), naming
+        // the buddy we have now.
+        if let (Some(_), Some(shared)) = (self.route_now, shared) {
+            let buddy = route_buddy(self.route_now);
+            for (f, _) in shared.files() {
+                let t = u64::from(f.kad_src_ack_time);
+                if t != 0
+                    && t <= now
+                    && now - t < SOURCE_REPUBLISH
+                    && self.ack_buddy.get(&f.hash).copied().flatten() == buddy
+                {
+                    live += 1;
+                    if f.kad_src_ack_nodes >= 5 {
+                        well += 1;
+                    }
+                }
+            }
+        }
         PublishStats {
             offered_now: if connected {
                 self.offered.len() as u64
             } else {
                 0
             },
+            kad_published_now: live,
+            kad_published_well: well,
             ..self.counts
         }
+    }
+
+    /// How we publish ourselves as a source now (`CurrentKadSourceRoute`).
+    pub fn set_route(&mut self, route: Option<SourceRoute>) {
+        self.route_now = route;
+    }
+
+    /// The Kad source publish of `file` started as search `id`.
+    pub fn kad_store_started(&mut self, id: u32, file: Md4Hash, now: u64) {
+        self.source_stores.insert(
+            id,
+            SourceStore {
+                file,
+                started: now,
+                buddy: route_buddy(self.route_now),
+            },
+        );
+    }
+
+    /// A Kad search ended (`RecordStoreAcknowledgements`): for a source
+    /// publish, the stores it sent and the nodes that took them; the file
+    /// remembers when (from the lookup's start: nodes keep the entry from
+    /// when they stored it) and how many. False for another search.
+    pub fn kad_store_done(
+        &mut self,
+        id: u32,
+        sent: u32,
+        acked: u32,
+        shared: &mut SharedFiles,
+    ) -> bool {
+        let Some(s) = self.source_stores.remove(&id) else {
+            return false;
+        };
+        self.counts.kad_stores_sent += u64::from(sent);
+        self.counts.kad_stores_acked += u64::from(acked);
+        if acked > 0 {
+            if let Some(f) = shared.get_mut(&s.file) {
+                f.kad_src_ack_time = s.started as u32;
+                f.kad_src_ack_nodes = acked;
+                self.ack_buddy.insert(s.file, s.buddy);
+            }
+        }
+        true
     }
 
     /// A Kad source publish started (`Lookups Started`).

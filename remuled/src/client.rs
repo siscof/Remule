@@ -3820,7 +3820,13 @@ pub async fn run(
                         info!("[{:>5}s] Kad: {answers} notes for {}", start.elapsed().as_secs(),
                             names.get(&file).cloned().unwrap_or_else(|| file.to_string()));
                     }
-                    Some(KadEvent::SearchDone { search, answers, .. }) => {
+                    Some(KadEvent::SearchDone { search, answers, requests }) => {
+                        // A source publish: its stores and acknowledgements
+                        // (aMule-org #2500).
+                        if let Some(sh) = &shares {
+                            let mut sh = sh.lock().unwrap_or_else(|e| e.into_inner());
+                            publisher.kad_store_done(search, requests, answers, &mut sh);
+                        }
                         searches.kad_done(search);
                         if let Some(file) = kad_searches.remove(&search) {
                             info!("[{:>5}s] Kad: {answers} source answers for {}", start.elapsed().as_secs(),
@@ -4850,7 +4856,10 @@ pub async fn run(
                             source_routes: view.source_routes,
                             traffic_up: view.traffic_up,
                             traffic_down: view.traffic_down,
-                            publishing: publisher.stats(server.is_some()),
+                            publishing: {
+                                let sh = shares.as_ref().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
+                                publisher.stats(server.is_some(), sh.as_deref(), unix_now().into())
+                            },
                             clients: {
                                 // Each peer once (an upload slot or a place in
                                 // the queue and a source are one client).
@@ -5455,6 +5464,7 @@ pub async fn run(
                             })
                             .or(c.egress.ipv6_advertised.get().map(|_| SourceRoute::Ipv6Only))
                     };
+                    publisher.set_route(route);
                     let notes_running = if route.is_some() {
                         k.handle.store_notes_count().await
                     } else {
@@ -5518,7 +5528,11 @@ pub async fn run(
                                     let next = unix_now().saturating_add(remule_core::publish::SOURCE_REPUBLISH as u32);
                                     let _ = cmd.send(Command::KadSourcePublished { file: hash, next });
                                 }
-                                k.handle.store_source(hash, size, tags).await
+                                let r = k.handle.store_source(hash, size, tags).await;
+                                if let Ok(id) = r {
+                                    publisher.kad_store_started(id, hash, unix_now().into());
+                                }
+                                r
                             }
                             KadPublish::Notes { hash, size, tags } => {
                                 let r = k.handle.store_notes(hash, size, tags).await;

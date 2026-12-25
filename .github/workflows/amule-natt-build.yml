@@ -90,8 +90,21 @@ jobs:
           - direction: amule-downloads
             prefer: 0
             route: natcb
+          # The server's quick path: the reverse callback over UDP (0xA7).
+          - direction: remule-downloads
+            prefer: 0
+            route: natcb-udp
+          - direction: amule-downloads
+            prefer: 0
+            route: natcb-udp
           # Both uTP first: two uTP streams, one kept.
           - direction: amule-downloads
+            prefer: 1
+            remule_prefer: 1
+            route: natcb
+          # The same with remule downloading: the download side's two
+          # streams.
+          - direction: remule-downloads
             prefer: 1
             remule_prefer: 1
             route: natcb

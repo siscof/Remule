@@ -48,6 +48,8 @@ jobs:
           # GMP's configure tunes for the build host: the runner's mulx
           # (BMI2) then traps (SIGILL) on CPUs without it, such as Intel
           # Atom-class ones. A fat GMP picks its code at run time.
+          # docs/upstream/amule-static-gmp-bmi2.md is a report of it for
+          # aMule-org, not yet filed.
           sed -i 's#cd /tmp/gmp \&\& ./configure #cd /tmp/gmp \&\& ./configure --enable-fat #' \
             amule/packaging/linux/static/Dockerfile
           grep -q 'gmp && ./configure --enable-fat' amule/packaging/linux/static/Dockerfile

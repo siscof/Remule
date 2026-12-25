@@ -401,6 +401,30 @@ impl Link for Conn {
 }
 
 /// `CRemoteConnect`'s explanation of a failed login.
+/// What the line editor asks of us: the command words Tab completes
+/// ([`commands::Command::complete`]); nothing else.
+struct CommandHelper(commands::Command);
+
+impl rustyline::completion::Completer for CommandHelper {
+    type Candidate = String;
+
+    fn complete(
+        &self,
+        line: &str,
+        pos: usize,
+        _: &rustyline::Context<'_>,
+    ) -> rustyline::Result<(usize, Vec<String>)> {
+        Ok(self.0.complete(line, pos))
+    }
+}
+
+impl rustyline::hint::Hinter for CommandHelper {
+    type Hint = String;
+}
+impl rustyline::highlight::Highlighter for CommandHelper {}
+impl rustyline::validate::Validator for CommandHelper {}
+impl rustyline::Helper for CommandHelper {}
+
 fn server_reply(e: &Error) -> String {
     match e {
         Error::AuthFailed { message, .. } => {
@@ -586,13 +610,51 @@ fn main() -> ExitCode {
         ));
     }
     let stdin = std::io::stdin();
+    // On a terminal, amulecmd's readline: the line can be edited, earlier
+    // ones come back with the arrows, and Tab completes the command word.
+    let mut editor = if stdin.is_terminal() {
+        rustyline::Editor::<CommandHelper, rustyline::history::MemHistory>::with_history(
+            // readline's: the common part of several matches, then
+            // the list at a second Tab.
+            rustyline::Config::builder()
+                .auto_add_history(false)
+                .completion_type(rustyline::CompletionType::List)
+                .build(),
+            rustyline::history::MemHistory::new(),
+        )
+        .ok()
+        .map(|mut e| {
+            e.set_helper(Some(CommandHelper(commands::command_set())));
+            e
+        })
+    } else {
+        None
+    };
     let mut lines = stdin.lock();
+    let mut previous = String::new();
     loop {
-        out.show(&format!("{NAME}$ "));
-        let mut line = String::new();
-        let line = match lines.read_line(&mut line) {
-            Ok(0) | Err(_) => "quit".to_string(),
-            Ok(_) => line,
+        let line = match &mut editor {
+            Some(e) => match e.readline(&format!("{NAME}$ ")) {
+                Ok(text) => {
+                    // `add_history`: a line that is not empty and not the
+                    // one before it.
+                    if !text.is_empty() && text != previous {
+                        let _ = e.add_history_entry(text.as_str());
+                    }
+                    previous.clone_from(&text);
+                    text
+                }
+                // Ctrl-D, Ctrl-C or a broken terminal: as at the end of input.
+                Err(_) => "quit".to_string(),
+            },
+            None => {
+                out.show(&format!("{NAME}$ "));
+                let mut line = String::new();
+                match lines.read_line(&mut line) {
+                    Ok(0) | Err(_) => "quit".to_string(),
+                    Ok(_) => line,
+                }
+            }
         };
         let quit = app.parse_command(&line);
         out.show(&app.take_output());

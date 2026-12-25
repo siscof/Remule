@@ -1256,6 +1256,9 @@ struct Source {
     /// Lookups in a row its pointer gave no buddy, for a source with no
     /// route but its pointer (aMule-org #2582).
     pointer_misses: u8,
+    /// It was last asked through a buddy its pointer named, until it
+    /// calls back (`m_kadPointerBuddyAsked`).
+    pointer_asked: bool,
     /// A hole punch round went out for it while both sides are LowID and
     /// it has a Kad buddy: once its answer window is over, the round goes
     /// on to the Kad rendezvous (aMule-org #2656).
@@ -1523,6 +1526,8 @@ pub struct QueueStats {
     /// How sources were reached when a contact route failed, and what
     /// copies merged in brought (aMule-org #2491).
     pub routes: RouteStats,
+    /// Our lookups of sources' buddy pointers (aMule-org #2582).
+    pub pointer: PointerStats,
     /// The payload received, by connection ([`crate::statistics::SessionTraffic`]).
     pub traffic_down: crate::statistics::SessionTraffic,
     /// And sent: the uploader's, filled in by the downloader (zero here).
@@ -1543,6 +1548,23 @@ pub struct RouteStats {
     pub merge_took_route: u64,
     /// Copies whose other buddy was kept only as a fallback.
     pub merge_kept_fallback: u64,
+}
+
+/// The statistics' Kad Buddy Pointer node, its session counters
+/// (`EKadPointerEvent`, aMule-org #2582): our lookups of other sources'
+/// pointers, and the sources reached through one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PointerStats {
+    /// Lookups started.
+    pub lookups: u64,
+    /// Lookups that ended with a buddy, and with none.
+    pub found: u64,
+    pub missed: u64,
+    /// Lookups not started, as many as may run at once already did.
+    pub busy: u64,
+    /// Sources that called back once asked through a buddy their pointer
+    /// named.
+    pub reached: u64,
 }
 
 /// The session's IPv6 figures under Diagnostics, `IPv6 (Session)`
@@ -1616,6 +1638,8 @@ pub struct DownloadQueue {
     pointers: crate::kad_pointer::PointerCache,
     /// [`QueueStats::routes`].
     routes: RouteStats,
+    /// [`QueueStats::pointer`].
+    pointer_stats: PointerStats,
     /// When each peer last had its source request answered or refused as
     /// too soon (`GetLastSrcReqTime`).
     src_requests: HashMap<Md4Hash, Instant>,
@@ -1745,6 +1769,7 @@ impl DownloadQueue {
             ipv6_stats: Ipv6Stats::default(),
             pointers: Default::default(),
             routes: RouteStats::default(),
+            pointer_stats: PointerStats::default(),
             crypt_reasks: Vec::new(),
             src_requests: HashMap::new(),
             server_callbacks: Vec::new(),
@@ -1870,6 +1895,13 @@ impl DownloadQueue {
         now: Instant,
     ) -> Option<crate::kad_pointer::Outcome> {
         let o = self.pointers.finished(user, now, self.config.reask);
+        if let Some(o) = o {
+            if o.buddies > 0 {
+                self.pointer_stats.found += 1;
+            } else {
+                self.pointer_stats.missed += 1;
+            }
+        }
         self.pointers.prune(now);
         self.wake_pointer_waiters(user, now);
         o
@@ -3280,6 +3312,7 @@ impl DownloadQueue {
             sx: self.sx,
             ipv6: self.ipv6_stats,
             routes: self.routes,
+            pointer: self.pointer_stats,
             traffic_down: self.traffic,
             traffic_up: Default::default(),
         }
@@ -3505,6 +3538,7 @@ impl DownloadQueue {
                 pointer_waiting: false,
                 pointer_next: 0,
                 pointer_misses: 0,
+                pointer_asked: false,
                 rendezvous_after_punch: false,
                 file_name: None,
                 rating: 0,
@@ -4574,15 +4608,20 @@ impl DownloadQueue {
                 match step {
                     Step::Look if self.pointers.can_start(now) => {
                         self.pointers.started(user, record_ip, now);
+                        self.pointer_stats.lookups += 1;
                         out.push(Action::Report(Report::FindKadPointer { user_hash: user }));
                         s.pointer_waiting = true;
                         s.retry_at = Some(now + crate::kad_pointer::LOOKUP);
                     }
                     Step::Look | Step::Wait => {
+                        if step == Step::Look {
+                            self.pointer_stats.busy += 1;
+                        }
                         s.retry_at = Some(now + crate::kad_pointer::LOOKUP);
                     }
                     // Asked at the next tick, as a source with a buddy.
                     Step::Use { buddy, next } => {
+                        s.pointer_asked = true;
                         s.endpoint.buddy = Some(buddy);
                         s.pointer_next = next;
                         s.pointer_misses = 0;
@@ -4684,6 +4723,7 @@ impl DownloadQueue {
                     match step {
                         Step::Look if self.pointers.can_start(now) => {
                             self.pointers.started(user, record_ip, now);
+                            self.pointer_stats.lookups += 1;
                             out.push(Action::Report(Report::FindKadPointer { user_hash: user }));
                             s.pointer_waiting = true;
                             s.retry_at = Some(now + crate::kad_pointer::LOOKUP);
@@ -4692,12 +4732,16 @@ impl DownloadQueue {
                         // Five run already: tried again once one may have
                         // ended.
                         Step::Look | Step::Wait => {
+                            if step == Step::Look {
+                                self.pointer_stats.busy += 1;
+                            }
                             s.pointer_waiting = step == Step::Wait;
                             s.retry_at = Some(now + crate::kad_pointer::LOOKUP);
                             continue;
                         }
                         Step::Use { buddy, next } => {
                             s.pointer_waiting = false;
+                            s.pointer_asked = true;
                             s.pointer_next = next;
                             s.endpoint.buddy = Some(buddy);
                             self.routes.next_route += 1;
@@ -5256,6 +5300,10 @@ impl DownloadQueue {
         };
         if std::mem::take(&mut s.route_failed) {
             self.routes.reached_after_failure += 1;
+        }
+        // The callback came through the buddy its pointer named.
+        if std::mem::take(&mut s.pointer_asked) && asked {
+            self.pointer_stats.reached += 1;
         }
         s.callback_round = 0;
         s.pointer_next = 0;

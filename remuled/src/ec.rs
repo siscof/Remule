@@ -256,6 +256,8 @@ pub struct Status {
     pub ipv6_stats: remule_core::download_queue::Ipv6Stats,
     /// How sources were reached past a failed route (aMule-org #2491).
     pub source_routes: remule_core::download_queue::RouteStats,
+    /// Our lookups of sources' buddy pointers (aMule-org #2582).
+    pub kad_pointer: remule_core::download_queue::PointerStats,
     /// The session's payload by connection, each way (aMule-org #2957).
     pub traffic_up: remule_core::statistics::SessionTraffic,
     pub traffic_down: remule_core::statistics::SessionTraffic,

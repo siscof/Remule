@@ -279,7 +279,9 @@ async fn a_firewall_check_ack_counts_only_over_the_checkers_connection() {
     };
     assert_eq!(acked(&mut c.reports), (true, false), "the checker dialled");
 
-    // Over a connection of ours (a browse): ignored.
+    // Over a connection of ours (a browse): ignored. No user hash: the
+    // checker's connection, the same peer's, may not have been dropped
+    // yet, and a browse asks on an open one (aMule-org #1117).
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     c.cmd
@@ -289,7 +291,7 @@ async fn a_firewall_check_ack_counts_only_over_the_checkers_connection() {
                 std::net::SocketAddr::V4(a) => a,
                 _ => unreachable!(),
             },
-            user: Some(Md4Hash([0x42; 16])),
+            user: None,
             obfuscate: false,
         })
         .unwrap();

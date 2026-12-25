@@ -1021,3 +1021,102 @@ fn without_a_buddy_sources_go_out_with_the_pointer_route_alone() {
         "{out:?}"
     );
 }
+
+/// The sources published in the ticks every 2 seconds from `from` for
+/// `secs` seconds on `route`.
+fn sources_over(
+    p: &mut Publisher,
+    s: &mut SharedFiles,
+    route: SourceRoute,
+    from: u64,
+    secs: u64,
+) -> Vec<Md4Hash> {
+    let mut out = Vec::new();
+    for dt in (0..secs).step_by(2) {
+        for x in p.kad_publish(s, (0, 0), Some(route), 4662, 3, from + dt) {
+            if let KadPublish::Source { hash, .. } = x {
+                out.push(hash);
+            }
+        }
+    }
+    out
+}
+
+/// `CanPublishSource`: a file whose records name a buddy we no longer
+/// have, or a route we no longer take, is published again at once, not
+/// 5 hours later; on the same route it waits.
+#[test]
+fn a_changed_buddy_republishes_the_sources_at_once() {
+    use ed2k_types::UInt128;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    let dir = TempDir::new("publish-route-change");
+    let mut s = shares(&dir, &[("alpha.txt", 10), ("beta.txt", 20)]);
+    let mut p = Publisher::new();
+    p.buddy_pointer = false;
+    let buddy = |port| SourceRoute::Buddy {
+        at: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), port),
+        id: UInt128::new(5),
+    };
+    let t0 = 1_000_000;
+    let mut first = sources_over(&mut p, &mut s, buddy(4672), t0, 20);
+    first.sort();
+    assert_eq!(first.len(), 2, "{first:?}");
+    assert!(sources_over(&mut p, &mut s, buddy(4672), t0 + 100, 20).is_empty());
+    let mut again = sources_over(&mut p, &mut s, buddy(4673), t0 + 200, 20);
+    again.sort();
+    assert_eq!(again, first, "another buddy");
+    let mut open = sources_over(&mut p, &mut s, SourceRoute::Open, t0 + 300, 20);
+    open.sort();
+    assert_eq!(open, first, "no buddy needed now");
+    assert!(sources_over(&mut p, &mut s, SourceRoute::Open, t0 + 400, 20).is_empty());
+}
+
+/// Once a buddy is back and a storer took our pointer, the due files
+/// whose records lead nowhere go first; those a record with `bpv` still
+/// leads to us through the pointer wait until none is left, counted again
+/// each minute (aMule-org #2582).
+#[test]
+fn with_the_pointer_back_the_files_that_lead_nowhere_go_first() {
+    use ed2k_types::UInt128;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    let dir = TempDir::new("publish-pointer-order");
+    let mut s = shares(
+        &dir,
+        &[("alpha.txt", 10), ("beta.txt", 20), ("gamma.txt", 30)],
+    );
+    let mut p = Publisher::new();
+    let t0 = 1_000_000;
+    // No buddy: all three go as type 7 with the pointer route; nodes take
+    // two of them.
+    let first = sources_over(&mut p, &mut s, SourceRoute::PointerOnly, t0, 20);
+    assert_eq!(first.len(), 3, "{first:?}");
+    for (i, h) in first.iter().enumerate() {
+        p.kad_store_started(i as u32 + 1, *h, true, t0);
+        let acked = if i < 2 { 4 } else { 0 };
+        assert!(p.kad_store_done(i as u32 + 1, 8, acked, &mut s));
+    }
+    let lost = first[2];
+    // A buddy: our pointer goes out first; a storer takes it.
+    let buddy = SourceRoute::Buddy {
+        at: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4672),
+        id: UInt128::new(5),
+    };
+    let t1 = t0 + 1000;
+    let out = p.kad_publish(&mut s, (0, 0), Some(buddy), 4662, 3, t1);
+    assert!(
+        matches!(out.as_slice(), [KadPublish::Pointer { .. }]),
+        "{out:?}"
+    );
+    p.kad_pointer_started(9);
+    assert!(p.kad_store_done(9, 4, 2, &mut s));
+    assert_eq!(p.pointer_state().acknowledged, t1);
+    // From the next count on, the one no node took goes alone.
+    let next = sources_over(&mut p, &mut s, buddy, t1 + 60, 50);
+    assert_eq!(next, [lost]);
+    // Then, counted again, the others.
+    let mut rest = sources_over(&mut p, &mut s, buddy, t1 + 120, 20);
+    rest.sort();
+    let mut reached = first[..2].to_vec();
+    reached.sort();
+    assert_eq!(rest, reached);
+}

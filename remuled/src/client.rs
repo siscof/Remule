@@ -801,6 +801,7 @@ fn ec_status(i: EcInputs<'_>) -> Status {
         source_exchange: q.sx,
         ipv6_stats: q.ipv6,
         source_routes: q.routes,
+        kad_pointer: q.pointer,
         traffic_up: q.traffic_up,
         traffic_down: q.traffic_down,
         // Set by the caller, with the clients (`ClientsView::into_status`).
@@ -4890,6 +4891,7 @@ pub async fn run(
                             source_exchange: view.source_exchange,
                             ipv6_stats: view.ipv6_stats,
                             source_routes: view.source_routes,
+                            kad_pointer: view.kad_pointer,
                             traffic_up: view.traffic_up,
                             traffic_down: view.traffic_down,
                             publishing: {
